@@ -1,6 +1,4 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-
 use crate::{
     core::{common::*, ProxyForwarder},
     ffi::interfaces_ffi::FastAddPeerStatus,
@@ -359,19 +357,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             self.fap_fallback_to_slow(region_id);
         }
 
-        // Set empty changeset
-        let change_set_str = res.custom_region_info.view.to_slice();
-        let mut change_set: kvenginepb::ChangeSet = Default::default();
-        if let Err(_e) = change_set.merge_from_bytes(change_set_str) {
-            info!(
-                "fast path: ongoing {}:{} {} failed. parse custom_region_info(change_set) {:?}, fallback to normal",
-                self.store_id, region_id, new_peer_id, res;
-                "region_id" => region_id,
-            );
-            self.fap_fallback_to_slow(region_id);
-        }
-        let custom_snap_data = encode_snap_data(&new_region, &change_set);
-
         // Validate
         // check if the source already knows the know peer
         if !validate_remote_peer_region(&new_region, self.store_id, new_peer_id) {
@@ -392,14 +377,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             "new_region" => ?new_region,
             "apply_state" => ?apply_state,
         );
-        match self.build_and_send_snapshot(
-            region_id,
-            new_peer_id,
-            msg,
-            apply_state,
-            new_region,
-            Some(custom_snap_data),
-        ) {
+        match self.build_and_send_snapshot(region_id, new_peer_id, msg, apply_state, new_region) {
             Ok(s) => {
                 match s {
                     FastAddPeerStatus::Ok => {
@@ -470,7 +448,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         msg: &RaftMessage,
         apply_state: RaftApplyState,
         new_region: kvproto::metapb::Region,
-        custom_snapshot: Option<Bytes>,
     ) -> RaftStoreResult<FastAddPeerStatus> {
         let cached_manager = self.get_cached_manager();
         let inner_msg = msg.get_message();
@@ -498,87 +475,87 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
         }
 
-        // Get a snapshot object.
-        let (mut snapshot, key) = {
-            // Find term of entry at applied_index.
-            let applied_index = apply_state.get_applied_index();
-            let applied_term =
-                self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")?;
-            // Will otherwise cause "got message with lower index than committed" loop.
-            // Maybe this can be removed, since fb0917bfa44ec1fc55967 can pass if we remove
-            // this constraint.
-            self.check_entry_at_index(
-                region_id,
-                apply_state.get_commit_index(),
-                new_peer_id,
-                "commit_index",
-            )?;
-
-            let key = SnapKey::new(region_id, applied_term, applied_index);
-            self.snap_mgr.register(key.clone(), SnapEntry::Generating);
-            defer!(self.snap_mgr.deregister(&key, &SnapEntry::Generating));
-            let snapshot = self.snap_mgr.get_snapshot_for_building(&key)?;
-            (snapshot, key.clone())
-        };
-
         // Build fake snapshot protobuf message response
         let mut pb_snapshot: eraftpb::Snapshot = Default::default();
 
-        if custom_snapshot.is_some() {
-            pb_snapshot.set_data(custom_snapshot.unwrap());
-        } else {
-            let pb_snapshot_metadata: &mut eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
-            let mut pb_snapshot_data = kvproto::raft_serverpb::RaftSnapshotData::default();
-            // Set `pb_snapshot_data`
-            {
-                // eraftpb::SnapshotMetadata
-                for (_, cf) in raftstore::store::snap::SNAPSHOT_CFS_ENUM_PAIR {
-                    let cf_index: RaftStoreResult<usize> = snapshot
-                        .cf_files()
-                        .iter()
-                        .position(|x| &x.cf == cf)
-                        .ok_or(box_err!("can't find index for cf {}", cf));
-                    let cf_index = cf_index?;
-                    let cf_file = &snapshot.cf_files()[cf_index];
-                    // Create fake cf file.
-                    let mut path = cf_file.path.clone();
-                    path.push(cf_file.file_prefix.clone());
-                    path.set_extension("empty.sst");
-                    // Something like `${prefix}/gen_1_6_15_write.sst`
-                    let mut f = std::fs::File::create(path.as_path())?;
-                    f.flush()?;
-                    f.sync_all()?;
-                }
-                pb_snapshot_data.set_region(new_region.clone());
-                pb_snapshot_data.set_file_size(0);
-                const SNAPSHOT_VERSION: u64 = 2;
-                pb_snapshot_data.set_version(SNAPSHOT_VERSION);
+        // Set empty changeset
+        let change_set: kvenginepb::ChangeSet = Default::default();
+        let snap_data = encode_snap_data(&new_region, &change_set);
+        pb_snapshot.set_data(snap_data);
+        let pb_snapshot_metadata: &mut eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
 
-                // SnapshotMeta
-                // Which is snap.meta_file.meta
-                let snapshot_meta =
-                    raftstore::store::snap::gen_snapshot_meta(snapshot.cf_files(), true)?;
+        // pb_snapshot_metadata
+        //     .set_conf_state(raftstore::store::util::conf_state_from_region(&
+        // new_region)); let pb_snapshot_metadata: &mut
+        // eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
+        // let mut pb_snapshot_data =
+        // kvproto::raft_serverpb::RaftSnapshotData::default(); // Set
+        // `pb_snapshot_data` {
+        //     // eraftpb::SnapshotMetadata
+        //     for (_, cf) in raftstore::store::snap::SNAPSHOT_CFS_ENUM_PAIR {
+        //         let cf_index: RaftStoreResult<usize> = snapshot
+        //             .cf_files()
+        //             .iter()
+        //             .position(|x| &x.cf == cf)
+        //             .ok_or(box_err!("can't find index for cf {}", cf));
+        //         let cf_index = cf_index?;
+        //         let cf_file = &snapshot.cf_files()[cf_index];
+        //         // Create fake cf file.
+        //         let mut path = cf_file.path.clone();
+        //         path.push(cf_file.file_prefix.clone());
+        //         path.set_extension("empty.sst");
+        //         // Something like `${prefix}/gen_1_6_15_write.sst`
+        //         let mut f = std::fs::File::create(path.as_path())?;
+        //         f.flush()?;
+        //         f.sync_all()?;
+        //     }
+        //     pb_snapshot_data.set_region(new_region.clone());
+        //     pb_snapshot_data.set_file_size(0);
+        //     const SNAPSHOT_VERSION: u64 = 2;
+        //     pb_snapshot_data.set_version(SNAPSHOT_VERSION);
 
-                // Write MetaFile
-                {
-                    snapshot.set_snapshot_meta(snapshot_meta.clone())?;
-                    snapshot.save_meta_file()?;
-                }
-                pb_snapshot_data.set_meta(snapshot_meta);
-            }
-            // Set `pb_snapshot_metadata`
-            {
-                pb_snapshot_metadata
-                    .set_conf_state(raftstore::store::util::conf_state_from_region(&new_region));
-                pb_snapshot_metadata.set_index(key.idx);
-                pb_snapshot_metadata.set_term(key.term);
-            }
+        //     // SnapshotMeta
+        //     // Which is snap.meta_file.meta
+        //     let snapshot_meta =
+        //         raftstore::store::snap::gen_snapshot_meta(snapshot.cf_files(),
+        // true)?;
 
-            debug!(
-                "pb_snapshot_data {:?} pb_snapshot_metadata {:?}",
-                pb_snapshot_data, pb_snapshot_metadata
-            );
-        }
+        //     // Write MetaFile
+        //     {
+        //         snapshot.set_snapshot_meta(snapshot_meta.clone())?;
+        //         snapshot.save_meta_file()?;
+        //     }
+        //     pb_snapshot_data.set_meta(snapshot_meta);
+        // }
+        // // Set `pb_snapshot_metadata`
+        // {
+        //     pb_snapshot_metadata
+        //         .set_conf_state(raftstore::store::util::conf_state_from_region(&
+        // new_region));     pb_snapshot_metadata.set_index(key.idx);
+        //     pb_snapshot_metadata.set_term(key.term);
+        // }
+
+        // debug!(
+        //     "pb_snapshot_data {:?} pb_snapshot_metadata {:?}",
+        //     pb_snapshot_data, pb_snapshot_metadata
+        // );
+
+        let applied_index = apply_state.get_applied_index();
+        let applied_term =
+            self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")?;
+
+        // Will otherwise cause "got message with lower index than committed" loop.
+        // Maybe this can be removed, since fb0917bfa44ec1fc55967 can pass if we remove
+        // this constraint.
+        self.check_entry_at_index(
+            region_id,
+            apply_state.get_commit_index(),
+            new_peer_id,
+            "commit_index",
+        )?;
+
+        pb_snapshot_metadata.set_index(applied_index);
+        pb_snapshot_metadata.set_term(applied_term);
 
         // Send reponse
         let mut response = RaftMessage::default();
