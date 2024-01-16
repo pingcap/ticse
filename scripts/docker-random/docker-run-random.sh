@@ -72,7 +72,7 @@ fi
 IMAGE="ubuntu:20.04"
 if [ "$TESTNAME" = "with_tidb" ]; then
 	# Build image without context.
-	docker build bin $BUILD_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" -f Dockerfile.tidb
+	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - < Dockerfile.tidb
 	IMAGE="random-tidb"
 fi
 

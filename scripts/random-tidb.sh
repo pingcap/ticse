@@ -6,7 +6,6 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --keep-tmp-on-error)
             KEEP_TMP_ON_ERROR=1
-            shift
             ;;
         *)
             echo "Usage: $0 [--keep-tmp-on-error]"
