@@ -2,7 +2,7 @@
 
 use std::{
     cmp::max,
-    collections::{hash_map::Entry, BTreeMap, HashMap},
+    collections::{hash_map::Entry, HashMap},
     default::Default,
     fs,
     ops::Deref,
