@@ -479,66 +479,31 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let mut pb_snapshot: eraftpb::Snapshot = Default::default();
 
         // Set empty changeset
-        let change_set: kvenginepb::ChangeSet = Default::default();
+        let mut change_set: kvenginepb::ChangeSet = Default::default();
+
+        {
+            let index = apply_state.get_applied_index();
+            use tikv_util::codec::bytes::decode_bytes;
+            let mut enc_start_key = new_region.get_start_key();
+            let mut enc_end_key = new_region.get_end_key();
+            let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
+            let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
+
+            change_set.set_shard_id(region_id);
+            // cs.set_shard_ver(ver);
+            change_set.set_sequence(index);
+            let snap = change_set.mut_snapshot();
+            snap.set_outer_start(start_key.to_vec());
+            snap.set_outer_end(end_key.to_vec());
+            // snap.set_inner_key_off(inner_key_off);
+            snap.set_data_sequence(index);
+            // let props = snap.mut_properties();
+            // props.set_shard_id(region_id);
+            // props.mut_keys().push("term".to_string());
+            // props.mut_values().push(term.to_le_bytes().to_vec());
+        }
         let snap_data = encode_snap_data(&new_region, &change_set);
         pb_snapshot.set_data(snap_data);
-        let pb_snapshot_metadata: &mut eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
-
-        // pb_snapshot_metadata
-        //     .set_conf_state(raftstore::store::util::conf_state_from_region(&
-        // new_region)); let pb_snapshot_metadata: &mut
-        // eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
-        // let mut pb_snapshot_data =
-        // kvproto::raft_serverpb::RaftSnapshotData::default(); // Set
-        // `pb_snapshot_data` {
-        //     // eraftpb::SnapshotMetadata
-        //     for (_, cf) in raftstore::store::snap::SNAPSHOT_CFS_ENUM_PAIR {
-        //         let cf_index: RaftStoreResult<usize> = snapshot
-        //             .cf_files()
-        //             .iter()
-        //             .position(|x| &x.cf == cf)
-        //             .ok_or(box_err!("can't find index for cf {}", cf));
-        //         let cf_index = cf_index?;
-        //         let cf_file = &snapshot.cf_files()[cf_index];
-        //         // Create fake cf file.
-        //         let mut path = cf_file.path.clone();
-        //         path.push(cf_file.file_prefix.clone());
-        //         path.set_extension("empty.sst");
-        //         // Something like `${prefix}/gen_1_6_15_write.sst`
-        //         let mut f = std::fs::File::create(path.as_path())?;
-        //         f.flush()?;
-        //         f.sync_all()?;
-        //     }
-        //     pb_snapshot_data.set_region(new_region.clone());
-        //     pb_snapshot_data.set_file_size(0);
-        //     const SNAPSHOT_VERSION: u64 = 2;
-        //     pb_snapshot_data.set_version(SNAPSHOT_VERSION);
-
-        //     // SnapshotMeta
-        //     // Which is snap.meta_file.meta
-        //     let snapshot_meta =
-        //         raftstore::store::snap::gen_snapshot_meta(snapshot.cf_files(),
-        // true)?;
-
-        //     // Write MetaFile
-        //     {
-        //         snapshot.set_snapshot_meta(snapshot_meta.clone())?;
-        //         snapshot.save_meta_file()?;
-        //     }
-        //     pb_snapshot_data.set_meta(snapshot_meta);
-        // }
-        // // Set `pb_snapshot_metadata`
-        // {
-        //     pb_snapshot_metadata
-        //         .set_conf_state(raftstore::store::util::conf_state_from_region(&
-        // new_region));     pb_snapshot_metadata.set_index(key.idx);
-        //     pb_snapshot_metadata.set_term(key.term);
-        // }
-
-        // debug!(
-        //     "pb_snapshot_data {:?} pb_snapshot_metadata {:?}",
-        //     pb_snapshot_data, pb_snapshot_metadata
-        // );
 
         let applied_index = apply_state.get_applied_index();
         let applied_term =
@@ -554,8 +519,19 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             "commit_index",
         )?;
 
-        pb_snapshot_metadata.set_index(applied_index);
-        pb_snapshot_metadata.set_term(applied_term);
+        let pb_snapshot_metadata: &mut eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
+        {
+            pb_snapshot_metadata
+                .set_conf_state(raftstore::store::util::conf_state_from_region(&new_region));
+            pb_snapshot_metadata.set_index(applied_index);
+            pb_snapshot_metadata.set_term(applied_term);
+        }
+
+        debug!(
+            "pb_snapshot_metadata {:?} change_set {:?}",
+            pb_snapshot_metadata, change_set;
+            "region_id" => region_id,
+        );
 
         // Send reponse
         let mut response = RaftMessage::default();
