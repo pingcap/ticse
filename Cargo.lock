@@ -6479,11 +6479,14 @@ version = "0.0.1"
 dependencies = [
  "aws",
  "base64 0.13.0",
+ "bstr",
+ "bytes",
  "cloud",
  "cloud_encryption",
  "collections",
  "encryption",
  "grpcio",
+ "http",
  "hyper",
  "hyper-rustls",
  "kvproto",
@@ -6492,6 +6495,8 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "slog",
+ "slog-global",
  "tempfile",
  "tikv_util",
 ]

@@ -10,24 +10,23 @@ use std::{
     time::Duration,
 };
 
-use bstr::ByteSlice;
-use bytes::Bytes;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
-use hyper::{Body, Method, Request};
 use pd_client::{
     pd_control::{PdControl, PdScheduleConfig},
     PdClient,
 };
-use security::{HttpClient, SecurityConfig, SecurityManager};
-use serde_derive::Serialize;
+use security::{RestfulClient, SecurityConfig, SecurityManager};
+use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tikv_util::{box_err, debug, info};
+use tikv_util::{box_err, info};
 
 use crate::try_wait_result_async;
 
 const LOG_LEVEL: &str = "debug";
+// const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10); // in
+// seconds
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
@@ -340,6 +339,7 @@ impl TidbServers {
         let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
         let config = TidbConfig {
             keyspace_name: keyspace_name_by_idx(idx),
+            // tikv_client: TidbTikvClientConfig::default(),
         };
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
@@ -348,6 +348,7 @@ impl TidbServers {
         cmd.arg(format!("-L={}", LOG_LEVEL))
             .arg("--store=tikv")
             .arg("--host=127.0.0.1")
+            .arg("--status-host=127.0.0.1")
             .arg(format!("--path={}", pd_endpoints))
             .arg(format!("-P={}", self.port(idx)))
             .arg(format!("--status={}", self.status_port(idx)))
@@ -554,78 +555,61 @@ struct PdKeyspaceConfig {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
+    // tikv_client: TidbTikvClientConfig,
 }
 
-const TIDB_STATUS_PATH: &str = "status";
+// #[derive(Serialize)]
+// #[serde(rename_all = "kebab-case")]
+// struct TidbTikvClientConfig {
+//     grpc_keepalive_timeout: u32, // in seconds
+//     max_batch_size: usize,
+// }
+
+// impl Default for TidbTikvClientConfig {
+//     fn default() -> Self {
+//         Self {
+//             grpc_keepalive_timeout: 3,
+//             max_batch_size: 128,
+//         }
+//     }
+// }
+
+const TIDB_HEALTH_PATH: &str = "health";
+
+// Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.1-keyspace/server/health_handler.go
+// {"status":"up","token":"keyspace_a"}
+#[derive(Default, Deserialize, Debug)]
+#[serde(default)]
+struct TidbHealth {
+    status: String, // "up" or "down"
+    token: String,  // keyspace name
+}
 
 /// TidbControl provides access to HTTP APIs of TiDB, which are not included in
 /// gRPC interface. It's also expected to act like the tool `tidb-ctl`.
 #[derive(Clone)]
 pub struct TidbControl {
-    security_mgr: Arc<SecurityManager>,
-    endpoint: String,
-    client: HttpClient,
+    client: RestfulClient,
 }
 
 impl TidbControl {
     pub fn new(endpoint: String, security_mgr: Arc<SecurityManager>) -> Self {
-        let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
-        Self {
-            endpoint,
-            security_mgr,
-            client,
-        }
-    }
-
-    async fn request_restful(
-        &self,
-        path: String,
-        method: Method,
-        body_data: Option<Vec<u8>>,
-    ) -> Result<Bytes> {
-        let uri = self
-            .security_mgr
-            .build_uri(format!("{}/{}", self.endpoint, path))?;
-        let req = Request::builder()
-            .method(method.clone())
-            .uri(uri)
-            .body(match body_data {
-                Some(ref data) => Body::from(data.to_owned()),
-                None => Body::empty(),
-            })
-            .unwrap();
-        let resp = self.client.request(req).await;
-        match resp {
-            Err(e) => Err(box_err!("request {} failed {:?}", path, e)),
-            Ok(resp) => {
-                let status = resp.status();
-                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-                if status.is_success() {
-                    Ok(body)
-                } else {
-                    Err(box_err!(
-                        "TiDB({}) path {} return error: {}: {}",
-                        self.endpoint,
-                        path,
-                        status,
-                        body.to_str_lossy()
-                    ))
-                }
-            }
-        }
+        let client = RestfulClient::new("tidb-ctl", vec![endpoint], security_mgr).unwrap();
+        Self { client }
     }
 
     pub async fn health(&self) -> Result<()> {
-        match self
-            .request_restful(TIDB_STATUS_PATH.to_string(), Method::GET, None)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let err = Err(box_err!("check TiDB healthy failed: {:?}", e));
-                debug!("{:?}", err);
-                err
+        let resp = self.client.get::<TidbHealth>(TIDB_HEALTH_PATH).await;
+        match resp {
+            Ok(Some(health)) if health.status == "up" => {
+                info!("tidb-ctl: health: {:?}", health);
+                Ok(())
             }
+            Ok(Some(health)) => Err(box_err!("tidb-ctl: unhealthy: {:?}", health)),
+            Ok(None) => {
+                panic!("tidb-ctl: health: 404 not found, path must be wrong");
+            }
+            Err(e) => Err(box_err!("tidb-ctl: check healthy failed: {:?}", e)),
         }
     }
 }

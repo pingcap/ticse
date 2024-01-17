@@ -2,13 +2,24 @@
 
 // TODO(iosmanthus): introduce TLS support for the whole integration test.
 
-use std::{convert::TryFrom, error::Error, fs, io, iter};
+use std::{
+    convert::TryFrom,
+    error::Error,
+    fs, io, iter,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
-use hyper::{client::HttpConnector, server::conn::AddrIncoming, Uri};
+use bstr::ByteSlice;
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
 use rustls::server::AllowAnyAuthenticatedClient;
 use rustls_pemfile::Item;
-use tikv_util::Either;
+use tikv_util::{box_err, debug, Either};
 
 use crate::SecurityManager;
 
@@ -128,5 +139,187 @@ impl HttpClient {
             HttpClient::Http(client) => client.request(req),
             HttpClient::Https(client) => client.request(req),
         }
+    }
+}
+
+pub struct RestfulClient {
+    tag: String,
+    security_mgr: Arc<SecurityManager>,
+    endpoints: Vec<String>,
+    endpoint_index: Option<AtomicUsize>,
+}
+
+impl Clone for RestfulClient {
+    fn clone(&self) -> Self {
+        Self {
+            tag: self.tag.clone(),
+            security_mgr: self.security_mgr.clone(),
+            endpoints: self.endpoints.clone(),
+            endpoint_index: self
+                .endpoint_index
+                .as_ref()
+                .map(|idx| AtomicUsize::new(idx.load(Ordering::Relaxed))),
+        }
+    }
+}
+
+impl RestfulClient {
+    pub fn new(
+        tag: impl AsRef<str>,
+        endpoints: Vec<String>,
+        security_mgr: Arc<SecurityManager>,
+    ) -> Result<Self> {
+        let endpoint_index = (endpoints.len() > 1).then(|| AtomicUsize::new(0));
+        Ok(Self {
+            tag: tag.as_ref().to_owned(),
+            endpoints: Self::trim_schema(endpoints),
+            security_mgr,
+            endpoint_index,
+        })
+    }
+
+    fn get_endpoint_index(&self) -> usize {
+        self.endpoint_index
+            .as_ref()
+            .map_or(0, (|idx| idx.load(Ordering::Relaxed)))
+    }
+
+    fn set_endpoint_index(&self, ep_idx: usize) {
+        if let Some(idx) = self.endpoint_index.as_ref() {
+            idx.store(ep_idx, Ordering::Relaxed);
+        }
+    }
+
+    // Return Ok(None) if get response with 404 status code.
+    pub async fn request(
+        &self,
+        path: impl AsRef<str>,
+        method: Method,
+        body_data: Option<Vec<u8>>,
+    ) -> Result<Option<Bytes>> {
+        let path = path.as_ref();
+        let client = self.security_mgr.http_client(hyper::Client::builder())?;
+        let mut err = None;
+        let last_ep_idx = self.get_endpoint_index();
+        for idx in 0..self.endpoints.len() {
+            let current_ep_idx = (last_ep_idx + idx) % self.endpoints.len();
+            let endpoint = &self.endpoints[current_ep_idx];
+
+            let uri = self.security_mgr.build_uri(format!("{endpoint}/{path}"))?;
+            let tag = format!("{}:{}:{}", self.tag, method.as_str(), uri);
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .body(match body_data {
+                    Some(ref data) => Body::from(data.to_owned()),
+                    None => Body::empty(),
+                })
+                .unwrap();
+            let resp = client.request(req).await;
+            match resp {
+                Err(e) => err = Some(box_err!("{tag}: return error: {}", e.to_string())),
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                    if status.is_success() {
+                        debug!("{}: success: {}", tag, body.to_str_lossy());
+                        if current_ep_idx != last_ep_idx {
+                            self.set_endpoint_index(current_ep_idx);
+                        }
+                        return Ok(Some(body));
+                    } else if status == StatusCode::NOT_FOUND {
+                        debug!("{}: not found", tag);
+                        return Ok(None);
+                    } else {
+                        err = Some(box_err!(
+                            "{tag}: return error: {status}: {}",
+                            body.to_str_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err.expect("there must be error"))
+    }
+
+    pub async fn get<T>(&self, path: impl AsRef<str>) -> Result<Option<T>>
+    where
+        T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+    {
+        let path = path.as_ref();
+        match self.request(path, Method::GET, None).await {
+            Ok(Some(resp)) => {
+                let t: T = serde_json::from_slice(&resp)?;
+                debug!("{}: get", self.tag; "path" => path, "resp" => ?t);
+                Ok(Some(t))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Option<Resp>>
+    where
+        Req: serde::ser::Serialize,
+        Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+    {
+        let path = path.as_ref();
+        let body_data = serde_json::to_vec(data)?;
+        match self.request(path, Method::POST, Some(body_data)).await {
+            Ok(Some(resp)) => {
+                let t: Resp = serde_json::from_slice(&resp)?;
+                debug!("{}: post", self.tag; "path" => path, "resp" => ?t);
+                Ok(Some(t))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn delete(&self, path: impl AsRef<str>) -> Result<Option<Bytes>> {
+        let path = path.as_ref();
+        match self.request(path, Method::DELETE, None).await {
+            Ok(Some(resp)) => {
+                debug!("{}: delete", self.tag; "path" => path, "resp" => resp.to_str_lossy().as_ref());
+                Ok(Some(resp))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn trim_schema(mut endpoints: Vec<String>) -> Vec<String> {
+        endpoints.iter_mut().for_each(|endpoint| {
+            for prefix in &["http://", "https://"] {
+                if endpoint.starts_with(prefix) {
+                    endpoint.replace_range(0..prefix.len(), "");
+                    break;
+                }
+            }
+        });
+        endpoints
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_restful_client() {
+        let endpoints = vec![
+            "127.0.0.1".to_string(),
+            "http://127.0.0.2:4379".to_string(),
+            "https://127.0.0.3:4380".to_string(),
+        ];
+        let endpoints = RestfulClient::trim_schema(endpoints);
+        assert_eq!(
+            endpoints,
+            vec![
+                "127.0.0.1".to_string(),
+                "127.0.0.2:4379".to_string(),
+                "127.0.0.3:4380".to_string()
+            ]
+        );
     }
 }
