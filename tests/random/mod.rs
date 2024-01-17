@@ -571,7 +571,7 @@ pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
 
     // Some regions would loss majority for a wile when the sleep duration is small.
     // Data corruption should not happen, and workloads should tolerate this.
-    sleep(Duration::from_secs(rng.gen_range(15..20)));
+    sleep(Duration::from_secs(rng.gen_range(3..17)));
 
     let nodes = cluster.get_nodes();
     let node_id = *nodes.choose(&mut rng).unwrap();
