@@ -156,7 +156,7 @@ impl Scheduler {
                     1,
                 )
             },
-            10,
+            15,
             format!(
                 "failed to promote learner, region id {}, store id {}, peer id {}, region {:?}",
                 region_id,
