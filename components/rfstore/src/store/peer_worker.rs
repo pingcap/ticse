@@ -3,6 +3,7 @@
 use std::{
     cmp::min,
     collections::{hash_map::Entry, HashMap},
+    hash::Hash,
     mem,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -109,26 +110,36 @@ impl RaftWorker {
 
     pub(crate) fn run(&mut self) {
         let mut inboxes = Inboxes::new();
+        let mut duration_statistic = HashMap::new();
         loop {
             self.handle_store_msg();
             if self.store_fsm.stopped {
                 self.stop();
                 return;
             }
+
             let loop_start = match self.receive_msgs(&mut inboxes) {
                 Ok(start_time) => start_time,
                 Err(_) => return,
             };
             inboxes.inboxes.iter_mut().for_each(|(_, inbox)| {
-                self.process_inbox(inbox);
+                self.process_inbox(inbox, &mut duration_statistic);
             });
             let elapsed_point_3 = loop_start.saturating_elapsed();
             if elapsed_point_3 > Duration::from_millis(50) {
+                let mut pairs = duration_statistic
+                    .iter()
+                    .map(|(&peer_id, &elapsed)| (peer_id, elapsed))
+                    .collect::<Vec<_>>();
+                pairs.sort_by(|a, b| b.1.cmp(&a.1));
+                let top_10 = pairs.into_iter().take(10).collect::<Vec<_>>();
                 info!(
-                    "raft worker batch loop takes elapsed_point_3 {:?}",
-                    elapsed_point_3
+                    "raft worker batch loop takes elapsed_point_3 {:?}, top_10 peers: {:?}",
+                    elapsed_point_3, top_10
                 );
             }
+            duration_statistic.clear();
+
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
@@ -299,7 +310,7 @@ impl RaftWorker {
         }
     }
 
-    fn process_inbox(&mut self, inbox: &mut PeerInbox) {
+    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut HashMap<u64, u64>) {
         if inbox.msgs.is_empty() {
             return;
         }
@@ -307,10 +318,15 @@ impl RaftWorker {
         if peer_fsm.stopped {
             return;
         }
+        let peer_id = peer_fsm.peer.peer_id();
+        let inner_start_time = tikv_util::time::Instant::now();
         tikv_util::set_current_region(peer_fsm.region_id());
         PeerMsgHandler::new(&mut peer_fsm, &mut self.ctx).handle_msgs(&mut inbox.msgs);
         peer_fsm.peer.handle_raft_ready(&mut self.ctx, None);
         self.maybe_send_apply(&inbox.peer.applier, &peer_fsm);
+        let inner_elapsed = inner_start_time.saturating_elapsed();
+        let entry = statistics.entry(peer_id).or_insert(0);
+        *entry += inner_elapsed.as_millis() as u64;
     }
 
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &PeerFsm) {
