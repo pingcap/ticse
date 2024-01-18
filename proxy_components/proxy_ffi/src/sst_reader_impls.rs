@@ -9,7 +9,7 @@ use protobuf::Message;
 use super::{
     interfaces_ffi::{
         BaseBuffView, ColumnFamilyType, RaftStoreProxyPtr, RawVoidPtr, SSTReaderInterfaces,
-        SSTReaderPtr, SSTView,
+        SSTReaderPtr, SSTView, RustStrWithViewVec
     },
     CloudSstReader,
 };
@@ -27,6 +27,8 @@ impl Clone for SSTReaderInterfaces {
             fn_gc: self.fn_gc.clone(),
             fn_kind: self.fn_kind.clone(),
             fn_seek: self.fn_seek.clone(),
+            fn_get_split_keys: self.fn_get_split_keys.clone(),
+            fn_approx_size: self.fn_approx_size.clone(),
         }
     }
 }
@@ -130,6 +132,24 @@ pub unsafe extern "C" fn ffi_sst_reader_seek(
     _key: BaseBuffView,
 ) {
     // do nothing
+}
+
+pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: ColumnFamilyType) -> u64 {
+    match reader.kind {
+        SSTFormatKind::KIND_SST => 0,
+        SSTFormatKind::KIND_TABLET => unreachable!(),
+    }
+}
+
+// It will generate `splits_count-1` keys to make `splits_count` parts.
+pub unsafe extern "C" fn ffi_get_split_keys(
+    mut reader: SSTReaderPtr,
+    splits_count: u64,
+) -> RustStrWithViewVec {
+    match reader.kind {
+        SSTFormatKind::KIND_SST => RustStrWithViewVec::default(),
+        SSTFormatKind::KIND_TABLET => unreachable!(),
+    }
 }
 
 pub struct SSTFileReader<'a> {

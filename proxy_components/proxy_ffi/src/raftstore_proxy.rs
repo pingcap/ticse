@@ -23,6 +23,7 @@ pub struct RaftStoreProxy {
     raftstore_proxy_engine: RwLock<Option<Eng>>,
     pub cloud_helper: CloudHelper,
     pub master_key: Option<MasterKey>,
+    proxy_config_str: String,
 }
 
 impl RaftStoreProxy {
@@ -33,6 +34,7 @@ impl RaftStoreProxy {
         raftstore_proxy_engine: Option<Eng>,
         dfs: Arc<dyn kvengine::dfs::Dfs>,
         master_key: Option<MasterKey>,
+        proxy_config_str: String,
     ) -> Self {
         RaftStoreProxy {
             status,
@@ -41,6 +43,7 @@ impl RaftStoreProxy {
             raftstore_proxy_engine: RwLock::new(raftstore_proxy_engine),
             cloud_helper: CloudHelper::new(dfs),
             master_key,
+            proxy_config_str,
         }
     }
 }
@@ -69,6 +72,11 @@ impl RaftStoreProxy {
             return;
         }
         kv_engine.unwrap().get_value_cf(cf, key, cb)
+    }
+
+    // TODO may be we can later move ProxyConfig to proxy_ffi.
+    pub fn get_proxy_config_str(&self) -> &String {
+        &self.proxy_config_str
     }
 }
 
