@@ -17,8 +17,8 @@ use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvengine::{
     encode_extra_txn_status_key, mvcc, util::PropertiesHelper, ChangeSet, Engine, SnapAccess,
-    UserMeta, ENCRYPTION_KEY, EXTRA_CF, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE,
-    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
+    UserMeta, ENCRYPTION_KEY, EXTRA_CF, LOCK_CF, MANUAL_MAJOR_COMPACTION,
+    MANUAL_MAJOR_COMPACTION_ENABLE, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -456,6 +456,66 @@ impl Applier {
         }
     }
 
+    pub(crate) fn exec_txn_file_ref(
+        &mut self,
+        engine: &Engine,
+        wb: &mut kvengine::WriteBatch,
+        txn_file_ref: TxnFileRef,
+    ) {
+        info!("apply txn file ref {:?}", txn_file_ref);
+        if !txn_file_ref.user_meta.is_empty() {
+            let txn_file_um = UserMeta::from_slice(&txn_file_ref.user_meta);
+            let snap = engine
+                .get_shard(self.region_id())
+                .unwrap()
+                .new_snap_access();
+            let start_ts = txn_file_ref.start_ts;
+            let lock_txn_file_opt = snap.get_lock_txn_file(start_ts);
+            if lock_txn_file_opt.is_none() {
+                error!("{} txn file not found, maybe duplicated", self.tag());
+                // TODO: verify it is duplicated
+                return;
+            }
+            let lock_txn_file = lock_txn_file_opt.unwrap();
+            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
+            let primary_key = lock.primary.as_slice();
+            let is_primary_region =
+                snap.get_start_key() <= primary_key && primary_key < snap.get_end_key();
+            if is_primary_region {
+                if txn_file_um.is_rollback() {
+                    let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
+                    let user_meta = UserMeta::new(start_ts, 0).to_array();
+                    wb.put(
+                        EXTRA_CF,
+                        rollback_key.chunk(),
+                        &[0],
+                        0,
+                        &user_meta,
+                        start_ts,
+                    );
+                } else {
+                    let item = snap.get(LOCK_CF, primary_key, 0);
+                    let primary_lock = txn_types::Lock::parse(item.get_value()).unwrap();
+                    if primary_lock.lock_type == LockType::Lock {
+                        let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
+                        let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
+                        wb.put(
+                            EXTRA_CF,
+                            op_lock_key.chunk(),
+                            &[0],
+                            0,
+                            &user_meta,
+                            txn_file_um.commit_ts,
+                        );
+                    }
+                }
+            }
+        }
+        let mut txn_file_refs = TxnFileRefs::new();
+        txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+        wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
+    }
+
     fn exec_admin_cmd(
         &mut self,
         ctx: &mut ApplyContext,
@@ -590,38 +650,7 @@ impl Applier {
             }
             TYPE_TXN_FILE_REF => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                info!("apply txn file ref {:?}", txn_file_ref);
-                let mut is_commit = false;
-                let mut is_rollback = false;
-                let start_ts = txn_file_ref.start_ts;
-                if !txn_file_ref.user_meta.is_empty() {
-                    let um = UserMeta::from_slice(&txn_file_ref.user_meta);
-                    is_rollback = um.is_rollback();
-                    is_commit = !is_rollback;
-                }
-                if is_commit {
-                    // Always switch mem-table for commit txn file.
-                    wb.set_switch_mem_table();
-                }
-                if is_rollback {
-                    let snap = engine
-                        .get_shard(self.region_id())
-                        .unwrap()
-                        .new_snap_access();
-                    if let Some(lock_txn_file) = snap.get_lock_txn_file(start_ts) {
-                        let lock =
-                            txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
-                        let primary_key = lock.primary.as_slice();
-                        if snap.get_start_key() <= primary_key && primary_key < snap.get_end_key() {
-                            let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
-                            let user_meta = UserMeta::new(start_ts, 0).to_array();
-                            wb.put(EXTRA_CF, rollback_key.chunk(), &[], 0, &user_meta, start_ts);
-                        }
-                    }
-                }
-                let mut txn_file_refs = TxnFileRefs::new();
-                txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
-                wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
+                self.exec_txn_file_ref(engine, wb, txn_file_ref);
             }
             _ => panic!("unknown custom log type"),
         }
