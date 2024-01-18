@@ -25,7 +25,12 @@ where
 {
     let (tx, future) = futures_oneshot::channel::<T>();
     let callback = Box::new(move |result| {
+        let start = crate::time::Instant::now_coarse();
         let r = tx.send(result);
+        let elapsed = start.saturating_elapsed();
+        if elapsed > crate::time::Duration::from_millis(10) {
+            warn!("paired_future_callback takes too long"; "elapsed" => ?elapsed);
+        }
         if r.is_err() {
             warn!("paired_future_callback: Failed to send result to the future rx, discarded.");
         }
