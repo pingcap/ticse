@@ -257,7 +257,7 @@ fn prepare_cluster(
         conf.dfs = (*dfs_config).clone();
         conf.coprocessor.region_split_size = ReadableSize::kb(192);
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
-        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
+        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(3);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
