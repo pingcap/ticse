@@ -1501,7 +1501,15 @@ impl<'a> PeerMsgHandler<'a> {
                 warn!("{} failed to propose engine change set {:?}", tag, err_msg);
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
+                    let start = tikv_util::time::Instant::now_coarse();
                     router.send_store(StoreMsg::GenerateEngineChangeSet(cs));
+                    let elapsed = start.saturating_elapsed();
+                    if elapsed > tikv_util::time::Duration::from_millis(10) {
+                        warn!(
+                            "propose_change_set takes too long: {:?}, tag: {}",
+                            elapsed, tag
+                        );
+                    }
                 }
             } else {
                 info!("{} proposed meta change event", tag);
