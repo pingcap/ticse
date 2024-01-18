@@ -485,7 +485,7 @@ impl SnapAccessCore {
             } else {
                 tbl.get(inner_key, version, out_val_owner)
             };
-            path.mem_table += 1;
+            path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
                 return v;
             }

@@ -75,6 +75,10 @@ pub struct Shard {
     pub(crate) base_version: AtomicU64,
     // Size of all SSTables + all blobs referred (note, not the blob table size).
     pub(crate) estimated_size: AtomicU64,
+    // The estimated size of level 1+ in write cf.
+    // Used for calculating bucket count, which is concerning about the size of level 1+ write cf
+    // only.
+    pub(crate) estimated_size_write_cf_level_1plus: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
     pub(crate) estimated_kv_size: AtomicU64,
@@ -165,6 +169,7 @@ impl Shard {
             initial_flushed: Default::default(),
             base_version: Default::default(),
             estimated_size: Default::default(),
+            estimated_size_write_cf_level_1plus: Default::default(),
             estimated_entries: Default::default(),
             max_ts: Default::default(),
             estimated_kv_size: Default::default(),
@@ -254,14 +259,23 @@ impl Shard {
         let data = self.get_data();
 
         let mut lv_stats = data.get_l0_stats();
+        let mut size_write_cf_level_1plus = 0;
         data.for_each_level(|cf, l| {
-            lv_stats.add(&data.get_level_stats(cf, l), cf);
+            let cf_stats = data.get_level_stats(cf, l);
+            lv_stats.add(&cf_stats, cf);
+            if cf == WRITE_CF {
+                size_write_cf_level_1plus += cf_stats.data_size + cf_stats.blob_size;
+            }
             false
         });
 
         store_u64(
             &self.estimated_size,
             lv_stats.data_size + lv_stats.blob_size,
+        );
+        store_u64(
+            &self.estimated_size_write_cf_level_1plus,
+            size_write_cf_level_1plus,
         );
         store_u64(&self.estimated_entries, lv_stats.entries);
         store_u64(&self.sst_max_ts, lv_stats.max_ts);
@@ -504,6 +518,11 @@ impl Shard {
 
     pub fn get_estimated_size(&self) -> u64 {
         self.estimated_size.load(Ordering::Relaxed)
+    }
+
+    pub fn get_estimate_size_write_cf_level_1plus(&self) -> u64 {
+        self.estimated_size_write_cf_level_1plus
+            .load(Ordering::Relaxed)
     }
 
     pub fn get_estimated_entries(&self) -> u64 {
@@ -1709,6 +1728,22 @@ impl DeletePrefixes {
         }
         ranges
     }
+
+    pub fn rewrite_range_prefix(&mut self, prefix: &[u8]) {
+        assert_eq!(prefix.len(), self.inner_key_off, "unexpected prefix.len()");
+
+        // If the prefixes is empty or the prefixes no need to update, return.
+        if self.prefixes.is_empty() || self.prefixes.first().unwrap().starts_with(prefix) {
+            return;
+        }
+        let offset = self.inner_key_off;
+        self.prefixes.iter_mut().for_each(|p| {
+            p[0..offset].copy_from_slice(prefix);
+        });
+        self.prefixes_nexts.iter_mut().for_each(|p| {
+            p[0..offset].copy_from_slice(prefix);
+        });
+    }
 }
 
 pub fn merge_del_prefixes_if_needed(
@@ -2135,5 +2170,21 @@ mod tests {
         assert_eq!(range.keyspace_id, 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[], 0);
         assert_eq!(range.keyspace_id, 0);
+    }
+
+    #[test]
+    fn test_rewrite_range_prefix() {
+        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        del_prefix = del_prefix.merge_prefix("0000-01".as_bytes());
+        del_prefix = del_prefix.merge_prefix("0000-10".as_bytes());
+        del_prefix = del_prefix.merge_prefix("0000-21".as_bytes());
+        assert!(del_prefix.prefixes.contains(&"0000-01".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"0000-10".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"0000-21".as_bytes().to_vec()));
+
+        del_prefix.rewrite_range_prefix("1111".as_bytes());
+        assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
     }
 }

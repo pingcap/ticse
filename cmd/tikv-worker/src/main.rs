@@ -11,7 +11,7 @@ mod txn_chunk;
 mod worker_scaler;
 
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -278,6 +278,11 @@ fn main() {
             worker_scaler.run().await;
         });
     }
+
+    if !config.data_dir.is_empty() {
+        fs::create_dir_all(&config.data_dir).unwrap();
+    }
+
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -313,7 +318,7 @@ fn main() {
     let server = start_serve!(ctx.clone(), acceptor);
 
     // try recover task from checkpoint.
-    load_manager.try_recover_tasks_by_check_point();
+    load_manager.try_recover_or_clean_tasks_by_check_point();
 
     if config.register {
         let remote_compact_url = security_mgr

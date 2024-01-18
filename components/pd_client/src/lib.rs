@@ -15,7 +15,7 @@ pub mod metrics;
 mod tso;
 mod util;
 use security::GetSecurityManager;
-pub use util::grpc_error_is_unimplemented;
+pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 
 mod config;
 pub mod errors;
@@ -554,6 +554,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     fn get_keyspace_encryption(&self, _keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
+        unimplemented!();
+    }
+
+    fn get_buckets(&self, _region_id: u64) -> Option<BucketStat> {
+        unimplemented!();
+    }
+
+    fn get_buckets_async(&self, _region_id: u64) -> PdFuture<Option<BucketStat>> {
         unimplemented!();
     }
 }

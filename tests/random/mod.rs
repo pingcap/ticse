@@ -4,6 +4,7 @@ mod test_all;
 mod test_drop_table;
 mod test_load_data;
 mod test_native_br;
+mod test_tidb;
 
 use std::{
     str::FromStr,
@@ -21,15 +22,16 @@ use http::{Request, StatusCode, Uri};
 use hyper::Body;
 use kvproto::{metapb::Store, pdpb::CheckPolicy};
 use pd_client::PdClient;
-use rand::{prelude::SliceRandom, Rng, RngCore};
+use rand::{prelude::SliceRandom, rngs::ThreadRng, Rng, RngCore};
 use security::SecurityConfig;
 use test_cloud_server::{
     client::{ClusterClient, ClusterTxnClient},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
+    tidb::TidbCluster,
     try_wait, ServerCluster,
 };
-use test_pd_client::TestPdClient;
+use test_pd_client::{PdClientExt, TestPdClient};
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt;
 use tikv_util::{
@@ -59,6 +61,7 @@ lazy_static::lazy_static! {
     pub static ref DROP_TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MANUAL_MAJOR_COMPACT_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref GC_ADVANCE_SAFE_POINT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref TPCC_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
@@ -172,7 +175,7 @@ fn test_random_merge() {
 
     cluster.wait_region_version_match();
     data_stats
-        .check_buckets(&pd_client, bucket_size_kb * 1024)
+        .check_buckets(pd_client.as_ref(), bucket_size_kb * 1024)
         .unwrap();
     let mut client = cluster.new_client();
     client.verify_data_with_ref_store();
@@ -516,24 +519,34 @@ pub fn spawn_create_keyspace(
         while start_time.saturating_elapsed() < timeout {
             sleep(Duration::from_secs(rng.gen_range(0..5)));
 
-            let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
-            let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
-
-            must_split_region_for_keyspace(&pd_client, new_keyspace);
-            // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
-            // Note that the new keyspace will has less chance to be written.
-            keyspace_manager.create_keyspaces(
-                &[new_keyspace],
-                DEFAULT_INNER_KEY_OFFSET,
-                initial_table_count,
-                None,
-            );
-
-            KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
+            let _ =
+                create_new_keyspace(&pd_client, &keyspace_manager, initial_table_count, &mut rng);
         }
         info!("create keyspace thread exit");
     })
+}
+
+fn create_new_keyspace(
+    pd_client: &Arc<TestPdClient>,
+    keyspace_manager: &KeyspaceManager,
+    initial_table_count: usize,
+    rng: &mut ThreadRng,
+) -> u32 {
+    let delta = rng.gen_range(1..=3);
+    let new_keyspace = keyspace_manager.new_keyspace_id(delta);
+    must_split_region_for_keyspace(pd_client, new_keyspace);
+    // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
+    keyspace_manager.create_keyspaces(
+        &[new_keyspace],
+        vec![TidbCluster::keyspace_name(new_keyspace as u16)],
+        DEFAULT_INNER_KEY_OFFSET,
+        initial_table_count,
+        None,
+    );
+    KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
+
+    new_keyspace
 }
 
 fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
@@ -541,34 +554,12 @@ fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
-    let mut split_keys = keys
-        .into_iter()
-        .map(|k| Key::from_raw(&k).into_encoded())
+    let split_keys = keys
+        .iter()
+        .map(|k| Key::from_raw(k).into_encoded())
         .collect::<Vec<_>>();
-    let region_key = split_keys[0].clone();
-
-    let ok = try_wait(
-        || {
-            let region = pd_client.get_region(&split_keys[0]).unwrap();
-            if region.get_start_key() == split_keys[0] {
-                split_keys.remove(0);
-            }
-            if split_keys
-                .last()
-                .map_or(false, |last| region.get_end_key() == last.as_slice())
-            {
-                split_keys.pop();
-            }
-            if split_keys.is_empty() {
-                return true;
-            }
-            pd_client.split_region(region, CheckPolicy::Usekey, split_keys.clone());
-            false
-        },
-        10,
-    );
-    let new_region = pd_client.get_region(&region_key).unwrap();
-    assert!(ok, "split region failed: {:?}", new_region);
+    block_on(pd_client.split_regions(split_keys)).unwrap();
+    let new_region = pd_client.get_region(&keys[0]).unwrap();
     info!(
         "split region for keyspace {}: {:?}",
         keyspace_id, new_region
