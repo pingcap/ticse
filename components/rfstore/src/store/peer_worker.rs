@@ -122,10 +122,31 @@ impl RaftWorker {
             inboxes.inboxes.iter_mut().for_each(|(_, inbox)| {
                 self.process_inbox(inbox);
             });
+            let elapsed_point_3 = loop_start.saturating_elapsed();
+            if elapsed_point_3 > Duration::from_millis(50) {
+                info!(
+                    "raft worker batch loop takes elapsed_point_3 {:?}",
+                    elapsed_point_3
+                );
+            }
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
+            let elaspsed_point_4 = loop_start.saturating_elapsed();
+            if elaspsed_point_4 > Duration::from_millis(50) {
+                info!(
+                    "raft worker batch loop takes elaspsed_point_4 {:?}",
+                    elaspsed_point_4
+                );
+            }
             self.persist_state();
+            let elapsed_point_5 = loop_start.saturating_elapsed();
+            if elapsed_point_5 > Duration::from_millis(50) {
+                info!(
+                    "raft worker batch loop takes elapsed_point_5 {:?}",
+                    elapsed_point_5
+                );
+            }
             self.batch_end(loop_start.saturating_elapsed());
         }
     }
@@ -194,6 +215,13 @@ impl RaftWorker {
             Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(RecvTimeoutError::Timeout) => {}
         }
+        let elapsed_point_1 = receive_time.saturating_elapsed();
+        if elapsed_point_1 > Duration::from_millis(50) {
+            info!(
+                "raft worker batch loop takes elapsed_point_1 {:?}",
+                elapsed_point_1
+            );
+        }
         let tick_elapsed_millis = self.last_tick.saturating_elapsed().as_millis() as u64;
         let next_tick_seg_idx = min(
             (tick_elapsed_millis * PEER_SEGMENTS as u64 / self.tick_millis) as usize,
@@ -213,6 +241,13 @@ impl RaftWorker {
                         });
                     }
                 },
+            );
+        }
+        let elapsed_point_2 = receive_time.saturating_elapsed();
+        if elapsed_point_2 > Duration::from_millis(50) {
+            info!(
+                "raft worker batch loop takes elapsed_point_2 {:?}",
+                elapsed_point_2
             );
         }
         if next_tick_seg_idx == PEER_SEGMENTS {
