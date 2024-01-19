@@ -110,6 +110,7 @@ impl RaftWorker {
     pub(crate) fn run(&mut self) {
         let mut inboxes = Inboxes::new();
         let mut duration_statistic = HashMap::new();
+        let store_id = self.ctx.store_id();
         loop {
             self.handle_store_msg();
             if self.store_fsm.stopped {
@@ -133,8 +134,8 @@ impl RaftWorker {
                 pairs.sort_by(|a, b| b.1.cmp(&a.1));
                 let top_10 = pairs.into_iter().take(10).collect::<Vec<_>>();
                 info!(
-                    "raft worker batch loop takes elapsed_point_3 {:?}, top_10 peers: {:?}",
-                    elapsed_point_3, top_10
+                    "store_id: {} raft worker batch loop takes elapsed_point_3 {:?}, top_10 peers: {:?}",
+                    store_id, elapsed_point_3, top_10
                 );
             }
             duration_statistic.clear();
@@ -145,16 +146,16 @@ impl RaftWorker {
             let elapsed_point_4 = loop_start.saturating_elapsed();
             if elapsed_point_4 > Duration::from_millis(50) {
                 info!(
-                    "raft worker batch loop takes elapsed_point_4 {:?}",
-                    elapsed_point_4
+                    "store_id: {} raft worker batch loop takes elapsed_point_4 {:?}",
+                    store_id, elapsed_point_4
                 );
             }
             self.persist_state();
             let elapsed_point_5 = loop_start.saturating_elapsed();
             if elapsed_point_5 > Duration::from_millis(50) {
                 info!(
-                    "raft worker batch loop takes elapsed_point_5 {:?}",
-                    elapsed_point_5
+                    "store_id: {} raft worker batch loop takes elapsed_point_5 {:?}",
+                    store_id, elapsed_point_5
                 );
             }
             self.batch_end(loop_start.saturating_elapsed());
