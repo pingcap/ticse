@@ -1112,6 +1112,7 @@ mod tests {
             None,
             true,
             AssertionLevel::Off,
+            vec![],
             ctx,
         );
         prewrite_command(&mut engine, cm, &mut statistics, cmd).unwrap();
@@ -1382,6 +1383,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
 
@@ -1415,6 +1417,7 @@ mod tests {
                 Some(vec![k2.to_vec()]),
                 false,
                 AssertionLevel::Off,
+                vec![],
                 Context::default(),
             );
 
@@ -1453,7 +1456,6 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
-            vec![],
             Context::default(),
         );
 
@@ -1494,7 +1496,6 @@ mod tests {
             Some(vec![k2.to_vec()]),
             false,
             AssertionLevel::Off,
-            vec![],
             Context::default(),
         );
 
@@ -1701,7 +1702,6 @@ mod tests {
                     secondary_keys,
                     case.one_pc,
                     AssertionLevel::Off,
-                    vec![],
                     Context::default(),
                 )
             } else {
@@ -1717,6 +1717,7 @@ mod tests {
                     secondary_keys,
                     case.one_pc,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 )
             };
@@ -1832,6 +1833,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let context = WriteContext {
@@ -1942,7 +1944,6 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
-            vec![],
             Context::default(),
         );
         let context = WriteContext {
@@ -2082,7 +2083,6 @@ mod tests {
                 secondary_keys,
                 false,
                 AssertionLevel::Off,
-                vec![],
                 ctx,
             );
             prewrite_command(engine, cm.clone(), statistics, cmd)
@@ -2245,6 +2245,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let context = WriteContext {
@@ -2475,6 +2476,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let context = WriteContext {
@@ -2553,7 +2555,6 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
-            vec![],
             Context::default(),
         );
         let res = prewrite_command(&mut engine, cm, &mut statistics, cmd).unwrap();

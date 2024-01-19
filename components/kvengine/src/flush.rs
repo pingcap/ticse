@@ -240,11 +240,11 @@ impl Engine {
                 task.inner_end(),
                 task.encryption_key.clone(),
             );
-            builders.extend(l0_builders.drain(..));
+            builders.append(&mut l0_builders);
         }
         let num_mem_tables = builders.len();
         let (tx, rx) = tikv_util::mpsc::bounded(num_mem_tables);
-        self.persist_tables(builders, tx.clone(), task.id_ver);
+        self.persist_tables(builders, tx, task.id_ver);
         let l0_creates = rx.recv().unwrap()?;
         for l0_create in l0_creates {
             initial_flush.mut_l0_creates().push(l0_create);
@@ -309,15 +309,14 @@ impl Engine {
         write_cf_only: bool,
     ) -> L0Builder {
         let sst_fid = self.id_allocator.alloc_id(1).unwrap().pop().unwrap();
-        let l0_builder = L0Builder::new(
+        L0Builder::new(
             sst_fid,
             self.opts.table_builder_options.block_size,
             version,
             encryption_key.clone(),
             compression_tp,
             write_cf_only,
-        );
-        l0_builder
+        )
     }
 
     pub(crate) fn build_l0_write_cf(

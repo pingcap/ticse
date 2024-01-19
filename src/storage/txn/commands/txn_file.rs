@@ -9,7 +9,7 @@ use kvengine::{
     Iterator, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
 };
 use kvenginepb::TxnFileRef;
-use kvproto::kvrpcpb::Context;
+use kvproto::kvrpcpb::{Context, WriteConflictReason};
 use tikv_kv::{Snapshot, WriteData};
 use txn_types::{Key, LockType, TimeStamp, WriteType};
 
@@ -208,7 +208,7 @@ impl TxnFileCommand {
             let start_ts = txn_file_ref.start_ts;
             let user_meta = Bytes::copy_from_slice(&txn_file_ref.user_meta);
             let lock_val_prefix = Bytes::copy_from_slice(&txn_file_ref.lock_val_prefix);
-            let txn_ctx = TxnCtx::new(user_meta, lock_val_prefix, 0, txn_file_ref.shard_ver);
+            let txn_ctx = TxnCtx::new(user_meta, lock_val_prefix, 0);
             for &chunk_id in &txn_file_ref.chunk_ids {
                 txn_file_manager.prepare(chunk_id).unwrap();
                 let txn_chunk = txn_file_manager.get(chunk_id).unwrap();
@@ -299,19 +299,29 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        let lock_prefix = self.lock_prefix.as_ref().unwrap();
         if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
-            if conflict_lock.ts != lock_prefix.ts {
+            if conflict_lock.ts != self.ts() {
                 return Err(ErrorInner::KeyIsLocked(conflict_lock.into_lock_info(key)).into());
             }
             // already locked, do not modify.
         } else {
+            if self.check_txn_commit_record(snap_access)?.is_some() {
+                // already committed
+                return Ok(ProcessResult::PrewriteResult {
+                    result: types::PrewriteResult {
+                        locks: vec![],
+                        min_commit_ts: Default::default(),
+                        one_pc_commit_ts: Default::default(),
+                    },
+                });
+            }
             self.modified = true;
         }
         if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
             self.check_constraint(snap_access)?;
         }
         if let Some((key, conflict_um)) = self.get_conflict_write(snap_access) {
+            let lock_prefix = self.lock_prefix.as_ref().unwrap();
             return Err(ErrorInner::WriteConflict {
                 start_ts: self.ts(),
                 conflict_start_ts: conflict_um.start_ts.into(),
@@ -329,6 +339,37 @@ impl TxnFileCommand {
                 one_pc_commit_ts: Default::default(),
             },
         })
+    }
+
+    fn check_txn_commit_record(
+        &mut self,
+        snap_access: &SnapAccess,
+    ) -> crate::storage::mvcc::Result<Option<TimeStamp>> {
+        let lock_prefix = self.lock_prefix.as_ref().unwrap();
+        let primary = lock_prefix.primary.as_slice();
+        if snap_access.get_start_key() <= primary && primary < snap_access.get_end_key() {
+            let mut cloud_reader = CloudReader::new(snap_access.clone(), true);
+            let primary = Key::from_raw(&lock_prefix.primary);
+            if let TxnCommitRecord::SingleRecord { commit_ts, write } =
+                cloud_reader.get_txn_commit_record(&primary, lock_prefix.ts)?
+            {
+                if write.write_type == WriteType::Rollback {
+                    return Err(ErrorInner::WriteConflict {
+                        start_ts: write.start_ts,
+                        conflict_start_ts: write.start_ts,
+                        conflict_commit_ts: write.start_ts,
+                        key: lock_prefix.primary.clone(),
+                        primary: lock_prefix.primary.clone(),
+                        reason: WriteConflictReason::SelfRolledBack,
+                    }
+                    .into());
+                } else {
+                    // already committed
+                    return Ok(Some(commit_ts));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn process_commit(
@@ -354,6 +395,11 @@ impl TxnFileCommand {
                 .into());
             }
             self.modified = true;
+            return Ok(ProcessResult::TxnStatus {
+                txn_status: TxnStatus::committed(commit_ts),
+            });
+        }
+        if let Some(commit_ts) = self.check_txn_commit_record(snap_access)? {
             return Ok(ProcessResult::TxnStatus {
                 txn_status: TxnStatus::committed(commit_ts),
             });

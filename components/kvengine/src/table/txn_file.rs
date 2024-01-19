@@ -53,16 +53,14 @@ pub struct TxnCtx {
     user_meta: Bytes,
     lock_val_prefix: Bytes,
     version: u64,
-    shard_ver: u64,
 }
 
 impl TxnCtx {
-    pub fn new(user_meta: Bytes, lock_val_prefix: Bytes, version: u64, shard_ver: u64) -> Self {
+    pub fn new(user_meta: Bytes, lock_val_prefix: Bytes, version: u64) -> Self {
         Self {
             user_meta,
             lock_val_prefix,
             version,
-            shard_ver,
         }
     }
 
@@ -165,7 +163,7 @@ impl TxnFileInner {
     }
 
     pub fn shard_ver(&self) -> u64 {
-        self.txn_ctx.shard_ver
+        self.id.shard_ver
     }
 
     pub(crate) fn start_ts(&self) -> u64 {
@@ -373,11 +371,11 @@ impl TxnChunkInner {
         match &self.cache {
             Some(cache) => {
                 let cache_key = BlockCacheKey::new(self.file.id(), block_off as u32);
-                return cache
+                cache
                     .try_get_with(cache_key, || {
                         self.read_block_from_file(block_off as u64, length)
                     })
-                    .map_err(|err| err.as_ref().clone());
+                    .map_err(|err| err.as_ref().clone())
             }
             None => self.read_block_from_file(block_off as u64, length),
         }
@@ -926,7 +924,7 @@ impl TxnChunkBuilder {
                 &self.insert_count.to_le_bytes(),
             );
         }
-        let checksum = crc32c::crc32c(&buf);
+        let checksum = crc32c::crc32c(buf);
         buf.put_u32_le(checksum);
     }
 
@@ -1228,7 +1226,6 @@ mod tests {
             user_meta: UserMeta::new(3, 5).to_array().to_vec().into(),
             lock_val_prefix: Default::default(),
             version: 1,
-            shard_ver: 1,
         };
         let id = TxnFileId::new(1, 1, 1);
         let batch_file = TxnFile::new(id, vec![chunk_1, chunk_2], txn_ctx).unwrap();

@@ -277,7 +277,6 @@ impl Engine {
             txn_file_ref.user_meta.clone().into(),
             txn_file_ref.lock_val_prefix.clone().into(),
             txn_file_ref.version,
-            txn_file_ref.shard_ver,
         );
         let mut is_commit = false;
         let mut is_rollback = false;

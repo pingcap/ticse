@@ -125,7 +125,7 @@ impl TxnChunkManagerCore {
             let txn_file_tmp_path = self.local_path.join(format!("{}.tmp", file_name));
             fs::write(&txn_file_tmp_path, file_data.chunk())?;
             let local_file_path = self.local_file_path(txn_chunk_id);
-            fs::rename(&txn_file_tmp_path, &local_file_path)?;
+            fs::rename(&txn_file_tmp_path, local_file_path)?;
         }
         let txn_chunk = self.load_txn_chunk(txn_chunk_id, local_file_path)?;
         *guard = Some(txn_chunk);

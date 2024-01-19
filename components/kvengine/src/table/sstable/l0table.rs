@@ -145,8 +145,7 @@ impl L0TableCore {
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let write_cf_tbl =
-            sstable::SsTable::new(file.clone(), cache.clone(), false, encryption_key.clone())?;
+        let write_cf_tbl = SsTable::new(file.clone(), cache, false, encryption_key)?;
         let version = write_cf_tbl.l0_version.unwrap();
         let footer = L0Footer {
             version,

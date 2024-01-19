@@ -1892,7 +1892,6 @@ mod tests {
                 false,
                 false,
                 false,
-                vec![],
                 Context::default(),
             )
             .into(),
@@ -1922,7 +1921,6 @@ mod tests {
                 vec![Key::from_raw(b"k")],
                 10.into(),
                 20.into(),
-                false,
                 Context::default(),
             )
             .into(),
@@ -1942,6 +1940,7 @@ mod tests {
                         TimeStamp::zero(),
                     ),
                 )],
+                Default::default(),
                 Context::default(),
             )
             .into(),
@@ -2023,7 +2022,7 @@ mod tests {
             latest_feature_gate(),
         );
 
-        let mut lock = Lock::new(&[Key::from_raw(b"b")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2072,7 +2071,7 @@ mod tests {
         block_on(f).unwrap().unwrap();
 
         // Acquire the latch, so that next command(req2) can't require all latches.
-        let mut lock = Lock::new(&[Key::from_raw(b"d")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"d")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2257,7 +2256,7 @@ mod tests {
             latest_feature_gate(),
         );
 
-        let mut lock = Lock::new(&[Key::from_raw(b"b")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 

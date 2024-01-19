@@ -315,9 +315,9 @@ mod tests {
         let latches = Latches::new(256);
 
         let keys_a = vec!["k1", "k3", "k5"];
-        let mut lock_a = Lock::new(0, keys_a.iter());
+        let mut lock_a = Lock::new(0, strs_to_keys(&keys_a).iter());
         let keys_b = vec!["k4", "k5", "k6"];
-        let mut lock_b = Lock::new(0, keys_b.iter());
+        let mut lock_b = Lock::new(0, strs_to_keys(&keys_b).iter());
         let cid_a: u64 = 1;
         let cid_b: u64 = 2;
 
@@ -338,6 +338,14 @@ mod tests {
         assert_eq!(acquired_b, true);
     }
 
+    fn strs_to_keys(strs: &[&str]) -> Vec<Key> {
+        strs.iter().map(|s| Key::from_raw(s.as_bytes())).collect()
+    }
+
+    fn bytes_to_keys(bins: &[&[u8]]) -> Vec<Key> {
+        bins.iter().map(|bin| Key::from_raw(bin)).collect()
+    }
+
     #[test]
     fn test_wakeup_by_multi_cmds() {
         let latches = Latches::new(256);
@@ -345,9 +353,9 @@ mod tests {
         let keys_a = vec!["k1", "k2", "k3"];
         let keys_b = vec!["k4", "k5", "k6"];
         let keys_c = vec!["k3", "k4"];
-        let mut lock_a = Lock::new(0, keys_a.iter());
-        let mut lock_b = Lock::new(0, keys_b.iter());
-        let mut lock_c = Lock::new(0, keys_c.iter());
+        let mut lock_a = Lock::new(0, strs_to_keys(&keys_a).iter());
+        let mut lock_b = Lock::new(0, strs_to_keys(&keys_b).iter());
+        let mut lock_c = Lock::new(0, strs_to_keys(&keys_c).iter());
         let cid_a: u64 = 1;
         let cid_b: u64 = 2;
         let cid_c: u64 = 3;
@@ -389,10 +397,10 @@ mod tests {
         let keys_b = vec!["k6", "k7", "k8"];
         let keys_c = vec!["k3", "k4"];
         let keys_d = vec!["k7", "k10"];
-        let mut lock_a = Lock::new(0, keys_a.iter());
-        let mut lock_b = Lock::new(0, keys_b.iter());
-        let mut lock_c = Lock::new(0, keys_c.iter());
-        let mut lock_d = Lock::new(0, keys_d.iter());
+        let mut lock_a = Lock::new(0, strs_to_keys(&keys_a).iter());
+        let mut lock_b = Lock::new(0, strs_to_keys(&keys_b).iter());
+        let mut lock_c = Lock::new(0, strs_to_keys(&keys_c).iter());
+        let mut lock_d = Lock::new(0, strs_to_keys(&keys_d).iter());
         let cid_a: u64 = 1;
         let cid_b: u64 = 2;
         let cid_c: u64 = 3;
@@ -450,10 +458,10 @@ mod tests {
 
         // Single key.
         let key = b"k1";
-        let mut lock = Lock::new(0, once(key));
+        let mut lock = Lock::new(0, once(&Key::from_raw(key)));
         assert!(latches.acquire(&mut lock, 1));
         assert!(!is_latches_empty(&latches));
-        let mut lock2 = Lock::new(0, once(key));
+        let mut lock2 = Lock::new(0, once(&Key::from_raw(key)));
         let wakeup = latches.release(&lock, 1, Some((2, &lock2)));
         assert!(wakeup.is_empty());
         check_latch_holder(&latches, key, Some(2));
@@ -463,11 +471,11 @@ mod tests {
         assert!(is_latches_empty(&latches));
 
         // Single key with queueing commands.
-        let mut lock = Lock::new(0, once(key));
-        let mut queueing_lock = Lock::new(0, once(key));
+        let mut lock = Lock::new(0, once(&Key::from_raw(key)));
+        let mut queueing_lock = Lock::new(0, once(&Key::from_raw(key)));
         assert!(latches.acquire(&mut lock, 3));
         assert!(!latches.acquire(&mut queueing_lock, 4));
-        let mut lock2 = Lock::new(0, once(key));
+        let mut lock2 = Lock::new(0, once(&Key::from_raw(key)));
         let wakeup = latches.release(&lock, 3, Some((5, &lock2)));
         assert!(wakeup.is_empty());
         check_latch_holder(&latches, key, Some(5));
@@ -480,10 +488,10 @@ mod tests {
         assert!(is_latches_empty(&latches));
 
         // Multi keys, keep all.
-        let keys = vec![b"k1", b"k2", b"k3", b"k4"];
-        let mut lock = Lock::new(0, keys.iter());
+        let keys: Vec<&[u8]> = vec![b"k1", b"k2", b"k3", b"k4"];
+        let mut lock = Lock::new(0, bytes_to_keys(&keys).iter());
         assert!(latches.acquire(&mut lock, 11));
-        let mut lock2 = Lock::new(0, keys.iter());
+        let mut lock2 = Lock::new(0, bytes_to_keys(&keys).iter());
         let wakeup = latches.release(&lock, 11, Some((12, &lock2)));
         assert!(wakeup.is_empty());
         for &key in &keys {
@@ -496,13 +504,16 @@ mod tests {
         assert!(is_latches_empty(&latches));
 
         // Multi keys, keep all, with queueing command.
-        let mut lock = Lock::new(0, keys.iter());
+        let mut lock = Lock::new(0, bytes_to_keys(&keys).iter());
         assert!(latches.acquire(&mut lock, 11));
-        let mut queueing_locks: Vec<_> = keys.iter().map(|k| Lock::new(0, once(k))).collect();
+        let mut queueing_locks: Vec<_> = bytes_to_keys(&keys)
+            .iter()
+            .map(|k| Lock::new(0, once(k)))
+            .collect();
         for (cid, lock) in (12..16).zip(queueing_locks.iter_mut()) {
             assert!(!latches.acquire(lock, cid));
         }
-        let mut lock2 = Lock::new(0, keys.iter());
+        let mut lock2 = Lock::new(0, bytes_to_keys(&keys).iter());
         let wakeup = latches.release(&lock, 11, Some((17, &lock2)));
         assert!(wakeup.is_empty());
         for &key in &keys {
@@ -522,15 +533,15 @@ mod tests {
         assert!(is_latches_empty(&latches));
 
         // 4 keys, keep 2 of them.
-        for (i1, &k1) in keys[0..3].iter().enumerate() {
-            for &k2 in keys[i1 + 1..4].iter() {
-                let mut lock = Lock::new(0, keys.iter());
+        for (i1, k1) in bytes_to_keys(&keys[0..3]).iter().enumerate() {
+            for k2 in bytes_to_keys(&keys[i1 + 1..4]).iter() {
+                let mut lock = Lock::new(0, bytes_to_keys(&keys).iter());
                 assert!(latches.acquire(&mut lock, 21));
-                let mut lock2 = Lock::new(0, vec![k1, k2]);
+                let mut lock2 = Lock::new(0, vec![k1.clone(), k2.clone()].iter());
                 let wakeup = latches.release(&lock, 21, Some((22, &lock2)));
                 assert!(wakeup.is_empty());
-                check_latch_holder(&latches, k1, Some(22));
-                check_latch_holder(&latches, k2, Some(22));
+                check_latch_holder(&latches, &k1.to_raw().unwrap(), Some(22));
+                check_latch_holder(&latches, &k2.to_raw().unwrap(), Some(22));
                 lock2.force_assume_acquired();
                 let wakeup = latches.release(&lock2, 22, None);
                 assert!(wakeup.is_empty());
@@ -539,18 +550,20 @@ mod tests {
         }
 
         // 4 keys keep 2 of them, with queueing commands.
-        for (i1, &k1) in keys[0..3].iter().enumerate() {
-            for (i2, &k2) in keys[i1 + 1..4].iter().enumerate() {
-                let mut lock = Lock::new(0, keys.iter());
+        for (i1, k1) in bytes_to_keys(&keys[0..3]).iter().enumerate() {
+            for (i2, k2) in bytes_to_keys(&keys[i1 + 1..4]).iter().enumerate() {
+                let mut lock = Lock::new(0, bytes_to_keys(&keys).iter());
                 assert!(latches.acquire(&mut lock, 21));
 
-                let mut queueing_locks: Vec<_> =
-                    keys.iter().map(|k| Lock::new(0, once(k))).collect();
+                let mut queueing_locks: Vec<_> = bytes_to_keys(&keys)
+                    .iter()
+                    .map(|k| Lock::new(0, once(k)))
+                    .collect();
                 for (cid, lock) in (22..26).zip(queueing_locks.iter_mut()) {
                     assert!(!latches.acquire(lock, cid));
                 }
 
-                let mut lock2 = Lock::new(0, vec![k1, k2]);
+                let mut lock2 = Lock::new(0, vec![k1.clone(), k2.clone()].iter());
                 let mut wakeup = latches.release(&lock, 21, Some((27, &lock2)));
                 assert_eq!(wakeup.len(), 2);
 
@@ -563,8 +576,8 @@ mod tests {
                 wakeup.sort_unstable();
                 assert_eq!(wakeup, expected_wakeup_cids);
 
-                check_latch_holder(&latches, k1, Some(27));
-                check_latch_holder(&latches, k2, Some(27));
+                check_latch_holder(&latches, k1.to_raw().unwrap().as_slice(), Some(27));
+                check_latch_holder(&latches, k2.to_raw().unwrap().as_slice(), Some(27));
 
                 lock2.force_assume_acquired();
                 let mut wakeup = latches.release(&lock2, 27, None);
