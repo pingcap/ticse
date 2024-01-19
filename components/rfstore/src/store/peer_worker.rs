@@ -318,6 +318,7 @@ impl RaftWorker {
         if peer_fsm.stopped {
             return;
         }
+        let msg_len = inbox.msgs.len();
         let peer_id = peer_fsm.peer.peer_id();
         let inner_start_time = tikv_util::time::Instant::now();
         tikv_util::set_current_region(peer_fsm.region_id());
@@ -327,7 +328,7 @@ impl RaftWorker {
         let inner_elapsed = inner_start_time.saturating_elapsed();
         let (duration, count) = statistics.entry(peer_id).or_insert((0, 0));
         *duration += inner_elapsed.as_millis() as u64;
-        *count += 1;
+        *count += msg_len as u64;
     }
 
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &PeerFsm) {
