@@ -601,14 +601,11 @@ impl TidbControl {
     pub async fn health(&self) -> Result<()> {
         let resp = self.client.get::<TidbHealth>(TIDB_HEALTH_PATH).await;
         match resp {
-            Ok(Some(health)) if health.status == "up" => {
+            Ok(health) if health.status == "up" => {
                 info!("tidb-ctl: health: {:?}", health);
                 Ok(())
             }
-            Ok(Some(health)) => Err(box_err!("tidb-ctl: unhealthy: {:?}", health)),
-            Ok(None) => {
-                panic!("tidb-ctl: health: 404 not found, path must be wrong");
-            }
+            Ok(health) => Err(box_err!("tidb-ctl: unhealthy: {:?}", health)),
             Err(e) => Err(box_err!("tidb-ctl: check healthy failed: {:?}", e)),
         }
     }

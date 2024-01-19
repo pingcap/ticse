@@ -14,7 +14,7 @@ use std::{
 
 use bstr::ByteSlice;
 use bytes::Bytes;
-use http::{Method, Request, StatusCode};
+use http::{Method, Request};
 use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
 use rustls::server::AllowAnyAuthenticatedClient;
@@ -178,25 +178,12 @@ impl RestfulClient {
         })
     }
 
-    fn get_endpoint_index(&self) -> usize {
-        self.endpoint_index
-            .as_ref()
-            .map_or(0, (|idx| idx.load(Ordering::Relaxed)))
-    }
-
-    fn set_endpoint_index(&self, ep_idx: usize) {
-        if let Some(idx) = self.endpoint_index.as_ref() {
-            idx.store(ep_idx, Ordering::Relaxed);
-        }
-    }
-
-    // Return Ok(None) if get response with 404 status code.
     pub async fn request(
         &self,
         path: impl AsRef<str>,
         method: Method,
         body_data: Option<Vec<u8>>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Bytes> {
         let path = path.as_ref();
         let client = self.security_mgr.http_client(hyper::Client::builder())?;
         let mut err = None;
@@ -226,10 +213,7 @@ impl RestfulClient {
                         if current_ep_idx != last_ep_idx {
                             self.set_endpoint_index(current_ep_idx);
                         }
-                        return Ok(Some(body));
-                    } else if status == StatusCode::NOT_FOUND {
-                        debug!("{}: not found", tag);
-                        return Ok(None);
+                        return Ok(body);
                     } else {
                         err = Some(box_err!(
                             "{tag}: return error: {status}: {}",
@@ -242,23 +226,22 @@ impl RestfulClient {
         Err(err.expect("there must be error"))
     }
 
-    pub async fn get<T>(&self, path: impl AsRef<str>) -> Result<Option<T>>
+    pub async fn get<T>(&self, path: impl AsRef<str>) -> Result<T>
     where
         T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
     {
         let path = path.as_ref();
         match self.request(path, Method::GET, None).await {
-            Ok(Some(resp)) => {
+            Ok(resp) => {
                 let t: T = serde_json::from_slice(&resp)?;
                 debug!("{}: get", self.tag; "path" => path, "resp" => ?t);
-                Ok(Some(t))
+                Ok(t)
             }
-            Ok(None) => Ok(None),
             Err(err) => Err(err),
         }
     }
 
-    pub async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Option<Resp>>
+    pub async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Resp>
     where
         Req: serde::ser::Serialize,
         Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
@@ -266,24 +249,22 @@ impl RestfulClient {
         let path = path.as_ref();
         let body_data = serde_json::to_vec(data)?;
         match self.request(path, Method::POST, Some(body_data)).await {
-            Ok(Some(resp)) => {
+            Ok(resp) => {
                 let t: Resp = serde_json::from_slice(&resp)?;
                 debug!("{}: post", self.tag; "path" => path, "resp" => ?t);
-                Ok(Some(t))
+                Ok(t)
             }
-            Ok(None) => Ok(None),
             Err(err) => Err(err),
         }
     }
 
-    pub async fn delete(&self, path: impl AsRef<str>) -> Result<Option<Bytes>> {
+    pub async fn delete(&self, path: impl AsRef<str>) -> Result<Bytes> {
         let path = path.as_ref();
         match self.request(path, Method::DELETE, None).await {
-            Ok(Some(resp)) => {
+            Ok(resp) => {
                 debug!("{}: delete", self.tag; "path" => path, "resp" => resp.to_str_lossy().as_ref());
-                Ok(Some(resp))
+                Ok(resp)
             }
-            Ok(None) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -298,6 +279,18 @@ impl RestfulClient {
             }
         });
         endpoints
+    }
+
+    fn get_endpoint_index(&self) -> usize {
+        self.endpoint_index
+            .as_ref()
+            .map_or(0, |idx| idx.load(Ordering::Relaxed))
+    }
+
+    fn set_endpoint_index(&self, ep_idx: usize) {
+        if let Some(idx) = self.endpoint_index.as_ref() {
+            idx.store(ep_idx, Ordering::Relaxed);
+        }
     }
 }
 

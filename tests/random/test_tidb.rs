@@ -44,7 +44,8 @@ const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
-const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
+// TODO: reduce to 30s after https://github.com/tidbcloud/tidb-cse/issues/826 is addressed.
+const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 
 const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
