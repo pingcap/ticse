@@ -344,6 +344,10 @@ impl Callback {
                         "resp" => ?resp_clone,
                     );
                 }
+                if write_end > tikv_util::time::Duration::from_millis(30) {
+                    let bt = backtrace::Backtrace::new();
+                    tikv_util::info!("backtrace: {:?}", bt);
+                }
             }
         }
     }
