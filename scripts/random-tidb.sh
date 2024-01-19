@@ -6,7 +6,6 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --keep-tmp-on-error)
             KEEP_TMP_ON_ERROR=1
-            shift
             ;;
         *)
             echo "Usage: $0 [--keep-tmp-on-error]"
@@ -34,7 +33,7 @@ do
         echo -n "$i "
         grep 'TEST SUCCEED' random_logs/random_tidb_"$i".log;
         rm random_logs/random_tidb_"$i".log
-        # rm -rf "$TMPDIR" || true
+        rm -rf "$TMPDIR" || true
     else
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
             rm -rf "$TMPDIR" || true
