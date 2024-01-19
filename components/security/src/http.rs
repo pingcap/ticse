@@ -146,7 +146,7 @@ pub struct RestfulClient {
     tag: String,
     security_mgr: Arc<SecurityManager>,
     endpoints: Vec<String>,
-    endpoint_index: Option<AtomicUsize>,
+    last_endpoint_idx: Option<AtomicUsize>,
 }
 
 impl Clone for RestfulClient {
@@ -155,8 +155,8 @@ impl Clone for RestfulClient {
             tag: self.tag.clone(),
             security_mgr: self.security_mgr.clone(),
             endpoints: self.endpoints.clone(),
-            endpoint_index: self
-                .endpoint_index
+            last_endpoint_idx: self
+                .last_endpoint_idx
                 .as_ref()
                 .map(|idx| AtomicUsize::new(idx.load(Ordering::Relaxed))),
         }
@@ -169,12 +169,12 @@ impl RestfulClient {
         endpoints: Vec<String>,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Self> {
-        let endpoint_index = (endpoints.len() > 1).then(|| AtomicUsize::new(0));
+        let endpoint_idx = (endpoints.len() > 1).then(|| AtomicUsize::new(0));
         Ok(Self {
             tag: tag.as_ref().to_owned(),
             endpoints: Self::trim_schema(endpoints),
             security_mgr,
-            endpoint_index,
+            last_endpoint_idx: endpoint_idx,
         })
     }
 
@@ -187,7 +187,7 @@ impl RestfulClient {
         let path = path.as_ref();
         let client = self.security_mgr.http_client(hyper::Client::builder())?;
         let mut err = None;
-        let last_ep_idx = self.get_endpoint_index();
+        let last_ep_idx = self.last_endpoint_idx();
         for idx in 0..self.endpoints.len() {
             let current_ep_idx = (last_ep_idx + idx) % self.endpoints.len();
             let endpoint = &self.endpoints[current_ep_idx];
@@ -211,7 +211,7 @@ impl RestfulClient {
                     if status.is_success() {
                         debug!("{}: success: {}", tag, body.to_str_lossy());
                         if current_ep_idx != last_ep_idx {
-                            self.set_endpoint_index(current_ep_idx);
+                            self.set_last_endpoint_idx(current_ep_idx);
                         }
                         return Ok(body);
                     } else {
@@ -281,14 +281,14 @@ impl RestfulClient {
         endpoints
     }
 
-    fn get_endpoint_index(&self) -> usize {
-        self.endpoint_index
+    fn last_endpoint_idx(&self) -> usize {
+        self.last_endpoint_idx
             .as_ref()
             .map_or(0, |idx| idx.load(Ordering::Relaxed))
     }
 
-    fn set_endpoint_index(&self, ep_idx: usize) {
-        if let Some(idx) = self.endpoint_index.as_ref() {
+    fn set_last_endpoint_idx(&self, ep_idx: usize) {
+        if let Some(idx) = self.last_endpoint_idx.as_ref() {
             idx.store(ep_idx, Ordering::Relaxed);
         }
     }

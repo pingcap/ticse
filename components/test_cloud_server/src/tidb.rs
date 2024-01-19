@@ -24,10 +24,6 @@ use tikv_util::{box_err, info};
 
 use crate::try_wait_result_async;
 
-const LOG_LEVEL: &str = "debug";
-// const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10); // in
-// seconds
-
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 pub enum PdServerMode {
@@ -331,7 +327,7 @@ impl TidbServers {
         }
     }
 
-    pub fn start(&self, idx: u16, pd_endpoints: &[String]) {
+    pub fn start(&self, idx: u16, pd_endpoints: &[String], log_level: &str) {
         let pd_endpoints = pd_endpoints.join(",");
         let log_file = self.data_path.join(format!("tidb-{idx}.log"));
         let slow_log_file = self.data_path.join(format!("tidb-slow-{idx}.log"));
@@ -339,13 +335,12 @@ impl TidbServers {
         let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
         let config = TidbConfig {
             keyspace_name: keyspace_name_by_idx(idx),
-            // tikv_client: TidbTikvClientConfig::default(),
         };
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
         let mut cmd = Command::new(&self.bin_path);
-        cmd.arg(format!("-L={}", LOG_LEVEL))
+        cmd.arg(format!("-L={}", log_level))
             .arg("--store=tikv")
             .arg("--host=127.0.0.1")
             .arg("--status-host=127.0.0.1")
@@ -498,11 +493,11 @@ impl TidbClusterCore {
         self.pd.must_healthy(timeout).await;
     }
 
-    pub async fn start_tidb(&self, count: u16, timeout: Duration) {
+    pub async fn start_tidb(&self, count: u16, timeout: Duration, log_level: &str) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
-            self.tidb.start(idx, &pd_endpoints);
+            self.tidb.start(idx, &pd_endpoints, log_level);
         }
         self.tidb.must_all_healthy(timeout).await;
     }
@@ -555,24 +550,7 @@ struct PdKeyspaceConfig {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
-    // tikv_client: TidbTikvClientConfig,
 }
-
-// #[derive(Serialize)]
-// #[serde(rename_all = "kebab-case")]
-// struct TidbTikvClientConfig {
-//     grpc_keepalive_timeout: u32, // in seconds
-//     max_batch_size: usize,
-// }
-
-// impl Default for TidbTikvClientConfig {
-//     fn default() -> Self {
-//         Self {
-//             grpc_keepalive_timeout: 3,
-//             max_batch_size: 128,
-//         }
-//     }
-// }
 
 const TIDB_HEALTH_PATH: &str = "health";
 
