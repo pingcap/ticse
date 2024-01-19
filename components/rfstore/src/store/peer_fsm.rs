@@ -1506,7 +1506,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let elapsed = start.saturating_elapsed();
                     if elapsed > tikv_util::time::Duration::from_millis(10) {
                         warn!(
-                            "propose_change_set takes too long: {:?}, tag: {}",
+                            "propose_change_set cb takes too long: {:?}, tag: {}",
                             elapsed, tag
                         );
                     }

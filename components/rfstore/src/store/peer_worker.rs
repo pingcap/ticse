@@ -3,7 +3,6 @@
 use std::{
     cmp::min,
     collections::{hash_map::Entry, HashMap},
-    hash::Hash,
     mem,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -143,11 +142,11 @@ impl RaftWorker {
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
-            let elaspsed_point_4 = loop_start.saturating_elapsed();
-            if elaspsed_point_4 > Duration::from_millis(50) {
+            let elapsed_point_4 = loop_start.saturating_elapsed();
+            if elapsed_point_4 > Duration::from_millis(50) {
                 info!(
-                    "raft worker batch loop takes elaspsed_point_4 {:?}",
-                    elaspsed_point_4
+                    "raft worker batch loop takes elapsed_point_4 {:?}",
+                    elapsed_point_4
                 );
             }
             self.persist_state();
@@ -310,7 +309,7 @@ impl RaftWorker {
         }
     }
 
-    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut HashMap<u64, u64>) {
+    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut HashMap<u64, (u64, u64)>) {
         if inbox.msgs.is_empty() {
             return;
         }
@@ -325,8 +324,9 @@ impl RaftWorker {
         peer_fsm.peer.handle_raft_ready(&mut self.ctx, None);
         self.maybe_send_apply(&inbox.peer.applier, &peer_fsm);
         let inner_elapsed = inner_start_time.saturating_elapsed();
-        let entry = statistics.entry(peer_id).or_insert(0);
-        *entry += inner_elapsed.as_millis() as u64;
+        let (duration, count) = statistics.entry(peer_id).or_insert((0, 0));
+        *duration += inner_elapsed.as_millis() as u64;
+        *count += 1;
     }
 
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &PeerFsm) {
