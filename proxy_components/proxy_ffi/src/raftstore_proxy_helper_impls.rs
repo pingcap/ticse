@@ -13,7 +13,6 @@ use std::{
 use cloud_encryption::MasterKey;
 use encryption::DataKeyManager;
 use kvproto::kvrpcpb;
-use pd_client::RpcClient;
 use protobuf::Message;
 
 use super::{
@@ -23,9 +22,9 @@ use super::{
     engine_store_helper_impls::*,
     interfaces_ffi,
     interfaces_ffi::{
-        BaseBuffView, ConfigJsonType, CppStrVecView, KVGetStatus, RaftProxyStatus,
-        RaftStoreProxyFFIHelper, RaftStoreProxyPtr, RaftstoreVer, RawCppPtr, RawCppStringPtr,
-        RawRustPtr, RawVoidPtr, RustStrWithView, RustStrWithViewVec, SSTReaderInterfaces,
+        BaseBuffView, CloudStorageEngineInterfaces, ConfigJsonType, CppStrVecView, KVGetStatus,
+        RaftProxyStatus, RaftStoreProxyFFIHelper, RaftStoreProxyPtr, RaftstoreVer, RawCppPtr,
+        RawCppStringPtr, RawRustPtr, RawVoidPtr, RustStrWithView, SSTReaderInterfaces,
     },
     read_index_helper,
     sst_reader_impls::*,
@@ -48,7 +47,7 @@ pub trait RaftStoreProxyFFI: Sync {
     fn set_status(&mut self, s: RaftProxyStatus);
     fn maybe_key_manager(&self) -> &Option<Arc<DataKeyManager>>;
     fn maybe_read_index_client(&self) -> &Option<Box<dyn read_index_helper::ReadIndex>>;
-    fn maybe_pd_client(&self) -> &Option<Arc<RpcClient>>;
+    fn get_keyspace_encryption(&self, keyspace_id: u32) -> bool;
     fn maybe_master_key(&self) -> &Option<MasterKey>;
     // Only for test.
     fn set_read_index_client(&mut self, _: Option<Box<dyn read_index_helper::ReadIndex>>);
@@ -71,8 +70,6 @@ impl RaftStoreProxyFFIHelper {
             fn_handle_delete_file: Some(ffi_handle_delete_file),
             fn_handle_link_file: Some(ffi_handle_link_file),
             fn_handle_batch_read_index: Some(ffi_batch_read_index),
-            fn_get_keyspace_encryption: Some(ffi_get_keyspace_encryption),
-            fn_get_master_key: Some(ffi_get_master_key),
             sst_reader_interfaces: SSTReaderInterfaces {
                 fn_get_sst_reader: Some(ffi_make_sst_reader),
                 fn_remained: Some(ffi_sst_reader_remained),
@@ -84,6 +81,10 @@ impl RaftStoreProxyFFIHelper {
                 fn_seek: Some(ffi_sst_reader_seek),
                 fn_approx_size: Some(ffi_approx_size),
                 fn_get_split_keys: Some(ffi_get_split_keys),
+            },
+            cloud_storage_engine_interfaces: CloudStorageEngineInterfaces {
+                fn_get_keyspace_encryption: Some(ffi_get_keyspace_encryption),
+                fn_get_master_key: Some(ffi_get_master_key),
             },
             fn_server_info: None,
             fn_make_read_index_task: Some(ffi_make_read_index_task),

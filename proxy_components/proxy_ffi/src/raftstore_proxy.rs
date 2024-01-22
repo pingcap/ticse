@@ -2,12 +2,13 @@
 #![allow(clippy::type_complexity)]
 use std::sync::{
     atomic::{AtomicU8, Ordering},
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
 };
 
 use cloud_encryption::MasterKey;
 use encryption::DataKeyManager;
-use pd_client::RpcClient;
+use pd_client::{PdClient, RpcClient};
+use tikv_util::lru::LruCache;
 
 use super::{
     interfaces_ffi::{ConstRawVoidPtr, RaftProxyStatus, RaftStoreProxyPtr},
@@ -26,6 +27,7 @@ pub struct RaftStoreProxy {
     pub master_key: Option<MasterKey>,
     proxy_config_str: String,
     pub pd_client: Option<Arc<RpcClient>>,
+    keyspace_encryption_cache: Arc<Mutex<LruCache<u32, bool>>>,
 }
 
 impl RaftStoreProxy {
@@ -48,6 +50,7 @@ impl RaftStoreProxy {
             master_key,
             proxy_config_str,
             pd_client,
+            keyspace_encryption_cache: Arc::new(Mutex::new(LruCache::with_capacity(128 * 1024))),
         }
     }
 }
@@ -109,8 +112,19 @@ impl RaftStoreProxyFFI for RaftStoreProxy {
         &self.key_manager
     }
 
-    fn maybe_pd_client(&self) -> &Option<Arc<RpcClient>> {
-        &self.pd_client
+    fn get_keyspace_encryption(&self, keyspace_id: u32) -> bool {
+        let mut cache = self.keyspace_encryption_cache.lock().unwrap();
+        if let Some(v) = cache.get(&keyspace_id) {
+            return *v;
+        }
+        let v = self
+            .pd_client
+            .as_ref()
+            .unwrap()
+            .get_keyspace_encryption(keyspace_id)
+            .map_or(false, |x| x.enabled);
+        cache.insert(keyspace_id, v);
+        v
     }
 
     fn maybe_master_key(&self) -> &Option<MasterKey> {
