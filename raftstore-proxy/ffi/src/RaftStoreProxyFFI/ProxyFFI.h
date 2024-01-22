@@ -79,10 +79,10 @@ enum class RaftProxyStatus : uint8_t {
 enum class EngineStoreServerStatus : uint8_t {
   Idle = 0,
   Running,
-  Stopping, // let raft-proxy stop all services, but encryption module is still
-            // working.
-  Terminated, // after all services stopped in engine-store, let raft-proxy
-              // shutdown.
+  Stopping,  // let raft-proxy stop all services, but encryption module is still
+             // working.
+  Terminated,  // after all services stopped in engine-store, let raft-proxy
+               // shutdown.
 };
 
 enum class RaftstoreVer : uint8_t {
@@ -256,7 +256,7 @@ struct RaftStoreProxyFFIHelper {
   void (*fn_handle_batch_read_index)(
       RaftStoreProxyPtr, CppStrVecView, RawVoidPtr, uint64_t,
       void (*fn_insert_batch_read_index_resp)(RawVoidPtr, BaseBuffView,
-                                              uint64_t)); // To remove
+                                              uint64_t));  // To remove
   SSTReaderInterfaces sst_reader_interfaces;
   CloudStorageEngineInterfaces cloud_storage_engine_interfaces;
 
@@ -301,9 +301,9 @@ struct PageStorageInterfaces {
 };
 
 struct EngineStoreServerHelper {
-  uint32_t magic_number; // use a very special number to check whether this
-                         // struct is legal
-  uint64_t version;      // version of function interface
+  uint32_t magic_number;  // use a very special number to check whether this
+                          // struct is legal
+  uint64_t version;       // version of function interface
   //
 
   EngineStoreServerWrap *inner;
@@ -367,4 +367,4 @@ uint32_t ffi_get_server_info_from_proxy(intptr_t, DB::BaseBuffView,
 }
 #endif
 
-} // namespace DB
+}  // namespace DB

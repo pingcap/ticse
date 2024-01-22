@@ -11,14 +11,13 @@ pub mod root {
             _unused: [u8; 0],
         }
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
-        pub use raftstore::coprocessor::ColumnFamilyType;
-        // #[repr(u8)]
-        // #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-        // pub enum ColumnFamilyType {
-        //     Lock = 0,
-        //     Write = 1,
-        //     Default = 2,
-        // }
+        #[repr(u8)]
+        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        pub enum ColumnFamilyType {
+            Lock = 0,
+            Write = 1,
+            Default = 2,
+        }
         #[repr(u8)]
         #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
@@ -402,6 +401,14 @@ pub mod root {
                     arg3: root::DB::BaseBuffView,
                 ) -> root::DB::FileEncryptionInfoRaw,
             >,
+            pub fn_get_keyspace_encryption: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::RaftStoreProxyPtr, arg2: u32) -> bool,
+            >,
+            pub fn_get_master_key: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::RaftStoreProxyPtr,
+                ) -> root::DB::RawCppStringPtr,
+            >,
             pub fn_handle_batch_read_index: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::RaftStoreProxyPtr,
@@ -716,7 +723,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 15310536129252306072;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 17905267233704993950;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
