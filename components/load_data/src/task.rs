@@ -13,6 +13,7 @@ use std::{
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
+use chrono::Utc;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use http::Request;
@@ -46,6 +47,7 @@ use crate::{
     },
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
+    metrics::{LOAD_DATA_ADD_CHUNK, LOAD_DATA_TASK_STATE},
 };
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
@@ -208,6 +210,7 @@ pub struct LoadTaskScheduler {
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
+
         let mut states = self.states.lock().unwrap();
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
@@ -216,6 +219,12 @@ impl LoadTaskScheduler {
             .unwrap();
         states.canceled = true;
         states.error = err;
+
+        let now = Utc::now();
+        let millis = now.timestamp_millis();
+        LOAD_DATA_TASK_STATE
+            .with_label_values(&[&check_point_store_guard.check_point_ctx.task_id, "cancel"])
+            .set(millis as f64);
     }
 
     pub fn check_task_thread_finished(&self) {
@@ -537,6 +546,10 @@ impl LoadTaskWorker {
             chunk_data.len(),
             writer_id
         );
+        LOAD_DATA_ADD_CHUNK
+            .with_label_values(&[&self.task_ctx.task_id])
+            .inc();
+
         let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
         let flushed_chunk_id = self.scheduler.get_flushed_chunk(&writer_id);
         let mut put_chunk_res = PutChunkResult {
