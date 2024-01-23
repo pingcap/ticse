@@ -61,9 +61,8 @@ pub trait VectorFloat32Decoder: NumberDecoder {
         let n = self.read_u32_le()? as usize;
         let data_size = n * 4;
         let data = self.read_bytes(data_size)?;
-        let data_in_f32 = unsafe {
-            std::slice::from_raw_parts(data.as_ptr() as *const OrderedFloat<f32>, n)
-        };
+        let data_in_f32 =
+            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const OrderedFloat<f32>, n) };
         Ok(VectorFloat32Ref::new(data_in_f32))
     }
 
@@ -146,5 +145,67 @@ impl std::fmt::Debug for VectorFloat32Ref<'_> {
 impl ToString for VectorFloat32Ref<'_> {
     fn to_string(&self) -> String {
         format!("{}", self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_to_string() {
+        let v = VectorFloat32::new(vec![OrderedFloat(1.0), OrderedFloat(2.0)]);
+        assert_eq!("[1,2]", v.to_string());
+
+        let v = VectorFloat32::new(vec![OrderedFloat(1.1), OrderedFloat(2.2)]);
+        assert_eq!("[1.1,2.2]", v.to_string());
+
+        let v = VectorFloat32::new(vec![]);
+        assert_eq!("[]", v.to_string());
+    }
+
+    #[test]
+    fn test_encode() {
+        let v = VectorFloat32::new(vec![OrderedFloat(1.1), OrderedFloat(2.2)]);
+        let mut encoded = Vec::new();
+        encoded.write_vector_float32(v.as_ref()).unwrap();
+        assert_eq!(
+            encoded,
+            vec![
+                0x02, 0x00, 0x00, 0x00, // Length = 0x02
+                0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
+                0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
+            ]
+        );
+        assert_eq!(v.as_ref().encoded_len(), 12);
+    }
+
+    #[test]
+    fn test_decode() {
+        let buf: Vec<u8> = vec![
+            0x02, 0x00, 0x00, 0x00, // Length = 0x02
+            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
+            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
+            0xff, // Remaining dummy data
+        ];
+
+        let mut buf_slice = &buf[..];
+        let v = buf_slice.read_vector_float32_ref().unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v.to_string(), "[1.1,2.2]");
+        assert_eq!(buf_slice.len(), 1);
+        assert_eq!(buf_slice, &[0xff]);
+
+        buf_slice.read_vector_float32_ref().unwrap_err();
+        assert_eq!(buf_slice.len(), 1);
+        assert_eq!(buf_slice, &[0xff]);
+
+        buf_slice = &[];
+        let v = buf_slice.read_vector_float32_ref().unwrap();
+        assert_eq!(v.len(), 0);
+        assert_eq!(v.to_string(), "[]");
+        let mut encode_buf = Vec::new();
+        encode_buf.write_vector_float32(v).unwrap();
+        assert_eq!(encode_buf, vec![0x00, 0x00, 0x00, 0x00]);
     }
 }
