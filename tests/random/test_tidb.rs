@@ -569,7 +569,7 @@ fn spawn_restart_tso_svc(
                 let interval_secs = restart_interval.as_secs();
                 let stop_dur =
                     Duration::from_secs(rng.gen_range(interval_secs / 2..interval_secs * 3 / 2));
-                let loop_interval = Duration::from_secs(rng.gen_range(0..interval_secs/2));
+                let loop_interval = Duration::from_secs(rng.gen_range(0..interval_secs / 2));
                 (tso_svc_idx, stop_dur, loop_interval)
             };
             let (tso_svc_idx, stop_dur, loop_interval) = random();
