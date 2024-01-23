@@ -47,7 +47,10 @@ use crate::{
     },
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
-    metrics::{LOAD_DATA_ADD_CHUNK, LOAD_DATA_TASK_STATE},
+    metrics::{
+        LOAD_DATA_BUILD_SST_DURATION_HISTOGRAM, LOAD_DATA_HANDLE_ADD_CHUNK_HISTOGRAM,
+        LOAD_DATA_TASK_STATE,
+    },
 };
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
@@ -418,6 +421,7 @@ impl LoadTaskWorker {
                     chunk_data,
                     cb,
                 } => {
+                    let start_time = std::time::Instant::now();
                     let res = self.handle_add_chunk(writer_id, chunk_id, chunk_data, cb);
                     if res.is_err() || !self.reader_errs.is_empty() {
                         let err_msg = if let Err(e) = res {
@@ -446,6 +450,10 @@ impl LoadTaskWorker {
                             }
                         }
                     }
+                    let elapsed = start_time.elapsed();
+                    LOAD_DATA_HANDLE_ADD_CHUNK_HISTOGRAM
+                        .with_label_values(&[&self.task_ctx.task_id])
+                        .observe(elapsed.as_secs_f64());
                 }
                 LoadTaskMsg::Build { compression_type } => {
                     if self.scheduler.is_canceled() {
@@ -546,9 +554,6 @@ impl LoadTaskWorker {
             chunk_data.len(),
             writer_id
         );
-        LOAD_DATA_ADD_CHUNK
-            .with_label_values(&[&self.task_ctx.task_id])
-            .inc();
 
         let handled_chunk_id = self.scheduler.get_handled_chunk(&writer_id);
         let flushed_chunk_id = self.scheduler.get_flushed_chunk(&writer_id);
@@ -997,6 +1002,7 @@ impl LoadTaskWorker {
         sender: Sender<Result<SstMeta>>,
         compression_type: u8,
     ) {
+        let start_time = std::time::Instant::now();
         let ctx = self.ctx.clone();
         let block_size = self.config.block_size;
         let task_id = self.task_ctx.task_id.clone();
@@ -1045,6 +1051,12 @@ impl LoadTaskWorker {
                 .await
                 .map(|_| sst_meta.clone())
                 .map_err(|e| Error::from(e));
+
+            let elapsed = start_time.elapsed();
+            LOAD_DATA_BUILD_SST_DURATION_HISTOGRAM
+                .with_label_values(&[&task_id])
+                .observe(elapsed.as_secs_f64());
+
             sender.send(res).unwrap();
             debug!(
                 "{} finish dfs create sst file {:?}",
