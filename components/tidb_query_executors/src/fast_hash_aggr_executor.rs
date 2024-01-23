@@ -96,7 +96,8 @@ impl BatchFastHashAggregationExecutor<Box<dyn BatchExecutor<StorageStats = ()>>>
             | EvalType::Bytes
             | EvalType::Duration
             | EvalType::Decimal
-            | EvalType::DateTime => {}
+            | EvalType::DateTime
+            | EvalType::VectorFloat32 => {}
             _ => return Err(other_err!("Eval type {} is not supported", eval_type)),
         }
 

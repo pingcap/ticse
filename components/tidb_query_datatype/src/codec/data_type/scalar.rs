@@ -308,7 +308,17 @@ impl<'a> ScalarValueRef<'a> {
                 }
                 Ok(())
             }
-            ScalarValueRef::VectorFloat32(_) => unimplemented!(),
+            ScalarValueRef::VectorFloat32(val) => {
+                match val {
+                    None => {
+                        output.write_evaluable_datum_null()?;
+                    }
+                    Some(val) => {
+                        output.write_evaluable_datum_vector_float32(*val)?;
+                    }
+                }
+                Ok(())
+            },
             // TODO: we should implement enum/set encode
             ScalarValueRef::Enum(_) => unimplemented!(),
             ScalarValueRef::Set(_) => unimplemented!(),
