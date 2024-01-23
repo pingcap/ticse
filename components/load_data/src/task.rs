@@ -454,7 +454,7 @@ impl LoadTaskWorker {
                     let elapsed = start_time.elapsed();
                     LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS
                         .with_label_values(&[&self.task_ctx.task_id])
-                        .set(elapsed.as_millis() as f64);
+                        .inc_by(elapsed.as_millis() as u64);
                     LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER
                         .with_label_values(&[&self.task_ctx.task_id])
                         .inc();
@@ -1059,7 +1059,7 @@ impl LoadTaskWorker {
             let elapsed = start_time.elapsed();
             LOAD_DATA_BUILD_SST_TIME_MILLIS
                 .with_label_values(&[&task_id])
-                .set(elapsed.as_millis() as f64);
+                .inc_by(elapsed.as_millis() as u64);
             LOAD_DATA_BUILD_SST_COUNTER
                 .with_label_values(&[&task_id])
                 .inc();
