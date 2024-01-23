@@ -60,11 +60,11 @@ impl Inboxes {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct InboxPeerStatistic {
-    pub(crate) _peer_id: u64,
+#[derive(Debug, Default, Copy, Clone)]
+pub(crate) struct InboxPeerStat {
+    pub(crate) peer_id: u64,
     pub(crate) elapsed: Duration,
-    pub(crate) _msg_cnt: usize,
+    pub(crate) msg_cnt: usize,
 }
 
 pub(crate) struct RaftWorker {
@@ -81,6 +81,7 @@ pub(crate) struct RaftWorker {
 
 const MAX_BATCH_COUNT: usize = 1024;
 const MAX_BATCH_SIZE: usize = 1024 * 1024;
+const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 
 impl RaftWorker {
     pub(crate) fn new(
@@ -116,8 +117,8 @@ impl RaftWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        let mut inboxes = Inboxes::new();
-        let mut inbox_peer_statistics = Vec::new();
+        let mut inboxes: Inboxes = Inboxes::new();
+        let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         let store_id = self.ctx.store_id();
         loop {
             self.handle_store_msg();
@@ -131,18 +132,17 @@ impl RaftWorker {
                 Err(_) => return,
             };
             inboxes.inboxes.iter_mut().for_each(|(_, inbox)| {
-                self.process_inbox(inbox, &mut inbox_peer_statistics);
+                self.process_inbox(inbox, &mut inbox_peer_stats);
             });
             let process_inbox_elapsed = loop_start.saturating_elapsed();
             if process_inbox_elapsed > Duration::from_millis(50) {
-                inbox_peer_statistics.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
-                let top_5 = inbox_peer_statistics.iter().take(5).collect::<Vec<_>>();
+                inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
                 warn!(
-                    "store_id: {} raft worker batch loop takes too long, process_inbox_elapsed: {:?}, top_5 peers: {:?}",
-                    store_id, process_inbox_elapsed, top_5
+                    "store_id: {} raft worker batch loop takes too long, process_inbox_elapsed: {:?}, top_{} peers: {:?}",
+                    store_id, process_inbox_elapsed, PEER_INBOX_STATISTIC_COUNT, inbox_peer_stats
                 );
             }
-            inbox_peer_statistics.clear();
+            inbox_peer_stats.fill(InboxPeerStat::default());
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
@@ -285,7 +285,7 @@ impl RaftWorker {
         }
     }
 
-    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut Vec<InboxPeerStatistic>) {
+    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut Vec<InboxPeerStat>) {
         if inbox.msgs.is_empty() {
             return;
         }
@@ -300,12 +300,21 @@ impl RaftWorker {
         PeerMsgHandler::new(&mut peer_fsm, &mut self.ctx).handle_msgs(&mut inbox.msgs);
         peer_fsm.peer.handle_raft_ready(&mut self.ctx, None);
         self.maybe_send_apply(&inbox.peer.applier, &peer_fsm);
+
+        // Filter out the elapsed time longer than recorded and replace the minimum one
+        // if any.
         let elapsed = start.saturating_elapsed();
-        statistics.push(InboxPeerStatistic {
-            _peer_id: peer_id,
-            elapsed,
-            _msg_cnt: msg_len,
-        });
+        if let Some(min_index) = statistics
+            .iter()
+            .enumerate()
+            .filter(|(_, &stat)| stat.elapsed < elapsed)
+            .min_by_key(|&(_, &val)| val.elapsed)
+            .map(|(i, _)| i)
+        {
+            statistics[min_index].peer_id = peer_id;
+            statistics[min_index].elapsed = elapsed;
+            statistics[min_index].msg_cnt = msg_len;
+        }
     }
 
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &PeerFsm) {
