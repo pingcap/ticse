@@ -48,11 +48,11 @@ use crate::{
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
-        LOAD_DATA_BUILD_SST_DURATION_HISTOGRAM, LOAD_DATA_HANDLE_ADD_CHUNK_HISTOGRAM,
+        LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
+        LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS,
         LOAD_DATA_TASK_STATE,
     },
 };
-use crate::metrics::LOAD_DATA_BUILD_SST_COUNTER;
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -452,9 +452,12 @@ impl LoadTaskWorker {
                         }
                     }
                     let elapsed = start_time.elapsed();
-                    LOAD_DATA_HANDLE_ADD_CHUNK_HISTOGRAM
+                    LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS
                         .with_label_values(&[&self.task_ctx.task_id])
-                        .observe(elapsed.as_secs_f64());
+                        .set(elapsed.as_millis() as f64);
+                    LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER
+                        .with_label_values(&[&self.task_ctx.task_id])
+                        .inc();
                 }
                 LoadTaskMsg::Build { compression_type } => {
                     if self.scheduler.is_canceled() {
@@ -1054,10 +1057,12 @@ impl LoadTaskWorker {
                 .map_err(|e| Error::from(e));
 
             let elapsed = start_time.elapsed();
-            LOAD_DATA_BUILD_SST_DURATION_HISTOGRAM
+            LOAD_DATA_BUILD_SST_TIME_MILLIS
                 .with_label_values(&[&task_id])
-                .observe(elapsed.as_secs_f64());
-            LOAD_DATA_BUILD_SST_COUNTER.with_label_values(&[&task_id]).inc();
+                .set(elapsed.as_millis() as f64);
+            LOAD_DATA_BUILD_SST_COUNTER
+                .with_label_values(&[&task_id])
+                .inc();
 
             sender.send(res).unwrap();
             debug!(

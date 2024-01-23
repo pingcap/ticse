@@ -4,29 +4,28 @@ use lazy_static::lazy_static;
 use prometheus::*;
 
 lazy_static! {
-    pub static ref LOAD_DATA_HANDLE_ADD_CHUNK_HISTOGRAM: HistogramVec = register_histogram_vec!(
-        "tikv_worker_load_data_handle_add_chunk_duration_seconds",
-        "Bucketed histogram of load data handle add chunk duration",
+    pub static ref LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS: GaugeVec = register_gauge_vec!(
+        "tikv_worker_load_data_handle_add_chunk_time_millis",
+        "Total time taken to handle add chunk time",
         &["task_id"],
-        // Start from 10ms.
-        exponential_buckets(0.05, 4.0, 5).unwrap()
     )
     .unwrap();
-    pub static ref LOAD_DATA_BUILD_SST_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
-        "tikv_worker_load_data_build_sst_duration_seconds",
-        "Bucketed histogram of load data build sst duration",
+    pub static ref LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_load_data_handle_add_chunk_counter",
+        "Total count of handle add chunks",
         &["task_id"],
-        // Start from 10ms.
-        exponential_buckets(1.0, 8.0, 5).unwrap()
     )
     .unwrap();
-
-        pub static ref LOAD_DATA_BUILD_SST_COUNTER: IntCounter = register_int_counter!(
+    pub static ref LOAD_DATA_BUILD_SST_TIME_MILLIS: GaugeVec = register_gauge_vec!(
+        "tikv_worker_load_data_build_sst_time_millis",
+        "Total time taken to build the sst files",
+        &["task_id"],
+    )
+    .unwrap();
+    pub static ref LOAD_DATA_BUILD_SST_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_load_data_build_sst_counter",
         "Total count of build sst files",
         &["task_id"],
-        // Start from 10ms.
-        exponential_buckets(1.0, 8.0, 5).unwrap()
     )
     .unwrap();
     pub static ref LOAD_DATA_TASK_STATE: GaugeVec = register_gauge_vec!(
