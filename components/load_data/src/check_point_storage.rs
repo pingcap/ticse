@@ -146,6 +146,12 @@ pub struct LocalFileInfo {
 
 impl LoadDataCheckPointCtx {
     pub fn new(task_ctx: TaskContext) -> Self {
+        let now = Utc::now();
+        let millis = now.timestamp_millis();
+        LOAD_DATA_TASK_STATE
+            .with_label_values(&[&task_ctx.task_id, LoadDataWorkerState::InitTask.as_str()])
+            .set(millis as f64);
+
         Self {
             task_id: task_ctx.clone().task_id,
             start_ts: task_ctx.start_ts,
