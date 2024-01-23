@@ -312,42 +312,19 @@ impl Callback {
     }
 
     pub fn invoke_with_response(self, resp: RaftCmdResponse) {
-        let start = tikv_util::time::Instant::now_coarse();
         match self {
             Callback::None => (),
             Callback::Read(read) => {
-                let resp_clone = resp.clone();
                 let resp = ReadResponse {
                     response: resp,
                     snapshot: None,
                     txn_extra_op: TxnExtraOp::Noop,
                 };
                 read(resp);
-                let read_end = start.saturating_elapsed();
-                if read_end > tikv_util::time::Duration::from_millis(10) {
-                    tikv_util::info!(
-                        "invoke_with_response: handle read cmd takes too long";
-                        "duration" => ?read_end,
-                        "resp" => ?resp_clone,
-                    );
-                }
             }
             Callback::Write { cb, .. } => {
-                let resp_clone = resp.clone();
                 let resp = WriteResponse { response: resp };
                 cb(resp);
-                let write_end = start.saturating_elapsed();
-                if write_end > tikv_util::time::Duration::from_millis(10) {
-                    tikv_util::info!(
-                        "invoke_with_response: handle write cmd takes too long";
-                        "duration" => ?write_end,
-                        "resp" => ?resp_clone,
-                    );
-                }
-                if write_end > tikv_util::time::Duration::from_millis(30) {
-                    let bt = backtrace::Backtrace::new();
-                    tikv_util::info!("backtrace: {:?}", bt);
-                }
             }
         }
     }

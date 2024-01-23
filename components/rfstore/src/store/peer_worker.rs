@@ -22,6 +22,7 @@ use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
     time::{duration_to_sec, InstantExt},
+    warn,
 };
 
 use super::*;
@@ -57,6 +58,13 @@ impl Inboxes {
             inboxes: HashMap::new(),
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct InboxPeerStatistic {
+    pub(crate) _peer_id: u64,
+    pub(crate) elapsed: Duration,
+    pub(crate) _msg_cnt: usize,
 }
 
 pub(crate) struct RaftWorker {
@@ -109,7 +117,7 @@ impl RaftWorker {
 
     pub(crate) fn run(&mut self) {
         let mut inboxes = Inboxes::new();
-        let mut duration_statistic = HashMap::new();
+        let mut inbox_peer_statistics = Vec::new();
         let store_id = self.ctx.store_id();
         loop {
             self.handle_store_msg();
@@ -123,41 +131,22 @@ impl RaftWorker {
                 Err(_) => return,
             };
             inboxes.inboxes.iter_mut().for_each(|(_, inbox)| {
-                self.process_inbox(inbox, &mut duration_statistic);
+                self.process_inbox(inbox, &mut inbox_peer_statistics);
             });
-            let elapsed_point_3 = loop_start.saturating_elapsed();
-            if elapsed_point_3 > Duration::from_millis(50) {
-                let mut pairs = duration_statistic
-                    .iter()
-                    .map(|(&peer_id, &elapsed)| (peer_id, elapsed))
-                    .collect::<Vec<_>>();
-                pairs.sort_by(|a, b| b.1.cmp(&a.1));
-                let top_10 = pairs.into_iter().take(10).collect::<Vec<_>>();
-                info!(
-                    "store_id: {} raft worker batch loop takes elapsed_point_3 {:?}, top_10 peers: {:?}",
-                    store_id, elapsed_point_3, top_10
+            let process_inbox_elapsed = loop_start.saturating_elapsed();
+            if process_inbox_elapsed > Duration::from_millis(50) {
+                inbox_peer_statistics.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+                let top_5 = inbox_peer_statistics.iter().take(5).collect::<Vec<_>>();
+                warn!(
+                    "store_id: {} raft worker batch loop takes too long, process_inbox_elapsed: {:?}, top_5 peers: {:?}",
+                    store_id, process_inbox_elapsed, top_5
                 );
             }
-            duration_statistic.clear();
-
+            inbox_peer_statistics.clear();
             if self.ctx.global.trans.need_flush() {
                 self.ctx.global.trans.flush();
             }
-            let elapsed_point_4 = loop_start.saturating_elapsed();
-            if elapsed_point_4 > Duration::from_millis(50) {
-                info!(
-                    "store_id: {} raft worker batch loop takes elapsed_point_4 {:?}",
-                    store_id, elapsed_point_4
-                );
-            }
             self.persist_state();
-            let elapsed_point_5 = loop_start.saturating_elapsed();
-            if elapsed_point_5 > Duration::from_millis(50) {
-                info!(
-                    "store_id: {} raft worker batch loop takes elapsed_point_5 {:?}",
-                    store_id, elapsed_point_5
-                );
-            }
             self.batch_end(loop_start.saturating_elapsed());
         }
     }
@@ -226,13 +215,6 @@ impl RaftWorker {
             Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let elapsed_point_1 = receive_time.saturating_elapsed();
-        if elapsed_point_1 > Duration::from_millis(50) {
-            info!(
-                "raft worker batch loop takes elapsed_point_1 {:?}",
-                elapsed_point_1
-            );
-        }
         let tick_elapsed_millis = self.last_tick.saturating_elapsed().as_millis() as u64;
         let next_tick_seg_idx = min(
             (tick_elapsed_millis * PEER_SEGMENTS as u64 / self.tick_millis) as usize,
@@ -252,13 +234,6 @@ impl RaftWorker {
                         });
                     }
                 },
-            );
-        }
-        let elapsed_point_2 = receive_time.saturating_elapsed();
-        if elapsed_point_2 > Duration::from_millis(50) {
-            info!(
-                "raft worker batch loop takes elapsed_point_2 {:?}",
-                elapsed_point_2
             );
         }
         if next_tick_seg_idx == PEER_SEGMENTS {
@@ -310,7 +285,7 @@ impl RaftWorker {
         }
     }
 
-    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut HashMap<u64, (u64, u64)>) {
+    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut Vec<InboxPeerStatistic>) {
         if inbox.msgs.is_empty() {
             return;
         }
@@ -320,15 +295,17 @@ impl RaftWorker {
         }
         let msg_len = inbox.msgs.len();
         let peer_id = peer_fsm.peer.peer_id();
-        let inner_start_time = tikv_util::time::Instant::now();
+        let start = tikv_util::time::Instant::now();
         tikv_util::set_current_region(peer_fsm.region_id());
         PeerMsgHandler::new(&mut peer_fsm, &mut self.ctx).handle_msgs(&mut inbox.msgs);
         peer_fsm.peer.handle_raft_ready(&mut self.ctx, None);
         self.maybe_send_apply(&inbox.peer.applier, &peer_fsm);
-        let inner_elapsed = inner_start_time.saturating_elapsed();
-        let (duration, count) = statistics.entry(peer_id).or_insert((0, 0));
-        *duration += inner_elapsed.as_millis() as u64;
-        *count += msg_len as u64;
+        let elapsed = start.saturating_elapsed();
+        statistics.push(InboxPeerStatistic {
+            _peer_id: peer_id,
+            elapsed,
+            _msg_cnt: msg_len,
+        });
     }
 
     fn maybe_send_apply(&mut self, applier: &Arc<Mutex<Applier>>, peer_fsm: &PeerFsm) {

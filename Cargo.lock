@@ -5952,7 +5952,6 @@ name = "rfstore"
 version = "0.0.1"
 dependencies = [
  "api_version",
- "backtrace",
  "bitflags",
  "byteorder",
  "bytes",
