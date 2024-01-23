@@ -3,7 +3,7 @@ use crate::codec::Result;
 use ordered_float::OrderedFloat;
 
 // TODO: Implement generic version
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct VectorFloat32 {
     pub value: Vec<OrderedFloat<f32>>,
 }
@@ -70,7 +70,7 @@ pub trait VectorFloat32Decoder: NumberDecoder {
 impl<T: BufferReader> VectorFloat32Decoder for T {}
 
 /// Represents a reference of VectorFloat32 value aiming to reduce memory copy.
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct VectorFloat32Ref<'a> {
     // Referred value
     value: &'a [OrderedFloat<f32>],
