@@ -10489,7 +10489,6 @@ mod tests {
                         min_commit_ts: 11.into(),
                         last_change_ts: TimeStamp::zero(),
                         versions_to_last_change: 1,
-                        is_txn_file: false,
                     },
                     false
                 )

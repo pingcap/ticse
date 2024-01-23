@@ -313,6 +313,7 @@ impl Lock {
         let mut short_value = None;
         let mut for_update_ts = TimeStamp::zero();
         let mut txn_size: u64 = 0;
+        let mut is_txn_file = false;
         let mut min_commit_ts = TimeStamp::zero();
         let mut use_async_commit = false;
         let mut secondaries = Vec::new();
@@ -320,7 +321,6 @@ impl Lock {
         let mut last_change_ts = TimeStamp::zero();
         let mut versions_to_last_change = 0;
         let mut txn_source = 0;
-        let mut is_txn_file = false;
         while !b.is_empty() {
             match b.read_u8()? {
                 SHORT_VALUE_PREFIX => {
@@ -345,6 +345,9 @@ impl Lock {
                         .map(|_| bytes::decode_compact_bytes(&mut b).map_err(Into::into))
                         .collect::<Result<_>>()?;
                 }
+                IS_TXN_FILE_PREFIX => {
+                    is_txn_file = true;
+                }
                 ROLLBACK_TS_PREFIX => {
                     let len = number::decode_var_u64(&mut b)? as usize;
                     // Allocate one more place to avoid reallocation when pushing a new timestamp
@@ -360,9 +363,6 @@ impl Lock {
                 }
                 TXN_SOURCE_PREFIX => {
                     txn_source = number::decode_var_u64(&mut b)?;
-                }
-                IS_TXN_FILE_PREFIX => {
-                    is_txn_file = true;
                 }
                 _ => {
                     // To support forward compatibility, all fields should be serialized in order
@@ -521,12 +521,11 @@ pub struct PessimisticLock {
 
     pub last_change_ts: TimeStamp,
     pub versions_to_last_change: u64,
-    pub is_txn_file: bool,
 }
 
 impl PessimisticLock {
     pub fn to_lock(&self) -> Lock {
-        let mut lock = Lock::new(
+        Lock::new(
             LockType::Pessimistic,
             self.primary.to_vec(),
             self.start_ts,
@@ -536,14 +535,12 @@ impl PessimisticLock {
             0,
             self.min_commit_ts,
         )
-        .set_last_change(self.last_change_ts, self.versions_to_last_change);
-        lock.is_txn_file = self.is_txn_file;
-        lock
+        .set_last_change(self.last_change_ts, self.versions_to_last_change)
     }
 
     // Same with `to_lock` but does not copy the primary key.
     pub fn into_lock(self) -> Lock {
-        let mut lock = Lock::new(
+        Lock::new(
             LockType::Pessimistic,
             Vec::from(self.primary),
             self.start_ts,
@@ -553,9 +550,7 @@ impl PessimisticLock {
             0,
             self.min_commit_ts,
         )
-        .set_last_change(self.last_change_ts, self.versions_to_last_change);
-        lock.is_txn_file = self.is_txn_file;
-        lock
+        .set_last_change(self.last_change_ts, self.versions_to_last_change)
     }
 
     pub fn memory_size(&self) -> usize {
@@ -1104,7 +1099,6 @@ mod tests {
             min_commit_ts: 20.into(),
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
-            is_txn_file: false,
         };
         let expected_lock = Lock {
             lock_type: LockType::Pessimistic,
@@ -1116,12 +1110,12 @@ mod tests {
             txn_size: 0,
             min_commit_ts: 20.into(),
             use_async_commit: false,
+            is_txn_file: false,
             secondaries: vec![],
             rollback_ts: vec![],
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
             txn_source: 0,
-            is_txn_file: false,
         };
         assert_eq!(pessimistic_lock.to_lock(), expected_lock);
         assert_eq!(pessimistic_lock.into_lock(), expected_lock);
@@ -1137,7 +1131,6 @@ mod tests {
             min_commit_ts: 20.into(),
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
-            is_txn_file: false,
         };
         assert_eq!(
             format!("{:?}", pessimistic_lock),
@@ -1166,7 +1159,6 @@ mod tests {
             min_commit_ts: 20.into(),
             last_change_ts: 8.into(),
             versions_to_last_change: 2,
-            is_txn_file: false,
         };
         // 7 bytes for primary key, 16 bytes for Box<[u8]>, and 6 8-byte integers.
         assert_eq!(lock.memory_size(), 7 + 16 + 6 * 8);

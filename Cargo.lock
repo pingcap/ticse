@@ -3813,6 +3813,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "bytes",
+ "chrono",
  "cloud_encryption",
  "encryption",
  "futures 0.3.28",
@@ -3824,6 +3825,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "pd_client",
+ "prometheus",
  "protobuf",
  "rfstore",
  "security",
@@ -4790,7 +4792,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bstr",
- "bytes",
  "cloud_encryption",
  "collections",
  "dashmap 4.0.2",
@@ -4799,7 +4800,6 @@ dependencies = [
  "futures 0.3.28",
  "grpcio",
  "http",
- "hyper",
  "kvproto",
  "lazy_static",
  "log",
@@ -6479,11 +6479,14 @@ version = "0.0.1"
 dependencies = [
  "aws",
  "base64 0.13.0",
+ "bstr",
+ "bytes",
  "cloud",
  "cloud_encryption",
  "collections",
  "encryption",
  "grpcio",
+ "http",
  "hyper",
  "hyper-rustls",
  "kvproto",
@@ -6492,6 +6495,8 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "slog",
+ "slog-global",
  "tempfile",
  "tikv_util",
 ]
@@ -8507,7 +8512,7 @@ dependencies = [
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#955fbdc879517f16b7a2f5967f143b92a6ab03dd"
+source = "git+https://github.com/pingcap/tipb.git#f4c09bdeef76f69af2c2020222c174fc804430c6"
 dependencies = [
  "futures 0.3.28",
  "grpcio",

@@ -51,6 +51,7 @@ command! {
             // lock, the transaction status could not be decided if the primary lock is pessimistic too and
             // it's still uncertain.
             resolving_pessimistic_lock: bool,
+            /// Used by file based transaction.
             is_txn_file: bool,
         }
 }

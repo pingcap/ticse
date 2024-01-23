@@ -1294,7 +1294,6 @@ mod unit_tests {
                     min_commit_ts: 102.into(),
                     last_change_ts: 80.into(),
                     versions_to_last_change: 2,
-                    is_txn_file: false,
                 },
             ),
             Modify::DeleteRange(
@@ -1339,7 +1338,6 @@ mod unit_tests {
                         min_commit_ts: 102.into(),
                         last_change_ts: 80.into(),
                         versions_to_last_change: 2,
-                        is_txn_file: false,
                     }
                     .into_lock()
                     .to_bytes(),
