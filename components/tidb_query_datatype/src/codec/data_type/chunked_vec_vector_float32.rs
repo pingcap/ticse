@@ -30,11 +30,10 @@ impl ChunkedVecVectorFloat32 {
         assert!(idx < self.len());
         if self.bitmap.get(idx) {
             let mut sliced_data = &self.data[self.var_offset[idx]..self.var_offset[idx + 1]];
-            let v = sliced_data.read_vector_float32_ref().unwrap();
+            let v: VectorFloat32Ref<'_> = sliced_data.read_vector_float32_ref().unwrap();
             unsafe {
-                // Cast away lifetime. We are actually referencing &self.
-                let v2 = std::mem::transmute(v);
-                Some(v2)
+                let v_with_static_lifetime = v.unsafe_into();
+                Some(v_with_static_lifetime)
             }
         } else {
             None
