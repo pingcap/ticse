@@ -285,7 +285,7 @@ impl RaftWorker {
         }
     }
 
-    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut Vec<InboxPeerStat>) {
+    fn process_inbox(&mut self, inbox: &mut PeerInbox, statistics: &mut [InboxPeerStat]) {
         if inbox.msgs.is_empty() {
             return;
         }
