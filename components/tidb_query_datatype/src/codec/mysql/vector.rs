@@ -51,6 +51,10 @@ pub trait VectorFloat32Decoder: NumberDecoder {
     // `read_vector_float32_ref` decodes value encoded by `write_vector_float32`
     // before.
     fn read_vector_float32_ref(&mut self) -> Result<VectorFloat32Ref<'_>> {
+        if !cfg!(target_endian = "little") {
+            return Err(box_err!("VectorFloat32 only support Little Endian"));
+        }
+
         if self.bytes().is_empty() {
             return Ok(VectorFloat32Ref::new(&[]));
         }
@@ -58,7 +62,6 @@ pub trait VectorFloat32Decoder: NumberDecoder {
         let data_size = n * 4;
         let data = self.read_bytes(data_size)?;
         let data_in_f32 = unsafe {
-            // TODO: Support big endian
             std::slice::from_raw_parts(data.as_ptr() as *const OrderedFloat<f32>, n)
         };
         Ok(VectorFloat32Ref::new(data_in_f32))
@@ -106,9 +109,12 @@ impl<'a> VectorFloat32Ref<'a> {
 
 pub trait VectorFloat32Encoder: NumberEncoder {
     fn write_vector_float32(&mut self, data: VectorFloat32Ref<'_>) -> Result<()> {
+        if !cfg!(target_endian = "little") {
+            return Err(box_err!("VectorFloat32 only support Little Endian"));
+        }
+
         self.write_u32_le(data.value.len() as u32)?;
         unsafe {
-            // TODO: Support big endian
             let data_in_bytes =
                 std::slice::from_raw_parts(data.value.as_ptr() as *const u8, data.value.len() * 4);
             self.write_bytes(data_in_bytes)?;
