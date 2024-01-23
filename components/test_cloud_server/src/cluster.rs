@@ -363,7 +363,11 @@ impl ServerCluster {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        panic!("pd region count not match");
+        panic!(
+            "pd region count not match, {} != {}",
+            self.pd_client.get_regions_number(),
+            count
+        );
     }
 
     pub fn wait_pd_region_min_count(&self, min_count: usize) {
