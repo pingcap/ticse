@@ -6,7 +6,7 @@ use prometheus::*;
 lazy_static! {
     pub static ref LOAD_DATA_HANDLE_ADD_CHUNK_HISTOGRAM: HistogramVec = register_histogram_vec!(
         "tikv_worker_load_data_handle_add_chunk_duration_seconds",
-        "Bucketed histogram of load data build sst duration",
+        "Bucketed histogram of load data handle add chunk duration",
         &["task_id"],
         // Start from 10ms.
         exponential_buckets(0.05, 4.0, 5).unwrap()
@@ -22,7 +22,7 @@ lazy_static! {
     .unwrap();
     pub static ref LOAD_DATA_TASK_STATE: GaugeVec = register_gauge_vec!(
         "tikv_worker_load_data_task_state",
-        "Total CPU cores quota for TiKV worker",
+        "load data task state changes and corresponding times",
         &["task_id", "state"],
     )
     .unwrap();
