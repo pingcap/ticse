@@ -52,6 +52,7 @@ use crate::{
         LOAD_DATA_TASK_STATE,
     },
 };
+use crate::metrics::LOAD_DATA_BUILD_SST_COUNTER;
 
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
@@ -1056,6 +1057,7 @@ impl LoadTaskWorker {
             LOAD_DATA_BUILD_SST_DURATION_HISTOGRAM
                 .with_label_values(&[&task_id])
                 .observe(elapsed.as_secs_f64());
+            LOAD_DATA_BUILD_SST_COUNTER.with_label_values(&[&task_id]).inc();
 
             sender.send(res).unwrap();
             debug!(

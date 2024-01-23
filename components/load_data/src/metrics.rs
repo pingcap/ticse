@@ -20,6 +20,15 @@ lazy_static! {
         exponential_buckets(1.0, 8.0, 5).unwrap()
     )
     .unwrap();
+
+        pub static ref LOAD_DATA_BUILD_SST_COUNTER: IntCounter = register_int_counter!(
+        "tikv_worker_load_data_build_sst_counter",
+        "Total count of build sst files",
+        &["task_id"],
+        // Start from 10ms.
+        exponential_buckets(1.0, 8.0, 5).unwrap()
+    )
+    .unwrap();
     pub static ref LOAD_DATA_TASK_STATE: GaugeVec = register_gauge_vec!(
         "tikv_worker_load_data_task_state",
         "load data task state changes and corresponding times",
