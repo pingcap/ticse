@@ -20,7 +20,7 @@ use pd_client::{
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tikv_util::{box_err, info, warn};
+use tikv_util::{box_err, config::ReadableDuration, info, warn};
 
 use crate::try_wait_result_async;
 
@@ -251,7 +251,9 @@ impl PdServers {
         let endpoints = self.endpoints();
         let env = Arc::new(EnvBuilder::new().cq_count(1).build());
         let mgr = self.security_mgr.clone();
-        let cfg = pd_client::Config::new(endpoints);
+        let mut cfg = pd_client::Config::new(endpoints);
+        // Set update_interval to 1 to speed up recover new tso from legacy tso
+        cfg.update_interval = ReadableDuration::secs(1);
         cfg.validate().unwrap();
         pd_client::RpcClient::new_async(&cfg, Some(env), mgr)
             .await
