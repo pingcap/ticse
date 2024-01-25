@@ -98,7 +98,7 @@ impl TxnFile {
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
         for chunk in &self.chunks {
             let hash_index = chunk.load_hash_index().unwrap();
-            if hash_index.exists(key_hashes) {
+            if hash_index.any_exists(key_hashes) {
                 return true;
             }
         }
@@ -210,6 +210,7 @@ impl TxnChunk {
             iter.locate_key(key_addr);
             if iter.key() != key {
                 // There may be hash conflict.
+                warn!("hash conflict");
                 iter.seek(key);
             }
             if iter.valid() && iter.key() == key {
@@ -517,7 +518,7 @@ impl TxnFileIterator {
     }
 
     pub fn get_op(&self) -> u8 {
-        self.chunk_iter.as_ref().unwrap().op
+        self.chunk_iter.as_ref().unwrap().block_iter.op
     }
 
     fn sync_val(&mut self) {
@@ -525,7 +526,7 @@ impl TxnFileIterator {
             return;
         }
         let chunk_iter = self.chunk_iter.as_ref().unwrap();
-        let op = chunk_iter.op;
+        let op = chunk_iter.block_iter.op;
         let val = chunk_iter.get_value();
         if self.file.txn_ctx.is_lock() {
             // op of the lock may be different for each entry, it's at the first byte of the
@@ -644,7 +645,6 @@ struct TxnChunkIterator {
     num_blocks: usize,
     block_pos: usize,
     reverse: bool,
-    op: u8,
 }
 
 impl TxnChunkIterator {
@@ -656,7 +656,6 @@ impl TxnChunkIterator {
             num_blocks,
             block_pos: 0,
             reverse,
-            op: 0,
         }
     }
 
@@ -664,6 +663,12 @@ impl TxnChunkIterator {
         self.block_pos = self.chunk.index.seek_block(key).saturating_sub(1);
         if self.load_block() {
             self.block_iter.seek(key);
+            if self.block_iter.err.is_some() && self.block_pos + 1 < self.num_blocks {
+                self.block_pos += 1;
+                if self.load_block() {
+                    self.block_iter.seek(key);
+                }
+            }
         }
     }
 
@@ -1057,6 +1062,7 @@ impl TxnChunkBlockBuffer {
 
     fn reset(&mut self) {
         self.tmp_keys.reset();
+        self.tmp_ops.truncate(0);
         self.tmp_vals.reset();
     }
 }
@@ -1122,7 +1128,7 @@ impl TxnChunkHashIndex {
         None
     }
 
-    pub(crate) fn exists(&self, key_hashes: &[u64]) -> bool {
+    pub(crate) fn any_exists(&self, key_hashes: &[u64]) -> bool {
         for &key_hash in key_hashes {
             if self.get_entry(key_hash).is_some() {
                 return true;
@@ -1185,117 +1191,124 @@ impl HashIndexBuilder {
 
 #[cfg(test)]
 mod tests {
-    use std::{ops::Deref, sync::Arc};
+    use std::{iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
-    use crate::{
-        table::{
-            sstable::{get_test_key, get_test_value, InMemFile},
-            txn_file::{
-                TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_PUT,
-            },
-            InnerKey,
+    use crate::table::{
+        sstable::{get_test_key, get_test_value, InMemFile},
+        txn_file::{
+            TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
         },
-        Iterator, UserMeta,
+        InnerKey,
     };
 
     #[test]
-    fn test_batch_file() {
-        let mut batch_builder = TxnChunkBuilder::new(10);
-        for i in 0..100 {
+    fn test_txn_chunk() {
+        let mut chunk_builder = TxnChunkBuilder::new(10);
+        for i in (0..100).step_by(2) {
             let key = get_test_key("batch", i);
             let val = get_test_value(i);
-            batch_builder.add_entry(key.as_bytes(), OP_PUT, val.as_bytes());
+            let op = if i < 50 {
+                OP_INSERT
+            } else if i < 60 {
+                OP_CHECK_NOT_EXIST
+            } else {
+                OP_PUT
+            };
+            chunk_builder.add_entry(key.as_bytes(), op, val.as_bytes());
         }
-        let mut chunk_data_1 = vec![];
-        batch_builder.finish(&mut chunk_data_1);
-        let chunk_file_1 = Arc::new(InMemFile::new(1, chunk_data_1.into()));
-        let chunk_1 = TxnChunk::new(chunk_file_1, None).unwrap();
+        let mut chunk_data = vec![];
+        chunk_builder.finish(&mut chunk_data);
+        let chunk_file = Arc::new(InMemFile::new(1, chunk_data.into()));
+        let chunk = TxnChunk::new(chunk_file, None).unwrap();
+        assert_eq!(chunk.id(), 1);
+        assert_eq!(chunk.get_inserts(), 25);
+        assert_eq!(chunk.get_check_non_exists(), 5);
+        assert!(chunk.size() > 0);
+        let mut hashes = vec![1];
+        let hash_idx = chunk.load_hash_index().unwrap();
+        assert!(!hash_idx.any_exists(&hashes));
+        hashes.push(farmhash::fingerprint64(get_test_key("batch", 0).as_bytes()));
+        assert!(hash_idx.any_exists(&hashes));
 
-        let mut batch_builder = TxnChunkBuilder::new(10);
-        for i in 100..200 {
-            let key = get_test_key("batch", i);
-            let val = get_test_value(i);
-            batch_builder.add_entry(key.as_bytes(), OP_PUT, val.as_bytes());
-        }
-        let mut chunk_data_2 = vec![];
-        batch_builder.finish(&mut chunk_data_2);
-        let chunk_file_2 = Arc::new(InMemFile::new(2, chunk_data_2.into()));
-        let chunk_2 = TxnChunk::new(chunk_file_2, None).unwrap();
-
-        let txn_ctx = TxnCtx {
-            user_meta: UserMeta::new(3, 5).to_array().to_vec().into(),
-            lock_val_prefix: Default::default(),
-            version: 1,
-        };
-        let id = TxnFileId::new(1, 1, 1);
-        let batch_file = TxnFile::new(id, vec![chunk_1, chunk_2], txn_ctx).unwrap();
         assert_eq!(
-            batch_file.smallest().deref(),
+            chunk.index.smallest().deref(),
             get_test_key("batch", 0).as_bytes()
         );
         assert_eq!(
-            batch_file.biggest().deref(),
-            get_test_key("batch", 199).as_bytes()
+            chunk.index.biggest().deref(),
+            get_test_key("batch", 98).as_bytes()
         );
-        for i in 0..200 {
+        for i in 0..100 {
             let key = get_test_key("batch", i);
             let inner_key = InnerKey::from_inner_buf(key.as_bytes());
-            let mut outer_buf = vec![];
-            let (_, val) = batch_file.get_value(inner_key, &mut outer_buf);
-            assert!(val.is_valid());
-            let test_val = get_test_value(i);
-            assert_eq!(val.get_value(), test_val.as_bytes());
+            let iter_opt = chunk.get_value(inner_key);
+            if i % 2 == 0 {
+                let iter = iter_opt.unwrap();
+                let test_val = get_test_value(i);
+                assert_eq!(iter.get_value(), test_val.as_bytes());
+                if i < 50 {
+                    assert_eq!(iter.block_iter.op, OP_INSERT, "{}", i);
+                } else if i < 60 {
+                    assert_eq!(iter.block_iter.op, OP_CHECK_NOT_EXIST, "{}", i);
+                } else {
+                    assert_eq!(iter.block_iter.op, OP_PUT, "{}", i);
+                }
+            } else {
+                assert!(iter_opt.is_none());
+            }
         }
-        let mut iter = TxnFileIterator::new(batch_file.clone(), false);
+        let mut iter = TxnChunkIterator::new(chunk.clone(), false);
         iter.rewind();
         let mut i = 0;
         while iter.valid() {
             let key = iter.key();
-            let val = iter.value();
+            let val = iter.get_value();
             assert_eq!(get_test_key("batch", i).as_bytes(), key.deref());
-            assert_eq!(get_test_value(i).as_bytes(), val.get_value());
+            assert_eq!(get_test_value(i).as_bytes(), val);
             iter.next();
-            i += 1;
+            i += 2;
         }
-        assert_eq!(i, 200);
-        for i in 0..200 {
+        assert_eq!(i, 100);
+        for i in 0..99 {
             let key = get_test_key("batch", i);
             iter.seek(InnerKey::from_inner_buf(key.as_bytes()));
-            assert!(iter.valid());
-            assert_eq!(key.as_bytes(), iter.key().deref());
+            let expect_key = get_test_key("batch", i + i % 2);
+            assert!(iter.valid(), "{}", i);
+            assert_eq!(expect_key.as_bytes(), iter.key().deref(), "{}", i);
         }
         iter.seek(InnerKey::from_inner_buf(b"a"));
         assert!(iter.valid());
         assert_eq!(get_test_key("batch", 0).as_bytes(), iter.key().deref());
-        assert_eq!(get_test_value(0).as_bytes(), iter.value().get_value());
+        assert_eq!(get_test_value(0).as_bytes(), iter.get_value());
 
         iter.seek(InnerKey::from_inner_buf(b"c"));
         assert!(!iter.valid());
 
-        iter = TxnFileIterator::new(batch_file, true);
+        iter = TxnChunkIterator::new(chunk, true);
         iter.rewind();
-        i = 199;
+        i = 98;
         while iter.valid() {
             let key = iter.key();
-            let val = iter.value();
+            let val = iter.get_value();
             assert_eq!(get_test_key("batch", i).as_bytes(), key.deref());
-            assert_eq!(get_test_value(i).as_bytes(), val.get_value());
+            assert_eq!(get_test_value(i).as_bytes(), val);
             iter.next();
-            i = i.saturating_sub(1);
+            i = i.saturating_sub(2);
         }
         assert_eq!(i, 0);
-        for i in 0..200 {
+        for i in 0..100 {
             let key = get_test_key("batch", i);
             iter.seek(InnerKey::from_inner_buf(key.as_bytes()));
+            let expect_key = get_test_key("batch", i - i % 2);
             assert!(iter.valid());
-            assert_eq!(key.as_bytes(), iter.key().deref());
+            assert_eq!(expect_key.as_bytes(), iter.key().deref());
         }
         iter.seek(InnerKey::from_inner_buf(b"a"));
         assert!(!iter.valid());
 
         iter.seek(InnerKey::from_inner_buf(b"c"));
         assert!(iter.valid());
-        assert_eq!(get_test_key("batch", 199).as_bytes(), iter.key().deref());
-        assert_eq!(get_test_value(199).as_bytes(), iter.value().get_value());
+        assert_eq!(get_test_key("batch", 98).as_bytes(), iter.key().deref());
+        assert_eq!(get_test_value(98).as_bytes(), iter.get_value());
     }
 }
