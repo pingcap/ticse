@@ -57,7 +57,7 @@ impl TxnChunk {
             iter.locate_key(key_addr);
             if iter.key() != key {
                 // There may be hash conflict.
-                println!("hash conflict");
+                warn!("hash conflict");
                 iter.seek(key);
             }
             if iter.valid() && iter.key() == key {
