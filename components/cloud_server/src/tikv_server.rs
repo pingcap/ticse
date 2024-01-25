@@ -260,11 +260,12 @@ impl TikvServer {
 
         // Initialize concurrency manager
         let mut latest_ts = None;
-        for _ in 0..PD_CLIENT_RETRY_COUNT {
+        for idx in 0..PD_CLIENT_RETRY_COUNT {
             if let Ok(ts) = block_on(pd_client.get_tso()) {
                 latest_ts = Some(ts);
                 break;
             }
+            warn!("failed to get timestamp from PD, retry {} times", idx + 1);
             std::thread::sleep(Duration::from_secs(1));
         }
         if latest_ts.is_none() {

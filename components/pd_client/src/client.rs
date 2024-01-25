@@ -206,6 +206,7 @@ impl RpcClient {
                                 cli.update_new_tso(new_tso);
                                 if build_success {
                                     // new tso updated, wait for tso closed.
+                                    info!("New TSO recovered, use new TSO instead of legacy TSO");
                                     continue;
                                 }
 
