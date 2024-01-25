@@ -18,7 +18,7 @@ impl From<EncryptionMethod> for EncryptionMethodImpl {
 }
 
 pub extern "C" fn ffi_is_encryption_enabled(proxy_ptr: RaftStoreProxyPtr) -> u8 {
-    unsafe { !proxy_ptr.as_ref().maybe_master_key().as_ref().is_none() as u8 }
+    unsafe { proxy_ptr.as_ref().maybe_key_manager().is_some().into() }
 }
 
 pub extern "C" fn ffi_encryption_method(proxy_ptr: RaftStoreProxyPtr) -> EncryptionMethodImpl {

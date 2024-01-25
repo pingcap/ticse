@@ -11,13 +11,14 @@ pub mod root {
             _unused: [u8; 0],
         }
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
-        #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-        pub enum ColumnFamilyType {
-            Lock = 0,
-            Write = 1,
-            Default = 2,
-        }
+        pub use raftstore::coprocessor::ColumnFamilyType;
+        // #[repr(u8)]
+        // #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        // pub enum ColumnFamilyType {
+        //     Lock = 0,
+        //     Write = 1,
+        //     Default = 2,
+        // }
         #[repr(u8)]
         #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
@@ -400,14 +401,6 @@ pub mod root {
                     arg2: root::DB::BaseBuffView,
                     arg3: root::DB::BaseBuffView,
                 ) -> root::DB::FileEncryptionInfoRaw,
-            >,
-            pub fn_get_keyspace_encryption: ::std::option::Option<
-                unsafe extern "C" fn(arg1: root::DB::RaftStoreProxyPtr, arg2: u32) -> bool,
-            >,
-            pub fn_get_master_key: ::std::option::Option<
-                unsafe extern "C" fn(
-                    arg1: root::DB::RaftStoreProxyPtr,
-                ) -> root::DB::RawCppStringPtr,
             >,
             pub fn_handle_batch_read_index: ::std::option::Option<
                 unsafe extern "C" fn(
