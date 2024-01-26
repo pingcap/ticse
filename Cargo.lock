@@ -3611,7 +3611,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.5-serverless#1219af376d2f9f97a6155190f27a4e57415b6b24"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.5-serverless#369bbbf7b45eafef747e04657de0f3f28c970a07"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -3813,6 +3813,7 @@ version = "0.0.1"
 dependencies = [
  "api_version",
  "bytes",
+ "chrono",
  "cloud_encryption",
  "encryption",
  "futures 0.3.28",
@@ -3824,6 +3825,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "pd_client",
+ "prometheus",
  "protobuf",
  "rfstore",
  "security",
@@ -8507,7 +8509,7 @@ dependencies = [
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#955fbdc879517f16b7a2f5967f143b92a6ab03dd"
+source = "git+https://github.com/pingcap/tipb.git#f4c09bdeef76f69af2c2020222c174fc804430c6"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
