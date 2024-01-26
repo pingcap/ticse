@@ -623,7 +623,6 @@ pub struct BackupCluster {
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
     truncate_ts: u64,
-    skip_kvengine: bool,
     archive_reader: Option<ArchiveReader>,
 
     // store_id -> rf_engine.
@@ -668,10 +667,14 @@ impl BackupCluster {
         keyspace_id: u32,
         target_keyspace_id: u32,
         truncate_ts: u64,
-        skip_kvengine: bool,
+        archiving: bool,
         archive_reader: Option<ArchiveReader>,
     ) -> Result<BackupCluster> {
-        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (keyspace_start, keyspace_end) = if archiving {
+            (Vec::default(), Vec::default())
+        } else {
+            ApiV2::get_txn_keyspace_range(keyspace_id)
+        };
         let mut cluster = Self {
             tag: make_keyspace_tag(keyspace_id, target_keyspace_id),
             path,
@@ -682,7 +685,6 @@ impl BackupCluster {
             keyspace_start,
             keyspace_end,
             truncate_ts,
-            skip_kvengine,
             archive_reader,
             shards: Default::default(),
             raw_metas: Default::default(),
@@ -712,7 +714,7 @@ impl BackupCluster {
         }
         cluster.load_shards()?;
 
-        if cluster.skip_kvengine {
+        if archiving {
             return Ok(cluster);
         }
         cluster.check_all_shard_files()?;
@@ -924,6 +926,12 @@ impl BackupCluster {
                 }
             };
             assert_eq!(region_id, meta.shard_id);
+
+            if keyspace_start.is_empty() && keyspace_end.is_empty() {
+                let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta);
+                prefix_shards.push(shard);
+                continue;
+            }
 
             let snap = meta.get_snapshot();
             if keyspace_start <= snap.get_outer_start() && snap.get_outer_end() <= keyspace_end {
@@ -1351,6 +1359,9 @@ impl BackupCluster {
 
     fn verify_shards(&self) -> Result<()> {
         debug_assert!(!self.sorted_shards.is_empty());
+        if self.keyspace_start.is_empty() && self.keyspace_end.is_empty() {
+            return Ok(());
+        }
 
         let first_shard = self.get_sorted_shard(0);
         let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
@@ -1740,11 +1751,9 @@ impl BackupCluster {
         self.keyspace_start = keyspace_start;
         self.keyspace_end = keyspace_end;
 
-        if !self.skip_kvengine {
-            let kv_engine = self.kv_engine.take().unwrap();
-            kv_engine.close();
-            drop(kv_engine);
-        }
+        let kv_engine = self.kv_engine.take().unwrap();
+        kv_engine.close();
+        drop(kv_engine);
 
         if let Some(sender) = self.meta_sender.take() {
             sender.send(StoreMsg::Stop).unwrap();
@@ -1766,9 +1775,6 @@ impl BackupCluster {
         }
         self.load_shards()?;
 
-        if self.skip_kvengine {
-            return Ok(());
-        }
         self.check_all_shard_files()?;
 
         let stores_ids: Vec<_> = self.get_all_stores_id().collect();
