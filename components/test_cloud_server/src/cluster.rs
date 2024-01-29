@@ -12,13 +12,14 @@ use cloud_server::TikvServer;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use kvengine::{dfs::Dfs, ShardStats};
+use kvengine::{dfs::Dfs, ShardStats, WRITE_CF};
 use kvproto::{
     kvrpcpb,
     kvrpcpb::{Mutation, Op},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
-use pd_client::PdClient;
+use log_wrappers::Value;
+use pd_client::{check_regions_boundary, pd_control, PdClient};
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
@@ -195,6 +196,10 @@ impl ServerCluster {
         self.pd_client.clone()
     }
 
+    pub fn get_pd_control(&self) -> pd_control::Result<pd_control::PdControl> {
+        self.pd.get_pd_control()
+    }
+
     pub fn get_nodes(&self) -> Vec<u16> {
         self.servers.keys().copied().collect()
     }
@@ -320,7 +325,15 @@ impl ServerCluster {
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
         for _ in 0..10 {
-            let region_info = self.pd_client.get_region_info(key).unwrap();
+            let region_info = match self.pd_client.get_region_info(key) {
+                Ok(region_info) => region_info,
+                Err(err) => {
+                    // The region may not exist during split. Retry.
+                    warn!("get_region_info failed"; "key" => Value::key(key), "err" => ?err);
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
             let region_id = region_info.id;
             let region_ver = region_info.get_region_epoch().version;
             if region_info.region.get_peers().len() >= replica_cnt {
@@ -504,9 +517,11 @@ impl ServerCluster {
             },
             10,
         );
-        let data_stats = self.get_data_stats();
         if !ok {
-            data_stats.check_region_version_match(pd_client).unwrap();
+            let data_stats = self.get_data_stats();
+            data_stats
+                .check_region_version_match(pd_client)
+                .expect("check_region_version_match failed");
         }
     }
 
@@ -724,11 +739,27 @@ where
     false
 }
 
-pub async fn try_wait_result_async<F, E>(mut f: F, timeout: Duration) -> std::result::Result<(), E>
+pub async fn try_wait_async<F>(mut f: F, seconds: usize) -> bool
+where
+    F: FnMut() -> futures::future::BoxFuture<'static, bool>,
+{
+    let begin = Instant::now_coarse();
+    let timeout = Duration::from_secs(seconds as u64);
+    while begin.saturating_elapsed() < timeout {
+        if f().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+pub async fn try_wait_result_async<F, E>(mut f: F, seconds: usize) -> std::result::Result<(), E>
 where
     F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<(), E>>,
 {
     let begin = Instant::now_coarse();
+    let timeout = Duration::from_secs(seconds as u64);
     let mut last_err: Option<E> = None;
     while begin.saturating_elapsed() < timeout {
         match f().await {
@@ -816,9 +847,16 @@ impl ClusterDataStats {
 
     pub fn check_region_version_match(&self, pd_client: &dyn PdClientExt) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
-        for region in regions {
+        check_regions_boundary(&[], &[], &regions)
+            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
+        for region in &regions {
             let region_id = region.get_id();
-            let region_shard_stats = self.get_region_shard_stats(region_id).unwrap();
+            let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
+                format!(
+                    "region not found in cluster, region:{:?}, cluster:{:?}",
+                    region, self.regions
+                )
+            })?;
             if region_shard_stats.total_size == 0 {
                 continue;
             }
@@ -841,11 +879,23 @@ impl ClusterDataStats {
         bucket_size: u64,
     ) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
-        for region in regions {
+        check_regions_boundary(&[], &[], &regions)
+            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
+        for region in &regions {
             let region_id = region.get_id();
-            let region_shard_stats = self.get_region_shard_stats(region_id).unwrap();
-            let shard_size = region_shard_stats.total_size;
-            if shard_size == 0 {
+            let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
+                format!(
+                    "region not found in cluster, region:{:?}, cluster:{:?}",
+                    region, self.regions
+                )
+            })?;
+            // Concern about write cf L1+ only. See `Peer::update_bucket`.
+            let shard_size_for_bucket: u64 = region_shard_stats.cfs[WRITE_CF]
+                .levels
+                .iter()
+                .map(|l| l.data_size + l.in_use_blob_size)
+                .sum();
+            if shard_size_for_bucket == 0 {
                 continue;
             }
             if let Some(buckets) = pd_client.get_buckets(region_id) {
@@ -856,24 +906,25 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = (shard_size + bucket_size - 1) / bucket_size;
+                let expected_bucket_count = (shard_size_for_bucket + bucket_size - 1) / bucket_size;
                 let actual_bucket_count = buckets.count() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err(format!(
-                        "region {} buckets {:?}, shard size {}, expected {}, actual {}, region {:?}",
+                        "region {} buckets {:?}, shard_size_for_bucket {}, expected {}, actual {}, region {:?}, shard stats {:?}",
                         region_id,
                         buckets,
-                        shard_size,
+                        shard_size_for_bucket,
                         expected_bucket_count,
                         actual_bucket_count,
                         region,
+                        region_shard_stats,
                     ));
                 };
             } else {
                 return Err(format!(
-                    "region {} no buckets, shard size {}, region {:?}",
-                    region_id, shard_size, region,
+                    "region {} no buckets, shard_size_for_bucket {}, region {:?}",
+                    region_id, shard_size_for_bucket, region,
                 ));
             }
         }

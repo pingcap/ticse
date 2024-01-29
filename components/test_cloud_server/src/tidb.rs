@@ -10,55 +10,74 @@ use std::{
     time::Duration,
 };
 
-use bstr::ByteSlice;
-use bytes::Bytes;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
-use hyper::{Body, Method, Request};
-use pd_client::{pd_control::PdControl, PdClient};
-use security::{HttpClient, SecurityConfig, SecurityManager};
-use serde_derive::Serialize;
+use pd_client::{
+    pd_control::{PdControl, PdScheduleConfig},
+    PdClient,
+};
+use security::{RestfulClient, SecurityConfig, SecurityManager};
+use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tikv_util::{box_err, debug, info};
+use tikv_util::{box_err, info};
 
 use crate::try_wait_result_async;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
+pub enum PdServerMode {
+    Normal,
+    MicroServices { tso_count: u16 },
+}
+
 /// Starts/stops pd-servers and provides interfaces such as PD endpoints.
 pub struct PdServers {
+    mode: PdServerMode,
     bin_path: PathBuf,
     data_path: PathBuf,
     port_base: u16,
     pre_alloc_keyspaces: u16,
+    schedule_config: PdScheduleConfig,
 
     security_mgr: Arc<SecurityManager>,
 
-    children: DashMap<u16 /* idx */, process::Child>,
+    servers: DashMap<u16 /* idx */, process::Child>,
+    tso_svcs: DashMap<u16 /* idx */, process::Child>,
 }
 
 impl PdServers {
     pub fn new(
+        mode: PdServerMode,
         bin_path: PathBuf,
         data_path: PathBuf,
         port_base: u16,
         pre_alloc_keyspaces: u16,
+        schedule_config: PdScheduleConfig,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
         Self {
+            mode,
             bin_path,
             data_path,
             port_base,
             pre_alloc_keyspaces,
+            schedule_config,
             security_mgr,
-            children: DashMap::new(),
+            servers: DashMap::new(),
+            tso_svcs: DashMap::new(),
         }
     }
 
     pub fn start(&self, count: u16) {
         for idx in 0..count {
             self.start_single(idx, count);
+        }
+
+        if let PdServerMode::MicroServices { tso_count } = self.mode {
+            for idx in 0..tso_count {
+                self.start_single_tso_service(idx);
+            }
         }
     }
 
@@ -72,17 +91,21 @@ impl PdServers {
 
         let config_file = self.data_path.join(format!("pd-{idx}.toml"));
         let config = PdConfig {
-            keyspace: PdConfigKeyspace {
+            keyspace: PdKeyspaceConfig {
                 pre_alloc: (1..=self.pre_alloc_keyspaces)
                     .map(|i| keyspace_name_by_idx(i))
                     .collect(),
             },
+            schedule: self.schedule_config.clone(),
             ..Default::default()
         };
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
         let mut cmd = Command::new(&self.bin_path);
+        if matches!(self.mode, PdServerMode::MicroServices { .. }) {
+            cmd.arg("services").arg("api");
+        }
         cmd.arg(format!("--name=pd-{}", idx))
             .arg(format!("--data-dir={}", data_dir.display()))
             .arg(format!("--log-file={}", log_file.display()))
@@ -98,8 +121,32 @@ impl PdServers {
             .arg(format!("--config={}", config_file.display()));
         info!("start pd-server"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
-        let old = self.children.insert(idx, child);
+        let old = self.servers.insert(idx, child);
         assert!(old.is_none(), "pd-{} already started (but dead ?)", idx);
+    }
+
+    fn start_single_tso_service(&self, idx: u16) {
+        let log_file = self.data_path.join(format!("pd-tso-{idx}.log"));
+        let mut cmd = Command::new(&self.bin_path);
+        cmd.arg("services")
+            .arg("tso")
+            .arg(format!(
+                "--backend-endpoints={}",
+                self.endpoints_with_scheme().join(",")
+            ))
+            .arg(format!(
+                "--listen-addr=http://127.0.0.1:{}",
+                self.tso_svc_port(idx)
+            ))
+            .arg(format!(
+                "--advertise-listen-addr=http://127.0.0.1:{}",
+                self.tso_svc_port(idx)
+            ))
+            .arg(format!("--log-file={}", log_file.display()));
+        info!("start pd-server tso"; "cmd" => ?cmd);
+        let child = cmd.spawn().unwrap();
+        let old = self.tso_svcs.insert(idx, child);
+        assert!(old.is_none(), "pd-tso-{} already started (but dead ?)", idx);
     }
 
     pub fn client_port(&self, idx: u16) -> u16 {
@@ -110,12 +157,26 @@ impl PdServers {
         self.client_port(idx) + 1
     }
 
+    pub fn tso_svc_port(&self, idx: u16) -> u16 {
+        self.client_port(idx) + 100
+    }
+
     pub fn endpoints(&self) -> Vec<String> {
-        self.children
+        self.servers
             .iter()
             .map(|kv| {
                 let idx = *kv.key();
                 format!("127.0.0.1:{}", self.client_port(idx))
+            })
+            .collect()
+    }
+
+    pub fn endpoints_with_scheme(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .map(|kv| {
+                let idx = *kv.key();
+                format!("http://127.0.0.1:{}", self.client_port(idx))
             })
             .collect()
     }
@@ -137,7 +198,7 @@ impl PdServers {
                     }
                 })
             },
-            timeout,
+            timeout.as_secs() as usize,
         )
         .await
         .unwrap_or_else(|e| panic!("wait PD healthy timeout: {:?}", e));
@@ -160,7 +221,7 @@ impl PdServers {
                     }
                 })
             },
-            timeout,
+            timeout.as_secs() as usize,
         )
         .await
         .unwrap_or_else(|e| panic!("wait PD get_tso timeout: {:?}", e));
@@ -193,8 +254,8 @@ impl PdServers {
             .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e))
     }
 
-    pub fn stop(&self, idx: u16) {
-        let (_, mut child) = self.children.remove(&idx).unwrap();
+    pub fn stop(&self, idx: u16, children: &DashMap<u16, process::Child>) {
+        let (_, mut child) = children.remove(&idx).unwrap();
         // TODO: gracefully stop by SIGINT
         child.kill().unwrap_or_else(|err| {
             panic!("pd-{} has exited unexpectedly: {}", idx, err);
@@ -202,9 +263,14 @@ impl PdServers {
     }
 
     pub fn stop_all(&self) {
-        let children = self.children.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
-        for idx in children {
-            self.stop(idx);
+        let tso_svcs = self.tso_svcs.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+        for idx in tso_svcs {
+            self.stop(idx, &self.tso_svcs);
+        }
+
+        let servers = self.servers.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+        for idx in servers {
+            self.stop(idx, &self.servers);
         }
     }
 }
@@ -261,7 +327,7 @@ impl TidbServers {
         }
     }
 
-    pub fn start(&self, idx: u16, pd_endpoints: &[String]) {
+    pub fn start(&self, idx: u16, pd_endpoints: &[String], log_level: &str) {
         let pd_endpoints = pd_endpoints.join(",");
         let log_file = self.data_path.join(format!("tidb-{idx}.log"));
         let slow_log_file = self.data_path.join(format!("tidb-slow-{idx}.log"));
@@ -274,9 +340,10 @@ impl TidbServers {
         fs::write(&config_file, toml).unwrap();
 
         let mut cmd = Command::new(&self.bin_path);
-        cmd.arg("-L=info")
+        cmd.arg(format!("-L={}", log_level))
             .arg("--store=tikv")
             .arg("--host=127.0.0.1")
+            .arg("--status-host=127.0.0.1")
             .arg(format!("--path={}", pd_endpoints))
             .arg(format!("-P={}", self.port(idx)))
             .arg(format!("--status={}", self.status_port(idx)))
@@ -310,14 +377,14 @@ impl TidbServers {
                     }
                 })
             },
-            timeout,
+            timeout.as_secs() as usize,
         )
         .await
         .unwrap_or_else(|e| panic!("wait TiDB-{} healthy timeout: {:?}", idx, e));
         info!("TiDB-{idx} is ready");
     }
 
-    pub async fn must_all_health(&self, timeout: Duration) {
+    pub async fn must_all_healthy(&self, timeout: Duration) {
         let all = self.get_all_indexes();
         for idx in all {
             self.must_healthy(idx, timeout).await;
@@ -359,8 +426,10 @@ impl ops::Deref for TidbCluster {
 
 impl TidbCluster {
     pub fn new(
+        pd_mode: PdServerMode,
         pd_bin: PathBuf,
         pd_port_base: u16,
+        pd_schedule_config: PdScheduleConfig,
         tidb_bin: PathBuf,
         tidb_port_base: u16,
         tidb_status_port_base: u16,
@@ -374,10 +443,12 @@ impl TidbCluster {
         let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
 
         let pd = PdServers::new(
+            pd_mode,
             pd_bin,
             base_path.path().to_owned(),
             pd_port_base,
             pre_alloc_keyspaces,
+            pd_schedule_config,
             security_mgr.clone(),
         );
         let tidb = TidbServers::new(
@@ -422,13 +493,13 @@ impl TidbClusterCore {
         self.pd.must_healthy(timeout).await;
     }
 
-    pub async fn start_tidb(&self, count: u16, timeout: Duration) {
+    pub async fn start_tidb(&self, count: u16, timeout: Duration, log_level: &str) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
-        for idx in 1..count {
-            self.tidb.start(idx, &pd_endpoints);
+        for idx in 1..=count {
+            self.tidb.start(idx, &pd_endpoints, log_level);
         }
-        self.tidb.must_all_health(timeout).await;
+        self.tidb.must_all_healthy(timeout).await;
     }
 }
 
@@ -452,17 +523,18 @@ impl ConnParams {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct PdConfig {
-    replication: PdConfigReplication,
-    keyspace: PdConfigKeyspace,
+    replication: PdReplicationConfig,
+    keyspace: PdKeyspaceConfig,
+    schedule: PdScheduleConfig,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
-struct PdConfigReplication {
+struct PdReplicationConfig {
     max_replicas: usize,
 }
 
-impl Default for PdConfigReplication {
+impl Default for PdReplicationConfig {
     fn default() -> Self {
         Self { max_replicas: 3 }
     }
@@ -470,7 +542,7 @@ impl Default for PdConfigReplication {
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
-struct PdConfigKeyspace {
+struct PdKeyspaceConfig {
     pre_alloc: Vec<String>,
 }
 
@@ -480,76 +552,39 @@ struct TidbConfig {
     keyspace_name: String,
 }
 
-const TIDB_STATUS_PATH: &str = "status";
+const TIDB_HEALTH_PATH: &str = "health";
+
+// Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.1-keyspace/server/health_handler.go
+// {"status":"up","token":"keyspace_a"}
+#[derive(Default, Deserialize, Debug)]
+#[serde(default)]
+struct TidbHealth {
+    status: String, // "up" or "down"
+    token: String,  // keyspace name
+}
 
 /// TidbControl provides access to HTTP APIs of TiDB, which are not included in
 /// gRPC interface. It's also expected to act like the tool `tidb-ctl`.
 #[derive(Clone)]
 pub struct TidbControl {
-    security_mgr: Arc<SecurityManager>,
-    endpoint: String,
-    client: HttpClient,
+    client: RestfulClient,
 }
 
 impl TidbControl {
     pub fn new(endpoint: String, security_mgr: Arc<SecurityManager>) -> Self {
-        let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
-        Self {
-            endpoint,
-            security_mgr,
-            client,
-        }
-    }
-
-    async fn request_restful(
-        &self,
-        path: String,
-        method: Method,
-        body_data: Option<Vec<u8>>,
-    ) -> Result<Bytes> {
-        let uri = self
-            .security_mgr
-            .build_uri(format!("{}/{}", self.endpoint, path))?;
-        let req = Request::builder()
-            .method(method.clone())
-            .uri(uri)
-            .body(match body_data {
-                Some(ref data) => Body::from(data.to_owned()),
-                None => Body::empty(),
-            })
-            .unwrap();
-        let resp = self.client.request(req).await;
-        match resp {
-            Err(e) => Err(box_err!("request {} failed {:?}", path, e)),
-            Ok(resp) => {
-                let status = resp.status();
-                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-                if status.is_success() {
-                    Ok(body)
-                } else {
-                    Err(box_err!(
-                        "TiDB({}) path {} return error: {}: {}",
-                        self.endpoint,
-                        path,
-                        status,
-                        body.to_str_lossy()
-                    ))
-                }
-            }
-        }
+        let client = RestfulClient::new("tidb-ctl", vec![endpoint], security_mgr).unwrap();
+        Self { client }
     }
 
     pub async fn health(&self) -> Result<()> {
-        match self
-            .request_restful(TIDB_STATUS_PATH.to_string(), Method::GET, None)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let err = Err(box_err!("check TiDB healthy failed: {:?}", e));
-                debug!("{:?}", err);
-                err
+        let resp = self.client.get::<TidbHealth>(TIDB_HEALTH_PATH).await;
+        match resp {
+            Ok(health) if health.status == "up" => {
+                info!("tidb-ctl: health: {:?}", health);
+                Ok(())
             }
+            Ok(health) => Err(box_err!("tidb-ctl: unhealthy: {:?}", health)),
+            Err(e) => Err(box_err!("tidb-ctl: check healthy failed: {:?}", e)),
         }
     }
 }
