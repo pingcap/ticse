@@ -207,12 +207,12 @@ impl WalHeader {
         buf.put_u32_le(self.epoch_id);
     }
 
-    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(mut buf: &[u8], offset: u64) -> Result<Self> {
         if buf.len() < Self::len() {
             return Err(Error::Corruption {
                 msg: format!("WAL header mismatch: len {}", buf.len()),
                 epoch_id: 0,
-                offset: 0,
+                offset,
                 data: buf.to_vec(),
             });
         }
@@ -221,7 +221,7 @@ impl WalHeader {
             return Err(Error::Corruption {
                 msg: format!("WAL magic number mismatch: magic_number {:x}", magic_number),
                 epoch_id: 0,
-                offset: 0,
+                offset,
                 data: buf.to_vec(),
             });
         }
@@ -231,12 +231,12 @@ impl WalHeader {
     }
 }
 
-pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
+pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32, offset: u64) -> Result<WalHeader> {
     let filename = wal_file_name(dir, epoch_id);
     if let Ok(mut file) = File::open(filename) {
         let mut buf = vec![0u8; WalHeader::len()];
         if file.read_exact(&mut buf).is_ok() {
-            return match WalHeader::decode(&buf) {
+            return match WalHeader::decode(&buf, offset) {
                 Ok(header) => {
                     if header.epoch_id != epoch_id {
                         return Err(Error::Corruption {
@@ -245,7 +245,7 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
                                 header.epoch_id, epoch_id
                             ),
                             epoch_id,
-                            offset: 0,
+                            offset,
                             data: buf.to_vec(),
                         });
                     }
@@ -359,7 +359,7 @@ impl WalWriter {
             self.current_version = self.version;
             self.write_header()?;
         } else {
-            match check_wal_header(self.dir.as_path(), epoch_id) {
+            match check_wal_header(self.dir.as_path(), epoch_id, self.file_off) {
                 Ok(wal_header) => {
                     self.current_version = wal_header.version;
                 }
@@ -558,6 +558,6 @@ mod tests {
         let wal_header = WalHeader::new(V1, 1);
         let mut buf = [0_u8; WalHeader::len()];
         wal_header.encode_to(buf.as_mut_slice());
-        assert_eq!(WalHeader::decode(buf.as_slice()).unwrap(), wal_header);
+        assert_eq!(WalHeader::decode(buf.as_slice(), 0).unwrap(), wal_header);
     }
 }

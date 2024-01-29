@@ -102,8 +102,9 @@ impl WalIterator {
     ) -> Result<WalHeader> {
         let mut buf = [0u8; WalHeader::len()];
         reader.read_exact(&mut buf)?;
+        let offset = self.offset;
         self.offset += WalHeader::len() as u64;
-        match WalHeader::decode(&buf) {
+        match WalHeader::decode(&buf, offset) {
             Ok(header) => Ok(header),
             Err(err) => {
                 // Haven't written the header.
