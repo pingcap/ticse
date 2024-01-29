@@ -207,12 +207,12 @@ impl WalHeader {
         buf.put_u32_le(self.epoch_id);
     }
 
-    pub(crate) fn decode(mut buf: &[u8], offset: u64) -> Result<Self> {
+    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
             return Err(Error::Corruption {
                 msg: format!("WAL header mismatch: len {}", buf.len()),
                 epoch_id: 0,
-                offset,
+                offset: 0,
                 data: buf.to_vec(),
             });
         }
@@ -221,7 +221,7 @@ impl WalHeader {
             return Err(Error::Corruption {
                 msg: format!("WAL magic number mismatch: magic_number {:x}", magic_number),
                 epoch_id: 0,
-                offset,
+                offset: 0,
                 data: buf.to_vec(),
             });
         }
@@ -236,7 +236,7 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32, offset: u64) -> Result
     if let Ok(mut file) = File::open(filename) {
         let mut buf = vec![0u8; WalHeader::len()];
         if file.read_exact(&mut buf).is_ok() {
-            return match WalHeader::decode(&buf, offset) {
+            return match WalHeader::decode(&buf) {
                 Ok(header) => {
                     if header.epoch_id != epoch_id {
                         return Err(Error::Corruption {
@@ -558,6 +558,6 @@ mod tests {
         let wal_header = WalHeader::new(V1, 1);
         let mut buf = [0_u8; WalHeader::len()];
         wal_header.encode_to(buf.as_mut_slice());
-        assert_eq!(WalHeader::decode(buf.as_slice(), 0).unwrap(), wal_header);
+        assert_eq!(WalHeader::decode(buf.as_slice()).unwrap(), wal_header);
     }
 }
