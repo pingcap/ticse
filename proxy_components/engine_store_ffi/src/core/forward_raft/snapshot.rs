@@ -7,7 +7,7 @@ use crate::{
     fatal,
 };
 
-fn retrieve_sst_files(snap: &store::Snapshot) -> Vec<(PathBuf, ColumnFamilyType)> {
+pub fn retrieve_sst_files(snap: &store::Snapshot) -> Vec<(PathBuf, ColumnFamilyType)> {
     let mut sst_views: Vec<(PathBuf, ColumnFamilyType)> = vec![];
     let mut ssts = vec![];
     for cf_file in snap.cf_files() {
@@ -164,7 +164,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             return;
         });
         let region_id = ob_region.get_id();
-        if self.post_apply_snapshot_for_fap_snapshot(ob_region, peer_id, snap_key) {
+        if self.post_apply_snapshot_for_fap_snapshot(ob_region, peer_id, snap_key, Some(snap)) {
             // Already handled as an fap snapshot.
             return;
         }

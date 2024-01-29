@@ -4,6 +4,8 @@ use crate::{
     ffi::interfaces_ffi::FastAddPeerStatus,
 };
 
+pub const INVALID_CREATES_NAME: &[u8] = b"!!!!!!!~~~~~~~";
+
 pub fn get_region_local_state<EK: engine_traits::KvEngine>(
     engine: &EK,
     region_id: u64,
@@ -210,7 +212,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                             Ordering::SeqCst,
                         );
                     }
-                    // TODO include create
                     is_replicated = o.get().replicated_or_created.load(Ordering::SeqCst);
                 }
                 MapEntry::Vacant(v) => {
@@ -305,7 +306,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             return true;
         }
 
-        info!("fast path: ongoing {}:{} {}, fetch data from remote peer", self.store_id, region_id, new_peer_id;
+        debug!("fast path: ongoing {}:{} {}, fetch data from remote peer", self.store_id, region_id, new_peer_id;
             "to_peer_id" => msg.get_to_peer().get_id(),
             "from_peer_id" => msg.get_from_peer().get_id(),
             "region_id" => region_id,
@@ -402,7 +403,11 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                             self.store_id, region_id, new_peer_id, s;
                             "region_id" => region_id,
                         );
-                        self.fap_fallback_to_slow(region_id);
+                        // We don't fallback if the fap snapshot is persisted,
+                        // Because it has been sent, or has not been sent.
+                        // So we can't decide whether to use fallback to clean the previous
+                        // snapshot. Any later error will cause fap snapshot
+                        // mismatch.
                         return false;
                     }
                 };
@@ -413,7 +418,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                     self.store_id, region_id, new_peer_id, e;
                     "region_id" => region_id,
                 );
-                self.fap_fallback_to_slow(region_id);
                 return false;
             }
         };
@@ -475,7 +479,21 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
         }
 
-        // Build fake snapshot protobuf message response
+        // Find term of entry at applied_index.
+        let applied_index = apply_state.get_applied_index();
+        let applied_term =
+            self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")?;
+        // Will otherwise cause "got message with lower index than committed" loop.
+        // Maybe this can be removed, since fb0917bfa44ec1fc55967 can pass if we remove
+        // this constraint.
+        self.check_entry_at_index(
+            region_id,
+            apply_state.get_commit_index(),
+            new_peer_id,
+            "commit_index",
+        )?;
+
+        // Build snapshot by do_snapshot
         let mut pb_snapshot: eraftpb::Snapshot = Default::default();
 
         // Set empty changeset
@@ -497,10 +515,11 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             snap.set_outer_end(end_key.to_vec());
             // snap.set_inner_key_off(inner_key_off);
             snap.set_data_sequence(index);
-            // let props = snap.mut_properties();
-            // props.set_shard_id(region_id);
-            // props.mut_keys().push("term".to_string());
-            // props.mut_values().push(term.to_le_bytes().to_vec());
+            let mut l0_create = kvenginepb::L0Create::new();
+            l0_create.set_id(0);
+            l0_create.set_smallest(INVALID_CREATES_NAME.to_vec());
+            l0_create.set_biggest(INVALID_CREATES_NAME.to_vec());
+            snap.mut_l0_creates().push(l0_create);
         }
         let snap_data = encode_snap_data(&new_region, &change_set);
         pb_snapshot.set_data(snap_data);
