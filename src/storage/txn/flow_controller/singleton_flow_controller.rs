@@ -8,7 +8,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
-        Arc,
+        Arc, Mutex,
     },
     thread::{Builder, JoinHandle},
     time::Duration,
@@ -142,6 +142,16 @@ impl EngineFlowController {
             enabled: Arc::new(AtomicBool::new(config.enable)),
             tx: Some(tx),
             handle: Some(checker.start(rx, flow_info_receiver)),
+        }
+    }
+
+    pub fn new_for_cloud(config: &FlowControlConfig, limiter: Arc<Limiter>) -> Self {
+        Self {
+            discard_ratio: Arc::new(AtomicU32::new(0)),
+            limiter,
+            enabled: Arc::new(AtomicBool::new(config.enable)),
+            tx: None,
+            handle: None,
         }
     }
 }
@@ -986,6 +996,68 @@ impl<E: CfNamesExt + FlowControlFactorsExt + Send + 'static> FlowChecker<E> {
             throttle as i64
         });
         self.limiter.set_speed_limit(throttle)
+    }
+}
+
+pub struct CloudStoreLimiter {
+    enabled: bool, // TODO: support online enable/disable
+    last_record_time: Mutex<Instant>,
+
+    limiter: Arc<tikv_util::time::Limiter>,
+    memtables_size_threshold: u64,
+}
+
+impl CloudStoreLimiter {
+    pub fn new(
+        enabled: bool,
+        limiter: Arc<tikv_util::time::Limiter>,
+        memtables_size_threshold: u64,
+    ) -> CloudStoreLimiter {
+        Self {
+            enabled,
+            last_record_time: Mutex::new(Instant::now_coarse()),
+            limiter,
+            memtables_size_threshold,
+        }
+    }
+
+    fn update_speed_limit(&self, throttle: f64) {
+        if self.enabled {
+            // Speed limit must be positive.
+            // And we don't set speed to infinite even if throttle is larger than a big
+            // value. `update_memtables_size` has a update interval of 10
+            // seconds. It may not be safe to set speed to unlimited.
+            let throttle = throttle.max(MIN_THROTTLE_SPEED);
+            self.limiter.set_speed_limit(throttle);
+            SCHED_THROTTLE_FLOW_GAUGE.set(throttle as i64);
+        }
+        self.update_statistics();
+    }
+
+    fn update_statistics(&self) {
+        let mut last_record_time = self.last_record_time.lock().unwrap();
+        let dur = last_record_time.saturating_elapsed_secs();
+        if dur < f64::EPSILON {
+            return;
+        }
+        let rate = self.limiter.total_bytes_consumed() as f64 / dur;
+        *last_record_time = Instant::now_coarse();
+        self.limiter.reset_statistics();
+        drop(last_record_time);
+
+        SCHED_WRITE_FLOW_GAUGE.set(rate as i64);
+    }
+}
+
+impl rfstore::store::StoreLimiterTrait for CloudStoreLimiter {
+    fn update_memtables_size(&self, memtables_size: u64) {
+        let throttle = self.memtables_size_threshold.saturating_sub(memtables_size);
+        info!("CloudStoreLimiter::update_speed_limit";
+            "throttle" => throttle,
+            "memtables_size" => memtables_size,
+            "enabled" => self.enabled,
+        );
+        self.update_speed_limit(throttle as f64);
     }
 }
 

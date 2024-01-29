@@ -4,7 +4,7 @@ pub mod tablet_flow_controller;
 
 use std::time::Duration;
 
-pub use singleton_flow_controller::EngineFlowController;
+pub use singleton_flow_controller::{CloudStoreLimiter, EngineFlowController};
 pub use tablet_flow_controller::TabletFlowController;
 
 pub enum FlowController {

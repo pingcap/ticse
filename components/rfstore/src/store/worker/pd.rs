@@ -49,7 +49,7 @@ use yatp::Remote;
 use crate::{
     store::{
         encode_split_flag_encryption_keys, raw_end_key, raw_start_key, Callback, CasualMessage,
-        PeerMsg, PeerTag, RegionIdVer, RegionMap, StoreInfo, StoreMsg,
+        PeerMsg, PeerTag, RegionIdVer, RegionMap, StoreInfo, StoreLimiterTrait, StoreMsg,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -380,6 +380,9 @@ pub struct PdRunner {
     concurrency_manager: ConcurrencyManager,
     remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
+
+    // Used to set speed limit by store statistics.
+    store_limiter: Arc<dyn StoreLimiterTrait>,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -422,6 +425,7 @@ impl PdRunner {
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
+        store_limiter: Arc<dyn StoreLimiterTrait>,
     ) -> PdRunner {
         // TODO(x): support stats monitor.
         let cluster_id = pd_client.get_cluster_id().unwrap();
@@ -441,6 +445,7 @@ impl PdRunner {
             concurrency_manager,
             remote,
             kv,
+            store_limiter,
         }
     }
 
@@ -841,6 +846,9 @@ impl PdRunner {
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["raft", ""])
             .set(rf_engine_stats.total_mem_size as i64);
+
+        self.store_limiter
+            .update_memtables_size(kv_engine_stats.mem_tables_size);
 
         // TODO(x): set slow score
 

@@ -13,7 +13,8 @@ use raftstore::{
 };
 use resource_metering::ResourceTagFactory;
 use rfstore::store::{
-    self, store_fsm::StoreMeta, Config as StoreConfig, Engines, PdTask, RaftBatchSystem, Transport,
+    self, store_fsm::StoreMeta, Config as StoreConfig, Engines, PdTask, RaftBatchSystem,
+    StoreLimiterTrait, Transport,
 };
 use tikv::{
     import::SstImporter,
@@ -165,6 +166,7 @@ impl Node {
         coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
+        store_limiter: Arc<dyn StoreLimiterTrait>,
     ) -> Result<()> {
         let store_id = self.id();
         store_meta.store_id = Some(store_id);
@@ -192,6 +194,7 @@ impl Node {
             coprocessor_host,
             importer,
             concurrency_manager,
+            store_limiter,
         )?;
 
         Ok(())
@@ -357,6 +360,7 @@ impl Node {
         coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
+        store_limiter: Arc<dyn StoreLimiterTrait>,
     ) -> Result<()> {
         let store_id = store_meta.store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -380,6 +384,7 @@ impl Node {
             coprocessor_host,
             importer,
             concurrency_manager,
+            store_limiter,
         )?;
         Ok(())
     }

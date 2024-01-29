@@ -128,11 +128,6 @@ impl Config {
         }
         self.io_rate_limit.validate()?;
 
-        if self.flow_control.enable {
-            warn!("Cloud storage engine doesn't support flow control in scheduler");
-            self.flow_control.enable = false;
-        }
-
         Ok(())
     }
 
@@ -172,6 +167,8 @@ pub struct FlowControlConfig {
     pub soft_pending_compaction_bytes_limit: ReadableSize,
     #[online_config(skip)]
     pub hard_pending_compaction_bytes_limit: ReadableSize,
+    // cloud storage engine does flow controller by total size of memtables, the threshold of which
+    // is calculated by `memtables_threshold * rocksdb.writecf.write_buffer_size`.
     #[online_config(skip)]
     pub memtables_threshold: u64,
     #[online_config(skip)]
@@ -181,11 +178,10 @@ pub struct FlowControlConfig {
 impl Default for FlowControlConfig {
     fn default() -> FlowControlConfig {
         FlowControlConfig {
-            // NOTE: cloud storage engine doesn't support it.
             enable: false,
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
-            memtables_threshold: 5,
+            memtables_threshold: 16, // threshold of memtables size defaults to 16 * 128MB = 2GB
             l0_files_threshold: 20,
         }
     }

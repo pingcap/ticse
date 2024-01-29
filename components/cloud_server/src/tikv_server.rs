@@ -67,7 +67,7 @@ use tikv::{
     storage::{
         self,
         mvcc::MvccConsistencyCheckObserver,
-        txn::flow_controller::{EngineFlowController, FlowController},
+        txn::flow_controller::{CloudStoreLimiter, EngineFlowController, FlowController},
     },
 };
 use tikv_kv::Engine;
@@ -78,7 +78,7 @@ use tikv_util::{
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
     thread_group::GroupProperties,
-    time::{Duration, Instant, Monitor},
+    time::{Duration, Instant, Limiter, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
     PANIC_REGION_FILE_PREFIX,
 };
@@ -499,6 +499,22 @@ impl TikvServer {
     fn init_servers<F: KvFormat>(&mut self) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
+        let limiter = Arc::new(
+            <Limiter>::builder(f64::INFINITY)
+                .refill(Duration::from_millis(1))
+                .build(),
+        );
+        let flow_controller = Arc::new(FlowController::Singleton(
+            EngineFlowController::new_for_cloud(&self.config.storage.flow_control, limiter.clone()),
+        ));
+        let memtables_size_threshold = self.config.rocksdb.writecf.write_buffer_size.0
+            * self.config.storage.flow_control.memtables_threshold;
+        let store_limiter = Arc::new(CloudStoreLimiter::new(
+            self.config.storage.flow_control.enable,
+            limiter,
+            memtables_size_threshold,
+        ));
+
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
         cfg_controller.register(
@@ -596,7 +612,7 @@ impl TikvServer {
             lock_mgr.clone(),
             self.concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
-            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            flow_controller,
             reporter,
             resource_tag_factory.clone(),
             Arc::clone(&self.quota_limiter),
@@ -721,6 +737,7 @@ impl TikvServer {
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             self.concurrency_manager.clone(),
+            store_limiter,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 

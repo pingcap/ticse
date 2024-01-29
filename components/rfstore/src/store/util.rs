@@ -345,3 +345,10 @@ impl kvengine::IdAllocator for PdIdAllocator {
         }
     }
 }
+
+// Used to update statistics for speed limit.
+// See `CloudStoreLimiter`.
+// It's a trait here to avoid cyclic dependency.
+pub trait StoreLimiterTrait: std::marker::Send + std::marker::Sync + 'static {
+    fn update_memtables_size(&self, memtables_size: u64);
+}
