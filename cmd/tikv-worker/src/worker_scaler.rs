@@ -614,21 +614,22 @@ impl WorkerScaler {
         let start = Instant::now();
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
-            let pods_map = self.pods_map.lock().await;
-            let worker_pod = pods_map.get(task_id);
-
-            if let Some(worker_pod) = worker_pod {
-                if worker_pod.svc_name.len() == 0 {
-                    if start.saturating_elapsed() > timeout {
-                        warn!("{} wait for load data worker timeout", task_id);
-                        return None;
-                    }
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    continue;
+            {
+                let pods_map = self.pods_map.lock().await;
+                let worker_pod = pods_map.get(task_id);
+                if worker_pod.is_none() {
+                    return None;
                 }
-                return self.get_worker_addr(worker_pod);
+                let worker_pod = worker_pod.unwrap();
+                if worker_pod.svc_name.len() != 0 {
+                    return self.get_worker_addr(worker_pod);
+                }
             }
-            return None;
+            if start.saturating_elapsed() > timeout {
+                warn!("{} wait for load data worker timeout", task_id);
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
 
