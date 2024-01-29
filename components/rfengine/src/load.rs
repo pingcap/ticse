@@ -97,7 +97,7 @@ impl RfEngineCore {
                 let file = fs::File::options()
                     .write(true)
                     .open(wal_file_name(self.wal_dir(), epoch_id))?;
-                file.write_all_at(&vec![0u8; BATCH_HEADER_SIZE], offset)?;
+                file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
                 file.sync_all()?;
             }
         }
@@ -276,7 +276,7 @@ mod tests {
             // Do nothing.
         })
         .unwrap();
-        let offset = it.offset;
+
         // Write some corrupted data to the last page of the async wal file.
         let filename = wal_file_name(dir_path, current_epoch);
         let file = OpenOptions::new()
@@ -284,10 +284,10 @@ mod tests {
             .write(true)
             .open(filename)
             .unwrap();
-        let write_offset = offset - 4096 + BATCH_HEADER_SIZE as u64;
+        let write_offset = it.offset - 4096 + BATCH_HEADER_SIZE as u64;
 
-        info!("write corrupted data to offset: {}", write_offset);
-        file.write_all_at(&vec![0u8; 10], write_offset).unwrap();
+        info!("write corrupted data to async wal offset: {}", write_offset);
+        file.write_all_at(&[0u8; 10], write_offset).unwrap();
         file.sync_all().unwrap();
         drop(file);
 
@@ -313,13 +313,14 @@ mod tests {
         let writer = engine.writer.lock().unwrap();
         let current_epoch = writer.epoch_id;
 
-        let mut it = WalIterator::new(dir_path.to_owned(), current_epoch);
-        it.iterate_batch(|_, _| {
-            // Do nothing.
-        })
-        .unwrap();
-        let offset = it.offset;
+        let mut async_it = WalIterator::new(dir_path.to_owned(), current_epoch);
+        async_it
+            .iterate_batch(|_, _| {
+                // Do nothing.
+            })
+            .unwrap();
 
+        let offset = async_it.offset;
         // Truncate the last write batch of async wal file.
         let filename = wal_file_name(dir_path, current_epoch);
         let file = OpenOptions::new().write(true).open(filename).unwrap();
@@ -327,24 +328,24 @@ mod tests {
             "truncate async wal to offset: {}",
             offset - 4096 + BATCH_HEADER_SIZE as u64
         );
-        file.write_all_at(&vec![0u8; BATCH_HEADER_SIZE], offset - 4096)
+        file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset - 4096)
             .unwrap();
         file.sync_all().unwrap();
         drop(file);
 
         let filename = wal_file_name(&async_wal_path, current_epoch);
-        let mut it = WalIterator::new(async_wal_path.clone(), current_epoch);
-        it.iterate_batch(|_, _| {
-            // Do nothing.
-        })
-        .unwrap();
-        let offset = it.offset;
-        info!("before truncate sync wal offset: {}", offset);
+        let mut sync_it = WalIterator::new(async_wal_path, current_epoch);
+        sync_it
+            .iterate_batch(|_, _| {
+                // Do nothing.
+            })
+            .unwrap();
 
         // Write corrupted data to the last write batch of sync wal file.
         let file = OpenOptions::new().write(true).open(filename).unwrap();
-        let write_offset = offset - 4096 + BATCH_HEADER_SIZE as u64;
-        file.write_all_at(&vec![0u8; 10], write_offset).unwrap();
+        let write_offset = sync_it.offset - 4096 + BATCH_HEADER_SIZE as u64;
+        info!("write corrupted data to sync wal offset: {}", write_offset);
+        file.write_all_at(&[0u8; 10], write_offset).unwrap();
         file.sync_all().unwrap();
         drop(file);
 
