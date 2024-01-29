@@ -324,10 +324,7 @@ mod tests {
         // Truncate the last write batch of async wal file.
         let filename = wal_file_name(dir_path, current_epoch);
         let file = OpenOptions::new().write(true).open(filename).unwrap();
-        info!(
-            "truncate async wal to offset: {}",
-            offset - 4096 + BATCH_HEADER_SIZE as u64
-        );
+        info!("truncate async wal to offset: {}", offset - 4096);
         file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset - 4096)
             .unwrap();
         file.sync_all().unwrap();
