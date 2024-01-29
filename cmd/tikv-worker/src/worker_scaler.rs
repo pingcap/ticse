@@ -616,12 +616,8 @@ impl WorkerScaler {
         loop {
             {
                 let pods_map = self.pods_map.lock().await;
-                let worker_pod = pods_map.get(task_id);
-                if worker_pod.is_none() {
-                    return None;
-                }
-                let worker_pod = worker_pod.unwrap();
-                if worker_pod.svc_name.len() != 0 {
+                let worker_pod = pods_map.get(task_id)?;
+                if worker_pod.svc_name.is_empty() {
                     return self.get_worker_addr(worker_pod);
                 }
             }
