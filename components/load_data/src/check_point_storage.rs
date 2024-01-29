@@ -11,12 +11,14 @@ use std::{
 };
 
 use bytes::Bytes;
+use chrono::Utc;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
 use tikv_util::{debug, error, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
+    metrics::LOAD_DATA_TASK_STATE,
     task::TaskContext,
     Error,
 };
@@ -42,11 +44,18 @@ pub enum LoadDataWorkerState {
     IngestedSst = 100,
 }
 
+impl Default for LoadDataWorkerState {
+    fn default() -> Self {
+        Self::InitTask
+    }
+}
+
 impl LoadDataWorkerState {
     pub fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
         if !self.check_state(new_state) {
             return false;
         }
+
         *self = new_state;
         true
     }
@@ -87,9 +96,20 @@ impl LoadDataWorkerState {
         }
         false
     }
+
+    fn as_str(&self) -> &str {
+        match *self {
+            LoadDataWorkerState::InitTask => "InitTask",
+            LoadDataWorkerState::AddingChunks => "AddingChunks",
+            LoadDataWorkerState::BuildingSst => "BuildingSst",
+            LoadDataWorkerState::IngestingSst => "IngestingSst",
+            LoadDataWorkerState::IngestedSst => "IngestedSst",
+        }
+    }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct LoadDataCheckPointCtx {
     // From TaskContext.
     pub task_id: String, // Comes from TaskContext.
@@ -126,6 +146,12 @@ pub struct LocalFileInfo {
 
 impl LoadDataCheckPointCtx {
     pub fn new(task_ctx: TaskContext) -> Self {
+        let now = Utc::now();
+        let millis = now.timestamp_millis();
+        LOAD_DATA_TASK_STATE
+            .with_label_values(&[&task_ctx.task_id, LoadDataWorkerState::InitTask.as_str()])
+            .set(millis as f64);
+
         Self {
             task_id: task_ctx.clone().task_id,
             start_ts: task_ctx.start_ts,
@@ -273,6 +299,13 @@ impl LocalFileCheckPointStorage {
     fn transition(&mut self, new_state: LoadDataWorkerState) -> bool {
         let old_state = self.check_point_ctx.state;
         let is_succ = self.check_point_ctx.state.transition(new_state);
+        if old_state != new_state {
+            let now = Utc::now();
+            let millis = now.timestamp_millis();
+            LOAD_DATA_TASK_STATE
+                .with_label_values(&[&self.check_point_ctx.task_id, new_state.as_str()])
+                .set(millis as f64);
+        }
         if !is_succ {
             error!(
                 "{} [check point] transition try check state failed, from {:?} to {:?}",
@@ -320,7 +353,7 @@ impl LocalFileCheckPointStorage {
         // Update local file infos.
         for local_file_info in local_file_infos {
             self.check_point_ctx.local_file_infos.push(local_file_info);
-            info!(
+            debug!(
                 "{} [check point store] update local_file_infos {:?}",
                 self.check_point_ctx.task_id,
                 self.check_point_ctx.local_file_infos.clone()
@@ -624,14 +657,14 @@ mod tests {
             fs::remove_dir_all(check_point_dir.clone()).unwrap();
         }
         fs::create_dir(check_point_dir.clone()).unwrap();
-        let cancelled_task_check_point_file_expire_sec = 10;
+        let cancelled_task_check_point_file_expire_sec = 1;
 
         let task_id1 = "task_id_001".to_string();
         let store1 = make_test_check_point_storage(check_point_dir.clone(), task_id1);
 
         // Sleep a while, wait file update time exceeds the expected wait time.
         std::thread::sleep(Duration::from_secs(
-            cancelled_task_check_point_file_expire_sec + 1,
+            cancelled_task_check_point_file_expire_sec + 2,
         ));
 
         // The file corresponding to path2 did not pass the wait time and was not
@@ -672,5 +705,10 @@ mod tests {
             LocalFileCheckPointStorage::new(check_point, PathBuf::from(check_point_dir)).unwrap();
         store.flush_check_point_ctx().unwrap();
         store
+    }
+
+    #[test]
+    fn test_check_point_default() {
+        let _ = LocalFileCheckPointStorage::binary_to_check_point("{}");
     }
 }
