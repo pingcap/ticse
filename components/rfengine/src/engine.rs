@@ -134,8 +134,6 @@ pub struct RfEngineCore {
 
     pub(crate) lightweight: bool,
 
-    pub(crate) disable_wal_auto_recovery: bool,
-
     _lock: fslock::LockFile, // hold lock to avoid release
 }
 
@@ -195,7 +193,6 @@ impl RfEngineCore {
             }),
             engine_id,
             lightweight: cfg.lightweight_backup,
-            disable_wal_auto_recovery: cfg.disable_wal_auto_recovery,
             _lock: lock,
         };
         let async_offset = en.load(&manifest)?;

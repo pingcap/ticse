@@ -54,18 +54,7 @@ impl RfEngineCore {
                 Ok(_) => {
                     async_offset = async_it.offset;
                 }
-                Err(Error::Corruption {
-                    msg, offset, data, ..
-                }) => {
-                    if self.disable_wal_auto_recovery {
-                        return Err(Error::Corruption {
-                            msg,
-                            offset,
-                            epoch_id,
-                            data,
-                        });
-                    }
-
+                Err(Error::Corruption { msg, offset, .. }) => {
                     warn!(
                         "async wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
                         epoch_id, offset, msg, offset
@@ -103,7 +92,7 @@ impl RfEngineCore {
             Err(Error::Corruption {
                 msg, offset, data, ..
             }) => {
-                if self.disable_wal_auto_recovery {
+                if !is_last_wal(self.wal_dir(), epoch_id) {
                     return Err(Error::Corruption {
                         msg,
                         offset,
@@ -112,22 +101,20 @@ impl RfEngineCore {
                     });
                 }
 
-                if is_last_wal(self.wal_dir(), epoch_id) {
-                    warn!(
-                        "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
-                        epoch_id,
-                        offset,
-                        msg,
-                        offset - WalHeader::len() as u64
-                    );
-                    // If the write batch data corrupted and it's in the last wal file,
-                    // we reset the aligned wal header to EOF.
-                    let file = fs::File::options()
-                        .write(true)
-                        .open(wal_file_name(self.wal_dir(), epoch_id))?;
-                    file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
-                    file.sync_all()?;
-                }
+                warn!(
+                    "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
+                    epoch_id,
+                    offset,
+                    msg,
+                    offset - WalHeader::len() as u64
+                );
+                // If the write batch data corrupted and it's in the last wal file,
+                // we reset the aligned wal header to EOF.
+                let file = fs::File::options()
+                    .write(true)
+                    .open(wal_file_name(self.wal_dir(), epoch_id))?;
+                file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
+                file.sync_all()?;
             }
             Err(e) => return Err(e),
         }
@@ -227,7 +214,7 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
 #[cfg(test)]
 mod tests {
 
-    use std::fs::OpenOptions;
+    use std::{fs::OpenOptions, sync::atomic::Ordering};
 
     use bytes::{BufMut, BytesMut};
     use raft_proto::eraftpb;
@@ -291,9 +278,9 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
-        let async_wal_path = dir_path.join("wal-async");
+        let sync_wal_path = dir_path.join("wal-sync");
         let mut cfg = Config::new(wal_size);
-        cfg.wal_sync_dir = async_wal_path.to_str().unwrap().to_owned();
+        cfg.wal_sync_dir = sync_wal_path.to_str().unwrap().to_owned();
 
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         prepare_rfengine(&engine);
@@ -333,9 +320,9 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
-        let async_wal_path = dir_path.join("wal-async");
+        let sync_wal_path = dir_path.join("wal-sync");
         let mut cfg = Config::new(wal_size);
-        cfg.wal_sync_dir = async_wal_path.to_str().unwrap().to_owned();
+        cfg.wal_sync_dir = sync_wal_path.to_str().unwrap().to_owned();
 
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         prepare_rfengine(&engine);
@@ -361,8 +348,8 @@ mod tests {
         file.sync_all().unwrap();
         drop(file);
 
-        let filename = wal_file_name(&async_wal_path, current_epoch);
-        let mut sync_it = WalIterator::new(async_wal_path, current_epoch);
+        let filename = wal_file_name(&sync_wal_path, current_epoch);
+        let mut sync_it = WalIterator::new(sync_wal_path.to_owned(), current_epoch);
         sync_it
             .iterate_batch(|_, _| {
                 // Do nothing.
@@ -372,13 +359,74 @@ mod tests {
         // Write corrupted data to the last write batch of sync wal file.
         let file = OpenOptions::new().write(true).open(filename).unwrap();
         let write_offset = sync_it.offset - 4096 + BATCH_HEADER_SIZE as u64;
-        info!("write corrupted data to sync wal offset: {}", write_offset);
+        info!(
+            "write corrupted data to sync wal offset: {} at epoch: {}",
+            write_offset, current_epoch
+        );
         file.write_all_at(&[0u8; 10], write_offset).unwrap();
         file.sync_all().unwrap();
         drop(file);
 
-        // RfEngine should be able to recover from the corrupted sync wal file.
+        // Backup MANIFEST to rollback later.
+        let manifest_filename = dir_path.join("MANIFEST");
+        let manifest_filename_bak = dir_path.join("MANIFEST.bak");
+        fs::copy(&manifest_filename, &manifest_filename_bak).unwrap();
+
+        // RfEngine should be able to recover from the last corrupted sync wal file.
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         assert_eq!(engine.peers.len(), 10);
+
+        // Write some more data to rotate the wal file.
+        for idx in 1050..=1080 {
+            let mut wb = WriteBatch::new();
+            for peer_id in 1..=10_u64 {
+                let region_id = peer_id + 1;
+                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                let (key, val) = make_state_kv(1, idx);
+                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            }
+            engine.write(wb).unwrap();
+        }
+        engine.stop_worker(false);
+        drop(engine);
+
+        // Rollback MANIFEST to the previous backup one.
+        fs::copy(&manifest_filename_bak, &manifest_filename).unwrap();
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        let (compacted_epoch, current_epoch) = {
+            let writer = engine.writer.lock().unwrap();
+            (
+                writer.compacted_epoch.load(Ordering::SeqCst),
+                writer.epoch_id,
+            )
+        };
+        engine.stop_worker(false);
+        drop(engine);
+
+        info!(
+            "compacted_epoch: {}, current_epoch: {}",
+            compacted_epoch, current_epoch
+        );
+        assert!(compacted_epoch + 1 < current_epoch);
+
+        // Write corrupted data to `current_epoch - 1` wal file.
+        let filename = wal_file_name(&sync_wal_path, current_epoch - 1);
+        let mut sync_it = WalIterator::new(sync_wal_path, current_epoch - 1);
+        sync_it.iterate_batch(|_, _| {}).unwrap();
+        let file = OpenOptions::new().write(true).open(filename).unwrap();
+        let write_offset = sync_it.offset - 4096 + BATCH_HEADER_SIZE as u64;
+        info!(
+            "write corrupted data to sync wal offset: {} at epoch: {}",
+            write_offset,
+            current_epoch - 1
+        );
+        file.write_all_at(&[0u8; 10], write_offset).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        // Rollback MANIFEST to the previous backup one.
+        fs::copy(&manifest_filename_bak, &manifest_filename).unwrap();
+        // RfEngine can not recover from the corrupted wal file in previous epoch.
+        assert!(RfEngine::open(dir_path, &cfg, None, None).is_err());
     }
 }
