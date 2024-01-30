@@ -58,6 +58,7 @@ fn new_test_engine_opt(
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
+    let stats_listener = Arc::new(DummyStatsListener::default());
     let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
     let mut meta_iter = tester.clone();
     let engine = Engine::open(
@@ -68,6 +69,7 @@ fn new_test_engine_opt(
         tester.clone(),
         tester.core.clone(),
         meta_change_listener,
+        stats_listener,
         rate_limiter,
         None,
         MasterKey::new(&[1u8; 32]),

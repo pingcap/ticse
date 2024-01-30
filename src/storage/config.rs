@@ -167,8 +167,9 @@ pub struct FlowControlConfig {
     pub soft_pending_compaction_bytes_limit: ReadableSize,
     #[online_config(skip)]
     pub hard_pending_compaction_bytes_limit: ReadableSize,
-    // cloud storage engine does flow controller by total size of memtables, the threshold of which
-    // is calculated by `memtables_threshold * rocksdb.writecf.write_buffer_size`.
+    // `memtables_threshold` is threshold of number of memtables.
+    // Cloud storage engine does flow controlling per total size of memtables, the threshold of which
+    // is `memtables_threshold * rocksdb.writecf.write_buffer_size`.
     #[online_config(skip)]
     pub memtables_threshold: u64,
     #[online_config(skip)]

@@ -109,7 +109,6 @@ impl RaftBatchSystem {
         mut coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
-        store_limiter: Arc<dyn StoreLimiterTrait>,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         // TODO: we can get cluster meta regularly too later.
@@ -174,7 +173,6 @@ impl RaftBatchSystem {
             concurrency_manager,
             workers.pd_worker.remote(),
             ctx.engines.kv.clone(),
-            store_limiter,
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);

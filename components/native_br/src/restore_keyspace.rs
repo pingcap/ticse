@@ -23,7 +23,7 @@ use kvengine::{
     dfs,
     dfs::S3Fs,
     table::{InnerKey, TableExt},
-    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+    DummyStatsListener, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -799,6 +799,8 @@ impl BackupCluster {
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
         if self.kv_engine.is_none() {
+            // TODO: add flow control to avoid OOM during restoration.
+            let stats_listener = Arc::new(DummyStatsListener::default());
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
             io_rate_limiter
@@ -809,6 +811,7 @@ impl BackupCluster {
                 self.pd_client.clone(),
                 conf,
                 self.dfs.clone(),
+                stats_listener,
                 io_rate_limiter,
                 &mut meta_iter,
                 recoverer.clone(),

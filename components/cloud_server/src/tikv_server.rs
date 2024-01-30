@@ -31,7 +31,7 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
-use kvengine::dfs::Dfs;
+use kvengine::{dfs::Dfs, StatsListener};
 use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
@@ -121,6 +121,7 @@ pub struct TikvServer {
     env: Arc<Environment>,
     background_worker: Worker,
     quota_limiter: Arc<QuotaLimiter>,
+    flow_controller: Arc<FlowController>,
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
 }
@@ -226,6 +227,7 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let config = cfg_controller.get_current();
+        let (flow_controller, stats_listener) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
@@ -233,6 +235,7 @@ impl TikvServer {
             pd_client.clone(),
             &config,
             dfs,
+            stats_listener,
             io_rate_limiter.clone(),
             security_mgr.clone(),
         );
@@ -297,6 +300,7 @@ impl TikvServer {
             env,
             background_worker,
             quota_limiter,
+            flow_controller,
             io_rate_limiter,
             overload_protector,
         }
@@ -499,22 +503,6 @@ impl TikvServer {
     fn init_servers<F: KvFormat>(&mut self) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
-        let limiter = Arc::new(
-            <Limiter>::builder(f64::INFINITY)
-                .refill(Duration::from_millis(1))
-                .build(),
-        );
-        let flow_controller = Arc::new(FlowController::Singleton(
-            EngineFlowController::new_for_cloud(&self.config.storage.flow_control, limiter.clone()),
-        ));
-        let memtables_size_threshold = self.config.rocksdb.writecf.write_buffer_size.0
-            * self.config.storage.flow_control.memtables_threshold;
-        let store_limiter = Arc::new(CloudStoreLimiter::new(
-            self.config.storage.flow_control.enable,
-            limiter,
-            memtables_size_threshold,
-        ));
-
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
         cfg_controller.register(
@@ -612,7 +600,7 @@ impl TikvServer {
             lock_mgr.clone(),
             self.concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
-            flow_controller,
+            self.flow_controller.clone(),
             reporter,
             resource_tag_factory.clone(),
             Arc::clone(&self.quota_limiter),
@@ -737,7 +725,6 @@ impl TikvServer {
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             self.concurrency_manager.clone(),
-            store_limiter,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
@@ -962,6 +949,7 @@ impl TikvServer {
         pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
+        stats_listener: Arc<dyn StatsListener>,
         rate_limiter: Arc<IoRateLimiter>,
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
@@ -1036,6 +1024,7 @@ impl TikvServer {
             recoverer,
             id_allocator,
             meta_change_listener,
+            stats_listener,
             rate_limiter,
             opt_ks_gc_sp_cache,
             master_key,
@@ -1048,6 +1037,7 @@ impl TikvServer {
         pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
+        stats_listener: Arc<dyn StatsListener>,
         rate_limiter: Arc<IoRateLimiter>,
         security_mgr: Arc<SecurityManager>,
     ) -> Engines {
@@ -1074,6 +1064,7 @@ impl TikvServer {
             pd,
             conf,
             dfs,
+            stats_listener,
             rate_limiter,
             &mut meta_iter,
             recoverer,
@@ -1102,6 +1093,25 @@ impl TikvServer {
             }
         }
         panic_regions
+    }
+
+    fn init_flow_control(config: &TikvConfig) -> (Arc<FlowController>, Arc<dyn StatsListener>) {
+        let limiter = Arc::new(
+            <Limiter>::builder(f64::INFINITY)
+                .refill(Duration::from_millis(1))
+                .build(),
+        );
+        let flow_controller = Arc::new(FlowController::Singleton(
+            EngineFlowController::new_for_cloud(&config.storage.flow_control, limiter.clone()),
+        ));
+        let memtables_size_threshold = config.rocksdb.writecf.write_buffer_size.0
+            * config.storage.flow_control.memtables_threshold;
+        let store_limiter = Arc::new(CloudStoreLimiter::new(
+            config.storage.flow_control.enable,
+            limiter,
+            memtables_size_threshold,
+        ));
+        (flow_controller, store_limiter)
     }
 }
 

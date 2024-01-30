@@ -43,6 +43,7 @@ use crate::{
 pub struct Engine {
     pub core: Arc<EngineCore>,
     pub(crate) meta_change_listener: Box<dyn MetaChangeListener>,
+    stats_listener: Arc<dyn StatsListener>,
 }
 
 impl Deref for Engine {
@@ -79,6 +80,7 @@ impl Engine {
         recoverer: impl RecoverHandler + 'static,
         id_allocator: Arc<dyn IdAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
+        stats_listener: Arc<dyn StatsListener>,
         rate_limiter: Arc<IoRateLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
@@ -143,6 +145,7 @@ impl Engine {
         let en = Engine {
             core: Arc::new(core),
             meta_change_listener,
+            stats_listener,
         };
 
         info!("engine load {} shards", metas.len());
@@ -261,6 +264,10 @@ impl Engine {
         }
         self.flush_tx.send(FlushMsg::Stop).unwrap();
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
+    }
+
+    pub fn notify_memtables_size(&self, size: u64) {
+        self.stats_listener.update_memtables_size(size);
     }
 }
 

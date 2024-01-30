@@ -1029,9 +1029,10 @@ impl CloudStoreLimiter {
             // seconds. It may not be safe to set speed to unlimited.
             let throttle = throttle.max(MIN_THROTTLE_SPEED);
             self.limiter.set_speed_limit(throttle);
+
             SCHED_THROTTLE_FLOW_GAUGE.set(throttle as i64);
+            self.update_statistics();
         }
-        self.update_statistics();
     }
 
     fn update_statistics(&self) {
@@ -1049,10 +1050,10 @@ impl CloudStoreLimiter {
     }
 }
 
-impl rfstore::store::StoreLimiterTrait for CloudStoreLimiter {
+impl kvengine::StatsListener for CloudStoreLimiter {
     fn update_memtables_size(&self, memtables_size: u64) {
         let throttle = self.memtables_size_threshold.saturating_sub(memtables_size);
-        info!("CloudStoreLimiter::update_speed_limit";
+        info!("CloudStoreLimiter::update_memtables_size";
             "throttle" => throttle,
             "memtables_size" => memtables_size,
             "enabled" => self.enabled,
