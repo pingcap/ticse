@@ -1026,7 +1026,11 @@ impl CloudStoreLimiter {
         if self.enabled {
             self.limiter.set_speed_limit(throttle);
 
-            SCHED_THROTTLE_FLOW_GAUGE.set(throttle as i64);
+            SCHED_THROTTLE_FLOW_GAUGE.set(if throttle == f64::INFINITY {
+                0
+            } else {
+                throttle as i64
+            });
             self.update_statistics();
         }
     }
