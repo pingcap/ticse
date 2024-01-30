@@ -140,15 +140,12 @@ pub trait MetaChangeListener: DynClone + Sync + Send {
 dyn_clone::clone_trait_object!(MetaChangeListener);
 
 pub trait StatsListener: Sync + Send + 'static {
-    fn update_memtables_size(&self, size: u64);
+    fn update_memtables_bytes(&self, bytes: u64, dur: Duration);
 }
 
-// dyn_clone::clone_trait_object!(StatsListener);
-
-// For test purpose.
 #[derive(Default)]
 pub struct DummyStatsListener;
 
 impl StatsListener for DummyStatsListener {
-    fn update_memtables_size(&self, _memtables_size: u64) {}
+    fn update_memtables_bytes(&self, _bytes: u64, _dur: Duration) {}
 }

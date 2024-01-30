@@ -33,7 +33,7 @@ pub(super) const TICK_DURATION: Duration = Duration::from_millis(1000);
 pub(super) const RATIO_SCALE_FACTOR: u32 = 10_000_000;
 const K_INC_SLOWDOWN_RATIO: f64 = 0.8;
 const K_DEC_SLOWDOWN_RATIO: f64 = 1.0 / K_INC_SLOWDOWN_RATIO;
-const MIN_THROTTLE_SPEED: f64 = 16.0 * 1024.0; // 16KB
+const MIN_THROTTLE_SPEED: f64 = 1024.0 * 1024.0; // 1MB
 const MAX_THROTTLE_SPEED: f64 = 200.0 * 1024.0 * 1024.0; // 200MB
 
 const EMA_FACTOR: f64 = 0.6; // EMA stands for Exponential Moving Average
@@ -1002,32 +1002,28 @@ impl<E: CfNamesExt + FlowControlFactorsExt + Send + 'static> FlowChecker<E> {
 pub struct CloudStoreLimiter {
     enabled: bool, // TODO: support online enable/disable
     last_record_time: Mutex<Instant>,
-
     limiter: Arc<tikv_util::time::Limiter>,
-    memtables_size_threshold: u64,
+
+    soft_memtables_bytes_limit: u64,
+    hard_memtables_bytes_limit: u64,
 }
 
 impl CloudStoreLimiter {
     pub fn new(
-        enabled: bool,
+        config: &FlowControlConfig,
         limiter: Arc<tikv_util::time::Limiter>,
-        memtables_size_threshold: u64,
     ) -> CloudStoreLimiter {
         Self {
-            enabled,
+            enabled: config.enable,
             last_record_time: Mutex::new(Instant::now_coarse()),
             limiter,
-            memtables_size_threshold,
+            soft_memtables_bytes_limit: config.soft_memtables_bytes_limit.unwrap().0,
+            hard_memtables_bytes_limit: config.hard_memtables_bytes_limit.unwrap().0,
         }
     }
 
     fn update_speed_limit(&self, throttle: f64) {
         if self.enabled {
-            // Speed limit must be positive.
-            // And we don't set speed to infinite even if throttle is larger than a big
-            // value. `update_memtables_size` has a update interval of 10
-            // seconds. It may not be safe to set speed to unlimited.
-            let throttle = throttle.max(MIN_THROTTLE_SPEED);
             self.limiter.set_speed_limit(throttle);
 
             SCHED_THROTTLE_FLOW_GAUGE.set(throttle as i64);
@@ -1048,17 +1044,37 @@ impl CloudStoreLimiter {
 
         SCHED_WRITE_FLOW_GAUGE.set(rate as i64);
     }
+
+    fn calc_throttle_by_memtables_bytes(
+        bytes: u64,
+        dur: Duration,
+        soft_limit: u64,
+        hard_limit: u64,
+    ) -> f64 {
+        if bytes < soft_limit {
+            f64::INFINITY
+        } else {
+            let throttle = hard_limit.saturating_sub(bytes) as f64 / dur.as_secs_f64();
+            throttle.max(MIN_THROTTLE_SPEED)
+        }
+    }
 }
 
 impl kvengine::StatsListener for CloudStoreLimiter {
-    fn update_memtables_size(&self, memtables_size: u64) {
-        let throttle = self.memtables_size_threshold.saturating_sub(memtables_size);
-        info!("CloudStoreLimiter::update_memtables_size";
+    fn update_memtables_bytes(&self, bytes: u64, dur: Duration) {
+        let throttle = Self::calc_throttle_by_memtables_bytes(
+            bytes,
+            dur,
+            self.soft_memtables_bytes_limit,
+            self.hard_memtables_bytes_limit,
+        );
+        info!("CloudStoreLimiter::update_memtables_bytes";
             "throttle" => throttle,
-            "memtables_size" => memtables_size,
+            "memtables_bytes" => bytes,
+            "dur" => ?dur,
             "enabled" => self.enabled,
         );
-        self.update_speed_limit(throttle as f64);
+        self.update_speed_limit(throttle);
     }
 }
 
@@ -1670,5 +1686,38 @@ pub(super) mod tests {
             now.sub(Duration::from_secs(SMOOTHER_STALE_RECORD_THRESHOLD + 1)),
         );
         assert_eq!(smoother.trend(), Trend::NoTrend);
+    }
+
+    #[test]
+    fn test_cloud_store_limiter_calc_throttle() {
+        let dur = Duration::from_secs(10);
+        let soft_limit = 4_000; // in MB, 4GB
+        let hard_limit = 6_000; // 6GB
+
+        let cases = vec![
+            (0, f64::INFINITY), // (memtables_bytes, expected throttle)
+            (200, f64::INFINITY),
+            (3_800, f64::INFINITY),
+            (4_000, 200.0),
+            (4_200, 180.0),
+            (4_400, 160.0),
+            (5_000, 100.0),
+            (5_200, 80.0),
+            (5_800, 20.0),
+            (5_990, 1.0),
+            (5_999, 1.0),
+            (6_000, 1.0),
+            (6_200, 1.0),
+        ];
+
+        for (bytes, throttle) in cases {
+            let result = CloudStoreLimiter::calc_throttle_by_memtables_bytes(
+                bytes * 1024 * 1024,
+                dur,
+                soft_limit * 1024 * 1024,
+                hard_limit * 1024 * 1024,
+            );
+            assert_eq!(result, throttle * 1024.0 * 1024.0);
+        }
     }
 }

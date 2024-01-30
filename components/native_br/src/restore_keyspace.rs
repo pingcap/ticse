@@ -799,24 +799,24 @@ impl BackupCluster {
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
         if self.kv_engine.is_none() {
-            // TODO: add flow control to avoid OOM during restoration.
-            let stats_listener = Arc::new(DummyStatsListener::default());
             let io_rate_limiter =
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+            // TODO: add flow control to avoid OOM during restoration.
+            let stats_listener = Arc::new(DummyStatsListener::default());
 
             let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
             let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
                 self.pd_client.clone(),
                 conf,
                 self.dfs.clone(),
-                stats_listener,
                 io_rate_limiter,
                 &mut meta_iter,
                 recoverer.clone(),
                 true,
                 self.pd_client.get_security_mgr(),
+                stats_listener,
             )?;
 
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.

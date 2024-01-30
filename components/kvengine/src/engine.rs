@@ -266,8 +266,8 @@ impl Engine {
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
     }
 
-    pub fn notify_memtables_size(&self, size: u64) {
-        self.stats_listener.update_memtables_size(size);
+    pub fn notify_memtables_size(&self, size: u64, dur: Duration) {
+        self.stats_listener.update_memtables_bytes(size, dur);
     }
 }
 

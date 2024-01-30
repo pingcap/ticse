@@ -377,6 +377,7 @@ pub struct PdRunner {
     // calls Runner's run() on Task received.
     scheduler: Scheduler<PdTask>,
 
+    store_heartbeat_interval: Duration,
     concurrency_manager: ConcurrencyManager,
     remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
@@ -418,7 +419,7 @@ impl PdRunner {
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         scheduler: Scheduler<PdTask>,
-        _store_heartbeat_interval: Duration,
+        store_heartbeat_interval: Duration,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
@@ -438,6 +439,7 @@ impl PdRunner {
             store_map: HashMap::default(),
             start_ts: UnixSecs::now(),
             scheduler,
+            store_heartbeat_interval,
             concurrency_manager,
             remote,
             kv,
@@ -814,9 +816,10 @@ impl PdRunner {
         let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
         let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
 
-        store_info
-            .kv_engine
-            .notify_memtables_size(kv_engine_stats.mem_tables_size);
+        store_info.kv_engine.notify_memtables_size(
+            kv_engine_stats.mem_tables_size,
+            self.store_heartbeat_interval,
+        );
         for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
             store_info.kv_engine.trigger_compact(id_ver);
         }
