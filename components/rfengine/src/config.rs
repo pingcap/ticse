@@ -35,6 +35,11 @@ pub struct Config {
     /// Default: "64MB"
     pub wal_chunk_target_file_size: ReadableSize,
 
+    /// Disable auto recover from wal data corruption.
+    ///
+    /// Default: false
+    pub disable_wal_auto_recovery: bool,
+
     /// Open RfEngine in cli mode used by tools. Skip serde for this field to
     /// avoid misconfiguration. If cli_mode is set, the sync WAL writer will
     /// avoid sync to improve performance.
@@ -53,6 +58,7 @@ impl Default for Config {
             wal_sync_dir: "".to_owned(),
             lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
+            disable_wal_auto_recovery: false,
             cli_mode: false,
         }
     }

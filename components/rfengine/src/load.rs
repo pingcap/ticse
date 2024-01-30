@@ -48,9 +48,20 @@ impl RfEngineCore {
         let mut async_offset = 0;
         if self.is_async_wal_enabled() && load_async {
             let mut async_it = WalIterator::new(self.dir.to_path_buf(), epoch_id);
-            if let Err(Error::Corruption { offset, msg, .. }) = async_it.iterate_batch(|_, _| {
+            if let Err(Error::Corruption {
+                offset, msg, data, ..
+            }) = async_it.iterate_batch(|_, _| {
                 async_batch_cnt += 1;
             }) {
+                if self.disable_wal_auto_recovery {
+                    return Err(Error::Corruption {
+                        msg,
+                        offset,
+                        epoch_id,
+                        data,
+                    });
+                }
+
                 warn!(
                     "async wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
                     epoch_id, offset, msg, offset
@@ -64,7 +75,9 @@ impl RfEngineCore {
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
-        if let Err(Error::Corruption { msg, offset, .. }) = it.iterate_batch(|data, _| {
+        if let Err(Error::Corruption {
+            msg, offset, data, ..
+        }) = it.iterate_batch(|data, _| {
             sync_batch_idx += 1;
             let mut wb = if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
                 Some(WriteBatch::new())
@@ -84,6 +97,15 @@ impl RfEngineCore {
                 self.task_sender.send(Task::Write { wb }).unwrap();
             }
         }) {
+            if self.disable_wal_auto_recovery {
+                return Err(Error::Corruption {
+                    msg,
+                    offset,
+                    epoch_id,
+                    data,
+                });
+            }
+
             if is_last_wal(self.wal_dir(), epoch_id) {
                 warn!(
                     "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
