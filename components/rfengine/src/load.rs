@@ -48,36 +48,38 @@ impl RfEngineCore {
         let mut async_offset = 0;
         if self.is_async_wal_enabled() && load_async {
             let mut async_it = WalIterator::new(self.dir.to_path_buf(), epoch_id);
-            if let Err(Error::Corruption {
-                offset, msg, data, ..
-            }) = async_it.iterate_batch(|_, _| {
+            match async_it.iterate_batch(|_, _| {
                 async_batch_cnt += 1;
             }) {
-                if self.disable_wal_auto_recovery {
-                    return Err(Error::Corruption {
-                        msg,
-                        offset,
-                        epoch_id,
-                        data,
-                    });
+                Ok(_) => {
+                    async_offset = async_it.offset;
                 }
+                Err(Error::Corruption {
+                    msg, offset, data, ..
+                }) => {
+                    if self.disable_wal_auto_recovery {
+                        return Err(Error::Corruption {
+                            msg,
+                            offset,
+                            epoch_id,
+                            data,
+                        });
+                    }
 
-                warn!(
-                    "async wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
-                    epoch_id, offset, msg, offset
-                );
-                // If the async wal file is corrupted, just ignored the data after the offset,
-                // and the remaining data will be recovered from sync wal later.
-                async_offset = offset;
-            } else {
-                async_offset = async_it.offset;
+                    warn!(
+                        "async wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
+                        epoch_id, offset, msg, offset
+                    );
+                    // If the async wal file is corrupted, just ignored the data after the offset,
+                    // and the remaining data will be recovered from sync wal later.
+                    async_offset = offset;
+                }
+                Err(e) => return Err(e),
             }
         }
         let mut sync_batch_idx = 0;
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
-        if let Err(Error::Corruption {
-            msg, offset, data, ..
-        }) = it.iterate_batch(|data, _| {
+        match it.iterate_batch(|data, _| {
             sync_batch_idx += 1;
             let mut wb = if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
                 Some(WriteBatch::new())
@@ -97,32 +99,39 @@ impl RfEngineCore {
                 self.task_sender.send(Task::Write { wb }).unwrap();
             }
         }) {
-            if self.disable_wal_auto_recovery {
-                return Err(Error::Corruption {
-                    msg,
-                    offset,
-                    epoch_id,
-                    data,
-                });
-            }
+            Ok(_) => {}
+            Err(Error::Corruption {
+                msg, offset, data, ..
+            }) => {
+                if self.disable_wal_auto_recovery {
+                    return Err(Error::Corruption {
+                        msg,
+                        offset,
+                        epoch_id,
+                        data,
+                    });
+                }
 
-            if is_last_wal(self.wal_dir(), epoch_id) {
-                warn!(
-                    "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
-                    epoch_id,
-                    offset,
-                    msg,
-                    offset - WalHeader::len() as u64
-                );
-                // If the write batch data corrupted and it's in the last wal file,
-                // we reset the aligned wal header to EOF.
-                let file = fs::File::options()
-                    .write(true)
-                    .open(wal_file_name(self.wal_dir(), epoch_id))?;
-                file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
-                file.sync_all()?;
+                if is_last_wal(self.wal_dir(), epoch_id) {
+                    warn!(
+                        "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
+                        epoch_id,
+                        offset,
+                        msg,
+                        offset - WalHeader::len() as u64
+                    );
+                    // If the write batch data corrupted and it's in the last wal file,
+                    // we reset the aligned wal header to EOF.
+                    let file = fs::File::options()
+                        .write(true)
+                        .open(wal_file_name(self.wal_dir(), epoch_id))?;
+                    file.write_all_at(&[0u8; BATCH_HEADER_SIZE], offset)?;
+                    file.sync_all()?;
+                }
             }
+            Err(e) => return Err(e),
         }
+
         info!("load wal done, it.offset {}", it.offset);
         Ok((it.offset, async_offset))
     }
