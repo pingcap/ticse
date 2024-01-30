@@ -103,10 +103,7 @@ impl RfEngineCore {
 
                 warn!(
                     "sync wal corrupted at epoch: {}, offset: {}, msg: {}, try to truncate it to offset {}",
-                    epoch_id,
-                    offset,
-                    msg,
-                    offset - WalHeader::len() as u64
+                    epoch_id, offset, msg, offset,
                 );
                 // If the write batch data corrupted and it's in the last wal file,
                 // we reset the aligned wal header to EOF.
