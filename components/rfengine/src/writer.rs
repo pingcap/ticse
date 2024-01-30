@@ -231,7 +231,7 @@ impl WalHeader {
     }
 }
 
-pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32, offset: u64) -> Result<WalHeader> {
+pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
     let filename = wal_file_name(dir, epoch_id);
     if let Ok(mut file) = File::open(filename) {
         let mut buf = vec![0u8; WalHeader::len()];
@@ -245,7 +245,7 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32, offset: u64) -> Result
                                 header.epoch_id, epoch_id
                             ),
                             epoch_id,
-                            offset,
+                            offset: 0,
                             data: buf.to_vec(),
                         });
                     }
@@ -359,7 +359,7 @@ impl WalWriter {
             self.current_version = self.version;
             self.write_header()?;
         } else {
-            match check_wal_header(self.dir.as_path(), epoch_id, self.file_off) {
+            match check_wal_header(self.dir.as_path(), epoch_id) {
                 Ok(wal_header) => {
                     self.current_version = wal_header.version;
                 }

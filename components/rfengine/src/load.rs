@@ -208,7 +208,7 @@ impl RfEngineCore {
 }
 
 pub(crate) fn wal_exists(dir: &Path, epoch_id: u32) -> bool {
-    check_wal_header(dir, epoch_id, 0).is_ok()
+    check_wal_header(dir, epoch_id).is_ok()
 }
 
 pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
