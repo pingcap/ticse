@@ -154,7 +154,7 @@ impl Shard {
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
             .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
-        let limiter = ShardLimiter::new(&opt);
+        let limiter = ShardLimiter::new(&opt.limiter_opts);
         let shard = Self {
             engine_id,
             id: props.shard_id,

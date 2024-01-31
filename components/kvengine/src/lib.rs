@@ -9,10 +9,9 @@ extern crate test;
 pub mod apply;
 pub mod compaction;
 mod concat_iterator;
-mod config;
+pub mod config;
 pub use config::{
     Config as KvEngineConfig, PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
-    DEFAULT_SHARD_MEM_USAGE_LIMIT_MB, DEFAULT_SHARD_SPEED_LIMIT_MB_PER_SEC,
     MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
 };
 pub mod dfs;

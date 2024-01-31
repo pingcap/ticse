@@ -4,7 +4,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use dyn_clone::DynClone;
 
-use self::config::DEFAULT_SHARD_MEM_USAGE_LIMIT_MB;
+use self::config::{
+    DEFAULT_SHARD_MAX_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SHARD_MEM_USAGE_HARD_LIMIT_MB,
+    DEFAULT_SHARD_MEM_USAGE_SOFT_LIMIT_MB, DEFAULT_SHARD_MIN_SPEED_LIMIT_MB_PER_SEC,
+};
 use crate::{
     config::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
@@ -67,9 +70,7 @@ pub struct Options {
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
 
-    pub enable_flow_control: bool,
-    pub shard_mem_limit: u64,
-    pub shard_speed_limit: u64,
+    pub limiter_opts: LimiterOptions,
 }
 
 impl Default for Options {
@@ -96,9 +97,7 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            enable_flow_control: false,
-            shard_mem_limit: DEFAULT_SHARD_MEM_USAGE_LIMIT_MB << 20,
-            shard_speed_limit: DEFAULT_SHARD_MEM_USAGE_LIMIT_MB << 20,
+            limiter_opts: Default::default(),
         }
     }
 }
@@ -114,6 +113,26 @@ impl CfConfig {
         Self {
             managed,
             max_levels,
+        }
+    }
+}
+
+pub struct LimiterOptions {
+    pub enable: bool,
+    pub shard_mem_hard_limit: u64,
+    pub shard_mem_soft_limit: u64,
+    pub shard_max_speed_limit: u64,
+    pub shard_min_speed_limit: u64,
+}
+
+impl Default for LimiterOptions {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            shard_mem_hard_limit: DEFAULT_SHARD_MEM_USAGE_HARD_LIMIT_MB << 20,
+            shard_mem_soft_limit: DEFAULT_SHARD_MEM_USAGE_SOFT_LIMIT_MB << 20,
+            shard_max_speed_limit: DEFAULT_SHARD_MAX_SPEED_LIMIT_MB_PER_SEC << 20,
+            shard_min_speed_limit: DEFAULT_SHARD_MIN_SPEED_LIMIT_MB_PER_SEC << 20,
         }
     }
 }

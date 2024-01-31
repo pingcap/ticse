@@ -1009,9 +1009,13 @@ impl TikvServer {
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
-        kv_opts.enable_flow_control = conf.storage.flow_control.enable;
-        kv_opts.shard_mem_limit = conf.storage.flow_control.shard_mem_limit.0;
-        kv_opts.shard_speed_limit = conf.storage.flow_control.shard_speed_limit.0;
+
+        kv_opts.limiter_opts.enable = conf.storage.flow_control.enable;
+        kv_opts.limiter_opts.shard_mem_hard_limit = conf.storage.flow_control.shard_mem_hard_limit.0;
+        kv_opts.limiter_opts.shard_mem_soft_limit = conf.storage.flow_control.shard_mem_soft_limit.0;
+        kv_opts.limiter_opts.shard_max_speed_limit = conf.storage.flow_control.shard_max_speed_limit.0;
+        kv_opts.limiter_opts.shard_min_speed_limit = conf.storage.flow_control.shard_min_speed_limit.0;
+
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
 

@@ -46,6 +46,12 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_OPEN_FILES: IntGauge =
         register_int_gauge!("kv_engine_open_files", "kv engine open files",).unwrap();
+    pub static ref ENGINE_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_throttle_action_total",
+        "Total number of actions for flow control.",
+        &["type"]
+    )
+    .unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {
