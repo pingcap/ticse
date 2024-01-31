@@ -120,6 +120,12 @@ pub struct ShardLimiter {
     min_speed_limit: u64,
 }
 
+impl Default for ShardLimiter {
+    fn default() -> Self {
+        Self::new(&LimiterOptions::default())
+    }
+}
+
 impl ShardLimiter {
     pub fn new(opt: &LimiterOptions) -> Self {
         let limiter = Arc::new(
@@ -134,6 +140,22 @@ impl ShardLimiter {
             mem_soft_limit: opt.shard_mem_soft_limit,
             max_speed_limit: opt.shard_max_speed_limit,
             min_speed_limit: opt.shard_min_speed_limit,
+        }
+    }
+
+    pub fn new_from(other: &ShardLimiter) -> Self {
+        let limiter = Arc::new(
+            <Limiter>::builder(f64::INFINITY)
+                .refill(Duration::from_millis(1))
+                .build(),
+        );
+        Self {
+            enabled: other.enabled,
+            limiter,
+            mem_hard_limit: other.mem_hard_limit,
+            mem_soft_limit: other.mem_soft_limit,
+            max_speed_limit: other.max_speed_limit,
+            min_speed_limit: other.min_speed_limit,
         }
     }
 

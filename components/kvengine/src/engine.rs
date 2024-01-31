@@ -28,15 +28,11 @@ use slog_global::info;
 use tikv_util::{mpsc, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
-    apply::ChangeSet,
-    config::PerKeyspaceConfig,
-    meta::ShardMeta,
-    table::{
+    apply::ChangeSet, config::PerKeyspaceConfig, meta::ShardMeta, table::{
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
         InnerKey, TableExt,
-    },
-    *,
+    }, util::ShardLimiter, *
 };
 
 #[derive(Clone)]
@@ -381,6 +377,7 @@ impl EngineCore {
             Arc::new(blob_tbls),
             scfs,
             cs.unloaded_tables,
+            ShardLimiter::new(&shard.opt.limiter_opts),
         );
         shard.set_data(data);
         shard

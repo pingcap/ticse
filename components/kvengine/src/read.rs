@@ -25,6 +25,8 @@ use crate::{
     *,
 };
 
+use self::util::ShardLimiter;
+
 const MEM_DATA_FORMAT_V1: u32 = 1;
 
 pub struct Item<'a> {
@@ -312,6 +314,7 @@ impl SnapAccessCore {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            ShardLimiter::new(&shard.opt.limiter_opts), // Note: limiter is disabled by default.
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -1123,6 +1126,7 @@ mod tests {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            ShardLimiter::default(),
         );
         shard.set_data(data);
         let snap = shard.new_snap_access();

@@ -229,7 +229,7 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let config = cfg_controller.get_current();
-        let (mut flow_controller, stats_listener) = Self::init_flow_control(&config);
+        let (flow_controller, stats_listener) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
@@ -282,9 +282,6 @@ impl TikvServer {
             overload_protector_worker.run();
         });
 
-        flow_controller.set_kvengine(raw_engines.kv.clone());
-        let flow_controller = Arc::new(FlowController::Cloud(flow_controller));
-
         info!("created tikv server");
         TikvServer {
             config,
@@ -308,7 +305,7 @@ impl TikvServer {
             quota_limiter,
             io_rate_limiter,
             overload_protector,
-            flow_controller,
+            flow_controller: Arc::new(flow_controller),
         }
     }
 
@@ -1108,14 +1105,14 @@ impl TikvServer {
         panic_regions
     }
 
-    fn init_flow_control(config: &TikvConfig) -> (CloudFlowController, CloudStoreLimiter) {
+    fn init_flow_control(config: &TikvConfig) -> (FlowController, CloudStoreLimiter) {
         let limiter = Arc::new(
             <Limiter>::builder(f64::INFINITY)
                 .refill(Duration::from_millis(1))
                 .build(),
         );
         let flow_controller =
-            CloudFlowController::new(&config.storage.flow_control, limiter.clone());
+            FlowController::Cloud(CloudFlowController::new(&config.storage.flow_control, limiter.clone()));
         let store_limiter = CloudStoreLimiter::new(&config.storage.flow_control, limiter);
         (flow_controller, store_limiter)
     }

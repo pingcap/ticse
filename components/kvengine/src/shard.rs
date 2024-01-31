@@ -100,8 +100,6 @@ pub struct Shard {
     pub(crate) parent_snap: RwLock<Option<pb::Snapshot>>,
 
     pub(crate) encryption_key: Option<EncryptionKey>,
-
-    pub limiter: ShardLimiter,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -162,7 +160,7 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.inner_key_off)),
-            data: RwLock::new(ShardData::new_empty(range)),
+            data: RwLock::new(ShardData::new_empty(range, limiter)),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
@@ -182,7 +180,6 @@ impl Shard {
             compaction_priority: RwLock::new(None),
             parent_snap: RwLock::new(None),
             encryption_key,
-            limiter,
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -260,7 +257,6 @@ impl Shard {
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
 
-        let memtables_bytes = data.get_mem_table_size();
         let mut lv_stats = data.get_l0_stats();
         let mut size_write_cf_level_1plus = 0;
         data.for_each_level(|cf, l| {
@@ -290,7 +286,7 @@ impl Shard {
         store_u64(&self.tombs, lv_stats.tombs);
         store_u64(&self.entries_write_cf, lv_stats.entries_write_cf);
 
-        self.limiter.update_mem_usage(&self.tag(), memtables_bytes);
+        data.refresh_for_limiter(&self.tag());
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
@@ -785,6 +781,7 @@ impl Shard {
             shard_data.blob_tbl_map.clone(),
             shard_data.cfs.clone(),
             shard_data.unloaded_tbls.clone(),
+            shard_data.limiter.clone(),
         );
         self.set_data(new_data);
     }
@@ -832,7 +829,7 @@ impl Deref for ShardData {
 }
 
 impl ShardData {
-    pub(crate) fn new_empty(shard_range: ShardRange) -> Self {
+    pub(crate) fn new_empty(shard_range: ShardRange, limiter: ShardLimiter) -> Self {
         Self::new(
             shard_range,
             vec![CfTable::new()],
@@ -840,6 +837,7 @@ impl ShardData {
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            limiter,
         )
     }
 
@@ -850,6 +848,7 @@ impl ShardData {
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
+        limiter: ShardLimiter,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -861,6 +860,7 @@ impl ShardData {
                 blob_tbl_map,
                 cfs,
                 unloaded_tbls,
+                limiter,
             }),
         }
     }
@@ -874,6 +874,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) cfs: [ShardCf; 3],
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
+    pub limiter: ShardLimiter,
 }
 
 impl Deref for ShardDataCore {
@@ -934,7 +935,7 @@ impl ShardDataCore {
         max_ts
     }
 
-    pub(crate) fn get_mem_table_size(&self) -> u64 {
+    fn get_mem_table_size(&self) -> u64 {
         self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
@@ -1062,6 +1063,13 @@ impl ShardDataCore {
                 (level, left, right)
             })
             .max_by_key(|(_, left, right)| right - left)
+    }
+
+    pub fn refresh_for_limiter(&self, tag: &ShardTag) {
+        let mem_tables_bytes = self.get_mem_table_size();
+        self
+            .limiter
+            .update_mem_usage(tag, mem_tables_bytes);
     }
 }
 

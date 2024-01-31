@@ -20,6 +20,8 @@ use slog_global::info;
 
 use crate::{table::TableExt, *};
 
+use self::util::ShardLimiter;
+
 #[derive(Debug)]
 pub struct CheckMergeResult {
     pub source_overbound: bool,
@@ -127,6 +129,7 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
+                ShardLimiter::new_from(&old_data.limiter),
             );
             new_shard.set_data(new_data);
         }
@@ -258,8 +261,9 @@ impl Engine {
                 old_shard.tag(),
                 old_shard.range,
             );
+            let limiter = ShardLimiter::new(&old_shard.opt.limiter_opts);
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
-            old_shard.set_data(ShardData::new_empty(old_shard.range.clone()));
+            old_shard.set_data(ShardData::new_empty(old_shard.range.clone(), limiter));
         }
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
@@ -348,6 +352,7 @@ impl Engine {
                 Arc::new(blob_tbl_map),
                 new_cfs,
                 unloaded_tbls,
+                old_data.limiter.clone(),
             )
         } else {
             info!(
@@ -365,6 +370,7 @@ impl Engine {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                old_data.limiter.clone(),
             )
         };
         new_shard.set_data(data);

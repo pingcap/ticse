@@ -31,6 +31,8 @@ use crate::{
     *,
 };
 
+use self::util::ShardLimiter;
+
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
         match $e {
@@ -582,6 +584,7 @@ fn test_lost_tombstone_issue() {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        ShardLimiter::default(),
     );
     shard.set_data(data);
     let pri = CompactionPriority::L1Plus {
@@ -636,6 +639,7 @@ fn test_read_iterator_all_versions() {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        ShardLimiter::default(),
     );
     shard.set_data(data);
 
@@ -707,6 +711,7 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        ShardLimiter::default(),
     );
 
     let cf0 = data.get_cf(0);
@@ -879,6 +884,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            ShardLimiter::default(),
         );
         shard.set_data(data);
 
@@ -1023,6 +1029,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            ShardLimiter::default(),
         );
         shard.set_data(data);
 
@@ -1084,6 +1091,7 @@ fn test_refresh_stats() {
             extra_cf_builder.build(),
         ],
         HashMap::new(),
+        ShardLimiter::default(),
     );
     shard.set_data(data);
     shard.refresh_states();

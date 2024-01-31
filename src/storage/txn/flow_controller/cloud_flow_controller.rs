@@ -19,7 +19,6 @@ const MIN_THROTTLE_SPEED: f64 = 1024.0 * 1024.0; // 1MB
 pub struct CloudFlowController {
     limiter: Arc<Limiter>,
     enabled: Arc<AtomicBool>,
-    kv: Option<kvengine::Engine>,
 }
 
 impl CloudFlowController {
@@ -27,12 +26,7 @@ impl CloudFlowController {
         Self {
             limiter,
             enabled: Arc::new(AtomicBool::new(config.enable)),
-            kv: None,
         }
-    }
-
-    pub fn set_kvengine(&mut self, kv: kvengine::Engine) {
-        self.kv = Some(kv);
     }
 
     pub fn should_drop(&self, _region_id: u64) -> bool {
@@ -44,12 +38,8 @@ impl CloudFlowController {
         0.0
     }
 
-    pub fn consume(&self, region_id: u64, bytes: usize) -> Duration {
-        let mut dur = self.limiter.consume_duration(bytes);
-        if let Some(shard) = self.kv.as_ref().unwrap().get_shard(region_id) {
-            dur = shard.limiter.consume(bytes).max(dur);
-        }
-        dur
+    pub fn consume(&self, _region_id: u64, bytes: usize) -> Duration {
+        self.limiter.consume_duration(bytes)
     }
 
     pub fn unconsume(&self, _region_id: u64, bytes: usize) {
