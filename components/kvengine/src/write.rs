@@ -126,6 +126,7 @@ impl Engine {
             data.cfs.clone(),
             data.unloaded_tbls.clone(),
         );
+        let mem_tables_bytes = new_data.get_mem_table_size();
         shard.set_data(new_data);
         info!(
             "shard {} switch mem-table version {}, size {}",
@@ -135,6 +136,10 @@ impl Engine {
         );
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
+
+        shard
+            .limiter
+            .update_mem_usage(&shard.tag(), mem_tables_bytes);
     }
 
     pub fn write(&self, wb: &mut WriteBatch) -> u64 {

@@ -18,6 +18,9 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// See `kvengine::table::memtable::arena::block_cap`.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
+pub const DEFAULT_SHARD_MEM_USAGE_LIMIT_MB: u64 = 512;
+pub const DEFAULT_SHARD_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]

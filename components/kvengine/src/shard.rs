@@ -21,6 +21,7 @@ use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
 
+use self::util::ShardLimiter;
 use crate::{
     table::{
         self,
@@ -99,6 +100,8 @@ pub struct Shard {
     pub(crate) parent_snap: RwLock<Option<pb::Snapshot>>,
 
     pub(crate) encryption_key: Option<EncryptionKey>,
+
+    pub limiter: ShardLimiter,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -151,6 +154,7 @@ impl Shard {
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
             .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+        let limiter = ShardLimiter::new(&opt);
         let shard = Self {
             engine_id,
             id: props.shard_id,
@@ -178,6 +182,7 @@ impl Shard {
             compaction_priority: RwLock::new(None),
             parent_snap: RwLock::new(None),
             encryption_key,
+            limiter,
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -255,6 +260,7 @@ impl Shard {
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
 
+        let memtables_bytes = data.get_mem_table_size();
         let mut lv_stats = data.get_l0_stats();
         let mut size_write_cf_level_1plus = 0;
         data.for_each_level(|cf, l| {
@@ -283,6 +289,8 @@ impl Shard {
         store_u64(&self.estimated_kv_size, lv_stats.kv_size);
         store_u64(&self.tombs, lv_stats.tombs);
         store_u64(&self.entries_write_cf, lv_stats.entries_write_cf);
+
+        self.limiter.update_mem_usage(&self.tag(), memtables_bytes);
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
@@ -924,6 +932,10 @@ impl ShardDataCore {
             max_ts = cmp::max(max_ts, t.data_max_ts());
         });
         max_ts
+    }
+
+    pub(crate) fn get_mem_table_size(&self) -> u64 {
+        self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {

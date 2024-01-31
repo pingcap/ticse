@@ -1,8 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bytes::{Buf, Bytes};
+use std::{sync::Arc, time::Duration};
 
-use crate::{DeletePrefixes, ShardMeta, DEL_PREFIXES_KEY};
+use bytes::{Buf, Bytes};
+use tikv_util::time::Limiter;
+
+use crate::{DeletePrefixes, Options, ShardMeta, ShardTag, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -100,6 +103,55 @@ impl PropertiesHelper {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct ShardLimiter {
+    enabled: bool, // TODO: support online enable/disable
+    limiter: Arc<Limiter>,
+
+    mem_limit: u64,
+    speed_limit: u64,
+}
+
+impl ShardLimiter {
+    pub fn new(opt: &Options) -> Self {
+        let limiter = Arc::new(
+            <Limiter>::builder(f64::INFINITY)
+                .refill(Duration::from_millis(1))
+                .build(),
+        );
+        Self {
+            enabled: opt.enable_flow_control,
+            limiter,
+            mem_limit: opt.shard_mem_limit,
+            speed_limit: opt.shard_speed_limit,
+        }
+    }
+
+    fn update_speed_limit(&self, throttle: f64) {
+        if self.enabled {
+            self.limiter.set_speed_limit(throttle);
+        }
+    }
+
+    pub fn update_mem_usage(&self, tag: &ShardTag, bytes: u64) {
+        let throttle = if bytes > self.mem_limit {
+            self.speed_limit as f64
+        } else {
+            f64::INFINITY
+        };
+        info!("{} ShardLimiter::update_mem_usage", tag;
+            "throttle" => throttle,
+            "mem_usage" => bytes,
+            "enabled" => self.enabled,
+        );
+        self.update_speed_limit(throttle);
+    }
+
+    pub fn consume(&self, bytes: usize) -> Duration {
+        self.limiter.consume_duration(bytes)
     }
 }
 

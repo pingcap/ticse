@@ -1,15 +1,18 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+pub mod cloud_flow_controller;
 pub mod singleton_flow_controller;
 pub mod tablet_flow_controller;
 
 use std::time::Duration;
 
-pub use singleton_flow_controller::{CloudStoreLimiter, EngineFlowController};
+pub use cloud_flow_controller::CloudFlowController;
+pub use singleton_flow_controller::EngineFlowController;
 pub use tablet_flow_controller::TabletFlowController;
 
 pub enum FlowController {
     Singleton(EngineFlowController),
     Tablet(TabletFlowController),
+    Cloud(CloudFlowController),
 }
 
 macro_rules! flow_controller_fn {
@@ -18,6 +21,7 @@ macro_rules! flow_controller_fn {
             match self {
                 FlowController::Singleton(ref controller) => controller.$fn_name($region_id),
                 FlowController::Tablet(ref controller) => controller.$fn_name($region_id),
+                FlowController::Cloud(ref controller) => controller.$fn_name($region_id),
             }
         }
     };
@@ -28,6 +32,7 @@ macro_rules! flow_controller_fn {
                     controller.$fn_name($region_id, $bytes)
                 }
                 FlowController::Tablet(ref controller) => controller.$fn_name($region_id, $bytes),
+                FlowController::Cloud(ref controller) => controller.$fn_name($region_id, $bytes),
             }
         }
     };
@@ -46,12 +51,14 @@ impl FlowController {
         match self {
             FlowController::Singleton(ref controller) => controller.unconsume(region_id, bytes),
             FlowController::Tablet(ref controller) => controller.unconsume(region_id, bytes),
+            FlowController::Cloud(ref controller) => controller.unconsume(region_id, bytes),
         }
     }
     pub fn enable(&self, enable: bool) {
         match self {
             FlowController::Singleton(ref controller) => controller.enable(enable),
             FlowController::Tablet(ref controller) => controller.enable(enable),
+            FlowController::Cloud(ref controller) => controller.enable(enable),
         }
     }
 
@@ -59,6 +66,7 @@ impl FlowController {
         match self {
             FlowController::Singleton(ref controller) => controller.enabled(),
             FlowController::Tablet(ref controller) => controller.enabled(),
+            FlowController::Cloud(ref controller) => controller.enabled(),
         }
     }
 
@@ -69,6 +77,9 @@ impl FlowController {
                 controller.set_speed_limit(region_id, speed_limit)
             }
             FlowController::Tablet(ref controller) => {
+                controller.set_speed_limit(region_id, speed_limit)
+            }
+            FlowController::Cloud(ref controller) => {
                 controller.set_speed_limit(region_id, speed_limit)
             }
         }

@@ -67,7 +67,9 @@ use tikv::{
     storage::{
         self,
         mvcc::MvccConsistencyCheckObserver,
-        txn::flow_controller::{CloudStoreLimiter, EngineFlowController, FlowController},
+        txn::flow_controller::{
+            cloud_flow_controller::CloudStoreLimiter, CloudFlowController, FlowController,
+        },
     },
 };
 use tikv_kv::Engine;
@@ -227,7 +229,7 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let config = cfg_controller.get_current();
-        let (flow_controller, stats_listener) = Self::init_flow_control(&config);
+        let (mut flow_controller, stats_listener) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
@@ -237,7 +239,7 @@ impl TikvServer {
             dfs,
             io_rate_limiter.clone(),
             security_mgr.clone(),
-            stats_listener,
+            Arc::new(stats_listener),
         );
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
@@ -279,6 +281,10 @@ impl TikvServer {
         std::thread::spawn(move || {
             overload_protector_worker.run();
         });
+
+        flow_controller.set_kvengine(raw_engines.kv.clone());
+        let flow_controller = Arc::new(FlowController::Cloud(flow_controller));
+
         info!("created tikv server");
         TikvServer {
             config,
@@ -1003,6 +1009,9 @@ impl TikvServer {
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
+        kv_opts.enable_flow_control = conf.storage.flow_control.enable;
+        kv_opts.shard_mem_limit = conf.storage.flow_control.shard_mem_limit.0;
+        kv_opts.shard_speed_limit = conf.storage.flow_control.shard_speed_limit.0;
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
 
@@ -1095,19 +1104,15 @@ impl TikvServer {
         panic_regions
     }
 
-    fn init_flow_control(config: &TikvConfig) -> (Arc<FlowController>, Arc<dyn StatsListener>) {
+    fn init_flow_control(config: &TikvConfig) -> (CloudFlowController, CloudStoreLimiter) {
         let limiter = Arc::new(
             <Limiter>::builder(f64::INFINITY)
                 .refill(Duration::from_millis(1))
                 .build(),
         );
-        let flow_controller = Arc::new(FlowController::Singleton(
-            EngineFlowController::new_for_cloud(&config.storage.flow_control, limiter.clone()),
-        ));
-        let store_limiter = Arc::new(CloudStoreLimiter::new(
-            &config.storage.flow_control,
-            limiter,
-        ));
+        let flow_controller =
+            CloudFlowController::new(&config.storage.flow_control, limiter.clone());
+        let store_limiter = CloudStoreLimiter::new(&config.storage.flow_control, limiter);
         (flow_controller, store_limiter)
     }
 }

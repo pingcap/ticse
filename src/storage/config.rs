@@ -6,6 +6,7 @@ use std::{cmp::max, error::Error};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
+use kvengine::{DEFAULT_SHARD_MEM_USAGE_LIMIT_MB, DEFAULT_SHARD_SPEED_LIMIT_MB_PER_SEC};
 use kvproto::kvrpcpb::ApiVersion;
 use libc::c_int;
 use online_config::OnlineConfig;
@@ -180,6 +181,11 @@ pub struct FlowControlConfig {
     pub soft_memtables_bytes_limit: Option<ReadableSize>,
     #[online_config(skip)]
     pub hard_memtables_bytes_limit: Option<ReadableSize>,
+    #[online_config(skip)]
+    pub shard_mem_limit: ReadableSize,
+    // Speed limit of single shard when size of memory usage reaches `shard_mem_limit`, per second.
+    #[online_config(skip)]
+    pub shard_speed_limit: ReadableSize,
 }
 
 impl Default for FlowControlConfig {
@@ -192,6 +198,8 @@ impl Default for FlowControlConfig {
             l0_files_threshold: 20,
             soft_memtables_bytes_limit: None,
             hard_memtables_bytes_limit: None,
+            shard_mem_limit: ReadableSize::mb(DEFAULT_SHARD_MEM_USAGE_LIMIT_MB),
+            shard_speed_limit: ReadableSize::mb(DEFAULT_SHARD_SPEED_LIMIT_MB_PER_SEC),
         }
     }
 }
