@@ -23,7 +23,8 @@ use kvengine::{
     dfs,
     dfs::S3Fs,
     table::{InnerKey, TableExt},
-    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, DummyStatsListener
+    DummyStatsListener, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+    GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
