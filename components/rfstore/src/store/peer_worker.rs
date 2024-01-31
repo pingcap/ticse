@@ -62,7 +62,7 @@ impl Inboxes {
 
 #[derive(Debug, Default, Copy, Clone)]
 pub(crate) struct InboxPeerStat {
-    pub(crate) peer_id: u64,
+    pub(crate) region_id: u64,
     pub(crate) elapsed: Duration,
     pub(crate) msg_cnt: usize,
 }
@@ -294,9 +294,9 @@ impl RaftWorker {
             return;
         }
         let msg_len = inbox.msgs.len();
-        let peer_id = peer_fsm.peer.peer_id();
-        let start = tikv_util::time::Instant::now();
-        tikv_util::set_current_region(peer_fsm.region_id());
+        let region_id = peer_fsm.region_id();
+        let start = tikv_util::time::Instant::now_coarse();
+        tikv_util::set_current_region(region_id);
         PeerMsgHandler::new(&mut peer_fsm, &mut self.ctx).handle_msgs(&mut inbox.msgs);
         peer_fsm.peer.handle_raft_ready(&mut self.ctx, None);
         self.maybe_send_apply(&inbox.peer.applier, &peer_fsm);
@@ -304,6 +304,10 @@ impl RaftWorker {
         // Filter out the elapsed time longer than recorded and replace the minimum one
         // if any.
         let elapsed = start.saturating_elapsed();
+        // If this peer handle cost is too short, skip the statistics to avoid iterate.
+        if elapsed < Duration::from_millis(10) {
+            return;
+        }
         if let Some(min_index) = statistics
             .iter()
             .enumerate()
@@ -311,7 +315,7 @@ impl RaftWorker {
             .min_by_key(|&(_, &val)| val.elapsed)
             .map(|(i, _)| i)
         {
-            statistics[min_index].peer_id = peer_id;
+            statistics[min_index].region_id = region_id;
             statistics[min_index].elapsed = elapsed;
             statistics[min_index].msg_cnt = msg_len;
         }
