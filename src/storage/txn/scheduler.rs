@@ -264,8 +264,6 @@ struct SchedulerInner<L: LockManager> {
     // used for apiv2
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
 
-    control_mutex: Arc<tokio::sync::Mutex<bool>>,
-
     lock_mgr: L,
 
     concurrency_manager: ConcurrencyManager,
@@ -461,7 +459,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 feature_gate.clone(),
                 "sched-high-pri-pool",
             ),
-            control_mutex: Arc::new(tokio::sync::Mutex::new(false)),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -1344,32 +1341,26 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 let _ = flow_control.consume();
             } else {
                 let start = Instant::now_coarse();
-                // Control mutex is used to ensure there is only one request consuming the
-                // quota. The delay may exceed 1s, and the speed limit is changed every second.
-                // If the speed of next second is larger than the one of first second, without
-                // the mutex, the write flow can't throttled strictly.
-                let control_mutex = self.inner.control_mutex.clone();
-                let _guard = control_mutex.lock().await;
+
+                // Note: cloud storage engine remove the `control_mutex`.
                 let delay = flow_control.consume();
-                let delay_end = Instant::now_coarse() + delay;
-                while !flow_control.is_unlimited() {
-                    let now = Instant::now_coarse();
-                    if now >= delay_end {
-                        break;
-                    }
-                    if now >= deadline.inner() {
-                        scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
-                        flow_control.unconsume();
-                        SCHED_THROTTLE_TIME.observe(start.saturating_elapsed_secs());
-                        return;
-                    }
+                let delay_end = start + delay;
+                let deadline_exceeded = delay_end >= deadline.inner();
+
+                if !deadline_exceeded {
                     GLOBAL_TIMER_HANDLE
-                        .delay(std::time::Instant::now() + Duration::from_millis(1))
+                        .delay(std::time::Instant::now() + delay)
                         .compat()
                         .await
                         .unwrap();
+                    SCHED_THROTTLE_TIME.observe(start.saturating_elapsed_secs());
                 }
-                SCHED_THROTTLE_TIME.observe(start.saturating_elapsed_secs());
+
+                if deadline_exceeded || Instant::now_coarse() >= deadline.inner() {
+                    scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
+                    flow_control.unconsume();
+                    return;
+                }
             }
         }
 
