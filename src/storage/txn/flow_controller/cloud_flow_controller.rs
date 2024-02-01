@@ -93,6 +93,7 @@ impl CloudStoreLimiter {
     }
 
     fn update_speed_limit(&self, throttle: f64) {
+        let pre = self.limiter.speed_limit();
         self.limiter.set_speed_limit(throttle);
 
         SCHED_THROTTLE_FLOW_GAUGE.set(if throttle == f64::INFINITY {
@@ -100,6 +101,11 @@ impl CloudStoreLimiter {
         } else {
             throttle as i64
         });
+        if pre.is_infinite() && throttle.is_finite() {
+            info!("CloudStoreLimiter::start_throttle"; "throttle" => throttle);
+        } else if pre.is_finite() && throttle.is_infinite() {
+            info!("CloudStoreLimiter::stop_throttle"; "pre_throttle" => pre);
+        }
         self.update_statistics();
     }
 
