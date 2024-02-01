@@ -368,6 +368,7 @@ impl Shard {
         }
         let max_table_size = self.opt.table_builder_options.max_table_size;
         let block_size = self.opt.table_builder_options.block_size;
+        let step = max_table_size / block_size;
         for l0 in data.l0_tbls.iter() {
             for cf in 0..NUM_CFS {
                 if let Some(tbl) = l0.get_cf(cf) {
@@ -376,8 +377,10 @@ impl Shard {
                         continue;
                     }
                     let idx = tbl.load_index();
-                    let step = max_table_size / block_size;
-                    for i in (0..idx.num_blocks()).step_by(step) {
+                    if idx.num_blocks() <= step {
+                        continue;
+                    }
+                    for i in (step..idx.num_blocks()).step_by(step) {
                         let sample_key = idx.block_key(i);
                         if sample_key.chunk() > data.inner_start().deref()
                             && sample_key.chunk() < data.inner_end().deref()
