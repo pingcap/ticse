@@ -111,9 +111,16 @@ impl CloudStoreLimiter {
         if dur < f64::EPSILON {
             return;
         }
-        let rate = self.limiter.total_bytes_consumed() as f64 / dur;
-        *last_record_time = Instant::now_coarse();
+        let total = self.limiter.total_bytes_consumed();
         self.limiter.reset_statistics();
+        let rate = total as f64 / dur;
+        info!("CloudStoreLimiter::update_statistics";
+            "rate" => rate,
+            "total" => total,
+            "dur" => ?dur,
+            "enabled" => self.enabled,
+        );
+        *last_record_time = Instant::now_coarse();
         drop(last_record_time);
 
         SCHED_WRITE_FLOW_GAUGE.set(rate as i64);

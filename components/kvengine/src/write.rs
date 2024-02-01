@@ -137,7 +137,6 @@ impl Engine {
         );
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
-
     }
 
     pub fn write(&self, wb: &mut WriteBatch) -> u64 {

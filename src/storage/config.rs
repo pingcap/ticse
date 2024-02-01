@@ -6,7 +6,10 @@ use std::{cmp::max, error::Error};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
-use kvengine::config::{DEFAULT_SHARD_MAX_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SHARD_MEM_USAGE_HARD_LIMIT_MB, DEFAULT_SHARD_MEM_USAGE_SOFT_LIMIT_MB, DEFAULT_SHARD_MIN_SPEED_LIMIT_MB_PER_SEC};
+use kvengine::config::{
+    DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC,
+    DEFAULT_MIN_SHARD_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB,
+};
 use kvproto::kvrpcpb::ApiVersion;
 use libc::c_int;
 use online_config::OnlineConfig;
@@ -183,18 +186,19 @@ pub struct FlowControlConfig {
     #[online_config(skip)]
     pub hard_memtables_bytes_limit: Option<ReadableSize>,
     #[online_config(skip)]
-
     // Region level flow controls:
     #[online_config(skip)]
-    pub shard_mem_hard_limit: ReadableSize,
+    pub soft_shard_mem_limit: ReadableSize,
     #[online_config(skip)]
-    pub shard_mem_soft_limit: ReadableSize,
-    // Max speed limit of single shard when size of memory usage reaches `shard_mem_soft_limit`, per second.
+    pub hard_shard_mem_limit: ReadableSize,
+    // Max speed limit of single shard when size of memory usage reaches `soft_shard_mem_limit`,
+    // per second.
     #[online_config(skip)]
-    pub shard_max_speed_limit: ReadableSize,
-    // Min speed limit of single shard when size of memory usage reaches `shard_mem_hard_limit`, per second.
+    pub max_shard_speed_limit: ReadableSize,
+    // Min speed limit of single shard when size of memory usage reaches `hard_shard_mem_limit`,
+    // per second.
     #[online_config(skip)]
-    pub shard_min_speed_limit: ReadableSize,
+    pub min_shard_speed_limit: ReadableSize,
 }
 
 impl Default for FlowControlConfig {
@@ -207,10 +211,10 @@ impl Default for FlowControlConfig {
             l0_files_threshold: 20,
             soft_memtables_bytes_limit: None,
             hard_memtables_bytes_limit: None,
-            shard_mem_hard_limit: ReadableSize::mb(DEFAULT_SHARD_MEM_USAGE_HARD_LIMIT_MB),
-            shard_mem_soft_limit: ReadableSize::mb(DEFAULT_SHARD_MEM_USAGE_SOFT_LIMIT_MB),
-            shard_max_speed_limit: ReadableSize::mb(DEFAULT_SHARD_MAX_SPEED_LIMIT_MB_PER_SEC),
-            shard_min_speed_limit: ReadableSize::mb(DEFAULT_SHARD_MIN_SPEED_LIMIT_MB_PER_SEC),
+            soft_shard_mem_limit: ReadableSize::mb(DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB),
+            hard_shard_mem_limit: ReadableSize::mb(DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB),
+            max_shard_speed_limit: ReadableSize::mb(DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC),
+            min_shard_speed_limit: ReadableSize::mb(DEFAULT_MIN_SHARD_SPEED_LIMIT_MB_PER_SEC),
         }
     }
 }
@@ -234,13 +238,13 @@ impl FlowControlConfig {
                 );
             }
 
-            if self.shard_mem_hard_limit.0 < self.shard_mem_soft_limit.0 {
+            if self.hard_shard_mem_limit.0 < self.soft_shard_mem_limit.0 {
                 return Err(
                     "storage.flow-control.shard-mem-hard-limit should be greater than or equal to storage.flow-control.shard-mem-soft-limit."
                         .into(),
                 );
             }
-            if self.shard_max_speed_limit.0 < self.shard_min_speed_limit.0 {
+            if self.max_shard_speed_limit.0 < self.min_shard_speed_limit.0 {
                 return Err(
                     "storage.flow-control.shard-max-speed-limit should be greater than or equal to storage.flow-control.shard-min-speed-limit."
                         .into(),

@@ -75,12 +75,11 @@ use crate::{
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
-            commands,
             commands::{
-                Command, RawExt, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
+                self, Command, RawExt, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
                 WriteResultLockInfo,
             },
-            flow_controller::FlowController,
+            flow_controller::{FlowControlHelper, FlowController},
             latch::{Latches, Lock},
             sched_pool::{tls_collect_query, tls_collect_scan_details, SchedPool},
             Error, ErrorInner, ProcessResult,
@@ -1136,10 +1135,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// back to the `Scheduler`.
     async fn process_write(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_write");
-        let region_id = snapshot
-            .get_kvengine_snap()
-            .map(|snap| snap.get_id())
-            .unwrap_or_default();
+        let snap = snapshot.get_kvengine_snap();
+        let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
         let write_bytes = task.cmd.write_bytes();
         let tag = task.cmd.tag();
         let cid = task.cid;
@@ -1154,6 +1151,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let max_ts_synced = snapshot.ext().is_max_ts_synced();
         let causal_ts_provider = self.inner.causal_ts_provider.clone();
         let concurrency_manager = self.inner.concurrency_manager.clone();
+        let shard_limiter = snap.as_ref().map(|snap| snap.get_limiter().clone());
 
         let raw_ext = get_raw_ext(
             causal_ts_provider,
@@ -1334,10 +1332,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _ => (),
         }
 
-        if self.inner.flow_controller.enabled() {
-            if self.inner.flow_controller.is_unlimited(region_id) {
+        let flow_control = FlowControlHelper::new(
+            region_id,
+            write_size,
+            self.inner.flow_controller.clone(),
+            shard_limiter,
+        );
+        if flow_control.enabled() {
+            if flow_control.is_unlimited() {
                 // no need to delay if unthrottled, just call consume to record write flow
-                let _ = self.inner.flow_controller.consume(region_id, write_size);
+                let _ = flow_control.consume();
             } else {
                 let start = Instant::now_coarse();
                 // Control mutex is used to ensure there is only one request consuming the
@@ -1346,16 +1350,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 // the mutex, the write flow can't throttled strictly.
                 let control_mutex = self.inner.control_mutex.clone();
                 let _guard = control_mutex.lock().await;
-                let delay = self.inner.flow_controller.consume(region_id, write_size);
+                let delay = flow_control.consume();
                 let delay_end = Instant::now_coarse() + delay;
-                while !self.inner.flow_controller.is_unlimited(region_id) {
+                while !flow_control.is_unlimited() {
                     let now = Instant::now_coarse();
                     if now >= delay_end {
                         break;
                     }
                     if now >= deadline.inner() {
                         scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
-                        self.inner.flow_controller.unconsume(region_id, write_size);
+                        flow_control.unconsume();
                         SCHED_THROTTLE_TIME.observe(start.saturating_elapsed_secs());
                         return;
                     }
@@ -1506,8 +1510,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         // Only consume the quota when write succeeds, otherwise failed write
                         // requests may exhaust the quota and other write requests would be in long
                         // delay.
-                        if sched.inner.flow_controller.enabled() {
-                            sched.inner.flow_controller.unconsume(region_id, write_size);
+                        if flow_control.enabled() {
+                            flow_control.unconsume();
                         }
                     }
                     return;

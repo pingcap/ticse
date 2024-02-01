@@ -18,10 +18,10 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// See `kvengine::table::memtable::arena::block_cap`.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
-pub const DEFAULT_SHARD_MEM_USAGE_HARD_LIMIT_MB: u64 = 768;
-pub const DEFAULT_SHARD_MEM_USAGE_SOFT_LIMIT_MB: u64 = 256;
-pub const DEFAULT_SHARD_MAX_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
-pub const DEFAULT_SHARD_MIN_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
+pub const DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB: u64 = 256;
+pub const DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB: u64 = 768;
+pub const DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
+pub const DEFAULT_MIN_SHARD_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]

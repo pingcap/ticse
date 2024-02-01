@@ -1067,9 +1067,7 @@ impl ShardDataCore {
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
         let mem_tables_bytes = self.get_mem_table_size();
-        self
-            .limiter
-            .update_mem_usage(tag, mem_tables_bytes);
+        self.limiter.update_mem_usage(tag, mem_tables_bytes);
     }
 }
 

@@ -15,6 +15,7 @@ use kvenginepb as pb;
 use moka::sync::SegmentedCache;
 use protobuf::Message;
 
+use self::util::ShardLimiter;
 use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
@@ -24,8 +25,6 @@ use crate::{
     },
     *,
 };
-
-use self::util::ShardLimiter;
 
 const MEM_DATA_FORMAT_V1: u32 = 1;
 
@@ -845,6 +844,10 @@ impl SnapAccessCore {
 
     pub fn get_keyspace_id(&self) -> u32 {
         self.data.keyspace_id
+    }
+
+    pub fn get_limiter(&self) -> &ShardLimiter {
+        &self.data.limiter
     }
 }
 

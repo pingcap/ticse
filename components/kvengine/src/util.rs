@@ -6,8 +6,8 @@ use bytes::{Buf, Bytes};
 use tikv_util::time::Limiter;
 
 use crate::{
-    metrics::ENGINE_THROTTLE_ACTION_COUNTER, DeletePrefixes, LimiterOptions, ShardMeta,
-    ShardTag, DEL_PREFIXES_KEY,
+    metrics::ENGINE_THROTTLE_ACTION_COUNTER, DeletePrefixes, LimiterOptions, ShardMeta, ShardTag,
+    DEL_PREFIXES_KEY,
 };
 
 /// A helper function to evenly distribute `total` into `count` parts.
@@ -114,8 +114,8 @@ pub struct ShardLimiter {
     enabled: bool, // TODO: support online enable/disable
     limiter: Arc<Limiter>,
 
-    mem_hard_limit: u64,
-    mem_soft_limit: u64,
+    soft_mem_limit: u64,
+    hard_mem_limit: u64,
     max_speed_limit: u64,
     min_speed_limit: u64,
 }
@@ -136,27 +136,43 @@ impl ShardLimiter {
         Self {
             enabled: opt.enable,
             limiter,
-            mem_hard_limit: opt.shard_mem_hard_limit,
-            mem_soft_limit: opt.shard_mem_soft_limit,
-            max_speed_limit: opt.shard_max_speed_limit,
-            min_speed_limit: opt.shard_min_speed_limit,
+            soft_mem_limit: opt.soft_shard_mem_limit,
+            hard_mem_limit: opt.hard_shard_mem_limit,
+            max_speed_limit: opt.max_shard_speed_limit,
+            min_speed_limit: opt.min_shard_speed_limit,
         }
     }
 
-    pub fn new_from(other: &ShardLimiter) -> Self {
+    pub fn new_from(another: &ShardLimiter) -> Self {
         let limiter = Arc::new(
             <Limiter>::builder(f64::INFINITY)
                 .refill(Duration::from_millis(1))
                 .build(),
         );
         Self {
-            enabled: other.enabled,
+            enabled: another.enabled,
             limiter,
-            mem_hard_limit: other.mem_hard_limit,
-            mem_soft_limit: other.mem_soft_limit,
-            max_speed_limit: other.max_speed_limit,
-            min_speed_limit: other.min_speed_limit,
+            soft_mem_limit: another.soft_mem_limit,
+            hard_mem_limit: another.hard_mem_limit,
+            max_speed_limit: another.max_speed_limit,
+            min_speed_limit: another.min_speed_limit,
         }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn consume(&self, bytes: usize) -> Duration {
+        self.limiter.consume_duration(bytes)
+    }
+
+    pub fn unconsume(&self, bytes: usize) {
+        self.limiter.unconsume(bytes);
+    }
+
+    pub fn is_unlimited(&self) -> bool {
+        self.limiter.speed_limit() == f64::INFINITY
     }
 
     fn update_speed_limit(&self, throttle: f64) {
@@ -179,8 +195,8 @@ impl ShardLimiter {
     pub fn update_mem_usage(&self, tag: &ShardTag, bytes: u64) {
         let throttle = Self::calc_throttle_by_mem_usage(
             bytes,
-            self.mem_hard_limit,
-            self.mem_soft_limit,
+            self.soft_mem_limit,
+            self.hard_mem_limit,
             self.max_speed_limit,
             self.min_speed_limit,
         );
@@ -194,8 +210,8 @@ impl ShardLimiter {
 
     fn calc_throttle_by_mem_usage(
         bytes: u64,
-        hard_limit: u64,
         soft_limit: u64,
+        hard_limit: u64,
         max_speed_limit: u64,
         min_speed_limit: u64,
     ) -> f64 {
@@ -213,10 +229,6 @@ impl ShardLimiter {
                 * (max_speed_limit - min_speed_limit) as f64
                 + min_speed_limit as f64
         }
-    }
-
-    pub fn consume(&self, bytes: usize) -> Duration {
-        self.limiter.consume_duration(bytes)
     }
 }
 
@@ -260,16 +272,22 @@ mod tests {
         for (bytes, throttle_mb) in cases {
             let result = ShardLimiter::calc_throttle_by_mem_usage(
                 bytes << 20,
-                768 << 20,
                 256 << 20,
+                768 << 20,
                 50 << 20,
                 1 << 20,
             );
-            
+
             let throttle = throttle_mb * 1024.0 * 1024.0;
             let result_mb = result / 1024.0 / 1024.0;
             let diff = (result_mb - throttle_mb).abs();
-            assert!(result == throttle || diff < 1.0, "result: {}, throttle: {}, diff: {}", result_mb, throttle_mb, diff);
+            assert!(
+                result == throttle || diff < 1.0,
+                "result: {}, throttle: {}, diff: {}",
+                result_mb,
+                throttle_mb,
+                diff
+            );
         }
     }
 }

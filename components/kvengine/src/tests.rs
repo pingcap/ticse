@@ -21,6 +21,7 @@ use security::SecurityManager;
 use tempfile::TempDir;
 use tikv_util::{mpsc, time::Instant};
 
+use self::util::ShardLimiter;
 use crate::{
     dfs::InMemFs,
     table::{
@@ -30,8 +31,6 @@ use crate::{
     },
     *,
 };
-
-use self::util::ShardLimiter;
 
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
