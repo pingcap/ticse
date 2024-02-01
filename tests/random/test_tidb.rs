@@ -240,6 +240,7 @@ fn prepare_cluster(
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
+        conf.storage.flow_control.enable = true;
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);

@@ -175,24 +175,28 @@ impl ShardLimiter {
         self.limiter.speed_limit() == f64::INFINITY
     }
 
-    fn update_speed_limit(&self, throttle: f64) {
-        if self.enabled {
-            let pre = self.limiter.speed_limit();
-            self.limiter.set_speed_limit(throttle);
+    fn update_speed_limit(&self, tag: &ShardTag, throttle: f64) {
+        let pre = self.limiter.speed_limit();
+        self.limiter.set_speed_limit(throttle);
 
-            if pre.is_infinite() && throttle.is_finite() {
-                ENGINE_THROTTLE_ACTION_COUNTER
-                    .with_label_values(&["start_throttle"])
-                    .inc();
-            } else if pre.is_finite() && throttle.is_infinite() {
-                ENGINE_THROTTLE_ACTION_COUNTER
-                    .with_label_values(&["stop_throttle"])
-                    .inc();
-            }
+        if pre.is_infinite() && throttle.is_finite() {
+            info!("{} ShardLimiter::start_throttle", tag; "throttle" => throttle);
+            ENGINE_THROTTLE_ACTION_COUNTER
+                .with_label_values(&["shard_start_throttle"])
+                .inc();
+        } else if pre.is_finite() && throttle.is_infinite() {
+            info!("{} ShardLimiter::stop_throttle", tag; "pre_throttle" => pre);
+            ENGINE_THROTTLE_ACTION_COUNTER
+                .with_label_values(&["shard_stop_throttle"])
+                .inc();
         }
     }
 
     pub fn update_mem_usage(&self, tag: &ShardTag, bytes: u64) {
+        if !self.enabled {
+            return;
+        }
+
         let throttle = Self::calc_throttle_by_mem_usage(
             bytes,
             self.soft_mem_limit,
@@ -200,12 +204,12 @@ impl ShardLimiter {
             self.max_speed_limit,
             self.min_speed_limit,
         );
-        info!("{} ShardLimiter::update_mem_usage", tag;
+        debug!("{} ShardLimiter::update_mem_usage", tag;
             "throttle" => throttle,
             "mem_usage" => bytes,
             "enabled" => self.enabled,
         );
-        self.update_speed_limit(throttle);
+        self.update_speed_limit(tag, throttle);
     }
 
     fn calc_throttle_by_mem_usage(

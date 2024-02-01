@@ -220,36 +220,34 @@ impl Default for FlowControlConfig {
 }
 
 impl FlowControlConfig {
-    fn validate(&mut self) -> Result<(), Box<dyn Error>> {
-        if self.enable {
-            let total_mem = SysQuota::memory_limit_in_bytes() as f64;
-            if self.soft_memtables_bytes_limit.is_none() {
-                let limit = (total_mem * SOFT_MEMTABLES_BYTES_LIMIT_RATE) as u64;
-                self.soft_memtables_bytes_limit = Some(ReadableSize(limit));
-            }
-            if self.hard_memtables_bytes_limit.is_none() {
-                let limit = (total_mem * HARD_MEMTABLES_BYTES_LIMIT_RATE) as u64;
-                self.hard_memtables_bytes_limit = Some(ReadableSize(limit));
-            }
-            if self.soft_memtables_bytes_limit.unwrap() > self.hard_memtables_bytes_limit.unwrap() {
-                return Err(
+    pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
+        let total_mem = SysQuota::memory_limit_in_bytes() as f64;
+        if self.soft_memtables_bytes_limit.is_none() {
+            let limit = (total_mem * SOFT_MEMTABLES_BYTES_LIMIT_RATE) as u64;
+            self.soft_memtables_bytes_limit = Some(ReadableSize(limit));
+        }
+        if self.hard_memtables_bytes_limit.is_none() {
+            let limit = (total_mem * HARD_MEMTABLES_BYTES_LIMIT_RATE) as u64;
+            self.hard_memtables_bytes_limit = Some(ReadableSize(limit));
+        }
+        if self.soft_memtables_bytes_limit.unwrap() > self.hard_memtables_bytes_limit.unwrap() {
+            return Err(
                     "storage.flow-control.soft-memtables-bytes-limit should be less than or equal to storage.flow-control.hard-memtables-bytes-limit."
                         .into(),
                 );
-            }
+        }
 
-            if self.hard_shard_mem_limit.0 < self.soft_shard_mem_limit.0 {
-                return Err(
+        if self.hard_shard_mem_limit.0 < self.soft_shard_mem_limit.0 {
+            return Err(
                     "storage.flow-control.shard-mem-hard-limit should be greater than or equal to storage.flow-control.shard-mem-soft-limit."
                         .into(),
                 );
-            }
-            if self.max_shard_speed_limit.0 < self.min_shard_speed_limit.0 {
-                return Err(
+        }
+        if self.max_shard_speed_limit.0 < self.min_shard_speed_limit.0 {
+            return Err(
                     "storage.flow-control.shard-max-speed-limit should be greater than or equal to storage.flow-control.shard-min-speed-limit."
                         .into(),
                 );
-            }
         }
         Ok(())
     }

@@ -93,16 +93,14 @@ impl CloudStoreLimiter {
     }
 
     fn update_speed_limit(&self, throttle: f64) {
-        if self.enabled {
-            self.limiter.set_speed_limit(throttle);
+        self.limiter.set_speed_limit(throttle);
 
-            SCHED_THROTTLE_FLOW_GAUGE.set(if throttle == f64::INFINITY {
-                0
-            } else {
-                throttle as i64
-            });
-            self.update_statistics();
-        }
+        SCHED_THROTTLE_FLOW_GAUGE.set(if throttle == f64::INFINITY {
+            0
+        } else {
+            throttle as i64
+        });
+        self.update_statistics();
     }
 
     fn update_statistics(&self) {
@@ -111,18 +109,19 @@ impl CloudStoreLimiter {
         if dur < f64::EPSILON {
             return;
         }
+
         let total = self.limiter.total_bytes_consumed();
         self.limiter.reset_statistics();
+        *last_record_time = Instant::now_coarse();
+        drop(last_record_time);
+
         let rate = total as f64 / dur;
-        info!("CloudStoreLimiter::update_statistics";
+        debug!("CloudStoreLimiter::update_statistics";
             "rate" => rate,
             "total" => total,
             "dur" => ?dur,
             "enabled" => self.enabled,
         );
-        *last_record_time = Instant::now_coarse();
-        drop(last_record_time);
-
         SCHED_WRITE_FLOW_GAUGE.set(rate as i64);
     }
 
@@ -143,17 +142,20 @@ impl CloudStoreLimiter {
 
 impl kvengine::StatsListener for CloudStoreLimiter {
     fn update_memtables_bytes(&self, bytes: u64, dur: Duration) {
+        if !self.enabled {
+            return;
+        }
+
         let throttle = Self::calc_throttle_by_memtables_bytes(
             bytes,
             dur,
             self.soft_memtables_bytes_limit,
             self.hard_memtables_bytes_limit,
         );
-        info!("CloudStoreLimiter::update_memtables_bytes";
+        debug!("CloudStoreLimiter::update_memtables_bytes";
             "throttle" => throttle,
             "memtables_bytes" => bytes,
             "dur" => ?dur,
-            "enabled" => self.enabled,
         );
         self.update_speed_limit(throttle);
     }

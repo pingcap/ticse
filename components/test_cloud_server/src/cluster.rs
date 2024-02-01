@@ -662,6 +662,11 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
     config.storage.enable_ttl = true;
+    config
+        .storage
+        .flow_control
+        .validate()
+        .expect("storage.flow-control is invalid"); // To fill optional arguments.
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
