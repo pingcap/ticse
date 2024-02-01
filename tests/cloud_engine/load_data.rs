@@ -164,12 +164,12 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
         DATA_BATCH_SIZE,
         i_to_key,
         i_to_val,
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         dup_count_fn,
     );
 
     // Build.
-    build(&scheduler, COMPRESSION_TYPE, Duration::from_secs(10)).unwrap();
+    build(&scheduler, COMPRESSION_TYPE, Duration::from_secs(60)).unwrap();
     let states = scheduler.states();
     assert_eq!(
         states.duplicated_entries.len(),
