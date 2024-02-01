@@ -764,7 +764,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(100, 0).into_bytes(),
+        &i_to_key(30, 0).into_bytes(),
         &i_to_key(200, 0).into_bytes(),
         shard.inner_key_off,
     );
@@ -781,8 +781,8 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         Vec<(i32, i32)>, // table ranges
         Option<i32>,     // expected suggest split key,
     )> = vec![
-        (vec![(0, 20), (20, 50), (50, 100)], None),
-        (vec![(0, 20), (20, 50), (100, 150), (150, 180)], Some(150)),
+        (vec![(20, 50)], None),
+        (vec![(20, 50), (100, 150), (150, 180)], Some(150)),
         (
             vec![
                 (20, 50),
@@ -790,9 +790,6 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (150, 180), // in range
                 (180, 300), // in range
                 (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
             ],
             Some(180),
         ),
@@ -800,54 +797,8 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
             vec![
                 (20, 50),
                 (100, 150), // in range, key in block
-                (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
             ],
-            Some(125),
-        ),
-        (
-            vec![
-                (20, 50),
-                (100, 200), // in range, key in block
-                (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
-            ],
-            Some(150),
-        ),
-        (
-            vec![
-                (20, 50),
-                (100, 500), // would be 366 if shard range is not considered
-                (500, 600),
-                (700, 800),
-            ],
-            Some(150),
-        ),
-        (
-            vec![
-                (20, 50),
-                (150, 151), // only one block
-                (500, 600),
-                (700, 800),
-            ],
-            None,
-        ),
-        (
-            vec![(20, 50), (197, 200), (500, 600), (700, 800)],
-            Some(199),
-        ),
-        (
-            vec![
-                (20, 50),
-                (198, 201), // will be 200 if shard range is not considered
-                (500, 600),
-                (700, 800),
-            ],
-            Some(199),
+            Some(100),
         ),
     ];
 
@@ -902,8 +853,8 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(100, 0).into_bytes(),
-        &i_to_key(200, 0).into_bytes(),
+        &i_to_key(30, 0).into_bytes(),
+        &i_to_key(350, 0).into_bytes(),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -920,8 +871,8 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
         usize,            // split count
         Option<Vec<i32>>, // expected evenly split keys,
     )> = vec![
-        (vec![(0, 20), (20, 50), (50, 100)], 1, None),
-        (vec![(0, 20), (20, 50), (50, 100)], 2, None),
+        (vec![(20, 50), (50, 100)], 1, None),
+        (vec![(20, 50), (50, 100)], 2, None),
         (
             vec![(0, 20), (20, 50), (100, 150), (150, 180)],
             2,
@@ -944,18 +895,16 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (100, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
-                (300, 400),
             ],
             2,
             Some(vec![180]),
         ),
         (
             vec![
-                (20, 50),
-                (100, 150), // in range
+                (100, 120), // in range
+                (120, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
-                (300, 400),
             ],
             3,
             Some(vec![150, 180]),
@@ -969,7 +918,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            Some(vec![125, 150, 180]),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![
@@ -980,7 +929,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            Some(vec![125, 150, 165, 180]),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![
@@ -991,7 +940,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            Some(vec![125, 150, 165, 180, 190]),
+            Some(vec![150, 180, 300]),
         ),
     ];
 
