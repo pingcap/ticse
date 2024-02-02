@@ -397,7 +397,6 @@ impl Shard {
         candidate_inner_keys
     }
 
-    /// Get evenly split keys, mainly for acquiring bucket keys.
     pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
         if count <= 1 {
             return None;

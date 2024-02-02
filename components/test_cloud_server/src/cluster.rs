@@ -893,7 +893,6 @@ impl ClusterDataStats {
                     region, self.regions
                 )
             })?;
-            // Concern about write cf L1+ only. See `Peer::update_bucket`.
             let shard_size: u64 = region_shard_stats.total_size;
             if shard_size == 0 {
                 continue;
