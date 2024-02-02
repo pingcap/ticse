@@ -357,12 +357,14 @@ impl Shard {
             .sum();
         let num_tables = data.l0_tbls.len() + ln_tables;
         let mut candidate_inner_keys = Vec::with_capacity(num_tables);
-        let write_cf = data.get_cf(WRITE_CF);
-        for lvl in &write_cf.levels {
-            for tbl in lvl.tables.iter() {
-                if tbl.smallest() >= data.inner_start() {
-                    // table smallest must be less than inner_end or it will not be included.
-                    candidate_inner_keys.push(tbl.clone_smallest())
+        for cf in WRITE_CF..=LOCK_CF {
+            let shard_cf = data.get_cf(cf);
+            for lvl in &shard_cf.levels {
+                for tbl in lvl.tables.iter() {
+                    if tbl.smallest() >= data.inner_start() {
+                        // table smallest must be less than inner_end or it will not be included.
+                        candidate_inner_keys.push(tbl.clone_smallest())
+                    }
                 }
             }
         }
@@ -370,7 +372,7 @@ impl Shard {
         let block_size = self.opt.table_builder_options.block_size;
         let step = max_table_size / block_size;
         for l0 in data.l0_tbls.iter() {
-            for cf in 0..NUM_CFS {
+            for cf in WRITE_CF..=LOCK_CF {
                 if let Some(tbl) = l0.get_cf(cf) {
                     if tbl.size() < max_table_size as u64 {
                         // ignore small l0 table.
@@ -392,7 +394,6 @@ impl Shard {
             }
         }
         candidate_inner_keys.sort_unstable();
-        candidate_inner_keys.dedup();
         candidate_inner_keys
     }
 
@@ -402,7 +403,6 @@ impl Shard {
             return None;
         }
         let candidate_inner_keys = self.get_candidate_inner_keys();
-        info!("candidate keys {:?}", candidate_inner_keys);
         if candidate_inner_keys.len() < 2 {
             return None;
         }
@@ -415,6 +415,7 @@ impl Shard {
             split_keys.push(split_key);
             key_idx += step;
         }
+        split_keys.dedup();
         Some(split_keys)
     }
 
