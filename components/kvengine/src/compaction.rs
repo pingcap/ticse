@@ -2613,8 +2613,9 @@ impl CompactRunner {
                 error!("shard {} compaction failed {}, not retryable", tag, e);
             }
             Some(Err(e)) => {
-                error!("shard {} compaction failed {}, retrying", tag, e);
-                self.compact(id_ver);
+                panic!("shard {} compaction failed {}, retrying", tag, e);
+                // error!("shard {} compaction failed {}, retrying", tag, e);
+                // self.compact(id_ver);
             }
             None => {
                 info!("shard {} got empty compaction result", tag);
