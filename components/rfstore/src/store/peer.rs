@@ -1402,7 +1402,7 @@ impl Peer {
             return;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
-            let estimated_size = shard.get_estimate_size_write_cf_level_1plus();
+            let estimated_size = shard.get_estimated_size();
             let bucket_size = ctx.cfg.region_bucket_size.0;
             let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
             if size_diff < bucket_size && self.buckets.is_some() {
@@ -3372,7 +3372,8 @@ impl Peer {
         if self.pending_merge_state.is_some() {
             return Err(Error::ProposalInMergingMode(self.region_id));
         }
-        if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
+
+        if self.raft_group.raft.has_pending_conf() {
             info!(
                 "there is a pending conf change, try later";
                 "tag" => self.tag(),

@@ -12,7 +12,7 @@ use cloud_server::TikvServer;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use kvengine::{dfs::Dfs, ShardStats, WRITE_CF};
+use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
     kvrpcpb,
     kvrpcpb::{Mutation, Op},
@@ -363,7 +363,11 @@ impl ServerCluster {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        panic!("pd region count not match");
+        panic!(
+            "pd region count not match, {} != {}",
+            self.pd_client.get_regions_number(),
+            count
+        );
     }
 
     pub fn wait_pd_region_min_count(&self, min_count: usize) {
@@ -653,6 +657,12 @@ impl ServerCluster {
     }
 }
 
+impl Drop for ServerCluster {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     let mut config = TikvConfig::default();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
@@ -665,9 +675,9 @@ pub fn new_test_config(base_dir: &Path, node_id: u16) -> TikvConfig {
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
     config.dfs.s3_endpoint = "memory".to_string();
     config.dfs.zstd_compression_level = "3".to_string();
-    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(10);
-    config.raft_store.raft_election_timeout_ticks = 50;
-    config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(20);
+    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
+    config.raft_store.raft_election_timeout_ticks = 10;
+    config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
     config.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
@@ -889,13 +899,8 @@ impl ClusterDataStats {
                     region, self.regions
                 )
             })?;
-            // Concern about write cf L1+ only. See `Peer::update_bucket`.
-            let shard_size_for_bucket: u64 = region_shard_stats.cfs[WRITE_CF]
-                .levels
-                .iter()
-                .map(|l| l.data_size + l.in_use_blob_size)
-                .sum();
-            if shard_size_for_bucket == 0 {
+            let shard_size: u64 = region_shard_stats.total_size;
+            if shard_size == 0 {
                 continue;
             }
             if let Some(buckets) = pd_client.get_buckets(region_id) {
@@ -906,15 +911,15 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = (shard_size_for_bucket + bucket_size - 1) / bucket_size;
+                let expected_bucket_count = (shard_size + bucket_size - 1) / bucket_size;
                 let actual_bucket_count = buckets.count() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err(format!(
-                        "region {} buckets {:?}, shard_size_for_bucket {}, expected {}, actual {}, region {:?}, shard stats {:?}",
+                        "region {} buckets {:?}, shard_size {}, expected {}, actual {}, region {:?}, shard stats {:?}",
                         region_id,
                         buckets,
-                        shard_size_for_bucket,
+                        shard_size,
                         expected_bucket_count,
                         actual_bucket_count,
                         region,
@@ -923,8 +928,8 @@ impl ClusterDataStats {
                 };
             } else {
                 return Err(format!(
-                    "region {} no buckets, shard_size_for_bucket {}, region {:?}",
-                    region_id, shard_size_for_bucket, region,
+                    "region {} no buckets, shard_size {}, region {:?}",
+                    region_id, shard_size, region,
                 ));
             }
         }
