@@ -1032,6 +1032,11 @@ impl ShardDataCore {
     pub fn has_over_bound_data(&self) -> bool {
         self.has_mem_over_bound_data() || self.has_file_over_bound_data()
     }
+
+    pub fn refresh_for_limiter(&self, tag: &ShardTag) {
+        let mem_table_size = self.get_mem_table_size();
+        self.limiter.update_mem_usage(tag, mem_table_size);
+    }
 }
 
 pub fn store_u64(ptr: &AtomicU64, val: u64) {
