@@ -7,7 +7,7 @@ use std::{
     hash::Hash,
     iter::Iterator as StdIterator,
     ops::{Deref, Sub},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -899,7 +899,7 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 spec: InPlaceCompaction::TrimOverBound,
             };
-            req.unloaded_tbls = (!unloaded_tbls.is_empty()).then(|| unloaded_tbls);
+            req.unloaded_tbls = (!unloaded_tbls.is_empty()).then_some(unloaded_tbls);
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
@@ -1395,14 +1395,14 @@ fn load_table_files(
     Ok(files)
 }
 
-fn load_table_files_from_local(tbl_ids: &[u64], local_dir: &PathBuf) -> Result<Vec<Arc<dyn File>>> {
+fn load_table_files_from_local(tbl_ids: &[u64], local_dir: &Path) -> Result<Vec<Arc<dyn File>>> {
     let mut files = vec![];
     for &id in tbl_ids {
         let file_path = local_dir.join(new_sst_filename(id));
         let file: Arc<dyn File> = Arc::new(LocalFile::open(id, file_path.as_path(), false)?);
         files.push(file);
     }
-    return Ok(files);
+    Ok(files)
 }
 
 fn load_table_files_from_dfs(
