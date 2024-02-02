@@ -2,7 +2,7 @@
 
 use std::{
     cmp,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     iter::Iterator,
     ops::Deref,
@@ -795,6 +795,10 @@ impl Shard {
             return false;
         }
         self.get_estimated_size() == 0
+    }
+
+    pub fn get_unloaded_tables(&self) -> HashSet<u64 /* table_id */> {
+        self.get_data().unloaded_tbls.keys().copied().collect()
     }
 }
 

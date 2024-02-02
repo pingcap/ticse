@@ -361,6 +361,9 @@ pub struct CompactionRequest {
     pub max_table_size: usize,
     pub compression_tp: u8,
     pub exported_encryption_key: Vec<u8>,
+
+    /// For local compaction only. Remote compactors always load files from DFS.
+    pub unloaded_tbls: Option<HashSet<u64 /* file_id */>>,
 }
 
 impl CompactionRequest {
@@ -622,6 +625,7 @@ impl Engine {
             bottoms: vec![],
             multi_cf_bottoms: vec![],
             exported_encryption_key,
+            unloaded_tbls: None,
         }
     }
 
@@ -850,7 +854,11 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    pub fn trim_over_bound_by_meta(&self, meta: &ShardMeta) -> Result<pb::ChangeSet> {
+    pub fn trim_over_bound_by_meta(
+        &self,
+        meta: &ShardMeta,
+        unloaded_tbls: HashSet<u64>,
+    ) -> Result<pb::ChangeSet> {
         // Tables that are entirely over bound.
         let mut deletes = vec![];
         // Tables that are partially over bound.
@@ -891,6 +899,7 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 spec: InPlaceCompaction::TrimOverBound,
             };
+            req.unloaded_tbls = (!unloaded_tbls.is_empty()).then(|| unloaded_tbls);
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
@@ -1360,16 +1369,48 @@ fn load_table_files(
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
     local_dir: Option<&PathBuf>,
+    unloaded_tbls: Option<&HashSet<u64>>,
+) -> Result<Vec<Arc<dyn File>>> {
+    if local_dir.is_none() {
+        return load_table_files_from_dfs(tbl_ids, fs, opts);
+    }
+    let local_dir = local_dir.unwrap();
+
+    if unloaded_tbls.is_none() {
+        return load_table_files_from_local(tbl_ids, local_dir);
+    }
+    let unloaded_tbls = unloaded_tbls.unwrap();
+
+    let (mut local_tbls, mut dfs_tbls) = (vec![], vec![]);
+    for &id in tbl_ids {
+        if unloaded_tbls.contains(&id) {
+            dfs_tbls.push(id);
+        } else {
+            local_tbls.push(id);
+        }
+    }
+
+    let mut files = load_table_files_from_local(&local_tbls, local_dir)?;
+    files.extend(load_table_files_from_dfs(tbl_ids, fs, opts)?);
+    Ok(files)
+}
+
+fn load_table_files_from_local(tbl_ids: &[u64], local_dir: &PathBuf) -> Result<Vec<Arc<dyn File>>> {
+    let mut files = vec![];
+    for &id in tbl_ids {
+        let file_path = local_dir.join(new_sst_filename(id));
+        let file: Arc<dyn File> = Arc::new(LocalFile::open(id, file_path.as_path(), false)?);
+        files.push(file);
+    }
+    return Ok(files);
+}
+
+fn load_table_files_from_dfs(
+    tbl_ids: &[u64],
+    fs: Arc<dyn dfs::Dfs>,
+    opts: dfs::Options,
 ) -> Result<Vec<Arc<dyn File>>> {
     let mut files = vec![];
-    if let Some(local_dir) = local_dir {
-        for &id in tbl_ids {
-            let file_path = local_dir.join(new_sst_filename(id));
-            let file: Arc<dyn File> = Arc::new(LocalFile::open(id, file_path.as_path(), false)?);
-            files.push(file);
-        }
-        return Ok(files);
-    }
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u64, Bytes)>>(tbl_ids.len());
     for id in tbl_ids {
         let aid = *id;
@@ -1635,6 +1676,7 @@ fn compact_destroy_range(
         dfs.clone(),
         opts,
         ctx.local_dir.as_ref(),
+        ctx.req.unloaded_tbls.as_ref(),
     )?
     .into_iter()
     .map(|file| (file.id(), file))
@@ -1753,6 +1795,7 @@ fn compact_truncate_ts(
         dfs.clone(),
         opts,
         ctx.local_dir.as_ref(),
+        ctx.req.unloaded_tbls.as_ref(),
     )?
     .into_iter()
     .map(|file| (file.id(), file))
@@ -1876,6 +1919,7 @@ fn compact_trim_over_bound(
         dfs.clone(),
         opts,
         ctx.local_dir.as_ref(),
+        ctx.req.unloaded_tbls.as_ref(),
     )?
     .into_iter()
     .map(|file| (file.id(), file))
@@ -2283,6 +2327,7 @@ fn l0_compact_v3(
         fs.clone(),
         opts,
         ctx.local_dir.as_ref(),
+        ctx.req.unloaded_tbls.as_ref(),
     )?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -2301,7 +2346,13 @@ fn l0_compact_v3(
     let mut all_bt_creates = vec![];
     for cf in 0..NUM_CFS {
         let l1_ids = &l0_compaction.multi_cf_l1_tables[cf];
-        let l1_files = load_table_files(l1_ids, fs.clone(), opts, ctx.local_dir.as_ref())?;
+        let l1_files = load_table_files(
+            l1_ids,
+            fs.clone(),
+            opts,
+            ctx.local_dir.as_ref(),
+            ctx.req.unloaded_tbls.as_ref(),
+        )?;
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
@@ -2351,6 +2402,7 @@ fn l1_plus_compact_v3(
         fs.clone(),
         opts,
         ctx.local_dir.as_ref(),
+        ctx.req.unloaded_tbls.as_ref(),
     )?;
     let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
@@ -2359,6 +2411,7 @@ fn l1_plus_compact_v3(
         fs.clone(),
         opts,
         ctx.local_dir.as_ref(),
+        ctx.req.unloaded_tbls.as_ref(),
     )?;
     let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
@@ -2405,6 +2458,7 @@ fn major_compact_v3(
         fs.clone(),
         opts,
         ctx.local_dir.as_ref(),
+        ctx.req.unloaded_tbls.as_ref(),
     )?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -2434,7 +2488,13 @@ fn major_compact_v3(
                         .mut_table_deletes()
                         .push(tbl_delete);
                 });
-                let files = load_table_files(table_ids, fs.clone(), opts, ctx.local_dir.as_ref())?;
+                let files = load_table_files(
+                    table_ids,
+                    fs.clone(),
+                    opts,
+                    ctx.local_dir.as_ref(),
+                    ctx.req.unloaded_tbls.as_ref(),
+                )?;
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =

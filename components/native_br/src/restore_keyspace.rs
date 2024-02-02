@@ -1745,10 +1745,13 @@ impl BackupCluster {
     }
 
     fn trim_over_bound(&mut self, shard_id: u64) -> Result<bool /* has_trim_over_bound */> {
-        let shard = self.get_shard(shard_id).unwrap();
+        let backup_shard = self.get_shard(shard_id).unwrap();
         let kvengine = self.kv_engine.as_ref().unwrap();
 
-        let res_cs = kvengine.trim_over_bound_by_meta(&shard.meta)?;
+        let shard = kvengine.get_shard(shard_id).unwrap();
+        let unloaded_tbls = shard.get_unloaded_tables();
+
+        let res_cs = kvengine.trim_over_bound_by_meta(&backup_shard.meta, unloaded_tbls)?;
         let keyspace_id = self.keyspace_id;
         if res_cs.has_trim_over_bound() {
             let shard = self.get_shard_mut(shard_id).unwrap();
