@@ -350,11 +350,11 @@ impl Shard {
 
     fn get_candidate_inner_keys(&self) -> Vec<Bytes> {
         let data = self.get_data();
-        let ln_tables: usize = data.cfs[WRITE_CF]
-            .levels
-            .iter()
-            .map(|l| l.tables.len())
-            .sum();
+        let mut ln_tables = 0;
+        data.for_each_level(|_, lvl| {
+            ln_tables += lvl.tables.len();
+            false
+        });
         let num_tables = data.l0_tbls.len() + ln_tables;
         let mut candidate_inner_keys = Vec::with_capacity(num_tables);
         for cf in WRITE_CF..=LOCK_CF {
