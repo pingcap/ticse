@@ -51,7 +51,10 @@ use resource_metering::{FutureExt, ResourceTagFactory};
 use smallvec::{smallvec, SmallVec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
-    deadline::Deadline, quota_limiter::QuotaLimiter, time::Instant, timer::GLOBAL_TIMER_HANDLE,
+    deadline::Deadline,
+    quota_limiter::QuotaLimiter,
+    time::{duration_to_sec, Instant},
+    timer::GLOBAL_TIMER_HANDLE,
 };
 use tracker::{get_tls_tracker_token, set_tls_tracker_token, TrackerToken};
 use txn_types::TimeStamp;
@@ -1343,22 +1346,36 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 let start = Instant::now_coarse();
 
                 // Note: cloud storage engine remove the `control_mutex`.
-                let delay = flow_control.consume();
-                let delay_end = start + delay;
-                let deadline_exceeded = delay_end >= deadline.inner();
+                let consume_delay = flow_control.consume();
 
-                if !deadline_exceeded {
+                let deadline_delay = deadline.inner().saturating_duration_since(start);
+                let deadline_exceeded = consume_delay >= deadline_delay;
+                if deadline_exceeded {
+                    flow_control.unconsume();
+                }
+
+                // Always sleep even if it must exceed deadline.
+                let delay = consume_delay.min(deadline_delay);
+                let after_delay = if delay > Duration::ZERO {
                     GLOBAL_TIMER_HANDLE
                         .delay(std::time::Instant::now() + delay)
                         .compat()
                         .await
                         .unwrap();
-                    SCHED_THROTTLE_TIME.observe(start.saturating_elapsed_secs());
-                }
+                    let after_delay = Instant::now_coarse();
+                    SCHED_THROTTLE_TIME.observe(duration_to_sec(
+                        after_delay.saturating_duration_since(start),
+                    ));
+                    after_delay
+                } else {
+                    start
+                };
 
-                if deadline_exceeded || Instant::now_coarse() >= deadline.inner() {
+                if deadline_exceeded || after_delay >= deadline.inner() {
                     scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
-                    flow_control.unconsume();
+                    if !deadline_exceeded {
+                        flow_control.unconsume();
+                    }
                     return;
                 }
             }
