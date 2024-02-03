@@ -797,8 +797,9 @@ impl Shard {
         self.get_estimated_size() == 0
     }
 
-    pub fn get_unloaded_tables(&self) -> HashSet<u64 /* table_id */> {
-        self.get_data().unloaded_tbls.keys().copied().collect()
+    pub fn get_unloaded_tables(&self) -> Option<HashSet<u64 /* table_id */>> {
+        let data = self.get_data();
+        (!data.unloaded_tbls.is_empty()).then(|| data.unloaded_tbls.keys().copied().collect())
     }
 }
 

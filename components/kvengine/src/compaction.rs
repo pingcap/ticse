@@ -363,7 +363,7 @@ pub struct CompactionRequest {
     pub exported_encryption_key: Vec<u8>,
 
     /// For local compaction only. Remote compactors always load files from DFS.
-    pub unloaded_tbls: Option<HashSet<u64 /* file_id */>>,
+    pub unloaded_tbls: Option<HashSet<u64 /* table_id */>>,
 }
 
 impl CompactionRequest {
@@ -563,6 +563,7 @@ impl Engine {
             cf,
             level,
             exported_encryption_key,
+            shard.get_unloaded_tables(),
         )
     }
 
@@ -571,6 +572,7 @@ impl Engine {
         meta: &ShardMeta,
         cf: isize,
         level: usize,
+        unloaded_tbls: Option<HashSet<u64>>,
     ) -> CompactionRequest {
         let exported_encryption_key = meta
             .properties
@@ -585,6 +587,7 @@ impl Engine {
             cf,
             level,
             exported_encryption_key,
+            unloaded_tbls,
         )
     }
 
@@ -597,6 +600,7 @@ impl Engine {
         cf: isize,
         level: usize,
         exported_encryption_key: Vec<u8>,
+        unloaded_tbls: Option<HashSet<u64>>,
     ) -> CompactionRequest {
         CompactionRequest {
             engine_id,
@@ -625,7 +629,7 @@ impl Engine {
             bottoms: vec![],
             multi_cf_bottoms: vec![],
             exported_encryption_key,
-            unloaded_tbls: None,
+            unloaded_tbls,
         }
     }
 
@@ -857,7 +861,7 @@ impl Engine {
     pub fn trim_over_bound_by_meta(
         &self,
         meta: &ShardMeta,
-        unloaded_tbls: HashSet<u64>,
+        unloaded_tbls: Option<HashSet<u64>>,
     ) -> Result<pb::ChangeSet> {
         // Tables that are entirely over bound.
         let mut deletes = vec![];
@@ -890,7 +894,7 @@ impl Engine {
             }
             cs
         } else {
-            let mut req = self.new_compact_request_with_meta(meta, 0, 0);
+            let mut req = self.new_compact_request_with_meta(meta, 0, 0, unloaded_tbls);
             req.trim_over_bound = true;
             req.in_place_compact_files = overlaps.clone();
             req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
@@ -899,7 +903,6 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 spec: InPlaceCompaction::TrimOverBound,
             };
-            req.unloaded_tbls = (!unloaded_tbls.is_empty()).then_some(unloaded_tbls);
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
