@@ -35,8 +35,8 @@ const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 100;
 const DEFAULT_RESERVED_SPACE_GB: u64 = 5;
 const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 
-pub const SOFT_MEMTABLES_BYTES_LIMIT_RATE: f64 = 0.1;
-pub const HARD_MEMTABLES_BYTES_LIMIT_RATE: f64 = 0.15;
+pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.1;
+pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.15;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -182,9 +182,9 @@ pub struct FlowControlConfig {
 
     // Store level flow controls:
     #[online_config(skip)]
-    pub soft_memtables_bytes_limit: Option<ReadableSize>,
+    pub soft_store_mem_limit: Option<ReadableSize>,
     #[online_config(skip)]
-    pub hard_memtables_bytes_limit: Option<ReadableSize>,
+    pub hard_store_mem_limit: Option<ReadableSize>,
     #[online_config(skip)]
     // Region level flow controls:
     #[online_config(skip)]
@@ -209,8 +209,8 @@ impl Default for FlowControlConfig {
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
             l0_files_threshold: 20,
-            soft_memtables_bytes_limit: None,
-            hard_memtables_bytes_limit: None,
+            soft_store_mem_limit: None,
+            hard_store_mem_limit: None,
             soft_shard_mem_limit: ReadableSize::mb(DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB),
             hard_shard_mem_limit: ReadableSize::mb(DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB),
             max_shard_speed_limit: ReadableSize::mb(DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC),
@@ -222,15 +222,15 @@ impl Default for FlowControlConfig {
 impl FlowControlConfig {
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         let total_mem = SysQuota::memory_limit_in_bytes() as f64;
-        if self.soft_memtables_bytes_limit.is_none() {
-            let limit = (total_mem * SOFT_MEMTABLES_BYTES_LIMIT_RATE) as u64;
-            self.soft_memtables_bytes_limit = Some(ReadableSize(limit));
+        if self.soft_store_mem_limit.is_none() {
+            let limit = (total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64;
+            self.soft_store_mem_limit = Some(ReadableSize(limit));
         }
-        if self.hard_memtables_bytes_limit.is_none() {
-            let limit = (total_mem * HARD_MEMTABLES_BYTES_LIMIT_RATE) as u64;
-            self.hard_memtables_bytes_limit = Some(ReadableSize(limit));
+        if self.hard_store_mem_limit.is_none() {
+            let limit = (total_mem * HARD_STORE_MEM_LIMIT_RATE) as u64;
+            self.hard_store_mem_limit = Some(ReadableSize(limit));
         }
-        if self.soft_memtables_bytes_limit.unwrap() > self.hard_memtables_bytes_limit.unwrap() {
+        if self.soft_store_mem_limit.unwrap() > self.hard_store_mem_limit.unwrap() {
             return Err(
                     "storage.flow-control.soft-memtables-bytes-limit should be less than or equal to storage.flow-control.hard-memtables-bytes-limit."
                         .into(),

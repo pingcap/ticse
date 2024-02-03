@@ -716,16 +716,16 @@ fn update_config_by_total_mem(config: &mut TikvConfig, nodes_count: usize) {
         (total_mem * tikv::config::BLOCK_CACHE_RATE) as u64,
     ));
 
-    let soft_memtables_limit = total_mem * tikv::storage::config::SOFT_MEMTABLES_BYTES_LIMIT_RATE;
-    let hard_memtables_limit = total_mem * tikv::storage::config::HARD_MEMTABLES_BYTES_LIMIT_RATE;
-    config.storage.flow_control.soft_memtables_bytes_limit =
-        Some(ReadableSize(soft_memtables_limit as u64));
-    config.storage.flow_control.hard_memtables_bytes_limit =
-        Some(ReadableSize(hard_memtables_limit as u64));
+    let soft_store_mem_limit = total_mem * tikv::storage::config::SOFT_STORE_MEM_LIMIT_RATE;
+    let hard_store_mem_limit = total_mem * tikv::storage::config::HARD_STORE_MEM_LIMIT_RATE;
+    config.storage.flow_control.soft_store_mem_limit =
+        Some(ReadableSize(soft_store_mem_limit as u64));
+    config.storage.flow_control.hard_store_mem_limit =
+        Some(ReadableSize(hard_store_mem_limit as u64));
     config.storage.flow_control.soft_shard_mem_limit =
-        ReadableSize((soft_memtables_limit * SHARD_MEM_LIMIT_RATIO) as u64);
+        ReadableSize((soft_store_mem_limit * SHARD_MEM_LIMIT_RATIO) as u64);
     config.storage.flow_control.hard_shard_mem_limit =
-        ReadableSize((hard_memtables_limit * SHARD_MEM_LIMIT_RATIO) as u64);
+        ReadableSize((hard_store_mem_limit * SHARD_MEM_LIMIT_RATIO) as u64);
 }
 
 // Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.

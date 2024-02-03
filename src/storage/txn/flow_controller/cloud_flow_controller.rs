@@ -74,8 +74,8 @@ pub struct CloudStoreLimiter {
     last_record_time: Mutex<Instant>,
     limiter: Arc<tikv_util::time::Limiter>,
 
-    soft_memtables_bytes_limit: u64,
-    hard_memtables_bytes_limit: u64,
+    soft_mem_limit: u64,
+    hard_mem_limit: u64,
 }
 
 impl CloudStoreLimiter {
@@ -87,8 +87,8 @@ impl CloudStoreLimiter {
             enabled: config.enable,
             last_record_time: Mutex::new(Instant::now_coarse()),
             limiter,
-            soft_memtables_bytes_limit: config.soft_memtables_bytes_limit.unwrap().0,
-            hard_memtables_bytes_limit: config.hard_memtables_bytes_limit.unwrap().0,
+            soft_mem_limit: config.soft_store_mem_limit.unwrap().0,
+            hard_mem_limit: config.hard_store_mem_limit.unwrap().0,
         }
     }
 
@@ -155,8 +155,8 @@ impl kvengine::StatsListener for CloudStoreLimiter {
         let throttle = Self::calc_throttle_by_memtables_bytes(
             bytes,
             dur,
-            self.soft_memtables_bytes_limit,
-            self.hard_memtables_bytes_limit,
+            self.soft_mem_limit,
+            self.hard_mem_limit,
         );
         debug!("CloudStoreLimiter::update_memtables_bytes";
             "throttle" => throttle,

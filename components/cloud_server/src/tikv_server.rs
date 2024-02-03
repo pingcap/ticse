@@ -281,7 +281,6 @@ impl TikvServer {
         std::thread::spawn(move || {
             overload_protector_worker.run();
         });
-
         info!("created tikv server");
         TikvServer {
             config,
