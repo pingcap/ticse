@@ -71,7 +71,7 @@ const MAX_RETRY_TIMES: usize = 10;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 
-const METRIC_TIME_TO_LIVE: Duration = Duration::from_secs(2 * 60);
+const METRIC_TIME_TO_LIVE_SEC: Duration = Duration::from_secs(2 * 60);
 
 pub struct LoadTaskWorker {
     config: LoadDataConfig,
@@ -228,7 +228,7 @@ impl LoadTaskScheduler {
 
         let now = Utc::now();
         let millis = now.timestamp_millis();
-        let task_id = check_point_store_guard.check_point_ctx.task_id;
+        let task_id = check_point_store_guard.check_point_ctx.task_id.clone();
         LOAD_DATA_TASK_STATE
             .with_label_values(&[&task_id, "cancel"])
             .set(millis as f64);
@@ -1384,7 +1384,7 @@ impl LoadTaskWorker {
     }
 
     fn remove_metrics(task_id: String) {
-        std::thread::sleep(METRIC_TIME_TO_LIVE);
+        std::thread::sleep(METRIC_TIME_TO_LIVE_SEC);
 
         let _ =LOAD_DATA_BUILD_SST_COUNTER.remove_label_values(&[&task_id]).map_err(
             |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
