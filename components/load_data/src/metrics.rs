@@ -29,6 +29,12 @@ lazy_static! {
         &["task_id"],
     )
     .unwrap();
+    pub static ref LOAD_DATA_WRU_COST_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_load_data_wru_cost_counter",
+        "Total count of the write request unit cost for load data",
+        &["task_id", "keyspace_id"],
+    )
+    .unwrap();
     pub static ref LOAD_DATA_TASK_STATE: GaugeVec = register_gauge_vec!(
         "tikv_worker_load_data_task_state",
         "load data task state changes and corresponding times",

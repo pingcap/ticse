@@ -263,6 +263,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Load a list of GlobalConfig
+    fn load_global_config_by_path(&self, _path: String) -> PdFuture<HashMap<String, String>> {
+        unimplemented!();
+    }
+
     /// Store a list of GlobalConfig
     fn store_global_config(&self, _list: HashMap<String, String>) -> PdFuture<()> {
         unimplemented!();

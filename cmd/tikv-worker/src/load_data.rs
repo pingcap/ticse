@@ -20,7 +20,7 @@ use load_data::{
     },
     task::{
         FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext,
+        LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext, RuConfig,
     },
 };
 use pd_client::PdClient;
@@ -264,9 +264,11 @@ impl LoadDataManager {
         worker_scaler: Option<WorkerScaler>,
         worker_scaler_conf: WorkerScalerConfig,
         enable_check_point: bool,
+        ru_config: Option<RuConfig>,
     ) -> Self {
         let mut config = LoadDataConfig::default();
         config.enable_check_point = enable_check_point;
+        config.ru_config = ru_config;
         let context = LoadDataContext {
             pd,
             dir,
