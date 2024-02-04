@@ -228,7 +228,7 @@ impl LoadTaskScheduler {
 
         let now = Utc::now();
         let millis = now.timestamp_millis();
-        let task_id = check_point_store_guard.check_point_ctx.task_id.clone();
+        let task_id = check_point_store_guard.check_point_ctx.task_id;
         LOAD_DATA_TASK_STATE
             .with_label_values(&[&task_id, "cancel"])
             .set(millis as f64);
