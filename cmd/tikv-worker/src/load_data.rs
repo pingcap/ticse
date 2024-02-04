@@ -238,8 +238,6 @@ pub(crate) async fn handle_load_data(
             } else {
                 // step 4: on finish, client call DELETE task
                 manager.delete(&task_id);
-
-                // todo(ystaticy) call async remove manager.task_id metrics.
                 Ok(make_response(StatusCode::OK, ""))
             }
         }
