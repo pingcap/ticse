@@ -18,7 +18,7 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
 
-use self::util::ShardLimiter;
+use self::limiter::WriteRateLimiter;
 use crate::{table::TableExt, *};
 
 #[derive(Debug)]
@@ -128,7 +128,7 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
-                ShardLimiter::new_from(&old_data.limiter),
+                WriteRateLimiter::new_from(&old_data.limiter),
             );
             new_shard.set_data(new_data);
         }

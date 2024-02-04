@@ -1151,7 +1151,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let max_ts_synced = snapshot.ext().is_max_ts_synced();
         let causal_ts_provider = self.inner.causal_ts_provider.clone();
         let concurrency_manager = self.inner.concurrency_manager.clone();
-        let shard_limiter = snap.as_ref().map(|snap| snap.get_limiter().clone());
+        let region_limiter = snap.as_ref().map(|snap| snap.get_limiter().clone());
 
         let raw_ext = get_raw_ext(
             causal_ts_provider,
@@ -1336,7 +1336,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             region_id,
             write_size,
             self.inner.flow_controller.clone(),
-            shard_limiter,
+            region_limiter,
         );
         if flow_control.enabled() {
             if flow_control.is_unlimited() {

@@ -70,7 +70,7 @@ pub struct Options {
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
 
-    pub limiter_opts: LimiterOptions,
+    pub flow_control: FlowControlOptions,
 }
 
 impl Default for Options {
@@ -97,7 +97,7 @@ impl Default for Options {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
-            limiter_opts: Default::default(),
+            flow_control: Default::default(),
         }
     }
 }
@@ -119,7 +119,7 @@ impl CfConfig {
 
 // Note: this struct is cloned to all shards. It should be small.
 #[derive(Clone)]
-pub struct LimiterOptions {
+pub struct FlowControlOptions {
     pub enable: bool,
     pub soft_region_mem_limit: u64,
     pub hard_region_mem_limit: u64,
@@ -127,7 +127,7 @@ pub struct LimiterOptions {
     pub min_region_speed_limit: u64,
 }
 
-impl Default for LimiterOptions {
+impl Default for FlowControlOptions {
     fn default() -> Self {
         Self {
             enable: false,
@@ -135,6 +135,19 @@ impl Default for LimiterOptions {
             hard_region_mem_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
             max_region_speed_limit: DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
             min_region_speed_limit: DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
+        }
+    }
+}
+
+// cast FlowControlOptions to limiter::ShardLimiter
+impl From<&FlowControlOptions> for limiter::LimiterOptions {
+    fn from(opt: &FlowControlOptions) -> Self {
+        Self {
+            enable: opt.enable,
+            soft_limit: opt.soft_region_mem_limit,
+            hard_limit: opt.hard_region_mem_limit,
+            max_speed_limit: opt.max_region_speed_limit,
+            min_speed_limit: opt.min_region_speed_limit,
         }
     }
 }
@@ -167,14 +180,3 @@ pub trait MetaChangeListener: DynClone + Sync + Send {
 }
 
 dyn_clone::clone_trait_object!(MetaChangeListener);
-
-pub trait StatsListener: Sync + Send + 'static {
-    fn update_memtables_bytes(&self, bytes: u64, dur: Duration);
-}
-
-#[derive(Default)]
-pub struct DummyStatsListener;
-
-impl StatsListener for DummyStatsListener {
-    fn update_memtables_bytes(&self, _bytes: u64, _dur: Duration) {}
-}

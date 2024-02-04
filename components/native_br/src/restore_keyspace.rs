@@ -20,11 +20,10 @@ use http::Request;
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs,
-    dfs::S3Fs,
+    dfs::{self, S3Fs},
+    limiter::StoreLimiter,
     table::{InnerKey, TableExt},
-    DummyStatsListener, IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
-    GLOBAL_SHARD_END_KEY,
+    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -836,7 +835,7 @@ impl BackupCluster {
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
             // TODO: enable flow control to avoid OOM during recovery.
-            let stats_listener = Arc::new(DummyStatsListener::default());
+            let flow_limiter = Arc::new(StoreLimiter::dummy());
 
             let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
             let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
@@ -844,11 +843,11 @@ impl BackupCluster {
                 conf,
                 self.dfs.clone(),
                 io_rate_limiter,
+                flow_limiter,
                 &mut meta_iter,
                 recoverer.clone(),
                 true,
                 self.pd_client.get_security_mgr(),
-                stats_listener,
             )?;
 
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.

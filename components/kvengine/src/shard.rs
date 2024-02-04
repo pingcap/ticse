@@ -21,7 +21,7 @@ use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
 
-use self::util::ShardLimiter;
+use self::limiter::RegionLimiter;
 use crate::{
     table::{
         self,
@@ -148,7 +148,7 @@ impl Shard {
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
             .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
-        let limiter = ShardLimiter::new(&opt.limiter_opts);
+        let limiter = RegionLimiter::new((&opt.flow_control).into());
         let shard = Self {
             engine_id,
             id: props.shard_id,
@@ -817,7 +817,7 @@ impl Deref for ShardData {
 }
 
 impl ShardData {
-    pub(crate) fn new_empty(shard_range: ShardRange, limiter: ShardLimiter) -> Self {
+    pub(crate) fn new_empty(shard_range: ShardRange, limiter: RegionLimiter) -> Self {
         Self::new(
             shard_range,
             vec![CfTable::new()],
@@ -836,7 +836,7 @@ impl ShardData {
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
-        limiter: ShardLimiter,
+        limiter: RegionLimiter,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -862,7 +862,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) cfs: [ShardCf; 3],
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
-    pub limiter: ShardLimiter,
+    pub limiter: RegionLimiter,
 }
 
 impl Deref for ShardDataCore {
@@ -1035,7 +1035,7 @@ impl ShardDataCore {
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
         let mem_table_size = self.get_mem_table_size();
-        self.limiter.update_mem_usage(tag, mem_table_size);
+        self.limiter.update_usage(tag, mem_table_size);
     }
 }
 

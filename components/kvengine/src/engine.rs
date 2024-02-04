@@ -27,16 +27,17 @@ use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{mpsc, sys::thread::StdThreadBuildWrapper};
 
+use self::limiter::StoreLimiter;
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
+    limiter::RegionLimiter,
     meta::ShardMeta,
     table::{
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
         InnerKey, TableExt,
     },
-    util::ShardLimiter,
     *,
 };
 
@@ -44,7 +45,6 @@ use crate::{
 pub struct Engine {
     pub core: Arc<EngineCore>,
     pub(crate) meta_change_listener: Box<dyn MetaChangeListener>,
-    stats_listener: Arc<dyn StatsListener>,
 }
 
 impl Deref for Engine {
@@ -81,8 +81,8 @@ impl Engine {
         recoverer: impl RecoverHandler + 'static,
         id_allocator: Arc<dyn IdAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
-        stats_listener: Arc<dyn StatsListener>,
         rate_limiter: Arc<IoRateLimiter>,
+        flow_limiter: Arc<StoreLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
@@ -136,6 +136,7 @@ impl Engine {
             managed_safe_ts: AtomicU64::new(0),
             tmp_file_id: AtomicU64::new(0),
             rate_limiter,
+            flow_limiter,
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
@@ -147,7 +148,6 @@ impl Engine {
         let en = Engine {
             core: Arc::new(core),
             meta_change_listener,
-            stats_listener,
         };
 
         info!("engine load {} shards", metas.len());
@@ -268,8 +268,9 @@ impl Engine {
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
     }
 
-    pub fn notify_memtables_size(&self, size: u64, dur: Duration) {
-        self.stats_listener.update_memtables_bytes(size, dur);
+    pub fn notify_memtables_size(&self, size: u64) {
+        let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
+        self.flow_limiter.update_usage(&tag, size);
     }
 }
 
@@ -287,6 +288,7 @@ pub struct EngineCore {
     pub(crate) managed_safe_ts: AtomicU64,
     pub(crate) tmp_file_id: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
+    pub(crate) flow_limiter: Arc<StoreLimiter>,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
@@ -382,7 +384,7 @@ impl EngineCore {
             Arc::new(blob_tbls),
             scfs,
             cs.unloaded_tables,
-            ShardLimiter::new(&shard.opt.limiter_opts),
+            RegionLimiter::new((&shard.opt.flow_control).into()),
         );
         shard.set_data(data);
         shard

@@ -1,14 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
-
 use bytes::{Buf, Bytes};
-use tikv_util::time::Limiter;
 
-use crate::{
-    metrics::ENGINE_THROTTLE_ACTION_COUNTER, DeletePrefixes, LimiterOptions, ShardMeta, ShardTag,
-    DEL_PREFIXES_KEY,
-};
+use crate::{DeletePrefixes, ShardMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -109,115 +103,6 @@ impl PropertiesHelper {
     }
 }
 
-#[derive(Clone)]
-pub struct ShardLimiter {
-    enabled: bool, // TODO: support online enable/disable
-    options: LimiterOptions,
-    limiter: Arc<Limiter>,
-}
-
-impl Default for ShardLimiter {
-    fn default() -> Self {
-        Self::new(&LimiterOptions::default())
-    }
-}
-
-impl ShardLimiter {
-    pub fn new(opt: &LimiterOptions) -> Self {
-        let limiter = Arc::new(
-            <Limiter>::builder(f64::INFINITY)
-                .refill(Duration::from_millis(1))
-                .build(),
-        );
-        Self {
-            enabled: opt.enable,
-            options: opt.clone(),
-            limiter,
-        }
-    }
-
-    /// New from another ShardLimiter.
-    pub fn new_from(another: &ShardLimiter) -> Self {
-        Self::new(&another.options)
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub fn consume(&self, bytes: usize) -> Duration {
-        self.limiter.consume_duration(bytes)
-    }
-
-    pub fn unconsume(&self, bytes: usize) {
-        self.limiter.unconsume(bytes);
-    }
-
-    pub fn is_unlimited(&self) -> bool {
-        self.limiter.speed_limit() == f64::INFINITY
-    }
-
-    fn update_speed_limit(&self, tag: &ShardTag, throttle: f64) {
-        let pre = self.limiter.speed_limit();
-        self.limiter.set_speed_limit(throttle);
-
-        if pre.is_infinite() && throttle.is_finite() {
-            info!("{} ShardLimiter::start_throttle", tag; "throttle" => throttle);
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&["shard_start_throttle"])
-                .inc();
-        } else if pre.is_finite() && throttle.is_infinite() {
-            info!("{} ShardLimiter::stop_throttle", tag; "pre_throttle" => pre);
-            ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&["shard_stop_throttle"])
-                .inc();
-        }
-    }
-
-    pub fn update_mem_usage(&self, tag: &ShardTag, bytes: u64) {
-        if !self.enabled {
-            return;
-        }
-
-        let throttle = Self::calc_throttle_by_mem_usage(
-            bytes,
-            self.options.soft_region_mem_limit,
-            self.options.hard_region_mem_limit,
-            self.options.max_region_speed_limit,
-            self.options.min_region_speed_limit,
-        );
-        debug!("{} ShardLimiter::update_mem_usage", tag;
-            "throttle" => throttle,
-            "mem_usage" => bytes,
-            "enabled" => self.enabled,
-        );
-        self.update_speed_limit(tag, throttle);
-    }
-
-    fn calc_throttle_by_mem_usage(
-        bytes: u64,
-        soft_limit: u64,
-        hard_limit: u64,
-        max_speed_limit: u64,
-        min_speed_limit: u64,
-    ) -> f64 {
-        debug_assert!(hard_limit >= soft_limit);
-        debug_assert!(max_speed_limit >= min_speed_limit);
-
-        if bytes < soft_limit {
-            f64::INFINITY
-        } else if bytes >= hard_limit {
-            min_speed_limit as f64
-        } else if max_speed_limit == min_speed_limit {
-            max_speed_limit as f64
-        } else {
-            (hard_limit - bytes) as f64 / (hard_limit - soft_limit) as f64
-                * (max_speed_limit - min_speed_limit) as f64
-                + min_speed_limit as f64
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,43 +122,5 @@ mod tests {
         assert_eq!(evenly_distribute(10, 10), vec![1; 10]);
         assert_eq!(evenly_distribute(10, 11), vec![1; 10]);
         assert_eq!(evenly_distribute(10, 100), vec![1; 10]);
-    }
-
-    #[test]
-    fn test_shard_limiter() {
-        let cases = vec![
-            (0, f64::INFINITY), // (mem_usage, expected throttle)
-            (200, f64::INFINITY),
-            (255, f64::INFINITY),
-            (256, 50.0),
-            (300, 45.8),
-            (512, 25.0),
-            (600, 17.0),
-            (700, 7.5),
-            (767, 1.0),
-            (768, 1.0),
-            (800, 1.0),
-        ];
-
-        for (bytes, throttle_mb) in cases {
-            let result = ShardLimiter::calc_throttle_by_mem_usage(
-                bytes << 20,
-                256 << 20,
-                768 << 20,
-                50 << 20,
-                1 << 20,
-            );
-
-            let throttle = throttle_mb * 1024.0 * 1024.0;
-            let result_mb = result / 1024.0 / 1024.0;
-            let diff = (result_mb - throttle_mb).abs();
-            assert!(
-                result == throttle || diff < 1.0,
-                "result: {}, throttle: {}, diff: {}",
-                result_mb,
-                throttle_mb,
-                diff
-            );
-        }
     }
 }

@@ -15,7 +15,7 @@ use kvenginepb as pb;
 use moka::sync::SegmentedCache;
 use protobuf::Message;
 
-use self::util::ShardLimiter;
+use self::limiter::RegionLimiter;
 use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
@@ -313,7 +313,8 @@ impl SnapAccessCore {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
-            ShardLimiter::new(&shard.opt.limiter_opts), // Note: limiter is disabled by default.
+            RegionLimiter::new((&shard.opt.flow_control).into()), /* Note: limiter is disabled
+                                                                   * by default. */
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -846,7 +847,7 @@ impl SnapAccessCore {
         self.data.keyspace_id
     }
 
-    pub fn get_limiter(&self) -> &ShardLimiter {
+    pub fn get_limiter(&self) -> &RegionLimiter {
         &self.data.limiter
     }
 }
@@ -1129,7 +1130,7 @@ mod tests {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
-            ShardLimiter::default(),
+            RegionLimiter::dummy(),
         );
         shard.set_data(data);
         let snap = shard.new_snap_access();

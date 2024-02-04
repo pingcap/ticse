@@ -31,7 +31,10 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
-use kvengine::{dfs::Dfs, StatsListener};
+use kvengine::{
+    dfs::Dfs,
+    limiter::{LimiterOptions, StoreLimiter},
+};
 use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
@@ -67,9 +70,8 @@ use tikv::{
     storage::{
         self,
         mvcc::MvccConsistencyCheckObserver,
-        txn::flow_controller::{
-            cloud_flow_controller::CloudStoreLimiter, CloudFlowController, FlowController,
-        },
+        txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
+        SCHED_WRITE_FLOW_GAUGE,
     },
 };
 use tikv_kv::Engine;
@@ -80,7 +82,7 @@ use tikv_util::{
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
     thread_group::GroupProperties,
-    time::{Duration, Instant, Limiter, Monitor},
+    time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
     PANIC_REGION_FILE_PREFIX,
 };
@@ -229,7 +231,7 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let config = cfg_controller.get_current();
-        let (flow_controller, stats_listener) = Self::init_flow_control(&config);
+        let (flow_controller, flow_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
@@ -238,8 +240,8 @@ impl TikvServer {
             &config,
             dfs,
             io_rate_limiter.clone(),
+            flow_limiter,
             security_mgr.clone(),
-            Arc::new(stats_listener),
         );
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
@@ -953,11 +955,11 @@ impl TikvServer {
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
+        flow_limiter: Arc<StoreLimiter>,
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
         for_restore: bool,
         security_mgr: Arc<SecurityManager>,
-        stats_listener: Arc<dyn StatsListener>,
     ) -> kvengine::Result<(
         kvengine::Engine,
         mpsc::Sender<StoreMsg>,
@@ -1007,14 +1009,14 @@ impl TikvServer {
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
 
-        kv_opts.limiter_opts.enable = conf.storage.flow_control.enable;
-        kv_opts.limiter_opts.soft_region_mem_limit =
+        kv_opts.flow_control.enable = conf.storage.flow_control.enable;
+        kv_opts.flow_control.soft_region_mem_limit =
             conf.storage.flow_control.soft_region_mem_limit.0;
-        kv_opts.limiter_opts.hard_region_mem_limit =
+        kv_opts.flow_control.hard_region_mem_limit =
             conf.storage.flow_control.hard_region_mem_limit.0;
-        kv_opts.limiter_opts.max_region_speed_limit =
+        kv_opts.flow_control.max_region_speed_limit =
             conf.storage.flow_control.max_region_speed_limit.0;
-        kv_opts.limiter_opts.min_region_speed_limit =
+        kv_opts.flow_control.min_region_speed_limit =
             conf.storage.flow_control.min_region_speed_limit.0;
 
         let opts = Arc::new(kv_opts);
@@ -1038,8 +1040,8 @@ impl TikvServer {
             recoverer,
             id_allocator,
             meta_change_listener,
-            stats_listener,
             rate_limiter,
+            flow_limiter,
             opt_ks_gc_sp_cache,
             master_key,
             security_mgr,
@@ -1052,8 +1054,8 @@ impl TikvServer {
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
+        flow_limiter: Arc<StoreLimiter>,
         security_mgr: Arc<SecurityManager>,
-        stats_listener: Arc<dyn StatsListener>,
     ) -> Engines {
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let black_list_regions = panic_regions
@@ -1079,11 +1081,11 @@ impl TikvServer {
             conf,
             dfs,
             rate_limiter,
+            flow_limiter,
             &mut meta_iter,
             recoverer,
             false,
             security_mgr,
-            stats_listener,
         )
         .unwrap();
         Engines::new(
@@ -1109,18 +1111,40 @@ impl TikvServer {
         panic_regions
     }
 
-    fn init_flow_control(config: &TikvConfig) -> (FlowController, CloudStoreLimiter) {
-        let limiter = Arc::new(
-            <Limiter>::builder(f64::INFINITY)
-                .refill(Duration::from_millis(1))
-                .build(),
-        );
-        let flow_controller = FlowController::Cloud(CloudFlowController::new(
-            &config.storage.flow_control,
-            limiter.clone(),
-        ));
-        let store_limiter = CloudStoreLimiter::new(&config.storage.flow_control, limiter);
-        (flow_controller, store_limiter)
+    fn init_flow_control(config: &TikvConfig) -> (FlowController, Arc<StoreLimiter>) {
+        let soft_limit = config
+            .storage
+            .flow_control
+            .soft_store_mem_limit
+            .as_ref()
+            .unwrap()
+            .0;
+        let hard_limit = config
+            .storage
+            .flow_control
+            .hard_store_mem_limit
+            .as_ref()
+            .unwrap()
+            .0;
+        let interval = config.raft_store.pd_store_heartbeat_tick_interval.as_secs();
+
+        // Memory usage of store is reported on every
+        // `pd_store_heartbeat_tick_interval`, so it's safe to set `max_speed_limit` to
+        // `hard_limit / interval`, that even if there is no flush in next period, the
+        // memory usage will not exceed `hard_limit`.
+        let max_speed_limit = hard_limit / interval;
+
+        let options = LimiterOptions {
+            enable: config.storage.flow_control.enable,
+            soft_limit,
+            hard_limit,
+            max_speed_limit: max_speed_limit.max(CLOUD_MIN_THROTTLE_SPEED),
+            min_speed_limit: CLOUD_MIN_THROTTLE_SPEED,
+        };
+        info!("init_flow_control"; "options" => ?options);
+        let limiter = Arc::new(StoreLimiter::new(options, SCHED_WRITE_FLOW_GAUGE.clone()));
+        let flow_controller = FlowController::Cloud(limiter.clone());
+        (flow_controller, limiter)
     }
 }
 

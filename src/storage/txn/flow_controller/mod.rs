@@ -1,19 +1,17 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-pub mod cloud_flow_controller;
 pub mod singleton_flow_controller;
 pub mod tablet_flow_controller;
 
 use std::{sync::Arc, time::Duration};
 
-pub use cloud_flow_controller::CloudFlowController;
-use kvengine::util::ShardLimiter;
+use kvengine::limiter::{RegionLimiter, StoreLimiter};
 pub use singleton_flow_controller::EngineFlowController;
 pub use tablet_flow_controller::TabletFlowController;
 
 pub enum FlowController {
     Singleton(EngineFlowController),
     Tablet(TabletFlowController),
-    Cloud(CloudFlowController),
+    Cloud(Arc<StoreLimiter>),
 }
 
 macro_rules! flow_controller_fn {
@@ -87,11 +85,13 @@ impl FlowController {
     }
 }
 
+pub const CLOUD_MIN_THROTTLE_SPEED: u64 = 1024 * 1024; // 1MB/s
+
 pub struct FlowControlHelper {
     region_id: u64,
     write_size: usize,
     flow_controller: Arc<FlowController>,
-    shard_limiter: Option<ShardLimiter>,
+    region_limiter: Option<RegionLimiter>,
 }
 
 impl FlowControlHelper {
@@ -99,34 +99,35 @@ impl FlowControlHelper {
         region_id: u64,
         write_size: usize,
         flow_controller: Arc<FlowController>,
-        shard_limiter: Option<ShardLimiter>,
+        region_limiter: Option<RegionLimiter>,
     ) -> Self {
         Self {
             region_id,
             write_size,
             flow_controller,
-            shard_limiter,
+            region_limiter,
         }
     }
 
     pub fn enabled(&self) -> bool {
-        self.flow_controller.enabled() || self.shard_limiter.as_ref().map_or(false, |s| s.enabled())
+        self.flow_controller.enabled()
+            || self.region_limiter.as_ref().map_or(false, |s| s.enabled())
     }
 
     pub fn is_unlimited(&self) -> bool {
         self.flow_controller.is_unlimited(self.region_id)
             && self
-                .shard_limiter
+                .region_limiter
                 .as_ref()
-                .map_or(true, |s| s.is_unlimited())
+                .map_or(true, |s| s.is_unlimited(self.region_id))
     }
 
     pub fn consume(&self) -> Duration {
         let mut dur = self
             .flow_controller
             .consume(self.region_id, self.write_size);
-        if let Some(s) = self.shard_limiter.as_ref() {
-            dur = dur.max(s.consume(self.write_size));
+        if let Some(s) = self.region_limiter.as_ref() {
+            dur = dur.max(s.consume(self.region_id, self.write_size));
         }
         dur
     }
@@ -134,8 +135,8 @@ impl FlowControlHelper {
     pub fn unconsume(&self) {
         self.flow_controller
             .unconsume(self.region_id, self.write_size);
-        if let Some(s) = self.shard_limiter.as_ref() {
-            s.unconsume(self.write_size);
+        if let Some(s) = self.region_limiter.as_ref() {
+            s.unconsume(self.region_id, self.write_size);
         }
     }
 }
