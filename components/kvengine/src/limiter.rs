@@ -21,13 +21,25 @@ pub struct LimiterOptions {
     pub min_speed_limit: u64,
 }
 
+pub trait LimiterLevel {
+    const TAG: &'static str;
+}
+
 #[derive(Clone)]
 pub struct StoreLevel {}
+
+impl LimiterLevel for StoreLevel {
+    const TAG: &'static str = "store";
+}
 
 pub type StoreLimiter = WriteRateLimiter<StoreLevel>;
 
 #[derive(Clone)]
 pub struct RegionLevel {}
+
+impl LimiterLevel for RegionLevel {
+    const TAG: &'static str = "region";
+}
 
 pub type RegionLimiter = WriteRateLimiter<RegionLevel>;
 
@@ -38,7 +50,7 @@ struct LimiterMetrics {
 
 // `Lv` makes store & region limiters of different types and avoids misuse.
 #[derive(Clone)]
-pub struct WriteRateLimiter<Lv> {
+pub struct WriteRateLimiter<Lv: LimiterLevel> {
     options: LimiterOptions,
     limiter: Arc<Limiter>,
     metrics: Option<Arc<LimiterMetrics>>,
@@ -58,15 +70,12 @@ impl WriteRateLimiter<RegionLevel> {
 
     /// New from another one.
     pub fn new_from(another: &WriteRateLimiter<RegionLevel>) -> Self {
-        Self::new_impl(
-            another.options.clone(),
-            another.metrics.as_ref().map(|m| m.speed_metric.clone()),
-        )
+        Self::new_impl(another.options.clone(), None)
     }
 }
 
 /// Implement interfaces for `storage::txn::flow_controller::FlowController`.
-impl<Lv> WriteRateLimiter<Lv> {
+impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     pub fn should_drop(&self, _region_id: u64) -> bool {
         // TODO: early drop ?
         false
@@ -77,7 +86,7 @@ impl<Lv> WriteRateLimiter<Lv> {
     }
 
     pub fn enable(&self, _enable: bool) {
-        // TODO
+        // TODO: support online enable/disable
     }
 
     pub fn enabled(&self) -> bool {
@@ -109,7 +118,7 @@ impl<Lv> WriteRateLimiter<Lv> {
     }
 }
 
-impl<T> WriteRateLimiter<T> {
+impl<Lv: LimiterLevel> WriteRateLimiter<Lv> {
     fn new_impl(options: LimiterOptions, speed_metric: Option<IntGauge>) -> Self {
         let limiter = Arc::new(
             <Limiter>::builder(f64::INFINITY)
@@ -131,7 +140,11 @@ impl<T> WriteRateLimiter<T> {
     }
 
     pub fn dummy() -> Self {
-        Self::new_impl(LimiterOptions::default(), None)
+        let options = LimiterOptions {
+            enable: false,
+            ..Default::default()
+        };
+        Self::new_impl(options, None)
     }
 
     fn update_speed_limit(&self, tag: &ShardTag, throttle: f64) {
@@ -141,12 +154,12 @@ impl<T> WriteRateLimiter<T> {
         if pre.is_infinite() && throttle.is_finite() {
             info!("{} WriteRateLimiter::start_throttle", tag; "throttle" => throttle);
             ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&["shard_start_throttle"])
+                .with_label_values(&[Lv::TAG, "start_throttle"])
                 .inc();
         } else if pre.is_finite() && throttle.is_infinite() {
             info!("{} WriteRateLimiter::stop_throttle", tag; "pre_throttle" => pre);
             ENGINE_THROTTLE_ACTION_COUNTER
-                .with_label_values(&["shard_stop_throttle"])
+                .with_label_values(&[Lv::TAG, "stop_throttle"])
                 .inc();
         }
         self.update_statistics();
@@ -227,9 +240,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_write_rate_limiter() {
+    fn test_calculate_throttle() {
         let cases = vec![
-            (0, f64::INFINITY), // (mem_usage, expected throttle)
+            (0, f64::INFINITY), // (usage, expected throttle)
             (200, f64::INFINITY),
             (255, f64::INFINITY),
             (256, 50.0),
@@ -242,9 +255,9 @@ mod tests {
             (800, 1.0),
         ];
 
-        for (bytes, throttle_mb) in cases {
+        for (usage, throttle_mb) in cases {
             let result = RegionLimiter::calculate_throttle(
-                bytes << 20,
+                usage << 20,
                 256 << 20,
                 768 << 20,
                 50 << 20,

@@ -49,7 +49,7 @@ lazy_static! {
     pub static ref ENGINE_THROTTLE_ACTION_COUNTER: IntCounterVec = register_int_counter_vec!(
         "kv_engine_throttle_action_total",
         "Total number of actions for flow control.",
-        &["type"]
+        &["level", "type"]
     )
     .unwrap();
 }

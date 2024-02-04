@@ -21,9 +21,9 @@ use security::SecurityManager;
 use tempfile::TempDir;
 use tikv_util::{mpsc, time::Instant};
 
-use self::limiter::{RegionLimiter, StoreLimiter};
 use crate::{
     dfs::InMemFs,
+    limiter::{RegionLimiter, StoreLimiter},
     table::{
         memtable::CfTable,
         sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
@@ -60,7 +60,7 @@ fn new_test_engine_opt(
         sender: listener_tx,
     });
     let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-    let flow_limiter = Arc::new(StoreLimiter::dummy());
+    let store_limiter = Arc::new(StoreLimiter::dummy());
     let mut meta_iter = tester.clone();
     let engine = Engine::open(
         tester.fs.clone(),
@@ -71,7 +71,7 @@ fn new_test_engine_opt(
         tester.core.clone(),
         meta_change_listener,
         rate_limiter,
-        flow_limiter,
+        store_limiter,
         None,
         MasterKey::new(&[1u8; 32]),
         Arc::new(SecurityManager::default()),

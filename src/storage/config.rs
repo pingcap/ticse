@@ -185,7 +185,7 @@ pub struct FlowControlConfig {
     pub soft_store_mem_limit: Option<ReadableSize>,
     #[online_config(skip)]
     pub hard_store_mem_limit: Option<ReadableSize>,
-    #[online_config(skip)]
+
     // Region level flow controls:
     #[online_config(skip)]
     pub soft_region_mem_limit: ReadableSize,

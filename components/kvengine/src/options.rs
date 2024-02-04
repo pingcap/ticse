@@ -117,7 +117,6 @@ impl CfConfig {
     }
 }
 
-// Note: this struct is cloned to all shards. It should be small.
 #[derive(Clone)]
 pub struct FlowControlOptions {
     pub enable: bool,
@@ -139,7 +138,6 @@ impl Default for FlowControlOptions {
     }
 }
 
-// cast FlowControlOptions to limiter::ShardLimiter
 impl From<&FlowControlOptions> for limiter::LimiterOptions {
     fn from(opt: &FlowControlOptions) -> Self {
         Self {

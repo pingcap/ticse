@@ -18,8 +18,7 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
 
-use self::limiter::WriteRateLimiter;
-use crate::{table::TableExt, *};
+use crate::{limiter::RegionLimiter, table::TableExt, *};
 
 #[derive(Debug)]
 pub struct CheckMergeResult {
@@ -128,7 +127,7 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
-                WriteRateLimiter::new_from(&old_data.limiter),
+                RegionLimiter::new_from(&old_data.limiter),
             );
             new_shard.set_data(new_data);
         }

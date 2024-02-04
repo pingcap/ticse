@@ -231,7 +231,7 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let config = cfg_controller.get_current();
-        let (flow_controller, flow_limiter) = Self::init_flow_control(&config);
+        let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
@@ -240,7 +240,7 @@ impl TikvServer {
             &config,
             dfs,
             io_rate_limiter.clone(),
-            flow_limiter,
+            store_limiter,
             security_mgr.clone(),
         );
 
@@ -955,7 +955,7 @@ impl TikvServer {
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
-        flow_limiter: Arc<StoreLimiter>,
+        store_limiter: Arc<StoreLimiter>,
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
         for_restore: bool,
@@ -1041,7 +1041,7 @@ impl TikvServer {
             id_allocator,
             meta_change_listener,
             rate_limiter,
-            flow_limiter,
+            store_limiter,
             opt_ks_gc_sp_cache,
             master_key,
             security_mgr,
@@ -1054,7 +1054,7 @@ impl TikvServer {
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
-        flow_limiter: Arc<StoreLimiter>,
+        store_limiter: Arc<StoreLimiter>,
         security_mgr: Arc<SecurityManager>,
     ) -> Engines {
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
@@ -1081,7 +1081,7 @@ impl TikvServer {
             conf,
             dfs,
             rate_limiter,
-            flow_limiter,
+            store_limiter,
             &mut meta_iter,
             recoverer,
             false,

@@ -21,8 +21,8 @@ use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
 
-use self::limiter::RegionLimiter;
 use crate::{
+    limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,

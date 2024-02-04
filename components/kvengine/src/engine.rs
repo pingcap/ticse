@@ -27,11 +27,10 @@ use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{mpsc, sys::thread::StdThreadBuildWrapper};
 
-use self::limiter::StoreLimiter;
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
-    limiter::RegionLimiter,
+    limiter::{RegionLimiter, StoreLimiter},
     meta::ShardMeta,
     table::{
         memtable::CfTable,
@@ -82,7 +81,7 @@ impl Engine {
         id_allocator: Arc<dyn IdAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
-        flow_limiter: Arc<StoreLimiter>,
+        store_limiter: Arc<StoreLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
@@ -136,7 +135,7 @@ impl Engine {
             managed_safe_ts: AtomicU64::new(0),
             tmp_file_id: AtomicU64::new(0),
             rate_limiter,
-            flow_limiter,
+            store_limiter,
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
@@ -270,7 +269,7 @@ impl Engine {
 
     pub fn notify_memtables_size(&self, size: u64) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
-        self.flow_limiter.update_usage(&tag, size);
+        self.store_limiter.update_usage(&tag, size);
     }
 }
 
@@ -288,7 +287,7 @@ pub struct EngineCore {
     pub(crate) managed_safe_ts: AtomicU64,
     pub(crate) tmp_file_id: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
-    pub(crate) flow_limiter: Arc<StoreLimiter>,
+    pub(crate) store_limiter: Arc<StoreLimiter>,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
