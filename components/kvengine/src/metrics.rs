@@ -56,7 +56,8 @@ lazy_static! {
         "kv_engine_throttle_action_total",
         "Total number of actions for flow control.",
         &["level", "type"]
-    ).unwrap();
+    )
+    .unwrap();
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {
