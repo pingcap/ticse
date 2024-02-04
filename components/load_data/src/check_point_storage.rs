@@ -97,7 +97,7 @@ impl LoadDataWorkerState {
         false
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         match *self {
             LoadDataWorkerState::InitTask => "InitTask",
             LoadDataWorkerState::AddingChunks => "AddingChunks",

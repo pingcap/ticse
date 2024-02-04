@@ -209,6 +209,7 @@ pub struct LoadTaskScheduler {
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+    pub runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl LoadTaskScheduler {
@@ -226,9 +227,14 @@ impl LoadTaskScheduler {
 
         let now = Utc::now();
         let millis = now.timestamp_millis();
+        let task_id = check_point_store_guard.check_point_ctx.task_id.clone();
         LOAD_DATA_TASK_STATE
             .with_label_values(&[&check_point_store_guard.check_point_ctx.task_id, "cancel"])
             .set(millis as f64);
+
+        std::thread::spawn(move || {
+            LoadTaskWorker::remove_metrics(task_id);
+        });
     }
 
     pub fn check_task_thread_finished(&self) {
@@ -388,6 +394,7 @@ impl LoadTaskWorker {
             writers: Arc::new(Mutex::new(writers)),
             thread_handle: None,
             check_point_store: Arc::clone(&check_point_store_arc),
+            runtime: Arc::clone(&context.runtime),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
@@ -1374,6 +1381,47 @@ impl LoadTaskWorker {
         } else {
             info!("removed local files for task {}", self.task_ctx.task_id);
         }
+    }
+
+    fn remove_metrics(task_id: String) {
+        std::thread::sleep(Duration::from_secs(60));
+
+        let _ =LOAD_DATA_BUILD_SST_COUNTER.remove_label_values(&[&task_id]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_BUILD_SST_TIME_MILLIS.remove_label_values(&[&task_id]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER.remove_label_values(&[&task_id]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS.remove_label_values(&[&task_id]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+
+        let _ =LOAD_DATA_TASK_STATE
+            .remove_label_values(&[&task_id, LoadDataWorkerState::InitTask.as_str()]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_TASK_STATE
+            .remove_label_values(&[&task_id, LoadDataWorkerState::AddingChunks.as_str()]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_TASK_STATE
+            .remove_label_values(&[&task_id, LoadDataWorkerState::BuildingSst.as_str()]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_TASK_STATE
+            .remove_label_values(&[&task_id, LoadDataWorkerState::IngestingSst.as_str()]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_TASK_STATE
+            .remove_label_values(&[&task_id, LoadDataWorkerState::IngestedSst.as_str()]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+        let _ =LOAD_DATA_TASK_STATE.remove_label_values(&[&task_id, "cancel"]).map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
     }
 }
 
