@@ -211,7 +211,6 @@ pub struct LoadTaskScheduler {
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
-    pub runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl LoadTaskScheduler {
@@ -396,7 +395,6 @@ impl LoadTaskWorker {
             writers: Arc::new(Mutex::new(writers)),
             thread_handle: None,
             check_point_store: Arc::clone(&check_point_store_arc),
-            runtime: Arc::clone(&context.runtime),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
