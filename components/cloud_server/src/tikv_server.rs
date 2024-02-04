@@ -1126,7 +1126,10 @@ impl TikvServer {
             .as_ref()
             .unwrap()
             .0;
-        let interval_ms = config.raft_store.pd_store_heartbeat_tick_interval.as_millis();
+        let interval_ms = config
+            .raft_store
+            .pd_store_heartbeat_tick_interval
+            .as_millis();
 
         // Memory usage of store is reported on every
         // `pd_store_heartbeat_tick_interval`, so it's safe to set `max_speed_limit` to
