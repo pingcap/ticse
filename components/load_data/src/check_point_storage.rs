@@ -16,12 +16,8 @@ use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
 use tikv_util::{debug, error, info};
 
-use crate::{
-    kv::{DuplicateEntry, SstMeta},
-    metrics::LOAD_DATA_TASK_STATE,
-    task::TaskContext,
-    Error,
-};
+use crate::{kv::{DuplicateEntry, SstMeta}, metrics::LOAD_DATA_TASK_STATE, task::TaskContext, Error, task};
+use crate::metrics::{LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS, LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
@@ -29,8 +25,10 @@ pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 // The expiration time of the canceled task file.
 pub const CANCELLED_CHECK_POINT_FILE_EXPIRE_SEC: u64 = 30 * 60;
 
+pub const METRIC_TIME_TO_LIVE_SEC: Duration = Duration::from_secs(2 * 60);
+
 // The interval between each attempt to clean the checkpoint file.
-pub const CLEAN_CHECK_POINT_FILE_INTERVAL_SEC: u64 = 30 * 60;
+pub const CLEAN_CHECK_POINT_FILE_INTERVAL_SEC: u64 = 2 * 60;
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
 }
@@ -469,6 +467,7 @@ fn try_clean_check_point_files(
                 LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
 
             if check_point_ctx.canceled {
+                remove_metrics(check_point_ctx.task_id);
                 try_clean_check_point_file(
                     path.clone(),
                     cancelled_task_check_point_file_expire_sec,
@@ -476,6 +475,47 @@ fn try_clean_check_point_files(
             }
         }
     }
+}
+
+fn remove_metrics(task_id: String) {
+    std::thread::sleep(METRIC_TIME_TO_LIVE_SEC);
+
+    let _ =LOAD_DATA_BUILD_SST_COUNTER.remove_label_values(&[&task_id]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_BUILD_SST_TIME_MILLIS.remove_label_values(&[&task_id]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER.remove_label_values(&[&task_id]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS.remove_label_values(&[&task_id]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+
+    let _ =LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::InitTask.as_str()]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::AddingChunks.as_str()]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::BuildingSst.as_str()]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestingSst.as_str()]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestedSst.as_str()]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
+    let _ =LOAD_DATA_TASK_STATE.remove_label_values(&[&task_id, "cancel"]).map_err(
+        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+    );
 }
 
 // Clean up files that have exceeded the wait time.
