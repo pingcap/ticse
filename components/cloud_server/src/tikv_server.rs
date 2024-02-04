@@ -1008,14 +1008,14 @@ impl TikvServer {
         kv_opts.for_restore = for_restore;
 
         kv_opts.limiter_opts.enable = conf.storage.flow_control.enable;
-        kv_opts.limiter_opts.soft_shard_mem_limit =
-            conf.storage.flow_control.soft_shard_mem_limit.0;
-        kv_opts.limiter_opts.hard_shard_mem_limit =
-            conf.storage.flow_control.hard_shard_mem_limit.0;
-        kv_opts.limiter_opts.max_shard_speed_limit =
-            conf.storage.flow_control.max_shard_speed_limit.0;
-        kv_opts.limiter_opts.min_shard_speed_limit =
-            conf.storage.flow_control.min_shard_speed_limit.0;
+        kv_opts.limiter_opts.soft_region_mem_limit =
+            conf.storage.flow_control.soft_region_mem_limit.0;
+        kv_opts.limiter_opts.hard_region_mem_limit =
+            conf.storage.flow_control.hard_region_mem_limit.0;
+        kv_opts.limiter_opts.max_region_speed_limit =
+            conf.storage.flow_control.max_region_speed_limit.0;
+        kv_opts.limiter_opts.min_region_speed_limit =
+            conf.storage.flow_control.min_region_speed_limit.0;
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));

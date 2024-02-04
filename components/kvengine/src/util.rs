@@ -112,12 +112,8 @@ impl PropertiesHelper {
 #[derive(Clone)]
 pub struct ShardLimiter {
     enabled: bool, // TODO: support online enable/disable
+    options: LimiterOptions,
     limiter: Arc<Limiter>,
-
-    soft_mem_limit: u64,
-    hard_mem_limit: u64,
-    max_speed_limit: u64,
-    min_speed_limit: u64,
 }
 
 impl Default for ShardLimiter {
@@ -135,28 +131,14 @@ impl ShardLimiter {
         );
         Self {
             enabled: opt.enable,
+            options: opt.clone(),
             limiter,
-            soft_mem_limit: opt.soft_shard_mem_limit,
-            hard_mem_limit: opt.hard_shard_mem_limit,
-            max_speed_limit: opt.max_shard_speed_limit,
-            min_speed_limit: opt.min_shard_speed_limit,
         }
     }
 
+    /// New from another ShardLimiter.
     pub fn new_from(another: &ShardLimiter) -> Self {
-        let limiter = Arc::new(
-            <Limiter>::builder(f64::INFINITY)
-                .refill(Duration::from_millis(1))
-                .build(),
-        );
-        Self {
-            enabled: another.enabled,
-            limiter,
-            soft_mem_limit: another.soft_mem_limit,
-            hard_mem_limit: another.hard_mem_limit,
-            max_speed_limit: another.max_speed_limit,
-            min_speed_limit: another.min_speed_limit,
-        }
+        Self::new(&another.options)
     }
 
     pub fn enabled(&self) -> bool {
@@ -199,10 +181,10 @@ impl ShardLimiter {
 
         let throttle = Self::calc_throttle_by_mem_usage(
             bytes,
-            self.soft_mem_limit,
-            self.hard_mem_limit,
-            self.max_speed_limit,
-            self.min_speed_limit,
+            self.options.soft_region_mem_limit,
+            self.options.hard_region_mem_limit,
+            self.options.max_region_speed_limit,
+            self.options.min_region_speed_limit,
         );
         debug!("{} ShardLimiter::update_mem_usage", tag;
             "throttle" => throttle,

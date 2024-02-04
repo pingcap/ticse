@@ -5,8 +5,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use dyn_clone::DynClone;
 
 use self::config::{
-    DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC,
-    DEFAULT_MIN_SHARD_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB,
+    DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
+    DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use crate::{
     config::{
@@ -117,22 +117,24 @@ impl CfConfig {
     }
 }
 
+// Note: this struct is cloned to all shards. It should be small.
+#[derive(Clone)]
 pub struct LimiterOptions {
     pub enable: bool,
-    pub soft_shard_mem_limit: u64,
-    pub hard_shard_mem_limit: u64,
-    pub max_shard_speed_limit: u64,
-    pub min_shard_speed_limit: u64,
+    pub soft_region_mem_limit: u64,
+    pub hard_region_mem_limit: u64,
+    pub max_region_speed_limit: u64,
+    pub min_region_speed_limit: u64,
 }
 
 impl Default for LimiterOptions {
     fn default() -> Self {
         Self {
             enable: false,
-            soft_shard_mem_limit: DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB << 20,
-            hard_shard_mem_limit: DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB << 20,
-            max_shard_speed_limit: DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC << 20,
-            min_shard_speed_limit: DEFAULT_MIN_SHARD_SPEED_LIMIT_MB_PER_SEC << 20,
+            soft_region_mem_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
+            hard_region_mem_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
+            max_region_speed_limit: DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
+            min_region_speed_limit: DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
         }
     }
 }

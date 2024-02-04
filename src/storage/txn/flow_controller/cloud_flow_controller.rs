@@ -14,7 +14,7 @@ use tikv_util::time::{Instant, Limiter};
 
 use crate::storage::{config::FlowControlConfig, metrics::*};
 
-const MIN_THROTTLE_SPEED: f64 = 1024.0 * 1024.0; // 1MB
+const MIN_THROTTLE_SPEED: f64 = 1024.0 * 1024.0; // 1MB/s
 
 pub struct CloudFlowController {
     limiter: Arc<Limiter>,

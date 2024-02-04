@@ -260,9 +260,11 @@ impl Engine {
                 old_shard.tag(),
                 old_shard.range,
             );
-            let limiter = ShardLimiter::new(&old_shard.opt.limiter_opts);
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
-            old_shard.set_data(ShardData::new_empty(old_shard.range.clone(), limiter));
+            old_shard.set_data(ShardData::new_empty(
+                old_shard.range.clone(),
+                old_shard.get_data().limiter.clone(),
+            ));
         }
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 

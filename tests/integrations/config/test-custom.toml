@@ -116,10 +116,10 @@ hard-pending-compaction-bytes-limit = 1
 memtables-threshold = 10
 l0-files-threshold = 10
 soft-store-mem-limit = "3200MB"
-soft-shard-mem-limit = "256MB"
-hard-shard-mem-limit = "768MB"
-max-shard-speed-limit = "50MB"
-min-shard-speed-limit = "1MB"
+soft-region-mem-limit = "128MB"
+hard-region-mem-limit = "768MB"
+max-region-speed-limit = "60MB"
+min-region-speed-limit = "10MB"
 
 [storage.io-rate-limit]
 max-bytes-per-sec = "1000MB"

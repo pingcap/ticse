@@ -47,7 +47,7 @@ use crate::{
     txnlock::lock_resolver::LockResolver,
 };
 
-const SHARD_MEM_LIMIT_RATIO: f64 = 0.2;
+const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -722,10 +722,10 @@ fn update_config_by_total_mem(config: &mut TikvConfig, nodes_count: usize) {
         Some(ReadableSize(soft_store_mem_limit as u64));
     config.storage.flow_control.hard_store_mem_limit =
         Some(ReadableSize(hard_store_mem_limit as u64));
-    config.storage.flow_control.soft_shard_mem_limit =
-        ReadableSize((soft_store_mem_limit * SHARD_MEM_LIMIT_RATIO) as u64);
-    config.storage.flow_control.hard_shard_mem_limit =
-        ReadableSize((hard_store_mem_limit * SHARD_MEM_LIMIT_RATIO) as u64);
+    config.storage.flow_control.soft_region_mem_limit =
+        ReadableSize((soft_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
+    config.storage.flow_control.hard_region_mem_limit =
+        ReadableSize((hard_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
 }
 
 // Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.

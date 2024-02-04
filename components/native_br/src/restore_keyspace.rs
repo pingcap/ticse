@@ -835,7 +835,7 @@ impl BackupCluster {
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-            // TODO: add flow control to avoid OOM during restoration.
+            // TODO: enable flow control to avoid OOM during recovery.
             let stats_listener = Arc::new(DummyStatsListener::default());
 
             let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());

@@ -7,8 +7,8 @@ use std::{cmp::max, error::Error};
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
 use kvengine::config::{
-    DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC,
-    DEFAULT_MIN_SHARD_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB,
+    DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
+    DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use kvproto::kvrpcpb::ApiVersion;
 use libc::c_int;
@@ -188,17 +188,17 @@ pub struct FlowControlConfig {
     #[online_config(skip)]
     // Region level flow controls:
     #[online_config(skip)]
-    pub soft_shard_mem_limit: ReadableSize,
+    pub soft_region_mem_limit: ReadableSize,
     #[online_config(skip)]
-    pub hard_shard_mem_limit: ReadableSize,
-    // Max speed limit of single shard when size of memory usage reaches `soft_shard_mem_limit`,
+    pub hard_region_mem_limit: ReadableSize,
+    // Max speed limit of single region when size of memory usage reaches `soft_region_mem_limit`,
     // per second.
     #[online_config(skip)]
-    pub max_shard_speed_limit: ReadableSize,
-    // Min speed limit of single shard when size of memory usage reaches `hard_shard_mem_limit`,
+    pub max_region_speed_limit: ReadableSize,
+    // Min speed limit of single region when size of memory usage reaches `hard_region_mem_limit`,
     // per second.
     #[online_config(skip)]
-    pub min_shard_speed_limit: ReadableSize,
+    pub min_region_speed_limit: ReadableSize,
 }
 
 impl Default for FlowControlConfig {
@@ -211,10 +211,10 @@ impl Default for FlowControlConfig {
             l0_files_threshold: 20,
             soft_store_mem_limit: None,
             hard_store_mem_limit: None,
-            soft_shard_mem_limit: ReadableSize::mb(DEFAULT_SOFT_SHARD_MEM_USAGE_LIMIT_MB),
-            hard_shard_mem_limit: ReadableSize::mb(DEFAULT_HARD_SHARD_MEM_USAGE_LIMIT_MB),
-            max_shard_speed_limit: ReadableSize::mb(DEFAULT_MAX_SHARD_SPEED_LIMIT_MB_PER_SEC),
-            min_shard_speed_limit: ReadableSize::mb(DEFAULT_MIN_SHARD_SPEED_LIMIT_MB_PER_SEC),
+            soft_region_mem_limit: ReadableSize::mb(DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB),
+            hard_region_mem_limit: ReadableSize::mb(DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB),
+            max_region_speed_limit: ReadableSize::mb(DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC),
+            min_region_speed_limit: ReadableSize::mb(DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC),
         }
     }
 }
@@ -232,20 +232,20 @@ impl FlowControlConfig {
         }
         if self.soft_store_mem_limit.unwrap() > self.hard_store_mem_limit.unwrap() {
             return Err(
-                    "storage.flow-control.soft-memtables-bytes-limit should be less than or equal to storage.flow-control.hard-memtables-bytes-limit."
+                    "storage.flow-control.soft-store-mem-limit should be less than or equal to storage.flow-control.hard-store-mem-limit."
                         .into(),
                 );
         }
 
-        if self.hard_shard_mem_limit.0 < self.soft_shard_mem_limit.0 {
+        if self.soft_region_mem_limit.0 > self.hard_region_mem_limit.0 {
             return Err(
-                    "storage.flow-control.shard-mem-hard-limit should be greater than or equal to storage.flow-control.shard-mem-soft-limit."
+                    "storage.flow-control.soft-region-mem-limit should be less than or equal to storage.flow-control.hard-region-mem-limit."
                         .into(),
                 );
         }
-        if self.max_shard_speed_limit.0 < self.min_shard_speed_limit.0 {
+        if self.min_region_speed_limit.0 > self.max_region_speed_limit.0 {
             return Err(
-                    "storage.flow-control.shard-max-speed-limit should be greater than or equal to storage.flow-control.shard-min-speed-limit."
+                    "storage.flow-control.min-region-speed-limit should be less than or equal to storage.flow-control.max-region-speed-limit."
                         .into(),
                 );
         }

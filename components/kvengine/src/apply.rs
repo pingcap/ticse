@@ -765,7 +765,7 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             cfs,
             snap_data.unloaded_tbls.clone(),
-            snap_data.limiter.clone(),
+            old_data.limiter.clone(),
         );
         new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());
