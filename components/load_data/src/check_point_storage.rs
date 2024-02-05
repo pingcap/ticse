@@ -443,11 +443,11 @@ pub fn spawn_clean_check_point_files_worker(
     check_point_dir: PathBuf,
     cancelled_task_check_point_file_expire_sec: u64,
     clean_check_point_file_interval_sec: u64,
-    arc: Arc<DashMap<String, i64>>,
+    ended_tasks: Arc<DashMap<String, i64>>,
 ) {
     std::thread::spawn(move || {
         loop {
-            remove_load_data_metrics(arc.clone());
+            remove_load_data_metrics(ended_tasks.clone());
             try_clean_check_point_files(
                 check_point_dir.clone(),
                 cancelled_task_check_point_file_expire_sec,
