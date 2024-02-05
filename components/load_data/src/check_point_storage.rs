@@ -470,7 +470,7 @@ pub fn remove_load_data_metrics(ended_tasks: Arc<DashMap<String, i64>>) {
         }
     }
 
-    for remove_task_id in to_remove_task_ids.clone() {
+    for remove_task_id in to_remove_task_ids {
         ended_tasks.remove(&remove_task_id);
     }
 }
