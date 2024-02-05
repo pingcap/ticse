@@ -9,7 +9,12 @@ mod remote_cop;
 mod server;
 mod worker_scaler;
 
-use std::{fs, io, path::{Path, PathBuf}, sync::Arc, thread, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
@@ -40,32 +45,7 @@ use crate::{
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 const DEFAULT_LOG_LEVEL: Level = Level::Info;
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
-
-
-fn main(){
-
-    thread::spawn(|| {
-        test1();
-    });
-
-
-    thread::sleep(Duration::from_millis(10));
-}
-
-fn test1(){
-    thread::spawn(|| {
-        for i in 1..10 {
-            println!("hi number {} from the spawned thread!", i);
-            thread::sleep(Duration::from_millis(1));
-        }
-    });
-
-    for i in 1..3 {
-        println!("hi number {} from the main thread!", i);
-        thread::sleep(Duration::from_millis(1));
-    }
-}
-fn main1() {
+fn main() {
     init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
     tikv_util::metrics::monitor_process()
         .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));

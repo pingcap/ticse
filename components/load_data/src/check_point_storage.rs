@@ -6,18 +6,27 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
 use bytes::Bytes;
 use chrono::Utc;
+use dashmap::DashMap;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
 use tikv_util::{debug, error, info};
 
-use crate::{kv::{DuplicateEntry, SstMeta}, metrics::LOAD_DATA_TASK_STATE, task::TaskContext, Error, task};
-use crate::metrics::{LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS, LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS};
+use crate::{
+    kv::{DuplicateEntry, SstMeta},
+    metrics::{
+        LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
+        LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS,
+        LOAD_DATA_TASK_STATE,
+    },
+    task::TaskContext,
+    Error,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
@@ -26,6 +35,8 @@ pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 pub const CANCELLED_CHECK_POINT_FILE_EXPIRE_SEC: u64 = 30 * 60;
 
 pub const METRIC_TIME_TO_LIVE_SEC: Duration = Duration::from_secs(2 * 60);
+
+pub const CANCELLED_TASK_METRIC_EXPIRE_SEC: i64 = 2 * 60;
 
 // The interval between each attempt to clean the checkpoint file.
 pub const CLEAN_CHECK_POINT_FILE_INTERVAL_SEC: u64 = 2 * 60;
@@ -433,14 +444,18 @@ impl LocalFileCheckPointStorage {
 
 // spawn_clean_check_point_files_worker scan the check point files under the
 // directory and clean up the cancel status files which have exceeded the
-// waiting time.
+// waiting time.Successfully completed tasks clean up the files themselves.
+// But unsuccessful tasks need spawn_clean_check_point_files_worker to clean up
+// the file.
 pub fn spawn_clean_check_point_files_worker(
     check_point_dir: PathBuf,
     cancelled_task_check_point_file_expire_sec: u64,
     clean_check_point_file_interval_sec: u64,
+    arc: Arc<DashMap<String, i64>>,
 ) {
     std::thread::spawn(move || {
         loop {
+            remove_load_data_metrics(arc.clone());
             try_clean_check_point_files(
                 check_point_dir.clone(),
                 cancelled_task_check_point_file_expire_sec,
@@ -448,6 +463,24 @@ pub fn spawn_clean_check_point_files_worker(
             std::thread::sleep(Duration::from_secs(clean_check_point_file_interval_sec));
         }
     });
+}
+
+pub fn remove_load_data_metrics(ended_tasks: Arc<DashMap<String, i64>>) {
+    let now = Utc::now();
+    let now_millis = now.timestamp_millis();
+    let metric_safe_ts = now_millis - CANCELLED_TASK_METRIC_EXPIRE_SEC * 1000;
+    let mut to_remove_task_ids = vec![];
+    for task_metric in ended_tasks.iter() {
+        let task_id = task_metric.key().clone();
+        if *task_metric.value() < metric_safe_ts {
+            crate::metrics::remove_metrics(task_id.clone());
+            to_remove_task_ids.push(task_id.clone());
+        }
+    }
+
+    for remove_task_id in to_remove_task_ids.clone() {
+        ended_tasks.remove(&remove_task_id);
+    }
 }
 
 fn try_clean_check_point_files(
@@ -480,42 +513,57 @@ fn try_clean_check_point_files(
 fn remove_metrics(task_id: String) {
     std::thread::sleep(METRIC_TIME_TO_LIVE_SEC);
 
-    let _ =LOAD_DATA_BUILD_SST_COUNTER.remove_label_values(&[&task_id]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_BUILD_SST_TIME_MILLIS.remove_label_values(&[&task_id]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER.remove_label_values(&[&task_id]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS.remove_label_values(&[&task_id]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
+    let _ = LOAD_DATA_BUILD_SST_COUNTER
+        .remove_label_values(&[&task_id])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_BUILD_SST_TIME_MILLIS
+        .remove_label_values(&[&task_id])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER
+        .remove_label_values(&[&task_id])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS
+        .remove_label_values(&[&task_id])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
 
-    let _ =LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::InitTask.as_str()]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::AddingChunks.as_str()]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::BuildingSst.as_str()]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestingSst.as_str()]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestedSst.as_str()]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
-    let _ =LOAD_DATA_TASK_STATE.remove_label_values(&[&task_id, "cancel"]).map_err(
-        |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-    );
+    let _ = LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::InitTask.as_str()])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::AddingChunks.as_str()])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::BuildingSst.as_str()])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestingSst.as_str()])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestedSst.as_str()])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
+    let _ = LOAD_DATA_TASK_STATE
+        .remove_label_values(&[&task_id, "cancel"])
+        .map_err(
+            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
+        );
 }
 
 // Clean up files that have exceeded the wait time.
