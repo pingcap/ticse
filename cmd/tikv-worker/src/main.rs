@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 
+use ::load_data::task::ResourceGroupConfig;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
 use grpcio::EnvBuilder;
@@ -35,8 +36,6 @@ use tikv_util::{
     time::Instant,
 };
 
-use ::load_data::task::RuConfig;
-
 use crate::{
     load_data::{LoadDataManager, MAX_IN_MEM_SIZE},
     metrics::CPU_CORES_QUOTA_GAUGE,
@@ -47,7 +46,7 @@ use crate::{
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 const DEFAULT_LOG_LEVEL: Level = Level::Info;
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
-const RU_CONFIG_PATH: &str = "resource_group/controller";
+const RG_CONFIG_PATH: &str = "resource_group/controller";
 
 fn main() {
     init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
@@ -292,10 +291,11 @@ fn main() {
         fs::create_dir_all(&config.data_dir).unwrap();
     }
 
-    let ru_config = if config.report_wru {
-        let ru_config = get_ru_config_from_pd(&pd, &thread_pool).unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
-        info!("get ru config from pd: {:?}", ru_config);
-        Some(ru_config)
+    let rg_config = if config.report_wru {
+        let rg_config = get_rg_config_from_pd(&pd, &thread_pool)
+            .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
+        info!("get rg config from pd: {:?}", rg_config);
+        Some(rg_config)
     } else {
         None
     };
@@ -309,7 +309,7 @@ fn main() {
         worker_scaler_opt,
         config.worker_scaler.clone(),
         config.enable_load_data_check_point,
-        ru_config,
+        rg_config,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
@@ -411,15 +411,19 @@ fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
     }
 }
 
-fn get_ru_config_from_pd(pd_client: &Arc<RpcClient>, runtime: &Arc<tokio::runtime::Runtime>) -> Result<RuConfig, error::Error>{
-    let configs = runtime.block_on(pd_client.load_global_config_by_path(RU_CONFIG_PATH.to_string()))?;
-    info!("get ru configs from pd: {:?}", configs);
-    if let Some(config) = configs.get(RU_CONFIG_PATH) {
-        info!("get ru config from pd: {:?}", configs);
-        let ru_config = serde_json::from_str(config)?;
-        Ok(ru_config)
+fn get_rg_config_from_pd(
+    pd_client: &Arc<RpcClient>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<ResourceGroupConfig, error::Error> {
+    let configs =
+        runtime.block_on(pd_client.load_global_config_by_path(RG_CONFIG_PATH.to_string()))?;
+    if let Some(config) = configs.get(RG_CONFIG_PATH) {
+        let rg_config = serde_json::from_slice(config)?;
+        Ok(rg_config)
     } else {
-        Err(error::Error::PdError(pd_client::Error::GlobalConfigNotFound("ru config not found".to_string())))
+        Err(error::Error::PdError(
+            pd_client::Error::GlobalConfigNotFound("ru config not found".to_string()),
+        ))
     }
 }
 

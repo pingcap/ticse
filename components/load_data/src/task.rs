@@ -172,7 +172,7 @@ pub struct LoadDataConfig {
     pub region_size: usize,
     pub coarse_split_size: usize,
     pub enable_check_point: bool,
-    pub ru_config: Option<RuConfig>,
+    pub rg_config: Option<ResourceGroupConfig>,
 }
 
 impl Default for LoadDataConfig {
@@ -183,26 +183,25 @@ impl Default for LoadDataConfig {
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
             enable_check_point: DEFAULT_ENABLE_CHECK_POINT,
-            ru_config: None,
+            rg_config: None,
         }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-pub struct RuConfig {
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ResourceGroupConfig {
+    pub request_unit: RequestUnit,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RequestUnit {
     pub write_base_cost: f64,
     pub write_per_batch_base_cost: f64,
     pub write_cost_per_byte: f64,
-}
-
-impl Default for RuConfig {
-    fn default() -> Self {
-        Self {
-            write_base_cost: 1.0,
-            write_per_batch_base_cost: 1.0,
-            write_cost_per_byte: 1.0,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -847,6 +846,13 @@ impl LoadTaskWorker {
                 sst_metas = check_point_store_guard.get_sst_meta();
             }
             let mut data_size = 0;
+            let keyspace_id = if !sst_metas.is_empty() {
+                let first_key = sst_metas.first().unwrap().smallest.as_slice();
+                ApiV2::get_keyspace_id_str(first_key)
+            } else {
+                "".to_string()
+            };
+
             for sst_meta in sst_metas.iter() {
                 data_size += sst_meta.size;
             }
@@ -859,26 +865,33 @@ impl LoadTaskWorker {
             );
 
             let mut wru = 0.0;
-            if self.config.ru_config.is_some() {
-                let ru_config = self.config.ru_config.as_ref().unwrap();
-                // The calculation formula is a reference to the pd's ru consumption calculation,
-                // https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
+            if self.config.rg_config.is_some() {
+                let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
+                // The calculation formula is a reference to the pd's ru consumption
+                // calculation, https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
                 //
-                // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion + write_cost_per_byte * data_size * replica_nums`
-                // 
-                // In the formula, we use the default value of `avg_batch_proportion` and `replica_nums`, 
-                // which are 0.5 (same as the default value of `avg_batch_proportion` in pd) and 3.0 respectively.
+                // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion +
+                // write_cost_per_byte * data_size * replica_nums`
+                //
+                // In the formula, we use the default value of `avg_batch_proportion` and
+                // `replica_nums`, which are 0.5 (same as the default value of
+                // `avg_batch_proportion` in pd) and 3.0 respectively.
                 wru = ru_config.write_base_cost
                     + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
                     + ru_config.write_cost_per_byte * data_size as f64 * REPLICA_NUMS;
 
                 info!(
-                    "{} ingest data size {}, prefix {:?}", self.task_ctx.task_id, data_size, self.task_ctx.key_prefix
+                    "{} ingest data size {}, prefix {:?}",
+                    self.task_ctx.task_id, data_size, self.task_ctx.key_prefix
                 );
-                let keyspace_id = ApiV2::get_keyspace_id_str(&self.task_ctx.key_prefix);
-                LOAD_DATA_WRU_COST_COUNTER.with_label_values(&[&self.task_ctx.task_id, &keyspace_id]).inc_by(wru as u64);
+                LOAD_DATA_WRU_COST_COUNTER
+                    .with_label_values(&[&self.task_ctx.task_id, &keyspace_id])
+                    .inc_by(wru as u64);
             }
-            info!("{} ingest successfully, data size {}, ru ru_consumption {}", self.task_ctx.task_id, data_size, wru);
+            info!(
+                "{} ingest successfully, data size {}, ru ru_consumption {}",
+                self.task_ctx.task_id, data_size, wru
+            );
             return res;
         }
         Ok(())
