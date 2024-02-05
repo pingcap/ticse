@@ -1236,7 +1236,7 @@ impl LoadTaskWorker {
             new_region_key(&key_prefix, &last_key)
         };
 
-        let mut success_ranges = MergeRanges::default(); // keys of `success_ranges` are encoded. 
+        let mut success_ranges = MergeRanges::default(); // keys of `success_ranges` are encoded.
         let mut last_error: Option<Error> = None;
         for retry in 0..MAX_RETRY_TIMES {
             match self.ingest_group_to_range(

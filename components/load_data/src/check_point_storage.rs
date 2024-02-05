@@ -463,9 +463,9 @@ pub fn remove_load_data_metrics(ended_tasks: Arc<DashMap<String, i64>>) {
     let metric_safe_ts = now_millis - CANCELLED_TASK_METRIC_EXPIRE_SEC * 1000;
     let mut to_remove_task_ids = vec![];
     for task_metric in ended_tasks.iter() {
-        let task_id = task_metric.key().clone();
+        let task_id = task_metric.key();
         if *task_metric.value() < metric_safe_ts {
-            crate::metrics::remove_metrics(task_id.clone());
+            crate::metrics::remove_metrics(task_id);
             to_remove_task_ids.push(task_id.clone());
         }
     }
