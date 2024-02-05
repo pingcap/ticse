@@ -30,8 +30,6 @@ pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 // The expiration time of the canceled task file.
 pub const CANCELLED_CHECK_POINT_FILE_EXPIRE_SEC: u64 = 30 * 60;
 
-pub const METRIC_TIME_TO_LIVE_SEC: Duration = Duration::from_secs(2 * 60);
-
 pub const CANCELLED_TASK_METRIC_EXPIRE_SEC: i64 = 2 * 60;
 
 // The interval between each attempt to clean the checkpoint file.
