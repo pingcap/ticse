@@ -19,11 +19,7 @@ use tikv_util::{debug, error, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
-    metrics::{
-        LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
-        LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS,
-        LOAD_DATA_TASK_STATE,
-    },
+    metrics::LOAD_DATA_TASK_STATE,
     task::TaskContext,
     Error,
 };
@@ -498,7 +494,6 @@ fn try_clean_check_point_files(
                 LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
 
             if check_point_ctx.canceled {
-                remove_metrics(check_point_ctx.task_id);
                 try_clean_check_point_file(
                     path.clone(),
                     cancelled_task_check_point_file_expire_sec,
