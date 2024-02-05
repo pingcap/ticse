@@ -45,6 +45,7 @@ use crate::{
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 const DEFAULT_LOG_LEVEL: Level = Level::Info;
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
+
 fn main() {
     init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
     tikv_util::metrics::monitor_process()

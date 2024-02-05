@@ -310,13 +310,6 @@ impl LoadDataManager {
     }
 
     pub fn try_recover_or_clean_tasks_by_check_point(&self) {
-        info!(
-            "[test-yjy]self.config.enable_check_point{}",
-            self.config.enable_check_point
-        );
-
-        info!("[test-yjy]try_recover_or_clean_tasks_by_check_point01");
-
         if !self.config.enable_check_point {
             return;
         }

@@ -444,9 +444,7 @@ impl LocalFileCheckPointStorage {
 
 // spawn_clean_check_point_files_worker scan the check point files under the
 // directory and clean up the cancel status files which have exceeded the
-// waiting time.Successfully completed tasks clean up the files themselves.
-// But unsuccessful tasks need spawn_clean_check_point_files_worker to clean up
-// the file.
+// waiting time.
 pub fn spawn_clean_check_point_files_worker(
     check_point_dir: PathBuf,
     cancelled_task_check_point_file_expire_sec: u64,
@@ -508,62 +506,6 @@ fn try_clean_check_point_files(
             }
         }
     }
-}
-
-fn remove_metrics(task_id: String) {
-    std::thread::sleep(METRIC_TIME_TO_LIVE_SEC);
-
-    let _ = LOAD_DATA_BUILD_SST_COUNTER
-        .remove_label_values(&[&task_id])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_BUILD_SST_TIME_MILLIS
-        .remove_label_values(&[&task_id])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER
-        .remove_label_values(&[&task_id])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS
-        .remove_label_values(&[&task_id])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-
-    let _ = LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::InitTask.as_str()])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::AddingChunks.as_str()])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::BuildingSst.as_str()])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestingSst.as_str()])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, LoadDataWorkerState::IngestedSst.as_str()])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
-    let _ = LOAD_DATA_TASK_STATE
-        .remove_label_values(&[&task_id, "cancel"])
-        .map_err(
-            |err| info!("failed to remove load data metric"; "task_id" => &task_id, "err" => %err),
-        );
 }
 
 // Clean up files that have exceeded the wait time.
