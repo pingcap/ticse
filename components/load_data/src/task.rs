@@ -855,10 +855,8 @@ impl LoadTaskWorker {
             let mut data_size = 0;
             let keyspace_id = if !sst_metas.is_empty() {
                 let key = if self.task_ctx.key_prefix.is_empty() {
-                    info!("{} get keyspace id from fist_key", self.task_ctx.task_id);
                     sst_metas.first().unwrap().smallest.as_slice()
                 } else {
-                    info!("{} get keyspace id from key_prefix, {:?}", self.task_ctx.task_id, self.task_ctx.key_prefix);
                     self.task_ctx.key_prefix.as_slice()
                 };
                 ApiV2::get_keyspace_id_str(key)
