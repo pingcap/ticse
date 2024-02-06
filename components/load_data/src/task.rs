@@ -878,7 +878,7 @@ impl LoadTaskWorker {
             let mut wru = 0.0;
             if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
                 let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
-                // The calculation formula is a reference to the pd's ru consumption, 
+                // The calculation formula is a reference to the pd's ru consumption,
                 // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
                 //
                 // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion +
