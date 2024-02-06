@@ -821,7 +821,7 @@ impl LoadTaskWorker {
     }
 
     fn build(&mut self, compression_type: u8) -> Result<()> {
-        info!("{} start build.", self.task_ctx.task_id);
+        info!("{} start build", self.task_ctx.task_id);
 
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
@@ -854,8 +854,12 @@ impl LoadTaskWorker {
             }
             let mut data_size = 0;
             let keyspace_id = if !sst_metas.is_empty() {
-                let first_key = sst_metas.first().unwrap().smallest.as_slice();
-                ApiV2::get_keyspace_id_str(first_key)
+                let key = if self.task_ctx.key_prefix.is_empty() {
+                    sst_metas.first().unwrap().smallest.as_slice()
+                } else {
+                    self.task_ctx.key_prefix.as_slice()
+                };
+                ApiV2::get_keyspace_id_str(key)
             } else {
                 "".to_string()
             };
@@ -872,10 +876,10 @@ impl LoadTaskWorker {
             );
 
             let mut wru = 0.0;
-            if self.config.rg_config.is_some() {
+            if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
                 let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
-                // The calculation formula is a reference to the pd's ru consumption
-                // calculation, https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
+                // The calculation formula is a reference to the pd's ru consumption, 
+                // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
                 //
                 // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion +
                 // write_cost_per_byte * data_size * replica_nums`
@@ -887,17 +891,13 @@ impl LoadTaskWorker {
                     + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
                     + ru_config.write_cost_per_byte * data_size as f64 * REPLICA_NUMS;
 
-                info!(
-                    "{} ingest data size {}, prefix {:?}",
-                    self.task_ctx.task_id, data_size, self.task_ctx.key_prefix
-                );
                 LOAD_DATA_WRU_COST_COUNTER
                     .with_label_values(&[&self.task_ctx.task_id, &keyspace_id])
                     .inc_by(wru as u64);
             }
             info!(
-                "{} ingest successfully, data size {}, ru ru_consumption {}",
-                self.task_ctx.task_id, data_size, wru
+                "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
+                self.task_ctx.task_id, data_size, wru, keyspace_id
             );
             return res;
         }
@@ -1002,7 +1002,7 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        info!("{} start build sst.", self.task_ctx.task_id);
+        info!("{} start build sst", self.task_ctx.task_id);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
