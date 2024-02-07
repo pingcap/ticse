@@ -54,6 +54,7 @@ pub struct Config {
     // Note: `per_keyspace_configs` must be the last field. Otherwise serializing the config
     // will meet a "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
+    pub flush_split_l0: bool,
 }
 
 impl Default for Config {
@@ -66,6 +67,7 @@ impl Default for Config {
             per_keyspace_configs: vec![],
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks: 512,
+            flush_split_l0: false,
         }
     }
 }
