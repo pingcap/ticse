@@ -50,11 +50,13 @@ pub struct Config {
     /// remote worker.
     pub remote_coprocessor_min_blocks: usize,
 
+    /// if enabled, flush large L0 file will split into multiple files.
+    pub flush_split_l0: bool,
+
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
     // Note: `per_keyspace_configs` must be the last field. Otherwise serializing the config
     // will meet a "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
-    pub flush_split_l0: bool,
 }
 
 impl Default for Config {
