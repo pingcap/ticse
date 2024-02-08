@@ -293,20 +293,29 @@ impl Engine {
             write_cf_builder.set_l0_version(m.get_version());
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
             it.seek(start);
+            let mut last_key = vec![];
             while it.valid() {
                 let key = it.key();
                 if key >= end {
                     break;
                 }
-                let v = it.value();
-                write_cf_builder.add(key, &v, None);
-                if write_cf_builder.estimated_size() as u64 > split_l0_size {
+                let is_new_key = key.deref() != last_key.as_slice();
+                if is_new_key {
+                    last_key.truncate(0);
+                    last_key.extend_from_slice(key.deref());
+                }
+                if write_cf_builder.estimated_size() as u64 > split_l0_size && is_new_key {
+                    // We can not ensure the order of l0 files with the same version, so we must
+                    // ensure a single key's multiple versions are stored
+                    // in a single file.
                     l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder));
                     let next_fid = fids
                         .pop()
                         .unwrap_or_else(|| self.id_allocator.alloc_id(1).unwrap().pop().unwrap());
                     write_cf_builder.reset(next_fid);
                 }
+                let v = it.value();
+                write_cf_builder.add(key, &v, None);
                 it.next_all_version();
             }
             if !write_cf_builder.is_empty() {
