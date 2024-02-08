@@ -232,7 +232,8 @@ pub struct LoadTaskScheduler {
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
-    pub ended_tasks: Arc<DashMap<String, i64>>,
+    pub ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, // task_id -> (end_time, Option<keyspace_id>)
+    pub keyspace_id: Arc<Mutex<Option<String>>>,
 }
 
 impl LoadTaskScheduler {
@@ -248,14 +249,19 @@ impl LoadTaskScheduler {
         states.canceled = true;
         states.error = err;
 
-        let now = Utc::now();
-        let millis = now.timestamp_millis();
+        let ts = Utc::now().timestamp();
         let task_id = check_point_store_guard.check_point_ctx.task_id.clone();
         LOAD_DATA_TASK_STATE
             .with_label_values(&[&task_id, "cancel"])
-            .set(millis as f64);
+            .set(ts as f64);
 
-        self.ended_tasks.insert(task_id, millis);
+        let keyspace_id = self.keyspace_id.lock().unwrap().clone();
+        self.ended_tasks.insert(task_id, (ts, keyspace_id));
+    }
+
+    pub fn set_keyspace_id(&self, keyspace_id: String) {
+        let mut keyspace_id_guard = self.keyspace_id.lock().unwrap();
+        *keyspace_id_guard = Some(keyspace_id);
     }
 
     pub fn check_task_thread_finished(&self) {
@@ -370,7 +376,7 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_ctx: LoadDataCheckPointCtx,
-        ended_tasks: Arc<DashMap<String, i64>>,
+        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, // task_id -> (end_time, Option<keyspace_id>)
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
@@ -417,6 +423,7 @@ impl LoadTaskWorker {
             thread_handle: None,
             check_point_store: Arc::clone(&check_point_store_arc),
             ended_tasks: Arc::clone(&ended_tasks),
+            keyspace_id: Arc::new(Mutex::new(None)),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
@@ -894,6 +901,8 @@ impl LoadTaskWorker {
                 LOAD_DATA_WRU_COST_COUNTER
                     .with_label_values(&[&self.task_ctx.task_id, &keyspace_id])
                     .inc_by(wru as u64);
+                
+                self.scheduler.set_keyspace_id(keyspace_id.clone());
             }
             info!(
                 "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",

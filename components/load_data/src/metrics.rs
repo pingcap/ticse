@@ -46,13 +46,16 @@ lazy_static! {
     .unwrap();
 }
 
-pub fn remove_metrics(task_id: &str) {
+pub fn remove_metrics(task_id: &str, keyspace_id: Option<String>) {
     info!("remove cancelled task metrics, task_id:{}", task_id);
 
     let _ = LOAD_DATA_BUILD_SST_COUNTER.remove_label_values(&[task_id]);
     let _ = LOAD_DATA_BUILD_SST_TIME_MILLIS.remove_label_values(&[task_id]);
     let _ = LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER.remove_label_values(&[task_id]);
     let _ = LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS.remove_label_values(&[task_id]);
+    if let Some(keyspace_id) = keyspace_id {
+        let _ = LOAD_DATA_WRU_COST_COUNTER.remove_label_values(&[task_id, &keyspace_id]);
+    }
 
     let _ = LOAD_DATA_TASK_STATE
         .remove_label_values(&[task_id, LoadDataWorkerState::InitTask.as_str()]);
