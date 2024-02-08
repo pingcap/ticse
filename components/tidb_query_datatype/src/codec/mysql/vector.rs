@@ -277,22 +277,22 @@ mod tests {
     #[test]
     fn test_nan_inf() {
         let v = VectorFloat32::new(vec![1.0, std::f32::NAN]);
-        assert!(v.is_err());
+        v.unwrap_err();
 
         let v = VectorFloat32::new(vec![1.0, std::f32::INFINITY]);
-        assert!(v.is_err());
+        v.unwrap_err();
 
         let v = VectorFloat32::new(vec![1.0, std::f32::NEG_INFINITY]);
-        assert!(v.is_err());
+        v.unwrap_err();
 
         let v = VectorFloat32Ref::new(&[1.0, std::f32::NAN]);
-        assert!(v.is_err());
+        v.unwrap_err();
 
         let v = VectorFloat32Ref::new(&[1.0, std::f32::INFINITY]);
-        assert!(v.is_err());
+        v.unwrap_err();
 
         let v = VectorFloat32Ref::new(&[1.0, std::f32::NEG_INFINITY]);
-        assert!(v.is_err());
+        v.unwrap_err();
     }
 
     #[test]

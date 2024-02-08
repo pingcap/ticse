@@ -65,7 +65,7 @@ mod tests {
         if a.is_infinite() {
             return b.is_infinite() && (a.is_sign_positive() == b.is_sign_positive());
         }
-        return (a.into_inner() - b.into_inner()).abs() < 1e-6;
+        (a.into_inner() - b.into_inner()).abs() < 1e-6
     }
 
     fn option_real_eq(a: Option<Real>, b: Option<Real>) -> bool {
