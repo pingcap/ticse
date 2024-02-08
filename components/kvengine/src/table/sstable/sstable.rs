@@ -165,6 +165,10 @@ impl SsTable {
     pub(crate) fn clone_smallest(&self) -> Bytes {
         self.smallest_buf.clone()
     }
+
+    pub(crate) fn clone_biggest(&self) -> Bytes {
+        self.biggest_buf.clone()
+    }
 }
 
 impl TableExt for SsTable {

@@ -148,7 +148,7 @@ impl Engine {
             }
             flush.set_properties(filtered_props);
         }
-        let results = self.build_l0_table(m, &task);
+        let results = self.build_l0_tables(m, &task);
         if results.is_empty() {
             return Ok(cs);
         }
@@ -244,7 +244,7 @@ impl Engine {
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
-            let results = self.build_l0_table(m, &task);
+            let results = self.build_l0_tables(m, &task);
             for (l0_create, data) in results {
                 self.persist_table(l0_create, data, tx.clone(), task.id_ver);
                 send_cnt += 1;
@@ -267,7 +267,7 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
-    pub(crate) fn build_l0_table(&self, m: &CfTable, task: &FlushTask) -> Vec<(L0Create, Bytes)> {
+    pub(crate) fn build_l0_tables(&self, m: &CfTable, task: &FlushTask) -> Vec<(L0Create, Bytes)> {
         let start = task.inner_start();
         let end = task.inner_end();
         let opts = &self.opts.table_builder_options;

@@ -154,13 +154,14 @@ impl L0TableCore {
         footer.num_cfs = NUM_CFS as u32;
         footer.magic = MAGIC_NUMBER;
         footer.version = tbl.l0_version;
-        let cfs: [Option<SsTable>; NUM_CFS] = [Some(tbl), None, None];
-        let (smallest, biggest, max_ts) = Self::compute_smallest_biggest(&cfs);
-        let total_blob_size = Self::compute_total_blob_size(&cfs);
+        let smallest = tbl.clone_smallest();
+        let biggest = tbl.clone_biggest();
+        let max_ts = tbl.max_ts;
+        let total_blob_size = tbl.total_blob_size();
         Ok(Some(Self {
             footer,
             file,
-            cfs,
+            cfs: [Some(tbl), None, None],
             max_ts,
             entries,
             kv_size,
