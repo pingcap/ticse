@@ -195,6 +195,8 @@ impl RpcClient {
                                 if tso_exists {
                                     let closed_fut = cli.new_tso.rl().as_ref().unwrap().closed();
                                     closed_fut.await;
+                                    // Reset the tso discover primary client, it's may be stale.
+                                    cli.pd_connector.reset_tso_discover().await;
                                     info!("New TSO stream is closed, reconnect to PD");
                                 }
                                 // Try to build the new tso. If build failure, just update the
