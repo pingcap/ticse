@@ -222,25 +222,34 @@ impl EngineCore {
         let flush = cs.get_flush();
         let old_data = shard.get_data();
         let mut new_mem_tbls = old_data.mem_tbls.clone();
-        if flush.has_l0_create() {
-            let l0_id = flush.get_l0_create().get_id();
-            let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
+        if flush.has_l0_create() || !flush.get_l0_creates().is_empty() {
+            let mut l0s = vec![];
+            if flush.has_l0_create() {
+                let l0_id = flush.get_l0_create().get_id();
+                let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
+                l0s.push(l0_tbl);
+            }
+            for l0_create in flush.get_l0_creates() {
+                let l0_tbl = cs.l0_tables.get(&l0_create.get_id()).unwrap().clone();
+                l0s.push(l0_tbl);
+            }
+            let l0_version = l0s.first().unwrap().version();
             let last = new_mem_tbls.pop().unwrap();
             let last_version = last.get_version();
-            if last_version != l0_tbl.version() {
+            if last_version != l0_version {
                 panic!(
                     "{} mem table last version {}, size {} not match L0 version {}, shard meta seq {}, flush seq {}",
                     shard.tag(),
                     last_version,
                     last.size(),
-                    l0_tbl.version(),
+                    l0_version,
                     shard.get_meta_sequence(),
                     cs.sequence,
                 );
             }
 
-            let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
-            new_l0_tbls.push(l0_tbl);
+            let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + l0s.len());
+            new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
 
             let new_data = ShardData::new(
@@ -250,6 +259,7 @@ impl EngineCore {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                old_data.limiter.clone(),
             );
             shard.set_data(new_data);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
@@ -264,6 +274,7 @@ impl EngineCore {
                     old_data.blob_tbl_map.clone(),
                     old_data.cfs.clone(),
                     old_data.unloaded_tbls.clone(),
+                    old_data.limiter.clone(),
                 );
                 shard.set_data(new_data);
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
@@ -294,6 +305,7 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             scfs,
             data.unloaded_tbls.clone(),
+            data.limiter.clone(),
         );
         shard.set_data(new_data);
         store_bool(&shard.initial_flushed, true);
@@ -356,6 +368,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.limiter.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_files);
@@ -454,6 +467,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.limiter.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_file_is_subrange);
@@ -541,6 +555,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.limiter.clone(),
         );
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.inner_key_off);
@@ -566,6 +581,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.limiter.clone(),
         );
         shard.set_data(new_data);
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
@@ -591,6 +607,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.limiter.clone(),
         );
         shard.set_data(new_data);
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
@@ -718,6 +735,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             old_data.unloaded_tbls.clone(),
+            old_data.limiter.clone(),
         );
         shard.set_data(new_data);
         Ok(())
@@ -756,6 +774,7 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             cfs,
             snap_data.unloaded_tbls.clone(),
+            old_data.limiter.clone(),
         );
         new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());

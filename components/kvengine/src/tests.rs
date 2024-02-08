@@ -23,6 +23,7 @@ use tikv_util::{mpsc, time::Instant};
 
 use crate::{
     dfs::InMemFs,
+    limiter::{RegionLimiter, StoreLimiter},
     table::{
         memtable::CfTable,
         sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
@@ -44,21 +45,43 @@ macro_rules! unwrap_or_return {
 }
 
 const DEF_BLOCK_SIZE: usize = 4 << 10;
+const DEF_MIN_BLOB_SIZE: u32 = 64;
 
-fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
+/// Wrap `Engine` to make sure that it will be closed after the test, and not
+/// interfere with other tests.
+struct TestEngine {
+    engine: Engine,
+}
+
+impl std::ops::Deref for TestEngine {
+    type Target = Engine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl Drop for TestEngine {
+    fn drop(&mut self) {
+        self.engine.close();
+    }
+}
+
+fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE)
 }
 
 fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
-) -> (Engine, mpsc::Sender<ApplyTask>) {
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(enable_inner_key_off, block_size);
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
     let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+    let store_limiter = Arc::new(StoreLimiter::dummy());
     let mut meta_iter = tester.clone();
     let engine = Engine::open(
         tester.fs.clone(),
@@ -69,6 +92,7 @@ fn new_test_engine_opt(
         tester.core.clone(),
         meta_change_listener,
         rate_limiter,
+        store_limiter,
         None,
         MasterKey::new(&[1u8; 32]),
         Arc::new(SecurityManager::default()),
@@ -87,12 +111,12 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    (engine, applier_tx)
+    (TestEngine { engine }, applier_tx)
 }
 
 #[test]
 fn test_engine() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     // FIXME(youjiali1995): split has bugs.
     //
@@ -128,7 +152,7 @@ fn test_engine() {
 
 #[test]
 fn test_destroy_range() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     let mem_table_count = engine.get_shard_stat(1).mem_table_count;
     load_data(
@@ -270,7 +294,7 @@ fn test_destroy_range() {
 
 #[test]
 fn test_truncate_ts_request() {
-    init_logger();
+    ::test_util::init_log_for_test();
     // TODO: disable compaction, otherwise this case would be unstable.
     let (engine, applier_tx) = new_test_engine();
     let version = 1000;
@@ -329,7 +353,7 @@ fn test_truncate_ts_request() {
 
 #[test]
 fn test_truncate_ts() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
 
     // `tolerate_none`: set `true` when there is no data to be truncated.
@@ -554,7 +578,7 @@ fn test_truncate_ts() {
 // tombstone will be lost, cause deleted entries reappear.
 #[test]
 fn test_lost_tombstone_issue() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
@@ -580,6 +604,7 @@ fn test_lost_tombstone_issue() {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        RegionLimiter::dummy(),
     );
     shard.set_data(data);
     let pri = CompactionPriority::L1Plus {
@@ -601,7 +626,7 @@ fn test_lost_tombstone_issue() {
 // the key, excluding the tombstoned key.
 #[test]
 fn test_read_iterator_all_versions() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let cf = 0;
@@ -634,6 +659,7 @@ fn test_read_iterator_all_versions() {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        RegionLimiter::dummy(),
     );
     shard.set_data(data);
 
@@ -671,7 +697,7 @@ fn test_read_iterator_all_versions() {
 
 #[test]
 fn test_level_overlapping_tables() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_level_overlapping_tables_impl(false);
     test_level_overlapping_tables_impl(true);
 }
@@ -705,6 +731,7 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        RegionLimiter::dummy(),
     );
 
     let cf0 = data.get_cf(0);
@@ -754,7 +781,7 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_get_suggest_split_key() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_get_suggest_split_key_impl(false);
     test_get_suggest_split_key_impl(true);
 }
@@ -859,6 +886,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            RegionLimiter::dummy(),
         );
         shard.set_data(data);
 
@@ -874,7 +902,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_get_evenly_split_keys() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_get_evenly_split_keys_impl(false);
     test_get_evenly_split_keys_impl(true);
 }
@@ -1042,6 +1070,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            RegionLimiter::dummy(),
         );
         shard.set_data(data);
 
@@ -1060,7 +1089,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_refresh_stats() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
@@ -1103,6 +1132,7 @@ fn test_refresh_stats() {
             extra_cf_builder.build(),
         ],
         HashMap::new(),
+        RegionLimiter::dummy(),
     );
     shard.set_data(data);
     shard.refresh_states();
@@ -1118,7 +1148,7 @@ fn test_refresh_stats() {
 
 #[test]
 fn test_l0table_ignore_lock() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let file = new_l0table_file(
         &engine,
@@ -1414,10 +1444,10 @@ fn new_test_options(
             Ok(n) => n,
             Err(e) => {
                 warn!("MIN_BLOB_SIZE=<number>, got {}", e);
-                1024
+                DEF_MIN_BLOB_SIZE
             }
         },
-        Err(_) => 1024,
+        Err(_) => DEF_MIN_BLOB_SIZE,
     };
     info!("MIN_BLOB_SIZE={}", min_blob_size);
     let mut opts = Options::default();
@@ -1425,7 +1455,8 @@ fn new_test_options(
     opts.base_size = 64 << 10;
     opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 8 << 10;
-    opts.max_mem_table_size = 16 << 10;
+    opts.table_builder_options.flush_split_l0 = true;
+    opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
     opts.max_del_range_delay = Duration::from_secs(1);
@@ -1504,7 +1535,7 @@ fn new_l0table_file(
             builder.add(cf, InnerKey::from_inner_buf(key.as_bytes()), &val, None);
         }
     }
-    let data = builder.finish();
+    let (_, data) = builder.finish();
     let opts = dfs::Options::new(1, 1);
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
@@ -1627,15 +1658,6 @@ fn get_shard_for_key(key: &[u8], en: &Engine) -> Arc<Shard> {
         }
     }
     en.get_shard(1).unwrap()
-}
-
-pub(crate) fn init_logger() {
-    use slog::Drain;
-    let decorator = slog_term::PlainDecorator::new(std::io::stdout());
-    let drain = slog_term::CompactFormat::new(decorator).build();
-    let drain = std::sync::Mutex::new(drain).fuse();
-    let logger = slog::Logger::root(drain, o!());
-    slog_global::set_global(logger);
 }
 
 fn try_wait<F>(f: F, seconds: usize) -> bool

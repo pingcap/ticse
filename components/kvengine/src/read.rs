@@ -16,6 +16,7 @@ use moka::sync::SegmentedCache;
 use protobuf::Message;
 
 use crate::{
+    limiter::RegionLimiter,
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         memtable::{CfTable, Hint, WriteBatch},
@@ -312,6 +313,7 @@ impl SnapAccessCore {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            RegionLimiter::new((&shard.opt.flow_control).into()), // Note: limiter is disabled here
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -482,6 +484,9 @@ impl SnapAccessCore {
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
+                if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
+                    continue;
+                }
                 let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
@@ -843,6 +848,10 @@ impl SnapAccessCore {
     pub fn get_keyspace_id(&self) -> u32 {
         self.data.keyspace_id
     }
+
+    pub fn get_limiter(&self) -> &RegionLimiter {
+        &self.data.limiter
+    }
 }
 
 pub struct Iterator {
@@ -1123,6 +1132,7 @@ mod tests {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            RegionLimiter::dummy(),
         );
         shard.set_data(data);
         let snap = shard.new_snap_access();
