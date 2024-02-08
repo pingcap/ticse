@@ -11,7 +11,7 @@ use moka::sync::SegmentedCache;
 use super::*;
 use crate::{
     max_ts_by_cf,
-    table::{blobtable::BlobRef, table::Result, InnerKey, TableExt, Value},
+    table::{blobtable::BlobRef, table::Result, Error, InnerKey, TableExt, Value},
     LOCK_CF, NUM_CFS, WRITE_CF,
 };
 
@@ -83,9 +83,10 @@ impl L0TableCore {
         let mut footer = L0Footer::default();
         let footer_buf = file.read(footer_off, L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
-        if footer.num_cfs > NUM_CFS as u32 {
-            // When table is single cf, unmarshalling l0 footer would get num_cfs > NUM_CFS.
+        if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
             return Self::new_write_cf_l0(file, cache, encryption_key);
+        } else if footer.magic != MAGIC_NUMBER {
+            return Err(Error::InvalidMagicNumber);
         }
         let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
         let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;

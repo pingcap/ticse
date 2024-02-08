@@ -218,7 +218,7 @@ impl SsTableCore {
         }
         let footer_data = file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?;
         footer.unmarshal(footer_data.chunk());
-        if footer.magic != MAGIC_NUMBER {
+        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
         let props_data = file.read(

@@ -30,6 +30,7 @@ pub const LZ4_COMPRESSION: u8 = 1;
 pub const ZSTD_COMPRESSION: u8 = 2;
 pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
+pub const MAGIC_NUMBER_SPLIT_L0: u32 = 2940551258;
 pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -308,7 +309,11 @@ impl Builder {
         footer.compression_type = self.block_builder.compression_tp;
         footer.checksum_type = self.checksum_tp;
         footer.table_format_version = TABLE_FORMAT_V1;
-        footer.magic = MAGIC_NUMBER;
+        footer.magic = if self.l0_version > 0 {
+            MAGIC_NUMBER_SPLIT_L0
+        } else {
+            MAGIC_NUMBER
+        };
         data_buf.extend_from_slice(footer.marshal());
 
         BuildResult {
