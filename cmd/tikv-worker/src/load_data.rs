@@ -4,6 +4,7 @@ use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
+use dashmap::{mapref::entry::Entry, DashMap};
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
@@ -25,7 +26,6 @@ use load_data::{
 };
 use pd_client::PdClient;
 use tikv_util::{debug, info};
-use dashmap::{DashMap, mapref::entry::Entry};
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -252,7 +252,8 @@ pub(crate) struct LoadDataManager {
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
     worker_scaler_conf: WorkerScalerConfig,
-    ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, // task_id -> (timestamp, Option<keyspace_id>)
+    ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (timestamp,
+                                                               * Option<keyspace_id>) */
 }
 
 impl LoadDataManager {

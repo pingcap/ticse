@@ -232,7 +232,8 @@ pub struct LoadTaskScheduler {
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
-    pub ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, // task_id -> (end_time, Option<keyspace_id>)
+    pub ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
+                                                                   * Option<keyspace_id>) */
     pub keyspace_id: Arc<Mutex<Option<String>>>,
 }
 
@@ -376,7 +377,8 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_ctx: LoadDataCheckPointCtx,
-        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, // task_id -> (end_time, Option<keyspace_id>)
+        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
+                                                                   * Option<keyspace_id>) */
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
@@ -901,7 +903,7 @@ impl LoadTaskWorker {
                 LOAD_DATA_WRU_COST_COUNTER
                     .with_label_values(&[&self.task_ctx.task_id, &keyspace_id])
                     .inc_by(wru as u64);
-                
+
                 self.scheduler.set_keyspace_id(keyspace_id.clone());
             }
             info!(
