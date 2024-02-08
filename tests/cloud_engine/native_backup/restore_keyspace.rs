@@ -861,7 +861,7 @@ fn test_restore_keyspace_with_resolve_locks() {
 /// This test is to verify that `restore_keyspace` can handle the case that in
 /// lightweight backup, the last epoch has no chunk in DFS.
 ///
-/// See https://github.com/tidbcloud/cloud-storage-engine/issues/1241.
+/// See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
 #[test]
 fn test_restore_keyspace_with_no_chunk() {
     const KEYSPACE_ID: u32 = 1;
