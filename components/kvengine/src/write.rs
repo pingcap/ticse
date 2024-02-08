@@ -136,7 +136,9 @@ impl Engine {
             data.cfs.clone(),
             data.unloaded_tbls.clone(),
             data.lock_txn_files.clone(),
+            data.limiter.clone(),
         );
+        new_data.refresh_for_limiter(&shard.tag());
         shard.set_data(new_data);
         info!(
             "shard {} switch mem-table version {}, size {}",
@@ -308,6 +310,7 @@ impl Engine {
             old_data.cfs.clone(),
             old_data.unloaded_tbls.clone(),
             lock_txn_files,
+            old_data.limiter.clone(),
         );
         shard.set_data(data);
         is_commit

@@ -161,6 +161,14 @@ impl SsTable {
         }
         table::Value::new()
     }
+
+    pub(crate) fn clone_smallest(&self) -> Bytes {
+        self.smallest_buf.clone()
+    }
+
+    pub(crate) fn clone_biggest(&self) -> Bytes {
+        self.biggest_buf.clone()
+    }
 }
 
 impl TableExt for SsTable {
@@ -192,9 +200,7 @@ pub struct SsTableCore {
     old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
-    // When L0 table only contains write CF, it is flushed as single CF sst, then the L0
-    // version is stored in the table property.
-    pub l0_version: Option<u64>, // When it's
+    pub l0_version: u64,
 }
 
 impl SsTableCore {
@@ -212,7 +218,7 @@ impl SsTableCore {
         }
         let footer_data = file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?;
         footer.unmarshal(footer_data.chunk());
-        if footer.magic != MAGIC_NUMBER {
+        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
         let props_data = file.read(
@@ -231,7 +237,7 @@ impl SsTableCore {
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut encryption_ver = 0;
-        let mut l0_version = None;
+        let mut l0_version = 0;
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
@@ -254,7 +260,7 @@ impl SsTableCore {
             } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = LittleEndian::read_u32(val);
             } else if key == PROP_KEY_L0_VERSION.as_bytes() {
-                l0_version = Some(LittleEndian::read_u64(val));
+                l0_version = LittleEndian::read_u64(val);
             }
         }
         let core = Self {
@@ -669,7 +675,7 @@ impl Index {
         (&self.block_key_offs[i * 4..]).get_u32_le() as usize
     }
 
-    fn block_key(&self, i: usize) -> Bytes {
+    pub(crate) fn block_key(&self, i: usize) -> Bytes {
         let diff_key = self.block_diff_key(i);
         let mut buf = BytesMut::new();
         buf.extend_from_slice(self.common_prefix.chunk());

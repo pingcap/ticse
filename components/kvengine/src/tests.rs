@@ -23,9 +23,10 @@ use tikv_util::{mpsc, time::Instant};
 
 use crate::{
     dfs::InMemFs,
+    limiter::{RegionLimiter, StoreLimiter},
     table::{
         memtable::CfTable,
-        sstable::{File, InMemFile, L0Builder, L0Table, SsTable, NO_COMPRESSION},
+        sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
         InnerKey, BIT_DELETE,
     },
     *,
@@ -44,21 +45,43 @@ macro_rules! unwrap_or_return {
 }
 
 const DEF_BLOCK_SIZE: usize = 4 << 10;
+const DEF_MIN_BLOB_SIZE: u32 = 64;
 
-fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
+/// Wrap `Engine` to make sure that it will be closed after the test, and not
+/// interfere with other tests.
+struct TestEngine {
+    engine: Engine,
+}
+
+impl std::ops::Deref for TestEngine {
+    type Target = Engine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl Drop for TestEngine {
+    fn drop(&mut self) {
+        self.engine.close();
+    }
+}
+
+fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE)
 }
 
 fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
-) -> (Engine, mpsc::Sender<ApplyTask>) {
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(enable_inner_key_off, block_size);
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
     let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+    let store_limiter = Arc::new(StoreLimiter::dummy());
     let mut meta_iter = tester.clone();
     let engine = Engine::open(
         tester.fs.clone(),
@@ -69,6 +92,7 @@ fn new_test_engine_opt(
         tester.core.clone(),
         meta_change_listener,
         rate_limiter,
+        store_limiter,
         None,
         MasterKey::new(&[1u8; 32]),
         Arc::new(SecurityManager::default()),
@@ -87,12 +111,12 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    (engine, applier_tx)
+    (TestEngine { engine }, applier_tx)
 }
 
 #[test]
 fn test_engine() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     // FIXME(youjiali1995): split has bugs.
     //
@@ -128,7 +152,7 @@ fn test_engine() {
 
 #[test]
 fn test_destroy_range() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     let mem_table_count = engine.get_shard_stat(1).mem_table_count;
     load_data(
@@ -270,7 +294,7 @@ fn test_destroy_range() {
 
 #[test]
 fn test_truncate_ts_request() {
-    init_logger();
+    ::test_util::init_log_for_test();
     // TODO: disable compaction, otherwise this case would be unstable.
     let (engine, applier_tx) = new_test_engine();
     let version = 1000;
@@ -329,7 +353,7 @@ fn test_truncate_ts_request() {
 
 #[test]
 fn test_truncate_ts() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
 
     // `tolerate_none`: set `true` when there is no data to be truncated.
@@ -554,7 +578,7 @@ fn test_truncate_ts() {
 // tombstone will be lost, cause deleted entries reappear.
 #[test]
 fn test_lost_tombstone_issue() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
@@ -581,6 +605,7 @@ fn test_lost_tombstone_issue() {
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
         vec![],
+        RegionLimiter::dummy(),
     );
     shard.set_data(data);
     let pri = CompactionPriority::L1Plus {
@@ -602,7 +627,7 @@ fn test_lost_tombstone_issue() {
 // the key, excluding the tombstoned key.
 #[test]
 fn test_read_iterator_all_versions() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let cf = 0;
@@ -636,6 +661,7 @@ fn test_read_iterator_all_versions() {
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
         vec![],
+        RegionLimiter::dummy(),
     );
     shard.set_data(data);
 
@@ -673,7 +699,7 @@ fn test_read_iterator_all_versions() {
 
 #[test]
 fn test_level_overlapping_tables() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_level_overlapping_tables_impl(false);
     test_level_overlapping_tables_impl(true);
 }
@@ -708,6 +734,7 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
         vec![],
+        RegionLimiter::dummy(),
     );
 
     let cf0 = data.get_cf(0);
@@ -757,18 +784,18 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_get_suggest_split_key() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_get_suggest_split_key_impl(false);
     test_get_suggest_split_key_impl(true);
 }
 
 fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 10);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(100, 0).into_bytes(),
-        &i_to_key(200, 0).into_bytes(),
+        &i_to_key(30, 0).into_bytes(),
+        &i_to_key(600, 0).into_bytes(),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -781,81 +808,63 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
     );
 
     let cases: Vec<(
+        Vec<(usize, usize)>,
         Vec<(i32, i32)>, // table ranges
         Option<i32>,     // expected suggest split key,
     )> = vec![
-        (vec![(0, 20), (20, 50), (50, 100)], None),
-        (vec![(0, 20), (20, 50), (100, 150), (150, 180)], Some(150)),
+        (vec![], vec![(20, 50)], None),
+        (vec![], vec![(20, 50), (100, 150), (150, 180)], Some(150)),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
                 (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
             ],
             Some(180),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range, key in block
-                (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
             ],
-            Some(125),
+            Some(100),
         ),
         (
-            vec![
-                (20, 50),
-                (100, 200), // in range, key in block
-                (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
-            ],
-            Some(150),
+            vec![(50, 400), (60, 460), (70, 670)], // L0 only
+            vec![],
+            Some(320),
         ),
         (
-            vec![
-                (20, 50),
-                (100, 500), // would be 366 if shard range is not considered
-                (500, 600),
-                (700, 800),
-            ],
-            Some(150),
+            vec![(70, 370)], // L0 + L1+
+            vec![(50, 80), (80, 100), (100, 120)],
+            Some(100),
         ),
         (
-            vec![
-                (20, 50),
-                (150, 151), // only one block
-                (500, 600),
-                (700, 800),
-            ],
-            None,
-        ),
-        (
-            vec![(20, 50), (197, 200), (500, 600), (700, 800)],
-            Some(199),
-        ),
-        (
-            vec![
-                (20, 50),
-                (198, 201), // will be 200 if shard range is not considered
-                (500, 600),
-                (700, 800),
-            ],
-            Some(199),
+            vec![(80, 380), (190, 570)], // more L0 + L1+
+            vec![(50, 80), (80, 100), (100, 120)],
+            Some(333),
         ),
     ];
-
-    for (idx, (table_ranges, expect_split_key)) in cases.into_iter().enumerate() {
-        let mut cf_builder = ShardCfBuilder::new(0);
+    let mut id_alloc = 1000;
+    for (idx, (l0_ranges, table_ranges, expect_split_key)) in cases.into_iter().enumerate() {
+        let mut l0_tables = vec![];
+        for (start, end) in l0_ranges {
+            let id = id_alloc;
+            id_alloc += 1;
+            let (begins, ends) = if idx % 2 == 0 {
+                ([start, 0, 0], [end, 0, 0])
+            } else {
+                ([0, start, 0], [0, end, 0])
+            };
+            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
+            l0_tables.push(l0_tbl);
+        }
+        let mut cf_builder = ShardCfBuilder::new(idx % 2);
         let mut saved_vals: Vec<Rc<String>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
@@ -876,11 +885,12 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         let data = ShardData::new(
             range.clone(),
             vec![CfTable::new()],
-            vec![],
+            l0_tables,
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
             vec![],
+            RegionLimiter::dummy(),
         );
         shard.set_data(data);
 
@@ -896,18 +906,18 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_get_evenly_split_keys() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_get_evenly_split_keys_impl(false);
     test_get_evenly_split_keys_impl(true);
 }
 
 fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 10);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(100, 0).into_bytes(),
-        &i_to_key(200, 0).into_bytes(),
+        &i_to_key(30, 0).into_bytes(),
+        &i_to_key(600, 0).into_bytes(),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -920,18 +930,21 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
     );
 
     let cases: Vec<(
-        Vec<(i32, i32)>,  // table ranges
-        usize,            // split count
-        Option<Vec<i32>>, // expected evenly split keys,
+        Vec<(usize, usize)>, // l0 ranges
+        Vec<(i32, i32)>,     // table ranges
+        usize,               // split count
+        Option<Vec<i32>>,    // expected evenly split keys,
     )> = vec![
-        (vec![(0, 20), (20, 50), (50, 100)], 1, None),
-        (vec![(0, 20), (20, 50), (50, 100)], 2, None),
+        (vec![], vec![(20, 50), (50, 100)], 1, None),
+        (vec![], vec![(20, 50), (50, 100)], 2, None),
         (
+            vec![],
             vec![(0, 20), (20, 50), (100, 150), (150, 180)],
             2,
             Some(vec![150]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -943,28 +956,29 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             None,
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
-                (300, 400),
             ],
             2,
             Some(vec![180]),
         ),
         (
+            vec![],
             vec![
-                (20, 50),
-                (100, 150), // in range
+                (100, 120), // in range
+                (120, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
-                (300, 400),
             ],
             3,
             Some(vec![150, 180]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -973,9 +987,10 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            Some(vec![125, 150, 180]),
+            Some(vec![150, 180, 300]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -984,9 +999,10 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            Some(vec![125, 150, 165, 180]),
+            Some(vec![150, 180, 300]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -995,12 +1011,45 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            Some(vec![125, 150, 165, 180, 190]),
+            Some(vec![150, 180, 300]),
+        ),
+        (
+            vec![(100, 400), (200, 500), (300, 600), (400, 700)], // L0 only
+            vec![],
+            4,
+            Some(vec![456, 556]),
+        ),
+        (
+            vec![(100, 400), (150, 550), (300, 700), (200, 800)], // L0 only
+            vec![],
+            4,
+            Some(vec![400, 456, 556]),
+        ),
+        (
+            vec![(100, 800), (200, 900)], // L0 + L1+
+            vec![(30, 80), (80, 100), (100, 130)],
+            4,
+            Some(vec![100, 356, 456]),
         ),
     ];
-
-    for (idx, (table_ranges, split_count, expect_split_keys)) in cases.into_iter().enumerate() {
-        let mut cf_builder = ShardCfBuilder::new(0);
+    let mut id_alloc = 1000;
+    for (idx, (l0_ranges, table_ranges, split_count, expect_split_keys)) in
+        cases.into_iter().enumerate()
+    {
+        let mut l0_tables = vec![];
+        for (start, end) in l0_ranges {
+            let id = id_alloc;
+            id_alloc += 1;
+            let (begins, ends) = if idx % 2 == 0 {
+                ([start, 0, 0], [end, 0, 0])
+            } else {
+                ([0, start, 0], [0, end, 0])
+            };
+            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
+            l0_tables.push(l0_tbl);
+        }
+        let mut cf_builder = ShardCfBuilder::new(idx % 2);
         let mut saved_vals: Vec<Rc<String>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
@@ -1021,11 +1070,12 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
         let data = ShardData::new(
             range.clone(),
             vec![CfTable::new()],
-            vec![],
+            l0_tables,
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
             vec![],
+            RegionLimiter::dummy(),
         );
         shard.set_data(data);
 
@@ -1044,7 +1094,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_refresh_stats() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
@@ -1088,6 +1138,7 @@ fn test_refresh_stats() {
         ],
         HashMap::new(),
         vec![],
+        RegionLimiter::dummy(),
     );
     shard.set_data(data);
     shard.refresh_states();
@@ -1103,7 +1154,7 @@ fn test_refresh_stats() {
 
 #[test]
 fn test_l0table_ignore_lock() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let file = new_l0table_file(
         &engine,
@@ -1399,18 +1450,19 @@ fn new_test_options(
             Ok(n) => n,
             Err(e) => {
                 warn!("MIN_BLOB_SIZE=<number>, got {}", e);
-                1024
+                DEF_MIN_BLOB_SIZE
             }
         },
-        Err(_) => 1024,
+        Err(_) => DEF_MIN_BLOB_SIZE,
     };
     info!("MIN_BLOB_SIZE={}", min_blob_size);
     let mut opts = Options::default();
     opts.local_dir = path.as_ref().to_path_buf();
     opts.base_size = 64 << 10;
     opts.table_builder_options.block_size = block_size;
-    opts.table_builder_options.max_table_size = 16 << 10;
-    opts.max_mem_table_size = 16 << 10;
+    opts.table_builder_options.max_table_size = 8 << 10;
+    opts.table_builder_options.flush_split_l0 = true;
+    opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
     opts.max_del_range_delay = Duration::from_secs(1);
@@ -1477,7 +1529,7 @@ fn new_l0table_file(
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
 
-    let mut builder = L0Builder::new(id, block_size, version, None, NO_COMPRESSION, false);
+    let mut builder = L0Builder::new(id, block_size, version, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = i_to_key(i as i32, 0);
@@ -1489,7 +1541,7 @@ fn new_l0table_file(
             builder.add(cf, InnerKey::from_inner_buf(key.as_bytes()), &val, None);
         }
     }
-    let data = builder.finish();
+    let (_, data) = builder.finish();
     let opts = dfs::Options::new(1, 1);
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
@@ -1612,15 +1664,6 @@ fn get_shard_for_key(key: &[u8], en: &Engine) -> Arc<Shard> {
         }
     }
     en.get_shard(1).unwrap()
-}
-
-pub(crate) fn init_logger() {
-    use slog::Drain;
-    let decorator = slog_term::PlainDecorator::new(std::io::stdout());
-    let drain = slog_term::CompactFormat::new(decorator).build();
-    let drain = std::sync::Mutex::new(drain).fuse();
-    let logger = slog::Logger::root(drain, o!());
-    slog_global::set_global(logger);
 }
 
 fn try_wait<F>(f: F, seconds: usize) -> bool

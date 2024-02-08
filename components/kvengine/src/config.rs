@@ -18,6 +18,11 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// See `kvengine::table::memtable::arena::block_cap`.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
+pub const DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB: u64 = 256;
+pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
+pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
+pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -45,6 +50,9 @@ pub struct Config {
     /// remote worker.
     pub remote_coprocessor_min_blocks: usize,
 
+    /// if enabled, flush large L0 file will split into multiple files.
+    pub flush_split_l0: bool,
+
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
     // Note: `per_keyspace_configs` must be the last field. Otherwise serializing the config
     // will meet a "ValueAfterTable" error.
@@ -61,6 +69,7 @@ impl Default for Config {
             per_keyspace_configs: vec![],
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks: 512,
+            flush_split_l0: false,
         }
     }
 }

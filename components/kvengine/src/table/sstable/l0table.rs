@@ -5,12 +5,13 @@ use std::{ops::Deref, sync::Arc};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
+use kvenginepb::L0Create;
 use moka::sync::SegmentedCache;
 
 use super::*;
 use crate::{
     max_ts_by_cf,
-    table::{blobtable::BlobRef, table::Result, InnerKey, TableExt, Value},
+    table::{blobtable::BlobRef, table::Result, Error, InnerKey, TableExt, Value},
     LOCK_CF, NUM_CFS, WRITE_CF,
 };
 
@@ -82,8 +83,10 @@ impl L0TableCore {
         let mut footer = L0Footer::default();
         let footer_buf = file.read(footer_off, L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
-        if footer.num_cfs as usize > NUM_CFS {
-            return Self::new_write_cf_only(file, cache, encryption_key);
+        if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
+            return Self::new_write_cf_l0(file, cache, encryption_key);
+        } else if footer.magic != MAGIC_NUMBER {
+            return Err(Error::InvalidMagicNumber);
         }
         let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
         let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;
@@ -140,29 +143,32 @@ impl L0TableCore {
         }))
     }
 
-    fn new_write_cf_only(
+    fn new_write_cf_l0(
         file: Arc<dyn File>,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let write_cf_tbl = SsTable::new(file.clone(), cache, false, encryption_key)?;
-        let version = write_cf_tbl.l0_version.unwrap();
-        let footer = L0Footer {
-            version,
-            num_cfs: NUM_CFS as u32,
-            magic: MAGIC_NUMBER,
-        };
-        let cfs: [Option<SsTable>; NUM_CFS] = [Some(write_cf_tbl.clone()), None, None];
+        let tbl = SsTable::new(file.clone(), cache, false, encryption_key)?;
+        let entries = tbl.entries as u64;
+        let kv_size = tbl.kv_size;
+        let mut footer = L0Footer::default();
+        footer.num_cfs = NUM_CFS as u32;
+        footer.magic = MAGIC_NUMBER;
+        footer.version = tbl.l0_version;
+        let smallest = tbl.clone_smallest();
+        let biggest = tbl.clone_biggest();
+        let max_ts = tbl.max_ts;
+        let total_blob_size = tbl.total_blob_size();
         Ok(Some(Self {
             footer,
             file,
-            cfs,
-            max_ts: write_cf_tbl.max_ts,
-            entries: write_cf_tbl.entries as u64,
-            kv_size: write_cf_tbl.kv_size,
-            smallest: write_cf_tbl.smallest().to_vec().into(),
-            biggest: write_cf_tbl.biggest().to_vec().into(),
-            total_blob_size: write_cf_tbl.total_blob_size(),
+            cfs: [Some(tbl), None, None],
+            max_ts,
+            entries,
+            kv_size,
+            smallest,
+            biggest,
+            total_blob_size,
         }))
     }
 
@@ -267,7 +273,6 @@ pub struct L0Builder {
     version: u64,
     count: usize,
     fid: u64,
-    write_cf_only: bool,
 }
 
 impl L0Builder {
@@ -276,12 +281,10 @@ impl L0Builder {
         block_size: usize,
         version: u64,
         encryption_key: Option<EncryptionKey>,
-        compression_tp: u8,
-        write_cf_only: bool,
     ) -> Self {
         let mut builders = Vec::with_capacity(4);
         for _ in 0..NUM_CFS {
-            let builder = Builder::new(fid, block_size, compression_tp, 0, encryption_key.clone());
+            let builder = Builder::new(fid, block_size, NO_COMPRESSION, 0, encryption_key.clone());
             builders.push(builder);
         }
         Self {
@@ -289,7 +292,6 @@ impl L0Builder {
             version,
             count: 0,
             fid,
-            write_cf_only,
         }
     }
 
@@ -304,14 +306,7 @@ impl L0Builder {
         self.count += 1;
     }
 
-    pub fn finish(&mut self) -> Bytes {
-        if self.write_cf_only {
-            let write_cf_builder = &mut self.builders[0];
-            let mut buf = Vec::with_capacity(write_cf_builder.estimated_size());
-            write_cf_builder.set_l0_version(self.version);
-            let _ = write_cf_builder.finish(0, &mut buf);
-            return buf.into();
-        }
+    pub fn finish(&mut self) -> (L0Create, Bytes) {
         let mut estimated_size = 0;
         for builder in &self.builders {
             estimated_size += builder.estimated_size();
@@ -331,25 +326,30 @@ impl L0Builder {
         buf.put_u64_le(self.version);
         buf.put_u32_le(NUM_CFS as u32);
         buf.put_u32_le(MAGIC_NUMBER);
-        Bytes::from(buf)
+        let (smallest, biggest) = self.smallest_biggest();
+        let mut l0_create = L0Create::new();
+        l0_create.set_id(self.fid);
+        l0_create.set_smallest(smallest);
+        l0_create.set_biggest(biggest);
+        (l0_create, buf.into())
     }
 
-    pub fn smallest_biggest(&self) -> (Bytes, Bytes) {
-        let mut smallest_buf = BytesMut::new();
-        let mut biggest_buf = BytesMut::new();
+    fn smallest_biggest(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut smallest_buf = vec![];
+        let mut biggest_buf = vec![];
         for builder in &self.builders {
             if !builder.get_smallest().is_empty()
-                && (smallest_buf.is_empty() || builder.get_smallest() < smallest_buf)
+                && (smallest_buf.is_empty() || builder.get_smallest() < smallest_buf.as_slice())
             {
                 smallest_buf.truncate(0);
                 smallest_buf.extend_from_slice(builder.get_smallest());
             }
-            if builder.get_biggest() > biggest_buf {
+            if builder.get_biggest() > biggest_buf.as_slice() {
                 biggest_buf.truncate(0);
                 biggest_buf.extend_from_slice(builder.get_biggest());
             }
         }
-        (smallest_buf.freeze(), biggest_buf.freeze())
+        (smallest_buf, biggest_buf)
     }
 
     pub fn total_blob_size(&self) -> u64 {
