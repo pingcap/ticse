@@ -20,8 +20,8 @@ use http::Request;
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs,
-    dfs::S3Fs,
+    dfs::{self, S3Fs},
+    limiter::StoreLimiter,
     table::{InnerKey, TableExt},
     IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
@@ -67,6 +67,8 @@ const REPLICAS: usize = 3; // Number of replicas for each region.
 const QUORUM_REPLICAS: usize = REPLICAS / 2 + 1; // Number of replicas to form a quorum.
 
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
+
+const WAL_CHUNK_INTEGRITY_CHECK_COUNT: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -765,15 +767,42 @@ impl BackupCluster {
         if is_lightweight {
             // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
             // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
-            replay_wal_logs(
-                self.pd_client.clone(),
-                self.dfs.clone(),
-                store_id,
-                cluster_backup,
-                &rf_engine,
-                snap_epoch.unwrap(),
-                false,
-            )?;
+            let mut replay_wal_retry = 0;
+            loop {
+                match replay_wal_logs(
+                    self.pd_client.clone(),
+                    self.dfs.clone(),
+                    store_id,
+                    cluster_backup,
+                    &rf_engine,
+                    snap_epoch.unwrap(),
+                    false,
+                ) {
+                    Ok(_) => {
+                        break;
+                    }
+                    Err(Error::WalChunkIntegrityError(msg)) => {
+                        // If the dfs_worker upload the wal chunk is slow, there may be some wal
+                        // chunks are not uploaded to s3 in previous epoch. So we need to retry
+                        // replay wal chunks when meet wal chunks integrity error.
+                        replay_wal_retry += 1;
+                        if replay_wal_retry > WAL_CHUNK_INTEGRITY_CHECK_COUNT {
+                            return Err(Error::WalChunkIntegrityError(msg));
+                        }
+                        warn!(
+                            "{} wal chunk integrity check failed, retry replay wal chunks, retry {} times.",
+                            self.tag(),
+                            replay_wal_retry
+                        );
+                        let sleep_secs = 2u64.pow(replay_wal_retry as u32);
+                        std::thread::sleep(Duration::from_secs(sleep_secs));
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e);
+                    }
+                }
+            }
         }
         self.raft_engines.insert(store_id, rf_engine);
         Ok(())
@@ -805,6 +834,8 @@ impl BackupCluster {
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+            // TODO: enable flow control to avoid OOM during recovery.
+            let store_limiter = Arc::new(StoreLimiter::dummy());
 
             let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
             let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
@@ -812,6 +843,7 @@ impl BackupCluster {
                 conf,
                 self.dfs.clone(),
                 io_rate_limiter,
+                store_limiter,
                 &mut meta_iter,
                 recoverer.clone(),
                 true,
