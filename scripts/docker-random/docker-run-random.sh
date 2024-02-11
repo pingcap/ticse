@@ -47,7 +47,7 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--path-with-postfix)
-		PATH_POSTFIX=-$(git rev-parse --short HEAD)-$(date +%Y%m%d%H%M%S)
+		PATH_POSTFIX=-$(date +%Y%m%d%H%M%S)-$(git rev-parse --short HEAD)
 		;;
 	--help)
 		HELP=1
