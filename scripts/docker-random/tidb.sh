@@ -2,7 +2,7 @@
 
 # To daily run:
 # crontab -e
-# 0 0 * * * cd /.../cloud-storage-engine/scripts/docker-random/ && ./all.sh &>>all.log &
+# 0 0 * * * cd /.../cloud-storage-engine/scripts/docker-random/ && ./tidb.sh &>>tidb.log &
 
 set -xeuo pipefail
 
