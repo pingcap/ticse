@@ -15,6 +15,8 @@ TESTNAME="all"
 TIDB_VERSION="v7.1.0"
 REBUILD_IMAGE=1
 RUN_ARGS=""
+LOG_PATH=""
+PATH_POSTFIX=""
 
 HELP=0
 
@@ -40,6 +42,13 @@ while [[ $# -gt 0 ]]; do
 	--keep-tmp-on-error)
 		RUN_ARGS+=" --keep-tmp-on-error"
 		;;
+	--log-path)
+		LOG_PATH="$2"
+		shift
+		;;
+	--path-with-postfix)
+		PATH_POSTFIX=-$(git rev-parse --short HEAD)-$(date +%Y%m%d%H%M%S)
+		;;
 	--help)
 		HELP=1
 		break
@@ -57,6 +66,8 @@ if [ "$HELP" -eq 1 ]; then
 	echo "OPTIONS:"
 	echo "  --help                             Display this message"
 	echo "  --tmp-path     <temporary path>    Set the path for temporary data generated during testing"
+	echo "  --log-path     <log path>          Set the path for logs"
+	echo "  --path-with-postfix                Add git commit and timestamp to the path"
 	echo "  --test         <all/with_tidb>     Set the name of test case to run"
 	echo "  --tidb-version <v6.6.0/v7.1.0/...> Set the version of TiDB for \"with_tidb\" test"
 	echo "  --no-rebuild-image                 Do NOT rebuild the testing Docker image"
@@ -76,12 +87,19 @@ if [ "$TESTNAME" = "with_tidb" ]; then
 	IMAGE="random-tidb"
 fi
 
+LOG_VOLUME=""
+if [ -n "$LOG_PATH" ]; then
+  ABSOLUTE_LOG_PATH=$(readlink -f "${LOG_PATH}${PATH_POSTFIX}")
+  LOG_VOLUME="-v ${ABSOLUTE_LOG_PATH}:/random-logs"
+  RUN_ARGS+=" --log-path /random-logs"
+fi
+
 for((i=0;i<"$CONCURRENCY";i++)); do
   TMP_VOLUME=""
   if [ -n "$TMP_PATH" ]; then
     # Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
-    mkdir -p "$TMP_PATH/$i"
-    ABSOLUTE_TMP_PATH=$(readlink -f "$TMP_PATH/$i")
+    mkdir -p "${TMP_PATH}${PATH_POSTFIX}/${i}"
+    ABSOLUTE_TMP_PATH=$(readlink -f "${TMP_PATH}${PATH_POSTFIX}/$i")
     TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
   fi
 
@@ -89,6 +107,7 @@ for((i=0;i<"$CONCURRENCY";i++)); do
     -itd \
     -v "$PWD":/random \
     $TMP_VOLUME \
+	$LOG_VOLUME \
     "$IMAGE" \
     /bin/sh /random/run-random.sh "$i" "$TESTNAME" $RUN_ARGS
 done
