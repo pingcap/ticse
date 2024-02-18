@@ -83,31 +83,31 @@ fi
 IMAGE="ubuntu:20.04"
 if [ "$TESTNAME" = "with_tidb" ]; then
 	# Build image without context.
-	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - < Dockerfile.tidb
+	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - <Dockerfile.tidb
 	IMAGE="random-tidb"
 fi
 
 LOG_VOLUME=""
 if [ -n "$LOG_PATH" ]; then
-  ABSOLUTE_LOG_PATH=$(readlink -f "${LOG_PATH}${PATH_POSTFIX}")
-  LOG_VOLUME="-v ${ABSOLUTE_LOG_PATH}:/random-logs"
-  RUN_ARGS+=" --log-path /random-logs"
+	ABSOLUTE_LOG_PATH=$(readlink -f "${LOG_PATH}${PATH_POSTFIX}")
+	LOG_VOLUME="-v ${ABSOLUTE_LOG_PATH}:/random-logs"
+	RUN_ARGS+=" --log-path /random-logs"
 fi
 
-for((i=0;i<"$CONCURRENCY";i++)); do
-  TMP_VOLUME=""
-  if [ -n "$TMP_PATH" ]; then
-    # Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
-    mkdir -p "${TMP_PATH}${PATH_POSTFIX}/${i}"
-    ABSOLUTE_TMP_PATH=$(readlink -f "${TMP_PATH}${PATH_POSTFIX}/$i")
-    TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
-  fi
+for ((i = 0; i < "$CONCURRENCY"; i++)); do
+	TMP_VOLUME=""
+	if [ -n "$TMP_PATH" ]; then
+		# Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
+		mkdir -p "${TMP_PATH}${PATH_POSTFIX}/${i}"
+		ABSOLUTE_TMP_PATH=$(readlink -f "${TMP_PATH}${PATH_POSTFIX}/$i")
+		TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
+	fi
 
-  docker run --name random-"$TESTNAME"-"$i" --cpus="$CPU" --memory="$MEMORY" \
-    -itd \
-    -v "$PWD":/random \
-    $TMP_VOLUME \
-	$LOG_VOLUME \
-    "$IMAGE" \
-    /bin/sh /random/run-random.sh "$i" "$TESTNAME" $RUN_ARGS
+	docker run --name random-"$TESTNAME"-"$i" --cpus="$CPU" --memory="$MEMORY" \
+		-itd \
+		-v "$PWD":/random \
+		$TMP_VOLUME \
+		$LOG_VOLUME \
+		"$IMAGE" \
+		/bin/sh /random/run-random.sh "$i" "$TESTNAME" $RUN_ARGS
 done

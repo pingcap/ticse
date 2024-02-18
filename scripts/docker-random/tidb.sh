@@ -2,7 +2,7 @@
 
 # To daily run:
 # crontab -e
-# 0 0 * * * /data/nvme0n1/pingyu/workspace/cloud-storage-engine/scripts/docker-random/tidb.sh >> /tmp/random-tidb.log 2>&1
+# 0 0 * * * /xxx/cloud-storage-engine/scripts/docker-random/tidb.sh >> /tmp/random-tidb.log 2>&1
 
 set -xeuo pipefail
 
@@ -18,7 +18,6 @@ cd "$CWD" || exit 1
 git pull
 git merge origin/cloud-engine --signoff
 ./make-bin.sh
-
 
 CONCURRENCY=4 MEMORY=8g \
     ./docker-run-random.sh \

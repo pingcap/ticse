@@ -2,7 +2,7 @@
 
 # To daily run:
 # crontab -e
-# 0 0 * * * /data/nvme0n1/pingyu/workspace/cloud-storage-engine/scripts/docker-random/all.sh >> /tmp/random-all.log 2>&1
+# 0 0 * * * /xxx/cloud-storage-engine/scripts/docker-random/all.sh >> /tmp/random-all.log 2>&1
 
 set -xeuo pipefail
 

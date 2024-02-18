@@ -31,15 +31,14 @@ if [ "$HELP" -eq 1 ]; then
 	exit 0
 fi
 
-
 stop() {
-  docker stop "$1" && docker rm "$1"
+	docker stop "$1" && docker rm "$1"
 }
 
 CONTAINERS=$(docker ps -aq --filter name=\^random-"$TESTNAME"-)
 
 for container in $CONTAINERS; do
-  stop "$container" &
+	stop "$container" &
 done
 
 wait
