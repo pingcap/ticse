@@ -6,6 +6,22 @@
 
 set -xeuo pipefail
 
+WORKDIR="/data/nvme1n1/$USER/random"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --work-dir)
+        WORKDIR="$2"
+        shift
+        ;;
+    *)
+        echo "Usage: $0 --work-dir <WORKDIR>"
+        exit 1
+        ;;
+    esac
+    shift
+done
+
 echo "================== Radnom Test for TiDB $(date) =================="
 
 source "$HOME/.cargo/env"
@@ -19,10 +35,12 @@ git pull
 git merge origin/cloud-engine --signoff
 ./make-bin.sh
 
+mkdir -p "$WORKDIR"
+
 CONCURRENCY=4 MEMORY=8g \
     ./docker-run-random.sh \
     --path-with-postfix \
     --keep-tmp-on-error \
     --test with_tidb \
-    --log-path /data/nvme1n1/pingyu/random/tidb-logs \
-    --tmp-path /data/nvme1n1/pingyu/random/tidb-tmp
+    --log-path "$WORKDIR/tidb-logs" \
+    --tmp-path "$WORKDIR/tidb-tmp"

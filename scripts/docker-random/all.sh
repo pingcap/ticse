@@ -6,6 +6,22 @@
 
 set -xeuo pipefail
 
+WORKDIR="/data/nvme1n1/$USER/random"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --work-dir)
+        WORKDIR="$2"
+        shift
+        ;;
+    *)
+        echo "Usage: $0 --work-dir <WORKDIR>"
+        exit 1
+        ;;
+    esac
+    shift
+done
+
 echo "================== Radnom Test for All $(date) =================="
 
 source "$HOME/.cargo/env"
@@ -19,7 +35,9 @@ git pull
 git merge origin/cloud-engine --signoff
 ./make-bin.sh
 
+mkdir -p "$WORKDIR"
+
 CONCURRENCY=8 \
     ./docker-run-random.sh \
     --path-with-postfix \
-    --log-path /data/nvme1n1/pingyu/random/all-logs
+    --log-path "$WORKDIR/all-logs"
