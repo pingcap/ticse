@@ -6,7 +6,7 @@
 
 set -xeuo pipefail
 
-WORKDIR="/data/nvme1n1/$USER/random"
+WORKDIR="/data/nvme1n1/$LOGNAME/random"
 
 while [ $# -gt 0 ]; do
     case "$1" in
