@@ -539,7 +539,7 @@ impl Default for Config {
             cop_cache_size: ReadableSize::gb(1),
             cop_block_cache_size: ReadableSize::default(),
             worker_scaler: WorkerScalerConfig::default(),
-            report_wru: true, // TODO: test it and change to false
+            report_wru: false,
             enable_load_data_check_point: false,
         }
     }
