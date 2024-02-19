@@ -130,7 +130,7 @@ fn test_random_all() {
             runtime.block_on(cluster.new_keyspace_client()),
             restore_config.clone(),
             keyspace_manager.clone(),
-            s3fs.clone(),
+            &s3fs,
             TIMEOUT,
         ));
     }
@@ -152,7 +152,7 @@ fn test_random_all() {
             cluster.new_client(),
             keyspace_manager.clone(),
             backup_worker,
-            s3fs.clone(),
+            &s3fs,
             Duration::from_secs(5),
             TIMEOUT,
         ),
