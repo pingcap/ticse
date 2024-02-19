@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::dfs::S3Fs;
 use native_br::{
     backup_worker,
     error::Error,
@@ -63,10 +63,11 @@ pub(crate) fn spawn_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
-    s3fs: S3Fs,
+    s3fs: &S3Fs,
     interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
+    let s3fs = s3fs.clone();
     tokio::spawn(async move {
         let start_time = Instant::now();
         let mut last_backup_time = start_time;
@@ -167,9 +168,10 @@ pub(crate) fn spawn_restore_keyspace(
     mut client: ClusterKeyspaceClient,
     config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
-    s3fs: S3Fs,
+    s3fs: &S3Fs,
     timeout: Duration,
 ) -> JoinHandle<()> {
+    let s3fs = s3fs.clone();
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
         let runtime = tokio::runtime::Builder::new_multi_thread()
