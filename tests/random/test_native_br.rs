@@ -63,20 +63,11 @@ pub(crate) fn spawn_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
-    dfs_config: DFSConfig,
+    s3fs: S3Fs,
     interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let s3fs = S3Fs::new(
-            dfs_config.prefix,
-            dfs_config.s3_endpoint,
-            dfs_config.s3_key_id,
-            dfs_config.s3_secret_key,
-            dfs_config.s3_region,
-            dfs_config.s3_bucket,
-        );
-
         let start_time = Instant::now();
         let mut last_backup_time = start_time;
         while start_time.saturating_elapsed() < timeout {
@@ -124,7 +115,8 @@ pub(crate) fn spawn_backup(
             keyspace_manager.add_backup(keyspace_backup);
             drop(shared_guard);
 
-            let backup_meta = get_cluster_backup_meta_async(&s3fs, backup_file.name().to_string()).await;
+            let backup_meta =
+                get_cluster_backup_meta_async(&s3fs, backup_file.name().to_string()).await;
             info!(
                 "instant backup success, keyspace {}, lightweight {}, file {:?}, backup_meta {:?}",
                 keyspace_id, do_lightweight_backup, backup_file, backup_meta,
@@ -175,6 +167,7 @@ pub(crate) fn spawn_restore_keyspace(
     mut client: ClusterKeyspaceClient,
     config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
+    s3fs: S3Fs,
     timeout: Duration,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -272,15 +265,6 @@ pub(crate) fn spawn_restore_keyspace(
                     10,
                 );
                 if verify_res.is_err() {
-                    let dfs_config = config.dfs.clone();
-                    let s3fs = S3Fs::new(
-                        dfs_config.prefix,
-                        dfs_config.s3_endpoint,
-                        dfs_config.s3_key_id,
-                        dfs_config.s3_secret_key,
-                        dfs_config.s3_region,
-                        dfs_config.s3_bucket,
-                    );
                     let backup_meta = get_cluster_backup_meta(&s3fs, backup_name);
                     info!("{} backup_meta: {:?}", tag, backup_meta);
                     panic!(

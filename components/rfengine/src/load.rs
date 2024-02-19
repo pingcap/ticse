@@ -92,7 +92,7 @@ impl RfEngineCore {
                         callback: Some(cb),
                     })
                     .unwrap();
-                
+
                 let write_res = futures::executor::block_on(fut).unwrap().unwrap();
                 let old_async_offset = async_offset;
                 async_offset = write_res.file_off;
