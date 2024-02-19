@@ -10,9 +10,8 @@ use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     backup_worker,
     error::Error,
-    restore::{get_cluster_backup_meta, RestoreConfig},
-    restore_keyspace,
-    restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
+    restore::{get_cluster_backup_meta, get_cluster_backup_meta_async, RestoreConfig},
+    restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
 use pd_client::PdClient;
 use rand::Rng;
@@ -125,7 +124,7 @@ pub(crate) fn spawn_backup(
             keyspace_manager.add_backup(keyspace_backup);
             drop(shared_guard);
 
-            let backup_meta = get_cluster_backup_meta(&s3fs, backup_file.name().to_string());
+            let backup_meta = get_cluster_backup_meta_async(&s3fs, backup_file.name().to_string()).await;
             info!(
                 "instant backup success, keyspace {}, lightweight {}, file {:?}, backup_meta {:?}",
                 keyspace_id, do_lightweight_backup, backup_file, backup_meta,
