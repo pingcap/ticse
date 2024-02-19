@@ -7,6 +7,7 @@
 set -xeuo pipefail
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
+CONCURRENCY=8
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -14,8 +15,12 @@ while [ $# -gt 0 ]; do
         WORKDIR="$2"
         shift
         ;;
+    --concurrency)
+        CONCURRENCY="$2"
+        shift
+        ;;
     *)
-        echo "Usage: $0 --work-dir <WORKDIR>"
+        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY>"
         exit 1
         ;;
     esac
@@ -36,8 +41,8 @@ git merge origin/cloud-engine --signoff
 ./make-bin.sh
 
 mkdir -p "$WORKDIR"
+export CONCURRENCY
 
-CONCURRENCY=8 \
-    ./docker-run-random.sh \
+./docker-run-random.sh \
     --path-with-postfix \
     --log-path "$WORKDIR/all-logs"
