@@ -5,6 +5,8 @@
 # 0 0 * * * /xxx/cloud-storage-engine/scripts/docker-random/tidb.sh >> /tmp/random-tidb.log 2>&1
 
 set -xeuo pipefail
+CONCURRENCY=4
+MEMORY=8g
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
 
@@ -14,8 +16,16 @@ while [ $# -gt 0 ]; do
         WORKDIR="$2"
         shift
         ;;
+    --concurrency)
+        CONCURRENCY="$2"
+        shift
+        ;;
+    --memory)
+        MEMORY="$2"
+        shift
+        ;;
     *)
-        echo "Usage: $0 --work-dir <WORKDIR>"
+        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --memory <MEMORY>"
         exit 1
         ;;
     esac
@@ -37,8 +47,10 @@ git merge origin/cloud-engine --signoff
 
 mkdir -p "$WORKDIR"
 
-CONCURRENCY=4 MEMORY=8g \
-    ./docker-run-random.sh \
+export CONCURRENCY
+export MEMORY
+
+./docker-run-random.sh \
     --path-with-postfix \
     --keep-tmp-on-error \
     --test with_tidb \
