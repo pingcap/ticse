@@ -127,7 +127,7 @@ impl Worker {
                     end_off,
                     callback,
                 } => self.handle_dump(epoch_id, start_off, end_off, callback),
-                Task::Write { wb } => self.handle_write(&wb),
+                Task::Write { wb, callback } => self.handle_write(&wb, callback),
                 Task::Snapshot => {
                     info!("{}: init trigger snapshot", self.manifest.get_engine_id());
                     self.handle_snapshot()
@@ -269,11 +269,17 @@ impl Worker {
         }
     }
 
-    fn handle_write(&mut self, wb: &WriteBatch) {
+    fn handle_write(
+        &mut self,
+        wb: &WriteBatch,
+        cb: Option<Box<dyn FnOnce(Option<WriteTaskResult>) + Send>>,
+    ) {
+        let mut write_res = None;
         if let Some(wal_writer) = &mut self.async_wal_writer {
             wal_writer.write_batch(wb).unwrap();
             let file_off = wal_writer.file_off;
             let epoch_id = wal_writer.epoch_id;
+            write_res = Some(WriteTaskResult { file_off, epoch_id });
             if self.is_lightweight_enabled() {
                 // Send write task to object storage worker.
                 let task = ObjectStorageTask::Sync { epoch_id, file_off };
@@ -284,6 +290,9 @@ impl Worker {
                     .send(task)
                     .unwrap();
             }
+        }
+        if let Some(cb) = cb {
+            cb(write_res);
         }
     }
 
@@ -779,8 +788,17 @@ pub(crate) enum Task {
     },
     Write {
         wb: WriteBatch,
+        // `WriteTaskResult` is `None` when async WAL writer is disabled.
+        callback: Option<Box<dyn FnOnce(Option<WriteTaskResult>) + Send>>,
     },
     Snapshot, // Used for dfs_worker callback to trigger snapshot.
+}
+
+#[derive(Debug)]
+pub(crate) struct WriteTaskResult {
+    pub(crate) file_off: u64,
+    #[allow(dead_code)]
+    pub(crate) epoch_id: u32,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]

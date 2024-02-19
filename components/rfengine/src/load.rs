@@ -85,7 +85,24 @@ impl RfEngineCore {
                 }
             });
             if let Some(wb) = wb {
-                self.task_sender.send(Task::Write { wb }).unwrap();
+                let (cb, fut) = tikv_util::future::paired_future_callback();
+                self.task_sender
+                    .send(Task::Write {
+                        wb,
+                        callback: Some(cb),
+                    })
+                    .unwrap();
+
+                let write_res = futures::executor::block_on(fut).unwrap().unwrap();
+                let old_async_offset = async_offset;
+                async_offset = write_res.file_off;
+                info!("{} load_wal_file: async writer sync batch", self.get_engine_id();
+                    "write_res" => ?write_res,
+                    "old_async_offset" => old_async_offset,
+                    "new_async_offset" => async_offset,
+                    "epoch_id" => epoch_id,
+                    "sync_batch_idx" => sync_batch_idx,
+                    "async_batch_cnt" => async_batch_cnt);
             }
         }) {
             Ok(_) => {}
