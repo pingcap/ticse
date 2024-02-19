@@ -304,7 +304,9 @@ impl RfEngineCore {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
         if self.is_async_wal_enabled() {
-            self.task_sender.send(Task::Write { wb }).unwrap();
+            self.task_sender
+                .send(Task::Write { wb, callback: None })
+                .unwrap();
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)

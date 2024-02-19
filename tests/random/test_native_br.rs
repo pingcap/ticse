@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     backup_worker,
     error::Error,
@@ -64,10 +64,20 @@ pub(crate) fn spawn_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
     backup_worker: Arc<backup_worker::BackupWorker>,
+    dfs_config: DFSConfig,
     interval: Duration,
     timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let s3fs = S3Fs::new(
+            dfs_config.prefix,
+            dfs_config.s3_endpoint,
+            dfs_config.s3_key_id,
+            dfs_config.s3_secret_key,
+            dfs_config.s3_region,
+            dfs_config.s3_bucket,
+        );
+
         let start_time = Instant::now();
         let mut last_backup_time = start_time;
         while start_time.saturating_elapsed() < timeout {
@@ -115,9 +125,10 @@ pub(crate) fn spawn_backup(
             keyspace_manager.add_backup(keyspace_backup);
             drop(shared_guard);
 
+            let backup_meta = get_cluster_backup_meta(&s3fs, backup_file.name().to_string());
             info!(
-                "instant backup success, keyspace {}, lightweight {}, file {:?}",
-                keyspace_id, do_lightweight_backup, backup_file
+                "instant backup success, keyspace {}, lightweight {}, file {:?}, backup_meta {:?}",
+                keyspace_id, do_lightweight_backup, backup_file, backup_meta,
             );
 
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);

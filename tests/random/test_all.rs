@@ -141,6 +141,7 @@ fn test_random_all() {
             cluster.new_client(),
             keyspace_manager.clone(),
             backup_worker,
+            dfs_config.clone(),
             Duration::from_secs(5),
             TIMEOUT,
         ),
