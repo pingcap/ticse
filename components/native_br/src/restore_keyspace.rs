@@ -706,8 +706,8 @@ impl BackupCluster {
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
 
-        // If the cluster backup already has tolerance_errors, we can't tolerate more
-        // errors.
+        // If the cluster backup already has tolerate error, we can't tolerate more
+        // errors in restoration.
         let mut tolerate_err = if cluster_meta.get_tolerate_err() > 0 {
             0
         } else {
