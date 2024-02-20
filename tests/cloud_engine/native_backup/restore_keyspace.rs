@@ -1012,21 +1012,19 @@ fn test_restore_keyspace_with_failed_store() {
     };
 
     // Restore keyspace will failed without tolerate error.
-    assert!(
-        restore_keyspace::restore_keyspace(
-            KEYSPACE_ID,
-            KEYSPACE_ID,
-            &snapshot_backup_name,
-            None,
-            s3fs.clone(),
-            restore_config.clone(),
-            cluster.get_pd_client(),
-            &runtime,
-            None,
-            reporter.clone(),
-        )
-        .is_err()
-    );
+    restore_keyspace::restore_keyspace(
+        KEYSPACE_ID,
+        KEYSPACE_ID,
+        &snapshot_backup_name,
+        None,
+        s3fs.clone(),
+        restore_config.clone(),
+        cluster.get_pd_client(),
+        &runtime,
+        None,
+        reporter.clone(),
+    )
+    .unwrap_err();
 
     // Update tolerate error config and restore keyspace again.
     restore_config.tolerate_err = 1;
