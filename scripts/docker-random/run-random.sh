@@ -21,7 +21,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     *)
-        echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error]"
+        echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH]"
         exit 1
         ;;
     esac
