@@ -60,7 +60,7 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
 
     - `--log-path`: This specifies the path for logs.
 
-    - `--path-with-postfix`: Add git commit and timestamp to the path as postfix. This allows you to invoke another random test without clean up the log & tmp paths.
+    - `--path-with-suffix`: Add git commit and timestamp to the path as suffix. This allows you to invoke another random test without clean up the log & tmp paths.
 
     - `--test`: This allows you to specify the test case to be run. Currently available test cases are `all` and `with_tidb`.
 

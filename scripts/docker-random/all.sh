@@ -31,7 +31,7 @@ echo "================== Radnom Test for All $(date) =================="
 
 source "$HOME/.cargo/env"
 
-CWD=$(dirname "$(realpath -s $0)")
+CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
 ./docker-stop-random.sh
@@ -44,5 +44,5 @@ mkdir -p "$WORKDIR"
 export CONCURRENCY
 
 ./docker-run-random.sh \
-    --path-with-postfix \
+    --path-with-suffix \
     --log-path "$WORKDIR/all-logs"
