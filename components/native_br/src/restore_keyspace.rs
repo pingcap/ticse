@@ -708,7 +708,7 @@ impl BackupCluster {
 
         // If the cluster backup already has tolerate error, we can't tolerate more
         // errors in restoration.
-        let mut tolerate_err = if cluster_meta.get_tolerate_err() > 0 {
+        let mut tolerate_err = if cluster_meta.get_tolerated_err() > 0 {
             0
         } else {
             restore_conf.tolerate_err
