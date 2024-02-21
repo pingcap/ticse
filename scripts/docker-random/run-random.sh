@@ -48,7 +48,7 @@ for i in $(seq -w 1 100000); do
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
-        # rm -rf "$TMPDIR" || true
+        rm -rf "$TMPDIR" || true
     else
         mv "$LOG" "$LOG_PATH"/error-logs/
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
