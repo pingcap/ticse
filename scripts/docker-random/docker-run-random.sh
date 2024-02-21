@@ -11,12 +11,12 @@ CPU="${CPU:-4}"
 MEMORY="${MEMORY:-5g}"
 
 TMP_PATH=""
+LOG_PATH=""
+PATH_POSTFIX=""
 TESTNAME="all"
 TIDB_VERSION="v7.1.0"
 REBUILD_IMAGE=1
 RUN_ARGS=""
-LOG_PATH=""
-PATH_POSTFIX=""
 
 HELP=0
 
@@ -27,6 +27,13 @@ while [[ $# -gt 0 ]]; do
 	--tmp-path)
 		TMP_PATH="$2"
 		shift
+		;;
+	--log-path)
+		LOG_PATH="$2"
+		shift
+		;;
+	--path-with-postfix)
+		PATH_POSTFIX=-$(date +%Y%m%d-%H%M%S)-$(git rev-parse --short HEAD)
 		;;
 	--test)
 		TESTNAME="$2"
@@ -41,13 +48,6 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--keep-tmp-on-error)
 		RUN_ARGS+=" --keep-tmp-on-error"
-		;;
-	--log-path)
-		LOG_PATH="$2"
-		shift
-		;;
-	--path-with-postfix)
-		PATH_POSTFIX=-$(date +%Y%m%d%H%M%S)-$(git rev-parse --short HEAD)
 		;;
 	--help)
 		HELP=1
