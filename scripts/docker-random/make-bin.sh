@@ -1,6 +1,16 @@
 #!/bin/bash
 
-set -euo pipefail
+set -xeuo pipefail
+
+SELF=$(realpath -s "$0")
+# CWD="$(dirname "$0")"
+# cd "$CWD/../.."
+
+# Run from the Makefile environment
+MAKEFILE_RUN=${MAKEFILE_RUN:-""}
+if [[ -z $MAKEFILE_RUN ]]; then
+	COMMAND="$SELF $*" exec make -f ../../Makefile run
+fi
 
 RELEASE=1
 HELP=0
@@ -35,16 +45,20 @@ TARGET_BIN="$PWD"/random-bin
 BUILD_FLAG=""
 TARGET_PATH="target/debug/deps"
 if [ "$RELEASE" -eq 1 ]; then
-    BUILD_FLAG="$BUILD_FLAG --release"
-    TARGET_PATH="target/release/deps"
+	BUILD_FLAG="$BUILD_FLAG --release"
+	TARGET_PATH="target/release/deps"
 fi
 
 cd ../..
 
-EXECUTABLE=$(cargo test $BUILD_FLAG -p tests --test random --no-run --message-format=json | grep -E -o "$TARGET_PATH"'/random-[a-z0-9]+' | tail -1)
+#rustup component add rust-src
+#EXECUTABLE=$(cargo test $BUILD_FLAG -Z build-std=core,std,alloc,proc_macro,test -Z unstable-options --target "${TIKV_BUILD_RUSTC_TARGET}" --features "$TIKV_ENABLE_FEATURES" -p tests -p tikv --test random --no-run --message-format=json | grep -E -o "$TARGET_PATH"'/random-[a-z0-9]+' | tail -1)
+
+export JEMALLOC_FLAGS="--enable-prof --enable-prof-libunwind"
+EXECUTABLE=$(cargo test $BUILD_FLAG --features "$TIKV_ENABLE_FEATURES" -p tests -p tikv --test random --no-run --message-format=json | grep -E -o "$TARGET_PATH"'/random-[a-z0-9]+' | tail -1)
 if [ -z "$EXECUTABLE" ]; then
-    echo "Failed to find executable"
-    exit 1
+	echo "Failed to find executable"
+	exit 1
 fi
 
 # "rm" + "cp" to avoid target text file busy.

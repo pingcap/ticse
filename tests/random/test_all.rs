@@ -17,6 +17,7 @@ use rand::Rng;
 use security::SecurityConfig;
 use test_cloud_server::{oss::prepare_dfs, tidb::TidbCluster, try_wait_result, ServerCluster};
 use test_pd_client::{PdClientExt, PdWrapper};
+use tikv_alloc::dump_prof;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -59,6 +60,14 @@ fn test_random_all() {
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
     );
+
+    {
+        let path = std::env::temp_dir().join("prof0.dump");
+        let path = path.as_os_str().to_str().unwrap();
+        dump_prof(path).map_err(|e| format!("dump_prof: {}", e)).expect("dump_prof");
+        info!("a heap profile is dumped to {}", path);    
+    }
+
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
 
@@ -205,6 +214,13 @@ fn test_random_all() {
     // Verify.
     info!("verify cluster");
     let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
+
+    {
+        let path = std::env::temp_dir().join("prof.dump");
+        let path = path.as_os_str().to_str().unwrap();
+        dump_prof(path).map_err(|e| format!("dump_prof: {}", e)).expect("dump_prof");
+        info!("a heap profile is dumped to {}", path);    
+    }
 
     // Stop cluster.
     info!("stopping cluster");
