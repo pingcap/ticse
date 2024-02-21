@@ -22,7 +22,6 @@ while [ $# -gt 0 ]; do
         ;;
     --memory-profile)
         MEMORY_PROFILE=1
-        shift
         ;;
     *)
         echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --memory-profile"
