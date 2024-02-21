@@ -136,7 +136,6 @@ tidb_query_datatype = { workspace = true }
 tidb_query_executors = { workspace = true }
 tidb_query_expr = { workspace = true }
 tikv = { workspace = true }
-tikv_alloc = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 time = "0.1"

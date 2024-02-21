@@ -10,7 +10,7 @@ shift 2
 # Note: When the container stops, the files from the last loop will not be automatically removed. However, they will be cleared during the next iterations.
 KEEP_TMP_ON_ERROR=0
 LOG_PATH="/random"
-MEMORY_PROFILE=1
+MEMORY_PROFILE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -34,19 +34,14 @@ done
 
 export RUST_BACKTRACE=1
 
-if [ "$MEMORY_PROFILE" -eq 1 ] && [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
-    echo "Warning: --keep-tmp-on-error is not enabled. The profile dumps will be removed after each test."
-fi
-
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
     export TMPDIR="/random-tmp/$i"
     mkdir -p "$TMPDIR"
 
-    # if [ "$MEMORY_PROFILE" -eq 1 ]; then
-    #     export MALLOC_CONF="prof_leak:true,prof:true,prof_active:false,lg_prof_interval:30,prof_final:true,prof_prefix:$TMPDIR/jeprof.out"
-    # fi
-    export MALLOC_CONF="prof_leak:true,prof:true,lg_prof_interval:30,prof_final:true,prof_prefix:$TMPDIR/jeprof.out"
+    if [ "$MEMORY_PROFILE" -eq 1 ]; then
+        export MALLOC_CONF="prof_leak:true,prof:true,lg_prof_interval:30,prof_final:true,prof_prefix:$TMPDIR/jeprof.out"
+    fi
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
     /random/random-bin test_random_"$TESTNAME" >"$LOG" 2>&1 || true
