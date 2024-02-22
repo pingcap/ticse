@@ -123,7 +123,17 @@ impl TxnChunkManagerCore {
 
     pub fn all_chunks_exists(&self, chunk_ids: &[u64]) -> bool {
         for chunk_id in chunk_ids {
-            if !self.txn_chunks.contains_key(chunk_id) {
+            if let Some(entry) = self.txn_chunks.get(chunk_id) {
+                if let Ok(guard) = entry.value().chunk_data.try_read() {
+                    if guard.is_none() {
+                        // load chunk failed.
+                        return false;
+                    }
+                } else {
+                    // The chunk is loading by another thread.
+                    return false;
+                }
+            } else {
                 return false;
             }
         }
