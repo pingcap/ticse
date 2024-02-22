@@ -35,7 +35,7 @@ lazy_static! {
     pub static ref LOAD_DATA_WRU_COST_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_load_data_wru_cost_counter",
         "Total count of the write request unit cost for load data",
-        &["task_id", "keyspace_id"],
+        &["keyspace_id", "task_id"],
     )
     .unwrap();
     pub static ref LOAD_DATA_TASK_STATE: GaugeVec = register_gauge_vec!(
@@ -54,7 +54,7 @@ pub fn remove_metrics(task_id: &str, keyspace_id: Option<String>) {
     let _ = LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER.remove_label_values(&[task_id]);
     let _ = LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS.remove_label_values(&[task_id]);
     if let Some(keyspace_id) = keyspace_id {
-        let _ = LOAD_DATA_WRU_COST_COUNTER.remove_label_values(&[task_id, &keyspace_id]);
+        let _ = LOAD_DATA_WRU_COST_COUNTER.remove_label_values(&[&keyspace_id, task_id]);
     }
 
     let _ = LOAD_DATA_TASK_STATE

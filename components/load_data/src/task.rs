@@ -901,7 +901,7 @@ impl LoadTaskWorker {
                     + ru_config.write_cost_per_byte * data_size as f64 * REPLICA_NUMS;
 
                 LOAD_DATA_WRU_COST_COUNTER
-                    .with_label_values(&[&self.task_ctx.task_id, &keyspace_id])
+                    .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
                     .inc_by(wru as u64);
 
                 self.scheduler.set_keyspace_id(keyspace_id.clone());
