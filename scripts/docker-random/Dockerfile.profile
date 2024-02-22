@@ -1,7 +1,7 @@
 FROM ubuntu:20.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ENV TZ=Asia/Shanghai
+ENV TZ=UTC
 RUN apt-get update -y && apt-get install -y \
     binutils \
     libjemalloc-dev \
