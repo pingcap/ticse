@@ -8,6 +8,7 @@ set -xeuo pipefail
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
 CONCURRENCY=8
+MEMORY_PROFILE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -19,8 +20,11 @@ while [ $# -gt 0 ]; do
         CONCURRENCY="$2"
         shift
         ;;
+    --memory-profile)
+        MEMORY_PROFILE=1
+        ;;
     *)
-        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY>"
+        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --memory-profile"
         exit 1
         ;;
     esac
@@ -43,6 +47,18 @@ git merge origin/cloud-engine --signoff
 mkdir -p "$WORKDIR"
 export CONCURRENCY
 
-./docker-run-random.sh \
-    --path-with-suffix \
-    --log-path "$WORKDIR/all-logs"
+declare -a RUN_ARGS
+RUN_ARGS=(
+    "--path-with-postfix"
+    "--log-path" "$WORKDIR/all-logs"
+)
+
+if [ "$MEMORY_PROFILE" -eq 1 ]; then
+    RUN_ARGS+=(
+        "--memory-profile"
+        "--tmp-path" "$WORKDIR/all-tmp"
+        "--keep-tmp-on-error"
+    )
+fi
+
+./docker-run-random.sh "${RUN_ARGS[@]}"
