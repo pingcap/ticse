@@ -49,7 +49,7 @@ export CONCURRENCY
 
 declare -a RUN_ARGS
 RUN_ARGS=(
-    "--path-with-postfix"
+    "--path-with-suffix"
     "--log-path" "$WORKDIR/all-logs"
 )
 
