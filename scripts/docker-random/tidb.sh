@@ -36,7 +36,7 @@ echo "================== Radnom Test for TiDB $(date) =================="
 
 source "$HOME/.cargo/env"
 
-CWD=$(dirname "$(realpath -s $0)")
+CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
 ./docker-stop-random.sh --test with_tidb
@@ -51,7 +51,7 @@ export CONCURRENCY
 export MEMORY
 
 ./docker-run-random.sh \
-    --path-with-postfix \
+    --path-with-suffix \
     --keep-tmp-on-error \
     --test with_tidb \
     --log-path "$WORKDIR/tidb-logs" \
