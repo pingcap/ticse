@@ -50,10 +50,13 @@ pub trait Dfs: Sync + Send {
     /// Remove the file from DFS permanently.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> Result<()>;
 
+    /// read_txn_chunk the txn chunk to memory.
     async fn read_txn_chunk(&self, id: u64) -> Result<Bytes>;
 
+    /// create_txn_chunk creates a new txn chunk.
     async fn create_txn_chunk(&self, id: u64, data: Bytes) -> Result<()>;
 
+    /// remove_txn_chunk removes the txn chunk from the DFS.
     async fn remove_txn_chunk(&self, id: u64);
 
     /// get_runtime gets the tokio runtime for the DFS.
@@ -179,11 +182,8 @@ impl CacheFs {
         let cache = builder.build();
         Self { cache, s3_fs }
     }
-}
 
-#[async_trait]
-impl Dfs for CacheFs {
-    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+    async fn read_file_inner(&self, file_id: u64, opts: Options, txn_chunk: bool) -> Result<Bytes> {
         let s3_fs = self.s3_fs.clone();
         let cache_miss = Arc::new(AtomicBool::new(false));
         let cache_miss_clone = cache_miss.clone();
@@ -191,7 +191,11 @@ impl Dfs for CacheFs {
             .cache
             .try_get_with(file_id, async move {
                 cache_miss_clone.store(true, atomic::Ordering::Relaxed);
-                s3_fs.read_file(file_id, opts).await
+                if txn_chunk {
+                    s3_fs.read_txn_chunk(file_id).await
+                } else {
+                    s3_fs.read_file(file_id, opts).await
+                }
             })
             .await
             .map_err(|e| e.as_ref().clone())?;
@@ -206,6 +210,13 @@ impl Dfs for CacheFs {
         }
         Ok(file)
     }
+}
+
+#[async_trait]
+impl Dfs for CacheFs {
+    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+        self.read_file_inner(file_id, opts, false).await
+    }
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
         panic!("Do not call");
     }
@@ -219,7 +230,7 @@ impl Dfs for CacheFs {
     }
 
     async fn read_txn_chunk(&self, id: u64) -> Result<Bytes> {
-        self.s3_fs.read_txn_chunk(id).await
+        self.read_file_inner(id, Options::new(0, 0), true).await
     }
 
     async fn create_txn_chunk(&self, _id: u64, _data: Bytes) -> Result<()> {
@@ -268,10 +279,6 @@ impl LocalFs {
     }
     pub fn local_txn_chunk_path(&self, id: u64) -> PathBuf {
         self.dir.join("txn").join(format!("{:016x}.txn", id))
-    }
-
-    pub fn local_tmp_txn_chunk_path(&self, id: u64) -> PathBuf {
-        self.dir.join("txn").join(format!("{:016x}.txn.tmp", id))
     }
 }
 
@@ -362,14 +369,14 @@ impl Dfs for LocalFs {
     }
 
     async fn create_txn_chunk(&self, id: u64, data: Bytes) -> Result<()> {
-        let local_tmp_txn_name = self.local_tmp_txn_chunk_path(id);
-        fs::write(&local_tmp_txn_name, data)?;
-        fs::rename(&local_tmp_txn_name, self.local_txn_chunk_path(id))?;
+        let local_tmp_file_name = self.tmp_file_path(id);
+        fs::write(&local_tmp_file_name, data)?;
+        fs::rename(&local_tmp_file_name, self.local_txn_chunk_path(id))?;
         Ok(())
     }
 
     async fn remove_txn_chunk(&self, id: u64) {
-        if let Err(err) = fs::remove_file(self.local_tmp_txn_chunk_path(id)) {
+        if let Err(err) = fs::remove_file(self.tmp_file_path(id)) {
             error!("failed to remove local txn file {} {:?}", id, err);
         }
     }

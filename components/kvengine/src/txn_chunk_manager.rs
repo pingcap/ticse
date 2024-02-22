@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
     default::Default,
@@ -62,23 +62,6 @@ pub struct TxnChunkManagerCore {
     cache: SegmentedCache<BlockCacheKey, Bytes>,
 }
 
-#[derive(Hash, PartialEq, Eq)]
-pub struct RegionTxnChunksKey {
-    region_id: u64,
-    region_ver: u64,
-    start_ts: u64,
-}
-
-impl RegionTxnChunksKey {
-    pub fn new(region_id: u64, region_ver: u64, start_ts: u64) -> Self {
-        Self {
-            region_id,
-            region_ver,
-            start_ts,
-        }
-    }
-}
-
 struct TxnChunkEntry {
     chunk_data: RwLock<Option<TxnChunk>>,
 }
@@ -140,7 +123,17 @@ impl TxnChunkManagerCore {
 
     pub fn all_chunks_exists(&self, chunk_ids: &[u64]) -> bool {
         for chunk_id in chunk_ids {
-            if !self.txn_chunks.contains_key(chunk_id) {
+            if let Some(entry) = self.txn_chunks.get(chunk_id) {
+                if let Ok(guard) = entry.value().chunk_data.try_read() {
+                    if guard.is_none() {
+                        // load chunk failed.
+                        return false;
+                    }
+                } else {
+                    // The chunk is loading by another thread.
+                    return false;
+                }
+            } else {
                 return false;
             }
         }
@@ -148,12 +141,11 @@ impl TxnChunkManagerCore {
     }
 
     pub fn get(&self, txn_chunk_id: u64) -> Option<TxnChunk> {
-        let entry = self.txn_chunks.get(&txn_chunk_id).unwrap().clone();
+        let entry = self.txn_chunks.get(&txn_chunk_id)?.clone();
         let guard = entry.chunk_data.rl();
         guard.clone()
     }
 
-    #[allow(unused)]
     pub fn remove(&self, txn_chunk_id: u64) -> bool {
         let _ = fs::remove_file(self.local_file_path(txn_chunk_id));
         self.txn_chunks.remove(&txn_chunk_id).is_some()
@@ -171,4 +163,52 @@ pub fn parse_txn_chunk_id(txn_chunk_name: &str) -> Option<u64> {
     let caps = RE.captures(txn_chunk_name)?;
     let chunk_id = u64::from_str_radix(&caps[1], 16).unwrap();
     Some(chunk_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{
+        dfs::InMemFs,
+        table::{TxnChunkBuilder, OP_PUT},
+        BLOCK_CACHE_KEY_SIZE,
+    };
+
+    #[test]
+    fn test_txn_chunk_manager() {
+        let tmp_dir = TempDir::new().unwrap();
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
+            .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
+            .max_capacity(1024 * 1024u64)
+            .build();
+        let txn_chunk_manager =
+            TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs.clone(), cache.clone());
+        let runtime = dfs.get_runtime();
+        for chunk_id in 1u64..=3 {
+            let mut chunk_builder = TxnChunkBuilder::new(10);
+            for i in 0..100 {
+                let key = format!("{:02}/{:02}", chunk_id, i);
+                chunk_builder.add_entry(key.as_bytes(), OP_PUT, key.as_bytes());
+            }
+            let mut buf = vec![];
+            chunk_builder.finish(&mut buf);
+            runtime
+                .block_on(dfs.create_txn_chunk(chunk_id, buf.into()))
+                .unwrap();
+        }
+        for chunk_id in 1u64..=3 {
+            txn_chunk_manager.prepare(chunk_id).unwrap();
+            assert!(txn_chunk_manager.get(chunk_id).is_some());
+        }
+        txn_chunk_manager.remove(1);
+        assert!(txn_chunk_manager.get(1).is_none());
+        drop(txn_chunk_manager);
+        // After process restart, the remained txn chunks are all loaded.
+        let txn_chunk_manager = TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs, cache);
+        assert!(txn_chunk_manager.get(1).is_none());
+        assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
+    }
 }
