@@ -41,7 +41,7 @@ cd "$CWD" || exit 1
 ./docker-stop-random.sh
 
 git pull
-git merge origin/cloud-engine --signoff
+git merge origin/cloud-engine --signoff --no-edit
 ./make-bin.sh
 
 mkdir -p "$WORKDIR"
