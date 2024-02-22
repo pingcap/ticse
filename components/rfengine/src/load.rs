@@ -9,7 +9,13 @@ use tikv_util::{info, warn};
 use crate::{log_batch::RaftLogOp, manifest::Manifest, *};
 
 impl RfEngineCore {
-    pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<u64> {
+    pub(crate) fn load(
+        &mut self,
+        manifest: &Manifest,
+    ) -> Result<(
+        u64,                // async_offset
+        Option<WriteBatch>, // async_wb
+    )> {
         for (&peer_id, peer_meta) in &manifest.peers {
             let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
@@ -28,24 +34,36 @@ impl RfEngineCore {
         let mut epoch_id = manifest.epoch_id + 1;
         let mut wal_offset = 0;
         let mut async_offset = 0;
+        let mut async_wb = None;
         if wal_exists(self.wal_dir(), epoch_id) {
-            (wal_offset, async_offset) = self.load_wal_file(epoch_id, true)?;
+            (wal_offset, async_offset, async_wb) = self.load_wal_file(epoch_id, true)?;
         }
         while wal_exists(self.wal_dir(), epoch_id + 1) {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
             epoch_id += 1;
-            let (offset, _) = self.load_wal_file(epoch_id, false)?;
+            let (offset, ..) = self.load_wal_file(epoch_id, false)?;
             wal_offset = offset;
         }
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(epoch_id, wal_offset)?;
-        Ok(async_offset)
+        Ok((async_offset, async_wb))
     }
 
-    pub(crate) fn load_wal_file(&mut self, epoch_id: u32, load_async: bool) -> Result<(u64, u64)> {
+    /// The returned `async_wb` is the write batch for async WAL writer to catch
+    /// up with sync WAL.
+    pub(crate) fn load_wal_file(
+        &mut self,
+        epoch_id: u32,
+        load_async: bool,
+    ) -> Result<(
+        u64,                // sync_offset
+        u64,                // async_offset
+        Option<WriteBatch>, // async_wb
+    )> {
         info!("load wal {}", epoch_id);
         let mut async_batch_cnt = 0;
         let mut async_offset = 0;
+        let mut async_wb = None;
         if self.is_async_wal_enabled() && load_async {
             let mut async_it = WalIterator::new(self.dir.to_path_buf(), epoch_id);
             match async_it.iterate_batch(|_, _| {
@@ -70,40 +88,18 @@ impl RfEngineCore {
         let mut it = WalIterator::new(self.wal_dir().to_path_buf(), epoch_id);
         match it.iterate_batch(|data, _| {
             sync_batch_idx += 1;
-            let mut wb = if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
-                Some(WriteBatch::new())
-            } else {
-                None
-            };
+            if self.is_async_wal_enabled() && sync_batch_idx > async_batch_cnt {
+                async_wb = Some(WriteBatch::new())
+            }
             WalIterator::iterate_peer_batch(data, |peer_batch| {
                 let peer_ref =
                     self.get_or_init_peer_data(peer_batch.peer_id, peer_batch.meta.region_id);
                 let mut peer_data = peer_ref.write().unwrap();
                 let _ = peer_data.apply(&peer_batch);
-                if let Some(wb) = &mut wb {
+                if let Some(wb) = &mut async_wb {
                     wb.peers.insert(peer_batch.peer_id, peer_batch);
                 }
             });
-            if let Some(wb) = wb {
-                let (cb, fut) = tikv_util::future::paired_future_callback();
-                self.task_sender
-                    .send(Task::Write {
-                        wb,
-                        callback: Some(cb),
-                    })
-                    .unwrap();
-
-                let write_res = futures::executor::block_on(fut).unwrap().unwrap();
-                let old_async_offset = async_offset;
-                async_offset = write_res.file_off;
-                info!("{} load_wal_file: async writer sync batch", self.get_engine_id();
-                    "write_res" => ?write_res,
-                    "old_async_offset" => old_async_offset,
-                    "new_async_offset" => async_offset,
-                    "epoch_id" => epoch_id,
-                    "sync_batch_idx" => sync_batch_idx,
-                    "async_batch_cnt" => async_batch_cnt);
-            }
         }) {
             Ok(_) => {}
             Err(Error::Corruption {
@@ -134,7 +130,7 @@ impl RfEngineCore {
         }
 
         info!("load wal done, it.offset {}", it.offset);
-        Ok((it.offset, async_offset))
+        Ok((it.offset, async_offset, async_wb))
     }
 
     // `replay_wal_file` replay a wal chunk data to rfengine. It's used for
@@ -228,13 +224,14 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
 #[cfg(test)]
 mod tests {
 
-    use std::{fs::OpenOptions, sync::atomic::Ordering};
+    use std::{fs::OpenOptions, sync::atomic::Ordering, time::Duration};
 
     use bytes::{BufMut, BytesMut};
     use raft_proto::eraftpb;
     use slog::o;
 
     use super::{config::Config, *};
+    use crate::tests::try_wait;
 
     fn init_logger() {
         use slog::Drain;
@@ -326,6 +323,7 @@ mod tests {
         // RfEngine should be able to recover from the corrupted async wal file.
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         assert_eq!(engine.peers.len(), 10);
+        check_async_wal(&engine, current_epoch, 0, it.offset, Duration::from_secs(5));
     }
 
     #[test]
@@ -390,6 +388,16 @@ mod tests {
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         assert_eq!(engine.peers.len(), 10);
 
+        let mut sync_it = WalIterator::new(sync_wal_path.to_owned(), current_epoch);
+        sync_it.iterate_batch(|_, _| {}).unwrap();
+        check_async_wal(
+            &engine,
+            current_epoch,
+            0,
+            sync_it.offset,
+            Duration::from_secs(5),
+        );
+
         // Write some more data to rotate the wal file.
         for idx in 1050..=1080 {
             let mut wb = WriteBatch::new();
@@ -442,5 +450,38 @@ mod tests {
         fs::copy(&manifest_filename_bak, &manifest_filename).unwrap();
         // RfEngine can not recover from the corrupted wal file in previous epoch.
         assert!(RfEngine::open(dir_path, &cfg, None, None).is_err());
+    }
+
+    fn check_async_wal(
+        engine: &RfEngine,
+        epoch: u32,
+        start_off: u64,
+        end_off: u64,
+        timeout: Duration,
+    ) {
+        let ok = try_wait(
+            || {
+                let (cb, fut) = tikv_util::future::paired_future_callback();
+                engine.dump_wal_chunk(epoch, start_off, end_off, cb);
+                let chunks = match futures::executor::block_on(fut).unwrap() {
+                    Ok(chunks) => chunks,
+                    Err(e) => {
+                        info!("dump wal chunk failed: {:?}", e);
+                        return false;
+                    }
+                };
+                let mut async_it = WalIterator::new_from_chunks(chunks, epoch);
+                if let Err(e) = async_it.iterate_batch(|_, _| {
+                    // Do nothing but verify checksum.
+                }) {
+                    // When async WAL has not catch up yet, it will meet the corrupted data again.
+                    info!("iterate batch failed: {:?}", e);
+                    return false;
+                }
+                async_it.offset == end_off
+            },
+            timeout.as_secs() as usize,
+        );
+        assert!(ok, "check async WAL failed");
     }
 }

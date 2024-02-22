@@ -195,7 +195,7 @@ impl RfEngineCore {
             lightweight: cfg.lightweight_backup,
             _lock: lock,
         };
-        let async_offset = en.load(&manifest)?;
+        let (async_offset, async_wb) = en.load(&manifest)?;
         {
             let async_wal_writer = if en.is_async_wal_enabled() {
                 let mut async_wal_writer = WalWriter::new(
@@ -244,6 +244,10 @@ impl RfEngineCore {
             );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().handle = Some(join_handle);
+
+            if let Some(wb) = async_wb {
+                en.task_sender.send(Task::Write { wb }).unwrap();
+            }
         }
 
         Ok(en)
@@ -304,9 +308,7 @@ impl RfEngineCore {
             self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
         }
         if self.is_async_wal_enabled() {
-            self.task_sender
-                .send(Task::Write { wb, callback: None })
-                .unwrap();
+            self.task_sender.send(Task::Write { wb }).unwrap();
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
