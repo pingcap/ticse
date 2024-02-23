@@ -310,9 +310,12 @@ impl EngineCore {
         shard.set_data(new_data);
 
         if initial_flush.has_properties() {
-            info!("{} apply_initial_flush: overwrite properties", shard.tag(); "props" => ?initial_flush.get_properties(), "old" => ?shard.properties,);
-            shard.properties.clear();
-            shard.properties.apply_pb(initial_flush.get_properties());
+            let props = initial_flush.get_properties();
+            info!("{} apply_initial_flush: overwrite properties", shard.tag(); "props" => ?props, "old" => ?shard.properties,);
+            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
+            for (key, val) in props.keys.iter().zip(props.values.iter()) {
+                shard.set_property(key, val);
+            }
         }
 
         store_bool(&shard.initial_flushed, true);
