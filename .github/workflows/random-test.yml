@@ -20,6 +20,8 @@ jobs:
       ROCKSDB_SYS_SSE: "1"
       RUST_BACKTRACE: "1"
       LOG_LEVEL: INFO
+      LOG_FILE: ${{ runner.temp }}/random.log
+      LOG_APPEND: "1"
       EXTRA_CARGO_ARGS: --no-run
     steps:
       - uses: actions/checkout@v3
@@ -40,7 +42,10 @@ jobs:
           CARGO_INCREMENTAL: "0"
         working-directory: ./
         run: |
-          cargo test -p tests --test random test_random_all > run.log 2>&1
-      - name: Print log on error
+          cargo test -p tests --test random test_random_all
+      - name: Upload log on error
         if: failure()
-        run: tail -2500 run.log
+        uses: actions/upload-artifact@v4
+        with:
+          name: random.log
+          path: ${{ env.LOG_FILE }}

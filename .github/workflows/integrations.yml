@@ -19,6 +19,8 @@ jobs:
       ROCKSDB_SYS_SSE: "1"
       RUST_BACKTRACE: "1"
       LOG_LEVEL: INFO
+      LOG_FILE: ${{ runner.temp }}/it.log
+      LOG_APPEND: "1"
       EXTRA_CARGO_ARGS: --no-run
     steps:
       - uses: actions/checkout@v3
@@ -39,7 +41,10 @@ jobs:
           CARGO_INCREMENTAL: "0"
         working-directory: ./
         run: |
-          make test-cloud-engine-integration > run.log 2>&1
-      - name: Print log on error
+          make test-cloud-engine-integration
+      - name: Upload log on error
         if: failure()
-        run: tail -2500 run.log
+        uses: actions/upload-artifact@v4
+        with:
+          name: it.log
+          path: ${{ env.LOG_FILE }}
