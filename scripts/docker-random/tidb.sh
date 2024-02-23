@@ -39,8 +39,6 @@ source "$HOME/.cargo/env"
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
-./docker-stop-random.sh --test with_tidb
-
 git pull
 git merge origin/cloud-engine --signoff --no-edit
 ./make-bin.sh
@@ -50,6 +48,7 @@ mkdir -p "$WORKDIR"
 export CONCURRENCY
 export MEMORY
 
+./docker-stop-random.sh --test with_tidb
 ./docker-run-random.sh \
     --path-with-suffix \
     --keep-tmp-on-error \

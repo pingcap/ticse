@@ -38,8 +38,6 @@ source "$HOME/.cargo/env"
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
-./docker-stop-random.sh
-
 git pull
 git merge origin/cloud-engine --signoff --no-edit
 ./make-bin.sh
@@ -61,4 +59,5 @@ if [ "$MEMORY_PROFILE" -eq 1 ]; then
     )
 fi
 
+./docker-stop-random.sh
 ./docker-run-random.sh "${RUN_ARGS[@]}"
