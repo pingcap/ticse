@@ -290,6 +290,7 @@ fn test_destroy_range() {
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
+    panic!("must not reach here");
 }
 
 #[test]
