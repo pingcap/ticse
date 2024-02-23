@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Buf;
-use http::{Request, Response, StatusCode};
+use http::{header, Request, Response, StatusCode};
 use hyper::Body;
 use kvengine::{dfs::Dfs, table::txn_file::TxnChunkBuilder};
 use pd_client::PdClient;
@@ -27,6 +27,12 @@ pub(crate) async fn handle_txn_chunk(
         }
     };
     create_txn_chunk(chunk_id, ctx.s3fs.clone(), req).await
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct CreateTxnChunkResp {
+    pub chunk_id: u64,
 }
 
 pub(crate) async fn create_txn_chunk(
@@ -67,7 +73,12 @@ pub(crate) async fn create_txn_chunk(
             format!("failed to create txn chunk file {:?}", err),
         ));
     }
-    Ok(make_response(StatusCode::OK, chunk_id.to_string()))
+    let resp = CreateTxnChunkResp { chunk_id };
+    let json = serde_json::to_string(&resp).unwrap();
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json.into())
+        .unwrap())
 }
 
 #[cfg(test)]
@@ -83,7 +94,7 @@ mod tests {
         Iterator, UserMeta,
     };
 
-    use crate::txn_chunk::create_txn_chunk;
+    use crate::txn_chunk::{create_txn_chunk, CreateTxnChunkResp};
 
     #[test]
     fn test_create_txn_chunk() {
@@ -116,7 +127,8 @@ mod tests {
             .block_on(res.body_mut().next())
             .unwrap()
             .unwrap();
-        assert_eq!(body.chunk(), "155".as_bytes());
+        let resp: CreateTxnChunkResp = serde_json::from_slice(body.chunk()).unwrap();
+        assert_eq!(resp.chunk_id, 155);
         let chunk_data = dfs
             .get_runtime()
             .block_on(dfs.read_txn_chunk(chunk_id))
