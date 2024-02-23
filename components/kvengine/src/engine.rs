@@ -537,6 +537,7 @@ impl EngineCore {
                 mem_tbls,
                 base_version: shard.get_base_version(),
                 data_sequence,
+                props: Some(shard.properties.to_pb(shard.id)),
                 double_over_bound_l0s,
                 double_over_bound_tbls,
             },
