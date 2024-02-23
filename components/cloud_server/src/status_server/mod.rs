@@ -865,8 +865,7 @@ impl StatusServer {
             old_cs.merge_from_bytes(&old_kv_engine_meta).unwrap();
             let snap = old_cs.get_snapshot();
             let inner_key_off = snap.get_inner_key_off();
-            let mut properties = kvengine::Properties::new();
-            properties = properties.apply_pb(snap.get_properties());
+            let properties = kvengine::Properties::new_from_pb(snap.get_properties());
             let meta_term = properties.get(TERM_KEY).unwrap().get_u64_le();
 
             // Add a delta to term 3 make sure it's greater than term in pd cache.
