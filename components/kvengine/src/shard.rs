@@ -166,7 +166,7 @@ impl Shard {
             data: RwLock::new(ShardData::new_empty(range, limiter)),
             opt,
             active: Default::default(),
-            properties: Properties::new_from_pb(props),
+            properties: Properties::new().apply_pb(props),
             compacting: Default::default(),
             initial_flushed: Default::default(),
             base_version: Default::default(),
@@ -1329,12 +1329,6 @@ impl Properties {
         }
     }
 
-    pub fn new_from_pb(pb: &kvenginepb::Properties) -> Self {
-        let props = Self::new();
-        props.apply_pb(pb);
-        props
-    }
-
     pub fn set(&self, key: &str, val: &[u8]) {
         self.m.insert(key.to_string(), Bytes::copy_from_slice(val));
     }
@@ -1346,10 +1340,6 @@ impl Properties {
 
     pub fn remove(&self, key: &str) {
         self.m.remove(key);
-    }
-
-    pub fn clear(&self) {
-        self.m.clear();
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
@@ -1372,7 +1362,7 @@ impl Properties {
         props
     }
 
-    pub fn apply_pb(&self, props: &kvenginepb::Properties) {
+    pub fn apply_pb(self, props: &kvenginepb::Properties) -> Self {
         let keys = props.get_keys();
         let vals = props.get_values();
         for i in 0..keys.len() {
@@ -1380,6 +1370,7 @@ impl Properties {
             let val = &vals[i];
             self.set(key, val.as_slice());
         }
+        self
     }
 }
 

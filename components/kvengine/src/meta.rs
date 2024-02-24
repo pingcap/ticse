@@ -48,7 +48,7 @@ impl ShardMeta {
             ver: cs.shard_ver,
             range: ShardRange::from_snap(snap),
             seq: cs.sequence,
-            properties: Properties::new_from_pb(snap.get_properties()),
+            properties: Properties::new().apply_pb(snap.get_properties()),
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
@@ -112,7 +112,7 @@ impl ShardMeta {
             ver,
             range,
             parent: Some(parent),
-            properties: Properties::new_from_pb(props),
+            properties: Properties::new().apply_pb(props),
             ..Default::default()
         }
     }
