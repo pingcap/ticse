@@ -48,7 +48,7 @@ impl ShardMeta {
             ver: cs.shard_ver,
             range: ShardRange::from_snap(snap),
             seq: cs.sequence,
-            properties: Properties::new_from_pb(snap.get_properties()),
+            properties: Properties::new().apply_pb(snap.get_properties()),
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
@@ -112,7 +112,7 @@ impl ShardMeta {
             ver,
             range,
             parent: Some(parent),
-            properties: Properties::new_from_pb(props),
+            properties: Properties::new().apply_pb(props),
             ..Default::default()
         }
     }
@@ -454,14 +454,8 @@ impl ShardMeta {
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
-        let initial_flush = cs.get_initial_flush();
-        let props = if initial_flush.has_properties() {
-            let props = Properties::new_from_pb(initial_flush.get_properties());
-            info!("{} apply_initial_flush: overwrite properties", self.tag(); "props" => ?props, "old" => ?self.properties,);
-            props
-        } else {
-            self.properties.clone()
-        };
+        // Note: cs.initial_flush.properties is ignored.
+        let props = self.properties.clone();
         let mut new_meta = Self::new(self.engine_id, cs);
         new_meta.range = self.range.clone();
         new_meta.properties = props;

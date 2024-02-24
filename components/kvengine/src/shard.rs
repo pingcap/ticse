@@ -101,6 +101,7 @@ pub struct Shard {
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
 // * `is_property_need_flush`
+// * `is_property_need_initial_flush`
 // * `is_property_change_set`
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
@@ -127,6 +128,12 @@ pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 #[inline]
 pub fn is_property_need_flush(key: &str) -> bool {
     !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
+}
+
+/// To indicate whether the property should be initial flush.
+#[inline]
+pub fn is_property_need_initial_flush(key: &str) -> bool {
+    key == DEL_PREFIXES_KEY
 }
 
 impl Deref for Shard {
@@ -159,7 +166,7 @@ impl Shard {
             data: RwLock::new(ShardData::new_empty(range, limiter)),
             opt,
             active: Default::default(),
-            properties: Properties::new_from_pb(props),
+            properties: Properties::new().apply_pb(props),
             compacting: Default::default(),
             initial_flushed: Default::default(),
             base_version: Default::default(),
@@ -1322,12 +1329,6 @@ impl Properties {
         }
     }
 
-    pub fn new_from_pb(pb: &kvenginepb::Properties) -> Self {
-        let props = Self::new();
-        props.apply_pb(pb);
-        props
-    }
-
     pub fn set(&self, key: &str, val: &[u8]) {
         self.m.insert(key.to_string(), Bytes::copy_from_slice(val));
     }
@@ -1341,21 +1342,27 @@ impl Properties {
         self.m.remove(key);
     }
 
-    pub fn clear(&self) {
-        self.m.clear();
+    pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
+        self.to_pb_ext(shard_id, None::<fn(&str) -> bool>)
     }
 
-    pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
+    pub fn to_pb_ext<F>(&self, shard_id: u64, filter: Option<F>) -> kvenginepb::Properties
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut props = kvenginepb::Properties::new();
         props.shard_id = shard_id;
         self.m.iter().for_each(|r| {
-            props.keys.push(r.key().clone());
-            props.values.push(r.value().to_vec());
+            let ok = filter.as_ref().map_or(true, |f| f(r.key()));
+            if ok {
+                props.keys.push(r.key().clone());
+                props.values.push(r.value().to_vec());
+            }
         });
         props
     }
 
-    pub fn apply_pb(&self, props: &kvenginepb::Properties) {
+    pub fn apply_pb(self, props: &kvenginepb::Properties) -> Self {
         let keys = props.get_keys();
         let vals = props.get_values();
         for i in 0..keys.len() {
@@ -1363,6 +1370,7 @@ impl Properties {
             let val = &vals[i];
             self.set(key, val.as_slice());
         }
+        self
     }
 }
 
