@@ -334,53 +334,110 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 "unsafe destroy range prefix {:?} for regions {:?}",
                 prefix, regions
             );
-            let mut region_futures = vec![];
-            for region in &regions {
-                tikv_util::set_current_region(region.id());
-                if let Some(snap) = kv.get_snap_access(region.id()) {
-                    if !snap.has_data_in_prefix(&prefix) {
-                        continue;
-                    }
-                }
-                let (cb, fu) = paired_future_callback();
-                let callback = Callback::write(Box::new(move |_| {
-                    cb(());
-                }));
-                region_futures.push(fu);
-                ch.send_casual_msg(
-                    region.id(),
-                    CasualMessage::DeletePrefix {
-                        region_version: region.ver(),
-                        prefix: prefix.clone(),
-                        callback,
-                    },
-                );
-                info!("delete prefix {:?} for region {:?}", prefix, region);
-            }
-            tikv_util::set_current_region(0);
-            let _ = futures::future::join_all(region_futures).await;
-            // Wait and check if all regions have applied delete prefix.
+            let mut region_steps = vec![UnsafeDestroyRangeStep::NotReady; regions.len()];
+            let mut region_futures = Vec::with_capacity(regions.len());
+            region_futures.resize_with(regions.len(), || None);
             let mut regions_applied = false;
-            for i in 1..=5 {
-                let mut applied = true;
-                for region in &regions {
+            'RETRY: for i in 1..=5 {
+                let mut applied = 0;
+                'NEXT_REGION: for ((region, step), fut) in regions
+                    .iter()
+                    .zip(region_steps.iter_mut())
+                    .zip(region_futures.iter_mut())
+                {
                     tikv_util::set_current_region(region.id());
-                    if let Some(snap) = kv.get_snap_access(region.id()) {
-                        if snap.has_data_in_prefix(&prefix) {
-                            applied = false;
-                            break;
+                    let check_applied = || -> bool {
+                        kv.get_snap_access(region.id())
+                            .map_or(false, |snap| !snap.has_data_in_prefix(&prefix))
+                    };
+
+                    if *step == UnsafeDestroyRangeStep::Applied {
+                        applied += 1;
+                        continue 'NEXT_REGION;
+                    }
+
+                    if *step == UnsafeDestroyRangeStep::NotReady {
+                        if let Some(shard) = kv.get_shard(region.id()) {
+                            // A shard should not change property DEL_PREFIXES_KEY before initial flushed.
+                            // The property DEL_PREFIXES_KEY is possible to be inconsistent after
+                            // split/merge, and it depends on initial flush to fix the inconsistency.
+                            if shard.ver == region.ver() && shard.get_initial_flushed() {
+                                *step = UnsafeDestroyRangeStep::Ready;
+                            } else if shard.ver > region.ver() {
+                                resp.set_error(format!(
+                                    "region {} changed during delete range",
+                                    region.id()
+                                ));
+                                break 'RETRY;
+                            }
                         }
                     }
-                }
-                tikv_util::set_current_region(0);
-                if !applied {
+
+                    match *step {
+                        UnsafeDestroyRangeStep::Ready => {
+                            if check_applied() {
+                                *step = UnsafeDestroyRangeStep::Applied;
+                                applied += 1;
+                                continue 'NEXT_REGION;
+                            }
+
+                            let (cb, fu) = paired_future_callback();
+                            let callback = Callback::write(Box::new(move |resp| {
+                                cb(resp);
+                            }));
+                            *fut = Some(fu);
+                            ch.send_casual_msg(
+                                region.id(),
+                                CasualMessage::DeletePrefix {
+                                    region_version: region.ver(),
+                                    prefix: prefix.clone(),
+                                    callback,
+                                },
+                            );
+                            info!("request delete prefix {:?} for region {:?}", prefix, region);
+                            *step = UnsafeDestroyRangeStep::CausalMsgSent;
+                            continue 'NEXT_REGION;
+                        }
+                        UnsafeDestroyRangeStep::CausalMsgSent => {
+                            if let Some(fu) = fut.take() {
+                                match fu.await {
+                                    Err(e) => {
+                                        // Should be closing.
+                                        warn!("{} request delete prefix canceled", region.id(); "err" => ?e);
+                                        break 'RETRY;
+                                    }
+                                    Ok(res) if res.response.get_header().has_error() => {
+                                        warn!("{} request delete prefix failed", region.id(); "err" => ?res.response.get_header().get_error());
+                                        resp.set_error(format!(
+                                            "request delete prefix failed: {:?}",
+                                            res.response.get_header().get_error()
+                                        ));
+                                        break 'RETRY;
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if check_applied() {
+                                *step = UnsafeDestroyRangeStep::Applied;
+                                applied += 1;
+                                continue 'NEXT_REGION;
+                            }
+                        }
+                        _ => {}
+                    }
+
                     let deadline = std::time::Instant::now() + Duration::from_secs(i);
                     let _ = GLOBAL_TIMER_HANDLE.delay(deadline).compat().await.is_ok();
-                    continue;
                 }
-                regions_applied = true;
-                break;
+
+                if applied == regions.len() {
+                    regions_applied = true;
+                    break 'RETRY;
+                }
             }
+
+            tikv_util::set_current_region(0);
             if regions_applied {
                 // At last, make sure all shards exists and not split.
                 for region in &regions {
@@ -1775,6 +1832,14 @@ fn collect_batch_resp(v: &mut MeasuredBatchResponse, mut e: MeasuredSingleRespon
     v.batch_resp.mut_request_ids().push(e.id);
     v.batch_resp.mut_responses().push(e.resp.consume());
     v.measures.push(e.measure);
+}
+
+#[derive(Clone, PartialEq)]
+enum UnsafeDestroyRangeStep {
+    NotReady,
+    Ready,
+    CausalMsgSent,
+    Applied,
 }
 
 #[cfg(test)]
