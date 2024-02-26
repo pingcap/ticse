@@ -8,6 +8,8 @@ set -xeuo pipefail
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
 CONCURRENCY=8
+CPU=4
+MEMORY=5g
 MEMORY_PROFILE=0
 
 while [ $# -gt 0 ]; do
@@ -20,11 +22,19 @@ while [ $# -gt 0 ]; do
         CONCURRENCY="$2"
         shift
         ;;
+    --cpu)
+        CPU="$2"
+        shift
+        ;;
+    --memory)
+        MEMORY="$2"
+        shift
+        ;;
     --memory-profile)
         MEMORY_PROFILE=1
         ;;
     *)
-        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --memory-profile"
+        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --cpu <CPU> --memory <MEMORY> --memory-profile"
         exit 1
         ;;
     esac
@@ -44,6 +54,8 @@ git merge origin/cloud-engine --signoff --no-edit
 
 mkdir -p "$WORKDIR"
 export CONCURRENCY
+export CPU
+export MEMORY
 
 declare -a RUN_ARGS
 RUN_ARGS=(
