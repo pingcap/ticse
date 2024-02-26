@@ -908,7 +908,7 @@ impl LoadTaskWorker {
             }
             info!(
                 "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
-                self.task_ctx.task_id, data_size,  wru, keyspace_id
+                self.task_ctx.task_id, data_size, wru, keyspace_id
             );
             return res;
         }
