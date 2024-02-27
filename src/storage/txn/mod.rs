@@ -35,6 +35,7 @@ pub use self::{
     cloud_store::{check_locks, CloudStore, CloudStoreScanner},
     commands::{Command, RESOLVE_LOCK_BATCH_SIZE},
     latch::{Latches, Lock},
+    region_latch::GlobalLatches,
     scheduler::Scheduler,
     store::{
         EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, SnapshotStore, Store, TxnEntry,

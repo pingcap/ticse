@@ -631,7 +631,7 @@ impl CommandExt for TxnFileCommand {
             start_ts: self.txn_file_ref.start_ts,
             checked_txn_cid: 0,
             txn_file: Some(self.txn_file.clone()),
-            initialized: false,
+            count_added: false,
         }
     }
 }

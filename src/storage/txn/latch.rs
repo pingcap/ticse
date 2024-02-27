@@ -5,7 +5,7 @@ use std::{collections::VecDeque, usize};
 
 use api_version::ApiV2;
 use crossbeam::utils::CachePadded;
-use kvengine::table::txn_file::TxnFile;
+use kvengine::table::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
 use txn_types::Key;
 
@@ -24,7 +24,9 @@ const WAITING_LIST_MAX_CAPACITY: usize = 16;
 /// `gen_lock`, `acquire` and `release`.
 #[derive(Clone)]
 pub struct Latch {
-    // store hash value of the key and command ID which requires this key.
+    // store keyspace_id, hash value of the key and command ID which requires this key.
+    // The key hash value doesn't contains keyspace prefix, so it's possible that two tenants
+    // conflict on the same hash value, so we must also compare keyspace_id for conflict check.
     pub waiting: VecDeque<Option<(u32, u64, u64)>>,
 }
 
@@ -122,7 +124,7 @@ pub struct Lock {
     /// If txn_file_hashes is some, then required_hashes would be empty.
     pub txn_file: Option<TxnFile>,
 
-    pub initialized: bool,
+    pub count_added: bool,
 }
 
 impl Lock {
@@ -143,7 +145,7 @@ impl Lock {
             region_id: 0,
             start_ts: 0,
             checked_txn_cid: 0,
-            initialized: false,
+            count_added: false,
         }
     }
 
@@ -154,18 +156,11 @@ impl Lock {
 
     pub fn hash(key: &Key) -> u64 {
         let raw_key = key.to_raw().unwrap();
-        if let Some(keyspace_prefix) = api_version::ApiV2::get_keyspace_prefix(&raw_key) {
-            // TODO: it's possible different keyspace update the same key and block each
-            // other, we can add the keyspace_id along with key_hash to avoid
-            // it.
+        if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&raw_key) {
             farmhash::fingerprint64(&raw_key[keyspace_prefix.len()..])
         } else {
             farmhash::fingerprint64(&raw_key)
         }
-    }
-
-    pub fn keyspace_id(key: &Key) -> u32 {
-        ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(key.as_encoded()))
     }
 
     /// Returns true if all the required latches have be acquired, false

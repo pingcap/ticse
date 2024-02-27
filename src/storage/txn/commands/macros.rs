@@ -182,8 +182,8 @@ macro_rules! gen_lock {
     ($field:ident : multiple $transform:tt) => {
         fn gen_lock(&self) -> crate::storage::txn::latch::Lock {
             #![allow(unused_parens)]
-            let keys = self.$field.iter().map($transform);
             let keyspace_id = self.ctx.get_keyspace_id();
+            let keys = self.$field.iter().map($transform);
             crate::storage::txn::latch::Lock::new(keyspace_id, keys)
         }
     };
