@@ -169,7 +169,7 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
     let config: restore::RestoreConfig = get_restore_keyspace_config_from_args(&args);
 
     if !args.silent {
-        show_restore_keyspace_info(&args, &config, &target_keyspace);
+        show_restore_keyspace_info(&args, &config, target_keyspace);
         if !warning_prompt("WARNING: this action will OVERWRITE user data", "YES") {
             return;
         }
@@ -190,7 +190,7 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
                 target_keyspace,
                 err
             );
-            panic!("execute restore keyspace error: {:?}", err);
+            std::process::exit(1);
         }
     }
 }
@@ -336,7 +336,7 @@ fn show_restore_keyspace_info(
     show_backup_summary(&cluster_backup, &args.name, 0);
     println!();
 
-    let inplace = &args.keyspace_name == target_keyspace_name;
+    let inplace = args.keyspace_name == target_keyspace_name;
     let keyspace = rt
         .block_on(pd_ctl.get_keyspace_by_name(&args.keyspace_name))
         .unwrap();
