@@ -904,29 +904,24 @@ impl SnapAccessCore {
         }
     }
 
-    fn is_txn_file_over_bound(
-        &self,
-        key: InnerKey<'_>,
-        txn_file: &TxnFile,
-        txn_file_in_bound: bool,
-    ) -> bool {
-        if txn_file_in_bound {
-            if key > txn_file.biggest() {
-                return true;
-            }
-        } else if key >= self.data.inner_end() {
-            return true;
+    fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'_> {
+        if txn_file.biggest() < self.data.inner_end() {
+            buf.extend_from_slice(txn_file.biggest().deref());
+            buf.push(0);
+            InnerKey::from_inner_buf(buf)
+        } else {
+            self.data.inner_end()
         }
-        false
     }
 
     pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
         let mut lock_iter = self.new_table_iterator(LOCK_CF, false, true);
         self.seek_txn_file(&mut lock_iter, txn_file);
-        let txn_file_in_bound = txn_file.biggest() < self.data.inner_end();
+        let mut upper_bound_buf = vec![];
+        let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
         while lock_iter.valid() {
-            if self.is_txn_file_over_bound(lock_iter.key(), txn_file, txn_file_in_bound) {
+            if lock_iter.key() >= upper_bound {
                 return None;
             }
             let lock_iter_val = lock_iter.value();
@@ -950,10 +945,11 @@ impl SnapAccessCore {
     pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
         let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
         self.seek_txn_file(&mut write_iter, txn_file);
-        let txn_file_in_bound = txn_file.biggest() < self.data.inner_end();
+        let mut upper_bound_buf = vec![];
+        let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
         while write_iter.valid() {
-            if self.is_txn_file_over_bound(write_iter.key(), txn_file, txn_file_in_bound) {
+            if write_iter.key() >= upper_bound {
                 return None;
             }
             if txn_file

@@ -62,7 +62,7 @@ impl CfTable {
 
     pub fn add_write_cf_txn_files(&self, txn_file: TxnFile) -> Self {
         let mut tbls = self.core.tbls.clone();
-        tbls[0] = tbls[0].add_txn_file(txn_file);
+        tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_file(txn_file);
         let arena = self.core.arena.clone();
         let ver = AtomicU64::new(self.ver.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
