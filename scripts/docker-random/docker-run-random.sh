@@ -88,13 +88,13 @@ if [ "$MEMORY_PROFILE" -eq 1 ] && [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
 	echo "WARNING: --keep-tmp-on-error is not enabled. The profile dumps will be removed after each test."
 fi
 
-BUILD_TIDB_IMAGE_ARGS=""
-if [ "$REBUILD_IMAGE" -eq 1 ]; then
-	BUILD_TIDB_IMAGE_ARGS+=" --pull --no-cache"
-fi
-
 IMAGE="ubuntu:20.04"
 if [ "$TESTNAME" = "with_tidb" ]; then
+	BUILD_TIDB_IMAGE_ARGS=""
+	if [ "$REBUILD_IMAGE" -eq 1 ]; then
+		BUILD_TIDB_IMAGE_ARGS+=" --pull --no-cache"
+	fi
+
 	docker build $BUILD_TIDB_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - <Dockerfile.tidb
 	IMAGE="random-tidb"
 elif [ "$MEMORY_PROFILE" -eq 1 ]; then

@@ -2,9 +2,8 @@
 
 set -euo pipefail
 
-SELF=$(realpath -s "$0")
-
 # Run from the Makefile environment
+SELF=$(realpath -s "$0")
 MAKEFILE_RUN=${MAKEFILE_RUN:-""}
 if [[ -z $MAKEFILE_RUN ]]; then
 	COMMAND="$SELF $*" exec make -f "$(dirname "$0")/../../Makefile" run

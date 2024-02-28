@@ -7,9 +7,9 @@
 set -xeuo pipefail
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
-CONCURRENCY=8
-CPU=4
-MEMORY=5g
+CONCURRENCY=12
+CPU=3
+MEMORY=3g
 MEMORY_PROFILE=0
 
 while [ $# -gt 0 ]; do
