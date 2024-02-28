@@ -337,6 +337,7 @@ impl Engine {
                 shard_refs[idx] = wb_ref;
             }
         } else {
+            debug_assert!(wb_ref.get_user_meta().is_empty());
             shard_refs.push(wb_ref);
         }
         shard_txn_file_refs.set_txn_file_refs(shard_refs.into());
@@ -360,6 +361,7 @@ impl Engine {
                 shard_lock_txn_files[idx] = txn_file.clone()
             }
         } else {
+            debug_assert!(!is_commit_or_rollback);
             shard_lock_txn_files.push(txn_file.clone());
         }
     }
