@@ -3,6 +3,7 @@
 use std::{
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -62,7 +63,28 @@ impl S3Fs {
         bucket: String,
     ) -> Self {
         let core = Arc::new(S3FsCore::new(
-            endpoint, key_id, secret_key, region, bucket, prefix,
+            endpoint, key_id, secret_key, region, bucket, prefix, None,
+        ));
+        Self { core }
+    }
+
+    pub fn new_with_local_dir(
+        prefix: String,
+        endpoint: String,
+        key_id: String,
+        secret_key: String,
+        region: String,
+        bucket: String,
+        local_dir: PathBuf, // KvEngine local_dir for data recovery
+    ) -> Self {
+        let core = Arc::new(S3FsCore::new(
+            endpoint,
+            key_id,
+            secret_key,
+            region,
+            bucket,
+            prefix,
+            Some(local_dir),
         ));
         Self { core }
     }
@@ -76,6 +98,7 @@ impl S3Fs {
                 "local".to_string(),
                 bucket,
                 prefix,
+                None,
             )),
         }
     }
@@ -97,6 +120,7 @@ pub struct S3FsCore {
     prefix: String,
     runtime: tokio::runtime::Runtime,
     virtual_host: bool,
+    local_dir: Option<PathBuf>,
 }
 
 impl S3FsCore {
@@ -107,6 +131,7 @@ impl S3FsCore {
         region: String,
         bucket: String,
         prefix: String,
+        local_dir: Option<PathBuf>,
     ) -> Self {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
@@ -137,7 +162,7 @@ impl S3FsCore {
         } else {
             endpoint
         };
-        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix)
+        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix, local_dir)
     }
 
     pub fn new_with_s3_client(
@@ -146,6 +171,7 @@ impl S3FsCore {
         region: String,
         bucket: String,
         mut prefix: String,
+        local_dir: Option<PathBuf>,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -180,6 +206,7 @@ impl S3FsCore {
             prefix,
             runtime,
             virtual_host,
+            local_dir,
         }
     }
 
@@ -454,6 +481,59 @@ impl S3FsCore {
         }
     }
 
+    // Return the crc32c checksum of the object in s3. If the checksum is 0, it
+    // means the checksum not be enabled or not be supported.
+    pub async fn checksum_object(&self, key: &str, file_name: &str) -> Result<u32, dfs::Error> {
+        let mut retry_cnt = 0;
+        let is_on_aws = self.is_on_aws();
+        loop {
+            let mut req = self.new_request("HEAD", key);
+            if is_on_aws {
+                req.add_header("x-amz-checksum-mode", "ENABLED");
+            }
+            let result = self.dispatch(req, HeadObjectError::from_response).await;
+            if result.is_ok() {
+                if is_on_aws {
+                    let result = result.unwrap();
+                    let crc32c = result.headers.get("x-amz-checksum-crc32c");
+                    if let Some(crc32c) = crc32c {
+                        // Decode from base64
+                        let crc32c_vec =
+                            base64::decode(crc32c).map_err(|e| dfs::Error::S3(e.to_string()))?;
+                        // Convert bytes to u32 in big-endian
+                        assert_eq!(crc32c_vec.len(), 4);
+                        let checksum = u32::from_be_bytes([
+                            crc32c_vec[0],
+                            crc32c_vec[1],
+                            crc32c_vec[2],
+                            crc32c_vec[3],
+                        ]);
+                        return Ok(checksum);
+                    }
+                }
+                return Ok(0);
+            }
+            let err = result.unwrap_err();
+            if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
+                warn!("file {} not exist, err msg {}", file_name, err_msg);
+                return Err(dfs::Error::S3(format!("file {} not exist,", file_name)));
+            }
+            if self.is_err_not_found(&err) {
+                warn!("file {} not exist, err {}", file_name, err.to_string());
+                return Err(dfs::Error::S3(format!("file {} not exist,", file_name)));
+            }
+            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, file_name).await
+            {
+                KVENGINE_DFS_RETRY_COUNTER_VEC
+                    .with_label_values(&["head"])
+                    .inc();
+                warn!("retry head file {}, error {:?}", file_name, &err);
+                continue;
+            }
+            return Err(dfs::Error::S3(err.to_string()));
+        }
+    }
+
     fn new_request(&self, method: &str, key: &str) -> SignedRequest {
         let path = if self.virtual_host {
             format!("/{}", key)
@@ -578,7 +658,7 @@ impl S3FsCore {
         data: Bytes,
         file_name: String,
     ) -> crate::dfs::Result<()> {
-        self.put_object_with_options(key, data, file_name, None, None)
+        self.put_object_with_options(key, data, file_name, None, None, None)
             .await
     }
 
@@ -589,6 +669,7 @@ impl S3FsCore {
         file_name: String,
         tagging: Option<&Tagging>,
         storage_class: Option<&str>,
+        checksum: Option<u32>, // checksum saved in big-endian order
     ) -> crate::dfs::Result<()> {
         let mut retry_cnt = 0;
         let start_time = Instant::now();
@@ -606,6 +687,18 @@ impl S3FsCore {
                     debug!(
                         "{} ignore storage_class {} which is not supported by {}",
                         key, storage_class, self.hostname
+                    );
+                }
+            }
+            if let Some(checksum) = checksum {
+                if self.is_on_aws() {
+                    // `x-amz-checksum-crc32c` value is base64 encoded in big-endian order.
+                    let checksum = base64::encode(checksum.to_be_bytes());
+                    req.add_header("x-amz-checksum-crc32c", &checksum);
+                } else {
+                    debug!(
+                        "{} ignore x-amz-checksum-crc32c which is not supported by {}",
+                        key, self.hostname
                     );
                 }
             }
@@ -800,6 +893,7 @@ impl ObjectStorage for S3Fs {
                     key.clone(),
                     None,
                     Some(STORAGE_CLASS_INTELLIGENT_TIERING),
+                    None,
                 )
                 .await
                 .map_err(|err| format!("put {} failed {:?}", &key, err))
@@ -879,12 +973,17 @@ impl Dfs for S3Fs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> crate::dfs::Result<()> {
+        // Calculate checksum for the file. This can be used to ensure the data
+        // integrity when saving to dfs (s3 only) and verify the data integrity when
+        // getting objects from dfs.
+        let checksum = crc32c::crc32c(&data);
         self.put_object_with_options(
             self.file_key(file_id),
             data,
             file_id.to_string(),
             None,
             Some(STORAGE_CLASS_INTELLIGENT_TIERING),
+            Some(checksum),
         )
         .await
     }
@@ -926,6 +1025,11 @@ impl Dfs for S3Fs {
             .await
     }
 
+    async fn checksum(&self, file_id: u64) -> crate::dfs::Result<u32> {
+        let file_key = self.file_key(file_id);
+        self.checksum_object(&file_key, &file_key).await
+    }
+
     async fn read_txn_chunk(&self, id: u64) -> dfs::Result<Bytes> {
         self.get_object(
             self.txn_chunk_key(id),
@@ -961,6 +1065,10 @@ impl Dfs for S3Fs {
 
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
+    }
+
+    fn get_local_dir(&self) -> Option<&PathBuf> {
+        self.local_dir.as_ref()
     }
 }
 

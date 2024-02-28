@@ -210,13 +210,15 @@ impl TikvServer {
         } else if dfs_conf.s3_endpoint == "memory" {
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3Fs::new(
+            let local_dir = PathBuf::from(&config.storage.data_dir).join(Path::new("db"));
+            Arc::new(kvengine::dfs::S3Fs::new_with_local_dir(
                 dfs_conf.prefix.clone(),
                 dfs_conf.s3_endpoint.clone(),
                 dfs_conf.s3_key_id.clone(),
                 dfs_conf.s3_secret_key.clone(),
                 dfs_conf.s3_region.clone(),
                 dfs_conf.s3_bucket.clone(),
+                Some(local_dir),
             ))
         };
 
