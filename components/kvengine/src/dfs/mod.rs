@@ -50,11 +50,6 @@ pub trait Dfs: Sync + Send {
     /// Remove the file from DFS permanently.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> Result<()>;
 
-    /// checksum returns the checksum of the file.
-    async fn checksum(&self, _file_id: u64) -> Result<u32> {
-        return Ok(0);
-    }
-
     /// read_txn_chunk the txn chunk to memory.
     async fn read_txn_chunk(&self, id: u64) -> Result<Bytes>;
 
@@ -66,11 +61,6 @@ pub trait Dfs: Sync + Send {
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
-
-    /// get_local_dir gets the local directory for the DFS.
-    fn get_local_dir(&self) -> Option<&PathBuf> {
-        None
-    }
 
     /// set read/write delay for test.
     fn set_delay(&self, _delay: Duration) {}
