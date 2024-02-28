@@ -538,7 +538,7 @@ impl SnapAccessCore {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
             for txn_file in &self.data.lock_txn_files {
-                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);
                 let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
                 iters.push(Box::new(skip_op_iter))
             }
