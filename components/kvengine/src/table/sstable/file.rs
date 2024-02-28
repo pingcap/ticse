@@ -92,6 +92,10 @@ impl File for LocalFile {
         self.size
     }
 
+    fn path(&self) -> Option<PathBuf> {
+        Some(self.path.clone())
+    }
+
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
