@@ -218,7 +218,7 @@ impl TikvServer {
                 dfs_conf.s3_secret_key.clone(),
                 dfs_conf.s3_region.clone(),
                 dfs_conf.s3_bucket.clone(),
-                Some(local_dir),
+                local_dir,
             ))
         };
 
