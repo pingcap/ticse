@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 
+set -euo pipefail
+
+# Run from the Makefile environment
+SELF=$(realpath -s "$0")
+MAKEFILE_RUN=${MAKEFILE_RUN:-""}
+if [[ -z $MAKEFILE_RUN ]]; then
+	COMMAND="$SELF $*" exec make -f "$(dirname "$0")/../Makefile" run
+fi
+
+cargo test -p tests --test random --no-run
+
 KEEP_TMP_ON_ERROR=0
 
 while [ $# -gt 0 ]; do
@@ -21,8 +32,8 @@ mkdir -p random_logs
 
 for i in {1..1000}
 do
-    pkill -9 pd-server &>/dev/null || true
-    pkill -9 tidb-server &>/dev/null || true
+    pkill -9 pd-server >/dev/null 2>&1 || true
+    pkill -9 tidb-server >/dev/null 2>&1 || true
 
     TMPDIR=$(pwd)"/random_tmp/$i"
     export TMPDIR
