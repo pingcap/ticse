@@ -121,7 +121,7 @@ impl Engine {
                 }
             }
             // Shards with txn files are not allowed to split.
-            assert!(old_data.lock_txn_files.is_empty());
+            debug_assert!(old_data.lock_txn_files.is_empty());
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,

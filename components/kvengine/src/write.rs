@@ -8,11 +8,7 @@ use protobuf::Message;
 use slog_global::info;
 
 use crate::{
-    table::{
-        self, memtable,
-        txn_file::{TxnCtx, TxnFile, TxnFileId},
-        InnerKey,
-    },
+    table::{self, memtable, InnerKey, TxnCtx, TxnFile, TxnFileId},
     *,
 };
 
@@ -275,22 +271,29 @@ impl Engine {
             let txn_chunk = self.txn_chunk_mgr.get(chunk_id).unwrap();
             chunks.push(txn_chunk);
         }
+        // txn_ctx_version is the data version
+        let txn_ctx_version = if !txn_file_ref.user_meta.is_empty() {
+            let um = UserMeta::from_slice(&txn_file_ref.user_meta);
+            um.commit_ts
+        } else {
+            txn_file_ref.version
+        };
         let txn_ctx = TxnCtx::new(
             txn_file_ref.user_meta.clone().into(),
             txn_file_ref.lock_val_prefix.clone().into(),
-            txn_file_ref.version,
+            txn_ctx_version,
         );
         let mut is_commit = false;
         let mut is_rollback = false;
         if !txn_file_ref.user_meta.is_empty() {
             let user_meta = UserMeta::from_slice(&txn_file_ref.user_meta);
-            is_commit = user_meta.commit_ts > user_meta.start_ts;
-            is_rollback = !is_commit;
+            is_rollback = user_meta.is_rollback();
+            is_commit = !is_rollback;
         }
         let txn_file_id = TxnFileId::new(shard.id, shard.ver, txn_file_ref.start_ts);
         let txn_file = TxnFile::new(txn_file_id, chunks, txn_ctx).unwrap();
 
-        Self::merge_txn_file_ref(shard, txn_file_ref);
+        Self::merge_txn_file_ref(shard, txn_file_ref, is_rollback);
 
         // lock txn files will be merged into ShardData.
         Self::merge_lock_txn_files(&mut lock_txn_files, &txn_file, is_commit || is_rollback);
@@ -316,7 +319,7 @@ impl Engine {
         is_commit
     }
 
-    fn merge_txn_file_ref(shard: &Shard, wb_ref: TxnFileRef) {
+    fn merge_txn_file_ref(shard: &Shard, wb_ref: TxnFileRef, is_rollback: bool) {
         let mut shard_txn_file_refs = TxnFileRefs::new();
         if let Some(shard_txn_file_refs_data) = shard.get_property(TXN_FILE_REF) {
             shard_txn_file_refs
@@ -328,10 +331,16 @@ impl Engine {
             .iter()
             .position(|x| x.start_ts == wb_ref.start_ts)
         {
-            shard_refs[idx] = wb_ref;
+            if is_rollback {
+                shard_refs.remove(idx);
+            } else {
+                shard_refs[idx] = wb_ref;
+            }
         } else {
+            debug_assert!(wb_ref.get_user_meta().is_empty());
             shard_refs.push(wb_ref);
         }
+        shard_txn_file_refs.set_txn_file_refs(shard_refs.into());
         shard
             .properties
             .set(TXN_FILE_REF, &shard_txn_file_refs.write_to_bytes().unwrap());
@@ -352,6 +361,7 @@ impl Engine {
                 shard_lock_txn_files[idx] = txn_file.clone()
             }
         } else {
+            debug_assert!(!is_commit_or_rollback);
             shard_lock_txn_files.push(txn_file.clone());
         }
     }
@@ -367,16 +377,10 @@ impl Engine {
         if let Some(txn_file_refs_bin) = wb.get_property(TXN_FILE_REF) {
             let mut txn_file_refs = TxnFileRefs::new();
             txn_file_refs.merge_from_bytes(txn_file_refs_bin).unwrap();
-            let mut modified = false;
             for txn_file_ref in txn_file_refs.mut_txn_file_refs().iter_mut() {
-                if txn_file_ref.version == 0 {
-                    txn_file_ref.version = version;
-                    modified = true;
-                }
+                txn_file_ref.version = version;
             }
-            if modified {
-                wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
-            }
+            wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
         }
     }
 

@@ -19,8 +19,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         memtable::CfTable,
         sstable::{BlockCacheKey, L0Table, LocalFile, SsTable},
-        txn_file::TxnFile,
-        InnerKey, TableExt,
+        InnerKey, TableExt, TxnFile,
     },
     *,
 };
@@ -256,7 +255,6 @@ impl EngineCore {
                     cs.sequence,
                 );
             }
-
             let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + l0s.len());
             new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
@@ -272,6 +270,7 @@ impl EngineCore {
                 old_data.limiter.clone(),
             );
             shard.set_data(new_data);
+            shard.clear_finished_txn_file_refs(flush.version);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
         } else {
             // If there is no L0Create, it means the mem-table is empty during flush.
@@ -300,11 +299,15 @@ impl EngineCore {
 
         let (l0s, blob_tbl_map, scfs, lock_txn_files) =
             create_snapshot_tables(initial_flush, cs, self.opts.for_restore);
+        let mut max_flushed_mem_tbl_version = 0;
         mem_tbls.retain(|x| {
             let version = x.get_version();
             let flushed =
                 version > 0 && version <= initial_flush.base_version + initial_flush.data_sequence;
             if flushed {
+                if max_flushed_mem_tbl_version < version {
+                    max_flushed_mem_tbl_version = version;
+                }
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(x.clone()));
             }
             !flushed
@@ -320,6 +323,7 @@ impl EngineCore {
             data.limiter.clone(),
         );
         shard.set_data(new_data);
+        shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
 
         if initial_flush.has_properties() {
             let props = initial_flush.get_properties();

@@ -142,12 +142,11 @@ impl Engine {
         if let Some(props) = m.get_properties() {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
-            for (key, val) in props.keys.into_iter().zip(props.values.into_iter()) {
-                if key == TXN_FILE_REF {
-                    let new_val = clear_finished_txn_files(val);
-                    filtered_props.mut_keys().push(key);
-                    filtered_props.mut_values().push(new_val);
-                } else if is_property_need_flush(&key) {
+            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
+                if is_property_need_flush(&key) {
+                    if key == TXN_FILE_REF {
+                        val = clear_finished_txn_files(val);
+                    }
                     filtered_props.mut_keys().push(key);
                     filtered_props.mut_values().push(val);
                 }

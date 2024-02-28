@@ -17,6 +17,8 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb as pb;
+use kvenginepb::TxnFileRefs;
+use protobuf::Message;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
@@ -30,8 +32,7 @@ use crate::{
         memtable::{self, CfTable},
         search,
         sstable::{L0Table, SsTable},
-        txn_file::TxnFile,
-        InnerKey, TableExt,
+        InnerKey, TableExt, TxnFile,
     },
     util::evenly_distribute,
     *,
@@ -116,7 +117,6 @@ pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
-
 pub const TXN_FILE_REF: &str = "_txn_file_ref";
 
 /// To indicate whether the property should be flush in mem-table flush process.
@@ -817,6 +817,19 @@ impl Shard {
         }
         self.get_estimated_size() == 0
     }
+
+    pub(crate) fn clear_finished_txn_file_refs(&self, version: u64) {
+        if let Some(val) = self.get_property(TXN_FILE_REF) {
+            let mut txn_file_refs = TxnFileRefs::new();
+            txn_file_refs.merge_from_bytes(&val).unwrap();
+            info!("before clear refs {:?}", txn_file_refs);
+            let mut refs = txn_file_refs.take_txn_file_refs().into_vec();
+            refs.retain(|r| r.get_version() > version || !r.get_lock_val_prefix().is_empty());
+            txn_file_refs.set_txn_file_refs(refs.into());
+            let new_val = txn_file_refs.write_to_bytes().unwrap();
+            self.set_property(TXN_FILE_REF, &new_val);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -862,11 +875,11 @@ impl ShardData {
             core: Arc::new(ShardDataCore {
                 range,
                 mem_tbls,
+                lock_txn_files,
                 l0_tbls,
                 blob_tbl_map,
                 cfs,
                 unloaded_tbls,
-                lock_txn_files,
                 limiter,
             }),
         }

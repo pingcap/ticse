@@ -22,9 +22,7 @@ use crate::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         memtable::{CfTable, Hint, WriteBatch},
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
-        table,
-        txn_file::{SkipOpTxnFileIterator, TxnFile, TxnFileIterator},
-        InnerKey, TableExt,
+        table, InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
     },
     *,
 };
@@ -489,7 +487,9 @@ impl SnapAccessCore {
             };
             path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
-                return v;
+                out_val_owner.resize(v.encoded_size(), 0);
+                v.encode(out_val_owner.as_mut_slice());
+                return table::Value::decode(out_val_owner.as_slice());
             }
         }
         let key_hash = farmhash::fingerprint64(inner_key.deref());
@@ -538,7 +538,7 @@ impl SnapAccessCore {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
             for txn_file in &self.data.lock_txn_files {
-                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);
                 let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
                 iters.push(Box::new(skip_op_iter))
             }
@@ -823,7 +823,9 @@ impl SnapAccessCore {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
             let v = tbl.get_newer(inner_key, version, out_val_owner);
             if v.is_valid() {
-                return v;
+                out_val_owner.resize(v.encoded_size(), 0);
+                v.encode(out_val_owner.as_mut_slice());
+                return table::Value::decode(out_val_owner.as_slice());
             }
         }
         for l0 in &self.data.l0_tbls {
@@ -902,29 +904,24 @@ impl SnapAccessCore {
         }
     }
 
-    fn is_txn_file_over_bound(
-        &self,
-        key: InnerKey<'_>,
-        txn_file: &TxnFile,
-        txn_file_in_bound: bool,
-    ) -> bool {
-        if txn_file_in_bound {
-            if key > txn_file.biggest() {
-                return true;
-            }
-        } else if key >= self.data.inner_end() {
-            return true;
+    fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'_> {
+        if txn_file.biggest() < self.data.inner_end() {
+            buf.extend_from_slice(txn_file.biggest().deref());
+            buf.push(0);
+            InnerKey::from_inner_buf(buf)
+        } else {
+            self.data.inner_end()
         }
-        false
     }
 
     pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
         let mut lock_iter = self.new_table_iterator(LOCK_CF, false, true);
         self.seek_txn_file(&mut lock_iter, txn_file);
-        let txn_file_in_bound = txn_file.biggest() < self.data.inner_end();
+        let mut upper_bound_buf = vec![];
+        let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
         while lock_iter.valid() {
-            if self.is_txn_file_over_bound(lock_iter.key(), txn_file, txn_file_in_bound) {
+            if lock_iter.key() >= upper_bound {
                 return None;
             }
             let lock_iter_val = lock_iter.value();
@@ -948,10 +945,11 @@ impl SnapAccessCore {
     pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
         let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
         self.seek_txn_file(&mut write_iter, txn_file);
-        let txn_file_in_bound = txn_file.biggest() < self.data.inner_end();
+        let mut upper_bound_buf = vec![];
+        let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
         while write_iter.valid() {
-            if self.is_txn_file_over_bound(write_iter.key(), txn_file, txn_file_in_bound) {
+            if write_iter.key() >= upper_bound {
                 return None;
             }
             if txn_file
