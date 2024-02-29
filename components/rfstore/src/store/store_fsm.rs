@@ -1257,7 +1257,6 @@ impl<'a> StoreMsgHandler<'a> {
                 );
             }
         }
-        peer_fsm.peer.reset_buckets();
 
         let mut new_peers = vec![];
         for new_region in regions {
@@ -1811,7 +1810,6 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
             );
         }
-        peer_fsm.peer.reset_buckets();
         drop(peer_fsm);
         if let Some(source_peer) = self.ctx.try_get_peer(source.get_id()) {
             let mut applier = source_peer.applier.lock().unwrap();
