@@ -445,7 +445,7 @@ fn get_backup_config(
 }
 
 fn check_backup_meta_consistency(backup_meta: &ClusterBackupMeta, stores: &[Store]) -> Result<()> {
-    if stores.len() != backup_meta.stores.len() {
+    if stores.len() != backup_meta.stores.len() + backup_meta.tolerated_err as usize {
         return Err(Error::TopoChanged(format!(
             "Stores' count changed during backup, cur: {}, backed up: {}",
             stores.len(),
@@ -462,7 +462,7 @@ fn check_backup_meta_consistency(backup_meta: &ClusterBackupMeta, stores: &[Stor
         })
         .map(|s| s.id)
         .collect();
-    if remain_stores.is_empty() {
+    if remain_stores.len() == backup_meta.tolerated_err as usize {
         Ok(())
     } else {
         Err(Error::TopoChanged(format!(
@@ -734,6 +734,16 @@ mod tests {
             });
         }
         check_backup_meta_consistency(&meta, &stores).unwrap();
+
+        stores.push(Store {
+            id: 10,
+            ..Default::default()
+        });
+        check_backup_meta_consistency(&meta, &stores).unwrap_err();
+        meta.set_tolerated_err(1);
+        check_backup_meta_consistency(&meta, &stores).unwrap();
+        stores.first_mut().unwrap().id = 11;
+        check_backup_meta_consistency(&meta, &stores).unwrap_err();
     }
 
     #[test]
