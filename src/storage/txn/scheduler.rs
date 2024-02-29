@@ -549,10 +549,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .get(priority_tag)
             .inc();
 
-        let engine = self.inner.engine.as_ref().unwrap().clone();
-        let (cmd, load_chunks) = TxnFileCommand::try_from(cmd, &engine);
+        let (cmd, load_chunks) = if let Some(engine) = self.inner.engine.as_ref() {
+            TxnFileCommand::try_from(cmd, engine)
+        } else {
+            (cmd, vec![])
+        };
         if !load_chunks.is_empty() {
             let cloned_sched = self.clone();
+            let engine = self.inner.engine.as_ref().unwrap().clone();
             std::thread::spawn(move || {
                 let manager = engine.get_txn_chunk_manager();
                 for chunk_id in load_chunks {
