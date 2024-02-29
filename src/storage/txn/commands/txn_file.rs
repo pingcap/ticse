@@ -18,7 +18,8 @@ use crate::storage::{
     mvcc::{CloudReader, ErrorInner, TxnCommitRecord},
     txn::{
         commands::{
-            CommandExt, Prewrite, ReleasedLocks, ResolveLock, ResolveLockReadPhase, ResponsePolicy,
+            CheckTxnStatus, CommandExt, Commit, Prewrite, ReleasedLocks, ResolveLock,
+            ResolveLockLite, ResolveLockReadPhase, ResponsePolicy, Rollback, TxnHeartBeat,
             WriteCommand, WriteContext, WriteResult,
         },
         Command, Lock,
@@ -77,6 +78,86 @@ impl TxnFileCommand {
         txn_file_ref
     }
 
+    fn build_commit_txn_file_ref(req: &Commit, engine: &kvengine::Engine) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        let user_meta = UserMeta::new(req.lock_ts.into_inner(), req.commit_ts.into_inner());
+        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
+        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
+        txn_file_ref.set_start_ts(user_meta.start_ts);
+        let chunk_ids = Self::get_region_txn_file_chunks(engine, req.get_ctx(), user_meta.start_ts);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    fn build_rollback_txn_file_ref(req: &Rollback, engine: &kvengine::Engine) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        let user_meta = UserMeta::new(req.start_ts.into_inner(), 0);
+        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
+        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
+        txn_file_ref.set_start_ts(user_meta.start_ts);
+        let chunk_ids = Self::get_region_txn_file_chunks(engine, req.get_ctx(), user_meta.start_ts);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    fn build_txn_heartbeat_txn_file_ref(
+        req: &TxnHeartBeat,
+        engine: &kvengine::Engine,
+    ) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
+        txn_file_ref.set_start_ts(req.start_ts.into_inner());
+        // lock_prefix will be set on process_write.
+        let chunk_ids =
+            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.start_ts.into_inner());
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    fn build_check_txn_status_txn_file_ref(
+        req: &CheckTxnStatus,
+        engine: &kvengine::Engine,
+    ) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
+        txn_file_ref.set_start_ts(req.ts().into_inner());
+        // lock_prefix will be set on process_write.
+        let chunk_ids =
+            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.ts().into_inner());
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    fn build_resolve_lock_lite_txn_file_ref(
+        req: &ResolveLockLite,
+        engine: &kvengine::Engine,
+    ) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
+        txn_file_ref.set_start_ts(req.ts().into_inner());
+        let user_meta = UserMeta::new(req.start_ts.into_inner(), req.commit_ts.into_inner());
+        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
+        let chunk_ids =
+            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.ts().into_inner());
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    fn build_resolve_lock_txn_file_ref(req: &ResolveLock, engine: &kvengine::Engine) -> TxnFileRef {
+        // If there are multiple txn file transactions to resolve, we resolve them one
+        // by one until txn_file_status map is empty.
+        let (txn_id, commit_ts) = req.txn_file_status.iter().next().unwrap();
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
+        txn_file_ref.set_start_ts(req.ts().into_inner());
+        let user_meta = UserMeta::new(txn_id.into_inner(), commit_ts.into_inner());
+        txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
+        let chunk_ids =
+            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.ts().into_inner());
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
     fn try_build_txn_file_ref(cmd: &Command, engine: &kvengine::Engine) -> Option<TxnFileRef> {
         match cmd {
             Command::Prewrite(req) => {
@@ -87,96 +168,32 @@ impl TxnFileCommand {
             }
             Command::Commit(req) => {
                 if req.is_txn_file {
-                    let mut txn_file_ref = TxnFileRef::new();
-                    let user_meta =
-                        UserMeta::new(req.lock_ts.into_inner(), req.commit_ts.into_inner());
-                    txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-                    txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-                    txn_file_ref.set_start_ts(user_meta.start_ts);
-                    txn_file_ref.set_version(user_meta.commit_ts);
-                    let chunk_ids =
-                        Self::get_region_txn_file_chunks(engine, req.get_ctx(), user_meta.start_ts);
-                    txn_file_ref.set_chunk_ids(chunk_ids);
-                    return Some(txn_file_ref);
+                    return Some(Self::build_commit_txn_file_ref(req, engine));
                 }
             }
             Command::Rollback(req) => {
                 if req.is_txn_file {
-                    let mut txn_file_ref = TxnFileRef::new();
-                    let user_meta = UserMeta::new(req.start_ts.into_inner(), 0);
-                    txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-                    txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-                    txn_file_ref.set_start_ts(user_meta.start_ts);
-                    let chunk_ids =
-                        Self::get_region_txn_file_chunks(engine, req.get_ctx(), user_meta.start_ts);
-                    txn_file_ref.set_chunk_ids(chunk_ids);
-                    return Some(txn_file_ref);
+                    return Some(Self::build_rollback_txn_file_ref(req, engine));
                 }
             }
             Command::TxnHeartBeat(req) => {
                 if req.is_txn_file {
-                    let mut txn_file_ref = TxnFileRef::new();
-                    txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-                    txn_file_ref.set_start_ts(req.start_ts.into_inner());
-                    // lock_prefix will be set on process_write.
-                    let chunk_ids = Self::get_region_txn_file_chunks(
-                        engine,
-                        req.get_ctx(),
-                        req.start_ts.into_inner(),
-                    );
-                    txn_file_ref.set_chunk_ids(chunk_ids);
-                    return Some(txn_file_ref);
+                    return Some(Self::build_txn_heartbeat_txn_file_ref(req, engine));
                 }
             }
             Command::CheckTxnStatus(req) => {
                 if req.is_txn_file {
-                    let mut txn_file_ref = TxnFileRef::new();
-                    txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-                    txn_file_ref.set_start_ts(req.ts().into_inner());
-                    // lock_prefix will be set on process_write.
-                    let chunk_ids = Self::get_region_txn_file_chunks(
-                        engine,
-                        req.get_ctx(),
-                        req.ts().into_inner(),
-                    );
-                    txn_file_ref.set_chunk_ids(chunk_ids);
-                    return Some(txn_file_ref);
+                    return Some(Self::build_check_txn_status_txn_file_ref(req, engine));
                 }
             }
             Command::ResolveLockLite(req) => {
                 if req.is_txn_file {
-                    let mut txn_file_ref = TxnFileRef::new();
-                    txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-                    txn_file_ref.set_start_ts(req.ts().into_inner());
-                    let user_meta =
-                        UserMeta::new(req.start_ts.into_inner(), req.commit_ts.into_inner());
-                    txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-                    let chunk_ids = Self::get_region_txn_file_chunks(
-                        engine,
-                        req.get_ctx(),
-                        req.ts().into_inner(),
-                    );
-                    txn_file_ref.set_chunk_ids(chunk_ids);
-                    return Some(txn_file_ref);
+                    return Some(Self::build_resolve_lock_lite_txn_file_ref(req, engine));
                 }
             }
             Command::ResolveLock(req) => {
                 if !req.txn_file_status.is_empty() {
-                    // If there are multiple txn file transactions to resolve, we resolve them one
-                    // by one until txn_file_status map is empty.
-                    let (txn_id, commit_ts) = req.txn_file_status.iter().next().unwrap();
-                    let mut txn_file_ref = TxnFileRef::new();
-                    txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
-                    txn_file_ref.set_start_ts(req.ts().into_inner());
-                    let user_meta = UserMeta::new(txn_id.into_inner(), commit_ts.into_inner());
-                    txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-                    let chunk_ids = Self::get_region_txn_file_chunks(
-                        engine,
-                        req.get_ctx(),
-                        req.ts().into_inner(),
-                    );
-                    txn_file_ref.set_chunk_ids(chunk_ids);
-                    return Some(txn_file_ref);
+                    return Some(Self::build_resolve_lock_txn_file_ref(req, engine));
                 }
             }
             Command::AcquirePessimisticLock(_) => {}
@@ -200,8 +217,8 @@ impl TxnFileCommand {
 
     pub(crate) fn try_from(cmd: Command, engine: &kvengine::Engine) -> (Command, Vec<u64>) {
         if let Some(txn_file_ref) = Self::try_build_txn_file_ref(&cmd, engine) {
-            let txn_file_manager = engine.get_txn_chunk_manager();
-            if !txn_file_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+            let txn_chunk_manager = engine.get_txn_chunk_manager();
+            if !txn_chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
                 return (cmd, txn_file_ref.get_chunk_ids().to_vec());
             }
             let mut txn_chunks = vec![];
@@ -210,8 +227,8 @@ impl TxnFileCommand {
             let lock_val_prefix = Bytes::copy_from_slice(&txn_file_ref.lock_val_prefix);
             let txn_ctx = TxnCtx::new(user_meta, lock_val_prefix, 0);
             for &chunk_id in &txn_file_ref.chunk_ids {
-                txn_file_manager.prepare(chunk_id).unwrap();
-                let txn_chunk = txn_file_manager.get(chunk_id).unwrap();
+                txn_chunk_manager.prepare(chunk_id).unwrap();
+                let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
                 txn_chunks.push(txn_chunk);
             }
             let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
@@ -253,14 +270,15 @@ impl TxnFileCommand {
 
     fn check_constraint(&self, snap_access: &SnapAccess) -> crate::storage::mvcc::Result<()> {
         let mut txn_file_iter = TxnFileIterator::new(self.txn_file.clone(), false);
-        let (mut start_key, prefix_len) = if snap_access.get_keyspace_id() > 0 {
-            let prefix = ApiV2::get_keyspace_prefix(snap_access.get_start_key()).unwrap();
-            (prefix.to_vec(), prefix.len())
+        let prefix = if snap_access.get_keyspace_id() > 0 {
+            ApiV2::get_keyspace_prefix(snap_access.get_start_key()).unwrap()
         } else {
-            (vec![], 0)
+            &[]
         };
-        let mut end_key = start_key.clone();
+        let prefix_len = prefix.len();
+        let mut start_key = prefix.to_vec();
         start_key.extend_from_slice(self.txn_file.smallest().deref());
+        let mut end_key = prefix.to_vec();
         end_key.extend_from_slice(self.txn_file.biggest().deref());
         end_key.push(0);
         let mut snap_iter =
@@ -305,32 +323,34 @@ impl TxnFileCommand {
             }
             // already locked, do not modify.
         } else {
-            if self.check_txn_commit_record(snap_access)?.is_some() {
+            if let Some(commit_ts) = self.check_txn_commit_record(snap_access)? {
                 // already committed
-                return Ok(ProcessResult::PrewriteResult {
-                    result: types::PrewriteResult {
-                        locks: vec![],
-                        min_commit_ts: Default::default(),
-                        one_pc_commit_ts: Default::default(),
-                    },
-                });
+                let lock = self.lock_prefix.as_ref().unwrap();
+                let start_ts = lock.ts;
+                let key = lock.primary.clone();
+                return Err(ErrorInner::Committed {
+                    start_ts,
+                    commit_ts,
+                    key,
+                }
+                .into());
+            }
+            if let Some((key, conflict_um)) = self.get_conflict_write(snap_access) {
+                let lock_prefix = self.lock_prefix.as_ref().unwrap();
+                return Err(ErrorInner::WriteConflict {
+                    start_ts: self.ts(),
+                    conflict_start_ts: conflict_um.start_ts.into(),
+                    conflict_commit_ts: conflict_um.commit_ts.into(),
+                    key,
+                    primary: lock_prefix.primary.clone(),
+                    reason: Default::default(),
+                }
+                .into());
+            }
+            if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
+                self.check_constraint(snap_access)?;
             }
             self.modified = true;
-        }
-        if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
-            self.check_constraint(snap_access)?;
-        }
-        if let Some((key, conflict_um)) = self.get_conflict_write(snap_access) {
-            let lock_prefix = self.lock_prefix.as_ref().unwrap();
-            return Err(ErrorInner::WriteConflict {
-                start_ts: self.ts(),
-                conflict_start_ts: conflict_um.start_ts.into(),
-                conflict_commit_ts: conflict_um.commit_ts.into(),
-                key,
-                primary: lock_prefix.primary.clone(),
-                reason: Default::default(),
-            }
-            .into());
         }
         Ok(ProcessResult::PrewriteResult {
             result: types::PrewriteResult {

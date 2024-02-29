@@ -246,7 +246,11 @@ impl WriteData {
             total += m.size();
         }
         if let Some(txn_file_ref) = &self.txn_file {
-            total += txn_file_ref.chunk_ids.len() * 64 * 1024 * 1024
+            // The size is used by flow controller, we don't want txn file to be limited in
+            // the same way as normal writes, so we use a small value for each
+            // chunk.
+            // TODO: need to add a limiter in txn chunk manager.
+            total += txn_file_ref.chunk_ids.len() * 4096
         }
         total
     }
