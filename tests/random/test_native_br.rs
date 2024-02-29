@@ -8,6 +8,7 @@ use std::{
 
 use kvengine::dfs::S3Fs;
 use native_br::{
+    backup::BackupConfig,
     backup_worker,
     error::Error,
     restore::{get_cluster_backup_meta, get_cluster_backup_meta_async, RestoreConfig},
@@ -24,7 +25,7 @@ use test_pd_client::TestPdClient;
 use tikv_util::{info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
-use crate::{create_new_keyspace, BACKUP_COUNTER, RESTORE_COUNTER};
+use crate::{create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, RESTORE_COUNTER};
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -62,6 +63,7 @@ pub(crate) fn do_restore_keyspace(
 pub(crate) fn spawn_backup(
     client: ClusterClient,
     keyspace_manager: KeyspaceManager,
+    config: BackupConfig,
     backup_worker: Arc<backup_worker::BackupWorker>,
     s3fs: &S3Fs,
     interval: Duration,
@@ -94,7 +96,7 @@ pub(crate) fn spawn_backup(
             // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
             let shared_guard = guard.downgrade();
 
-            let do_lightweight_backup = keyspace_id % 2 == 0;
+            let do_lightweight_backup = keyspace_id % 4 > 0; // 3/4 will do lightweight backup.
 
             if do_lightweight_backup {
                 info!("spawn lightweight backup");
@@ -103,7 +105,7 @@ pub(crate) fn spawn_backup(
             }
             let backup_file = match backup_worker.instant_backup(do_lightweight_backup).await {
                 Ok(backup_file) => backup_file,
-                Err(err) if is_backup_error_retryable(&err) => {
+                Err(err) if is_backup_error_retryable(&err, config.tolerate_err) => {
                     warn!("backup failed, retry: {:?}", err);
                     continue;
                 }
@@ -123,6 +125,9 @@ pub(crate) fn spawn_backup(
                 keyspace_id, do_lightweight_backup, backup_file, backup_meta,
             );
 
+            if backup_meta.tolerated_err > 0 {
+                BACKUP_TOLERATED_ERR_COUNTER.fetch_add(1, Ordering::SeqCst);
+            }
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
 
             let backup_elapsed = last_backup_time.saturating_elapsed();
@@ -137,10 +142,11 @@ pub(crate) fn spawn_backup(
     })
 }
 
-fn is_backup_error_retryable(err: &Error) -> bool {
+fn is_backup_error_retryable(err: &Error, tolerate_err: usize) -> bool {
     match err {
-        Error::TopoChanged(_) | Error::MetaNotFound(_) | Error::HttpError(_) => true,
-        Error::SharedError(err) => is_backup_error_retryable(err.inner()),
+        Error::MetaNotFound(_) => true,
+        Error::HttpError(_) => tolerate_err == 0,
+        Error::SharedError(err) => is_backup_error_retryable(err.inner(), tolerate_err),
         _ => false,
     }
 }
