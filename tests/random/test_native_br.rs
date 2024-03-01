@@ -27,6 +27,9 @@ use tokio::runtime::Runtime;
 
 use crate::{create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, RESTORE_COUNTER};
 
+const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
+const FETCH_WAL_TIMEOUT_TOLERATE_ERR: Duration = Duration::from_secs(5); // Small duration to cover error tolerance more easily.
+
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
@@ -124,6 +127,7 @@ pub(crate) fn spawn_backup(
                 "instant backup success, keyspace {}, lightweight {}, file {:?}, backup_meta {:?}",
                 keyspace_id, do_lightweight_backup, backup_file, backup_meta,
             );
+            assert!(backup_meta.tolerated_err <= config.tolerate_err as u32, "backup_meta: {:?}", backup_meta);
 
             if backup_meta.tolerated_err > 0 {
                 BACKUP_TOLERATED_ERR_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -144,7 +148,7 @@ pub(crate) fn spawn_backup(
 
 fn is_backup_error_retryable(err: &Error, tolerate_err: usize) -> bool {
     match err {
-        Error::MetaNotFound(_) => true,
+        Error::MetaNotFound(_) | Error::IncrementalBackupToleratedError(_) => true,
         Error::HttpError(_) => tolerate_err == 0,
         Error::SharedError(err) => is_backup_error_retryable(err.inner(), tolerate_err),
         _ => false,
@@ -172,7 +176,7 @@ pub(crate) fn check_br() {
 pub(crate) fn spawn_restore_keyspace(
     pd_client: Arc<TestPdClient>,
     mut client: ClusterKeyspaceClient,
-    config: RestoreConfig,
+    restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     s3fs: &S3Fs,
     timeout: Duration,
@@ -212,7 +216,15 @@ pub(crate) fn spawn_restore_keyspace(
                 source_keyspace
             };
             let backup_name = backup.backup_name().to_string();
+            let backup_meta = get_cluster_backup_meta(&s3fs, backup_name.clone());
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
+
+            let mut config = restore_config.clone();
+            config.timeout_fetch_wal = if backup_meta.tolerated_err > 0 {
+                FETCH_WAL_TIMEOUT_TOLERATE_ERR
+            } else {
+                FETCH_WAL_TIMEOUT
+            };
 
             // TODO: test without blocking write workloads.
             {
@@ -237,7 +249,7 @@ pub(crate) fn spawn_restore_keyspace(
                 match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
-                    config.clone(),
+                    config,
                     source_keyspace,
                     target_keyspace,
                     &backup_name,
@@ -273,7 +285,6 @@ pub(crate) fn spawn_restore_keyspace(
                     10,
                 );
                 if verify_res.is_err() {
-                    let backup_meta = get_cluster_backup_meta(&s3fs, backup_name);
                     info!("{} backup_meta: {:?}", tag, backup_meta);
                     panic!(
                         "{} verify_keyspace_with_ref_store (after restore): {:?}",

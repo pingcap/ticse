@@ -74,6 +74,12 @@ pub enum Error {
     BackupError(String),
     #[error("Wal chunk integrity error {0}")]
     WalChunkIntegrityError(String),
+    // IncrementalBackupToleratedError means that we are performing a incremental backup with a
+    // last backup having tolerated error of one store, but we meet the error of another store.
+    #[error("Incremental backup tolerated error for store {0}")]
+    IncrementalBackupToleratedError(u64 /* store id */),
+    #[error("Fetch rfengine Wal chunk HTTP error {0}")]
+    RfengineHttpError(hyper::Error),
 }
 
 impl From<dfs::Error> for Error {
