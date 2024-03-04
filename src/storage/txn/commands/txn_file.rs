@@ -660,10 +660,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
     fn process_write(
         mut self,
         snapshot: S,
-        context: WriteContext<'_, L>,
+        _context: WriteContext<'_, L>,
     ) -> crate::storage::txn::Result<WriteResult> {
         let snap = snapshot.get_kvengine_snap().unwrap();
-        let modified = false;
         let cmd = mem::take(&mut self.inner_cmd).unwrap();
         let ctx = cmd.ctx().clone();
         let pr = match *cmd {
