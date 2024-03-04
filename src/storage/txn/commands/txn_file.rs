@@ -656,7 +656,6 @@ impl CommandExt for TxnFileCommand {
     }
 }
 
-#[allow(unused)]
 impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
     fn process_write(
         mut self,

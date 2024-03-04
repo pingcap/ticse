@@ -108,7 +108,7 @@ impl GcRunner {
         for e in entries {
             let entry = e?;
             let path = entry.path();
-            if path.is_dir() && path.ends_with("txn") {
+            if path.is_dir() && path.ends_with(".txn") {
                 self.remove_kv_garbage_txn_files(path, txn_chunk_ids)?;
                 continue;
             }
