@@ -20,10 +20,10 @@ use http::Request;
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs,
-    dfs::S3Fs,
+    dfs::{self, S3Fs},
+    limiter::StoreLimiter,
     table::{InnerKey, TableExt},
-    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -67,6 +67,8 @@ const REPLICAS: usize = 3; // Number of replicas for each region.
 const QUORUM_REPLICAS: usize = REPLICAS / 2 + 1; // Number of replicas to form a quorum.
 
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
+
+const WAL_CHUNK_INTEGRITY_CHECK_COUNT: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -248,6 +250,8 @@ pub fn restore_keyspace(
         "new_store_id_delta" => config.new_store_id_delta,
         "timeout_wait_flush" => ?config.timeout_wait_flush,
         "timeout_restore_snapshot" => ?config.timeout_restore_snapshot,
+        "timeout_fetch_wal" => ?config.timeout_fetch_wal,
+        "tolerate_err" => ?config.tolerate_err,
         "max_retry" => config.max_retry);
     debug!(
         "Keyspace {} get cluster backup meta: {:?}",
@@ -264,7 +268,7 @@ pub fn restore_keyspace(
         working_path,
         pd_client.clone(),
         s3fs.clone(),
-        config.security.clone(),
+        config.clone(),
         keyspace_id,
         target_keyspace_id,
         truncate_ts,
@@ -620,10 +624,10 @@ pub struct BackupCluster {
     dfs: Arc<S3Fs>,
     security_conf: SecurityConfig,
     keyspace_id: u32,
+    target_keyspace_id: u32,
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
     truncate_ts: u64,
-    skip_kvengine: bool,
     archive_reader: Option<ArchiveReader>,
 
     // store_id -> rf_engine.
@@ -664,14 +668,19 @@ impl BackupCluster {
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<S3Fs>,
-        security_conf: SecurityConfig,
+        restore_conf: RestoreConfig,
         keyspace_id: u32,
         target_keyspace_id: u32,
         truncate_ts: u64,
-        skip_kvengine: bool,
+        archiving: bool,
         archive_reader: Option<ArchiveReader>,
     ) -> Result<BackupCluster> {
-        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (keyspace_start, keyspace_end) = if archiving {
+            (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
+        } else {
+            ApiV2::get_txn_keyspace_range(keyspace_id)
+        };
+        let security_conf = restore_conf.security.clone();
         let mut cluster = Self {
             tag: make_keyspace_tag(keyspace_id, target_keyspace_id),
             path,
@@ -679,10 +688,10 @@ impl BackupCluster {
             dfs,
             security_conf,
             keyspace_id,
+            target_keyspace_id,
             keyspace_start,
             keyspace_end,
             truncate_ts,
-            skip_kvengine,
             archive_reader,
             shards: Default::default(),
             raw_metas: Default::default(),
@@ -699,20 +708,43 @@ impl BackupCluster {
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
 
+        // If the cluster backup already has tolerate error, we can't tolerate more
+        // errors in restoration.
+        let mut tolerate_err = if cluster_meta.get_tolerated_err() > 0 {
+            0
+        } else {
+            restore_conf.tolerate_err
+        };
+        let fetch_wal_timeout = restore_conf.timeout_fetch_wal.0;
+
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
             let store_config = cluster.generate_store_config(store_id);
             store_configs.insert(store_id, store_config);
 
-            cluster.setup_raft_engine(
+            // We can tolerate one store failure for lightweight restoration during fetch
+            // latest wal chunk from store.
+            if let Err(err) = cluster.setup_raft_engine(
                 store_id,
                 cluster_meta,
                 store_configs.get(&store_id).unwrap(),
-            )?;
+                fetch_wal_timeout,
+            ) {
+                if tolerate_err == 0 {
+                    return Err(err);
+                }
+                warn!(
+                    "Keyspace {} setup raft engine for store {} failed, tolerate it: {:?}",
+                    cluster.tag(),
+                    store_id,
+                    err
+                );
+                tolerate_err -= 1;
+            }
         }
         cluster.load_shards()?;
 
-        if cluster.skip_kvengine {
+        if archiving {
             return Ok(cluster);
         }
         cluster.check_all_shard_files()?;
@@ -733,6 +765,7 @@ impl BackupCluster {
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
+        fetch_wal_timeout: Duration,
     ) -> Result<()> {
         let is_lightweight = cluster_backup.is_lightweight;
         let snap_epoch = if is_lightweight {
@@ -763,15 +796,43 @@ impl BackupCluster {
         if is_lightweight {
             // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
             // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
-            replay_wal_logs(
-                self.pd_client.clone(),
-                self.dfs.clone(),
-                store_id,
-                cluster_backup,
-                &rf_engine,
-                snap_epoch.unwrap(),
-                false,
-            )?;
+            let mut replay_wal_retry = 0;
+            loop {
+                match replay_wal_logs(
+                    self.pd_client.clone(),
+                    self.dfs.clone(),
+                    store_id,
+                    cluster_backup,
+                    &rf_engine,
+                    snap_epoch.unwrap(),
+                    false,
+                    fetch_wal_timeout,
+                ) {
+                    Ok(_) => {
+                        break;
+                    }
+                    Err(Error::WalChunkIntegrityError(msg)) => {
+                        // If the dfs_worker upload the wal chunk is slow, there may be some wal
+                        // chunks are not uploaded to s3 in previous epoch. So we need to retry
+                        // replay wal chunks when meet wal chunks integrity error.
+                        replay_wal_retry += 1;
+                        if replay_wal_retry > WAL_CHUNK_INTEGRITY_CHECK_COUNT {
+                            return Err(Error::WalChunkIntegrityError(msg));
+                        }
+                        warn!(
+                            "{} wal chunk integrity check failed, retry replay wal chunks, retry {} times.",
+                            self.tag(),
+                            replay_wal_retry
+                        );
+                        let sleep_secs = 2u64.pow(replay_wal_retry as u32);
+                        std::thread::sleep(Duration::from_secs(sleep_secs));
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e);
+                    }
+                }
+            }
         }
         self.raft_engines.insert(store_id, rf_engine);
         Ok(())
@@ -803,6 +864,8 @@ impl BackupCluster {
                 Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
             io_rate_limiter
                 .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+            // TODO: enable flow control to avoid OOM during recovery.
+            let store_limiter = Arc::new(StoreLimiter::dummy());
 
             let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::new());
             let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
@@ -810,6 +873,7 @@ impl BackupCluster {
                 conf,
                 self.dfs.clone(),
                 io_rate_limiter,
+                store_limiter,
                 &mut meta_iter,
                 recoverer.clone(),
                 true,
@@ -940,6 +1004,35 @@ impl BackupCluster {
         prefix_shards
     }
 
+    fn collect_full_shards(store_id: u64, rf: &RfEngine) -> Vec<BackupShard> {
+        let region_peers = rf.get_region_peer_map();
+        let mut prefix_shards = vec![];
+        for (region_id, peer_id) in region_peers {
+            if region_id == 0 {
+                continue;
+            }
+            let meta = match load_rf_engine_meta(rf, peer_id) {
+                Some(meta) => meta,
+                None => {
+                    warn!(
+                        "region {} peer {} has no rf_engine meta",
+                        region_id, peer_id
+                    );
+                    continue;
+                }
+            };
+            assert_eq!(region_id, meta.shard_id);
+
+            let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta);
+            prefix_shards.push(shard);
+        }
+        prefix_shards
+    }
+
+    pub fn is_full_range(&self) -> bool {
+        self.keyspace_start.is_empty() && self.keyspace_end.eq(GLOBAL_SHARD_END_KEY)
+    }
+
     fn create_backup_shard(
         rf: &RfEngine,
         store_id: u64,
@@ -980,15 +1073,19 @@ impl BackupCluster {
         loop {
             let all_shards =
                 HashMap::from_iter(self.raft_engines.iter().map(|(store_id, rf_engine)| {
-                    (
-                        *store_id,
-                        Self::collect_keyspace_shards(
+                    if self.is_full_range() {
+                        (*store_id, Self::collect_full_shards(*store_id, rf_engine))
+                    } else {
+                        (
                             *store_id,
-                            rf_engine,
-                            &self.keyspace_start,
-                            &self.keyspace_end,
-                        ),
-                    )
+                            Self::collect_keyspace_shards(
+                                *store_id,
+                                rf_engine,
+                                &self.keyspace_start,
+                                &self.keyspace_end,
+                            ),
+                        )
+                    }
                 }));
 
             // Check whether backup is empty (for this keyspace).
@@ -1351,6 +1448,10 @@ impl BackupCluster {
 
     fn verify_shards(&self) -> Result<()> {
         debug_assert!(!self.sorted_shards.is_empty());
+        if self.is_full_range() {
+            self.verify_full_shards();
+            return Ok(());
+        }
 
         let first_shard = self.get_sorted_shard(0);
         let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
@@ -1380,6 +1481,25 @@ impl BackupCluster {
         }
 
         Ok(())
+    }
+
+    fn verify_full_shards(&self) {
+        let first_shard = self.get_sorted_shard(0);
+        let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
+        if first_shard.start() != self.keyspace_start {
+            warn!("start key of first region not match: {:?}", first_shard);
+        }
+        if last_shard.end() != self.keyspace_end {
+            warn!("end key of last region not match: {:?}", last_shard);
+        }
+
+        for shards_id in self.sorted_shards.windows(2) {
+            let left = self.get_shard(shards_id[0]).unwrap();
+            let right = self.get_shard(shards_id[1]).unwrap();
+            if left.end() != right.start() {
+                warn!("region boundary not match: {:?}, {:?}", left, right);
+            }
+        }
     }
 
     fn get_sorted_shard(&self, sorted_idx: usize) -> &BackupShard {
@@ -1602,6 +1722,7 @@ impl BackupCluster {
             }
             let mut properties_helper =
                 kvengine::util::PropertiesHelper::new_from_shard_meta(&meta);
+            properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
                 for (&file_id, file_meta) in shard.meta.all_files() {
@@ -1638,7 +1759,7 @@ impl BackupCluster {
         let res_cs = kvengine
             .truncate_with_ts(&shard, self.truncate_ts.into())?
             .unwrap();
-        if res_cs.has_truncate_ts() {
+        if res_cs.has_truncate_ts() && !ShardMeta::is_empty_table_change(res_cs.get_truncate_ts()) {
             let shard = self.get_shard_mut(shard_id).unwrap();
             debug!(
                 "Keyspace {} before truncate ts: {:?}, table change: {:?}",
@@ -1728,6 +1849,10 @@ impl BackupCluster {
             .inner_key_off
     }
 
+    fn is_inplace_restore(&self) -> bool {
+        self.keyspace_id == self.target_keyspace_id
+    }
+
     pub fn reset_keyspace(
         &mut self,
         cluster_meta: &ClusterBackupMeta,
@@ -1737,14 +1862,13 @@ impl BackupCluster {
         let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         self.keyspace_id = keyspace_id;
+        self.target_keyspace_id = target_keyspace_id;
         self.keyspace_start = keyspace_start;
         self.keyspace_end = keyspace_end;
 
-        if !self.skip_kvengine {
-            let kv_engine = self.kv_engine.take().unwrap();
-            kv_engine.close();
-            drop(kv_engine);
-        }
+        let kv_engine = self.kv_engine.take().unwrap();
+        kv_engine.close();
+        drop(kv_engine);
 
         if let Some(sender) = self.meta_sender.take() {
             sender.send(StoreMsg::Stop).unwrap();
@@ -1766,9 +1890,6 @@ impl BackupCluster {
         }
         self.load_shards()?;
 
-        if self.skip_kvengine {
-            return Ok(());
-        }
         self.check_all_shard_files()?;
 
         let stores_ids: Vec<_> = self.get_all_stores_id().collect();

@@ -11,10 +11,15 @@ CPU="${CPU:-4}"
 MEMORY="${MEMORY:-5g}"
 
 TMP_PATH=""
+LOG_PATH=""
+PATH_SUFFIX=""
 TESTNAME="all"
 TIDB_VERSION="v7.1.0"
 REBUILD_IMAGE=1
-RUN_ARGS=""
+declare -a RUN_ARGS
+RUN_ARGS=()
+KEEP_TMP_ON_ERROR=0
+MEMORY_PROFILE=0
 
 HELP=0
 
@@ -25,6 +30,13 @@ while [[ $# -gt 0 ]]; do
 	--tmp-path)
 		TMP_PATH="$2"
 		shift
+		;;
+	--log-path)
+		LOG_PATH="$2"
+		shift
+		;;
+	--path-with-suffix)
+		PATH_SUFFIX=-$(date +%Y%m%d-%H%M%S)-$(git rev-parse --short HEAD)
 		;;
 	--test)
 		TESTNAME="$2"
@@ -38,7 +50,12 @@ while [[ $# -gt 0 ]]; do
 		REBUILD_IMAGE=0
 		;;
 	--keep-tmp-on-error)
-		RUN_ARGS+=" --keep-tmp-on-error"
+		KEEP_TMP_ON_ERROR=1
+		RUN_ARGS+=("--keep-tmp-on-error")
+		;;
+	--memory-profile)
+		MEMORY_PROFILE=1
+		RUN_ARGS+=("--memory-profile")
 		;;
 	--help)
 		HELP=1
@@ -57,38 +74,56 @@ if [ "$HELP" -eq 1 ]; then
 	echo "OPTIONS:"
 	echo "  --help                             Display this message"
 	echo "  --tmp-path     <temporary path>    Set the path for temporary data generated during testing"
+	echo "  --log-path     <log path>          Set the path for logs"
+	echo "  --path-with-suffix                 Add git commit and timestamp to the path as suffix"
 	echo "  --test         <all/with_tidb>     Set the name of test case to run"
 	echo "  --tidb-version <v6.6.0/v7.1.0/...> Set the version of TiDB for \"with_tidb\" test"
 	echo "  --no-rebuild-image                 Do NOT rebuild the testing Docker image"
 	echo "  --keep-tmp-on-error                Keep temporary data on error for debugging"
+	echo "  --memory-profile                   Enable memory profiling"
 	exit 0
 fi
 
-BUILD_IMAGE_ARGS=""
-if [ "$REBUILD_IMAGE" -eq 1 ]; then
-	BUILD_IMAGE_ARGS+=" --pull --no-cache"
+if [ "$MEMORY_PROFILE" -eq 1 ] && [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
+	echo "WARNING: --keep-tmp-on-error is not enabled. The profile dumps will be removed after each test."
 fi
 
 IMAGE="ubuntu:20.04"
 if [ "$TESTNAME" = "with_tidb" ]; then
-	# Build image without context.
-	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - < Dockerfile.tidb
+	BUILD_TIDB_IMAGE_ARGS=""
+	if [ "$REBUILD_IMAGE" -eq 1 ]; then
+		BUILD_TIDB_IMAGE_ARGS+=" --pull --no-cache"
+	fi
+	docker build $BUILD_TIDB_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - <Dockerfile.tidb
 	IMAGE="random-tidb"
+elif [ "$MEMORY_PROFILE" -eq 1 ]; then
+	# Parse profile dumps in an environment different with container for random test would fail to translate the addresses to symbols.
+	# So provide an image with tools.
+	docker build -t random-profile - <Dockerfile.profile
+	IMAGE="random-profile"
 fi
 
-for((i=0;i<"$CONCURRENCY";i++)); do
-  TMP_VOLUME=""
-  if [ -n "$TMP_PATH" ]; then
-    # Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
-    mkdir -p "$TMP_PATH/$i"
-    ABSOLUTE_TMP_PATH=$(readlink -f "$TMP_PATH/$i")
-    TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
-  fi
+LOG_VOLUME=""
+if [ -n "$LOG_PATH" ]; then
+	ABSOLUTE_LOG_PATH=$(readlink -f "${LOG_PATH}${PATH_SUFFIX}")
+	LOG_VOLUME="-v ${ABSOLUTE_LOG_PATH}:/random-logs"
+	RUN_ARGS+=("--log-path" "/random-logs")
+fi
 
-  docker run --name random-"$TESTNAME"-"$i" --cpus="$CPU" --memory="$MEMORY" \
-    -itd \
-    -v "$PWD":/random \
-    $TMP_VOLUME \
-    "$IMAGE" \
-    /bin/sh /random/run-random.sh "$i" "$TESTNAME" $RUN_ARGS
+for ((i = 0; i < "$CONCURRENCY"; i++)); do
+	TMP_VOLUME=""
+	if [ -n "$TMP_PATH" ]; then
+		# Containers should use different $TMPDIR, otherwise they will conflict on TIKV_LOCK_FILES.
+		mkdir -p "${TMP_PATH}${PATH_SUFFIX}/${i}"
+		ABSOLUTE_TMP_PATH=$(readlink -f "${TMP_PATH}${PATH_SUFFIX}/$i")
+		TMP_VOLUME="-v $ABSOLUTE_TMP_PATH:/random-tmp"
+	fi
+
+	docker run --name random-"$TESTNAME"-"$i" --cpus="$CPU" --memory="$MEMORY" \
+		-itd \
+		-v "$PWD":/random \
+		$TMP_VOLUME \
+		$LOG_VOLUME \
+		"$IMAGE" \
+		/bin/sh /random/run-random.sh "$i" "$TESTNAME" "${RUN_ARGS[@]}"
 done

@@ -28,7 +28,7 @@ use kvproto::{
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
     metapb,
-    pdpb::{self, EventType, Member, WatchGcSafePointV2Response},
+    pdpb::{self, EventType, LoadGlobalConfigRequest, Member, WatchGcSafePointV2Response},
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use security::{GetSecurityManager, SecurityManager};
@@ -195,6 +195,8 @@ impl RpcClient {
                                 if tso_exists {
                                     let closed_fut = cli.new_tso.rl().as_ref().unwrap().closed();
                                     closed_fut.await;
+                                    // Reset the tso discover primary client, it's may be stale.
+                                    cli.pd_connector.reset_tso_discover().await;
                                     info!("New TSO stream is closed, reconnect to PD");
                                 }
                                 // Try to build the new tso. If build failure, just update the
@@ -206,6 +208,7 @@ impl RpcClient {
                                 cli.update_new_tso(new_tso);
                                 if build_success {
                                     // new tso updated, wait for tso closed.
+                                    info!("New TSO recovered, use new TSO instead of legacy TSO");
                                     continue;
                                 }
 
@@ -445,10 +448,22 @@ impl fmt::Debug for RpcClient {
 const LEADER_CHANGE_RETRY: usize = 10;
 #[async_trait]
 impl PdClient for RpcClient {
-    fn load_global_config(&self, list: Vec<String>) -> PdFuture<HashMap<String, String>> {
-        use kvproto::pdpb::LoadGlobalConfigRequest;
+    fn load_global_config_by_names(&self, list: Vec<String>) -> PdFuture<HashMap<String, Vec<u8>>> {
         let mut req = LoadGlobalConfigRequest::new();
         req.set_names(list.into());
+        return self.load_global_config(req);
+    }
+
+    fn load_global_config_by_path(&self, path: String) -> PdFuture<HashMap<String, Vec<u8>>> {
+        let mut req = LoadGlobalConfigRequest::new();
+        req.set_config_path(path);
+        return self.load_global_config(req);
+    }
+
+    fn load_global_config(
+        &self,
+        req: LoadGlobalConfigRequest,
+    ) -> PdFuture<HashMap<String, Vec<u8>>> {
         let executor = |client: &Client, req| match client
             .inner
             .rl()
@@ -464,7 +479,7 @@ impl PdClient for RpcClient {
                             if c.has_error() {
                                 error!("failed to load global config with key {:?}", c.get_error());
                             } else {
-                                res.insert(c.get_name().to_owned(), c.get_value().to_owned());
+                                res.insert(c.get_name().to_owned(), c.get_payload().to_owned());
                             }
                         }
                         Ok(res)

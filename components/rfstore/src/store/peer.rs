@@ -1402,7 +1402,7 @@ impl Peer {
             return;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
-            let estimated_size = shard.get_estimate_size_write_cf_level_1plus();
+            let estimated_size = shard.get_estimated_size();
             let bucket_size = ctx.cfg.region_bucket_size.0;
             let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
             if size_diff < bucket_size && self.buckets.is_some() {
@@ -1769,6 +1769,11 @@ impl<'a> PreprocessRef<'a> {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
                     if let Err(e) = self.preprocess_change_set(ctx, entry, custom_req) {
+                        preprocess_err = Some(e);
+                    }
+                } else if is_txn_file_ref(custom_req.get_data()) {
+                    no_kv = false;
+                    if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
                         preprocess_err = Some(e);
                     }
                 }
@@ -2226,6 +2231,29 @@ impl<'a> PreprocessRef<'a> {
             }
             *self.preprocessed_region = Some(region);
         }
+    }
+
+    pub(crate) fn preprocess_txn_file_ref(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &Entry,
+        custom_req: &CustomRequest,
+    ) -> Result<()> {
+        let custom_data = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        let txn_file_ref = custom_data.get_txn_file_ref()?;
+        if ctx.kv.is_none() {
+            // kv is none in restore, we don't need to load txn file.
+            return Ok(());
+        }
+        let kv = ctx.kv.unwrap();
+        let chunk_manager = kv.get_txn_chunk_manager();
+        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+            return Ok(());
+        }
+        ctx.apply_msgs
+            .msgs
+            .push(ApplyMsg::PrepareTxnFile(txn_file_ref, entry.index));
+        Ok(())
     }
 }
 
@@ -3160,7 +3188,10 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
-            if rlog::is_engine_meta_log(data) || rlog::is_trigger_trim_over_bound(data) {
+            if rlog::is_engine_meta_log(data)
+                || rlog::is_trigger_trim_over_bound(data)
+                || rlog::is_txn_file_ref(data)
+            {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.encryption_key.is_some() {
                 // only encrypt entry with user data.
@@ -3372,7 +3403,8 @@ impl Peer {
         if self.pending_merge_state.is_some() {
             return Err(Error::ProposalInMergingMode(self.region_id));
         }
-        if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
+
+        if self.raft_group.raft.has_pending_conf() {
             info!(
                 "there is a pending conf change, try later";
                 "tag" => self.tag(),

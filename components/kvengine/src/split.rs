@@ -18,7 +18,7 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
 
-use crate::{table::TableExt, *};
+use crate::{limiter::RegionLimiter, table::TableExt, *};
 
 #[derive(Debug)]
 pub struct CheckMergeResult {
@@ -120,6 +120,8 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
+            // Shards with txn files are not allowed to split.
+            debug_assert!(old_data.lock_txn_files.is_empty());
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -127,6 +129,8 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
+                vec![],
+                RegionLimiter::new_from(&old_data.limiter),
             );
             new_shard.set_data(new_data);
         }
@@ -259,7 +263,10 @@ impl Engine {
                 old_shard.range,
             );
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
-            old_shard.set_data(ShardData::new_empty(old_shard.range.clone()));
+            old_shard.set_data(ShardData::new_empty(
+                old_shard.range.clone(),
+                old_shard.get_data().limiter.clone(),
+            ));
         }
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
@@ -341,6 +348,8 @@ impl Engine {
             for (&id, tbl) in old_data.unloaded_tbls.iter() {
                 unloaded_tbls.insert(id, tbl.clone());
             }
+            let mut lock_txn_files = old_data.lock_txn_files.clone();
+            lock_txn_files.extend_from_slice(&source.lock_txn_files);
             ShardData::new(
                 new_shard.range.clone(),
                 mem_tbls,
@@ -348,6 +357,8 @@ impl Engine {
                 Arc::new(blob_tbl_map),
                 new_cfs,
                 unloaded_tbls,
+                lock_txn_files,
+                old_data.limiter.clone(),
             )
         } else {
             info!(
@@ -365,6 +376,8 @@ impl Engine {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                old_data.lock_txn_files.clone(),
+                old_data.limiter.clone(),
             )
         };
         new_shard.set_data(data);
@@ -404,10 +417,6 @@ impl Engine {
         store_u64(&new_shard.meta_seq, sequence);
         store_u64(&new_shard.write_sequence, sequence);
         store_u64(&new_shard.estimated_size, old_shard.get_estimated_size());
-        store_u64(
-            &new_shard.estimated_size_write_cf_level_1plus,
-            old_shard.get_estimate_size_write_cf_level_1plus(),
-        );
         store_u64(
             &new_shard.estimated_entries,
             old_shard.get_estimated_entries(),

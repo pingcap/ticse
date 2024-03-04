@@ -435,6 +435,9 @@ impl ShardMeta {
             let l0 = flush.get_l0_create();
             self.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
         }
+        for l0 in flush.get_l0_creates() {
+            self.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
+        }
         let new_data_seq = flush.get_version() - self.base_version;
         if self.data_sequence < new_data_seq {
             debug!(
@@ -451,6 +454,7 @@ impl ShardMeta {
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
+        // Note: cs.initial_flush.properties is ignored.
         let props = self.properties.clone();
         let mut new_meta = Self::new(self.engine_id, cs);
         new_meta.range = self.range.clone();
@@ -525,6 +529,10 @@ impl ShardMeta {
         tc.get_table_deletes()
             .iter()
             .any(|deleted| !self.has_file_at_level(deleted.get_id(), deleted.get_level()))
+    }
+
+    pub fn is_empty_table_change(tc: &pb::TableChange) -> bool {
+        tc.get_table_deletes().is_empty() && tc.get_table_creates().is_empty()
     }
 
     fn apply_table_change(&mut self, tc: &pb::TableChange) {

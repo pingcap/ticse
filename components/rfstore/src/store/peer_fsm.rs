@@ -233,6 +233,9 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
                     self.on_prepared_commit_merge(res, commit_index);
                 }
+                PeerMsg::PrepareTxnFileResult(entry_index) => {
+                    self.on_prepared_txn_file(entry_index);
+                }
             }
         }
     }
@@ -1329,14 +1332,19 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_delete_prefix(&mut self, region_version: u64, prefix: Vec<u8>, callback: Callback) {
         if !self.peer.is_leader() {
+            // As delete prefix requests are sent to all stores, not leader error can be
+            // ignored.
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
         let tag = self.peer.tag();
         let id_ver = tag.id_ver;
         if region_version != id_ver.ver() {
-            warn!("{} delete prefix version not match", tag);
-            callback.invoke_with_response(RaftCmdResponse::default());
+            warn!("{} on_delete_prefix: version not match", tag);
+            callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                "on_delete_prefix: version not match".to_owned(),
+                vec![self.fsm.peer.region().clone()],
+            )));
             return;
         }
         let mut cmd = self.new_raft_cmd_request();
@@ -1645,6 +1653,13 @@ impl<'a> PeerMsgHandler<'a> {
             source: res.unwrap(),
             commit_index,
         });
+    }
+
+    pub(crate) fn on_prepared_txn_file(&mut self, entry_index: u64) {
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::ResumeTxnFile(entry_index));
     }
 
     pub(crate) fn update_max_lag_metrics(&mut self) {

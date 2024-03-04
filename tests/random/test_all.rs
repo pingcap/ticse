@@ -8,7 +8,7 @@ use std::{
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
-use kvengine::dfs::DFSConfig;
+use kvengine::dfs::{DFSConfig, S3Fs};
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig};
@@ -40,7 +40,8 @@ const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 #[test]
 fn test_random_all() {
-    test_util::init_log_for_test();
+    // Use async log to avoid performance issue caused by I/O blocking.
+    let _logger_guard = test_util::init_log_for_test_async();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -63,7 +64,7 @@ fn test_random_all() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
-        tolerate_err: 0, // TODO: enable tolerate_err = 1.
+        tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -84,12 +85,23 @@ fn test_random_all() {
             region_size,
             coarse_split_size: region_size * 4,
             enable_check_point: false,
+            rg_config: None,
         }
     };
 
     // Set the first service safe point for backup before starting workloads.
     let ts = block_on(pd_client.get_tso()).unwrap();
     backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
+
+    let dfs_conf = dfs_config.clone();
+    let s3fs = S3Fs::new(
+        dfs_conf.prefix,
+        dfs_conf.s3_endpoint,
+        dfs_conf.s3_key_id,
+        dfs_conf.s3_secret_key,
+        dfs_conf.s3_region,
+        dfs_conf.s3_bucket,
+    );
 
     // Start workloads & schedulers.
     let mut handles = vec![
@@ -110,6 +122,8 @@ fn test_random_all() {
         security: security_conf.clone(),
         timeout_wait_flush: ReadableDuration::secs(30),
         timeout_restore_snapshot: ReadableDuration::secs(30),
+        timeout_fetch_wal: ReadableDuration::secs(10),
+        tolerate_err: 1,
         max_retry: 20,
         ..Default::default()
     };
@@ -119,6 +133,7 @@ fn test_random_all() {
             runtime.block_on(cluster.new_keyspace_client()),
             restore_config.clone(),
             keyspace_manager.clone(),
+            &s3fs,
             TIMEOUT,
         ));
     }
@@ -140,6 +155,7 @@ fn test_random_all() {
             cluster.new_client(),
             keyspace_manager.clone(),
             backup_worker,
+            &s3fs,
             Duration::from_secs(5),
             TIMEOUT,
         ),
@@ -255,12 +271,13 @@ fn prepare_cluster(
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
-        conf.coprocessor.region_split_size = ReadableSize::kb(192);
+        conf.coprocessor.region_split_size = ReadableSize::kb(256);
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
         conf.rfengine.target_file_size = ReadableSize::mb(8);
         conf.rfengine.batch_compression_threshold =
@@ -272,6 +289,8 @@ fn prepare_cluster(
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
+        conf.kvengine.flush_split_l0 = true;
+        conf.storage.flow_control.enable = true;
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf);
     let cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);

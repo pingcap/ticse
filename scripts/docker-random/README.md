@@ -58,6 +58,10 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
 
         Please note that it is recommended to avoid writing data and logs (which are located at `scripts/docker-random/logs`) to the same disk, as this could potentially cause performance issues.
 
+    - `--log-path`: This specifies the path for logs.
+
+    - `--path-with-suffix`: Add git commit and timestamp to the path as suffix. This allows you to invoke another random test without clean up the log & tmp paths.
+
     - `--test`: This allows you to specify the test case to be run. Currently available test cases are `all` and `with_tidb`.
 
         ```shell
@@ -77,6 +81,32 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
         By default we always rebuild the testing Docker image to ensure that we are testing on latest TiDB/PD. However, if you prefer not to rebuild the image, you can specify the `--no-rebuild-image` argument.
 
     - `--keep-tmp-on-error`: Keep temporary data (e.g. logs of TiDB and PD) on error for debugging.
+
+    - `--memory-profile`: Enable memory profile. Should be used with `--keep-tmp-on-error`, otherwise the profile dumps will be removed after the test has finished.
+
+        The profile interval is `1GiB`. See `opt.lg_prof_interval` in [jemalloc manual](https://jemalloc.net/jemalloc.3.html) for detail.
+
+        The profile dumps can be found in temporal path specified by the `--tmp-path` argument.
+
+        To convert the profile dump to PDF, use the following command (take the `jeprof.out.10.0.i0.heap` of container `random-all-0` test `000001` for example):
+
+        ```shell
+        docker exec -it random-all-0 bash -c 'jeprof --pdf /random/random-bin /random-tmp/000001/jeprof.out.10.0.i0.heap > /random-tmp/000001/prof.pdf'
+        ```
+
+        Then the PDF can be found in `<$TMPDIR>/0/000001/prof.pdf`.
+
+        If the container for random tests has been stopped, use the following command:
+
+        ```shell
+        docker run \
+            -v /xxx/cloud-storage-engine/scripts/docker-random:/random \
+            -v /xxx/random-tmp/0:/random-tmp \
+            random-profile \
+            /bin/bash -c 'jeprof --pdf /random/random-bin /random-tmp/000001/jeprof.out.10.0.i0.heap > /random-tmp/000001/prof.pdf'
+        ```
+
+        This command creates a new container `random-profile`, mounts the necessary volumes, and creates the PDF file.
 
 4. **Analyze the Results**: The logs of failed tests can be found in `scripts/docker-random/error-logs`. You can examine these logs to identify the causes of failure.
 

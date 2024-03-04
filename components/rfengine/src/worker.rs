@@ -177,11 +177,12 @@ impl Worker {
             if epoch_id > writer.epoch_id || epoch_id + 3 < writer.epoch_id || start_off >= end_off
             {
                 let msg = format!(
-                    "{}: invalid dump wal chunk epoch {} start_off {} end_off {} file_off {}",
+                    "{}: invalid dump wal chunk epoch {} start_off {} end_off {} writer epoch {}, file_off {}",
                     self.manifest.get_engine_id(),
                     epoch_id,
                     start_off,
                     end_off,
+                    writer.epoch_id,
                     writer.file_off
                 );
                 error!("{}", msg);
@@ -217,6 +218,7 @@ impl Worker {
     fn handle_rotate(&mut self, epoch_id: u32) {
         if let Some(async_writer) = self.async_wal_writer.as_mut() {
             assert_eq!(async_writer.epoch_id, epoch_id);
+            let file_off = async_writer.file_off;
             async_writer.rotate().unwrap();
 
             if self.is_lightweight_enabled() {
@@ -225,7 +227,7 @@ impl Worker {
                     .as_ref()
                     .unwrap()
                     .task_sender
-                    .send(ObjectStorageTask::Rotate { epoch_id })
+                    .send(ObjectStorageTask::Rotate { epoch_id, file_off })
                     .unwrap();
             }
         }
@@ -855,7 +857,7 @@ mod tests {
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
         raft_log_file_name, region_state_key, store_raft_log_file_key,
-        tests::{get_txn_endkey_prefix, get_txn_startkey_prefix},
+        tests::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
         write_batch::PeerBatch,
         RfEngine, RfEngineConfig, WalWriter, Worker, WriterType,
     };
@@ -889,6 +891,7 @@ mod tests {
 
     #[test]
     fn test_backup_raft_log_files() {
+        init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
@@ -1002,6 +1005,7 @@ mod tests {
 
     #[test]
     fn test_backup_and_load_raft_log_files() {
+        init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
@@ -1114,6 +1118,7 @@ mod tests {
 
     #[test]
     fn test_get_keyspace_id_from_peer() {
+        init_logger();
         let mut peer_meta = rfenginepb::PeerMeta::default();
         assert_eq!(Worker::get_keyspace_id_from_peer(&peer_meta), 16777215);
         write_keyspace_state(&mut peer_meta, 100);
