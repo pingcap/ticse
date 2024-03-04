@@ -235,6 +235,7 @@ members = [
   "cmd/tikv-server",
   "cmd/tikv-worker",
   "components/api_version",
+  "components/async_replication",
   "components/backup",
   "components/backup-stream",
   "components/batch-system",

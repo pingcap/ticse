@@ -351,6 +351,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "async_replication"
+version = "0.1.0"
+dependencies = [
+ "cloud_encryption",
+ "cloud_server",
+ "file_system",
+ "grpcio",
+ "kvengine",
+ "kvenginepb",
+ "kvproto",
+ "native_br",
+ "pd_client",
+ "protobuf",
+ "resolved_ts",
+ "rfengine",
+ "rfenginepb",
+ "rfstore",
+ "security",
+ "thiserror",
+ "tikv",
+ "tikv_util",
+ "tokio",
+]
+
+[[package]]
 name = "atoi"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
