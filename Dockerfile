@@ -89,7 +89,8 @@ COPY src/ ./src/
 
 # Build binaries now
 # Use --mount=type=cache for the dependencies. Ref: https://github.com/moby/buildkit/blob/v0.10/frontend/dockerfile/docs/syntax.md#run---mounttypecache
-RUN --mount=type=bind,source=/home/docker/.cargo,target=/root/.cargo \
+RUN --mount=type=cache,target=/root/.cargo/registry \
+  --mount=type=cache,target=/root/.cargo/git \
   --mount=type=cache,target=/tikv/target,sharing=locked \
   source /opt/rh/devtoolset-8/enable && make release \
   && cp /tikv/target/release/tikv-server /tikv-server \
