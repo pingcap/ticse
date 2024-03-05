@@ -13,7 +13,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub struct Tpc {
     tag: String,
     path: PathBuf,
-    arguments: HashMap<String, String>,
+    arguments: HashMap<String, Option<String>>,
     workload: String,
 }
 
@@ -28,7 +28,12 @@ impl Tpc {
     }
 
     fn set_arg(&mut self, key: impl Into<String>, val: impl Into<String>) -> &mut Self {
-        self.arguments.insert(key.into(), val.into());
+        self.arguments.insert(key.into(), Some(val.into()));
+        self
+    }
+
+    fn set_arg_opt(&mut self, key: impl Into<String>, val: Option<impl Into<String>>) -> &mut Self {
+        self.arguments.insert(key.into(), val.map(Into::into));
         self
     }
 
@@ -70,14 +75,39 @@ impl Tpc {
         self
     }
 
+    pub fn ch(&mut self) -> &mut Self {
+        self.workload = "ch".to_owned();
+        self
+    }
+
+    pub fn queries(&mut self, queries: impl Into<String>) -> &mut Self {
+        self.set_arg("queries", queries)
+    }
+
+    pub fn ac_threads(&mut self, ac_threads: usize) -> &mut Self {
+        self.set_arg("acThreads", ac_threads.to_string())
+    }
+
+    pub fn analyze(&mut self) -> &mut Self {
+        self.set_arg_opt("analyze", None::<String>)
+    }
+
+    fn build_args(&self, cmd: &mut Command) {
+        for (k, v) in &self.arguments {
+            if let Some(v) = v {
+                cmd.arg(format!("--{}={}", k, v));
+            } else {
+                cmd.arg(format!("--{}", k));
+            }
+        }
+    }
+
     pub async fn prepare(&self, threads: usize) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload)
             .arg("prepare")
             .arg(format!("--threads={threads}"));
-        for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
-        }
+        self.build_args(&mut cmd);
 
         self.execute("prepare", cmd).await?;
         Ok(())
@@ -102,9 +132,7 @@ impl Tpc {
         if ignore_error {
             cmd.arg("--ignore-error");
         }
-        for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
-        }
+        self.build_args(&mut cmd);
 
         let output = self.execute("run", cmd).await?;
         let metrics = extract_metrics(&self.tag, &output.stdout)?;
@@ -119,9 +147,7 @@ impl Tpc {
     pub async fn check(&self) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("check");
-        for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
-        }
+        self.build_args(&mut cmd);
 
         self.execute("check", cmd).await?;
         Ok(())
@@ -130,9 +156,7 @@ impl Tpc {
     pub async fn cleanup(&self) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("cleanup");
-        for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
-        }
+        self.build_args(&mut cmd);
 
         self.execute("cleanup", cmd).await?;
         Ok(())

@@ -61,6 +61,7 @@ const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
+const TPC_AC_THREADS: usize = 1; // Number of threads for AP workload.
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -438,12 +439,17 @@ async fn prepare_tpcc(
                     .get_keyspace_meta(keyspace_id)
                     .unwrap()
                     .name();
-                let tag = format!("tpcc-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
+                let tag = format!("tpc-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
                 let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
                 let params = tc.tidb.conn_params(tidb_idx);
 
-                let mut tpc = Tpc::new(tag, tpc_bin.clone());
-                tpc.tpcc()
+                let conn_string = params.conn_string("test");
+                let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", db);
+                let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+                sqlx::query(&sql).execute(&pool).await.unwrap();
+
+                let mut tpcc = Tpc::new(tag.clone(), tpc_bin.clone());
+                tpcc.tpcc()
                     .host(&params.host)
                     .port(params.port)
                     .user(&params.user)
@@ -451,14 +457,23 @@ async fn prepare_tpcc(
                     .db(&db)
                     .warehouses(TPCC_WAREHOUSES)
                     .max_procs(TPCC_MAX_PROCS);
+                tpcc.prepare(TPCC_THREADS).await.unwrap();
+                tpcc.check().await.unwrap();
 
-                let conn_string = params.conn_string("test");
-                let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", db);
-                let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
-                sqlx::query(&sql).execute(&pool).await.unwrap();
-
-                tpc.prepare(TPCC_THREADS).await.unwrap();
-                tpc.check().await.unwrap();
+                // Ref: https://github.com/pingcap/go-tpc?tab=readme-ov-file#ch-benchmark
+                let mut ch = Tpc::new(tag, tpc_bin.clone());
+                ch.ch()
+                    .host(&params.host)
+                    .port(params.port)
+                    .user(&params.user)
+                    .password(&params.password)
+                    .db(&db)
+                    .warehouses(TPCC_WAREHOUSES)
+                    .max_procs(TPCC_MAX_PROCS)
+                    .analyze()
+                    .ac_threads(TPC_AC_THREADS);
+                ch.prepare(TPCC_THREADS).await.unwrap();
+                tpcc.check().await.unwrap();
             }
         };
         handles.push(tokio::spawn(task));
@@ -501,12 +516,29 @@ fn spawn_tpcc(
                 }
                 let _guard = guard.unwrap();
 
-                let tag = format!("tpcc-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
+                let tag = format!("tpc-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
                 let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
                 let params = tc.tidb.conn_params(tidb_idx);
 
-                let mut tpc = Tpc::new(tag, tpc_bin.clone());
-                tpc.tpcc()
+                let mut ch = Tpc::new(tag.clone(), tpc_bin.clone());
+                ch.ch()
+                    .host(&params.host)
+                    .port(params.port)
+                    .user(&params.user)
+                    .password(&params.password)
+                    .db(&db)
+                    .warehouses(TPCC_WAREHOUSES)
+                    .queries("q16")
+                    .ac_threads(TPC_AC_THREADS)
+                    .max_procs(TPCC_MAX_PROCS);
+
+                let txns = ch
+                    .run(TPCC_THREADS, false, true, run_duration)
+                    .await
+                    .unwrap();
+
+                let mut tpcc = Tpc::new(tag, tpc_bin.clone());
+                tpcc.tpcc()
                     .host(&params.host)
                     .port(params.port)
                     .user(&params.user)
@@ -514,13 +546,8 @@ fn spawn_tpcc(
                     .db(&db)
                     .warehouses(TPCC_WAREHOUSES)
                     .max_procs(TPCC_MAX_PROCS);
-
-                let txns = tpc
-                    .run(TPCC_THREADS, false, true, run_duration)
-                    .await
-                    .unwrap();
                 TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-                tpc.check().await.unwrap();
+                tpcc.check().await.unwrap();
             }
         }
     })

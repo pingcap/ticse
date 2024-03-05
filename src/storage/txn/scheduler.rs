@@ -1216,7 +1216,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 with_perf_context::<E, _, _>(tag, || {
                     let cmd_str = format!("{}", task.cmd);
                     tikv_util::set_current_region(region_id);
-                    let res = task.cmd
+                    let res = task
+                        .cmd
                         .process_write(snapshot, context)
                         .map_err(StorageError::from);
                     info!("=TRACE= process_write"; "cid" => cid, "cmd" => cmd_str, "res" => res.is_ok());

@@ -44,9 +44,9 @@ source "$HOME/.cargo/env"
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
-git pull
-git merge origin/cloud-engine --signoff --no-edit
-./make-bin.sh
+# git pull
+# git merge origin/cloud-engine --signoff --no-edit
+./make-bin.sh --debug
 
 mkdir -p "$WORKDIR"
 
