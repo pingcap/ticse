@@ -3,7 +3,7 @@
 // #[PerformanceCriticalPath]
 use std::{collections::VecDeque, usize};
 
-use api_version::{api_v2, ApiV2, KeyMode, KvFormat};
+use api_version::ApiV2;
 use crossbeam::utils::CachePadded;
 use kvengine::table::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
@@ -139,9 +139,11 @@ impl Lock {
         let mut check_and_fix_keyspace_id = |key: &Key| {
             if is_first {
                 is_first = false;
-                let keyspace_id_of_key = get_keyspace_id(key).unwrap_or_default();
+                let keyspace_id_of_key =
+                    ApiV2::get_u32_keyspace_id_by_key(key.as_encoded()).unwrap_or_default();
                 if keyspace_id != keyspace_id_of_key {
-                    warn!(
+                    // TODO: change to warning after client-rust is fixed.
+                    debug!(
                         "Lock::new: keyspace_id is different";
                         "req" => keyspace_id, "first key" => keyspace_id_of_key,
                     );
@@ -319,15 +321,6 @@ impl Latches {
     #[inline]
     fn lock_latch(&self, keyspace_id: u32, hash: u64) -> MutexGuard<'_, Latch> {
         self.slots[(keyspace_id as usize ^ hash as usize) & (self.size - 1)].lock()
-    }
-}
-
-fn get_keyspace_id(key: &Key) -> Option<u32> {
-    let key = key.as_encoded();
-    if key.len() >= api_v2::KEYSPACE_PREFIX_LEN && ApiV2::parse_key_mode(key) == KeyMode::Txn {
-        Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(key)))
-    } else {
-        None
     }
 }
 
@@ -627,19 +620,5 @@ mod tests {
         test_partially_releasing_impl(256);
         test_partially_releasing_impl(4);
         test_partially_releasing_impl(2);
-    }
-
-    #[test]
-    fn test_get_keyspace_id() {
-        let cases = vec![
-            (vec![], None),
-            (vec![b'x', 0], None),
-            (vec![b'x', 0, 0, 1], Some(1)),
-            (vec![b'x', 1, 2, 3, 4, 5], Some(0x10203)),
-        ];
-
-        for (key, expected) in cases.into_iter() {
-            assert_eq!(get_keyspace_id(&Key::from_encoded(key)), expected);
-        }
     }
 }
