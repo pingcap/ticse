@@ -29,6 +29,7 @@ use kvproto::{
         ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
     },
 };
+use log_wrappers::Value;
 use pd_client::{new_bucket_write_stats, BucketStat};
 use prometheus::local::LocalHistogram;
 use protobuf::{Message, RepeatedField};
@@ -344,6 +345,11 @@ impl Applier {
         let user_meta = &UserMeta::new(start_ts, commit_ts).to_array()[..];
         match lock.lock_type {
             LockType::Lock | LockType::Pessimistic => {
+                info!(
+                    "TRACE: commit_lock (lock): {}: {}",
+                    Value::key(key),
+                    start_ts
+                );
                 let op_lock_key = mvcc::encode_extra_txn_status_key(key, start_ts);
                 wb.put(
                     mvcc::EXTRA_CF,
@@ -355,10 +361,20 @@ impl Applier {
                 )
             }
             LockType::Put => {
+                info!(
+                    "TRACE: commit_lock (put): {}: {}",
+                    Value::key(key),
+                    start_ts
+                );
                 let val = lock.short_value.unwrap();
                 wb.put(mvcc::WRITE_CF, key, &val, 0, user_meta, commit_ts);
             }
             LockType::Delete => {
+                info!(
+                    "TRACE: commit_lock (delete): {}: {}",
+                    Value::key(key),
+                    start_ts
+                );
                 wb.put(mvcc::WRITE_CF, key, &[], 0, user_meta, commit_ts);
             }
         }
@@ -590,17 +606,21 @@ impl Applier {
         let timer = Instant::now();
         match cl.get_type() {
             TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                info!("TRACE: prewrite: {}", Value::key(k));
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
             }),
             TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
+                info!("TRACE: pess_lock: {}", Value::key(k));
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
             TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
+                info!("TRACE: commit_lock: {}: {}", Value::key(k), commit_ts);
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
             }),
             TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                info!("TRACE: 1pc: {}: {} {}", Value::key(k), start_ts, commit_ts);
                 self.record_write_stat(k, v);
                 let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
                 if is_extra {
@@ -614,10 +634,12 @@ impl Applier {
                 }
             }),
             TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
+                info!("TRACE: rollback: {}: {}", Value::key(k), start_ts; "del_lock" => del_lock);
                 self.rollback(wb, k, start_ts, del_lock);
             }),
             TYPE_PESSIMISTIC_ROLLBACK => {
                 cl.iterate_del_lock(|k| {
+                    info!("TRACE: pess_rollback: {}", Value::key(k));
                     wb.delete(mvcc::LOCK_CF, k, 0);
                 });
             }
@@ -628,8 +650,14 @@ impl Applier {
                 }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
-                TYPE_ROLLBACK => self.rollback(wb, k, ts, del_lock),
+                TYPE_COMMIT => {
+                    info!("TRACE: resolve_lock (commit): {}: {}", Value::key(k), ts);
+                    self.commit_lock(engine, wb, k, ts, log_index);
+                }
+                TYPE_ROLLBACK => {
+                    info!("TRACE: resolve_lock (rollback): {}: {}", Value::key(k), ts);
+                    self.rollback(wb, k, ts, del_lock);
+                }
                 _ => unreachable!("unexpected custom log type: {:?}", tp),
             }),
             TYPE_SWITCH_MEM_TABLE => {
