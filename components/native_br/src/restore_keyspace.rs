@@ -722,6 +722,19 @@ impl BackupCluster {
         };
         let fetch_wal_timeout = restore_conf.timeout_fetch_wal.0;
 
+        let is_error_can_tolerate = |err: &Error| -> bool {
+            if matches!(err, Error::RfengineHttpError(_)) {
+                true
+            } else if !restore_conf.strict_tolerate {
+                crate::metrics::NATIVE_BR_RESTORE_ERROR
+                    .with_label_values(&["setup_raft_engine"])
+                    .inc();
+                true
+            } else {
+                false
+            }
+        };
+
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
             let store_config = cluster.generate_store_config(store_id);
@@ -735,7 +748,7 @@ impl BackupCluster {
                 store_configs.get(&store_id).unwrap(),
                 fetch_wal_timeout,
             ) {
-                Err(err @ Error::RfengineHttpError(_)) => {
+                Err(err) if is_error_can_tolerate(&err) => {
                     if tolerate_err == 0 {
                         return Err(err);
                     }

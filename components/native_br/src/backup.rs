@@ -58,6 +58,9 @@ const BACKUP_GC_SERVICE_NAME: &str = "native_br";
 // will block GC.
 const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60); // 12 hour.
 
+// Backup must not have more than 1 tolerated error of store.
+const BACKUP_MAX_TOLERATED_ERROR: usize = 1;
+
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
 
@@ -311,7 +314,7 @@ pub fn backup_cluster_with_ts(
                 security_mgr.clone(),
             ));
         } else {
-            // Consider tolerated error in incremental backup as error, to make sure that
+            // Treat tolerated error in incremental backup as error, to make sure that
             // the `config.tolerate_err` will not be violated.
             info!("incremental backup: last_backup_meta.tolerated_err > 0"; "store_id" => store.id, "backup_meta" => ?cluster_backup_meta);
             tx.send(Err(Error::IncrementalBackupToleratedError(store.id)))
@@ -336,7 +339,8 @@ pub fn backup_cluster_with_ts(
             errs, config.tolerate_err
         );
         // Errors return first to help caller to decide whether to retry.
-        let errors_return_first = |e: &Error| matches!(e, Error::IncrementalBackupToleratedError(_));
+        let errors_return_first =
+            |e: &Error| matches!(e, Error::IncrementalBackupToleratedError(_));
         if errs.len() > config.tolerate_err {
             if let Some(idx) = errs.iter().position(errors_return_first) {
                 return Err(errs.swap_remove(idx));
@@ -465,6 +469,14 @@ fn get_backup_config(
 }
 
 fn check_backup_meta_consistency(backup_meta: &ClusterBackupMeta, stores: &[Store]) -> Result<()> {
+    if backup_meta.tolerated_err > BACKUP_MAX_TOLERATED_ERROR as u32 {
+        error!("check_backup_meta_consistency: Tolerated error exceeds limit"; "backup" => ?backup_meta);
+        return Err(Error::BackupError(format!(
+            "Tolerated error {} exceeds limit {}",
+            backup_meta.tolerated_err, BACKUP_MAX_TOLERATED_ERROR
+        )));
+    }
+
     if stores.len() != backup_meta.stores.len() + backup_meta.tolerated_err as usize {
         return Err(Error::TopoChanged(format!(
             "Stores' count changed during backup, cur: {}, backed up: {}",

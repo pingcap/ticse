@@ -22,13 +22,13 @@ use test_cloud_server::{
     try_wait_result,
 };
 use test_pd_client::TestPdClient;
-use tikv_util::{info, time::Instant, warn};
+use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 use crate::{create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, RESTORE_COUNTER};
 
-const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
-const FETCH_WAL_TIMEOUT_TOLERATE_ERR: Duration = Duration::from_secs(5); // Small duration to cover error tolerance more easily.
+const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
+const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(5); // Small duration to cover scene of error tolerance more easily.
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -127,7 +127,11 @@ pub(crate) fn spawn_backup(
                 "instant backup success, keyspace {}, lightweight {}, file {:?}, backup_meta {:?}",
                 keyspace_id, do_lightweight_backup, backup_file, backup_meta,
             );
-            assert!(backup_meta.tolerated_err <= config.tolerate_err as u32, "backup_meta: {:?}", backup_meta);
+            assert!(
+                backup_meta.tolerated_err <= config.tolerate_err as u32,
+                "backup_meta: {:?}",
+                backup_meta
+            );
 
             if backup_meta.tolerated_err > 0 {
                 BACKUP_TOLERATED_ERR_COUNTER.fetch_add(1, Ordering::SeqCst);
