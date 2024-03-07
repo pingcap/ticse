@@ -31,7 +31,8 @@ use crate::{
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
-const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(5); // Small duration to cover scene of error tolerance more easily.
+// Use small duration to cover scene of error tolerance more easily.
+const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(1);
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -225,7 +226,7 @@ pub(crate) fn spawn_restore_keyspace(
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             let mut config = restore_config.clone();
-            config.timeout_fetch_wal = if backup_meta.tolerated_err == 0 {
+            config.timeout_fetch_wal = if config.tolerate_err > backup_meta.tolerated_err as usize {
                 FETCH_WAL_TIMEOUT_TOLERATE_ERR
             } else {
                 FETCH_WAL_TIMEOUT

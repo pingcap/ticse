@@ -97,7 +97,7 @@ fn test_restore_keyspace_opt(
         (2, 1, None, false, 1),
     ];
 
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let mut cluster = ServerCluster::new(
         alloc_node_id_vec(NODES_COUNT),
         |_, conf: &mut TikvConfig| {
@@ -192,8 +192,7 @@ fn test_restore_keyspace_opt(
     }
 
     cluster.stop();
-    // Don't graceful shutdown oss (`oss.shutdown()`), as some S3FS threads are
-    // still alive and holding connections.
+    oss.shutdown();
 }
 
 fn test_restore_keyspace_impl(
@@ -741,7 +740,7 @@ fn test_restore_keyspace_with_resolve_locks() {
     const KEYSPACE_ID: u32 = 1;
 
     test_util::init_log_for_test();
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = Arc::new(S3Fs::new(
         dfs_config.prefix.clone(),
         dfs_config.s3_endpoint.clone(),
@@ -860,6 +859,7 @@ fn test_restore_keyspace_with_resolve_locks() {
         .unwrap();
 
     cluster.stop();
+    oss.shutdown();
 }
 
 /// This test is to verify that `restore_keyspace` can handle the case that in
@@ -871,7 +871,7 @@ fn test_restore_keyspace_with_no_chunk() {
     const KEYSPACE_ID: u32 = 1;
 
     test_util::init_log_for_test();
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = Arc::new(S3Fs::new(
         dfs_config.prefix.clone(),
         dfs_config.s3_endpoint.clone(),
@@ -942,27 +942,48 @@ fn test_restore_keyspace_with_no_chunk() {
     // Verify restored data.
     client.verify_data_with_ref_store();
     cluster.stop();
+    oss.shutdown();
+}
+
+#[derive(PartialEq, Debug)]
+enum RestoreResult {
+    AlwaysSucceed,
+    AlwaysFail,
+    DependsOnTolerateErr,
 }
 
 #[test]
 fn test_restore_keyspace_with_failed_store() {
     test_util::init_log_for_test();
-    test_restore_keyspace_with_failed_store_impl(true, false, false);
-    test_restore_keyspace_with_failed_store_impl(false, true, false);
-    test_restore_keyspace_with_failed_store_impl(true, true, false);
-    test_restore_keyspace_with_failed_store_impl(true, true, true);
+    let cases = vec![
+        // fail_on_backup, fail_on_restore, fail_on_same_node, expected
+        (true, false, false, RestoreResult::AlwaysSucceed),
+        (false, true, false, RestoreResult::DependsOnTolerateErr),
+        (true, true, false, RestoreResult::AlwaysFail),
+        (true, true, true, RestoreResult::AlwaysSucceed),
+    ];
+    for (fail_on_backup, fail_on_restore, fail_on_same_node, expected) in cases {
+        test_restore_keyspace_with_failed_store_impl(
+            fail_on_backup,
+            fail_on_restore,
+            fail_on_same_node,
+            expected,
+        );
+    }
 }
 
-// fail_on_same_node: backup and restore fail on the same node.
+// fail_on_same_node: whether backup and restore fail on the same node.
 fn test_restore_keyspace_with_failed_store_impl(
     fail_on_backup: bool,
     fail_on_restore: bool,
     fail_on_same_node: bool,
+    expected: RestoreResult,
 ) {
     info!("test_restore_keyspace_with_failed_store_impl";
         "fail_on_backup" => fail_on_backup,
         "fail_on_restore" => fail_on_restore,
         "fail_on_same_node" => fail_on_same_node,
+        "expected" => ?expected,
     );
     const KEYSPACE_ID: u32 = 1;
 
@@ -1061,9 +1082,6 @@ fn test_restore_keyspace_with_failed_store_impl(
         ..Default::default()
     };
 
-    // If fail_on_restore, restore keyspace will fail when tolerate error is
-    // disabled, unless the failed store is not in backup.
-    let should_success = !fail_on_restore || fail_on_backup && fail_on_same_node;
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
@@ -1076,14 +1094,18 @@ fn test_restore_keyspace_with_failed_store_impl(
         None,
         reporter.clone(),
     );
-    assert_eq!(res.is_ok(), should_success);
+    assert_eq!(
+        res.is_ok(),
+        expected == RestoreResult::AlwaysSucceed,
+        "res: {:?}, expected: {:?}",
+        res,
+        expected
+    );
 
     // Update tolerate error config and restore keyspace again.
     restore_config.tolerate_err = 1;
 
     // Restore keyspace.
-    // It's not allowed to tolerate restore error on backup with tolerated error.
-    let should_fail = fail_on_backup && fail_on_restore && !fail_on_same_node;
     let res_tolerated = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
@@ -1096,7 +1118,13 @@ fn test_restore_keyspace_with_failed_store_impl(
         None,
         reporter,
     );
-    assert_eq!(res_tolerated.is_err(), should_fail);
+    assert_eq!(
+        res_tolerated.is_err(),
+        expected == RestoreResult::AlwaysFail,
+        "res: {:?}, expected: {:?}",
+        res,
+        expected
+    );
 
     // Verify restored data.
     if res.is_err() && res_tolerated.is_err() {
@@ -1110,6 +1138,7 @@ fn test_restore_keyspace_with_failed_store_impl(
     oss.shutdown();
 }
 
+// Stop random node when `node_id` is `None`.
 fn stop_node(cluster: &mut ServerCluster, force: bool, node_id: Option<u16>) -> u16 {
     let failed_node_id = node_id.unwrap_or_else(|| {
         let node_ids = cluster.get_nodes();

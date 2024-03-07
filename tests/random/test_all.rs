@@ -124,6 +124,7 @@ fn test_random_all() {
         timeout_restore_snapshot: ReadableDuration::secs(30),
         timeout_fetch_wal: ReadableDuration::secs(10),
         tolerate_err: 1,
+        strict_tolerate: true,
         max_retry: 20,
         ..Default::default()
     };
