@@ -261,7 +261,7 @@ pub(crate) fn spawn_restore_keyspace(
                 restored_keyspace = match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
-                    config,
+                    config.clone(),
                     source_keyspace,
                     target_keyspace,
                     &backup_name,
