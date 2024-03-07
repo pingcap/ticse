@@ -33,6 +33,7 @@ use crate::{
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
 // Use small duration to cover scene of error tolerance more easily.
 const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(1);
+const RFENGINE_HTTP_ERROR_RETRY_TIMES: usize = 20;
 
 pub(crate) fn do_restore_keyspace(
     pd_client: Arc<dyn PdClient>,
@@ -112,7 +113,7 @@ pub(crate) fn spawn_backup(
             }
             let backup_file = match backup_worker.instant_backup(do_lightweight_backup).await {
                 Ok(backup_file) => backup_file,
-                Err(err) if is_backup_error_retryable(&err, config.tolerate_err) => {
+                Err(err) if is_backup_error_retryable(&err) => {
                     warn!("backup failed, retry: {:?}", err);
                     continue;
                 }
@@ -152,11 +153,14 @@ pub(crate) fn spawn_backup(
     })
 }
 
-fn is_backup_error_retryable(err: &Error, tolerate_err: usize) -> bool {
+// `Error::HttpError` is retryable even thought `tolerate_err` > 0, as there are
+// chances that backup is performed across the restart of more than one store.
+fn is_backup_error_retryable(err: &Error) -> bool {
     match err {
-        Error::MetaNotFound(_) | Error::IncrementalBackupToleratedError(_) => true,
-        Error::HttpError(_) => tolerate_err == 0,
-        Error::SharedError(err) => is_backup_error_retryable(err.inner(), tolerate_err),
+        Error::MetaNotFound(_)
+        | Error::HttpError(_)
+        | Error::IncrementalBackupToleratedError(_) => true,
+        Error::SharedError(err) => is_backup_error_retryable(err.inner()),
         _ => false,
     }
 }
@@ -200,7 +204,7 @@ pub(crate) fn spawn_restore_keyspace(
 
         let start_time = Instant::now();
         sleep(Duration::from_secs(3));
-        while start_time.saturating_elapsed() < timeout {
+        'outer: while start_time.saturating_elapsed() < timeout {
             let backup = match keyspace_manager.get_random_backup(&mut rng) {
                 Some(backup) => backup,
                 None => {
@@ -234,7 +238,8 @@ pub(crate) fn spawn_restore_keyspace(
             let config_tolerate_err = config.tolerate_err;
 
             // TODO: test without blocking write workloads.
-            let restored_keyspace = {
+            let mut restored_keyspace = None;
+            'inner: for _ in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
@@ -253,7 +258,7 @@ pub(crate) fn spawn_restore_keyspace(
                 // during the whole backup process, which is not efficient.
                 // And actually there are only trivial differences between PiTR and snapshot
                 // restore.
-                let restored_keyspace = match do_restore_keyspace(
+                restored_keyspace = match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
                     config,
@@ -263,11 +268,18 @@ pub(crate) fn spawn_restore_keyspace(
                     Some(backup.backup_ts),
                     reporter.clone(),
                 ) {
-                    Ok(res) => res,
+                    Ok(res) => Some(res),
                     Err(Error::BackupEmptyForKeyspace(_)) => {
                         // Empty backup will happen on newly created keyspace. Retry.
                         warn!("{} backup is empty, retry", tag);
-                        continue;
+                        continue 'outer;
+                    }
+                    Err(Error::RfengineHttpError(err)) => {
+                        // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
+                        // as there are chances that restoration is performed across the restart of
+                        // more than one store.
+                        warn!("{} meet RfengineHttpError, retry", tag; "err" => ?err);
+                        continue 'inner;
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
                 };
@@ -299,8 +311,13 @@ pub(crate) fn spawn_restore_keyspace(
                     );
                 }
 
-                restored_keyspace
-            };
+                break;
+            }
+            assert!(
+                restored_keyspace.is_some(),
+                "{} RfengineHttpError retry limit exceeded",
+                tag
+            );
             info!("{} restore keyspace success", tag; "res" => ?restored_keyspace);
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
