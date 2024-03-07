@@ -394,7 +394,7 @@ mod tests {
 
         // a release lock, and get wakeup list
         let wakeup = latches.release(&lock_a, cid_a, None);
-        assert_eq!(wakeup[0], cid_c);
+        assert!(wakeup.is_empty());
 
         // c acquire lock failed again, cause b occupied slot 4
         acquired_c = latches.acquire(&mut lock_c, cid_c);
