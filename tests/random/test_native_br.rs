@@ -88,9 +88,11 @@ pub(crate) fn spawn_backup(
             // 3. As the keyspace of backup determines the keyspace to restore, we pick the
             //    random keyspace uniformly, to generate the scenario that some big
             //    keyspaces are never restored.
-            let keyspace_id = {
+            let (keyspace_id, do_lightweight_backup) = {
                 let mut rng = rand::thread_rng();
-                keyspace_manager.get_uniform_random_keyspace(&mut rng)
+                let keyspace_id = keyspace_manager.get_uniform_random_keyspace(&mut rng);
+                let do_lightweight_backup = rng.gen_ratio(4, 5);
+                (keyspace_id, do_lightweight_backup)
             };
 
             let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
@@ -103,8 +105,6 @@ pub(crate) fn spawn_backup(
             // data after `backup_ts`.
             // See https://github.com/tidbcloud/cloud-storage-engine/issues/1094.
             let shared_guard = guard.downgrade();
-
-            let do_lightweight_backup = keyspace_id % 4 > 0; // 3/4 will do lightweight backup.
 
             if do_lightweight_backup {
                 info!("spawn lightweight backup");
@@ -204,7 +204,7 @@ pub(crate) fn spawn_restore_keyspace(
 
         let start_time = Instant::now();
         sleep(Duration::from_secs(3));
-        'outer: while start_time.saturating_elapsed() < timeout {
+        'next_restore: while start_time.saturating_elapsed() < timeout {
             let backup = match keyspace_manager.get_random_backup(&mut rng) {
                 Some(backup) => backup,
                 None => {
@@ -239,7 +239,7 @@ pub(crate) fn spawn_restore_keyspace(
 
             // TODO: test without blocking write workloads.
             let mut restored_keyspace = None;
-            'inner: for _ in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
+            'inner_retry: for _ in 0..RFENGINE_HTTP_ERROR_RETRY_TIMES {
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
@@ -272,14 +272,14 @@ pub(crate) fn spawn_restore_keyspace(
                     Err(Error::BackupEmptyForKeyspace(_)) => {
                         // Empty backup will happen on newly created keyspace. Retry.
                         warn!("{} backup is empty, retry", tag);
-                        continue 'outer;
+                        continue 'next_restore;
                     }
                     Err(Error::RfengineHttpError(err)) => {
                         // We would still meet `RfengineHttpError` even thought `tolerate_err` > 0,
                         // as there are chances that restoration is performed across the restart of
                         // more than one store.
                         warn!("{} meet RfengineHttpError, retry", tag; "err" => ?err);
-                        continue 'inner;
+                        continue 'inner_retry;
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
                 };
@@ -313,11 +313,9 @@ pub(crate) fn spawn_restore_keyspace(
 
                 break;
             }
-            assert!(
-                restored_keyspace.is_some(),
-                "{} RfengineHttpError retry limit exceeded",
-                tag
-            );
+            let restored_keyspace = restored_keyspace.unwrap_or_else(|| {
+                panic!("{} RfengineHttpError retry limit exceeded", tag);
+            });
             info!("{} restore keyspace success", tag; "res" => ?restored_keyspace);
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
