@@ -978,6 +978,8 @@ fn test_restore_keyspace_with_failed_store_impl(
     let reporter = Arc::new(DummyStepReporter::default());
     let runtime = Runtime::new().unwrap();
 
+    // Use number of nodes of 3 to make sure that every node has WAL chunks not
+    // flushed yet.
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.target_file_size = ReadableSize::mb(512); // To prevent WAL to compact.
@@ -1035,7 +1037,7 @@ fn test_restore_keyspace_with_failed_store_impl(
     client.verify_data_with_ref_store();
 
     if fail_on_restore {
-        // Force stop one node without flush the last wal chunk to dfs.
+        // Force stop one node without flush the last WAL chunk to DFS.
         let restore_failed_node = match backup_failed_node {
             Some(node_id) => {
                 let node_id = if fail_on_same_node {
@@ -1059,8 +1061,8 @@ fn test_restore_keyspace_with_failed_store_impl(
         ..Default::default()
     };
 
-    // If fail_on_restore, restore keyspace will fail without tolerate error.
-    // Exception: the failed store is not in backup.
+    // If fail_on_restore, restore keyspace will fail when tolerate error is
+    // disabled, unless the failed store is not in backup.
     let should_success = !fail_on_restore || fail_on_backup && fail_on_same_node;
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
@@ -1080,7 +1082,7 @@ fn test_restore_keyspace_with_failed_store_impl(
     restore_config.tolerate_err = 1;
 
     // Restore keyspace.
-    // Tolerate restore error on backup with tolerated error is not allowed.
+    // It's not allowed to tolerate restore error on backup with tolerated error.
     let should_fail = fail_on_backup && fail_on_restore && !fail_on_same_node;
     let res_tolerated = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,

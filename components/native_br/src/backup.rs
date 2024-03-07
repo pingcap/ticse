@@ -316,7 +316,7 @@ pub fn backup_cluster_with_ts(
         } else {
             // Treat tolerated error in incremental backup as error, to make sure that
             // the `config.tolerate_err` will not be violated.
-            info!("incremental backup: last_backup_meta.tolerated_err > 0"; "store_id" => store.id, "backup_meta" => ?cluster_backup_meta);
+            info!("incremental backup: last_backup.tolerated_err > 0"; "store_id" => store.id, "backup" => ?cluster_backup_meta);
             tx.send(Err(Error::IncrementalBackupToleratedError(store.id)))
                 .unwrap();
         }
@@ -455,15 +455,10 @@ fn get_backup_config(
         let store_meta = backup_meta
             .get_stores()
             .iter()
-            .find(|s| s.get_store_id() == store_id);
-        match store_meta {
-            Some(store_meta) => {
-                let last_wal = store_meta.get_wal_chunks().last().unwrap();
-                config.wal_epoch = last_wal.epoch;
-                config.start_offset = last_wal.get_end_off();
-            }
-            None => return None,
-        }
+            .find(|s| s.get_store_id() == store_id)?;
+        let last_wal = store_meta.get_wal_chunks().last().unwrap();
+        config.wal_epoch = last_wal.epoch;
+        config.start_offset = last_wal.get_end_off();
     }
     Some(config)
 }

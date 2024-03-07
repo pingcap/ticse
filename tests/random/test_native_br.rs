@@ -25,7 +25,10 @@ use test_pd_client::TestPdClient;
 use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
-use crate::{create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, RESTORE_COUNTER};
+use crate::{
+    create_new_keyspace, BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, RESTORE_COUNTER,
+    RESTORE_TOLERATED_ERR_COUNTER,
+};
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
 const FETCH_WAL_TIMEOUT_TOLERATE_ERR: ReadableDuration = ReadableDuration::secs(5); // Small duration to cover scene of error tolerance more easily.
@@ -127,16 +130,14 @@ pub(crate) fn spawn_backup(
                 "instant backup success, keyspace {}, lightweight {}, file {:?}, backup_meta {:?}",
                 keyspace_id, do_lightweight_backup, backup_file, backup_meta,
             );
-            assert!(
-                backup_meta.tolerated_err <= config.tolerate_err as u32,
-                "backup_meta: {:?}",
-                backup_meta
-            );
 
-            if backup_meta.tolerated_err > 0 {
-                BACKUP_TOLERATED_ERR_COUNTER.fetch_add(1, Ordering::SeqCst);
-            }
             BACKUP_COUNTER.fetch_add(1, Ordering::SeqCst);
+
+            assert!(backup_meta.tolerated_err as usize <= config.tolerate_err);
+            if backup_meta.tolerated_err > 0 {
+                BACKUP_TOLERATED_ERR_COUNTER
+                    .fetch_add(backup_meta.tolerated_err as usize, Ordering::Relaxed);
+            }
 
             let backup_elapsed = last_backup_time.saturating_elapsed();
             // No less than 1 second to avoid generating the same backup name.
@@ -224,14 +225,15 @@ pub(crate) fn spawn_restore_keyspace(
             let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
 
             let mut config = restore_config.clone();
-            config.timeout_fetch_wal = if backup_meta.tolerated_err > 0 {
+            config.timeout_fetch_wal = if backup_meta.tolerated_err == 0 {
                 FETCH_WAL_TIMEOUT_TOLERATE_ERR
             } else {
                 FETCH_WAL_TIMEOUT
             };
+            let config_tolerate_err = config.tolerate_err;
 
             // TODO: test without blocking write workloads.
-            {
+            let restored_keyspace = {
                 let lock = keyspace_manager.get_keyspace_lock(target_keyspace);
                 let _guard = runtime.block_on(lock.mutex_lock());
 
@@ -250,7 +252,7 @@ pub(crate) fn spawn_restore_keyspace(
                 // during the whole backup process, which is not efficient.
                 // And actually there are only trivial differences between PiTR and snapshot
                 // restore.
-                match do_restore_keyspace(
+                let restored_keyspace = match do_restore_keyspace(
                     pd_client.clone(),
                     &runtime,
                     config,
@@ -260,14 +262,14 @@ pub(crate) fn spawn_restore_keyspace(
                     Some(backup.backup_ts),
                     reporter.clone(),
                 ) {
-                    Ok(_) => {}
+                    Ok(res) => res,
                     Err(Error::BackupEmptyForKeyspace(_)) => {
                         // Empty backup will happen on newly created keyspace. Retry.
                         warn!("{} backup is empty, retry", tag);
                         continue;
                     }
                     Err(err) => panic!("{} restore failed: {:?}", tag, err),
-                }
+                };
                 keyspace_manager.restore_keyspace(&tag, backup, target_keyspace);
 
                 // To find data corruption early, and generate read workload as well.
@@ -295,9 +297,17 @@ pub(crate) fn spawn_restore_keyspace(
                         tag, verify_res
                     );
                 }
-            }
-            info!("{} restore keyspace success", tag);
+
+                restored_keyspace
+            };
+            info!("{} restore keyspace success", tag; "res" => ?restored_keyspace);
             RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+            assert!(restored_keyspace.tolerated_err <= config_tolerate_err);
+            if restored_keyspace.tolerated_err > 0 {
+                RESTORE_TOLERATED_ERR_COUNTER
+                    .fetch_add(restored_keyspace.tolerated_err, Ordering::Relaxed);
+            }
 
             sleep(Duration::from_secs(rng.gen_range(0..10)));
         }

@@ -459,7 +459,7 @@ pub fn restore_keyspace(
         target_keyspace_id,
         ts: truncate_ts,
         restore_bytes,
-        tolerated_err: cluster.tolerated_rfengine_http_err(),
+        tolerated_err: cluster.tolerated_err(),
     };
     Ok(restore_ret)
 }
@@ -656,7 +656,7 @@ pub struct BackupCluster {
 
     meta_sender: Option<mpsc::Sender<StoreMsg>>,
 
-    tolerated_rfengine_http_err: usize,
+    tolerated_err: usize,
     // new members need to check if need to clear in reset_keyspace.
 }
 
@@ -708,7 +708,7 @@ impl BackupCluster {
             shards_need_truncate: Default::default(),
             meta_applier: None,
             meta_sender: None,
-            tolerated_rfengine_http_err: 0,
+            tolerated_err: 0,
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -759,7 +759,7 @@ impl BackupCluster {
                         err
                     );
                     tolerate_err -= 1;
-                    cluster.tolerated_rfengine_http_err += 1;
+                    cluster.tolerated_err += 1;
                 }
                 Err(err) => return Err(err),
                 Ok(()) => {}
@@ -1904,7 +1904,7 @@ impl BackupCluster {
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
-        self.tolerated_rfengine_http_err = 0;
+        self.tolerated_err = 0;
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
         for store in &cluster_meta.stores {
@@ -1930,8 +1930,8 @@ impl BackupCluster {
             .map(|x| x.to_vec())
     }
 
-    fn tolerated_rfengine_http_err(&self) -> usize {
-        self.tolerated_rfengine_http_err
+    fn tolerated_err(&self) -> usize {
+        self.tolerated_err
     }
 }
 
