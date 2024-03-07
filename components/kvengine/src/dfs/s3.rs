@@ -10,7 +10,7 @@ use std::{
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
-use engine_traits::{GetObjectOptions, ObjectStorage};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use farmhash::fingerprint64;
 use futures::StreamExt;
 use http::StatusCode;
@@ -23,8 +23,8 @@ use rusoto_core::{
     HttpClient, HttpDispatchError, Region, RusotoError,
 };
 use rusoto_s3::{
-    CopyObjectError, DeleteObjectError, DeleteObjectTaggingError, GetObjectError,
-    GetObjectTaggingError, ListObjectsV2Error, PutObjectError, PutObjectTaggingError,
+    CopyObjectError, DeleteObjectError, GetObjectError, GetObjectTaggingError, HeadObjectError,
+    ListObjectsV2Error, PutObjectError,
 };
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
@@ -37,8 +37,11 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub const STORAGE_CLASS_DEFAULT: &str = "STANDARD";
+pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
+pub const STORAGE_CLASS_INTELLIGENT_TIERING: &str = "INTELLIGENT_TIERING";
+pub const STORAGE_CLASS_STANDARD: &str = "STANDARD";
 pub const STORAGE_CLASS_STANDARD_IA: &str = "STANDARD_IA";
+pub const STORAGE_CLASS_GLACIER_IR: &str = "GLACIER_IR";
 
 const AWS_DOMAIN_STRING: &str = "amazonaws";
 
@@ -185,6 +188,10 @@ impl S3FsCore {
         format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
     }
 
+    pub fn txn_chunk_key(&self, id: u64) -> String {
+        format!("{}/txn/{}.txn", self.prefix, id)
+    }
+
     pub fn get_prefix(&self) -> String {
         self.prefix.clone()
     }
@@ -324,11 +331,61 @@ impl S3FsCore {
         }
     }
 
-    pub async fn is_removed(&self, file_id: u64) -> Result<bool, dfs::Error> {
+    pub async fn list_folders(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+    ) -> crate::dfs::Result<Vec<String>> {
+        let prefix = format!("{}/{}", self.prefix.clone(), prefix);
+        let delimiter = delimiter.unwrap_or("/");
         let mut retry_cnt = 0;
         loop {
-            let key = self.file_key(file_id);
-            let req = self.new_tagging_request("GET", &key);
+            let mut req = self.new_request("GET", "");
+            let mut params = Params::new();
+            params.put("list-type", "2");
+            params.put("start-after", &prefix);
+            params.put("prefix", &prefix);
+            params.put("delimiter", delimiter);
+            req.set_params(params);
+            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
+            if result.is_ok() {
+                let response = result.unwrap();
+                let body_res = self.read_body(response).await;
+                if body_res.is_ok() {
+                    let body = body_res.unwrap();
+                    let body_str = body.to_str().unwrap();
+                    let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
+                    let prefixes = list
+                        .common_prefixes
+                        .into_iter()
+                        .map(|p| p.prefix)
+                        .collect::<Vec<_>>();
+                    return Ok(prefixes);
+                } else {
+                    result = Err(body_res.unwrap_err().into());
+                }
+            }
+            let err = result.unwrap_err();
+            if self.is_err_not_found(&err) {
+                return Ok(vec![]);
+            } else if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
+                retry_cnt += 1;
+                let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
+                tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
+                continue;
+            }
+            error!(
+                "failed to list folders prefix {}, reach max retry count {}, err {:?}",
+                prefix, MAX_RETRY_COUNT, err,
+            );
+            return Err(err.into());
+        }
+    }
+
+    pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
+        let mut retry_cnt = 0;
+        loop {
+            let req = self.new_tagging_request("GET", file_key);
             let mut result = self
                 .dispatch(req, GetObjectTaggingError::from_response)
                 .await;
@@ -348,7 +405,7 @@ impl S3FsCore {
             if let RusotoError::Service(_) = err {
                 return Err(dfs::Error::S3(format!(
                     "Get file {} tagging fail {:?}",
-                    file_id, err
+                    file_key, err
                 )));
             }
             if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
@@ -356,15 +413,44 @@ impl S3FsCore {
                 let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
                 warn!(
                     "Get file {} tagging fail {:?}, retry_cnt {}, retry after {}ms",
-                    file_id, err, retry_cnt, retry_sleep
+                    file_key, err, retry_cnt, retry_sleep
                 );
                 tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                 continue;
             }
             return Err(dfs::Error::S3(format!(
                 "Get file {} tagging, reach max retry count {}, err {:?}",
-                file_id, MAX_RETRY_COUNT, err,
+                file_key, MAX_RETRY_COUNT, err,
             )));
+        }
+    }
+
+    pub async fn exist(&self, key: String, file_name: String) -> Result<bool, dfs::Error> {
+        let mut retry_cnt = 0;
+        loop {
+            let req = self.new_request("HEAD", &key);
+            let result = self.dispatch(req, HeadObjectError::from_response).await;
+            if result.is_ok() {
+                return Ok(true);
+            }
+            let err = result.unwrap_err();
+            if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
+                warn!("file {} not exist, err msg {}", &file_name, err_msg);
+                return Ok(false);
+            }
+            if self.is_err_not_found(&err) {
+                warn!("file {} not exist, err {}", &file_name, err.to_string());
+                return Ok(false);
+            }
+            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
+            {
+                KVENGINE_DFS_RETRY_COUNTER_VEC
+                    .with_label_values(&["head"])
+                    .inc();
+                warn!("retry head file {}, error {:?}", &file_name, &err);
+                continue;
+            }
+            return Err(dfs::Error::S3(err.to_string()));
         }
     }
 
@@ -462,7 +548,17 @@ impl S3FsCore {
             let err = result.unwrap_err();
             if let RusotoError::Service(GetObjectError::NoSuchKey(err_msg)) = &err {
                 error!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Err(err.into());
+                return Err(dfs::Error::NoSuchKey(format!(
+                    "file {} not exist,",
+                    &file_name
+                )));
+            }
+            if self.is_err_not_found(&err) {
+                error!("file {} not exist, err {}", &file_name, err.to_string());
+                return Err(dfs::Error::NoSuchKey(format!(
+                    "file {} not exist,",
+                    &file_name
+                )));
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
@@ -482,12 +578,50 @@ impl S3FsCore {
         data: Bytes,
         file_name: String,
     ) -> crate::dfs::Result<()> {
+        self.put_object_with_options(key, data, file_name, None, None, None)
+            .await
+    }
+
+    pub async fn put_object_with_options(
+        &self,
+        key: String,
+        data: Bytes,
+        file_name: String,
+        tagging: Option<&Tagging>,
+        storage_class: Option<&str>,
+        checksum: Option<u32>, // checksum saved in big-endian order
+    ) -> crate::dfs::Result<()> {
         let mut retry_cnt = 0;
         let start_time = Instant::now();
         let data_len = data.len();
         loop {
             let mut req = self.new_request("PUT", &key);
             req.add_header("Content-Length", &format!("{}", data.len()));
+            if let Some(tagging) = tagging {
+                req.add_header("x-amz-tagging", &tagging.to_url_encoded());
+            }
+            if let Some(storage_class) = storage_class.as_ref() {
+                if self.is_on_aws() {
+                    req.add_header("x-amz-storage-class", storage_class);
+                } else {
+                    debug!(
+                        "{} ignore storage_class {} which is not supported by {}",
+                        key, storage_class, self.hostname
+                    );
+                }
+            }
+            if let Some(checksum) = checksum {
+                if self.is_on_aws() {
+                    // `x-amz-checksum-crc32c` value is base64 encoded in big-endian order.
+                    let checksum = base64::encode(checksum.to_be_bytes());
+                    req.add_header("x-amz-checksum-crc32c", &checksum);
+                } else {
+                    debug!(
+                        "{} ignore x-amz-checksum-crc32c which is not supported by {}",
+                        key, self.hostname
+                    );
+                }
+            }
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
@@ -590,83 +724,45 @@ impl S3FsCore {
     /// only AWS S3 support storage class.
     pub async fn copy_object(
         &self,
-        source_file_id: u64,
-        target_file_id: u64,
+        source_key: &str,
+        target_key: &str,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
         let mut retry_cnt = 0;
-        let mut copied = false;
-        let source_key = format!("{}/{}", self.bucket, self.file_key(source_file_id));
-        let target_key = self.file_key(target_file_id);
-
+        let full_source_key = format!("{}/{}", self.bucket, source_key);
         loop {
-            if !copied {
-                let mut req = self.new_request("PUT", &target_key);
-                req.add_header("x-amz-copy-source", &source_key);
-                req.add_header("x-amz-metadata-directive", "REPLACE");
-                if let Some(target_tagging) = target_tagging {
-                    req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
-                    req.add_header("x-amz-tagging-directive", "REPLACE");
-                }
-                if let Some(target_storage_class) = target_storage_class.as_ref() {
-                    if self.is_on_aws() {
-                        req.add_header("x-amz-storage-class", target_storage_class);
-                    } else {
-                        debug!(
-                            "{} ignore target_storage_class {} which is not supported by {}",
-                            target_file_id, target_storage_class, self.hostname
-                        );
-                    }
-                }
-                if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
-                    if retry_cnt < MAX_RETRY_COUNT {
-                        retry_cnt += 1;
-                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                        warn!(
-                            "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
-                            target_file_id, retry_cnt, retry_sleep, err,
-                        );
-                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                        continue;
-                    } else {
-                        let err_msg = format!(
-                            "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                            target_file_id, source_file_id, MAX_RETRY_COUNT, err,
-                        );
-                        error!("{}", err_msg);
-                        return Err(dfs::Error::S3(err_msg));
-                    }
-                }
-                copied = true;
+            let mut req = self.new_request("PUT", target_key);
+            req.add_header("x-amz-copy-source", &full_source_key);
+            req.add_header("x-amz-metadata-directive", "REPLACE");
+            if let Some(target_tagging) = target_tagging {
+                req.add_header("x-amz-tagging", &target_tagging.to_url_encoded());
+                req.add_header("x-amz-tagging-directive", "REPLACE");
             }
-
-            if target_tagging.is_none() || !self.hostname.contains("ksyuncs.com") {
-                return Ok(());
+            if let Some(target_storage_class) = target_storage_class.as_ref() {
+                if self.is_on_aws() {
+                    req.add_header("x-amz-storage-class", target_storage_class);
+                } else {
+                    debug!(
+                        "{} ignore target_storage_class {} which is not supported by {}",
+                        target_key, target_storage_class, self.hostname
+                    );
+                }
             }
-
-            // ks3 doesn't support copy object with tagging, workaround to send another
-            // request. TODO: remove it when KS3 fixed the compatibility issue.
-            let target_tagging = target_tagging.unwrap();
-            let mut req = self.new_tagging_request("PUT", &target_key);
-            let tagging_xml = target_tagging.to_xml();
-            let stream = futures::stream::once(async move { Ok(Bytes::from(tagging_xml)) });
-            req.set_content_type("application/xml".to_string());
-            req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            if let Err(err) = self
-                .dispatch(req, PutObjectTaggingError::from_response)
-                .await
-            {
+            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
                 if retry_cnt < MAX_RETRY_COUNT {
                     retry_cnt += 1;
                     let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    warn!("retry tagging file {}, error {:?}", target_file_id, &err);
+                    warn!(
+                        "retry copy file {}, retry count {}, retry after {}ms, err {:?}",
+                        target_key, retry_cnt, retry_sleep, err,
+                    );
                     tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                     continue;
                 } else {
                     let err_msg = format!(
-                        "failed to tagging file {}, reach max retry count {}, err {:?}",
-                        target_file_id, MAX_RETRY_COUNT, err,
+                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
+                        target_key, source_key, MAX_RETRY_COUNT, err,
                     );
                     error!("{}", err_msg);
                     return Err(dfs::Error::S3(err_msg));
@@ -676,41 +772,12 @@ impl S3FsCore {
         }
     }
 
-    async fn _remove_file_tagging(&self, file_id: u64) -> Result<(), dfs::Error> {
-        let mut retry_cnt = 0;
-        loop {
-            let key = self.file_key(file_id);
-            let req = self.new_tagging_request("DELETE", &key);
-            if let Err(err) = self
-                .dispatch(req, DeleteObjectTaggingError::from_response)
-                .await
-            {
-                if retry_cnt < MAX_RETRY_COUNT {
-                    retry_cnt += 1;
-                    warn!(
-                        "{}nd retry remove file {} tag error {:?}",
-                        retry_cnt, file_id, &err
-                    );
-                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                    continue;
-                } else {
-                    return Err(dfs::Error::S3(format!(
-                        "Failed to remove file {} tag, reach max retry count {}, err {:?}",
-                        file_id, MAX_RETRY_COUNT, err,
-                    )));
-                }
-            }
-            return Ok(());
-        }
-    }
-
-    pub async fn retain_file(&self, file_id: u64) -> Result<(), dfs::Error> {
-        if self.is_removed(file_id).await? {
+    pub async fn retain_file(&self, file_key: &str) -> Result<(), dfs::Error> {
+        if self.is_removed(file_key).await? {
             let empty_tagging = Tagging::default();
             self.copy_object(
-                file_id,
-                file_id,
+                file_key,
+                file_key,
                 Some(&empty_tagging),
                 Some(STORAGE_CLASS_DEFAULT),
             )
@@ -740,9 +807,16 @@ impl ObjectStorage for S3Fs {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
             handles.push(runtime.spawn(async move {
-                fs.put_object(full_key, data, key.clone())
-                    .await
-                    .map_err(|err| format!("put {} failed {:?}", &key, err))
+                fs.put_object_with_options(
+                    full_key,
+                    data,
+                    key.clone(),
+                    None,
+                    Some(STORAGE_CLASS_INTELLIGENT_TIERING),
+                    None,
+                )
+                .await
+                .map_err(|err| format!("put {} failed {:?}", &key, err))
             }));
         }
 
@@ -792,6 +866,19 @@ impl ObjectStorage for S3Fs {
         }
         Ok(objects)
     }
+
+    fn list_objects(
+        &self,
+        start_after: &str,
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> Result<(Vec<ListObjectContent>, Option<String>), String> {
+        let runtime = self.get_runtime();
+        runtime
+            .block_on(self.list(start_after, prefix, max_keys))
+            .map(|v| (v.0, v.2))
+            .map_err(|err| format!("list failed {:?}", err))
+    }
 }
 
 #[async_trait]
@@ -806,16 +893,29 @@ impl Dfs for S3Fs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> crate::dfs::Result<()> {
-        self.put_object(self.file_key(file_id), data, file_id.to_string())
-            .await
+        // Calculate checksum for the file. This can be used to ensure the data
+        // integrity when saving to dfs (s3 only) and verify the data integrity when
+        // getting objects from dfs.
+        let checksum = if self.is_on_aws() {
+            Some(crc32c::crc32c(&data))
+        } else {
+            None
+        };
+        self.put_object_with_options(
+            self.file_key(file_id),
+            data,
+            file_id.to_string(),
+            None,
+            Some(STORAGE_CLASS_INTELLIGENT_TIERING),
+            checksum,
+        )
+        .await
     }
 
     /// Logically remove the file on S3 by tagging with "deleted=true".
     /// And the file would be permanently removed after `gc_lifetime`. See
     /// `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, _opts: Options) {
-        // TODO: Reuse `copy_object` method.
-
         // Only AWS supports storage class.
         let target_storage_class = if self.is_on_aws() {
             let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
@@ -823,72 +923,16 @@ impl Dfs for S3Fs {
         } else {
             None
         };
-
-        let mut retry_cnt = 0;
-        let mut copied = false;
-        loop {
-            let key = self.file_key(file_id);
-            // Copy object to update the creation time, as the s3 clean policy
-            // depends on the creation time.
-            if !copied {
-                let mut req = self.new_request("PUT", &key);
-                req.add_header("x-amz-copy-source", &format!("{}/{}", self.bucket, key));
-                req.add_header("x-amz-metadata-directive", "REPLACE");
-                req.add_header("x-amz-tagging", "deleted=true");
-                req.add_header("x-amz-tagging-directive", "REPLACE");
-                if let Some(target_storage_class) = target_storage_class {
-                    req.add_header("x-amz-storage-class", target_storage_class);
-                }
-                if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
-                    if retry_cnt < MAX_RETRY_COUNT {
-                        retry_cnt += 1;
-                        let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                        warn!(
-                            "retry remove file {}, retry count {}, retry after {}ms, err {:?}",
-                            file_id, retry_cnt, retry_sleep, err,
-                        );
-                        tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                        continue;
-                    } else {
-                        error!(
-                            "failed to remove file {}, reach max retry count {}, err {:?}",
-                            file_id, MAX_RETRY_COUNT, err,
-                        );
-                        return;
-                    }
-                }
-                copied = true;
-            }
-            if !self.hostname.contains("ksyuncs.com") {
-                return;
-            }
-            // ks3 doesn't support copy object with tagging, workaround to send another
-            // request. TODO: remove it when KS3 fixed the compatibility issue.
-            let mut req = self.new_tagging_request("PUT", &key);
-            let tagging = Tagging::new_single_deleted();
-            let tagging_xml = quick_xml::se::to_string(&tagging).unwrap();
-            let stream = futures::stream::once(async move { Ok(Bytes::from(tagging_xml)) });
-            req.set_content_type("application/xml".to_string());
-            req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            if let Err(err) = self
-                .dispatch(req, PutObjectTaggingError::from_response)
-                .await
-            {
-                if retry_cnt < MAX_RETRY_COUNT {
-                    retry_cnt += 1;
-                    let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
-                    tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
-                    warn!("retry remove file {}, error {:?}", file_id, &err);
-                    continue;
-                } else {
-                    error!(
-                        "failed to remove file {}, reach max retry count {}, err {:?}",
-                        file_id, MAX_RETRY_COUNT, err,
-                    );
-                }
-            }
-            return;
-        }
+        let target_tagging = Tagging::new_single_deleted();
+        let file_key = self.file_key(file_id);
+        let _ = self
+            .copy_object(
+                &file_key,
+                &file_key,
+                Some(&target_tagging),
+                target_storage_class,
+            )
+            .await;
     }
 
     /// Permanently remove the file on S3.
@@ -905,6 +949,39 @@ impl Dfs for S3Fs {
             .await
     }
 
+    async fn read_txn_chunk(&self, id: u64) -> dfs::Result<Bytes> {
+        self.get_object(
+            self.txn_chunk_key(id),
+            id.to_string(),
+            GetObjectOptions::default(),
+        )
+        .await
+    }
+
+    async fn create_txn_chunk(&self, id: u64, data: Bytes) -> dfs::Result<()> {
+        self.put_object(self.txn_chunk_key(id), data, id.to_string())
+            .await
+    }
+
+    async fn remove_txn_chunk(&self, id: u64) {
+        // Only AWS supports storage class.
+        let target_storage_class = if self.is_on_aws() {
+            Some(STORAGE_CLASS_STANDARD_IA)
+        } else {
+            None
+        };
+        let target_tagging = Tagging::new_single_deleted();
+        let chunk_key = self.txn_chunk_key(id);
+        let _ = self
+            .copy_object(
+                &chunk_key,
+                &chunk_key,
+                Some(&target_tagging),
+                target_storage_class,
+            )
+            .await;
+    }
+
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
     }
@@ -914,6 +991,7 @@ impl Dfs for S3Fs {
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ListObjects {
+    pub common_prefixes: Vec<CommonPrefix>,
     pub contents: Vec<ListObjectContent>,
     pub is_truncated: bool,
 }
@@ -921,11 +999,8 @@ pub struct ListObjects {
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "PascalCase")]
-pub struct ListObjectContent {
-    pub key: String,
-    pub last_modified: String,
-    pub storage_class: String,
-    pub size: u64, // in bytes.
+pub struct CommonPrefix {
+    pub prefix: String,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -1070,7 +1145,7 @@ mod tests {
 
     #[test]
     fn test_s3() {
-        crate::tests::init_logger();
+        ::test_util::init_log_for_test();
 
         let local_dir = tempfile::tempdir().unwrap();
         let file_data = "abcdefgh".to_string().into_bytes();

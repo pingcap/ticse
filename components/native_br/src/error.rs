@@ -66,6 +66,14 @@ pub enum Error {
     ReachConcurrencyLimit(usize),
     #[error(transparent)]
     SharedError(#[from] SharedError),
+    #[error("Archive error {0}")]
+    ArchiveError(String),
+    #[error("Mvcc error {0}")]
+    MvccError(#[from] tikv::storage::mvcc::Error),
+    #[error("Backup error {0}")]
+    BackupError(String),
+    #[error("Wal chunk integrity error {0}")]
+    WalChunkIntegrityError(String),
 }
 
 impl From<dfs::Error> for Error {

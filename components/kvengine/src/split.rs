@@ -18,7 +18,7 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
 
-use crate::*;
+use crate::{limiter::RegionLimiter, table::TableExt, *};
 
 #[derive(Debug)]
 pub struct CheckMergeResult {
@@ -62,6 +62,7 @@ impl Engine {
                 );
                 ShardRange::new(start_key, end_key, old_shard.inner_key_off)
             };
+            // Note: properties of new shards are processed in `build_split_pb`.
             let mut new_shard = Shard::new(
                 self.get_engine_id(),
                 &new_shard_props[i],
@@ -70,16 +71,6 @@ impl Engine {
                 self.opts.clone(),
                 &self.master_key,
             );
-            let old_del_prefixes = old_shard.get_del_prefixes();
-            let new_del_prefixes = old_del_prefixes.build_split(
-                &new_shard.outer_start,
-                &new_shard.outer_end,
-                new_shard.inner_key_off,
-            );
-            // TODO: May not need to truncate ts on the new shard.
-            if !new_del_prefixes.is_empty() {
-                new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
-            }
             new_shard.parent_id = old_shard.id;
             {
                 let mut guard = new_shard.parent_snap.write().unwrap();
@@ -135,6 +126,8 @@ impl Engine {
                     new_columnars.push((*level, columnar.clone()));
                 }
             }
+            // Shards with txn files are not allowed to split.
+            debug_assert!(old_data.lock_txn_files.is_empty());
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -143,6 +136,8 @@ impl Engine {
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
                 Arc::new(new_columnars),
+                vec![],
+                RegionLimiter::new_from(&old_data.limiter),
             );
             new_shard.set_data(new_data);
         }
@@ -275,7 +270,10 @@ impl Engine {
                 old_shard.range,
             );
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
-            old_shard.set_data(ShardData::new_empty(old_shard.range.clone()));
+            old_shard.set_data(ShardData::new_empty(
+                old_shard.range.clone(),
+                old_shard.get_data().limiter.clone(),
+            ));
         }
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
@@ -363,6 +361,8 @@ impl Engine {
             for (lvl, file) in &source.columnar_files {
                 new_columnars.push((*lvl as usize, file.clone()));
             }
+            let mut lock_txn_files = old_data.lock_txn_files.clone();
+            lock_txn_files.extend_from_slice(&source.lock_txn_files);
             ShardData::new(
                 new_shard.range.clone(),
                 mem_tbls,
@@ -371,6 +371,8 @@ impl Engine {
                 new_cfs,
                 unloaded_tbls,
                 Arc::new(new_columnars),
+                lock_txn_files,
+                old_data.limiter.clone(),
             )
         } else {
             info!(
@@ -389,6 +391,8 @@ impl Engine {
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
                 old_data.columnar_files.clone(),
+                old_data.lock_txn_files.clone(),
+                old_data.limiter.clone(),
             )
         };
         new_shard.set_data(data);

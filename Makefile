@@ -332,7 +332,7 @@ unset-override:
 
 pre-format: unset-override
 	@rustup component add rustfmt
-	@which cargo-sort &> /dev/null || cargo install -q cargo-sort 
+	@which cargo-sort &> /dev/null || cargo install -q cargo-sort --locked
 
 format: pre-format
 	@cargo fmt
@@ -462,6 +462,7 @@ test-cloud-engine:
 		-p cse-ctl -p tikv-worker \
 		-p test_cloud_server -p test_pd_client \
 		-p native_br -p load_data -p cloud_encryption \
+		-p cloud_server -p pd_client \
 		--tests
 
 test-cloud-engine-integration:

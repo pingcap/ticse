@@ -8,7 +8,7 @@ use tikv_util::{
         bytes::{decode_bytes, encode_bytes},
         number::NumberEncoder,
     },
-    info, warn,
+    warn,
 };
 
 use crate::schema::{DbInfo, TableInfo, STATE_PUBLIC};

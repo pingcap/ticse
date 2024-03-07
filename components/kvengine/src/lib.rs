@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(hash_drain_filter)]
+#![feature(is_sorted)]
 #![cfg_attr(test, feature(test))]
 #[cfg(test)]
 extern crate test;
@@ -8,13 +9,17 @@ extern crate test;
 pub mod apply;
 pub mod compaction;
 mod concat_iterator;
-mod config;
-pub use config::{Config as KvEngineConfig, PerKeyspaceConfig as KvEnginePerKeyspaceConfig};
+pub mod config;
+pub use config::{
+    Config as KvEngineConfig, PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
+    MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
+};
 pub mod dfs;
 pub mod engine;
 pub mod engine_trait;
 mod error;
 pub mod flush;
+pub mod limiter;
 pub mod meta;
 pub mod mvcc;
 pub mod options;
@@ -24,6 +29,8 @@ pub mod shard;
 pub mod split;
 pub mod stats;
 pub mod table;
+pub mod txn_chunk_manager;
+pub mod util;
 pub mod write;
 
 #[macro_use]
@@ -37,7 +44,6 @@ extern crate tikv_alloc;
 mod metrics;
 #[cfg(test)]
 mod tests;
-mod util;
 
 pub use apply::*;
 pub use compaction::*;
@@ -61,3 +67,5 @@ pub use write::*;
 pub const NUM_CFS: usize = 3;
 pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
 const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
+
+pub const WRITE_CF_BOTTOM_LEVEL: u32 = 3;

@@ -13,6 +13,16 @@ pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.2;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 
+/// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
+/// to use up arena blocks and lead to panic.
+/// See `kvengine::table::memtable::arena::block_cap`.
+pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
+
+pub const DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB: u64 = 256;
+pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
+pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
+pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -33,6 +43,16 @@ pub struct Config {
     /// The number threshold of tombstone entries to trigger compaction.
     pub compaction_tombs_count: u64,
 
+    /// The remote coprocessor address to run heavy coprocessor requests.
+    pub remote_coprocessor_addr: String,
+
+    /// the minimum number of blocks for a coprocessor request to be run on
+    /// remote worker.
+    pub remote_coprocessor_min_blocks: usize,
+
+    /// if enabled, flush large L0 file will split into multiple files.
+    pub flush_split_l0: bool,
+
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
     // Note: `per_keyspace_configs` must be the last field. Otherwise serializing the config
     // will meet a "ValueAfterTable" error.
@@ -49,6 +69,9 @@ impl Default for Config {
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             per_keyspace_configs: vec![],
             read_columnar: false,
+            remote_coprocessor_addr: "".to_string(),
+            remote_coprocessor_min_blocks: 512,
+            flush_split_l0: false,
         }
     }
 }

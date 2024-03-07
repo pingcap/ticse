@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::{max, min},
+    cmp::max,
     collections::{hash_map::Entry, HashMap},
     default::Default,
     fs,
@@ -13,12 +13,12 @@ use std::{
 
 use futures::StreamExt;
 use http::Uri;
-use hyper::client::HttpConnector;
 use k8s_openapi::{
     api::{
         apps::v1::StatefulSet,
-        core::v1::{EnvVar, PersistentVolumeClaim, Pod},
+        core::v1::{EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec},
     },
+    apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
     serde_json,
 };
 use kube::{
@@ -26,6 +26,7 @@ use kube::{
     Client as KubeClient,
 };
 use load_data::task::LoadTaskStates;
+use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
 use tokio::sync::Mutex;
@@ -36,15 +37,19 @@ const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
 const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
 const DEFAULT_SPAWN_DATA_SIZE: ReadableSize = ReadableSize::gb(2);
-const DEFAULT_SPAWN_RUNNING_TASKS: usize = 2;
-const DEFAULT_WORKER_MAX_CORES: usize = 8;
+const DEFAULT_SPAWN_RUNNING_TASKS: usize = 8;
+const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
+const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
 
 const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
+const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
+
+const NETWORK_PROTOCOL: &str = "TCP";
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 
@@ -60,7 +65,7 @@ pub struct WorkerScalerConfig {
     pub max_size: ReadableSize,
     pub spawn_data_size: ReadableSize,
     pub spawn_running_tasks: usize,
-    pub worker_max_cores: usize,
+    pub worker_max_cores: f64,
     pub expire_seconds: i64,
     pub worker_count_limit: usize,
 }
@@ -105,14 +110,16 @@ impl Deref for WorkerScaler {
 pub(crate) struct WorkerScalerCore {
     sts_template: StatefulSet,
     sts_api: Api<StatefulSet>,
+    svc_api: Api<Service>,
     pvc_api: Api<PersistentVolumeClaim>,
     pod_api: Api<Pod>,
     config: WorkerScalerConfig,
     pvc_template_name: String,
     cluster_id: u64,
     in_k8s: bool,
-    http_client: hyper::Client<HttpConnector>,
-    pods_map: Mutex<HashMap<u64, WorkerPod>>, // task_id -> WorkerPod
+    http_client: security::HttpClient,
+    pods_map: Mutex<HashMap<String, WorkerPod>>,
+    security_mgr: Arc<SecurityManager>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,7 +127,7 @@ pub(crate) struct WorkerPod {
     name: String,
     started_at: i64,
     updated_at: i64,
-    ip: Option<String>,
+    svc_name: String,
     canceled: bool,
     finished_at: i64,
     flushed_files: usize,
@@ -129,7 +136,7 @@ pub(crate) struct WorkerPod {
 }
 
 impl WorkerPod {
-    fn new(pod: &Pod) -> Self {
+    fn new(task_id: &str, pod: &Pod) -> Self {
         let mut worker_pod = Self::default();
         worker_pod.name = pod.name_any();
         if let Some(status) = &pod.status {
@@ -137,7 +144,7 @@ impl WorkerPod {
                 worker_pod.started_at = start.0.timestamp();
                 worker_pod.updated_at = start.0.timestamp();
             }
-            worker_pod.ip = status.pod_ip.clone();
+            worker_pod.svc_name = new_worker_svc_name(task_id);
         }
         worker_pod
     }
@@ -148,6 +155,9 @@ impl WorkerPod {
         now_timestamp: i64,
         expire_seconds: i64,
     ) {
+        if self.started_at == 0 {
+            return;
+        }
         if self.started_at > 0 {
             let start_duration_secs = now_timestamp - self.started_at;
             if start_duration_secs < expire_seconds {
@@ -157,14 +167,17 @@ impl WorkerPod {
         if let Some(tasks) = tasks {
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
+                info!("task {} is GCed by the load data worker", self.name);
                 self.canceled = true;
             } else {
                 let task = &tasks[0];
                 if task.canceled {
                     // the task is cleaned up by client.
+                    info!("task {} is cleaned up by the client", self.name);
                     self.canceled = true;
                 }
                 if task.finished && self.finished_at == 0 {
+                    info!("task {} is finished", self.name);
                     self.finished_at = now_timestamp;
                 }
                 if self.flushed_files != task.flushed_files
@@ -175,6 +188,12 @@ impl WorkerPod {
                     self.created_files = task.created_files;
                     self.ingested_regions = task.ingested_regions;
                     self.updated_at = now_timestamp;
+                    info!("task {} progress updated", self.name;
+                        "flushed_files" => self.flushed_files,
+                        "created_files" => self.created_files,
+                        "ingested_regions" => self.ingested_regions,
+                        "updated_at" => self.updated_at,
+                    );
                 }
             }
         } else {
@@ -185,24 +204,43 @@ impl WorkerPod {
             let finished_duration = now_timestamp - self.finished_at;
             if finished_duration > expire_seconds {
                 // The client finished the task but failed to explicit clean up.
+                warn!(
+                    "task {} is finished but the client failed to explicit clean up",
+                    self.name
+                );
                 self.canceled = true;
             }
         } else {
             let updated_duration = now_timestamp - self.updated_at;
             if updated_duration > expire_seconds {
                 // The client didn't finish the task and no progress for a long time.
-                self.canceled = true;
+                warn!(
+                    "pod {} no progress for {} seconds",
+                    &self.name, updated_duration
+                );
+                if updated_duration > expire_seconds * 10 {
+                    warn!(
+                        "pod {} canceled for no progress for {} seconds",
+                        &self.name, updated_duration
+                    );
+                    self.canceled = true;
+                }
             }
         }
     }
 }
 
 impl WorkerScaler {
-    pub(crate) async fn new(cfg: &WorkerScalerConfig, cluster_id: u64) -> kube::Result<Self> {
+    pub(crate) async fn new(
+        cfg: &WorkerScalerConfig,
+        cluster_id: u64,
+        security_mgr: Arc<SecurityManager>,
+    ) -> kube::Result<Self> {
         let kube_client = KubeClient::try_default().await?;
         let pvc_api: Api<PersistentVolumeClaim> =
             Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_api: Api<StatefulSet> = Api::namespaced(kube_client.clone(), &cfg.namespace);
+        let svc_api: Api<Service> = Api::namespaced(kube_client.clone(), &cfg.namespace);
         let pod_api: Api<Pod> = Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_template = sts_api.get(&cfg.template_sts_name).await?;
         let pvc_template_name = sts_template
@@ -223,6 +261,7 @@ impl WorkerScaler {
         let worker_scaler = Self {
             core: Arc::new(WorkerScalerCore {
                 sts_template,
+                svc_api,
                 sts_api,
                 pvc_api,
                 pod_api,
@@ -231,7 +270,8 @@ impl WorkerScaler {
                 pvc_template_name,
                 cluster_id,
                 in_k8s,
-                http_client: hyper::Client::new(),
+                http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+                security_mgr,
             }),
         };
         worker_scaler.init().await?;
@@ -258,21 +298,24 @@ impl WorkerScaler {
         let list_params = ListParams::default()
             .labels(&self.config.label_selector())
             .timeout(15);
+        // TODO: the number of pods may not be consistent with the number of sts.
         let mut pods = self.pod_api.list(&list_params).await?;
         let mut pods_map = self.pods_map.lock().await;
         for pod in pods.items.drain(..) {
             let name = pod.name_any();
             let task_id = parse_task_id_by_pod_name(name.as_str());
+            assert!(!task_id.is_empty());
             info!("load pod {} task {}", name, task_id);
-            pods_map.insert(task_id, WorkerPod::new(&pod));
+            let worker_pod = WorkerPod::new(&task_id, &pod);
+            pods_map.insert(task_id, worker_pod);
         }
         Ok(())
     }
 
     async fn clean_up_finished_workers(&self) {
-        let task_ids: Vec<u64> = self.pods_map.lock().await.keys().cloned().collect();
+        let task_ids: Vec<String> = self.pods_map.lock().await.keys().cloned().collect();
         for task_id in task_ids {
-            self.maybe_clean_up(task_id).await;
+            self.maybe_clean_up(&task_id).await;
         }
     }
 
@@ -291,10 +334,7 @@ impl WorkerScaler {
         for pvc in pvcs.items.iter_mut() {
             let name = pvc.name_any();
             let task_id = parse_task_id_by_pvc_name(&name, &self.pvc_template_name);
-            if task_id == 0 {
-                error!("failed to parse task id from pvc name {}", name);
-                continue;
-            }
+            assert!(!task_id.is_empty());
             if !pods_map.contains_key(&task_id) {
                 orphan_pvc_tasks.push(task_id);
             }
@@ -302,13 +342,13 @@ impl WorkerScaler {
         drop(pods_map);
         for task_id in orphan_pvc_tasks {
             info!("delete orphan pvc {}", task_id);
-            self.delete_pvc(task_id).await;
+            self.delete_pvc(&task_id).await;
         }
     }
 
     pub(crate) async fn create_worker(
         &self,
-        task_id: u64,
+        task_id: &str,
         data_size_gb: usize,
     ) -> kube::Result<WorkerPod> {
         {
@@ -319,37 +359,44 @@ impl WorkerScaler {
                     self.config.worker_count_limit
                 )));
             }
-            match pods_map.entry(task_id) {
-                Entry::Occupied(e) => {
-                    if e.get().ip.is_some() {
-                        return Ok(e.get().clone());
-                    }
+
+            match pods_map.entry(task_id.to_string()) {
+                Entry::Occupied(_) => {
+                    // don't return directly because the pod may be not ready.
                 }
                 Entry::Vacant(e) => {
                     let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
                     let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
                     let sts_name = new_worker_sts_name(task_id);
+                    let svc_name = new_worker_svc_name(task_id);
                     self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
                         .await?;
-                    info!("created sts {:?}", sts_name);
+                    self.create_svc(
+                        svc_name.clone(),
+                        sts_name.clone(),
+                        self.config.worker_port as i32,
+                    )
+                    .await?;
+                    info!("created sts {:?} with svc {:?}", sts_name, svc_name);
                     let mut worker_pod = WorkerPod::default();
                     worker_pod.name = new_worker_pod_name(task_id);
                     e.insert(worker_pod);
                 }
             }
         }
+
         let worker_pod = self
-            .wait_worker_pod_ready(task_id, Duration::from_secs(60 * 5))
+            .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
             .await?;
         let mut pods_map = self.pods_map.lock().await;
-        pods_map.insert(task_id, worker_pod.clone());
+        pods_map.insert(task_id.to_string(), worker_pod.clone());
         Ok(worker_pod)
     }
 
     async fn create_sts(
         &self,
         sts_name: String,
-        num_cores: usize,
+        num_cores: f64,
         storage_size_gb: usize,
     ) -> kube::Result<()> {
         let mut sts = self.sts_template.clone();
@@ -373,27 +420,32 @@ impl WorkerScaler {
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
         pod_metadata.labels = Some(
             serde_json::from_value(json!({
-                K8S_LABEL_NAME: self.config.name.clone()
+                K8S_LABEL_NAME: self.config.name.clone(),
+                K8S_LABEL_SERVICE: sts_name.clone(),
             }))
             .unwrap(),
         );
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
-        let cpu = format!("{}", num_cores);
-        let memory = format!("{}Gi", num_cores * 2);
+        let request_cpu = format!("{}", num_cores);
+        let request_memory = format!("{}Gi", num_cores * 2.0);
+        let limit_cpu = format!("{}", num_cores * 2.0);
+        let limit_memory = format!("{}Gi", num_cores * 4.0);
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
-                    "cpu": cpu,
-                    "memory": memory
+                    "cpu": request_cpu,
+                    "memory": request_memory
                 },
                 "limits": {
-                    "cpu": cpu,
-                    "memory": memory
+                    "cpu": limit_cpu,
+                    "memory": limit_memory
                 },
             }))
             .unwrap(),
         );
+        // disable liveness probe because we don't want the pod to be restarted by k8s.
+        pod_container.liveness_probe = None;
         // add environment variable to prevent the load-data-worker to run
         // worker-scaler.
         let env = pod_container.env.as_mut().unwrap();
@@ -430,7 +482,7 @@ impl WorkerScaler {
 
     async fn wait_worker_pod_ready(
         &self,
-        task_id: u64,
+        task_id: &str,
         timeout: Duration,
     ) -> kube::Result<WorkerPod> {
         let start = Instant::now();
@@ -450,19 +502,26 @@ impl WorkerScaler {
             }
             let status = pod.status.as_ref().unwrap();
             if status.phase == Some("Running".into()) {
-                return Ok(WorkerPod::new(&pod));
+                return Ok(WorkerPod::new(task_id, &pod));
             }
         }
     }
 
-    async fn delete_sts(&self, task_id: u64) {
+    async fn delete_sts(&self, task_id: &str) {
         let sts_name = new_worker_sts_name(task_id);
         if let Err(err) = self.sts_api.delete(&sts_name, &Default::default()).await {
             warn!("delete sts {} err {:?}", sts_name, err);
         }
     }
 
-    async fn delete_pvc(&self, task_id: u64) {
+    async fn delete_svc(&self, task_id: &str) {
+        let svc_name = new_worker_svc_name(task_id);
+        if let Err(err) = self.svc_api.delete(&svc_name, &Default::default()).await {
+            warn!("delete sts {} err {:?}", svc_name, err);
+        }
+    }
+
+    async fn delete_pvc(&self, task_id: &str) {
         let pvc_name = new_worker_pvc_name(&self.pvc_template_name, task_id);
         if let Err(err) = self.pvc_api.delete(&pvc_name, &Default::default()).await {
             warn!("delete pvc {} err {:?}", pvc_name, err);
@@ -511,64 +570,157 @@ impl WorkerScaler {
         None
     }
 
-    async fn maybe_clean_up(&self, task_id: u64) {
+    async fn maybe_clean_up(&self, task_id: &str) {
         let mut pods_map = self.pods_map.lock().await;
-        let worker_pod_opt = pods_map.get_mut(&task_id);
-        if worker_pod_opt.is_none() || worker_pod_opt.as_ref().unwrap().ip.is_none() {
+        let worker_pod_opt = pods_map.get_mut(task_id);
+        if worker_pod_opt.is_none() {
+            return;
+        }
+        let pod_name = new_worker_pod_name(task_id);
+        let pod = self.pod_api.get(&pod_name).await;
+        if let Err(err) = pod {
+            warn!("get pod {} err {:?}", pod_name, err);
+            return;
+        }
+        let pod = pod.unwrap();
+        if pod.status.is_none() || pod.status.unwrap().phase.unwrap() != "Running" {
             return;
         }
         let worker_pod = worker_pod_opt.unwrap();
-        let tasks = self.get_pod_task_states_with_retry(worker_pod).await;
-        let now_timestamp = chrono::Utc::now().timestamp();
-        worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
+        // If this task has been completed during the last round of checks, the
+        // `canceled` flag will be set. We did not clean up the task
+        // immediately, this way we can ensure that the pod can survive for
+        // `CLEAN_UP_WORKER_TICK_INTERVAL` after completion.
         if worker_pod.canceled {
             info!("clean up task {}", task_id);
             self.delete_sts(task_id).await;
+            self.delete_svc(task_id).await;
             self.delete_pvc(task_id).await;
-            pods_map.remove(&task_id);
+            pods_map.remove(task_id);
+            return;
         }
+        let tasks = self.get_pod_task_states_with_retry(worker_pod).await;
+        let now_timestamp = chrono::Utc::now().timestamp();
+        worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
-        let ip = worker_pod.ip.as_ref()?;
-        Some(format!(
-            "http://{}.{}.pod.cluster.local:{}/load_data",
-            ip.replace('.', "-"),
-            &self.config.namespace,
-            self.config.worker_port,
-        ))
+        let svc_name = worker_pod.svc_name.as_str();
+        self.security_mgr
+            .build_uri(format!(
+                "{}.{}.svc.cluster.local:{}/load_data",
+                svc_name, &self.config.namespace, self.config.worker_port,
+            ))
+            .ok()
+            .map(|uri| uri.to_string())
+    }
+
+    pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+        let start = Instant::now();
+        let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
+        loop {
+            {
+                let pods_map = self.pods_map.lock().await;
+                let worker_pod = pods_map.get(task_id)?;
+                if !worker_pod.svc_name.is_empty() {
+                    return self.get_worker_addr(worker_pod);
+                }
+            }
+            if start.saturating_elapsed() > timeout {
+                warn!("{} wait for load data worker timeout", task_id);
+                return None;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
 
     pub(crate) fn get_worker_tasks_url(&self, worker_addr: String) -> String {
         format!("{}?cluster_id={}", worker_addr, self.cluster_id)
     }
+
+    pub(crate) async fn create_svc(
+        &self,
+        name: String,
+        service: String,
+        port: i32,
+    ) -> kube::Result<()> {
+        let svc = Service {
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                // create a headless svc
+                cluster_ip: None,
+                selector: Some(
+                    [
+                        (K8S_LABEL_NAME.to_string(), self.config.name.to_string()),
+                        (K8S_LABEL_SERVICE.to_string(), service.to_string()),
+                    ]
+                    .iter()
+                    .cloned()
+                    .collect(),
+                ),
+                ports: Some(vec![ServicePort {
+                    name: Some(format!("{}-port", name)),
+                    port,
+                    protocol: Some(NETWORK_PROTOCOL.to_string()),
+                    target_port: Some(IntOrString::Int(port)),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        info!("create svc {:?}", name);
+        self.svc_api.create(&PostParams::default(), &svc).await?;
+        Ok(())
+    }
 }
 
-fn parse_task_id_by_pod_name(pod_name: &str) -> u64 {
+fn parse_task_id_by_pod_name(pod_name: &str) -> String {
+    // pod name format: load-data-worker-{task-id}-0
+    // task-id: {lightning-task-id}-{table-id}-{engine-id}
+    // example:
+    //  load-data-worker-1701753296955293956-139-0-0 or
+    //  load-data-worker-1701753296955293956-139--1-0
+    //
     let fields: Vec<&str> = pod_name.split('-').collect();
-    if fields.len() == 5 {
-        return fields[3].parse::<u64>().unwrap_or(0);
+    if fields.len() == 7 {
+        // load-data-worker-1701753296955293956-139-0-0
+        return format!("{}-{}-{}", fields[3], fields[4], fields[5]);
+    } else if fields.len() == 8 {
+        //  load-data-worker-1701753296955293956-139--1-0
+        return format!("{}-{}--{}", fields[3], fields[4], fields[6]);
     }
-    0
+    "".to_string()
 }
 
-fn parse_task_id_by_pvc_name(pvc_name: &str, pvc_template_name: &str) -> u64 {
+fn parse_task_id_by_pvc_name(pvc_name: &str, pvc_template_name: &str) -> String {
+    // pvc name format: {pvc-template-name}-load-data-worker-{task-id}-0
+    // task-id: {lightning-task-id}-{table-id}-{engine-id}
     let fields: Vec<&str> = pvc_name[pvc_template_name.len()..].split('-').collect();
-    if fields.len() == 6 {
-        return fields[4].parse::<u64>().unwrap_or(0);
+    if fields.len() == 8 {
+        return format!("{}-{}-{}", fields[4], fields[5], fields[6]);
+    } else if fields.len() == 9 {
+        return format!("{}-{}--{}", fields[4], fields[5], fields[7]);
     }
-    0
+    "".to_string()
 }
 
-fn new_worker_sts_name(task_id: u64) -> String {
+fn new_worker_sts_name(task_id: &str) -> String {
     format!("load-data-worker-{}", task_id)
 }
 
-fn new_worker_pod_name(task_id: u64) -> String {
+fn new_worker_svc_name(task_id: &str) -> String {
+    format!("load-data-worker-{}-service", task_id)
+}
+
+fn new_worker_pod_name(task_id: &str) -> String {
     format!("load-data-worker-{}-0", task_id)
 }
 
-fn new_worker_pvc_name(pvc_template_name: &str, task_id: u64) -> String {
+fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
     format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
 }
 
@@ -583,19 +735,17 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn calculate_num_cores(data_size_gb: usize, max_cores: usize) -> usize {
-    let cores = if data_size_gb > 1024 {
-        32
-    } else if data_size_gb > 256 {
-        16
-    } else if data_size_gb > 64 {
-        8
-    } else if data_size_gb > 16 {
-        4
+fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
+    let cores: f64 = if data_size_gb > 100 {
+        4.0
+    } else if data_size_gb > 10 {
+        2.0
+    } else if data_size_gb > 1 {
+        1.0
     } else {
-        2
+        0.5
     };
-    min(cores, max_cores)
+    cores.min(max_cores)
 }
 
 #[cfg(test)]
@@ -604,14 +754,15 @@ mod tests {
     use load_data::task::LoadTaskStates;
 
     use crate::worker_scaler::{
-        new_worker_pod_name, new_worker_pvc_name, parse_task_id_by_pod_name,
+        new_worker_pod_name, new_worker_pvc_name, new_worker_svc_name, parse_task_id_by_pod_name,
         parse_task_id_by_pvc_name, WorkerPod,
     };
 
     #[test]
     fn test_worker_pod_update() {
         let mut pod = Pod::default();
-        pod.metadata.name = Some("load-data-worker-1-0".to_string());
+        let task_id = "taskid-1-0";
+        pod.metadata.name = Some(new_worker_pod_name(task_id));
         pod.status = Some(Default::default());
         let status = pod.status.as_mut().unwrap();
         status.pod_ip = Some("127.0.0.1".to_string());
@@ -619,9 +770,10 @@ mod tests {
         status.start_time = Some(Time(now));
         let now_ts = now.timestamp();
 
-        let mut worker_pod = WorkerPod::new(&pod);
+        let mut worker_pod = WorkerPod::new(task_id, &pod);
         assert_eq!(worker_pod.started_at, now_ts);
         assert_eq!(worker_pod.updated_at, now_ts);
+        assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
 
         // worker pod is not canceled if no task states and not expired.
         worker_pod.update_task_states(None, now_ts + 40, 60);
@@ -632,14 +784,14 @@ mod tests {
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is empty and expired.
-        worker_pod = WorkerPod::new(&pod);
+        worker_pod = WorkerPod::new(task_id, &pod);
         worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is canceled.
         let mut task_states = LoadTaskStates::default();
         task_states.canceled = true;
-        worker_pod = WorkerPod::new(&pod);
+        worker_pod = WorkerPod::new(task_id, &pod);
         worker_pod.update_task_states(Some(vec![task_states]), now_ts + 100, 60);
         assert!(worker_pod.canceled);
 
@@ -647,7 +799,7 @@ mod tests {
         // finish time.
         let mut task_states = LoadTaskStates::default();
         task_states.finished = true;
-        worker_pod = WorkerPod::new(&pod);
+        worker_pod = WorkerPod::new(task_id, &pod);
         worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
         // worker pod is not canceled if task finished duration not exceed expire time.
         assert!(!worker_pod.canceled);
@@ -656,7 +808,7 @@ mod tests {
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if not finished and no progress for a long time.
-        worker_pod = WorkerPod::new(&pod);
+        worker_pod = WorkerPod::new(task_id, &pod);
         task_states = LoadTaskStates::default();
         task_states.created_files = 1;
         worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
@@ -668,7 +820,7 @@ mod tests {
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 250, 60);
+        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 800, 60);
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.canceled);
@@ -676,14 +828,16 @@ mod tests {
 
     #[test]
     fn test_parse_task_id() {
-        let task_id = 101;
-        let pvc_template_name = "data0";
-        let pod_name = new_worker_pod_name(task_id);
-        let pvc_name = new_worker_pvc_name(pvc_template_name, task_id);
-        assert_eq!(task_id, parse_task_id_by_pod_name(pod_name.as_str()));
-        assert_eq!(
-            task_id,
-            parse_task_id_by_pvc_name(pvc_name.as_str(), pvc_template_name)
-        );
+        let task_ids = vec!["taskid-1-0", "taskid-1--0"];
+        for task_id in task_ids {
+            let pvc_template_name = "data0";
+            let pod_name = new_worker_pod_name(task_id);
+            let pvc_name = new_worker_pvc_name(pvc_template_name, task_id);
+            assert_eq!(task_id, parse_task_id_by_pod_name(pod_name.as_str()));
+            assert_eq!(
+                task_id,
+                parse_task_id_by_pvc_name(pvc_name.as_str(), pvc_template_name)
+            );
+        }
     }
 }

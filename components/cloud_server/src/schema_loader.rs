@@ -12,7 +12,7 @@ use kvengine::table::columnar::{
 };
 use schema::schema::TableInfo;
 use tidb_query_datatype::FieldTypeTp;
-use tikv_client::{request::codec::ApiV2Codec, BoundRange, TransactionOptions};
+use tikv_client::{request::codec::ApiV2TxnCodec, BoundRange, TransactionOptions};
 
 #[derive(Clone)]
 pub struct SchemaLoader {
@@ -21,7 +21,7 @@ pub struct SchemaLoader {
     schema_cache: dashmap::DashMap<(u32, i64), EngineSchema>,
 }
 
-type TxnClient = tikv_client::TransactionClient<ApiV2Codec>;
+type TxnClient = tikv_client::TransactionClient<ApiV2TxnCodec>;
 
 impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
     fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> EngineSchema {

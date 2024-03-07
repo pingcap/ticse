@@ -10,6 +10,7 @@ pub mod scheduler;
 mod actions;
 mod cloud_store;
 mod latch;
+mod region_latch;
 mod store;
 
 use std::{error::Error as StdError, io::Error as IoError};
@@ -31,9 +32,10 @@ pub use self::{
         gc::gc,
         prewrite::{prewrite, CommitKind, TransactionKind, TransactionProperties},
     },
-    cloud_store::{CloudStore, CloudStoreScanner},
+    cloud_store::{check_locks, CloudStore, CloudStoreScanner},
     commands::{Command, RESOLVE_LOCK_BATCH_SIZE},
     latch::{Latches, Lock},
+    region_latch::GlobalLatches,
     scheduler::Scheduler,
     store::{
         EntryBatch, FixtureStore, FixtureStoreScanner, Scanner, SnapshotStore, Store, TxnEntry,
@@ -85,6 +87,7 @@ pub enum ProcessResult {
         previous_value: Option<Value>,
         succeed: bool,
     },
+    TxnFileResult,
 }
 
 impl ProcessResult {

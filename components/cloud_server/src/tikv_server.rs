@@ -31,10 +31,13 @@ use file_system::{
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
-use kvengine::dfs::Dfs;
+use kvengine::{
+    dfs::Dfs,
+    limiter::{LimiterOptions, StoreLimiter},
+};
 use kvproto::{
-    brpb::create_backup, deadlock::create_deadlock, import_sstpb_grpc::create_import_sst,
-    raft_serverpb::StoreIdent,
+    brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
+    import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{pd_control::PdControl, PdClient, RpcClient, INVALID_ID};
@@ -67,7 +70,8 @@ use tikv::{
     storage::{
         self,
         mvcc::MvccConsistencyCheckObserver,
-        txn::flow_controller::{EngineFlowController, FlowController},
+        txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
+        SCHED_WRITE_FLOW_GAUGE,
     },
 };
 use tikv_kv::Engine;
@@ -90,7 +94,7 @@ use crate::{
     resolve,
     schema_loader::SchemaLoader,
     server::Server,
-    service::ImportSstService,
+    service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
 };
@@ -100,6 +104,8 @@ const RESERVED_OPEN_FDS: u64 = 1000;
 const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
+
+const PD_CLIENT_RETRY_COUNT: usize = 10;
 
 /// A complete TiKV server.
 pub struct TikvServer {
@@ -124,6 +130,7 @@ pub struct TikvServer {
     quota_limiter: Arc<QuotaLimiter>,
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
+    flow_controller: Arc<FlowController>,
 }
 
 struct TikvEngines {
@@ -227,11 +234,18 @@ impl TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
         let config = cfg_controller.get_current();
+        let (flow_controller, store_limiter) = Self::init_flow_control(&config);
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        let raw_engines =
-            Self::init_raw_engines(pd_client.clone(), &config, dfs, io_rate_limiter.clone());
+        let raw_engines = Self::init_raw_engines(
+            pd_client.clone(),
+            &config,
+            dfs,
+            io_rate_limiter.clone(),
+            store_limiter,
+            security_mgr.clone(),
+        );
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
@@ -253,8 +267,27 @@ impl TikvServer {
         let region_info_accessor = RegionInfoAccessor::new(coprocessor_host.as_mut().unwrap());
 
         // Initialize concurrency manager
-        let latest_ts = block_on(pd_client.get_tso()).expect("failed to get timestamp from PD");
-        let concurrency_manager = ConcurrencyManager::new(latest_ts);
+        let mut latest_ts = None;
+        for idx in 0..PD_CLIENT_RETRY_COUNT {
+            match block_on(pd_client.get_tso()) {
+                Ok(ts) => {
+                    latest_ts = Some(ts);
+                    break;
+                }
+                Err(e) => {
+                    warn!(
+                        "failed to get timestamp from PD, retry {} times, error: {}",
+                        idx + 1,
+                        e
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if latest_ts.is_none() {
+            panic!("failed to get timestamp from PD");
+        }
+        let concurrency_manager = ConcurrencyManager::new(latest_ts.unwrap());
 
         // use different quota for front-end and back-end requests
         let quota_limiter = Arc::new(QuotaLimiter::new(
@@ -295,6 +328,7 @@ impl TikvServer {
             quota_limiter,
             io_rate_limiter,
             overload_protector,
+            flow_controller: Arc::new(flow_controller),
         }
     }
 
@@ -592,7 +626,7 @@ impl TikvServer {
             lock_mgr.clone(),
             self.concurrency_manager.clone(),
             lock_mgr.get_storage_dynamic_configs(),
-            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            self.flow_controller.clone(),
             reporter,
             resource_tag_factory.clone(),
             Arc::clone(&self.quota_limiter),
@@ -648,8 +682,13 @@ impl TikvServer {
             resource_tag_factory,
             Arc::new(QuotaLimiter::default()),
             Some(self.overload_protector.clone()),
+            self.security_mgr.clone(),
         );
-        copr.set_remote_url(self.config.dfs.remote_analyzer_addr.clone());
+        copr.set_remote_url(
+            self.config.dfs.remote_analyzer_addr.clone(),
+            self.config.kvengine.remote_coprocessor_addr.clone(),
+            self.config.kvengine.remote_coprocessor_min_blocks,
+        );
         // Create server
         let server = Server::new(
             node.id(),
@@ -794,6 +833,19 @@ impl TikvServer {
             Box::new(backup_endpoint.get_config_manager()),
         );
         backup_worker.start(backup_endpoint);
+
+        let diag_service = DiagnosticsService::new(
+            servers.server.get_debug_thread_pool().clone(),
+            self.config.log.file.filename.clone(),
+            self.config.slow_log_file.clone(),
+        );
+        if servers
+            .server
+            .register_service(create_diagnostics(diag_service))
+            .is_some()
+        {
+            fatal!("failed to register diagnostics service");
+        }
     }
 
     fn init_io_utility(&mut self) -> BytesFetcher {
@@ -862,6 +914,10 @@ impl TikvServer {
     }
 
     pub fn stop(self) {
+        self.force_stop(false);
+    }
+
+    pub fn force_stop(self, force: bool) {
         tikv_util::thread_group::mark_shutdown();
         let mut servers = self.servers.unwrap();
         servers
@@ -875,9 +931,10 @@ impl TikvServer {
         servers.lock_mgr.stop();
 
         self.to_stop.into_iter().for_each(|s| s.stop());
-        self.raw_engines.raft.stop_worker();
+        self.raw_engines.raft.stop_worker(force);
         self.overload_protector.stop();
         self.background_worker.stop();
+        self.raw_engines.kv.close();
     }
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
@@ -905,18 +962,26 @@ impl TikvServer {
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-        RfEngine::open(raft_db_path, &conf.rfengine)
+        let data_dir = Path::new(&conf.storage.data_dir);
+        RfEngine::open(
+            raft_db_path,
+            &conf.rfengine,
+            Some(data_dir),
+            Some(conf.dfs.clone()),
+        )
     }
 
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_kv_engine(
-        pd: Arc<dyn pd_client::PdClient>,
+        pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
+        store_limiter: Arc<StoreLimiter>,
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
         for_restore: bool,
+        security_mgr: Arc<SecurityManager>,
     ) -> kvengine::Result<(
         kvengine::Engine,
         mpsc::Sender<StoreMsg>,
@@ -934,12 +999,20 @@ impl TikvServer {
         kv_opts.local_dir = kv_engine_path;
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
+        if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
+            fatal!(
+                "max_mem_table_size {} is too large, should be no more than {}",
+                kv_opts.max_mem_table_size,
+                kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE
+            );
+        }
         // base_size affects compaction priority a lot, we should cap it to a smaller
         // size when we increase the region_split_size.
         kv_opts.base_size = (conf.coprocessor.region_split_size.0 / 16).min(32 * 1024 * 1024);
         kv_opts.max_block_cache_size = capacity as i64;
         kv_opts.remote_compactor_addr = conf.dfs.remote_compactor_addr.clone();
         kv_opts.enable_safe_point_v2 = conf.gc.enable_safe_point_v2;
+        kv_opts.disable_safe_point_fallback_v1 = conf.gc.disable_safe_point_fallback_v1;
         let cf_opt = &conf.rocksdb.writecf;
         kv_opts.table_builder_options.block_size = cf_opt.block_size.0 as usize;
         kv_opts.table_builder_options.max_table_size = cf_opt.target_file_size_base.0 as usize;
@@ -950,6 +1023,7 @@ impl TikvServer {
                     conf.dfs.zstd_compression_level
                 )
             });
+        kv_opts.table_builder_options.flush_split_l0 = conf.kvengine.flush_split_l0;
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
         kv_opts.enable_inner_key_offset = conf.enable_inner_key_offset;
         kv_opts.max_del_range_delay = conf.kvengine.max_del_range_delay.into();
@@ -958,6 +1032,17 @@ impl TikvServer {
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
         kv_opts.read_columnar = conf.kvengine.read_columnar;
+
+        kv_opts.flow_control.enable = conf.storage.flow_control.enable;
+        kv_opts.flow_control.soft_region_mem_limit =
+            conf.storage.flow_control.soft_region_mem_limit.0;
+        kv_opts.flow_control.hard_region_mem_limit =
+            conf.storage.flow_control.hard_region_mem_limit.0;
+        kv_opts.flow_control.max_region_speed_limit =
+            conf.storage.flow_control.max_region_speed_limit.0;
+        kv_opts.flow_control.min_region_speed_limit =
+            conf.storage.flow_control.min_region_speed_limit.0;
+
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
 
@@ -981,18 +1066,22 @@ impl TikvServer {
             id_allocator,
             meta_change_listener,
             rate_limiter,
+            store_limiter,
             opt_ks_gc_sp_cache,
             master_key,
             Some(schema_loader),
+            security_mgr,
         )?;
         Ok((kv_engine, sender, receiver))
     }
 
     fn init_raw_engines(
-        pd: Arc<dyn pd_client::PdClient>,
+        pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
+        store_limiter: Arc<StoreLimiter>,
+        security_mgr: Arc<SecurityManager>,
     ) -> Engines {
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let black_list_regions = panic_regions
@@ -1010,17 +1099,20 @@ impl TikvServer {
             let black_list = BlackList::new(vec![], black_list_regions);
             meta_iter.set_black_list(black_list);
         }
-        if let Some(region_ids) = get_store_regions(pd.clone(), conf, rf_engine.clone()) {
-            meta_iter.set_contained_region_ids(region_ids);
-        }
+        // TODO: This feature is risky when multiple stores are shut down improperly
+        // if let Some(region_ids) = get_store_regions(pd.clone(), conf,
+        // rf_engine.clone()) {     meta_iter.
+        // set_contained_region_ids(region_ids); }
         let (kv_engine, sender, receiver) = Self::init_kv_engine(
             pd,
             conf,
             dfs,
             rate_limiter,
+            store_limiter,
             &mut meta_iter,
             recoverer,
             false,
+            security_mgr,
         )
         .unwrap();
         Engines::new(
@@ -1044,6 +1136,45 @@ impl TikvServer {
             }
         }
         panic_regions
+    }
+
+    fn init_flow_control(config: &TikvConfig) -> (FlowController, Arc<StoreLimiter>) {
+        let soft_limit = config
+            .storage
+            .flow_control
+            .soft_store_mem_limit
+            .as_ref()
+            .unwrap()
+            .0;
+        let hard_limit = config
+            .storage
+            .flow_control
+            .hard_store_mem_limit
+            .as_ref()
+            .unwrap()
+            .0;
+        let interval_ms = config
+            .raft_store
+            .pd_store_heartbeat_tick_interval
+            .as_millis();
+
+        // Memory usage of store is reported on every
+        // `pd_store_heartbeat_tick_interval`, so it's safe to set `max_speed_limit` to
+        // `hard_limit / interval`, that even if there is no flush in next period, the
+        // memory usage will not exceed `hard_limit`.
+        let max_speed_limit = hard_limit * 1_000 / interval_ms;
+
+        let options = LimiterOptions {
+            enable: config.storage.flow_control.enable,
+            soft_limit,
+            hard_limit,
+            max_speed_limit: max_speed_limit.max(CLOUD_MIN_THROTTLE_SPEED),
+            min_speed_limit: CLOUD_MIN_THROTTLE_SPEED,
+        };
+        info!("init_flow_control"; "options" => ?options);
+        let limiter = Arc::new(StoreLimiter::new(options, SCHED_WRITE_FLOW_GAUGE.clone()));
+        let flow_controller = FlowController::Cloud(limiter.clone());
+        (flow_controller, limiter)
     }
 }
 
@@ -1069,7 +1200,7 @@ fn load_black_list(black_list_path: &str) -> Option<BlackList> {
     None
 }
 
-fn get_store_regions(
+fn _get_store_regions(
     pd: Arc<dyn pd_client::PdClient>,
     conf: &TikvConfig,
     rf_engine: RfEngine,
@@ -1105,7 +1236,7 @@ fn get_store_regions(
         }
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let pd_control = PdControl::new(conf.pd.clone(), conf.security.clone()).unwrap();
+    let pd_control = PdControl::new(conf.pd.clone(), pd.get_security_mgr()).unwrap();
     let max_store_down_time_secs = match rt.block_on(pd_control.get_config()) {
         Ok(pd_config) => {
             if !pd_config.schedule.max_store_down_time.is_empty() {

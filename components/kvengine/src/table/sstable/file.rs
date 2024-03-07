@@ -23,6 +23,11 @@ pub trait File: Sync + Send {
     // size returns the size of the file.
     fn size(&self) -> u64;
 
+    // path returns the file path.
+    fn path(&self) -> Option<PathBuf> {
+        None
+    }
+
     // read reads the data at given offset.
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes>;
 
@@ -48,9 +53,19 @@ pub struct LocalFile {
 impl LocalFile {
     pub fn open(id: u64, path: &Path, set_mtime: bool) -> table::Result<LocalFile> {
         if set_mtime {
-            filetime::set_file_mtime(path, filetime::FileTime::now())?;
+            filetime::set_file_mtime(path, filetime::FileTime::now()).map_err(|e| {
+                table::Error::Io(format!(
+                    "failed to set_file_mtime for {}: {:?}, path {:?}",
+                    id, e, path
+                ))
+            })?;
         }
-        let meta = std::fs::metadata(path)?;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            table::Error::Io(format!(
+                "failed to get metadata for {}: {:?}, path {:?}",
+                id, e, path
+            ))
+        })?;
         let local_file = LocalFile {
             id,
             size: meta.size(),
@@ -75,6 +90,10 @@ impl File for LocalFile {
 
     fn size(&self) -> u64 {
         self.size
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        Some(self.path.clone())
     }
 
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {

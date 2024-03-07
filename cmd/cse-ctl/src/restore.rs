@@ -2,8 +2,9 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Args, Subcommand};
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::{Dfs, S3Fs};
 use native_br::{
     common::{create_pd_client, now},
     restore,
@@ -13,10 +14,18 @@ use native_br::{
     },
     step, step_error,
 };
-use pd_client::PdClient;
+use pd_client::{
+    pd_control::{KeyspaceMeta, PdControl},
+    PdClient,
+};
+use security::SecurityManager;
 use slog_global::{error, info};
+use tikv_util::config::ReadableSize;
 
-use crate::restore::Commands::{Keyspace, Pd, Tikv};
+use crate::{
+    backup::show_backup_summary,
+    restore::Commands::{Keyspace, Pd, Tikv},
+};
 
 #[derive(Args)]
 pub struct RestoreCommand {
@@ -45,9 +54,17 @@ pub struct RestoreTikvArgs {
     /// The local path to load store files.
     #[clap(long)]
     pub path: String,
-    /// The store id to restore.
+    /// The store id in backup meta to restore.
     #[clap(long)]
     pub store_id: u64,
+    /// Add delta to generate the new store_id. Please keep the delta same in
+    /// the same cluster. This should be kept unchanged unless in particular
+    /// cases.
+    #[clap(long, default_value = "0")]
+    pub new_store_id_delta: u64,
+    /// WAL target file size.
+    #[clap(long, default_value = "512MB")]
+    pub wal_target_size: ReadableSize,
 }
 
 #[derive(Args)]
@@ -58,18 +75,23 @@ struct RestorePdArgs {
     /// The name of the backup file.
     #[clap(long)]
     pub name: String,
-    /// PD endpoints, use `,` to separate multiple PDs
+    /// PD endpoints, use `,` to separate multiple PDs.
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// Path of file that contains list of trusted SSL CAs
+    /// Path of file that contains list of trusted SSL CAs.
     #[clap(long, default_value = "")]
     pub cacert: PathBuf,
-    /// Path of file that contains X509 certificate in PEM format
+    /// Path of file that contains X509 certificate in PEM format.
     #[clap(long, default_value = "")]
     pub cert: PathBuf,
-    /// Path of file that contains X509 key in PEM format
+    /// Path of file that contains X509 key in PEM format.
     #[clap(long, default_value = "")]
     pub key: PathBuf,
+    /// Add delta to generate the new store_id. Please keep the delta same with
+    /// restore tikv. This should be kept unchanged unless in particular
+    /// cases.
+    #[clap(long, default_value = "0")]
+    pub new_store_id_delta: u64,
 }
 
 #[derive(Args)]
@@ -86,21 +108,27 @@ pub struct RestoreKeyspaceArgs {
     /// The target keyspace.
     #[clap(long)]
     pub target_keyspace_name: Option<String>,
+    /// Truncate newer data than given ts.
+    #[clap(long)]
+    pub truncate_ts: Option<u64>,
     /// The local working path for temporary files during restore.
     #[clap(long)]
     pub working_path: Option<String>,
-    /// PD endpoints, use `,` to separate multiple PDs
+    /// PD endpoints, use `,` to separate multiple PDs.
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// Path of file that contains list of trusted SSL CAs
+    /// Path of file that contains list of trusted SSL CAs.
     #[clap(long, default_value = "")]
     pub cacert: PathBuf,
-    /// Path of file that contains X509 certificate in PEM format
+    /// Path of file that contains X509 certificate in PEM format.
     #[clap(long, default_value = "")]
     pub cert: PathBuf,
-    /// Path of file that contains X509 key in PEM format
+    /// Path of file that contains X509 key in PEM format.
     #[clap(long, default_value = "")]
     pub key: PathBuf,
+    /// Keep silent and NO confirmation when restore. Use with caution.
+    #[clap(long)]
+    pub silent: bool,
 }
 
 pub fn execute_restore_command(cmd: RestoreCommand) {
@@ -113,7 +141,13 @@ pub fn execute_restore_command(cmd: RestoreCommand) {
 
 fn execute_restore_tikv(args: RestoreTikvArgs) {
     let config = get_restore_tikv_config_from_args(&args);
-    restore_tikv(&config, args.name, args.store_id, &args.path);
+    restore_tikv(
+        &config,
+        args.name,
+        args.store_id,
+        args.new_store_id_delta,
+        &args.path,
+    );
 }
 
 fn execute_restore_pd(args: RestorePdArgs) {
@@ -122,11 +156,26 @@ fn execute_restore_pd(args: RestorePdArgs) {
 }
 
 fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
+    if std::env::var("LOG_FILE").is_err() {
+        std::env::set_var("LOG_FILE", "cse-ctl.log");
+    }
+    // The logger for test is enough.
+    ::test_util::init_log_for_test();
+
     let target_keyspace = args
         .target_keyspace_name
         .as_deref()
         .unwrap_or(&args.keyspace_name);
-    match execute_restore_keyspace_impl(&args) {
+    let config: restore::RestoreConfig = get_restore_keyspace_config_from_args(&args);
+
+    if !args.silent {
+        show_restore_keyspace_info(&args, &config, target_keyspace);
+        if !warning_prompt("WARNING: this action will OVERWRITE user data", "YES") {
+            return;
+        }
+    }
+
+    match execute_restore_keyspace_impl(&args, config) {
         Ok(_) => {
             step!(
                 "Restore keyspace {}->{} succeed",
@@ -141,14 +190,15 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
                 target_keyspace,
                 err
             );
+            std::process::exit(1);
         }
     }
 }
 
 fn execute_restore_keyspace_impl(
     args: &RestoreKeyspaceArgs,
+    config: restore::RestoreConfig,
 ) -> native_br::Result<RestoredKeyspace> {
-    let config: restore::RestoreConfig = get_restore_keyspace_config_from_args(args);
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_config = config.dfs.clone();
     let s3fs = S3Fs::new(
@@ -179,7 +229,7 @@ fn execute_restore_keyspace_impl(
         Arc::new(s3fs),
         pd_client,
         &runtime,
-        None,
+        args.truncate_ts,
         reporter,
     )
 }
@@ -203,6 +253,7 @@ fn get_restore_pd_config_from_args(args: &RestorePdArgs) -> RestoreConfig {
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
+    config.new_store_id_delta = args.new_store_id_delta;
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
     config
@@ -214,6 +265,8 @@ fn get_restore_tikv_config_from_args(args: &RestoreTikvArgs) -> RestoreConfig {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();
     }
+    // Override config file from args
+    config.wal_target_size = args.wal_target_size;
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
     config.skip_resolve_lock = false;
@@ -251,5 +304,90 @@ struct CliRestoreStepReporter {}
 impl ReportRestoreStepTrait for CliRestoreStepReporter {
     fn report_step(&self, _step: RestoreStep) {
         // TODO: friendly output for cli use.
+    }
+}
+
+fn show_restore_keyspace_info(
+    args: &RestoreKeyspaceArgs,
+    config: &restore::RestoreConfig,
+    target_keyspace_name: &str,
+) {
+    let security_mgr = Arc::new(
+        SecurityManager::new(&config.security)
+            .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
+    );
+    let pd_ctl = PdControl::new(config.pd.clone(), security_mgr).unwrap();
+
+    let dfs_config = config.dfs.clone();
+    let s3fs = S3Fs::new(
+        dfs_config.prefix,
+        dfs_config.s3_endpoint,
+        dfs_config.s3_key_id,
+        dfs_config.s3_secret_key,
+        dfs_config.s3_region,
+        dfs_config.s3_bucket,
+    );
+    let rt = s3fs.get_runtime();
+
+    println!("Restore Keyspace");
+    println!();
+
+    let cluster_backup = native_br::restore::get_cluster_backup_meta(&s3fs, args.name.clone());
+    show_backup_summary(&cluster_backup, &args.name, 0);
+    println!();
+
+    let inplace = args.keyspace_name == target_keyspace_name;
+    let keyspace = rt
+        .block_on(pd_ctl.get_keyspace_by_name(&args.keyspace_name))
+        .unwrap();
+    if inplace {
+        println!("[Keyspace]");
+    } else {
+        println!("[Keyspace (source)]");
+    }
+    show_keyspace(&keyspace, 2);
+    println!();
+    if !inplace {
+        let target_keyspace = rt
+            .block_on(pd_ctl.get_keyspace_by_name(target_keyspace_name))
+            .unwrap();
+        println!("[Keyspace (target)]");
+        show_keyspace(&target_keyspace, 2);
+        println!();
+    }
+
+    if let Some(truncate_ts) = args.truncate_ts {
+        println!("truncate_ts: {}", truncate_ts);
+        println!();
+    }
+}
+
+fn show_keyspace(ks: &KeyspaceMeta, indent: usize) {
+    let indent = " ".repeat(indent);
+    println!("{}id: {}", indent, ks.id);
+    println!("{}name: {}", indent, ks.name);
+    println!("{}state: {}", indent, ks.state);
+
+    let created_at = NaiveDateTime::from_timestamp_opt(ks.created_at as i64, 0)
+        .expect("parse keyspace.created_at failed");
+    let created_at = DateTime::<Utc>::from_utc(created_at, Utc);
+    println!("{}created_at: {}", indent, created_at.to_rfc3339());
+
+    println!("{}config:", indent);
+    for (k, v) in &ks.config {
+        println!("{}  {}: {}", indent, k, v);
+    }
+}
+
+fn warning_prompt(message: &str, expected: &str) -> bool {
+    println!("{}", message);
+    println!("Type \"{}\" to continue, anything else to exit", expected);
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).unwrap();
+    if answer.trim_end_matches('\n') == expected {
+        true
+    } else {
+        println!("exit.");
+        false
     }
 }

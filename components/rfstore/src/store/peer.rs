@@ -14,7 +14,7 @@ use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{ShardMeta, ENCRYPTION_KEY};
+use kvengine::{util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY};
 use kvproto::{
     disk_usage::DiskUsage,
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -125,11 +125,16 @@ impl ProposalQueue {
         term: u64,
         index: u64,
         current_term: u64,
+        preprocess_errors: &mut PreprocessErrors, // `&mut` due to Error is not clonable.
     ) -> Option<Proposal> {
         while let Some(p) = self.pop(term, index) {
             if p.term == term {
                 if p.index == index {
-                    return if p.cb.is_none() { None } else { Some(p) };
+                    return if p.cb.is_none() {
+                        None
+                    } else {
+                        Self::handle_preprocess_errors(p, preprocess_errors)
+                    };
                 } else {
                     panic!(
                         "{} unexpected callback at term {}, found index {}, expected {}",
@@ -160,6 +165,18 @@ impl ProposalQueue {
         if self.queue.capacity() > SHRINK_CACHE_CAPACITY && self.queue.len() < SHRINK_CACHE_CAPACITY
         {
             self.queue.shrink_to_fit();
+        }
+    }
+
+    fn handle_preprocess_errors(
+        p: Proposal,
+        preprocess_errors: &mut PreprocessErrors,
+    ) -> Option<Proposal> {
+        if let Some(err) = preprocess_errors.take_error(p.term, p.index) {
+            p.cb.invoke_with_response(cmd_resp::new_error(err));
+            None
+        } else {
+            Some(p)
         }
     }
 }
@@ -1389,6 +1406,10 @@ impl Peer {
             let bucket_size = ctx.cfg.region_bucket_size.0;
             let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
             if size_diff < bucket_size && self.buckets.is_some() {
+                debug!("{} update_buckets:skip", self.tag();
+                    "size_diff" => size_diff,
+                    "estimated_size" => estimated_size,
+                    "last_bucket_split_region_size" => self.last_bucket_split_region_size);
                 return;
             }
             let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
@@ -1644,10 +1665,14 @@ impl Peer {
         }
         let mut preprocess_ctx = PreprocessContext::from_raft_context(ctx);
         let mut preprocess_ref = PreprocessRef::from_peer(self);
+        let mut preprocess_errors = PreprocessErrors::default();
         for entry in &committed_entries {
-            preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry);
+            if let Some(err) = preprocess_ref.preprocess_committed_entry(&mut preprocess_ctx, entry)
+            {
+                preprocess_errors.insert_error(entry.term, entry.index, err);
+            }
         }
-        self.build_apply_msg(ctx, committed_entries, new_role);
+        self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
     }
 
     fn build_apply_msg(
@@ -1655,6 +1680,7 @@ impl Peer {
         ctx: &mut RaftContext,
         committed_entries: Vec<Entry>,
         new_role: Option<raft::StateRole>,
+        mut preprocess_errors: PreprocessErrors,
     ) {
         if let Some(last_entry) = committed_entries.last() {
             self.last_applying_idx = last_entry.get_index();
@@ -1670,8 +1696,13 @@ impl Peer {
             let cbs = committed_entries
                 .iter()
                 .filter_map(|e| {
-                    self.proposals
-                        .find_proposal(tag, e.get_term(), e.get_index(), current_term)
+                    self.proposals.find_proposal(
+                        tag,
+                        e.get_term(),
+                        e.get_index(),
+                        current_term,
+                        &mut preprocess_errors,
+                    )
                 })
                 .map(|mut p| {
                     if p.must_pass_epoch_check {
@@ -1700,11 +1731,36 @@ impl Peer {
     }
 }
 
+// wrap in `Option` to reduce memory usage, as in most time there should be no
+// error.
+#[derive(Default)]
+pub struct PreprocessErrors(Option<HashMap<(u64 /* term */, u64 /* index */), Error>>);
+
+impl PreprocessErrors {
+    pub fn insert_error(&mut self, term: u64, index: u64, err: Error) {
+        if self.0.is_none() {
+            self.0 = Some(HashMap::default());
+        }
+        self.0.as_mut().unwrap().insert((term, index), err);
+    }
+
+    pub fn take_error(&mut self, term: u64, index: u64) -> Option<Error> {
+        self.0.as_mut().and_then(|m| m.remove(&(term, index)))
+    }
+}
+
 // TODO: move to individual file.
 impl<'a> PreprocessRef<'a> {
-    pub fn preprocess_committed_entry(&mut self, ctx: &mut PreprocessContext<'_>, entry: &Entry) {
+    /// Return whether there is error during preprocessing committed entry which
+    /// should be informed caller by callback.
+    pub fn preprocess_committed_entry(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &Entry,
+    ) -> Option<Error> {
+        let mut preprocess_err = None;
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
-            return;
+            return None;
         }
         let mut no_kv = entry.data.is_empty();
         if let Some(cmd) = get_preprocess_cmd(entry) {
@@ -1712,12 +1768,19 @@ impl<'a> PreprocessRef<'a> {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
-                    self.preprocess_change_set(ctx, entry, custom_req);
+                    if let Err(e) = self.preprocess_change_set(ctx, entry, custom_req) {
+                        preprocess_err = Some(e);
+                    }
+                } else if is_txn_file_ref(custom_req.get_data()) {
+                    no_kv = false;
+                    if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
+                        preprocess_err = Some(e);
+                    }
                 }
             } else {
                 if let Err(err) = check_region_epoch(&cmd, self.get_preprocessed_region(), false) {
                     warn!("preprocess pending admin failed {:?}", err);
-                    return;
+                    return None;
                 }
                 let admin = cmd.get_admin_request();
                 if admin.has_splits() {
@@ -1738,6 +1801,7 @@ impl<'a> PreprocessRef<'a> {
             self.try_advance_meta(ctx, entry);
         }
         *self.preprocessed_index = entry.index;
+        preprocess_err
     }
 
     pub(crate) fn try_advance_meta(&mut self, ctx: &mut PreprocessContext<'_>, entry: &Entry) {
@@ -1770,7 +1834,7 @@ impl<'a> PreprocessRef<'a> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
         custom_req: &CustomRequest,
-    ) {
+    ) -> Result<()> {
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let mut cs = custom_log.get_change_set().unwrap();
         cs.set_sequence(entry.get_index());
@@ -1795,13 +1859,33 @@ impl<'a> PreprocessRef<'a> {
                 "region" => tag,
                 "seq" => cs.get_sequence(),
             );
+        } else if cs.has_ingest_files()
+            && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
+        {
+            // It is not necessary to check overlap for legacy ingest.
+            // See `Ingest::convert_sst` & `ShardMeta::get_ingest_level`.
+            if let Some((existed_file_id, ingest_file_id)) =
+                shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
+            {
+                warn!(
+                    "shard meta is overlapped ingest files";
+                    "region" => tag,
+                    "existed_file_id" => existed_file_id,
+                    "ingest_file_id" => ingest_file_id,
+                );
+                return Err(Error::IngestOverlap {
+                    region_id,
+                    existed_file_id,
+                    ingest_file_id,
+                });
+            }
         }
         if let Some(kv) = ctx.kv.as_ref() {
             // `ctx.kv` is `None` only in restore. In which we don't need `meta_committed`.
             kv.meta_committed(&cs, rejected);
         }
         if rejected {
-            return;
+            return Ok(());
         }
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
@@ -1825,6 +1909,7 @@ impl<'a> PreprocessRef<'a> {
             }
         }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
+        Ok(())
     }
 
     fn preprocess_restore_shard(
@@ -1875,8 +1960,9 @@ impl<'a> PreprocessRef<'a> {
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
+        let tag = self.tag();
         if let Err(err) = check_region_epoch(req, self.get_preprocessed_region(), false) {
-            warn!("{} preprocess pending split failed {:?}", self.tag(), err);
+            warn!("{} preprocess pending split failed {:?}", tag, err);
             return;
         }
         let regions = split_gen_new_region_metas(
@@ -1888,13 +1974,16 @@ impl<'a> PreprocessRef<'a> {
         *self.last_committed_split_idx = entry.index;
         let region_id = self.region_id();
         let shard_meta = self.mut_shard_meta();
+        let properties_helper = PropertiesHelper::new_from_shard_meta(shard_meta);
         let split = build_split_pb(
             region_id,
             &regions,
             entry.term,
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
+            &properties_helper,
         );
+        info!("{} preprocess_pending_splits, split: {:?}", tag, split);
         let new_metas = shard_meta.apply_split(
             &split,
             entry.index,
@@ -2067,16 +2156,7 @@ impl<'a> PreprocessRef<'a> {
         let source_peer_id = get_peer_id_by_store_id(source_region, self.peer.store_id).unwrap();
         let mut new_meta = self.shard_meta().clone();
         let mut source = kvenginepb::ChangeSet::new();
-        // TODO: remove `get_old_source_meta`.
-        // Now we are changing `CommitMergeRequest.source_meta=4` to
-        // `CommitMergeRequest.source_meta=100`, but we can't make this change anytime
-        // soon. Because native-br backed up raft-log that contains old
-        // `CommitMergeRequest`, we need to wait for old `CommitMergeRequest` to
-        // expire.
-        let mut source_meta_bytes = commit_merge.get_source_meta();
-        if source_meta_bytes.is_empty() {
-            source_meta_bytes = commit_merge.get_old_source_meta();
-        }
+        let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
         new_meta.commit_merge(&source_meta, entry.index);
@@ -2152,6 +2232,29 @@ impl<'a> PreprocessRef<'a> {
             *self.preprocessed_region = Some(region);
         }
     }
+
+    pub(crate) fn preprocess_txn_file_ref(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &Entry,
+        custom_req: &CustomRequest,
+    ) -> Result<()> {
+        let custom_data = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        let txn_file_ref = custom_data.get_txn_file_ref()?;
+        if ctx.kv.is_none() {
+            // kv is none in restore, we don't need to load txn file.
+            return Ok(());
+        }
+        let kv = ctx.kv.unwrap();
+        let chunk_manager = kv.get_txn_chunk_manager();
+        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+            return Ok(());
+        }
+        ctx.apply_msgs
+            .msgs
+            .push(ApplyMsg::PrepareTxnFile(txn_file_ref, entry.index));
+        Ok(())
+    }
 }
 
 impl Peer {
@@ -2161,6 +2264,16 @@ impl Peer {
         }
 
         let (term, idx) = self.pending_truncate.unwrap();
+        if ctx.global.engines.raft.has_dependents(self.region_id) {
+            info!(
+                "{} has dependents, skip truncate pending raft log, term {} index {}",
+                self.tag(),
+                term,
+                idx
+            );
+            return;
+        }
+
         if self.get_store().truncated_index() < idx && idx <= applied_index {
             self.mut_store()
                 .truncate_raft_log(&mut ctx.raft_wb, idx, term);
@@ -3075,7 +3188,10 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
-            if rlog::is_engine_meta_log(data) || rlog::is_trigger_trim_over_bound(data) {
+            if rlog::is_engine_meta_log(data)
+                || rlog::is_trigger_trim_over_bound(data)
+                || rlog::is_txn_file_ref(data)
+            {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.encryption_key.is_some() {
                 // only encrypt entry with user data.
@@ -3146,6 +3262,7 @@ impl Peer {
             // The admin request is rejected because it may need to update epoch checker
             // which introduces an uncertainty and may breaks the correctness of
             // epoch checker.
+            // Note: clients in test cases rely on the message to retry.
             return Err(box_err!(
                 "{} peer has not applied to current term, applied_term {}, current_term {}",
                 self.tag(),
@@ -3237,14 +3354,14 @@ impl Peer {
     /// to target follower first to ensures it's ready to become leader.
     /// After that the real transfer leader process begin.
     ///
-    /// 1. pre_transfer_leader on leader:
-    ///     Leader will send a MsgTransferLeader to follower.
-    /// 2. execute_transfer_leader on follower
-    ///     If follower passes all necessary checks, it will reply an
-    ///     ACK with type MsgTransferLeader and its promised persistent index.
-    /// 3. execute_transfer_leader on leader:
-    ///     Leader checks if it's appropriate to transfer leadership. If it
-    ///     does, it calls raft transfer_leader API to do the remaining work.
+    /// 1. pre_transfer_leader on leader: Leader will send a MsgTransferLeader
+    ///    to follower.
+    /// 2. execute_transfer_leader on follower: If follower passes all necessary
+    ///    checks, it will reply an ACK with type MsgTransferLeader and its
+    ///    promised persistent index.
+    /// 3. execute_transfer_leader on leader: Leader checks if it's appropriate
+    ///    to transfer leadership. If it does, it calls raft transfer_leader API
+    ///    to do the remaining work.
     ///
     /// See also: tikv/rfcs#37.
     fn propose_transfer_leader(
@@ -3286,7 +3403,8 @@ impl Peer {
         if self.pending_merge_state.is_some() {
             return Err(Error::ProposalInMergingMode(self.region_id));
         }
-        if self.raft_group.raft.pending_conf_index > self.get_store().applied_index() {
+
+        if self.raft_group.raft.has_pending_conf() {
             info!(
                 "there is a pending conf change, try later";
                 "tag" => self.tag(),

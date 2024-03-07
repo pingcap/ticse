@@ -3,25 +3,30 @@
 #[macro_use]
 extern crate serde_derive;
 
+mod archive;
 mod backup;
 mod check_table;
 mod dfsgc;
 mod restore;
 mod sst;
+mod stats;
 mod truncate_ts;
 mod unsafe_recover;
 
 use std::{env, fs::OpenOptions, io};
 
+use backup::{execute_show_backup_list, ShowBackupListArgs};
 use clap::{Args, Parser, Subcommand};
 use slog::Drain;
 
 use crate::{
+    archive::{execute_archive, execute_show_archive, ArchiveArgs, ShowArchiveArgs},
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
     restore::{execute_restore_command, RestoreCommand},
     sst::{execute_show_sst, ShowSstArgs},
+    stats::{execute_stats, StatsArgs},
     truncate_ts::{execute_truncate_ts, TruncateTsArgs},
     unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
     Commands::*,
@@ -42,6 +47,12 @@ fn main() {
         }
         Restore(restore_cmd) => {
             execute_restore_command(restore_cmd);
+        }
+        Archive(archive_args) => {
+            execute_archive(archive_args);
+        }
+        Stats(stats_arg) => {
+            execute_stats(stats_arg);
         }
         TruncateTs(args) => {
             execute_truncate_ts(args);
@@ -104,6 +115,10 @@ pub enum Commands {
     Backup(BackupArgs),
     /// Restore a backup.
     Restore(RestoreCommand),
+    /// Archive old backups.
+    Archive(ArchiveArgs),
+    /// Stats s3 objects.
+    Stats(StatsArgs),
     /// Truncate newer data than given ts
     TruncateTs(TruncateTsArgs),
     /// CheckTable check data consistency on each table.
@@ -122,7 +137,9 @@ pub struct ShowArgs {
 enum ShowCommands {
     /// Show the backup meta data.
     Backup(ShowBackupArgs),
+    BackupList(ShowBackupListArgs),
     Sst(ShowSstArgs),
+    Archive(ShowArchiveArgs),
 }
 
 fn execute_show(args: ShowArgs) {
@@ -130,8 +147,14 @@ fn execute_show(args: ShowArgs) {
         ShowCommands::Backup(args) => {
             execute_show_backup(args);
         }
+        ShowCommands::BackupList(args) => {
+            execute_show_backup_list(args);
+        }
         ShowCommands::Sst(args) => {
             execute_show_sst(args);
+        }
+        ShowCommands::Archive(args) => {
+            execute_show_archive(args);
         }
     }
 }

@@ -2,23 +2,22 @@
 
 use std::{
     path::Path,
-    str::FromStr,
-    sync::mpsc::SyncSender,
+    sync::{mpsc::SyncSender, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::{compat::Stream01CompatExt, executor::block_on, StreamExt};
-use http::{Request, Uri};
+use http::Request;
 use hyper::Body;
-use kvengine::dfs::{self, DFSConfig, S3Fs};
+use kvengine::dfs::{DFSConfig, S3Fs};
 use kvproto::metapb::Store;
 use pd_client::PdClient;
 use protobuf::Message;
 use regex::Regex;
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info, warn};
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
@@ -26,7 +25,8 @@ use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 use crate::{
     common::{
         create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
-        send_request_to_store,
+        get_latest_backup_meta, send_request_to_store, INCREMENTAL_BACKUP_FILE_NAME_FORMAT,
+        INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, SharedError},
 };
@@ -41,7 +41,7 @@ const MAX_BATCH_GET_CNT: i64 = 1024;
 // 2. keyspace region label: "/pd/$cluster_id/region_label/keyspaces/"
 // 3. keyspace placement rules: "/pd/$cluster_id/rules/"
 // 4. keyspace group membership:
-//      "/pd/$cluster_id/tso/keyspace_groups/membership/"
+//    "/pd/$cluster_id/tso/keyspace_groups/membership/"
 // 5. resource group information: "resource_group/" (Note: no leading slash)
 // 6. tidb worker keys: "/tidb/remote/worker/"
 const PD_KEY_SPACE_META_PATH: [(&str, bool); 6] = [
@@ -61,6 +61,13 @@ const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60)
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
 
+#[derive(Clone, PartialEq)]
+pub enum BackupType {
+    Full,
+    Incremental,
+    Lightweight,
+}
+
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
 pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64>) -> String {
@@ -78,11 +85,23 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
         .to_string()
 }
 
-pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: Duration) {
+pub fn execute_incremental_backup(
+    config: BackupConfig,
+    name: String,
+    interval: Duration,
+) -> Result<()> {
     if !name.is_empty() {
-        error!("Don't support non-empty name for incremental backup.");
-        return;
+        return Err(Error::BackupError(
+            "Don't support non-empty name for incremental backup.".to_string(),
+        ));
     }
+
+    if interval.is_zero() {
+        return Err(Error::BackupError(
+            "Interval must be positive for incremental backup. Use full or lightweight instead to backup once.".to_string(),
+        ));
+    }
+
     let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
     let start_time = Instant::now()
@@ -94,7 +113,7 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
     while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster(
             config.clone(),
-            true,
+            BackupType::Incremental,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -107,11 +126,19 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
                 if need_full_backup(&e) {
                     warn!("Incremental backup fails {:?}, fallback to full backup", e);
                     // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(config.clone(), false, name.clone(), &pd_client, None) {
+                    match backup_cluster(
+                        config.clone(),
+                        BackupType::Full,
+                        name.clone(),
+                        &pd_client,
+                        None,
+                    ) {
                         Ok((_, meta)) => cluster_backup_meta = Some(meta),
                         Err(e) => {
-                            error!("Full backup still fail {:?}", e);
-                            return;
+                            return Err(Error::BackupError(format!(
+                                "Full backup still fail {:?}",
+                                e
+                            )));
                         }
                     }
                 } else {
@@ -120,14 +147,48 @@ pub fn execute_incremental_backup(config: BackupConfig, name: String, interval: 
             }
         }
     }
+    Ok(())
 }
 
-pub fn execute_full_backup(config: BackupConfig, name: String) {
+pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
     // TODO: Set safepoint before backup and delete it after backup.
     let pd_client = create_pd_client(&config.security, &config.pd);
-    if let Err(e) = backup_cluster(config, false, name, &pd_client, None) {
-        error!("Full backup fail, {:?}", e)
+    backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
+}
+
+// Backup once if interval is 0.
+pub fn execute_lightweight_backup(
+    config: BackupConfig,
+    name: String,
+    interval: Duration,
+) -> Result<()> {
+    let pd_client = create_pd_client(&config.security, &config.pd);
+
+    // Once lightweight backup.
+    if interval.is_zero() {
+        return backup_cluster(config, BackupType::Lightweight, name, &pd_client, None).map(|_| ());
     }
+
+    // Cron lightweight backup.
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
+    let start_time = Instant::now()
+        .checked_add(Duration::from_secs(gap))
+        .unwrap();
+    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
+
+    while let Some(Ok(_)) = block_on(interval.next()) {
+        if let Err(e) = backup_cluster(
+            config.clone(),
+            BackupType::Lightweight,
+            name.clone(),
+            &pd_client,
+            None,
+        ) {
+            error!("lightweight backup fail, {:?}", e)
+        }
+    }
+    Ok(())
 }
 
 pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
@@ -148,7 +209,7 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
 // return backup file key(full path) and ClusterBackupMeta
 pub fn backup_cluster(
     config: BackupConfig,
-    incremental: bool,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
@@ -168,7 +229,7 @@ pub fn backup_cluster(
 
     let ret = backup_cluster_with_ts(
         config,
-        incremental,
+        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -183,13 +244,13 @@ pub fn backup_cluster(
 
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
-    incremental: bool,
+    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let stores = get_all_stores_except_tiflash(pd_client)?;
+    let stores = get_all_stores_except_tiflash(pd_client as &dyn PdClient)?;
     let cluster_id = pd_client.get_cluster_id()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -212,26 +273,42 @@ pub fn backup_cluster_with_ts(
         // consistency.
         check_backup_meta_consistency(&meta, &stores)?;
         meta
-    } else if !incremental {
+    } else if backup_type != BackupType::Incremental {
         ClusterBackupMeta::new()
     } else {
         // If no input backup meta, load latest one from s3.
         let meta = runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id))?;
+        if meta.is_lightweight {
+            info!("latest cluster backup meta is lightweight, fallback to full backup");
+            return Err(Error::MetaNotFound(cluster_id));
+        }
         check_backup_meta_consistency(&meta, &stores)?;
         meta
     };
     cluster_backup_meta.set_backup_ts(backup_ts);
     cluster_backup_meta.set_cluster_id(cluster_id);
+    cluster_backup_meta.set_is_lightweight(backup_type == BackupType::Lightweight);
 
     if !config.skip_keyspace_meta {
         runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
     }
 
     let num_stores = stores.len();
+    let security_mgr = pd_client.get_security_mgr();
     let (tx, rx) = std::sync::mpsc::sync_channel(num_stores);
     for store in stores {
-        let config = get_backup_config(&cluster_backup_meta, cluster_id, store.id, incremental);
-        runtime.spawn(backup_store(config, store, tx.clone()));
+        let config = get_backup_config(
+            &cluster_backup_meta,
+            cluster_id,
+            store.id,
+            backup_type.clone(),
+        );
+        runtime.spawn(backup_store(
+            config,
+            store,
+            tx.clone(),
+            security_mgr.clone(),
+        ));
     }
     let mut errs = vec![];
     for _ in 0..num_stores {
@@ -260,6 +337,7 @@ pub fn backup_cluster_with_ts(
     }
     cluster_backup_meta.set_alloc_id(alloc_id);
     cluster_backup_meta.set_safe_ts(safe_ts);
+    cluster_backup_meta.set_tolerated_err(errs.len() as u32);
     let stores = get_all_stores_except_tiflash(pd_client)?;
     check_backup_meta_consistency(&cluster_backup_meta, &stores)?;
 
@@ -269,12 +347,13 @@ pub fn backup_cluster_with_ts(
         .block_on(s3fs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
     info!(
-        "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, path:{}",
+        "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, tolerance_errors:{}, path:{}",
         cluster_backup_meta.cluster_id,
         cluster_backup_meta.backup_ts,
         cluster_backup_meta.alloc_id,
         cluster_backup_meta.safe_ts,
         cluster_backup_meta.get_stores().len(),
+        cluster_backup_meta.get_tolerated_err(),
         backup_key,
     );
     Ok((backup_key, cluster_backup_meta))
@@ -284,12 +363,15 @@ async fn backup_store(
     config: rfengine::BackupConfig,
     store: Store,
     tx: SyncSender<Result<StoreBackupMeta>>,
+    security_mgr: Arc<SecurityManager>,
 ) {
-    let uri = Uri::from_str(&format!("http://{}/rfengine/backup", &store.status_address)).unwrap();
+    let uri = security_mgr
+        .build_uri(format!("{}/rfengine/backup", &store.status_address))
+        .unwrap();
     info!("Start backup with config {}", config);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-    match send_request_to_store(req, &store).await {
+    match send_request_to_store(req, &store, security_mgr).await {
         Ok(resp) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
@@ -303,8 +385,11 @@ fn merge_store_backup_meta(
     cluster_backup_meta: &mut ClusterBackupMeta,
     store_backup_meta: StoreBackupMeta,
 ) {
-    // only full backup has manifest
-    if store_backup_meta.has_manifest() {
+    // Only full backup has manifest. Full backup and lightweight backup need merge
+    // store meta.
+    //
+    // BackupType::Full and BackupType::Lightweight.
+    if store_backup_meta.has_manifest() || cluster_backup_meta.is_lightweight {
         // remove the old one and add the new one.
         if let Some(index) = cluster_backup_meta
             .stores
@@ -317,6 +402,8 @@ fn merge_store_backup_meta(
     } else {
         // For incremental backup, only WAL is backed up.
         // Append new WAL chunks to original StoreBackupMeta.
+        //
+        // BackupType::Incremental
         let store = cluster_backup_meta
             .mut_stores()
             .iter_mut()
@@ -332,14 +419,17 @@ fn get_backup_config(
     backup_meta: &ClusterBackupMeta,
     cluster_id: u64,
     store_id: u64,
-    incremental: bool,
+    backup_type: BackupType,
 ) -> rfengine::BackupConfig {
+    let incremental = backup_type == BackupType::Incremental;
+    let lightweight = backup_type == BackupType::Lightweight;
     let mut config = rfengine::BackupConfig {
         cluster_id,
         store_id,
         incremental,
         wal_epoch: 0,
         start_offset: 0,
+        lightweight,
     };
     if incremental {
         let store_meta = backup_meta
@@ -352,82 +442,6 @@ fn get_backup_config(
         config.start_offset = last_wal.get_end_off();
     }
     config
-}
-
-/// Return full path of incremental backups in S3.
-pub async fn get_all_incremental_backups(
-    s3fs: &S3Fs,
-    start_date: &chrono::NaiveDate,
-    start_time: Option<&NaiveTime>,
-    max_count: usize,
-) -> dfs::Result<(Vec<IncrementalBackupFile>, bool)> {
-    let mut files = Vec::with_capacity(std::cmp::min(max_count, 1000));
-    let mut start_key = format!(
-        "{}/{}",
-        start_date.format(INCREMENTAL_BACKUP_FOLDER_FORMAT),
-        start_time
-            .map(|t| t.format(INCREMENTAL_BACKUP_FILE_NAME_FORMAT).to_string())
-            .unwrap_or_default()
-    );
-    let prefix = "backup/";
-
-    let mut reach_limit = false;
-    loop {
-        // TODO: pass in `max_count` for limit.
-        match s3fs.list(&start_key, Some(prefix), None).await {
-            Ok((backup_files, more, next_start_after)) => {
-                let mut inc_files = backup_files
-                    .into_iter()
-                    .filter_map(|f| IncrementalBackupFile::try_from_full_path(&f.key))
-                    .collect::<Vec<_>>();
-                files.append(&mut inc_files);
-                if files.len() > max_count {
-                    files.truncate(max_count);
-                    reach_limit = true;
-                }
-                if reach_limit || !more {
-                    break;
-                }
-                start_key = next_start_after.unwrap();
-            }
-            Err(e) => {
-                return Err(e);
-            }
-        }
-    }
-    Ok((files, reach_limit))
-}
-
-// If backup exist, return the latest one, else create a new ClusterBackupMeta.
-async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<ClusterBackupMeta> {
-    let now = Utc::now();
-    let (files, _) = get_all_incremental_backups(s3fs, &now.date_naive(), None, usize::MAX).await?;
-    if files.is_empty() {
-        return Err(Error::MetaNotFound(cluster_id));
-    }
-    // Incremental backup file name is generated with `backup_file_full_path` named
-    // by creation time. The last should be the latest one.
-    let last_file = files.last().unwrap();
-    let full_path = last_file.full_path(&s3fs.get_prefix());
-    let object = s3fs
-        .get_object(
-            full_path.clone(),
-            full_path.clone(),
-            engine_traits::GetObjectOptions::default(),
-        )
-        .await?;
-    let mut meta = ClusterBackupMeta::new();
-    meta.merge_from_bytes(&object).unwrap();
-    if meta.cluster_id != cluster_id {
-        return Err(Error::MetaNotFound(cluster_id));
-    }
-    info!(
-        "Get cluster {} latest backup meta {}, store cnt {}",
-        meta.cluster_id,
-        full_path,
-        meta.stores.len()
-    );
-    Ok(meta)
 }
 
 fn check_backup_meta_consistency(backup_meta: &ClusterBackupMeta, stores: &[Store]) -> Result<()> {
@@ -545,9 +559,6 @@ pub struct BackupConfig {
 /// Backup S3 path is `/<s3_prefix>/backup/{{backup_name}}`.
 ///
 /// Manual backups without name also follow this rule.
-
-const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
-const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncrementalBackupFile {
@@ -819,6 +830,6 @@ mod tests {
                 .unwrap();
         });
 
-        oss.shutdown();
+        oss.graceful_shutdown();
     }
 }

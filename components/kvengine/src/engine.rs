@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
@@ -18,23 +18,27 @@ use std::{
 
 use bytes::{BufMut, Bytes};
 use cloud_encryption::MasterKey;
+use collections::HashSet;
 use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
 use moka::sync::SegmentedCache;
+use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{mpsc, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
+    limiter::{RegionLimiter, StoreLimiter},
     meta::ShardMeta,
     table::{
         columnar::builder::SchemaLoader,
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
-        InnerKey,
+        InnerKey, TableExt,
     },
+    txn_chunk_manager::TxnChunkManager,
     *,
 };
 
@@ -62,6 +66,7 @@ impl Debug for Engine {
 }
 
 const FILE_LOCK_SLOTS: usize = 1024;
+pub const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 
 /// LoadTableFilterFn is used to filter tables which are not necessary to load
 /// from DFS to local disks during restoration.
@@ -78,9 +83,11 @@ impl Engine {
         id_allocator: Arc<dyn IdAllocator>,
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
+        store_limiter: Arc<StoreLimiter>,
         ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
         schema_loader: Option<Arc<dyn SchemaLoader>>,
+        security_mgr: Arc<SecurityManager>,
     ) -> Result<Engine> {
         info!("open KVEngine");
         if !opts.local_dir.exists() {
@@ -97,7 +104,7 @@ impl Engine {
             max_capacity = 512 * opts.table_builder_options.block_size;
         }
         let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
-            .weigher(|_k: &BlockCacheKey, v: &Bytes| (12 + v.len()) as u32)
+            .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
             .max_capacity(max_capacity as u64)
             .build();
         let (flush_tx, flush_rx) = mpsc::unbounded();
@@ -107,6 +114,9 @@ impl Engine {
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
+        let txn_chunk_mgr =
+            TxnChunkManager::new(opts.local_dir.join("txn"), fs.clone(), cache.clone());
+        let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: DashMap::new(),
@@ -123,24 +133,30 @@ impl Engine {
                 allow_fallback_local,
                 id_allocator.clone(),
                 master_key.clone(),
+                security_mgr,
+                opts.local_dir.clone(),
+                opts.for_restore,
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
             tmp_file_id: AtomicU64::new(0),
             rate_limiter,
+            store_limiter,
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
+            files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
             master_key,
             schema_loader,
+            txn_chunk_mgr,
         };
         let en = Engine {
             core: Arc::new(core),
             meta_change_listener,
         };
-        let metas = en.read_meta(meta_iter)?;
+
         info!("engine load {} shards", metas.len());
         en.load_shards(metas, recoverer, None)?;
         en.loaded.store(true, Ordering::Relaxed);
@@ -258,6 +274,11 @@ impl Engine {
         self.flush_tx.send(FlushMsg::Stop).unwrap();
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
     }
+
+    pub fn notify_memtables_size(&self, size: u64) {
+        let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
+        self.store_limiter.update_usage(&tag, size);
+    }
 }
 
 pub struct EngineCore {
@@ -274,6 +295,7 @@ pub struct EngineCore {
     pub(crate) managed_safe_ts: AtomicU64,
     pub(crate) tmp_file_id: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
+    pub(crate) store_limiter: Arc<StoreLimiter>,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
@@ -281,6 +303,8 @@ pub struct EngineCore {
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) master_key: MasterKey,
     pub(crate) schema_loader: Option<Arc<dyn SchemaLoader>>,
+    pub(crate) txn_chunk_mgr: TxnChunkManager,
+    pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
 }
 
 impl Drop for EngineCore {
@@ -299,14 +323,24 @@ impl EngineCore {
     }
 
     // This method is also used by native-br for cluster restore.
-    pub fn read_meta(&self, meta_iter: &mut impl MetaIterator) -> Result<HashMap<u64, ShardMeta>> {
+    pub fn read_meta(
+        meta_iter: &mut impl MetaIterator,
+    ) -> Result<(HashMap<u64, ShardMeta>, HashSet<u64>)> {
         let mut metas = HashMap::new();
+        let mut files_in_blacklist = HashSet::default();
         let engine_id = meta_iter.engine_id();
         meta_iter.iterate(|cs| {
             let meta = ShardMeta::new(engine_id, &cs);
             metas.insert(meta.id, meta);
         })?;
-        Ok(metas)
+
+        meta_iter
+            .take_files_in_blacklist()
+            .into_iter()
+            .for_each(|id| {
+                files_in_blacklist.insert(id);
+            });
+        Ok((metas, files_in_blacklist))
     }
 
     /// Load shard from meta and ingest to the engine.
@@ -344,8 +378,17 @@ impl EngineCore {
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
-        let (l0s, blob_tbls, scfs, columnar_tables) =
-            create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
+        info!(
+            "ingest shard {} mem_table_version {}, change {:?}",
+            shard.tag(),
+            shard.load_mem_table_version(),
+            &cs,
+        );
+        let (l0s, blob_tbls, scfs, columnar_tables, lock_txn_files) = create_snapshot_tables(
+            cs.get_snapshot(),
+            &cs,
+            self.opts.for_restore,
+        );
         let data = ShardData::new(
             shard.range.clone(),
             vec![CfTable::new()],
@@ -354,6 +397,8 @@ impl EngineCore {
             scfs,
             cs.unloaded_tables,
             Arc::new(columnar_tables),
+            lock_txn_files,
+            RegionLimiter::new((&shard.opt.flow_control).into()),
         );
         shard.set_data(data);
         shard
@@ -430,6 +475,10 @@ impl EngineCore {
         false
     }
 
+    pub fn get_files_in_blacklist(&self) -> Arc<HashSet<u64>> {
+        self.files_in_blacklist.clone()
+    }
+
     pub fn size(&self) -> u64 {
         self.shards
             .iter()
@@ -495,6 +544,15 @@ impl EngineCore {
             }
             false
         });
+
+        let mut props = kvenginepb::Properties::default();
+        for prop_key in PROPERTIES_NEED_INITIAL_FLUSH {
+            if let Some(prop_val) = shard.get_property(prop_key) {
+                props.keys.push(prop_key.to_string());
+                props.values.push(prop_val.to_vec());
+            }
+        }
+
         self.send_flush_msg(FlushMsg::Task(Box::new(FlushTask::new_initial(
             shard,
             InitialFlush {
@@ -502,6 +560,7 @@ impl EngineCore {
                 mem_tbls,
                 base_version: shard.get_base_version(),
                 data_sequence,
+                props: Some(props),
                 double_over_bound_l0s,
                 double_over_bound_tbls,
             },
@@ -634,7 +693,8 @@ impl EngineCore {
         }
     }
 
-    fn collect_shard_id_vers(&self) -> Vec<IdVer> {
+    // Use `get_all_shard_id_vers` first.
+    pub fn collect_shard_id_vers(&self) -> Vec<IdVer> {
         self.shards
             .iter()
             .map(|x| IdVer::new(x.id, x.ver))
@@ -744,6 +804,10 @@ impl EngineCore {
     pub fn get_master_key(&self) -> MasterKey {
         self.master_key.clone()
     }
+
+    pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
+        self.txn_chunk_mgr.clone()
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -814,9 +878,13 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
     loop {
         let cnt = free_rx.len();
         let mut tables = Vec::with_capacity(cnt);
+        let mut txn_files = vec![];
         for _ in 0..cnt {
             match free_rx.recv().unwrap() {
                 FreeMemMsg::FreeMem(tbl) => {
+                    if let Some(txn_file) = tbl.get_cf(WRITE_CF).get_txn_file() {
+                        txn_files.push(txn_file);
+                    }
                     tables.push(tbl);
                 }
                 FreeMemMsg::Stop => {
@@ -828,5 +896,8 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
         }
         drop(tables);
         thread::sleep(Duration::from_secs(5));
+        for txn_file in txn_files {
+            txn_file.expire_ttl_cache();
+        }
     }
 }

@@ -78,7 +78,7 @@ impl KvPairsReader {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SstMeta {
@@ -86,6 +86,7 @@ pub struct SstMeta {
     pub smallest: Vec<u8>,
     pub biggest: Vec<u8>,
     pub size: usize,
+    pub uncompressed_size: usize,
     pub keys: usize,
 }
 
@@ -100,7 +101,7 @@ pub struct MergeIterator {
     last_dup_entry_key: Vec<u8>,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct DuplicateEntry {

@@ -8,14 +8,15 @@ use std::{
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
-use kvengine::dfs::DFSConfig;
+use kvengine::dfs::{DFSConfig, S3Fs};
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
-use native_br::{backup, backup_worker};
+use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::Rng;
 use security::SecurityConfig;
-use test_cloud_server::{try_wait_result, ServerCluster};
+use test_cloud_server::{oss::prepare_dfs, tidb::TidbCluster, try_wait_result, ServerCluster};
+use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -24,16 +25,7 @@ use tikv_util::{
 };
 use txn_types::Key;
 
-use crate::{
-    alloc_node_id_vec, generate_keyspace_key, new_security_config, prepare_dfs,
-    random_node_restart, spawn_create_keyspace, spawn_gc_worker, spawn_keyspace_write,
-    spawn_major_compact, spawn_merge, spawn_move, spawn_transfer,
-    test_load_data::{check_load_data, spawn_load_data},
-    test_native_br::{check_br, spawn_incremental_backup, spawn_restore_keyspace},
-    TikvConfig, BACKUP_COUNTER, CONCURRENCY, KEYSPACE_COUNTER, LOAD_DATA_COUNTER,
-    MANUAL_MAJOR_COMPACT_COUNTER, MERGE_COUNTER, MOVE_COUNTER, NODE_RESTART_COUNTER,
-    RESTORE_COUNTER, TABLE_COUNTER, TIMEOUT, TRANSFER_COUNTER, WRITE_COUNTER,
-};
+use crate::{test_drop_table::*, test_load_data::*, test_native_br::*, TikvConfig, *};
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
 const INITIAL_TABLE_COUNT: usize = 3;
@@ -48,10 +40,18 @@ const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 #[test]
 fn test_random_all() {
-    test_util::init_log_for_test();
+    // Use async log to avoid performance issue caused by I/O blocking.
+    let _logger_guard = test_util::init_log_for_test_async();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .thread_name("random-workload")
+        .build()
+        .unwrap();
+    let _guard = runtime.enter();
 
     // Prepare.
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("random_br_");
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let mut cluster = prepare_cluster(
         &dfs_config,
@@ -61,13 +61,14 @@ fn test_random_all() {
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
+
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        tolerate_err: 1,
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
     let backup_worker = {
-        let backup_config = backup::BackupConfig {
-            dfs: dfs_config.clone(),
-            tolerate_err: 0, // TODO: enable tolerate_err = 1.
-            skip_keyspace_meta: true,
-            ..Default::default()
-        };
         Arc::new(backup_worker::BackupWorker::new(
             backup_config,
             pd_client.clone(),
@@ -83,6 +84,8 @@ fn test_random_all() {
             sst_file_size: tikv_config.rocksdb.writecf.target_file_size_base.0 as usize,
             region_size,
             coarse_split_size: region_size * 4,
+            enable_check_point: false,
+            rg_config: None,
         }
     };
 
@@ -90,41 +93,54 @@ fn test_random_all() {
     let ts = block_on(pd_client.get_tso()).unwrap();
     backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
 
+    let dfs_conf = dfs_config.clone();
+    let s3fs = S3Fs::new(
+        dfs_conf.prefix,
+        dfs_conf.s3_endpoint,
+        dfs_conf.s3_key_id,
+        dfs_conf.s3_secret_key,
+        dfs_conf.s3_region,
+        dfs_conf.s3_bucket,
+    );
+
     // Start workloads & schedulers.
     let mut handles = vec![
         spawn_merge(cluster.new_scheduler(), true),
         spawn_transfer(cluster.new_scheduler()),
         spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
-        spawn_gc_worker(cluster.get_pd_client(), TIMEOUT),
         spawn_create_keyspace(
             cluster.get_pd_client(),
             keyspace_manager.clone(),
             INITIAL_TABLE_COUNT,
             TIMEOUT,
         ),
-        spawn_incremental_backup(
-            cluster.new_client(),
-            keyspace_manager.clone(),
-            backup_worker,
-            Duration::from_secs(5),
-            TIMEOUT,
-        ),
         spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
     ];
+
+    let restore_config = RestoreConfig {
+        dfs: dfs_config.clone(),
+        security: security_conf.clone(),
+        timeout_wait_flush: ReadableDuration::secs(30),
+        timeout_restore_snapshot: ReadableDuration::secs(30),
+        timeout_fetch_wal: ReadableDuration::secs(10),
+        tolerate_err: 1,
+        max_retry: 20,
+        ..Default::default()
+    };
     for _ in 0..RESTORE_CONCURRENCY {
         handles.push(spawn_restore_keyspace(
             cluster.get_pd_client(),
-            cluster.new_keyspace_client(),
-            dfs_config.clone(),
-            security_conf.clone(),
+            runtime.block_on(cluster.new_keyspace_client()),
+            restore_config.clone(),
             keyspace_manager.clone(),
+            &s3fs,
             TIMEOUT,
         ));
     }
     for _ in 0..LOAD_DATA_CONCURRENCY {
         handles.push(spawn_load_data(
             cluster.get_pd_client(),
-            cluster.new_keyspace_client(),
+            runtime.block_on(cluster.new_keyspace_client()),
             dfs_config.clone(),
             security_conf.clone(),
             load_data_config.clone(),
@@ -133,10 +149,34 @@ fn test_random_all() {
             TIMEOUT,
         ));
     }
+
+    let mut async_handles = vec![
+        spawn_backup(
+            cluster.new_client(),
+            keyspace_manager.clone(),
+            backup_worker,
+            &s3fs,
+            Duration::from_secs(5),
+            TIMEOUT,
+        ),
+        spawn_gc_worker(
+            runtime.block_on(cluster.new_txn_client()),
+            pd_client.clone(),
+            keyspace_manager.clone(),
+            TIMEOUT,
+        ),
+    ];
+    for _ in 0..DROP_TABLE_CONCURRENCY {
+        async_handles.push(spawn_drop_table(
+            runtime.block_on(cluster.new_keyspace_client()),
+            Duration::from_secs(10),
+            TIMEOUT,
+        ));
+    }
     for idx in 0..CONCURRENCY {
-        handles.push(spawn_keyspace_write(
+        async_handles.push(spawn_keyspace_write(
             idx,
-            cluster.new_keyspace_client(),
+            runtime.block_on(cluster.new_keyspace_client()),
             TIMEOUT,
         ));
     }
@@ -153,10 +193,33 @@ fn test_random_all() {
     for handle in handles {
         handle.join().unwrap();
     }
+    runtime.block_on(async move {
+        for handle in async_handles {
+            handle.await.unwrap();
+        }
+    });
+
+    info!("run all pending destroy range");
+    let txn_client = runtime.block_on(cluster.new_txn_client());
+    let all_keyspaces = keyspace_manager.get_all_keyspaces();
+    for keyspace_id in all_keyspaces {
+        runtime
+            .block_on(pick_and_run_pending_destroy_range(
+                keyspace_id,
+                u64::MAX,
+                &keyspace_manager,
+                &txn_client,
+            ))
+            .unwrap();
+    }
+    // Read requests can still get data before destroy range is done by compaction.
+    // So must wait for destroy range to finish before verifying.
+    info!("wait destroy range");
+    cluster.wait_for_destroy_range(Duration::from_secs(30));
 
     // Verify.
     info!("verify cluster");
-    let verified_records_count = verify_cluster(&mut cluster);
+    let verified_records_count = runtime.block_on(verify_cluster(&mut cluster));
 
     // Stop cluster.
     info!("stopping cluster");
@@ -166,6 +229,7 @@ fn test_random_all() {
     let total_write_count = WRITE_COUNTER.load(Ordering::SeqCst);
     let total_keyspace_count = KEYSPACE_COUNTER.load(Ordering::SeqCst);
     let total_table_count = TABLE_COUNTER.load(Ordering::SeqCst);
+    let total_drop_table_count = DROP_TABLE_COUNTER.load(Ordering::SeqCst);
     let total_merge_count = MERGE_COUNTER.load(Ordering::SeqCst);
     let total_move_count = MOVE_COUNTER.load(Ordering::SeqCst);
     let total_transfer_count = TRANSFER_COUNTER.load(Ordering::SeqCst);
@@ -174,12 +238,14 @@ fn test_random_all() {
     let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
     let total_load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
     let total_manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
+    let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, verified_records {}, gc {}",
         total_write_count,
         total_keyspace_count,
         total_table_count,
+        total_drop_table_count,
         region_number,
         total_merge_count,
         total_move_count,
@@ -190,6 +256,7 @@ fn test_random_all() {
         total_load_data_count,
         total_manual_major_compact,
         verified_records_count,
+        total_gc_resolved_locks,
     );
 }
 
@@ -204,22 +271,29 @@ fn prepare_cluster(
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
-        conf.coprocessor.region_split_size = ReadableSize::kb(192);
+        conf.coprocessor.region_split_size = ReadableSize::kb(256);
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
-        conf.rfengine.target_file_size = ReadableSize::mb(1);
+        conf.rfengine.target_file_size = ReadableSize::mb(8);
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
+        conf.rfengine.lightweight_backup = true;
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
         // TODO: test for both enable and disable inner_key_offset
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
+        conf.kvengine.flush_split_l0 = true;
+        conf.storage.flow_control.enable = true;
     };
-    let cluster = ServerCluster::new(nodes, update_conf_fn);
+    let pd_wrapper = PdWrapper::new_test(1, security_conf);
+    let cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
@@ -229,8 +303,9 @@ fn prepare_cluster(
     let mut keys = vec![];
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
-    for keyspace_id in 0..initial_keyspace_count {
-        let keyspace_id = keyspace_id as u32;
+    for _ in 0..initial_keyspace_count {
+        // New keyspace must allocated by keyspace manager to avoid conflicts.
+        let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
         keyspaces.push(keyspace_id);
         keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
         let i_to_key = generate_keyspace_key(keyspace_id);
@@ -257,9 +332,17 @@ fn prepare_cluster(
         .collect();
     pd_client.must_split_region(region0, CheckPolicy::Usekey, encoded_keys);
     cluster.wait_pd_region_min_count(keys.len() + 1);
-    cluster
-        .keyspace_manager()
-        .create_keyspaces(&keyspaces, 0, INITIAL_TABLE_COUNT, Some(&mut rng));
+    let keyspace_names = keyspaces
+        .iter()
+        .map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16))
+        .collect();
+    cluster.keyspace_manager().create_keyspaces(
+        &keyspaces,
+        keyspace_names,
+        DEFAULT_INNER_KEY_OFFSET,
+        INITIAL_TABLE_COUNT,
+        Some(&mut rng),
+    );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
     TABLE_COUNTER.store(
         initial_keyspace_count * INITIAL_TABLE_COUNT,
@@ -281,8 +364,30 @@ fn prepare_cluster(
     cluster
 }
 
-fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
+async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
+    // Verify data.
+    let mut handles = vec![];
+    for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {
+        let mut client = cluster.new_keyspace_client().await;
+        handles.push(tokio::spawn(async move {
+            (keyspace_id, client.verify_keyspace(keyspace_id).await)
+        }));
+    }
+    let mut records_cnt = 0;
+    for handle in handles {
+        let (keyspace_id, res) = handle.await.unwrap();
+        records_cnt += res.unwrap_or_else(|err| {
+            panic!(
+                "{} verify_keyspace_with_ref_store failed: {:?}",
+                keyspace_id, err
+            );
+        });
+    }
+    assert!(records_cnt > 1000, "too few records in ref store");
+
     // Check statistics.
+    // Check after verify data, to ensure that PD heartbeat have updated region
+    // stats.
     let (res, data_stats) = try_wait_result(
         || {
             let stats = cluster.get_data_stats();
@@ -298,34 +403,13 @@ fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref 
     );
     cluster.wait_region_version_match();
     data_stats
-        .check_buckets(&cluster.get_pd_client(), REGION_BUCKET_SIZE.0)
-        .unwrap();
-
-    // Verify data.
-    let mut handles = vec![];
-    for keyspace_id in cluster.keyspace_manager().ref_stores().all_keyspace_ids() {
-        let mut client = cluster.new_keyspace_client();
-        handles.push(std::thread::spawn(move || {
-            (
-                keyspace_id,
-                client.verify_keyspace_with_ref_store(keyspace_id),
-            )
-        }));
-    }
-    let mut records_cnt = 0;
-    for handle in handles {
-        let (keyspace_id, res) = handle.join().unwrap();
-        records_cnt += res.unwrap_or_else(|err| {
-            panic!(
-                "{} verify_keyspace_with_ref_store failed: {:?}",
-                keyspace_id, err
-            );
-        });
-    }
-    assert!(records_cnt > 1000, "too few records in ref store");
+        .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
+        .expect("check_buckets failed");
 
     check_br();
     check_load_data();
+    check_gc();
+    check_drop_table();
 
     records_cnt
 }

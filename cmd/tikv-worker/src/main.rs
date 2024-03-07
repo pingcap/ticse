@@ -6,52 +6,39 @@ mod load_data;
 mod metrics;
 mod native_br;
 mod remote_cop;
+mod server;
+mod txn_chunk;
 mod worker_scaler;
 
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
 
+use ::load_data::task::ResourceGroupConfig;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
-use cloud_encryption::MasterKey;
-use flate2::{write::GzEncoder, Compression};
 use grpcio::EnvBuilder;
-use http::{
-    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
-    HeaderValue, Request, Response, Uri,
-};
-use hyper::{
-    body::Buf,
-    service::{make_service_fn, service_fn},
-    Body,
-};
 use kvengine::{
-    dfs,
     dfs::{DFSConfig, Dfs, S3Fs},
-    SnapAccess,
+    BLOCK_CACHE_KEY_SIZE,
 };
 use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
-use prometheus::TEXT_FORMAT;
-use protobuf::Message;
-use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::{SecurityConfig, SecurityManager};
 use slog::Level;
 use slog_global::{error, info};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    metrics::{dump, dump_to},
+    quota_limiter::QuotaLimiter,
     sys::SysQuota,
     time::Instant,
 };
 
 use crate::{
-    load_data::{handle_load_data, LoadDataManager, MAX_IN_MEM_SIZE},
+    load_data::{LoadDataManager, MAX_IN_MEM_SIZE},
     metrics::CPU_CORES_QUOTA_GAUGE,
     native_br::{NativeBrConfig, NativeBrManager},
     worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV},
@@ -60,11 +47,13 @@ use crate::{
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 const DEFAULT_LOG_LEVEL: Level = Level::Info;
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
+const RG_CONFIG_PATH: &str = "resource_group/controller";
 
 fn main() {
     init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
     tikv_util::metrics::monitor_process()
         .unwrap_or_else(|e| panic!("failed to start process monitor: {}", e));
+    tikv_util::set_panic_hook(false, "/tmp");
     CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
     let matches = App::new("tikv-worker")
         .about("tikv remote worker")
@@ -169,12 +158,27 @@ fn main() {
                 .value_name("Bool")
                 .help("run worker-scaler"),
         )
+        .arg(
+            Arg::with_name("report-wru")
+                .long("report-wru")
+                .takes_value(true)
+                .value_name("Bool")
+                .help("report wru"),
+        )
+        .arg(
+            Arg::with_name("enable-load-data-check-point")
+                .long("enable-load-data-check-point")
+                .takes_value(true)
+                .value_name("Bool")
+                .help("enable load data check point"),
+        )
         .get_matches();
 
     let mut config_file_path = None;
     let mut config: Config = match matches.value_of_os("config") {
         Some(config_path) => {
             let path = PathBuf::from(config_path);
+            info!("config path:{:?}", config_path);
             config_file_path = Some(path.clone());
             let result = std::fs::read(path);
             if result.is_err() {
@@ -199,7 +203,6 @@ fn main() {
     }
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
-
     // If zstd_compression_level is not set, set it to default value
     if config.dfs.zstd_compression_level.is_empty() {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string();
@@ -222,6 +225,16 @@ fn main() {
             config.cop_cache_size.0,
             s3fs.clone(),
         ))
+    };
+
+    let block_cache = if config.cop_block_cache_size.0 == 0 {
+        None
+    } else {
+        let cache = moka::sync::SegmentedCache::builder(256)
+            .weigher(|_k, v: &bytes::Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
+            .max_capacity(config.cop_block_cache_size.0)
+            .build();
+        Some(cache)
     };
 
     let thread_pool = Arc::new(
@@ -254,7 +267,7 @@ fn main() {
         .block_on(config.security.new_master_key());
     let env = Arc::new(EnvBuilder::new().cq_count(1).build());
     let pd = Arc::new(
-        RpcClient::new(&config.pd, Some(env), security_mgr)
+        RpcClient::new(&config.pd, Some(env), security_mgr.clone())
             .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e)),
     );
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
@@ -263,13 +276,30 @@ fn main() {
         let scaler_cfg = config.worker_scaler.clone();
         let cluster_id = pd.get_cluster_id().unwrap();
         let worker_scaler = thread_pool
-            .block_on(WorkerScaler::new(&scaler_cfg, cluster_id))
+            .block_on(WorkerScaler::new(
+                &scaler_cfg,
+                cluster_id,
+                security_mgr.clone(),
+            ))
             .unwrap();
         worker_scaler_opt = Some(worker_scaler.clone());
         thread_pool.spawn(async move {
             worker_scaler.run().await;
         });
     }
+
+    if !config.data_dir.is_empty() {
+        fs::create_dir_all(&config.data_dir).unwrap();
+    }
+
+    let rg_config = if config.report_wru {
+        let rg_config = get_rg_config_from_pd(&pd, &thread_pool)
+            .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
+        info!("get rg config from pd: {:?}", rg_config);
+        Some(rg_config)
+    } else {
+        None
+    };
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -279,6 +309,8 @@ fn main() {
         master_key.clone(),
         worker_scaler_opt,
         config.worker_scaler.clone(),
+        config.enable_load_data_check_point,
+        rg_config,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
@@ -289,77 +321,36 @@ fn main() {
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
 
-    let server_builder = hyper::Server::builder(incoming);
-    let s3fs_clone = s3fs.clone();
-    let cache_fs_clone = cache_fs.clone();
-    let pd_clone = pd.clone();
-    let master_key_clone = master_key.clone();
-    let server = server_builder.serve(make_service_fn(move |_| {
-        let s3fs = s3fs_clone.clone();
-        let cache_fs = cache_fs_clone.clone();
-        let load_manager = load_manager.clone();
-        let br_manager = br_manager.clone();
-        let pd = pd_clone.clone();
-        let master_key = master_key_clone.clone();
-        async move {
-            // Create a status service.
-            Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
-                let s3fs = s3fs.clone();
-                let cache_fs = cache_fs.clone();
-                let load_manager = load_manager.clone();
-                let br_manager = br_manager.clone();
-                let pd = pd.clone();
-                let master_key = master_key.clone();
-                async move {
-                    let path = req.uri().path().to_owned();
-                    match path.as_ref() {
-                        "/healthz" => Ok(hyper::Response::builder()
-                            .status(200)
-                            .body(hyper::Body::from("ok"))
-                            .unwrap()),
-                        "/compact" => {
-                            let allocator = Arc::new(PdIdAllocator::new(pd));
-                            kvengine::handle_remote_compaction(
-                                s3fs,
-                                req,
-                                compression_lvl,
-                                allocator,
-                                master_key,
-                            )
-                            .await
-                        }
-                        "/analyze" => handle_remote_analysis(cache_fs, req, master_key).await,
-                        "/load_data" => handle_load_data(load_manager, req).await,
-                        "/metrics" => handle_get_metrics(req).await,
-                        native_br::BACKUPS_API_PATH => {
-                            native_br::handle_backup(br_manager, req).await
-                        }
-                        path if path.starts_with(native_br::RESTORE_KEYSPACE_API_PATH) => {
-                            native_br::handle_restore_keyspace(br_manager, req).await
-                        }
-                        path if path.starts_with(native_br::WHITELIST_API_PATH) => {
-                            native_br::handle_native_br_whitelist(br_manager, req).await
-                        }
-                        _ => Ok(hyper::Response::builder()
-                            .status(404)
-                            .body(hyper::Body::from("Not Found"))
-                            .unwrap()),
-                    }
-                }
-            }))
-        }
-    }));
+    let ctx = Arc::new(server::Context {
+        compression_lvl,
+        s3fs: s3fs.clone(),
+        cache_fs,
+        pd: pd.clone(),
+        load_manager: load_manager.clone(),
+        br_manager,
+        master_key,
+        quota_limiter: Arc::new(QuotaLimiter::default()),
+        block_cache,
+    });
+    let acceptor = security_mgr.acceptor(incoming).unwrap();
+    let server = start_serve!(ctx.clone(), acceptor);
+
+    // try recover task from checkpoint
+    load_manager.try_recover_or_clean_tasks_by_check_point();
 
     if config.register {
-        let remote_compact_url = format!("http://{}/compact", config.addr);
+        let remote_compact_url = security_mgr
+            .build_uri(format!("{}/compact", config.addr))
+            .unwrap()
+            .to_string();
         let duration = config.update_interval.0;
-        let pd_clone = pd.clone();
         std::thread::spawn(move || {
             loop {
                 register_compactor_to_all_stores(
-                    pd_clone.clone(),
+                    pd.clone(),
                     s3fs.clone(),
                     remote_compact_url.clone(),
+                    security_mgr.clone(),
                 );
                 std::thread::sleep(duration);
             }
@@ -372,7 +363,7 @@ fn main() {
             addr: config.cop_addr.clone(),
             max_handle_duration: Duration::from_secs(60),
         };
-        let cop_server = remote_cop::RemoteCopServer::new(pd, cache_fs, cop_config, master_key);
+        let cop_server = remote_cop::RemoteCopServer::new(ctx, cop_config);
         cop_server_opt = Some(cop_server);
     }
     if let Some(server) = cop_server_opt.as_mut() {
@@ -421,93 +412,19 @@ fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
     }
 }
 
-async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>> {
-    let gz_encoding = client_accept_gzip(&req);
-    let metrics = if gz_encoding {
-        // gzip can reduce the body size to less than 1/10.
-        let mut encoder = GzEncoder::new(vec![], Compression::default());
-        dump_to(&mut encoder, true);
-        encoder.finish().unwrap()
+fn get_rg_config_from_pd(
+    pd_client: &Arc<RpcClient>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> Result<ResourceGroupConfig, error::Error> {
+    let configs =
+        runtime.block_on(pd_client.load_global_config_by_path(RG_CONFIG_PATH.to_string()))?;
+    if let Some(config) = configs.get(RG_CONFIG_PATH) {
+        let rg_config = serde_json::from_slice(config)?;
+        Ok(rg_config)
     } else {
-        dump(true).into_bytes()
-    };
-    let mut resp = Response::new(metrics.into());
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_FORMAT));
-    if gz_encoding {
-        resp.headers_mut()
-            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    }
-    Ok(resp)
-}
-
-// check if the client allow return response with gzip compression
-// the following logic is port from prometheus's golang:
-// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
-fn client_accept_gzip(req: &Request<Body>) -> bool {
-    let encoding = req
-        .headers()
-        .get(ACCEPT_ENCODING)
-        .map(|enc| enc.to_str().unwrap_or_default())
-        .unwrap_or_default();
-    encoding
-        .split(',')
-        .map(|s| s.trim())
-        .any(|s| s == "gzip" || s.starts_with("gzip;"))
-}
-
-async fn handle_remote_analysis(
-    dfs: Arc<dyn dfs::Dfs>,
-    req: hyper::Request<hyper::Body>,
-    master_key: MasterKey,
-) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let mut start_time = Instant::now();
-    let req_body = hyper::body::to_bytes(req.into_body()).await?;
-    let result = serde_json::from_slice(req_body.chunk());
-    if result.is_err() {
-        let err_str = result.unwrap_err().to_string();
-        return Ok(hyper::Response::builder()
-            .status(400)
-            .body(err_str.into())
-            .unwrap());
-    }
-    let remote_req: tikv::coprocessor::RemoteAnalysisRequest = result.unwrap();
-    let tag = format!("[:{}]", remote_req.key);
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&remote_req.snap_bytes).unwrap();
-    let snap_access = SnapAccess::from_change_set(dfs, change_set, true, &master_key).await;
-    info!(
-        "start analyzing for {}, prepare snap time {:?}",
-        tag,
-        start_time.saturating_elapsed()
-    );
-    start_time = Instant::now();
-    let snap = RegionSnapshot::from_snapshot(snap_access);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let result =
-            tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
-        tx.send(result).unwrap();
-    });
-    match rx.await.unwrap() {
-        Ok(data) => {
-            info!(
-                "finish analyzing for {}, takes {:?}, data size {}",
-                tag,
-                start_time.saturating_elapsed(),
-                data.len(),
-            );
-            Ok(hyper::Response::builder()
-                .status(200)
-                .body(data.into())
-                .unwrap())
-        }
-        Err(err) => {
-            let err_str = format!("{:?}", err);
-            error!("failed to analyze for {}, error {}", tag, err_str);
-            let body = hyper::Body::from(err_str);
-            Ok(hyper::Response::builder().status(500).body(body).unwrap())
-        }
+        Err(error::Error::PdError(
+            pd_client::Error::GlobalConfigNotFound("ru config not found".to_string()),
+        ))
     }
 }
 
@@ -526,7 +443,12 @@ pub(crate) fn get_all_stores_except_tiflash(
         .collect())
 }
 
-fn register_compactor_to_all_stores(pd: Arc<RpcClient>, dfs: Arc<S3Fs>, remote_url: String) {
+fn register_compactor_to_all_stores(
+    pd: Arc<RpcClient>,
+    dfs: Arc<S3Fs>,
+    remote_url: String,
+    security_mgr: Arc<SecurityManager>,
+) {
     let all_stores = get_all_stores_except_tiflash(&pd)
         .unwrap_or_else(|e| panic!("failed get all stores {:?}", e));
     let start_time = Instant::now();
@@ -535,8 +457,9 @@ fn register_compactor_to_all_stores(pd: Arc<RpcClient>, dfs: Arc<S3Fs>, remote_u
     for store in all_stores {
         let tx = tx.clone();
         let remote_url = remote_url.clone();
+        let security_mgr = security_mgr.clone();
         dfs.get_runtime().spawn(async move {
-            tx.send(register_compactor_to_store(store, remote_url.clone()).await)
+            tx.send(register_compactor_to_store(store, remote_url.clone(), security_mgr).await)
                 .unwrap();
         });
     }
@@ -555,13 +478,15 @@ fn register_compactor_to_all_stores(pd: Arc<RpcClient>, dfs: Arc<S3Fs>, remote_u
     );
 }
 
-async fn register_compactor_to_store(store: Store, remote_url: String) -> bool {
-    let uri = Uri::from_str(&format!(
-        "http://{}/kvengine/compactor",
-        &store.status_address
-    ))
-    .unwrap();
-    let client = hyper::Client::new();
+async fn register_compactor_to_store(
+    store: Store,
+    remote_url: String,
+    security_mgr: Arc<SecurityManager>,
+) -> bool {
+    let uri = security_mgr
+        .build_uri(format!("{}/kvengine/compactor", store.status_address))
+        .unwrap();
+    let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(uri)
@@ -590,7 +515,10 @@ pub struct Config {
     pub native_br: NativeBrConfig,
     pub cop_addr: String,
     pub cop_cache_size: ReadableSize,
+    pub cop_block_cache_size: ReadableSize,
     pub worker_scaler: WorkerScalerConfig,
+    pub report_wru: bool,
+    pub enable_load_data_check_point: bool,
 }
 
 impl Default for Config {
@@ -610,18 +538,22 @@ impl Default for Config {
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_cache_size: ReadableSize::gb(1),
+            cop_block_cache_size: ReadableSize::default(),
             worker_scaler: WorkerScalerConfig::default(),
+            report_wru: false,
+            enable_load_data_check_point: false,
         }
     }
 }
 
 impl Config {
     pub fn to_backup_config(&self) -> BackupConfig {
+        let tolerate_err = usize::from(self.native_br.backup_tolerate_err);
         BackupConfig {
             pd: self.pd.clone(),
             security: self.security.clone(),
             dfs: self.dfs.clone(),
-            tolerate_err: 0,
+            tolerate_err,
             skip_keyspace_meta: false,
         }
     }
@@ -634,6 +566,11 @@ impl Config {
             // for now. TODO: Change it to false when Async Commit is enabled, and impl resolve
             // locks in restore_keyspace.
             skip_resolve_lock: true,
+            timeout_wait_flush: self.native_br.restore_timeout_wait_flush,
+            timeout_restore_snapshot: self.native_br.restore_timeout_restore_snapshot,
+            timeout_fetch_wal: self.native_br.restore_timeout_fetch_wal,
+            max_retry: self.native_br.restore_max_retry,
+            ..Default::default()
         }
     }
 }
@@ -702,5 +639,13 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(run_worker_scaler) = matches.value_of("run-worker-scaler") {
         config.worker_scaler.run = run_worker_scaler == "true";
+    }
+
+    if let Some(report_wru) = matches.value_of("report-wru") {
+        config.report_wru = report_wru == "true";
+    }
+
+    if let Some(enable_check_point) = matches.value_of("enable-load-data-check-point") {
+        config.enable_load_data_check_point = enable_check_point == "true";
     }
 }

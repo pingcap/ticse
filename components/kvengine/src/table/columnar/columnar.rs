@@ -15,7 +15,6 @@ use crate::{
             builder::{Bitmap, COLUMNAR_MAGIC_NUMBER, PACK_ENTRIES, PACK_TYPE_NULL_BITMAP},
             row_decoder::RowDecoder,
         },
-        memtable::SkIterator,
         parse_prop_data,
         sstable::{File, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
         InnerKey,
@@ -674,12 +673,12 @@ impl RowBuf {
 pub struct MemReader {
     schema: Schema,
     decoder: RowDecoder,
-    skl: SkIterator,
+    skl: Box<dyn Iterator> ,
     row_buf: RowBuf,
 }
 
 impl MemReader {
-    pub(crate) fn new(schema: Schema, skl: SkIterator) -> Self {
+    pub(crate) fn new(schema: Schema, skl: Box<dyn Iterator> ) -> Self {
         Self {
             schema,
             decoder: RowDecoder::default(),

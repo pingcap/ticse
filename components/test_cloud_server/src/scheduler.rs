@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
@@ -11,7 +12,8 @@ use futures::executor::block_on;
 use kvproto::metapb::{Peer, PeerRole, Region};
 use pd_client::PdClient;
 use rand::Rng;
-use test_pd_client::TestPdClient;
+use test_pd_client::{PdClientExt, TestPdClient};
+use tikv_util::{info, time::Instant, warn};
 
 use crate::{must_wait, try_wait};
 
@@ -55,8 +57,37 @@ impl Scheduler {
             .unwrap_or(true)
     }
 
+    async fn check_region_stats_exists(
+        &self,
+        store_id: u64,
+        region_id: u64,
+        region_ver: u64,
+    ) -> bool {
+        let store = self.pd.get_store(store_id).unwrap();
+        let uri = format!("http://{}/kvengine/{}", store.status_address, region_id);
+        let resp = reqwest::blocking::get(&uri);
+        if resp.is_err() {
+            warn!("check_region_stats_exists failed, err {:?}", resp.err());
+            return false;
+        }
+        let resp = resp.unwrap();
+        if resp.status() != reqwest::StatusCode::OK {
+            warn!(
+                "check_region_stats_exists failed, status {:?}",
+                resp.status()
+            );
+            return false;
+        }
+        let stats: kvengine::ShardStats = resp.json().unwrap();
+        stats.ver == region_ver
+    }
+
     fn move_peer(&self, region_id: u64, store_id: u64) {
         let peer_id = self.pd.alloc_id().unwrap();
+        // The peer maybe try to merge but not committed yet in the early check and the
+        // merge committed during the move_peer. So we need to tolerate this case. If
+        // the peer destroyed, just return.
+        let mut peer_destroyed = false;
         let mut peer = Peer::new();
         peer.store_id = store_id;
         peer.id = peer_id;
@@ -66,15 +97,26 @@ impl Scheduler {
                 self.pd.add_peer(region_id, peer.clone());
                 try_wait(
                     || {
-                        let region = block_on(self.pd.get_region_by_id(region_id))
-                            .unwrap()
-                            .unwrap();
-                        region.get_peers().iter().any(|peer| peer.id == peer_id)
+                        let region = block_on(self.pd.get_region_by_id(region_id)).unwrap();
+                        if region.is_none() {
+                            warn!(
+                                "move_peer: region {} not exists, should be merged",
+                                region_id
+                            );
+                            peer_destroyed = true;
+                            return true;
+                        }
+                        let region = region.unwrap();
+                        let region_ver = region.get_region_epoch().get_version();
+
+                        // Wait until the learner complete restore snapshots, or the raft group will
+                        // lost majority if leader down at this point.
+                        block_on(self.check_region_stats_exists(store_id, region_id, region_ver))
                     },
                     1,
                 )
             },
-            10,
+            20,
             format!(
                 "failed to add learner, region id {}, store id {}, peer id {}, region {:?}",
                 region_id,
@@ -84,6 +126,9 @@ impl Scheduler {
             )
             .as_str(),
         );
+        if peer_destroyed {
+            return;
+        }
         let mut peer = Peer::new();
         peer.store_id = store_id;
         peer.id = peer_id;
@@ -93,10 +138,17 @@ impl Scheduler {
                 self.pd.add_peer(region_id, peer.clone());
                 try_wait(
                     || {
-                        let region = block_on(self.pd.get_region_by_id(region_id))
-                            .unwrap()
-                            .unwrap();
+                        let region = block_on(self.pd.get_region_by_id(region_id)).unwrap();
+                        if region.is_none() {
+                            warn!(
+                                "move_peer: region {} not exists, should be merged",
+                                region_id
+                            );
+                            peer_destroyed = true;
+                            return true;
+                        }
                         region
+                            .unwrap()
                             .get_peers()
                             .iter()
                             .any(|peer| peer.id == peer_id && peer.role == PeerRole::Voter)
@@ -114,6 +166,9 @@ impl Scheduler {
             )
             .as_str(),
         );
+        if peer_destroyed {
+            return;
+        }
         let mut old_leader = Peer::default();
         let mut to_remove = Peer::default();
         must_wait(
@@ -135,6 +190,7 @@ impl Scheduler {
             10,
             format!("failed to get target peer, region id {}", region_id).as_str(),
         );
+
         must_wait(
             || {
                 let target_is_leader = block_on(self.pd.get_region_leader_by_id(region_id))
@@ -143,6 +199,10 @@ impl Scheduler {
                     .unwrap_or(false);
                 if target_is_leader {
                     self.pd.try_transfer_leader(region_id, old_leader.clone());
+                    info!(
+                        "move_peer: transfer leader, region id {} old leader id {} to_remove id {}",
+                        region_id, old_leader.id, to_remove.id
+                    );
                     if !try_wait(
                         || {
                             block_on(self.pd.get_region_leader_by_id(region_id))
@@ -254,16 +314,28 @@ impl Scheduler {
             Some((left, right)) => (left, right),
             None => return false,
         };
+
+        // To avoid deadlock, we need lock regions in same order. Lock the left region
+        // first.
+        let left_mutex = self.get_region_mutex(left.id);
+        let _left_guard = left_mutex.lock().unwrap();
+        if self.is_region_changed(left) {
+            return false;
+        }
+
+        // Also need to lock the right region to avoid schedule conflicts.
+        let right_mutex = self.get_region_mutex(right.id);
+        let _right_guard = right_mutex.lock().unwrap();
+        if self.is_region_changed(right) {
+            return false;
+        }
+
         let (source, target) = if rng.gen_ratio(1, 2) {
             (left, right)
         } else {
             (right, left)
         };
-        let mutex = self.get_region_mutex(source.id);
-        let _guard = mutex.lock().unwrap();
-        if self.is_region_changed(source) {
-            return false;
-        }
+
         let source_stores: HashSet<u64> = source.get_peers().iter().map(|p| p.store_id).collect();
         let target_stores: Vec<u64> = target.get_peers().iter().map(|p| p.store_id).collect();
         for target_store_id in &target_stores {
@@ -273,14 +345,21 @@ impl Scheduler {
             }
         }
         self.pd.try_merge_region(source.id, target.id);
-        try_wait(
-            || {
-                let region = block_on(self.pd.get_region_by_id(target.id))
-                    .unwrap()
-                    .unwrap();
-                region.start_key.eq(&left.start_key) && region.end_key.eq(&right.end_key)
-            },
-            5,
-        )
+
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < Duration::from_secs(5) {
+            let region = match block_on(self.pd.get_region_by_id(target.id)).unwrap() {
+                Some(region) => region,
+                None => {
+                    warn!("Scheduler::merge_random_region: target region not exists"; "target" => ?target, "source" => ?source);
+                    return false;
+                }
+            };
+            if region.start_key.eq(&left.start_key) && region.end_key.eq(&right.end_key) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
     }
 }

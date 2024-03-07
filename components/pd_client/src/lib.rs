@@ -14,7 +14,8 @@ mod feature_gate;
 pub mod metrics;
 mod tso;
 mod util;
-pub use util::grpc_error_is_unimplemented;
+use security::GetSecurityManager;
+pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 
 mod config;
 pub mod errors;
@@ -31,7 +32,7 @@ use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use pdpb::{QueryStats, WatchGlobalConfigResponse};
+use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::time::{Instant, UnixSecs};
 use txn_types::TimeStamp;
 
@@ -256,9 +257,25 @@ pub const INVALID_ID: u64 = 0;
 /// creating the PdClient is enough and the PdClient will use this cluster id
 /// all the time.
 #[async_trait]
-pub trait PdClient: Send + Sync {
-    /// Load a list of GlobalConfig
-    fn load_global_config(&self, _list: Vec<String>) -> PdFuture<HashMap<String, String>> {
+pub trait PdClient: GetSecurityManager + Send + Sync {
+    /// Load GlobalConfig from PD by name
+    fn load_global_config_by_names(
+        &self,
+        _names: Vec<String>,
+    ) -> PdFuture<HashMap<String, Vec<u8>>> {
+        unimplemented!();
+    }
+
+    /// Load GlobalConfig from PD by path
+    fn load_global_config_by_path(&self, _path: String) -> PdFuture<HashMap<String, Vec<u8>>> {
+        unimplemented!();
+    }
+
+    /// Load GlobalConfig from PD
+    fn load_global_config(
+        &self,
+        _req: LoadGlobalConfigRequest,
+    ) -> PdFuture<HashMap<String, Vec<u8>>> {
         unimplemented!();
     }
 
@@ -553,6 +570,14 @@ pub trait PdClient: Send + Sync {
     }
 
     fn get_keyspace_encryption(&self, _keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
+        unimplemented!();
+    }
+
+    fn get_buckets(&self, _region_id: u64) -> Option<BucketStat> {
+        unimplemented!();
+    }
+
+    fn get_buckets_async(&self, _region_id: u64) -> PdFuture<Option<BucketStat>> {
         unimplemented!();
     }
 }

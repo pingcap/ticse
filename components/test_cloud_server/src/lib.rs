@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(drain_filter)]
+#![feature(trait_upcasting)]
 
 pub mod client;
 pub mod cluster;
@@ -9,6 +10,8 @@ pub mod load_data;
 pub mod oss;
 pub mod scheduler;
 mod table;
+pub mod tidb;
+pub mod tpc;
 mod txnlock;
 
 pub use cluster::*;

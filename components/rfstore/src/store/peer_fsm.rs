@@ -22,6 +22,7 @@ use kvengine::{
 use kvproto::{
     import_sstpb::SwitchMode,
     metapb::{self, Region, RegionEpoch},
+    pdpb::CheckPolicy,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
         Request, StatusCmdType, StatusResponse,
@@ -232,6 +233,9 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
                     self.on_prepared_commit_merge(res, commit_index);
                 }
+                PeerMsg::PrepareTxnFileResult(entry_index) => {
+                    self.on_prepared_txn_file(entry_index);
+                }
             }
         }
     }
@@ -247,12 +251,11 @@ impl<'a> PeerMsgHandler<'a> {
                 self.on_prepare_split_region(region_epoch, split_keys, callback, &source);
             }
             CasualMessage::HalfSplitRegion {
-                region_epoch: _,
-                policy: _,
-                source: _,
+                region_epoch,
+                policy,
+                source,
             } => {
-                // TODO(x) handle half split region;
-                warn!("ignore half split region");
+                self.on_schedule_half_split_region(region_epoch, policy, source);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -895,13 +898,13 @@ impl<'a> PeerMsgHandler<'a> {
         // ReadIndex can be processed on the replicas.
         let is_read_index_request =
             request.len() == 1 && request[0].get_cmd_type() == CmdType::ReadIndex;
-        let mut read_only = true;
-        for r in msg.get_requests() {
-            match r.get_cmd_type() {
-                CmdType::Get | CmdType::Snap | CmdType::ReadIndex => (),
-                _ => read_only = false,
-            }
-        }
+        let read_only = !msg.get_requests().is_empty()
+            && msg.get_requests().iter().all(|r| {
+                matches!(
+                    r.get_cmd_type(),
+                    CmdType::Get | CmdType::Snap | CmdType::ReadIndex
+                )
+            });
         let allow_replica_read = read_only && msg.get_header().get_replica_read();
         let flags = WriteBatchFlags::from_bits_check(msg.get_header().get_flags());
         let allow_stale_read = read_only && flags.contains(WriteBatchFlags::STALE_READ);
@@ -1053,6 +1056,70 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         });
+    }
+
+    fn on_schedule_half_split_region(
+        &mut self,
+        region_epoch: RegionEpoch,
+        policy: CheckPolicy,
+        source: &str,
+    ) {
+        info!(
+            "on half split";
+            "tag" => self.peer.tag(),
+            "peer_id" => self.fsm.peer_id(),
+            "policy" => ?policy,
+            "source" => source,
+        );
+        if !self.fsm.peer.is_leader() {
+            // region on this store is no longer leader, skipped.
+            warn!(
+                "not leader, skip";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+            return;
+        }
+
+        let region = self.fsm.peer.region();
+        if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
+            warn!(
+                "receive a stale halfsplit message";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+            return;
+        }
+        let split_key = self
+            .fsm
+            .peer
+            .buckets
+            .as_mut()
+            .map(|buckets| {
+                let length = buckets.meta.keys.len();
+                if length > 2 {
+                    buckets.meta.keys[length / 2].clone()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default();
+        if !split_key.is_empty() {
+            info!(
+                "schedule ask split";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "split_key" => log_wrappers::hex_encode(split_key.clone()),
+            );
+            // The split key comes from the bucket key, which is the encoded key.
+            self.schedule_ask_split(vec![split_key]);
+        } else {
+            warn!(
+                "no need to schedule, split key not found";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+        }
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
@@ -1265,14 +1332,19 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_delete_prefix(&mut self, region_version: u64, prefix: Vec<u8>, callback: Callback) {
         if !self.peer.is_leader() {
+            // As delete prefix requests are sent to all stores, not leader error can be
+            // ignored.
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
         let tag = self.peer.tag();
         let id_ver = tag.id_ver;
         if region_version != id_ver.ver() {
-            warn!("{} delete prefix version not match", tag);
-            callback.invoke_with_response(RaftCmdResponse::default());
+            warn!("{} on_delete_prefix: version not match", tag);
+            callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                "on_delete_prefix: version not match".to_owned(),
+                vec![self.fsm.peer.region().clone()],
+            )));
             return;
         }
         let mut cmd = self.new_raft_cmd_request();
@@ -1367,17 +1439,9 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(resp);
             return;
         }
-        // Check overlap.
-        if let Some(shard) = self.ctx.global.engines.kv.get_shard(cs.get_shard_id()) {
-            let snap = shard.new_snap_access();
-            if snap.overlap_ingest_files(cs.get_ingest_files()) {
-                let mut resp = RaftCmdResponse::default();
-                let err = resp.mut_header().mut_error();
-                err.set_message(format!("region {} has overlap data", cs.get_shard_id()));
-                callback.invoke_with_response(resp);
-                return;
-            }
-        }
+
+        // Note: overlap is checked in preprocess stage.
+
         let mut cmd = self.new_raft_cmd_request();
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
@@ -1591,6 +1655,13 @@ impl<'a> PeerMsgHandler<'a> {
         });
     }
 
+    pub(crate) fn on_prepared_txn_file(&mut self, entry_index: u64) {
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::ResumeTxnFile(entry_index));
+    }
+
     pub(crate) fn update_max_lag_metrics(&mut self) {
         if !self.fsm.peer.is_leader() {
             return;
@@ -1665,6 +1736,14 @@ impl<'a> PeerMsgHandler<'a> {
         // Shouldn't truncate unpersisted logs.
         let persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
+
+        // Check if we need to handle pending_truncate.
+        if let Some((_, idx)) = self.peer.pending_truncate {
+            if idx <= applied_idx {
+                to_truncate_idx = idx;
+                self.peer.pending_truncate = None;
+            }
+        }
 
         let truncated_idx = self.peer.get_store().truncated_index();
         if to_truncate_idx > truncated_idx {
@@ -2122,7 +2201,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn check_gc_tombstones(&self) {
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
-            let safe_ts = kv.get_keyspace_gc_safepoint_v2(self.region().get_start_key());
+            let safe_ts = kv.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
             if shard.check_need_gc_tombstones(safe_ts) {
                 kv.trigger_compact(shard.id_ver());
             }

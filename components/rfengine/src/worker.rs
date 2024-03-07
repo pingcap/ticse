@@ -8,10 +8,11 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     thread,
+    thread::JoinHandle,
 };
 
 use api_version::{api_v2, ApiV2};
@@ -24,7 +25,12 @@ use rfenginepb::{
     WalChunk,
 };
 use slog_global::*;
-use tikv_util::{mpsc::Receiver, time::Instant};
+use tikv_util::{
+    mpsc::{Receiver, Sender},
+    sys::thread::StdThreadBuildWrapper,
+    time::Instant,
+    DFS_WORKER_THREAD_NAME,
+};
 
 use crate::{
     log_batch::RaftLogBlock,
@@ -39,62 +45,245 @@ pub(crate) struct Worker {
     dir: PathBuf,
     manifest: Manifest,
     task_rx: Receiver<Task>,
+    dfs_worker_handle: Option<ObjectStorageWorkerHandle>,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
+    dfs_worker_healthy: Arc<AtomicBool>,
 }
 
 impl Worker {
     pub(crate) fn new(
         dir: PathBuf,
         task_rx: Receiver<Task>,
+        callback: Sender<Task>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
+        object_storage_config: Option<ObjectStorageConfig>,
+        dfs_worker_healthy: Arc<AtomicBool>,
     ) -> Self {
+        // Create new thread for object storage worker if lightweight backup enabled.
+        let dfs_worker_handle = if let Some(config) = object_storage_config {
+            assert!(
+                async_wal_writer.is_some(),
+                "async wal writer must be enabled"
+            );
+
+            let (tx, rx) = tikv_util::mpsc::unbounded();
+            let epoch_id = manifest.epoch_id + 1;
+            let mut object_storage_worker = ObjectStorageWorker::new(
+                config,
+                epoch_id,
+                manifest.engine_id.clone(),
+                dfs_worker_healthy.clone(),
+                rx,
+                callback,
+            );
+            let handle = thread::Builder::new()
+                .name(DFS_WORKER_THREAD_NAME.to_string())
+                .spawn_wrapper(move || object_storage_worker.run())
+                .unwrap();
+            Some(ObjectStorageWorkerHandle {
+                task_sender: tx,
+                handle,
+            })
+        } else {
+            None
+        };
         Self {
             dir,
             manifest,
             task_rx,
+            dfs_worker_handle,
             buf: vec![],
             compacted_epoch,
             async_wal_writer,
+            dfs_worker_healthy,
         }
+    }
+
+    pub(crate) fn is_lightweight_enabled(&self) -> bool {
+        self.dfs_worker_handle.is_some()
+    }
+
+    fn is_dfs_worker_healthy(&self) -> bool {
+        self.dfs_worker_healthy.load(Ordering::Acquire)
     }
 
     pub(crate) fn run(&mut self) {
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                Task::Rotate { epoch_id } => {
-                    if let Some(async_writer) = self.async_wal_writer.as_mut() {
-                        assert_eq!(async_writer.epoch_id, epoch_id);
-                        async_writer.rotate().unwrap();
-                    }
-                    if let Err(err) = self.compact(epoch_id) {
-                        let engine_id = self.manifest.get_engine_id();
-                        error!(
-                            "{}: failed to compact epoch {} {:?}",
-                            engine_id, epoch_id, err
-                        );
-                    }
-                }
+                Task::Rotate { epoch_id } => self.handle_rotate(epoch_id),
                 Task::Truncates(truncates) => drop(truncates),
-                Task::Close => return,
-                Task::Backup(mut backup_task) => {
-                    if let Some(async_writer) = self.async_wal_writer.as_ref() {
-                        backup_task.file_off = async_writer.file_off;
-                    }
-                    if backup_task.config.incremental {
-                        self.incremental_backup(backup_task);
-                    } else {
-                        self.full_backup(backup_task);
-                    }
+                Task::Close { force } => {
+                    self.handle_close(force);
+                    return;
                 }
-                Task::Write(wb) => {
-                    if let Some(wal_writer) = &mut self.async_wal_writer {
-                        wal_writer.write_batch(&wb).unwrap();
-                    }
+                Task::Backup(task) => self.handle_backup(task),
+                Task::Dump {
+                    epoch_id,
+                    start_off,
+                    end_off,
+                    callback,
+                } => self.handle_dump(epoch_id, start_off, end_off, callback),
+                Task::Write { wb } => self.handle_write(&wb),
+                Task::Snapshot => {
+                    info!("{}: init trigger snapshot", self.manifest.get_engine_id());
+                    self.handle_snapshot()
                 }
+            }
+        }
+    }
+
+    fn handle_close(&mut self, force: bool) {
+        // Close and join object storage thread.
+        if let Some(ObjectStorageWorkerHandle {
+            task_sender,
+            handle,
+        }) = self.dfs_worker_handle.take()
+        {
+            // If force close, we skip flushing wal chunk and close task thread.
+            if !force {
+                task_sender.send(ObjectStorageTask::Flush).unwrap();
+            }
+            task_sender.send(ObjectStorageTask::Close).unwrap();
+            handle.join().unwrap();
+        }
+    }
+
+    fn handle_backup(&mut self, mut task: BackupTask) {
+        if let Some(async_writer) = self.async_wal_writer.as_ref() {
+            task.file_off = async_writer.file_off;
+        }
+        if task.config.lightweight {
+            self.lightweight_backup(task);
+        } else if task.config.incremental {
+            self.incremental_backup(task);
+        } else {
+            self.full_backup(task);
+        }
+    }
+
+    fn handle_dump(
+        &mut self,
+        epoch_id: u32,
+        start_off: u64,
+        end_off: u64,
+        callback: Box<dyn FnOnce(Result<Bytes>) + Send>,
+    ) {
+        if let Some(writer) = self.async_wal_writer.as_ref() {
+            // Check the WAL chunk meta is valid.
+            if epoch_id > writer.epoch_id || epoch_id + 3 < writer.epoch_id || start_off >= end_off
+            {
+                let msg = format!(
+                    "{}: invalid dump wal chunk epoch {} start_off {} end_off {} writer epoch {}, file_off {}",
+                    self.manifest.get_engine_id(),
+                    epoch_id,
+                    start_off,
+                    end_off,
+                    writer.epoch_id,
+                    writer.file_off
+                );
+                error!("{}", msg);
+                callback(Err(Error::Other(msg)));
+                return;
+            }
+            // Dump the WAL chunk from offset start_off to end_off.
+            info!(
+                "{}: dump latest wal epoch {} start_off {} end_off {}",
+                self.manifest.get_engine_id(),
+                epoch_id,
+                start_off,
+                end_off,
+            );
+            match dump_wal_chunk(&self.dir, epoch_id, start_off, end_off) {
+                Ok(chunk) => callback(Ok(chunk)),
+                Err(err) => {
+                    let msg = format!(
+                        "{}: dump wal chunk epoch {} start_off {} end_off {} failed {:?}",
+                        self.manifest.get_engine_id(),
+                        epoch_id,
+                        start_off,
+                        end_off,
+                        err
+                    );
+                    error!("{}", msg);
+                    callback(Err(Error::Other(msg)));
+                }
+            }
+        }
+    }
+
+    fn handle_rotate(&mut self, epoch_id: u32) {
+        if let Some(async_writer) = self.async_wal_writer.as_mut() {
+            assert_eq!(async_writer.epoch_id, epoch_id);
+            let file_off = async_writer.file_off;
+            async_writer.rotate().unwrap();
+
+            if self.is_lightweight_enabled() {
+                // Send rotate task to object storage worker.
+                self.dfs_worker_handle
+                    .as_ref()
+                    .unwrap()
+                    .task_sender
+                    .send(ObjectStorageTask::Rotate { epoch_id, file_off })
+                    .unwrap();
+            }
+        }
+
+        if let Err(err) = self.compact(epoch_id) {
+            let engine_id = self.manifest.get_engine_id();
+            error!(
+                "{}: failed to compact epoch {} {:?}",
+                engine_id, epoch_id, err
+            );
+        }
+
+        // NOTE: Snapshot frequency is same as the manifest rewritten frequency. It is
+        // not configurable.
+        let should_snapshot = self.manifest.should_snapshot();
+        if should_snapshot && self.is_lightweight_enabled() {
+            self.handle_snapshot();
+        }
+    }
+
+    fn handle_snapshot(&mut self) {
+        info!("{}: handle snapshot", self.manifest.get_engine_id());
+        match self.snapshot_backup() {
+            Ok(snapshot_objects) => {
+                self.dfs_worker_handle
+                    .as_ref()
+                    .unwrap()
+                    .task_sender
+                    .send(ObjectStorageTask::Snapshot { snapshot_objects })
+                    .unwrap();
+            }
+            Err(err) => {
+                let engine_id = self.manifest.get_engine_id();
+                let epoch_id = self.manifest.epoch_id;
+                error!(
+                    "{}: failed to snapshot epoch {} {:?}",
+                    engine_id, epoch_id, err
+                );
+            }
+        }
+    }
+
+    fn handle_write(&mut self, wb: &WriteBatch) {
+        if let Some(wal_writer) = &mut self.async_wal_writer {
+            wal_writer.write_batch(wb).unwrap();
+            let file_off = wal_writer.file_off;
+            let epoch_id = wal_writer.epoch_id;
+            if self.is_lightweight_enabled() {
+                // Send write task to object storage worker.
+                let task = ObjectStorageTask::Sync { epoch_id, file_off };
+                self.dfs_worker_handle
+                    .as_ref()
+                    .unwrap()
+                    .task_sender
+                    .send(task)
+                    .unwrap();
             }
         }
     }
@@ -103,7 +292,7 @@ impl Worker {
         let timer = Instant::now_coarse();
         let mut batch = WriteBatch::default();
         let mut it = WalIterator::new(self.dir.clone(), epoch_id);
-        it.iterate_batch(|data| {
+        it.iterate_batch(|data, _| {
             WalIterator::iterate_peer_batch(data, |region_batch| {
                 batch.merge_peer(region_batch);
             });
@@ -188,6 +377,39 @@ impl Worker {
         (task.callback)(ret);
     }
 
+    fn snapshot_backup(&mut self) -> Result<Vec<(String, Bytes)>> {
+        let engine_id = self.manifest.get_engine_id();
+        info!("{}: start snapshot task", engine_id);
+        let mut objects = vec![];
+        let mut backup_meta = StoreBackupMeta::default();
+        backup_meta.set_store_id(engine_id);
+
+        let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
+        match self.backup_raft_log_files(&manifest, &mut backup_meta, true) {
+            Ok(obj) => objects.push(obj),
+            Err(e) => {
+                return Err(Error::Other(format!("backup raft log failed {:?}", e)));
+            }
+        }
+        // manifest epoch id already increased by 1.
+        let epoch_id = manifest.get_epoch_id();
+        backup_meta.set_manifest(manifest);
+        let total_size: usize = objects.iter().map(|(_, data)| data.len()).sum();
+        info!(
+            "snapshot backup write file count: {}, size: {}, raft meta offset {}",
+            objects.len(),
+            total_size,
+            backup_meta.raft_meta_start_off,
+        );
+
+        // Also need snapshot backup_meta.
+        let meta_key = snapshot_store_meta_key(engine_id, epoch_id);
+        let meta_data = backup_meta.write_to_bytes().unwrap();
+        objects.push((meta_key, Bytes::from(meta_data)));
+
+        Ok(objects)
+    }
+
     fn full_backup(&mut self, task: BackupTask) {
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start backup task", engine_id);
@@ -208,7 +430,7 @@ impl Worker {
             }
         }
         let manifest = self.manifest.to_change_set(true); // Exclude tombstone peers.
-        match self.backup_raft_log_files(&manifest, &mut backup_meta) {
+        match self.backup_raft_log_files(&manifest, &mut backup_meta, false) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
                 return Self::backup_callback(
@@ -263,6 +485,7 @@ impl Worker {
         &mut self,
         manifest: &rfenginepb::ChangeSet,
         store_meta: &mut StoreBackupMeta,
+        is_snapshot: bool,
     ) -> Result<(String, Bytes)> {
         let store_id = self.manifest.get_engine_id();
         // keyspace_id -> Vec<(peer_id, RaftLogFile)>
@@ -283,7 +506,11 @@ impl Worker {
                 .and_modify(|k| k.append(&mut files))
                 .or_insert_with(|| files);
         }
-        let object_key = store_raft_log_file_key(store_id, manifest.get_epoch_id());
+        let object_key = if is_snapshot {
+            snapshot_rlog_key(store_id, manifest.get_epoch_id())
+        } else {
+            store_raft_log_file_key(store_id, manifest.get_epoch_id())
+        };
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
         let mut object = BytesMut::with_capacity(raft_log_size as usize + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
@@ -414,24 +641,33 @@ impl Worker {
             Self::backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
     }
+
+    fn lightweight_backup(&mut self, task: BackupTask) {
+        if !self.is_dfs_worker_healthy() {
+            return Self::backup_callback(
+                task,
+                Err("dfs worker unhealthy".to_string()),
+                "light_fail",
+                Instant::now(),
+            );
+        }
+
+        let engine_id = self.manifest.get_engine_id();
+        let wal_epoch = self.manifest.epoch_id + 1;
+        let file_off = task.file_off;
+
+        let mut backup_meta = StoreBackupMeta::default();
+        backup_meta.set_store_id(engine_id);
+        backup_meta.set_epoch(wal_epoch);
+        backup_meta.set_offset(file_off);
+
+        Self::backup_callback(task, Ok(backup_meta), "light_success", Instant::now());
+    }
 }
 
-pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64) -> PathBuf {
-    dir.join(format!(
-        "{:016x}_{:016x}_{:016x}.rlog",
-        peer_id, first, last,
-    ))
-}
-
-pub(crate) fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
-    format!("{:016x}/r{:016x}.rlog", store_id, epoch)
-}
-
-pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
-    format!(
-        "{:016x}/e{:08x}/{:016x}_{:016x}.wal",
-        store_id, epoch_id, start_off, end_off
-    )
+pub(crate) struct ObjectStorageWorkerHandle {
+    task_sender: Sender<ObjectStorageTask>,
+    handle: JoinHandle<()>,
 }
 
 /// Magic Number of rlog files. It's picked by running
@@ -470,15 +706,33 @@ impl RlogHeader {
 
     pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
         if buf.len() < Self::len() {
-            return Err(Error::Corruption("rlog header mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: format!("rlog header mismatch: len {}", buf.len()),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
         }
         let magic_number = buf.get_u64_le();
         if magic_number != RLOG_MAGIC_NUMBER {
-            return Err(Error::Corruption("rlog magic number mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: format!(
+                    "rlog magic number mismatch: magic_number {:x}",
+                    magic_number
+                ),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
         }
         let version = buf.get_u64_le();
         if version != RlogVersion::V1 as u64 {
-            return Err(Error::Corruption("rlog version mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: format!("rlog version mismatch: version {}", version),
+                epoch_id: 0,
+                offset: 0,
+                data: buf.to_vec(),
+            });
         }
         let count = buf.get_u32_le();
         Ok(Self {
@@ -493,12 +747,41 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
+fn dump_wal_chunk(dir: &Path, epoch_id: u32, start_off: u64, end_off: u64) -> Result<Bytes> {
+    // `epoch_id` already checked in the caller.
+    let mut file = fs::File::open(wal_file_name(dir, epoch_id))?;
+    let file_len = file.metadata()?.len();
+    if end_off > file_len {
+        return Err(Error::Eof);
+    }
+
+    // `start_off` < `end_off` already checked in the caller.
+    file.seek(SeekFrom::Start(start_off))?;
+    let dump_len = (end_off - start_off) as usize;
+    let mut buf = vec![0; dump_len];
+    file.read_exact(&mut buf)?;
+    Ok(Bytes::from(buf))
+}
+
 pub(crate) enum Task {
-    Rotate { epoch_id: u32 },
+    Rotate {
+        epoch_id: u32,
+    },
     Truncates(Vec<Vec<RaftLogBlock>>),
-    Close,
+    Close {
+        force: bool,
+    },
     Backup(BackupTask),
-    Write(WriteBatch),
+    Dump {
+        epoch_id: u32,
+        start_off: u64,
+        end_off: u64,
+        callback: Box<dyn FnOnce(Result<Bytes>) + Send>,
+    },
+    Write {
+        wb: WriteBatch,
+    },
+    Snapshot, // Used for dfs_worker callback to trigger snapshot.
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -511,14 +794,20 @@ pub struct BackupConfig {
     pub incremental: bool,
     pub wal_epoch: u32,
     pub start_offset: u64,
+    pub lightweight: bool,
 }
 
 impl Display for BackupConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "cluster_id {}, store_id {}, incremental {}, wal_epoch {}, start_offset {} ",
-            self.cluster_id, self.store_id, self.incremental, self.wal_epoch, self.start_offset,
+            "cluster_id {}, store_id {}, incremental {}, lightweight {} wal_epoch {}, start_offset {} ",
+            self.cluster_id,
+            self.store_id,
+            self.incremental,
+            self.lightweight,
+            self.wal_epoch,
+            self.start_offset,
         )
     }
 }
@@ -543,6 +832,10 @@ impl BackupTask {
             config,
         }
     }
+
+    pub fn is_lightweight(&self) -> bool {
+        self.config.lightweight
+    }
 }
 
 #[cfg(test)]
@@ -550,7 +843,7 @@ mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::atomic::{AtomicU32, AtomicU64},
+        sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
     };
 
     use bytes::Buf;
@@ -564,9 +857,9 @@ mod tests {
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
         raft_log_file_name, region_state_key, store_raft_log_file_key,
-        tests::{get_txn_endkey_prefix, get_txn_startkey_prefix},
+        tests::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
         write_batch::PeerBatch,
-        RfEngine, RfEngineConfig, WalWriter, Worker,
+        RfEngine, RfEngineConfig, WalWriter, Worker, WriterType,
     };
 
     fn generate_random_str() -> Vec<u8> {
@@ -598,18 +891,22 @@ mod tests {
 
     #[test]
     fn test_backup_raft_log_files() {
+        init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
             rx,
+            tx,
             manifest,
             AtomicU32::new(0).into(),
             None,
+            None,
+            std::sync::Arc::new(AtomicBool::new(true)),
         );
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -644,7 +941,9 @@ mod tests {
             cs.mut_peers().push(meta_pb);
         }
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&cs, &mut store_meta, false)
+            .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -706,18 +1005,22 @@ mod tests {
 
     #[test]
     fn test_backup_and_load_raft_log_files() {
+        init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let mut worker = Worker::new(
             tmp_path.to_path_buf(),
             rx,
+            tx,
             manifest,
             AtomicU32::new(0).into(),
             None,
+            None,
+            std::sync::Arc::new(AtomicBool::new(true)),
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
@@ -753,7 +1056,9 @@ mod tests {
         }
         // 1. backup
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker.backup_raft_log_files(&cs, &mut store_meta).unwrap();
+        let (key, object) = worker
+            .backup_raft_log_files(&cs, &mut store_meta, false)
+            .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
         assert_eq!(raft_file_key, key);
 
@@ -795,11 +1100,11 @@ mod tests {
             wal_size,
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
-            false,
+            WriterType::Sync,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.
-        let engine = RfEngine::open(tmp_path2, &cfg).unwrap();
+        let engine = RfEngine::open(tmp_path2, &cfg, None, None).unwrap();
         // 4. Check peer data, restored data should be same with previous one.
         for peer_id in peers_range {
             let cache_peer_data = peer_data_map.get(&peer_id).unwrap();
@@ -813,6 +1118,7 @@ mod tests {
 
     #[test]
     fn test_get_keyspace_id_from_peer() {
+        init_logger();
         let mut peer_meta = rfenginepb::PeerMeta::default();
         assert_eq!(Worker::get_keyspace_id_from_peer(&peer_meta), 16777215);
         write_keyspace_state(&mut peer_meta, 100);

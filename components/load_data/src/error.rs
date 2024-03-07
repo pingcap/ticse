@@ -6,6 +6,8 @@ use kvengine::dfs;
 pub enum Error {
     #[error("check {0}")]
     CheckError(String),
+    #[error("handle reader {0}")]
+    HandleReaderError(String),
     #[error("canceled")]
     Canceled,
     #[error("pd error {0}")]
@@ -34,6 +36,10 @@ pub enum Error {
     ReachConcurrencyLimit(usize),
     #[error("regions are not intact in range: {0}")]
     RegionsIntegrityError(String),
+    #[error("Ingest is overlapped with region existed data: {0}")]
+    IngestOverlap(String),
+    #[error("Multiply errors: {0:?}")]
+    MultiErrors(Vec<Error>),
     #[error("other {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

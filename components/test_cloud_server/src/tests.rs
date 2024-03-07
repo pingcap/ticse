@@ -2,15 +2,23 @@
 
 //! Test for test_cloud_server & test_pd_client themselves.
 
-use std::{sync::atomic::AtomicU16, time::Duration};
+use std::{
+    sync::{atomic::AtomicU16, Arc},
+    time::Duration,
+};
 
 use futures::executor::block_on;
-use pd_client::PdClient;
-use tikv_client::TimestampExt;
-use tikv_util::{codec::bytes::encode_bytes, info};
+use pd_client::{
+    pd_control::{CreateKeyspaceParams, SchedulerStatus},
+    PdClient,
+};
+use security::SecurityConfig;
+use test_pd_client::PdWrapper;
+use tikv_client::{IntoOwnedRange, TimestampExt};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::runtime::Runtime;
 
-use crate::ServerCluster;
+use crate::{client::CommitAction, try_wait, try_wait_result_async, ServerCluster};
 
 #[test]
 fn it_works() {
@@ -40,6 +48,36 @@ fn it_works() {
         cluster.wait_region_replicated(split_key, 3);
     }
     client.verify_data_with_ref_store();
+
+    client
+        .try_put_kv(
+            50..250,
+            i_to_key,
+            prefixed_i_to_val("async".to_string()),
+            CommitAction::AsyncCommitSecondaryKeys(Duration::from_millis(100)),
+        )
+        .unwrap();
+    client.verify_data_with_ref_store();
+
+    client
+        .try_put_kv(
+            150..300,
+            i_to_key,
+            prefixed_i_to_val("no".to_string()),
+            CommitAction::NoCommit,
+        )
+        .unwrap();
+    client.verify_data_with_ref_store();
+
+    client
+        .try_del_kv(
+            100..200,
+            i_to_key,
+            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+        )
+        .unwrap();
+    client.verify_data_with_ref_store();
+
     cluster.stop();
 }
 
@@ -149,11 +187,17 @@ fn test_client_split_region() {
 fn test_txn_client() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(node_ids, |_, _| {});
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+    let mut cluster = ServerCluster::new_opt(
+        node_ids,
+        |_, conf| {
+            conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
+        },
+        pd_wrapper,
+    );
 
     Runtime::new().unwrap().block_on(async {
-        cluster.start_pd_server(1);
-        let txn_client = cluster.new_txn_client().await;
+        let mut txn_client = cluster.new_txn_client().await;
 
         // Check TSO.
         {
@@ -183,13 +227,265 @@ fn test_txn_client() {
             cluster.wait_pd_region_count(4);
             client.verify_data_with_ref_store();
         }
-        let ref_store = client.dump_ref_store();
+        let mut ref_store = client.dump_ref_store();
 
         // Verify by scan.
-        txn_client
-            .verify_data_by_scan(&ref_store, None)
+        assert_eq!(
+            txn_client
+                .verify_data_by_scan(&ref_store, None)
+                .await
+                .unwrap(),
+            300
+        );
+        assert_eq!(
+            txn_client
+                .verify_data_by_scan(&ref_store, Some((&i_to_key(100), &i_to_key(250))))
+                .await
+                .unwrap(),
+            150
+        );
+
+        // Unsafe destroy range.
+        {
+            let key0 = i_to_key(0);
+            let key100 = i_to_key(100);
+            let key200 = i_to_key(200);
+            let prefix0 = &key0.as_slice()[..key0.len() - 2];
+            let prefix1 = &key100.as_slice()[..key100.len() - 2];
+            let prefix2 = &key200.as_slice()[..key200.len() - 2];
+            txn_client
+                .unsafe_destroy_range((prefix1, prefix2).into_owned())
+                .await
+                .unwrap();
+            ref_store.destroy_range(&key100, &key200);
+
+            let snap0 = cluster.get_active_snap(&key0).unwrap();
+            assert!(snap0.has_data_in_prefix(prefix0), "snap: {:?}", snap0);
+
+            let snap50 = cluster.get_active_snap(&i_to_key(50)).unwrap();
+            assert!(snap50.has_data_in_prefix(prefix0));
+            assert!(!snap50.has_data_in_prefix(prefix1));
+
+            let snap150 = cluster.get_active_snap(&i_to_key(150)).unwrap();
+            assert!(!snap150.has_data_in_prefix(prefix1));
+            let snap200 = cluster.get_active_snap(&i_to_key(200)).unwrap();
+            assert!(snap200.has_data_in_prefix(prefix2));
+
+            // Wait for del prefixes finished.
+            let ok = try_wait(|| cluster.get_shards_has_del_prefixes().is_empty(), 10);
+            assert!(ok, "{:?}", cluster.get_shards_has_del_prefixes());
+
+            let verified = txn_client
+                .verify_data_by_scan(&ref_store, None)
+                .await
+                .unwrap();
+            assert_eq!(verified, 200);
+        }
+    });
+
+    cluster.stop();
+}
+
+// Start pd-server to run this test:
+// ```
+//   bin/pd-server --client-urls http://127.0.0.1:4379 --peer-urls http://127.0.0.1:4380 --config pd-cse.toml
+//   PD_ADDRS=127.0.0.1:4379 cargo test -p test_cloud_server test_on_real_pd
+// ```
+// Note the pd-server must be cleared before test, otherwise cluster will fail
+// when put store.
+#[test]
+fn test_on_real_pd() {
+    test_util::init_log_for_test();
+
+    let pd_addrs = match std::env::var("PD_ADDRS") {
+        Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
+        Err(_) => {
+            info!("PD_ADDRS not set, skip test_on_real_pd");
+            return;
+        }
+    };
+
+    let runtime = Runtime::new().unwrap();
+    let _guard = runtime.enter();
+
+    let node_ids = alloc_node_id_vec(3);
+    let pd_wrapper = PdWrapper::new_real(pd_addrs, &SecurityConfig::default());
+    let mut cluster = ServerCluster::new_opt(node_ids, |_, _| {}, pd_wrapper);
+
+    runtime.block_on(async {
+        let pd_client = cluster.get_pd_client_ext();
+        info!(
+            "cluster id {}, tso {:?}",
+            pd_client.get_cluster_id().unwrap(),
+            pd_client.get_tso().await.unwrap()
+        );
+
+        // Prepare data.
+        let mut client = cluster.new_client();
+        client.put_kv(0..100, i_to_key, i_to_val);
+        client.put_kv(100..200, i_to_key, i_to_val);
+        client.put_kv(200..300, i_to_key, i_to_val);
+        client.verify_data_with_ref_store();
+
+        let mut txn_client = cluster.new_txn_client().await;
+        let ref_store = client.dump_ref_store();
+        assert_eq!(
+            txn_client
+                .verify_data_by_scan(&ref_store, None)
+                .await
+                .unwrap(),
+            300
+        );
+    });
+
+    cluster.stop();
+}
+
+// Start pd-server to run this test:
+// ```
+//   bin/pd-server --client-urls http://127.0.0.1:4379 --peer-urls http://127.0.0.1:4380 --config pd-cse.toml
+//   PD_ADDRS=127.0.0.1:4379 cargo test -p test_cloud_server test_pd_control
+// ```
+// Note the pd-server must be cleared before test, otherwise cluster will fail
+// when put store.
+#[test]
+fn test_pd_control() {
+    test_util::init_log_for_test();
+
+    let pd_addrs = match std::env::var("PD_ADDRS") {
+        Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
+        Err(_) => {
+            info!("PD_ADDRS not set, skip test_pd_control");
+            return;
+        }
+    };
+
+    let runtime = Runtime::new().unwrap();
+    let _guard = runtime.enter();
+
+    let node_ids = alloc_node_id_vec(3);
+    let pd_wrapper = PdWrapper::new_real(pd_addrs, &SecurityConfig::default());
+    let pd_ctl = Arc::new(pd_wrapper.get_pd_control().unwrap());
+    let mut cluster = ServerCluster::new_opt(node_ids, |_, _| {}, pd_wrapper);
+
+    runtime.block_on(async {
+        let ks_name = "ks_for_test";
+        let keyspace = pd_ctl
+            .create_keyspace(CreateKeyspaceParams {
+                name: ks_name.to_string(),
+                ..Default::default()
+            })
             .await
             .unwrap();
+        info!("pd_control::create_keyspace: {:?}", keyspace);
+        assert!(keyspace.created_at > 0);
+
+        let keyspace_get = pd_ctl.get_keyspace_by_name(ks_name).await.unwrap();
+        info!("pd_control::get_keyspace_by_name: {:?}", keyspace_get);
+        assert_eq!(keyspace, keyspace_get);
+
+        let pause_dur = Duration::from_secs(2);
+        try_wait_result_async(
+            || {
+                let pd_ctl = pd_ctl.clone();
+                Box::pin(async move {
+                    let schedulers = pd_ctl.list_schedulers(None).await.unwrap();
+                    if !schedulers.is_empty() {
+                        info!("pd_control::list_schedulers: {:?}", schedulers);
+                        Ok(())
+                    } else {
+                        Err("schedulers is empty".to_string())
+                    }
+                })
+            },
+            10,
+        )
+        .await
+        .unwrap();
+
+        let config = pd_ctl.get_config().await.unwrap();
+        info!("pd_control::get_config: {:?}", config);
+        assert!(!config.schedule.max_store_down_time.is_empty());
+
+        for store_id in cluster.get_stores() {
+            let store_regions = pd_ctl.get_store_regions(store_id).await.unwrap();
+            info!(
+                "pd_control::get_store_regions: store_id {}, regions: {:?}",
+                store_id, store_regions
+            );
+            if let Some(region) = store_regions.regions.first() {
+                assert!(!region.start_key.is_empty() || !region.end_key.is_empty())
+            }
+        }
+
+        let regions_num = pd_ctl.get_regions_number().await.unwrap();
+        info!("pd_control::get_regions_number: {:?}", regions_num);
+        assert!(regions_num > 0);
+
+        let health = pd_ctl.health().await.unwrap();
+        info!("pd_control::get_health: {:?}", health);
+
+        let tiflash_rule_group = pd_ctl.get_tiflash_placement_rule_group().await.unwrap();
+        info!(
+            "pd_control::get_tiflash_placement_rule_group: {:?}",
+            tiflash_rule_group
+        );
+
+        for scheduler_name in &[
+            "shuffle-leader-scheduler",
+            "shuffle-region-scheduler",
+            "random-merge-scheduler",
+        ] {
+            pd_ctl
+                .create_scheduler(scheduler_name.to_string())
+                .await
+                .unwrap();
+        }
+
+        let operators = pd_ctl.get_operators().await.unwrap();
+        info!("pd_control::get_operators: {:?}", operators);
+        if let Some(op) = operators.first() {
+            pd_ctl
+                .cancel_operator_by_region(op.region_id)
+                .await
+                .unwrap();
+            info!("pd_control::cancel_operator_by_region: {:?}", op);
+
+            let operators = pd_ctl.get_operators().await.unwrap();
+            info!(
+                "pd_control::get_operators (after cancel the first one): {:?}",
+                operators
+            );
+        }
+
+        pd_ctl
+            .pause_or_resume_scheduler("all", pause_dur)
+            .await
+            .unwrap();
+        let schedulers = pd_ctl
+            .list_schedulers(Some(SchedulerStatus::Paused))
+            .await
+            .unwrap();
+        info!(
+            "pd_control::list_schedulers after pause {:?}: {:?}",
+            pause_dur, schedulers
+        );
+        if let Some(scheduler) = schedulers.first() {
+            assert!(!scheduler.paused_at.is_empty());
+        }
+
+        tokio::time::sleep(pause_dur + Duration::from_secs(1)).await;
+        let paused_schedulers = pd_ctl
+            .list_schedulers(Some(SchedulerStatus::Paused))
+            .await
+            .unwrap();
+        assert!(
+            paused_schedulers.is_empty(),
+            "paused_schedulers: {:?}",
+            paused_schedulers
+        );
+        let schedulers = pd_ctl.list_schedulers(None).await.unwrap();
+        info!("pd_control::list_schedulers after resume: {:?}", schedulers);
     });
 
     cluster.stop();
@@ -216,4 +512,12 @@ fn i_to_key(i: usize) -> Vec<u8> {
 fn i_to_val(i: usize) -> Vec<u8> {
     // `repeat` must > 0. CSE treat empty value as not found.
     format!("val{:04}", i).repeat(i % 32 + 1).into_bytes()
+}
+
+fn prefixed_i_to_val(prefix: String) -> impl Fn(usize) -> Vec<u8> {
+    move |i| {
+        format!("{}:{:04}", prefix, i)
+            .repeat(i % 32 + 1)
+            .into_bytes()
+    }
 }

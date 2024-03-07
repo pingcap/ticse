@@ -14,7 +14,10 @@ use file_system::{IoOp, IoType};
 use tikv_util::{mpsc::Receiver, time::Instant};
 
 use crate::{
-    apply::ChangeSet, metrics::ENGINE_LEVEL_WRITE_VEC, table::sstable::LocalFile, EngineCore, *,
+    apply::ChangeSet,
+    metrics::ENGINE_LEVEL_WRITE_VEC,
+    table::{sstable::LocalFile, table::TableExt},
+    EngineCore, *,
 };
 
 pub const BLOB_LEVEL: u32 = 1 << 31;
@@ -51,6 +54,9 @@ impl EngineCore {
                     flush.get_columnar_create().id,
                     FileMeta::from_table(flush.get_columnar_create()),
                 );
+            }
+            for l0 in flush.get_l0_creates() {
+                ids.insert(l0.get_id(), FileMeta::from_l0_table(l0));
             }
         }
         if cs.has_compaction() {
@@ -321,6 +327,8 @@ impl EngineCore {
             scfs,
             HashMap::new(),
             data.columnar_files.clone(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
         );
         shard.set_data(new_data);
         Ok(())

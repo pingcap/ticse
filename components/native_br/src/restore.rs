@@ -1,25 +1,67 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvproto::raft_serverpb::StoreIdent;
+use pd_client::PdClient;
 use protobuf::Message;
-use rfenginepb::ClusterBackupMeta;
-use security::SecurityConfig;
-use slog_global::info;
+use rfengine::{load_store_ident, region_state_key, RfEngine, KV_ENGINE_META_KEY, STORE_IDENT_KEY};
+use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
+use rfstore::store::load_region_state;
+use security::{GetSecurityManager, SecurityConfig};
+use tikv::config::TikvConfig;
+use tikv_util::{
+    config::{ensure_dir_exist, ReadableDuration, ReadableSize},
+    debug, info, warn,
+};
 
-use crate::{backup::backup_file_full_path, common::generate_etcd_connect_opt};
+use crate::{
+    backup::backup_file_full_path,
+    common::{
+        check_store_id_exists, generate_etcd_connect_opt, get_latest_backup_meta, replay_wal_logs,
+    },
+    error::{Error, Result},
+};
 
 const PD_ROOT_PATH: &str = "/pd";
 const PD_CLUSTER_ID_PATH: &str = "/pd/cluster_id";
 const MAX_TXN_OPTS: usize = 128; // Default configuration in etcd server.
 
-pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &str) {
+struct MockPdClient {}
+
+impl PdClient for MockPdClient {}
+
+impl GetSecurityManager for MockPdClient {}
+
+// Generate new store id by the ordered index of the store.
+//
+// Even we use the alloc_id in latest cluster backup meta as the base, it still
+// has conflict possibility if new store added to the cluster after the backup.
+// If conflict happens, specify the `delta` to avoid conflict. `alloc_id_base =
+// alloc_id + delta`.
+fn get_new_store_id(alloc_id_base: u64, stores: &[StoreBackupMeta], store_id: u64) -> u64 {
+    let mut store_ids = stores
+        .iter()
+        .map(|store| store.store_id)
+        .collect::<Vec<_>>();
+    store_ids.sort_unstable();
+    alloc_id_base + store_ids.into_iter().position(|id| id == store_id).unwrap() as u64 + 1
+}
+
+pub fn restore_tikv(
+    config: &RestoreConfig,
+    name: String,
+    store_id: u64,
+    new_store_id_delta: u64,
+    path: &str,
+) {
     let dfs_conf = config.dfs.clone();
     let s3fs = S3Fs::new(
         dfs_conf.prefix,
@@ -30,15 +72,225 @@ pub fn restore_tikv(config: &RestoreConfig, name: String, store_id: u64, path: &
         dfs_conf.s3_bucket,
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
+    let s3fs_clone = s3fs.clone();
+    // Get the alloc_id in the cluster latest backup meta.
+    let latest_cluster_backup = s3fs_clone
+        .get_runtime()
+        .block_on(get_latest_backup_meta(
+            &s3fs_clone,
+            cluster_backup.cluster_id,
+        ))
+        .unwrap_or_else(|_| cluster_backup.clone());
+    let alloc_id = latest_cluster_backup.alloc_id + new_store_id_delta;
+
+    // Pre-check all new store ids to avoid conflicts.
+    cluster_backup.get_stores().iter().for_each(|store| {
+        let new_store_id = get_new_store_id(alloc_id, cluster_backup.get_stores(), store.store_id);
+        info!(
+            "check new store id {} for store id {}",
+            new_store_id, store.store_id
+        );
+        match check_store_id_exists(&s3fs_clone, new_store_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                panic!("new store id {} already exists", new_store_id);
+            }
+            Err(e) => {
+                panic!("check store id failed: {}", e);
+            }
+        }
+    });
+    let is_lightweight = cluster_backup.get_is_lightweight();
     if store_id > 0 {
-        rfengine::restore(
-            Arc::new(s3fs),
+        let tikv_conf = generate_store_config(path, config.wal_target_size);
+        if is_lightweight {
+            let truncate_ts = cluster_backup.backup_ts;
+            info!(
+                "start replay wal for store {} with truncate_ts {}",
+                store_id, truncate_ts
+            );
+        }
+        setup_raft_engine(
+            store_id,
+            alloc_id,
             &cluster_backup,
+            is_lightweight,
+            &tikv_conf,
+            path,
+            Arc::new(s3fs),
+        )
+        .unwrap();
+
+        if new_store_id_delta > 0 {
+            info!(
+                "!!!ATTENTION!!! new_store_id_delta {}, please also specify this in restore pd.",
+                new_store_id_delta
+            );
+        }
+    }
+}
+
+fn put_store_ident(rf: &RfEngine, ident: &StoreIdent) {
+    let val = ident.write_to_bytes().unwrap();
+    let mut wb = rfengine::WriteBatch::new();
+    wb.set_state(0, 0, STORE_IDENT_KEY, val.as_slice());
+    rf.write(wb).unwrap();
+}
+
+// Update all peers' store id in local region state to `new_store_id_base +
+// old_store_id`. We should guarantee to use the same `new_store_id_base` for
+// all full restores in other nodes.
+fn update_local_region_state_store_id(
+    rf: &RfEngine,
+    cluster_backup: &ClusterBackupMeta,
+    alloc_id: u64,
+) {
+    let mut wb = rfengine::WriteBatch::new();
+    let region_to_peers = rf.get_region_peer_map();
+    for (region_id, peer_id) in region_to_peers {
+        debug!("region: {} peer: {}", region_id, peer_id);
+        if let Some(val) = rf.get_state(peer_id, KV_ENGINE_META_KEY) {
+            let mut cs = kvenginepb::ChangeSet::default();
+            cs.merge_from_bytes(&val).unwrap();
+            let mut region_local_state = load_region_state(rf, peer_id, cs.shard_ver).unwrap();
+            let peers = region_local_state.mut_region().mut_peers();
+
+            // Collect all learner peers if exists to remove TiFlash replica.
+            let to_remove_pos = peers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, peer)| {
+                    if peer.get_role() == kvproto::metapb::PeerRole::Learner {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<usize>>();
+            // Remove the peer in reverse order to avoid invalid pos index.
+            for pos in to_remove_pos.into_iter().rev() {
+                peers.remove(pos);
+            }
+
+            for peer in peers.iter_mut() {
+                let new_store_id =
+                    get_new_store_id(alloc_id, cluster_backup.get_stores(), peer.get_store_id());
+                debug!(
+                    "update peer {} store id from {} to {}",
+                    peer.get_id(),
+                    peer.get_store_id(),
+                    new_store_id
+                );
+                peer.set_store_id(new_store_id);
+            }
+
+            let region_state_key = region_state_key(cs.shard_ver);
+            let region_state_val = region_local_state.write_to_bytes().unwrap();
+            wb.set_state(
+                peer_id,
+                cs.shard_id,
+                region_state_key.as_ref(),
+                region_state_val.as_slice(),
+            );
+        } else {
+            warn!(
+                "region: {} peer: {} has no raft local state",
+                region_id, peer_id
+            );
+        }
+    }
+    if !wb.is_empty() {
+        rf.write(wb).unwrap();
+    }
+}
+
+fn setup_raft_engine_new_store_id(
+    rf: &RfEngine,
+    cluster_backup: &ClusterBackupMeta,
+    store_id: u64,
+    alloc_id: u64,
+) {
+    // Update all peers' store id in local region state.
+    update_local_region_state_store_id(rf, cluster_backup, alloc_id);
+
+    // Update store id in raft engine.
+    if let Some(mut store_ident) = load_store_ident(rf) {
+        let stores = cluster_backup.get_stores();
+        let new_store_id = get_new_store_id(alloc_id, stores, store_id);
+        info!(
+            "replace store id {} with new store id {}",
+            store_ident.get_store_id(),
+            new_store_id
+        );
+        store_ident.set_store_id(new_store_id);
+        put_store_ident(rf, &store_ident);
+    };
+}
+
+fn generate_store_config(path: &str, wal_target_size: ReadableSize) -> TikvConfig {
+    ensure_dir_exist(path).unwrap();
+
+    let mut config = TikvConfig::default();
+    config.raft_store.raftdb_path = path.to_string();
+    config.raft_engine.enable = false;
+    config.rfengine.lightweight_backup = false;
+    config.rfengine.target_file_size = wal_target_size;
+    config.rfengine.cli_mode = true;
+    config
+}
+
+fn setup_raft_engine(
+    store_id: u64,
+    alloc_id: u64,
+    cluster_backup: &ClusterBackupMeta,
+    lightweight: bool,
+    conf: &TikvConfig,
+    path: &str,
+    dfs: Arc<S3Fs>,
+) -> Result<()> {
+    let snap_epoch = if lightweight {
+        Some(
+            rfengine::lightweight_restore(
+                dfs.clone(),
+                &dfs.get_prefix(),
+                cluster_backup,
+                store_id,
+                Path::new(&conf.raft_store.raftdb_path),
+                None,
+            )
+            .map_err(|x| Error::RfEngine(x))?,
+        )
+    } else {
+        rfengine::restore(
+            dfs.clone(),
+            cluster_backup,
             store_id,
             &PathBuf::from(path),
             None,
         );
+        None
+    };
+
+    let rf_engine = TikvServer::init_raft_engine(conf)?;
+    rf_engine.set_engine_id(store_id);
+
+    if lightweight {
+        // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
+        // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
+        replay_wal_logs(
+            Arc::new(MockPdClient {}),
+            dfs,
+            store_id,
+            cluster_backup,
+            &rf_engine,
+            snap_epoch.unwrap(),
+            true,
+            Duration::from_secs(1), // NOTE: Retry is unnecessary for full restoration.
+        )?;
     }
+    setup_raft_engine_new_store_id(&rf_engine, cluster_backup, store_id, alloc_id);
+
+    Ok(())
 }
 
 pub fn restore_pd(config: RestoreConfig, name: String) {
@@ -52,24 +304,42 @@ pub fn restore_pd(config: RestoreConfig, name: String) {
         dfs_conf.s3_bucket,
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, name);
+    // Get the alloc_id in the cluster latest backup meta.
+    let latest_cluster_backup = s3fs
+        .get_runtime()
+        .block_on(get_latest_backup_meta(&s3fs, cluster_backup.cluster_id))
+        .unwrap_or_else(|_| cluster_backup.clone());
+    let new_alloc_id = latest_cluster_backup.alloc_id
+        + cluster_backup.get_stores().len() as u64
+        + config.new_store_id_delta
+        + 1;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(restore_pd_keyspace_meta(&config, &cluster_backup));
+    runtime.block_on(restore_pd_keyspace_meta(
+        &config,
+        &cluster_backup,
+        new_alloc_id,
+    ));
 }
 
 pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
-    let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
     let runtime = s3fs.get_runtime();
-    let data = runtime
-        .block_on(s3fs.get_object(backup_key, name, engine_traits::GetObjectOptions::default()))
+    runtime.block_on(get_cluster_backup_meta_async(s3fs, name))
+}
+
+pub async fn get_cluster_backup_meta_async(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
+    let backup_key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
+    let data = s3fs
+        .get_object(backup_key, name, engine_traits::GetObjectOptions::default())
+        .await
         .unwrap();
     let mut cluster_backup = ClusterBackupMeta::new();
     cluster_backup.merge_from_bytes(&data).unwrap();
     info!(
-        "Restore cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store cnt {}",
+        "get_cluster_backup_meta: cluster_id {}, alloc_id {}, backup_ts {}, safe_ts {}, store cnt {}",
         cluster_backup.cluster_id,
         cluster_backup.alloc_id,
         cluster_backup.backup_ts,
@@ -80,7 +350,11 @@ pub fn get_cluster_backup_meta(s3fs: &S3Fs, name: String) -> ClusterBackupMeta {
 }
 
 // Mainly ref `recoverFromNewPDCluster` in `pd-recover`.
-async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMeta) {
+async fn restore_pd_keyspace_meta(
+    config: &RestoreConfig,
+    meta: &ClusterBackupMeta,
+    new_alloc_id: u64,
+) {
     let option = generate_etcd_connect_opt(&config.security).unwrap();
     let mut etcd_client = etcd_client::Client::connect(&config.pd.endpoints, Some(option))
         .await
@@ -97,7 +371,7 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
     let alloc_id_path = format!("{}/{}", root_path, "alloc_id");
     txn_opts.push(TxnOp::put(
         alloc_id_path.as_bytes().to_vec(),
-        meta.alloc_id.to_be_bytes().to_vec(),
+        new_alloc_id.to_be_bytes().to_vec(),
         None,
     ));
     // recover meta of cluster
@@ -175,7 +449,13 @@ async fn restore_pd_keyspace_meta(config: &RestoreConfig, meta: &ClusterBackupMe
     );
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+const DEFAULT_WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(512);
+pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(10);
+pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(10);
+pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::secs(30);
+pub const DEFAULT_RESTORE_MAX_RETRY: usize = 30;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RestoreConfig {
@@ -183,4 +463,37 @@ pub struct RestoreConfig {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub skip_resolve_lock: bool,
+    pub wal_target_size: ReadableSize,
+    pub new_store_id_delta: u64,
+
+    /// The timeout for waiting the flush of mem-tables.
+    pub timeout_wait_flush: ReadableDuration,
+    /// The timeout for the requests of restoring snapshots to TiKV servers.
+    pub timeout_restore_snapshot: ReadableDuration,
+    /// The maximum number of retries for the process from split regions to
+    /// restore snapshots.
+    pub max_retry: usize,
+    /// Tolerance error count during setup raft engine for lightweight
+    /// restoration.
+    pub tolerate_err: usize,
+    /// The timeout for retrying fetch wal chunk from store.
+    pub timeout_fetch_wal: ReadableDuration,
+}
+
+impl Default for RestoreConfig {
+    fn default() -> Self {
+        Self {
+            pd: Default::default(),
+            security: Default::default(),
+            dfs: Default::default(),
+            skip_resolve_lock: false,
+            wal_target_size: DEFAULT_WAL_TARGET_SIZE,
+            new_store_id_delta: 0,
+            timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
+            timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
+            timeout_fetch_wal: DEFAULT_TIMEOUT_FETCH_WAL,
+            max_retry: DEFAULT_RESTORE_MAX_RETRY,
+            tolerate_err: 0,
+        }
+    }
 }

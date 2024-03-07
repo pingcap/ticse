@@ -17,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex as StdMutex,
     },
     time::{Duration, Instant as StdInstant},
     u64,
@@ -40,12 +40,13 @@ use grpcio::{
 use kvproto::{
     metapb,
     pdpb::{
-        self, GetMembersResponse, PdClient as PdClientStub, RegionHeartbeatRequest,
-        RegionHeartbeatResponse, ReportBucketsRequest, TsoRequest, TsoResponse,
+        self, GetMembersResponse, LoadGlobalConfigRequest, PdClient as PdClientStub,
+        RegionHeartbeatRequest, RegionHeartbeatResponse, ReportBucketsRequest, TsoRequest,
+        TsoResponse,
     },
     replication_modepb::{ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use security::SecurityManager;
+use security::{GetSecurityManager, SecurityManager};
 #[allow(unused_imports)]
 use tikv_util::{
     box_err,
@@ -57,7 +58,7 @@ use tikv_util::{
     timer::GLOBAL_TIMER_HANDLE,
     warn,
 };
-use tokio::sync::{broadcast, mpsc as tokio_mpsc};
+use tokio::sync::{broadcast, mpsc as tokio_mpsc, Mutex};
 use txn_types::TimeStamp;
 
 use super::{
@@ -80,7 +81,7 @@ fn request_timeout() -> Duration {
 /// Immutable context for making new connections.
 struct ConnectContext {
     cfg: Config,
-    connector: PdConnector,
+    connector: Arc<Mutex<PdConnector>>,
 }
 
 #[derive(Clone)]
@@ -97,8 +98,9 @@ impl RawClient {
             -1 => std::isize::MAX,
             v => v.saturating_add(1),
         };
+        let connector = ctx.connector.lock().await;
         for i in 0..retries {
-            match ctx.connector.validate_endpoints(&ctx.cfg, false).await {
+            match connector.validate_endpoints(&ctx.cfg, false).await {
                 Ok((stub, target_info, members, _)) => {
                     return Ok(RawClient {
                         stub,
@@ -128,8 +130,8 @@ impl RawClient {
         let members = self.members.clone();
         let direct_connected = self.target_info.direct_connected();
         slow_log!(start.saturating_elapsed(), "try reconnect pd");
-        let (stub, target_info, members, _) = match ctx
-            .connector
+        let connector = ctx.connector.lock().await;
+        let (stub, target_info, members, _) = match connector
             .reconnect_pd(
                 members,
                 direct_connected,
@@ -173,7 +175,7 @@ impl RawClient {
 struct CachedRawClientCore {
     context: ConnectContext,
 
-    latest: Mutex<RawClient>,
+    latest: StdMutex<RawClient>,
     version: AtomicU64,
     on_reconnect_tx: broadcast::Sender<()>,
 }
@@ -215,12 +217,12 @@ impl CachedRawClient {
         };
         let context = ConnectContext {
             cfg,
-            connector: PdConnector::new(env, security_mgr),
+            connector: Arc::new(Mutex::new(PdConnector::new(env, security_mgr))),
         };
         let (tx, rx) = broadcast::channel(1);
         let core = CachedRawClientCore {
             context,
-            latest: Mutex::new(client.clone()),
+            latest: StdMutex::new(client.clone()),
             version: AtomicU64::new(0),
             on_reconnect_tx: tx,
         };
@@ -506,7 +508,9 @@ impl RpcClient {
 
     #[cfg(feature = "testexport")]
     pub fn reset_to_lame_client(&mut self) {
-        let env = self.raw_client.core.context.connector.env.clone();
+        let env = block_on(self.raw_client.core.context.connector.lock())
+            .env
+            .clone();
         let lame = PdClientStub::new(Channel::lame(env, "0.0.0.0:0"));
         self.raw_client.core.latest.lock().unwrap().stub = lame.clone();
         self.raw_client.cache.stub = lame;
@@ -541,7 +545,17 @@ pub trait PdClient {
 
     fn fetch_cluster_id(&mut self) -> Result<u64>;
 
-    fn load_global_config(&mut self, list: Vec<String>) -> PdFuture<HashMap<String, String>>;
+    fn load_global_config_by_names(
+        &mut self,
+        list: Vec<String>,
+    ) -> PdFuture<HashMap<String, Vec<u8>>>;
+
+    fn load_global_config_by_path(&mut self, path: String) -> PdFuture<HashMap<String, Vec<u8>>>;
+
+    fn load_global_config(
+        &mut self,
+        req: LoadGlobalConfigRequest,
+    ) -> PdFuture<HashMap<String, Vec<u8>>>;
 
     fn watch_global_config(
         &mut self,
@@ -665,6 +679,14 @@ impl<T: Debug> Stream for CachedDuplexResponse<T> {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+impl GetSecurityManager for RpcClient {
+    fn get_security_mgr(&self) -> Arc<SecurityManager> {
+        block_on(self.raw_client.core.context.connector.lock())
+            .security_mgr
+            .clone()
     }
 }
 
@@ -792,10 +814,25 @@ impl PdClient for RpcClient {
         Ok((tx, resp_rx))
     }
 
-    fn load_global_config(&mut self, list: Vec<String>) -> PdFuture<HashMap<String, String>> {
-        use kvproto::pdpb::LoadGlobalConfigRequest;
+    fn load_global_config_by_names(
+        &mut self,
+        list: Vec<String>,
+    ) -> PdFuture<HashMap<String, Vec<u8>>> {
         let mut req = LoadGlobalConfigRequest::new();
         req.set_names(list.into());
+        return self.load_global_config(req);
+    }
+
+    fn load_global_config_by_path(&mut self, path: String) -> PdFuture<HashMap<String, Vec<u8>>> {
+        let mut req = LoadGlobalConfigRequest::new();
+        req.set_config_path(path);
+        return self.load_global_config(req);
+    }
+
+    fn load_global_config(
+        &mut self,
+        req: LoadGlobalConfigRequest,
+    ) -> PdFuture<HashMap<String, Vec<u8>>> {
         let mut raw_client = self.raw_client.clone();
         Box::pin(async move {
             raw_client.wait_for_ready().await?;
@@ -807,7 +844,7 @@ impl PdClient for RpcClient {
                         if c.has_error() {
                             error!("failed to load global config with key {:?}", c.get_error());
                         } else {
-                            res.insert(c.get_name().to_owned(), c.get_value().to_owned());
+                            res.insert(c.get_name().to_owned(), c.get_payload().to_owned());
                         }
                     }
                     Ok(res)

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use file_system::{get_io_rate_limiter, get_io_type, IoOp, IoRateLimiter};
+use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
@@ -67,12 +68,25 @@ impl GetObjectOptions {
     }
 
     pub fn range_string(&self) -> String {
+        // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
+        // For example, the first 10 bytes:
+        // Range: bytes=0-9
         format!(
             "{}-{}",
             self.start_off,
-            self.end_off.map_or(String::new(), |e| format!("{}", e))
+            self.end_off.map_or(String::new(), |e| format!("{}", e - 1))
         )
     }
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "PascalCase")]
+pub struct ListObjectContent {
+    pub key: String,
+    pub last_modified: String,
+    pub storage_class: String,
+    pub size: u64, // in bytes.
 }
 
 pub trait ObjectStorage: Sync + Send {
@@ -81,4 +95,10 @@ pub trait ObjectStorage: Sync + Send {
         &self,
         keys: Vec<(String, GetObjectOptions)>,
     ) -> std::result::Result<Vec<(String, Bytes)>, String>;
+    fn list_objects(
+        &self,
+        start_after: &str, // The key to start after when listing objects (exclusive).
+        prefix: Option<&str>,
+        max_keys: Option<u32>,
+    ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String>;
 }

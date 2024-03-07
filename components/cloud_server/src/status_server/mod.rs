@@ -43,7 +43,8 @@ use pin_project::pin_project;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfengine::{
-    raft_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY, RAFT_TRUNCATED_STATE_KEY,
+    load_store_ident, raft_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
+    RAFT_TRUNCATED_STATE_KEY,
 };
 use rfstore::{
     store::{
@@ -240,15 +241,6 @@ impl StatusServer {
         let mut raft_state = RaftState::default();
         raft_state.unmarshal(&raft_state_val);
         Some(raft_state)
-    }
-
-    fn load_store_ident(rf: &RfEngine) -> StoreIdent {
-        let mut store_ident = StoreIdent::default();
-        let data = rf
-            .get_state(0, rfengine::STORE_IDENT_KEY)
-            .unwrap_or_default();
-        store_ident.merge_from_bytes(data.chunk()).unwrap();
-        store_ident
     }
 
     fn write_empty_engine_meta(
@@ -699,6 +691,55 @@ impl StatusServer {
         })
     }
 
+    // URI: /rfengine/wal_chunk?epoch_id=xxx&start_off=xxx&end_off=xxx
+    async fn rfengine_wal_chunk(
+        req: Request<Body>,
+        engine: rfengine::RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+        if !engine.is_lightweight_backup_enabled() {
+            return Ok(bad_request_resp("lightweight backup not enabled"));
+        }
+
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        info!("/rfengine/wal_chunk {:?}", query_pairs);
+        if !query_pairs.contains_key("epoch_id")
+            || !query_pairs.contains_key("start_off")
+            || !query_pairs.contains_key("end_off")
+        {
+            return Ok(bad_request_resp("query parameters invalid"));
+        }
+        let (callback, future) = paired_future_callback();
+        let epoch_id = match u32::from_str(query_pairs.get("epoch_id").unwrap()) {
+            Ok(epoch_id) => epoch_id,
+            Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
+        };
+        let start_off = match u64::from_str(query_pairs.get("start_off").unwrap()) {
+            Ok(start_off) => start_off,
+            Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
+        };
+        let end_off = match u64::from_str(query_pairs.get("end_off").unwrap()) {
+            Ok(end_off) => end_off,
+            Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
+        };
+        engine.dump_wal_chunk(epoch_id, start_off, end_off, callback);
+
+        Ok(match future.await {
+            Ok(resp) => match resp {
+                Ok(chunk) => Response::builder().body(Body::from(chunk)).unwrap(),
+                Err(err) => {
+                    error!("rfengine_wal_chunk error: {}", err);
+                    make_response(StatusCode::BAD_REQUEST, format!("bad request {}", err))
+                }
+            },
+            Err(e) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", e),
+            ),
+        })
+    }
+
     // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
     async fn unsafe_recover(
@@ -706,7 +747,8 @@ impl StatusServer {
         rf: rfengine::RfEngine,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
-        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+        let bad_request_resp =
+            |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned() + "\n");
         let path = req.uri().path();
         if path != "/unsafe_recover/clear" {
             return Ok(bad_request_resp("bad request URI"));
@@ -721,7 +763,7 @@ impl StatusServer {
             Ok(cluster_id) => cluster_id,
             Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
         };
-        let store_ident = Self::load_store_ident(&rf);
+        let store_ident = load_store_ident(&rf).unwrap_or_default();
         if cluster_id != store_ident.cluster_id {
             return Ok(bad_request_resp("cluster_id not match"));
         }
@@ -734,15 +776,22 @@ impl StatusServer {
                 Ok(region_id) => region_id,
                 Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
             };
-            let region_to_peers = rf.get_region_peer_map();
-            let &peer_id = region_to_peers.get(&region_id).unwrap();
-            let cs = load_raft_engine_meta(&rf, peer_id);
-            if cs.is_none() {
-                return Ok(bad_request_resp(
-                    format!("region {} peer {} not exists", region_id, peer_id).as_str(),
-                ));
+            match rf.get_region_peer_map().get(&region_id) {
+                Some(&peer_id) => {
+                    let cs = load_raft_engine_meta(&rf, peer_id);
+                    if cs.is_none() {
+                        return Ok(bad_request_resp(
+                            format!("region {} peer {} not exists", region_id, peer_id).as_str(),
+                        ));
+                    }
+                    vec![(peer_id, region_id, cs.unwrap().shard_ver)]
+                }
+                None => {
+                    return Ok(bad_request_resp(
+                        format!("region {} not exists", region_id).as_str(),
+                    ));
+                }
             }
-            vec![(peer_id, region_id, cs.unwrap().shard_ver)]
         } else if let Some(keyspace_id) = keyspace_id {
             let keyspace_id = match u32::from_str(keyspace_id) {
                 Ok(keyspace_id) => keyspace_id,
@@ -863,10 +912,15 @@ impl StatusServer {
             );
         }
 
-        rf.write(wb).unwrap();
+        // Write batch to raft engine only when it's not empty. Or it will cause the wal
+        // iteration interrupted.
+        if !wb.is_empty() {
+            rf.write(wb).unwrap();
+        }
+
         Ok(make_response(
             StatusCode::OK,
-            format!("{} region(s) clear success", target_regions_len),
+            format!("{} region(s) clear success\n", target_regions_len),
         ))
     }
 
@@ -906,14 +960,22 @@ impl StatusServer {
                 Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
             };
             let region_to_peers = rf.get_region_peer_map();
-            let &peer_id = region_to_peers.get(&region_id).unwrap();
-            let cs = load_raft_engine_meta(&rf, peer_id);
-            if cs.is_none() {
-                return Ok(not_found_resp(
-                    format!("region {} peer {} not exists", region_id, peer_id).as_str(),
-                ));
+            match region_to_peers.get(&region_id) {
+                Some(&peer_id) => {
+                    let cs = load_raft_engine_meta(&rf, peer_id);
+                    if cs.is_none() {
+                        return Ok(not_found_resp(
+                            format!("region {} peer {} not exists", region_id, peer_id).as_str(),
+                        ));
+                    }
+                    vec![region_id]
+                }
+                None => {
+                    return Ok(not_found_resp(
+                        format!("region {} not exists", region_id).as_str(),
+                    ));
+                }
             }
-            vec![region_id]
         } else if let Some(keyspace_id) = keyspace_id {
             let keyspace_id = match u32::from_str(keyspace_id) {
                 Ok(keyspace_id) => keyspace_id,
@@ -981,6 +1043,15 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body"));
         }
         let backup_config = backup_config.unwrap();
+
+        // Check if lightweight backup enabled.
+        if backup_config.lightweight && !engine.is_lightweight_backup_enabled() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "lightweight backup not enabled",
+            ));
+        }
+
         let cluster_id = backup_config.cluster_id;
         let mut store_ident = StoreIdent::default();
         let data = engine
@@ -997,6 +1068,7 @@ impl StatusServer {
                 "cluster id mismatch",
             ));
         }
+
         let s3fs = kvengine::dfs::S3Fs::new(
             dfs_conf.prefix,
             dfs_conf.s3_endpoint,
@@ -1522,7 +1594,11 @@ impl StatusServer {
                                 }
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
-                                Self::dump_rfengine_stats(req, rfengine).await
+                                if path.starts_with("/rfengine/wal_chunk") {
+                                    Self::rfengine_wal_chunk(req, rfengine).await
+                                } else {
+                                    Self::dump_rfengine_stats(req, rfengine).await
+                                }
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 Self::backup_rfengine(

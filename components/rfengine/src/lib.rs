@@ -14,6 +14,7 @@ extern crate serde_derive;
 mod config;
 pub use config::Config as RfEngineConfig;
 
+pub mod dfs_worker;
 pub mod engine;
 pub mod iterator;
 pub mod load;
@@ -23,12 +24,12 @@ mod metrics;
 pub mod traits;
 pub mod utils;
 pub mod worker;
-pub use worker::wal_file_key;
 mod write_batch;
 pub mod writer;
 
 use std::num::ParseIntError;
 
+pub use dfs_worker::*;
 pub use engine::*;
 use iterator::*;
 use metrics::*;
@@ -51,8 +52,15 @@ pub enum Error {
     ParseError,
     #[error("Open error: {0}")]
     Open(String),
-    #[error("Corruption: {0}")]
-    Corruption(String),
+    #[error("Corruption: {msg}, epoch_id {epoch_id}, offset {offset}")]
+    Corruption {
+        msg: String,
+        epoch_id: u32,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    #[error("Other error: {0}")]
+    Other(String),
 }
 
 impl From<std::io::Error> for Error {
@@ -67,5 +75,11 @@ impl From<std::io::Error> for Error {
 impl From<ParseIntError> for Error {
     fn from(_: ParseIntError) -> Self {
         Error::ParseError
+    }
+}
+
+impl From<String> for Error {
+    fn from(msg: String) -> Self {
+        Error::Other(msg)
     }
 }

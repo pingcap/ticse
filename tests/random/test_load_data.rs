@@ -14,17 +14,17 @@ use pd_client::PdClient;
 use rand::{rngs::ThreadRng, Rng};
 use security::SecurityConfig;
 use test_cloud_server::{
-    client::RequestOptions,
     keyspace::{make_key, ClusterKeyspaceClient, KeyspaceManager},
     load_data::{build, cleanup, init_task, put_chunks},
 };
 use tikv_util::{info, time::Instant};
 use tokio::runtime::Runtime;
 
-use crate::{i_to_key, i_to_val, LOAD_DATA_COUNTER, TABLE_COUNTER};
+use crate::{generate_random_string, i_to_key, LOAD_DATA_COUNTER, TABLE_COUNTER};
 
 const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
+const LOAD_DATA_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) fn spawn_load_data(
     pd_client: Arc<dyn PdClient>,
@@ -66,7 +66,7 @@ pub(crate) fn spawn_load_data(
                 .new_table(false);
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-            do_load_data(
+            let success = do_load_data(
                 keyspace_id,
                 table_id,
                 pd_client.clone(),
@@ -78,6 +78,10 @@ pub(crate) fn spawn_load_data(
                 master_key.clone(),
                 load_data_config.clone(),
             );
+            if !success {
+                // table is removed by restore.
+                continue;
+            }
 
             LOAD_DATA_COUNTER.fetch_add(1, Ordering::Relaxed);
             let elapsed = last_time.saturating_elapsed();
@@ -99,11 +103,39 @@ fn do_load_data(
     rng: &mut ThreadRng,
     master_key: MasterKey,
     config: LoadDataConfig,
-) {
+) -> bool /* success */ {
     let temp_dir = tempfile::Builder::new()
-        .prefix("load_data")
+        .prefix("load_data_")
         .tempdir()
         .unwrap();
+
+    // Should lock from acquire `start_ts` to ingest ref store, to block backup.
+    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1036.
+    let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
+    let guard = runtime.block_on(lock.shared_lock());
+
+    // Load data would be conflict with major compaction, as major compaction will
+    // rewrite SST files and cause the deduplicate process of load data doesn't
+    // work. Currently we block major compaction by lock to work around this
+    // problem.
+    // Also note that in production environment the retry of ingest will fail (and
+    // will never succeed) due to the conflict.
+    // See `ShardMeta::check_overlap_for_load_data`.
+    let extra_guard = lock.extra_lock();
+
+    if keyspace_manager
+        .get_keyspace_meta(keyspace_id)
+        .unwrap()
+        .get_table(table_id)
+        .is_none()
+    {
+        // Should be caused by keyspace restore.
+        info!(
+            "do_load_data: skip load data, keyspace {} table {} not exists (removed by restore)",
+            keyspace_id, table_id
+        );
+        return false;
+    }
 
     // Init task.
     let start_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
@@ -112,27 +144,29 @@ fn do_load_data(
         dir: temp_dir.path().to_path_buf(),
         dfs,
         pd: pd_client.clone(),
-        runtime,
+        runtime: runtime.clone(),
         max_in_mem_size: MAX_IN_MEM_SIZE,
         master_key,
     };
-    let scheduler = init_task(config, load_data_ctx, start_ts, commit_ts);
+    let (scheduler, worker_handle) = init_task(config, load_data_ctx, start_ts, commit_ts);
     info!(
         "load_data.init_task: keyspace {}, table {}, start_ts {}, commit_ts {}",
         keyspace_id, table_id, start_ts, commit_ts
     );
 
     // Put chunks.
-    let data_count = rng.gen_range(1..=20) * 1000_usize;
+    let data_count = rng.gen_range(1..=10) * 1000_usize; // generate at most about 2.5MB (10000 x 256) data, 160 (2.5MB / 16KB) SST files.
     let data_batch_size = rng.gen_range(1..=10) * 10_usize;
+    let writer_count = rng.gen_range(1..=5);
     let generate_key = move |i: usize| -> Vec<u8> { make_key(keyspace_id, table_id, &i_to_key(i)) };
-    let (chunk_ids, ref_store) = put_chunks(
+    let ref_store = put_chunks(
         &scheduler,
+        writer_count,
         data_count,
         data_batch_size,
         generate_key,
-        i_to_val,
-        Duration::from_secs(20),
+        generate_random_string(format!("ingest-{}-", commit_ts)),
+        LOAD_DATA_TIMEOUT,
         |_| 0,
     );
     info!(
@@ -140,43 +174,42 @@ fn do_load_data(
         keyspace_id, table_id, data_count
     );
 
-    {
-        let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
-        let _guard = lock.shared_lock();
+    // Build.
+    build(&scheduler, COMPRESSION_TYPE, LOAD_DATA_TIMEOUT).unwrap();
+    info!(
+        "load_data: build finished, keyspace {}, table {}",
+        keyspace_id, table_id
+    );
 
-        // Build.
-        build(
-            &scheduler,
-            chunk_ids,
-            COMPRESSION_TYPE,
-            Duration::from_secs(20),
-        );
-        info!(
-            "load_data: build finished, keyspace {}, table {}",
-            keyspace_id, table_id
-        );
+    drop(extra_guard);
 
-        // Verify the data consistency.
-        let verified_count = client
-            .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
-            .expect("verify data of load_data failed");
-        assert_eq!(verified_count, data_count);
-        info!(
-            "load_data: verified ok, keyspace {}, table {}, verified_count {}",
-            keyspace_id, table_id, verified_count
-        );
+    // Verify the data consistency, to find problems earlier.
+    // Must be in lock context to block restore.
+    // TODO: remove when it's stable.
+    let start_key = make_key(keyspace_id, table_id, &[]);
+    let end_key = make_key(keyspace_id, table_id + 1, &[]);
+    let verified_count = runtime
+        .block_on(client.verify_data_by_scan(&ref_store, Some((&start_key, &end_key))))
+        .expect("verify data of load_data failed");
+    assert_eq!(verified_count, data_count);
+    info!(
+        "load_data: verified ok, keyspace {}, table {}, verified_count {}",
+        keyspace_id, table_id, verified_count
+    );
 
-        keyspace_manager.ref_stores().ingest(keyspace_id, ref_store);
-        keyspace_manager
-            .get_keyspace_meta(keyspace_id)
-            .unwrap()
-            .get_table(table_id)
-            .unwrap()
-            .set_available(true);
-    }
+    keyspace_manager.ref_stores().ingest(keyspace_id, ref_store);
+    keyspace_manager
+        .get_keyspace_meta(keyspace_id)
+        .unwrap()
+        .get_table(table_id)
+        .unwrap()
+        .set_available(true);
+
+    drop(guard);
 
     // Cleanup.
-    cleanup(&scheduler);
+    cleanup(&scheduler, worker_handle);
+    true
 }
 
 pub(crate) fn check_load_data() {

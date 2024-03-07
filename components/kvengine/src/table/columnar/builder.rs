@@ -15,7 +15,6 @@ use crate::{
         sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
         InnerKey,
     },
-    Iterator,
 };
 
 pub(crate) const PACK_ENTRIES: usize = 8192;
@@ -62,7 +61,7 @@ impl ColumnarTableBuilder {
         }
     }
 
-    pub fn build_from_mem_table(&mut self, mem_table: &memtable::SkipList) {
+    pub fn build_from_mem_table(&mut self, mem_table: &memtable::skl_ext::SkipListExt) {
         let mut it = mem_table.new_iterator(false);
         it.rewind();
         while it.valid() {
@@ -152,7 +151,7 @@ impl ColumnarTableBuilder {
         self.current_builder = TableDataBuilder::new(schema);
     }
 
-    pub fn is_emtpy(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.current_builder.schema.table_id == 0 && self.builders.is_empty()
     }
 

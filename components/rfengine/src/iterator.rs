@@ -7,6 +7,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes, BytesMut};
+use tikv_util::error;
 
 use crate::{
     worker::wal_file_name,
@@ -20,6 +21,7 @@ pub(crate) struct WalIterator {
     epoch_id: u32,
     buf: BytesMut,
     pub(crate) offset: u64,
+    in_mem_reader: Option<Box<dyn Read>>,
 }
 
 const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
@@ -31,7 +33,22 @@ impl WalIterator {
             epoch_id,
             buf: BytesMut::new(),
             offset: 0,
+            in_mem_reader: None,
         }
+    }
+
+    pub(crate) fn new_from_chunks(file_data: Bytes, epoch_id: u32) -> Self {
+        Self {
+            dir: PathBuf::new(),
+            epoch_id,
+            buf: BytesMut::new(),
+            offset: 0,
+            in_mem_reader: Some(Box::new(file_data.reader())),
+        }
+    }
+
+    fn in_mem_iterator(&self) -> bool {
+        self.in_mem_reader.is_some()
     }
 
     pub(crate) fn iterate_peer_batch(data: Bytes, mut f: impl FnMut(PeerBatch)) {
@@ -45,11 +62,15 @@ impl WalIterator {
 
     pub(crate) fn iterate_batch<F>(&mut self, mut f: F) -> Result<()>
     where
-        F: FnMut(Bytes),
+        F: FnMut(Bytes, u64),
     {
-        let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
-        let fd = fs::File::open(filename)?;
-        let mut buf_reader = BufReader::new(fd);
+        let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_iterator() {
+            self.in_mem_reader.take().unwrap()
+        } else {
+            let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
+            let fd = fs::File::open(filename)?;
+            Box::new(BufReader::new(fd))
+        };
         let header = match self.check_wal_header(&mut buf_reader) {
             Ok(header) => header,
             Err(Error::Eof) => {
@@ -69,7 +90,7 @@ impl WalIterator {
                     if data.is_empty() {
                         return Ok(());
                     }
-                    f(data);
+                    f(data, self.offset);
                 }
             }
         }
@@ -77,7 +98,7 @@ impl WalIterator {
 
     pub(crate) fn check_wal_header(
         &mut self,
-        reader: &mut BufReader<fs::File>,
+        reader: &mut Box<dyn std::io::Read>,
     ) -> Result<WalHeader> {
         let mut buf = [0u8; WalHeader::len()];
         reader.read_exact(&mut buf)?;
@@ -104,12 +125,12 @@ impl WalIterator {
 
     pub(crate) fn read_batch(
         &mut self,
-        reader: &mut BufReader<fs::File>,
+        reader: &mut Box<dyn std::io::Read>,
         header: &WalHeader,
     ) -> Result<Bytes> {
-        let mut header_buf = [0u8; BATCH_HEADER_SIZE];
-        reader.read_exact(header_buf.as_mut_slice())?;
-        let mut header_buf = header_buf.as_slice();
+        let mut header_array = [0u8; BATCH_HEADER_SIZE];
+        reader.read_exact(header_array.as_mut_slice())?;
+        let mut header_buf = header_array.as_slice();
         let epoch_id = header_buf.get_u32_le();
         let checksum = header_buf.get_u32_le();
         let length = header_buf.get_u32_le() as usize;
@@ -117,18 +138,51 @@ impl WalIterator {
             return Err(Error::Eof);
         }
         if epoch_id != self.epoch_id {
-            return Err(Error::Corruption("epoch mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: format!(
+                    "epoch mismatch: header.epoch_id {} != self.epoch_id {}",
+                    epoch_id, self.epoch_id
+                ),
+                epoch_id,
+                offset: self.offset,
+                data: header_array.to_vec(),
+            });
         }
         if length > MAX_BATCH_SIZE {
-            return Err(Error::Corruption("length mismatch".to_owned()));
+            return Err(Error::Corruption {
+                msg: format!("length mismatch: length {}", length),
+                epoch_id,
+                offset: self.offset,
+                data: header_array.to_vec(),
+            });
         }
         let aligned_length = DmaBuffer::aligned_len(BATCH_HEADER_SIZE + length);
         let remained_length = aligned_length - BATCH_HEADER_SIZE;
         self.buf.resize(remained_length, 0);
         reader.read_exact(&mut self.buf[..])?;
         let batch = &self.buf[..length];
-        if checksum != crc32c::crc32c(batch) {
-            return Err(Error::Corruption("checksum mismatch".to_owned()));
+        let actual_checksum = crc32c::crc32c(batch);
+        if checksum != actual_checksum {
+            error!("read_batch:checksum mismatch";
+                "epoch_id" => epoch_id,
+                "checksum" => checksum,
+                "actual_checksum" => actual_checksum,
+                "length" => length,
+                "aligned_length" => aligned_length,
+                "remained_length" => remained_length,
+                "self.offset" => self.offset,
+                "header" => log_wrappers::hex_encode_upper(header_array),
+                "batch" => log_wrappers::hex_encode_upper(batch),
+            );
+            return Err(Error::Corruption {
+                msg: format!(
+                    "checksum mismatch: header.checksum {:x}, batch.checksum {:x}",
+                    checksum, actual_checksum
+                ),
+                epoch_id,
+                offset: self.offset,
+                data: batch.to_vec(),
+            });
         }
         self.offset += aligned_length as u64;
         match header.version {

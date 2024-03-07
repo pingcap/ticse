@@ -161,6 +161,24 @@ impl SsTable {
         }
         table::Value::new()
     }
+
+    pub(crate) fn clone_smallest(&self) -> Bytes {
+        self.smallest_buf.clone()
+    }
+
+    pub(crate) fn clone_biggest(&self) -> Bytes {
+        self.biggest_buf.clone()
+    }
+}
+
+impl TableExt for SsTable {
+    fn smallest(&self) -> InnerKey<'_> {
+        self.core.smallest()
+    }
+
+    fn biggest(&self) -> InnerKey<'_> {
+        self.core.biggest()
+    }
 }
 
 pub struct SsTableCore {
@@ -168,6 +186,7 @@ pub struct SsTableCore {
     cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     filter: TtlCache<BinaryFuse8>,
     start_off: u64,
+    end_off: u64,
     footer: Footer,
     smallest_buf: Bytes,
     biggest_buf: Bytes,
@@ -181,6 +200,7 @@ pub struct SsTableCore {
     old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
+    pub l0_version: u64,
 }
 
 impl SsTableCore {
@@ -198,7 +218,7 @@ impl SsTableCore {
         }
         let footer_data = file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?;
         footer.unmarshal(footer_data.chunk());
-        if footer.magic != MAGIC_NUMBER {
+        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
         let props_data = file.read(
@@ -206,7 +226,7 @@ impl SsTableCore {
             footer.properties_len(size as usize),
         )?;
         let mut prop_slice = props_data.chunk();
-        validate_checksum(prop_slice, footer.checksum_type)?;
+        validate_checksum_with_fix(prop_slice, footer.checksum_type, file.clone())?;
         prop_slice = &prop_slice[4..];
         let mut smallest_buf = Bytes::new();
         let mut biggest_buf = Bytes::new();
@@ -217,6 +237,7 @@ impl SsTableCore {
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut encryption_ver = 0;
+        let mut l0_version = 0;
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
@@ -238,6 +259,8 @@ impl SsTableCore {
                 in_use_total_blob_size = LittleEndian::read_u64(val);
             } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
                 encryption_ver = LittleEndian::read_u32(val);
+            } else if key == PROP_KEY_L0_VERSION.as_bytes() {
+                l0_version = LittleEndian::read_u64(val);
             }
         }
         let core = Self {
@@ -245,6 +268,7 @@ impl SsTableCore {
             cache,
             filter: TtlCache::default(),
             start_off,
+            end_off,
             footer,
             smallest_buf,
             biggest_buf,
@@ -258,6 +282,7 @@ impl SsTableCore {
             old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
+            l0_version,
         };
         Ok(core)
     }
@@ -267,7 +292,8 @@ impl SsTableCore {
             .file
             .read(self.start_off + offset as u64, length)
             .unwrap();
-        Index::new(idx_data, self.footer.checksum_type)
+        self.validate_checksum_with_fix(idx_data.chunk(), self.footer.checksum_type)?;
+        Index::new(idx_data)
     }
 
     pub fn load_index(&self) -> Arc<Index> {
@@ -361,7 +387,7 @@ impl SsTableCore {
                 );
                 raw_block = Bytes::from(block)
             }
-            validate_checksum(raw_block.chunk(), self.footer.checksum_type)?;
+            self.validate_checksum_with_fix(raw_block.chunk(), self.footer.checksum_type)?;
             return Ok(raw_block.slice(4..));
         }
         buf.resize(length, 0);
@@ -379,7 +405,7 @@ impl SsTableCore {
         } else {
             self.file.read_at(buf, addr.curr_off as u64)?;
         }
-        validate_checksum(buf, self.footer.checksum_type)?;
+        self.validate_checksum_with_fix(buf, self.footer.checksum_type)?;
         let content = &buf[4..];
         match compression_type {
             LZ4_COMPRESSION => {
@@ -432,7 +458,7 @@ impl SsTableCore {
         let mut data = self
             .file
             .read(self.filter_offset() as u64, self.filter_size() as usize)?;
-        validate_checksum(data.chunk(), self.footer.checksum_type)?;
+        self.validate_checksum_with_fix(data.chunk(), self.footer.checksum_type)?;
         data.get_u32_le();
         assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
         let len = data.get_u32_le();
@@ -448,8 +474,11 @@ impl SsTableCore {
         self.file.id()
     }
 
+    /// The size on disk in bytes.
+    /// Should be equal to `self.file.size()` for L1+, and less than or equal to
+    /// for L0.
     pub fn size(&self) -> u64 {
-        self.file.size()
+        self.end_off - self.start_off
     }
 
     /// Get estimated size in [start, end) by number of blocks.
@@ -553,6 +582,11 @@ impl SsTableCore {
     pub fn encryption_ver(&self) -> u32 {
         self.encryption_ver
     }
+
+    #[inline]
+    fn validate_checksum_with_fix(&self, data: &[u8], checksum_type: u8) -> Result<()> {
+        validate_checksum_with_fix(data, checksum_type, self.file.clone())
+    }
 }
 
 #[derive(Clone)]
@@ -564,8 +598,7 @@ pub struct Index {
 }
 
 impl Index {
-    fn new(mut data: Bytes, checksum_type: u8) -> Result<Self> {
-        validate_checksum(data.chunk(), checksum_type)?;
+    fn new(mut data: Bytes) -> Result<Self> {
         let _checksum = data.get_u32_le();
         assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
         let num_blocks = data.get_u32_le() as usize;
@@ -647,7 +680,7 @@ impl Index {
         (&self.block_key_offs[i * 4..]).get_u32_le() as usize
     }
 
-    fn block_key(&self, i: usize) -> Bytes {
+    pub(crate) fn block_key(&self, i: usize) -> Bytes {
         let diff_key = self.block_diff_key(i);
         let mut buf = BytesMut::new();
         buf.extend_from_slice(self.common_prefix.chunk());
@@ -689,6 +722,25 @@ fn validate_checksum(data: &[u8], checksum_type: u8) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[inline]
+fn validate_checksum_with_fix(data: &[u8], checksum_type: u8, file: Arc<dyn File>) -> Result<()> {
+    match validate_checksum(data, checksum_type) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some(file_path) = file.path() {
+                warn!(
+                    "file {} path {:?} failed to validate checksum, try to remove it from local disk",
+                    file.id(),
+                    file.path(),
+                );
+                // Just remove the sst file in local and download from dfs during next restart.
+                std::fs::remove_file(file_path)?;
+            }
+            Err(err)
+        }
+    }
 }
 
 const FILE_SUFFIX: &str = ".sst";

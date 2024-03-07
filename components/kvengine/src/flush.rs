@@ -2,13 +2,18 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    iter::Iterator as StdIterator,
+    mem,
     ops::Deref,
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
+use kvenginepb::{L0Create, TxnFileRefs};
+use pb::TableCreate;
+use protobuf::Message;
 use slog_global::info;
 use tikv_util::{
     mpsc,
@@ -20,16 +25,16 @@ use crate::{
     table::{
         columnar::builder::ColumnarTableBuilder,
         memtable,
-        memtable::{CfTable, SkipList},
+        memtable::{CfTable},
         sstable,
-        sstable::{L0Builder, L0Table, SsTable},
-        InnerKey, Iterator,
+        sstable::{Builder, L0Table, SsTable, NO_COMPRESSION},
+        InnerKey,
     },
     util::try_parse_txn_keyspace_id,
     *,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Persisted {
     L0 { table: pb::L0Create },
     Columnar { table: Option<pb::TableCreate> },
@@ -95,6 +100,7 @@ pub(crate) struct InitialFlush {
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) base_version: u64,
     pub(crate) data_sequence: u64,
+    pub(crate) props: Option<kvenginepb::Properties>,
     pub(crate) double_over_bound_l0s: Vec<L0Table>,
     pub(crate) double_over_bound_tbls: Vec<SsTable>,
 }
@@ -137,33 +143,48 @@ impl Engine {
         flush.set_version(flush_version);
         flush.set_max_ts(max_ts);
         if let Some(props) = m.get_properties() {
-            flush.set_properties(props);
+            let mut filtered_props = kvenginepb::Properties::default();
+            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
+            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
+                if is_property_need_flush(&key) {
+                    if key == TXN_FILE_REF {
+                        val = clear_finished_txn_files(val);
+                    }
+                    filtered_props.mut_keys().push(key);
+                    filtered_props.mut_values().push(val);
+                }
+            }
+            flush.set_properties(filtered_props);
         }
-        let l0_builder = self.build_l0_table(
-            m,
-            task.inner_start(),
-            task.inner_end(),
-            task.encryption_key.clone(),
-        );
-        if l0_builder.is_empty() {
+        let results = self.build_l0_tables(m, &task);
+        if results.is_empty() {
             return Ok(cs);
         }
-        let skl = m.get_cf(0);
-        let columnar_builder =
-            self.build_l0_columnar(&task.range.outer_start, l0_builder.get_fid() + 1, skl);
-        let (tx, rx) = tikv_util::mpsc::bounded(2);
-        self.persist_tables(l0_builder, columnar_builder, tx, task.id_ver);
+
+        let num_l0s = results.len();
+        let (tx, rx) = mpsc::bounded(num_l0s);
+        for (l0_create, data) in results {
+            self.persist_table(Persisted::L0{table: l0_create}, data, tx.clone(), task.id_ver);
+        }
+
+        // TODO: the columnar files need split?
+        if let Some((table_create, data)) = self.build_l0_columnar(m, &task) {
+            self.persist_table(Persisted::Columnar{table: Some(table_create)}, data, tx.clone(), task.id_ver);
+        }
+
         let mut errs = vec![];
-        for _ in 0..2 {
+        for _ in 0..num_l0s + 1 {
             match rx.recv().unwrap() {
-                Ok(Persisted::L0 { table: l0_create }) => {
-                    flush.set_l0_create(l0_create);
+                Ok(Persisted::L0{table: l0_create}) => {
+                    if self.opts.table_builder_options.flush_split_l0 {
+                        flush.mut_l0_creates().push(l0_create);
+                    } else {
+                        flush.set_l0_create(l0_create);
+                    }
                 }
-                Ok(Persisted::Columnar {
-                    table: table_create,
-                }) => {
-                    if let Some(table_create) = table_create {
-                        flush.set_columnar_create(table_create);
+                Ok(Persisted::Columnar{table}) => {
+                    if let Some(table) = table {
+                        flush.set_columnar_create(table);
                     }
                 }
                 Err(err) => {
@@ -171,6 +192,7 @@ impl Engine {
                 }
             }
         }
+
         assert!(errs.is_empty());
         Ok(cs)
     }
@@ -214,6 +236,9 @@ impl Engine {
         initial_flush.set_base_version(flush.base_version);
         initial_flush.set_data_sequence(flush.data_sequence);
         initial_flush.set_max_ts(max_ts);
+        if let Some(props) = flush.props.as_ref() {
+            initial_flush.set_properties(props.clone());
+        }
         for tbl_create in flush.parent_snap.get_table_creates() {
             if task.overlap_table(
                 InnerKey::from_inner_buf(tbl_create.get_smallest()),
@@ -240,51 +265,32 @@ impl Engine {
                 initial_flush.mut_blob_creates().push(blob_create.clone());
             }
         }
-        for columnar in flush.parent_snap.get_columnar_creates() {
-            if task.overlap_table(
-                InnerKey::from_inner_buf(columnar.get_smallest()),
-                InnerKey::from_inner_buf(columnar.get_biggest()),
-            ) {
-                initial_flush.mut_columnar_creates().push(columnar.clone());
+        let (tx, rx) = mpsc::unbounded();
+        let mut send_cnt = 0;
+        for m in &flush.mem_tbls {
+            let results = self.build_l0_tables(m, &task);
+            for (l0_create, data) in results {
+                self.persist_table(Persisted::L0{table: l0_create}, data, tx.clone(), task.id_ver);
+                send_cnt += 1;
+            }
+
+            // TODO: the columnar files need split?
+            if let Some((table_create, data)) = self.build_l0_columnar(m, &task) {
+                send_cnt += 1;
+                self.persist_table(Persisted::Columnar{table: Some(table_create)}, data, tx.clone(), task.id_ver);
             }
         }
-        let mut builders = vec![];
-        for m in &flush.mem_tbls {
-            let l0_builder = self.build_l0_table(
-                m,
-                task.inner_start(),
-                task.inner_end(),
-                task.encryption_key.clone(),
-            );
-            let columnar_builder = self.build_l0_columnar(
-                &task.range.outer_start,
-                l0_builder.get_fid() + 1,
-                m.get_cf(0),
-            );
-            builders.push((l0_builder, columnar_builder));
-        }
-        let num_mem_tables = builders.len();
-        let msg_count = num_mem_tables * 2;
-        let (tx, rx) = tikv_util::mpsc::bounded(msg_count);
-        for (l0_builder, columnar_builder) in builders {
-            self.persist_tables(l0_builder, columnar_builder, tx.clone(), task.id_ver);
-        }
         let mut errs = vec![];
-        for _ in 0..msg_count {
+        for _ in 0..send_cnt {
             match rx.recv().unwrap() {
-                Ok(Persisted::L0 { table: l0_create }) => {
+                Ok(Persisted::L0{table: l0_create}) => {
                     initial_flush.mut_l0_creates().push(l0_create);
                 }
-                Ok(Persisted::Columnar {
-                    table: table_create,
-                }) => {
-                    if let Some(table_create) = table_create {
-                        initial_flush.mut_columnar_creates().push(table_create);
-                    }
+                Ok(Persisted::Columnar{table}) => {
+                    initial_flush.mut_columnar_creates().push(table.unwrap());
                 }
                 Err(err) => {
                     errs.push(err);
-                    break;
                 }
             }
         }
@@ -294,21 +300,71 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
-    pub(crate) fn build_l0_table(
-        &self,
-        m: &CfTable,
-        start: InnerKey<'_>,
-        end: InnerKey<'_>,
-        encryption_key: Option<EncryptionKey>,
-    ) -> L0Builder {
-        let sst_fid = self.id_allocator.alloc_id(2).unwrap().pop().unwrap() - 1;
+    pub(crate) fn build_l0_tables(&self, m: &CfTable, task: &FlushTask) -> Vec<(L0Create, Bytes)> {
+        let start = task.inner_start();
+        let end = task.inner_end();
+        let opts = &self.opts.table_builder_options;
+        let split_l0_size = opts.max_table_size as u64 * 3 / 2; // use fixed ratio for split l0 size.
+        let write_cf_size = m.get_cf(WRITE_CF).size() as u64;
+        let (fid_count, l0_builder_start_cf) =
+            if opts.flush_split_l0 && write_cf_size > split_l0_size {
+                ((write_cf_size / split_l0_size) + 2, LOCK_CF)
+            } else {
+                (1, WRITE_CF)
+            };
+        let mut l0s = vec![];
+        let mut fids = self
+            .id_allocator
+            .alloc_id(fid_count as usize)
+            .unwrap();
+        let l0_fid = fids.pop().unwrap();
+        if l0_builder_start_cf == LOCK_CF {
+            let mut write_cf_builder = Builder::new(
+                fids.pop().unwrap(),
+                opts.block_size,
+                NO_COMPRESSION,
+                0,
+                task.encryption_key.clone(),
+            );
+            write_cf_builder.set_l0_version(m.get_version());
+            let mut it = m.get_cf(WRITE_CF).new_iterator(false);
+            it.seek(start);
+            let mut last_key = vec![];
+            while it.valid() {
+                let key = it.key();
+                if key >= end {
+                    break;
+                }
+                let is_new_key = key.deref() != last_key.as_slice();
+                if is_new_key {
+                    last_key.truncate(0);
+                    last_key.extend_from_slice(key.deref());
+                }
+                if write_cf_builder.estimated_size() as u64 > split_l0_size && is_new_key {
+                    // We can not ensure the order of l0 files with the same version, so we must
+                    // ensure a single key's multiple versions are stored
+                    // in a single file.
+                    l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder));
+                    let next_fid = fids
+                        .pop()
+                        .unwrap_or_else(|| self.id_allocator.alloc_id(1).unwrap().pop().unwrap());
+                    write_cf_builder.reset(next_fid);
+                }
+                let v = it.value();
+                write_cf_builder.add(key, &v, None);
+                it.next_all_version();
+            }
+            if !write_cf_builder.is_empty() {
+                l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder));
+            }
+        }
         let mut l0_builder = sstable::L0Builder::new(
-            sst_fid,
+            l0_fid,
             self.opts.table_builder_options.block_size,
             m.get_version(),
-            encryption_key,
+            task.encryption_key.clone(),
         );
-        for cf in 0..NUM_CFS {
+        for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
                 continue;
@@ -337,68 +393,69 @@ impl Engine {
                 it.next_all_version();
             }
         }
-        l0_builder
+        if !l0_builder.is_empty() {
+            l0s.push(l0_builder.finish());
+        }
+        if l0s.len() > 1 {
+            let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
+            info!("{} flush split to {} files", tag, l0s.len());
+        }
+        l0s
+    }
+
+    fn finish_builder_for_l0(builder: &mut Builder) -> (L0Create, Bytes) {
+        let mut data_buf = Vec::with_capacity(builder.estimated_size());
+        let mut res = builder.finish(0, &mut data_buf);
+        let mut l0_create = L0Create::new();
+        l0_create.set_id(res.id);
+        l0_create.set_smallest(mem::take(&mut res.smallest));
+        l0_create.set_biggest(mem::take(&mut res.biggest));
+        (l0_create, data_buf.into())
     }
 
     pub(crate) fn build_l0_columnar(
-        &self,
-        outer_start_key: &[u8],
-        file_id: u64,
-        mem_tbl: &SkipList,
-    ) -> Option<ColumnarTableBuilder> {
-        let keyspace_id = try_parse_txn_keyspace_id(outer_start_key)?;
+        &self, m: &CfTable, task: &FlushTask
+    ) -> Option<(TableCreate, Bytes)> {
+        let keyspace_id = try_parse_txn_keyspace_id(&task.range.outer_start)?;
         let schema_loader = self.schema_loader.clone()?;
+        let mut file_ids = self
+            .id_allocator
+            .alloc_id(1)
+            .unwrap();
+        let file_id = file_ids.pop().unwrap();
         let mut builder = ColumnarTableBuilder::new(keyspace_id, file_id, schema_loader);
+        let mem_tbl = m.get_cf(0);
         builder.build_from_mem_table(mem_tbl);
-        if builder.is_emtpy() {
+        if builder.is_empty() {
             return None;
         }
-        Some(builder)
+
+        let mut columnar_create = pb::TableCreate::new();
+        columnar_create.set_id(builder.file_id);
+        columnar_create.set_level(COLUMNAR_BASE_LEVEL);
+        columnar_create.set_smallest(builder.smallest_key.clone());
+        columnar_create.set_biggest(builder.biggest_key.clone());
+        Some((columnar_create, builder.finish()))
     }
 
-    pub(crate) fn persist_tables(
+    pub(crate) fn persist_table(
         &self,
-        mut l0_builder: L0Builder,
-        mut columnar_builder: Option<ColumnarTableBuilder>,
+        create: Persisted,
+        data: Bytes,
         tx: tikv_util::mpsc::Sender<Result<Persisted>>,
         id_ver: IdVer,
     ) {
         let fs_clone = self.fs.clone();
-        let tx_clone = tx.clone();
-        let build_columnar = async move {
-            let columnar_create = if let Some(mut columnar_builder) = columnar_builder {
-                let res = fs_clone
-                    .create(
-                        columnar_builder.file_id,
-                        columnar_builder.finish(),
-                        dfs::Options::new(id_ver.id, id_ver.ver),
-                    )
-                    .await;
-                if let Err(e) = res {
-                    tx_clone.send(Err(e.into())).unwrap();
-                    return;
-                }
-                let mut columnar_create = pb::TableCreate::new();
-                columnar_create.set_id(columnar_builder.file_id);
-                columnar_create.set_level(COLUMNAR_BASE_LEVEL);
-                columnar_create.set_smallest(columnar_builder.smallest_key.clone());
-                columnar_create.set_biggest(columnar_builder.biggest_key.clone());
-                Some(columnar_create)
-            } else {
-                None
-            };
-            tx_clone
-                .send(Ok(Persisted::Columnar {
-                    table: columnar_create,
-                }))
-                .unwrap();
+        let create_clone = create.clone();
+        let fid = match create {
+            Persisted::L0 { table } => table.get_id(),
+            Persisted::Columnar { table } => table.unwrap().get_id(),
         };
-        let fs_clone = self.fs.clone();
-        let build_l0_sst = async move {
+        self.fs.get_runtime().spawn(async move {
             let res = fs_clone
                 .create(
-                    l0_builder.get_fid(),
-                    l0_builder.finish(),
+                    fid,
+                    data,
                     dfs::Options::new(id_ver.id, id_ver.ver),
                 )
                 .await;
@@ -406,16 +463,7 @@ impl Engine {
                 tx.send(Err(e.into())).unwrap();
                 return;
             }
-            let mut l0_create = pb::L0Create::new();
-            let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
-            l0_create.set_id(l0_builder.get_fid());
-            l0_create.set_smallest(smallest_key.to_vec());
-            l0_create.set_biggest(biggest_key.to_vec());
-            let res = Ok(Persisted::L0 { table: l0_create });
-            tx.send(res).unwrap();
-        };
-        self.fs.get_runtime().spawn(async move {
-            futures::join!(build_l0_sst, build_columnar);
+            tx.send(Ok(create_clone)).unwrap();
         });
     }
 }
@@ -640,6 +688,21 @@ pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> u64 {
         return initial_flush.base_version + initial_flush.data_sequence;
     }
     unreachable!("unexpected change set {:?}", cs);
+}
+
+pub(crate) fn clear_finished_txn_files(v: Vec<u8>) -> Vec<u8> {
+    let mut txn_file_refs = TxnFileRefs::new();
+    txn_file_refs.merge_from_bytes(&v).unwrap();
+    let mut new_txn_file_refs = TxnFileRefs::new();
+    for txn_file_refs in txn_file_refs.txn_file_refs.into_vec() {
+        if !txn_file_refs.lock_val_prefix.is_empty() {
+            new_txn_file_refs.txn_file_refs.push(txn_file_refs);
+        }
+    }
+    if new_txn_file_refs.get_txn_file_refs().is_empty() {
+        return vec![];
+    }
+    new_txn_file_refs.write_to_bytes().unwrap()
 }
 
 pub(crate) struct FlushResult {

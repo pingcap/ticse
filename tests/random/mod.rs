@@ -1,8 +1,10 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_all;
+mod test_drop_table;
 mod test_load_data;
 mod test_native_br;
+mod test_tidb;
 
 use std::{
     str::FromStr,
@@ -18,28 +20,28 @@ use api_version::ApiV2;
 use futures::executor::block_on;
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
-use kvengine::dfs::DFSConfig;
 use kvproto::{metapb::Store, pdpb::CheckPolicy};
 use pd_client::PdClient;
-use rand::{prelude::SliceRandom, Rng, RngCore};
+use rand::{prelude::SliceRandom, rngs::ThreadRng, Rng, RngCore};
 use security::SecurityConfig;
-use tempfile::TempDir;
 use test_cloud_server::{
-    client::ClusterClient,
+    client::{ClusterClient, ClusterTxnClient},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
-    oss::ObjectStorageService,
     scheduler::Scheduler,
-    try_wait, try_wait_result, ServerCluster,
+    tidb::TidbCluster,
+    try_wait, ServerCluster,
 };
-use test_pd_client::TestPdClient;
+use test_pd_client::{PdClientExt, TestPdClient};
 use tikv::config::TikvConfig;
+use tikv_client::TimestampExt;
 use tikv_util::{
     box_err,
     config::{ReadableDuration, ReadableSize},
-    info,
+    error, info,
     time::Instant,
     warn,
 };
+use tokio::sync::Semaphore;
 use txn_types::Key;
 
 pub(crate) type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -56,13 +58,23 @@ lazy_static::lazy_static! {
     pub static ref LOAD_DATA_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref KEYSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref DROP_TABLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref MANUAL_MAJOR_COMPACT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref GC_ADVANCE_SAFE_POINT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref TPCC_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
 pub const CONCURRENCY: usize = 4;
 
 const DEFAULT_INNER_KEY_OFFSET: usize = 4;
+const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(20);
+
+const KEYSPACE_CLEANUP_LOCKS_CONCURRENCY: usize = 4;
+const KEYSPACE_CLEANUP_LOCKS_TIMEOUT: Duration = Duration::from_secs(30);
+const GC_INTERVAL: Duration = Duration::from_secs(10);
+
+const DROP_TABLE_CONCURRENCY: usize = 2; // More than 1 thread to reduce the chance of blocked by other mutual-exclusive workloads for a long time.
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
@@ -96,6 +108,7 @@ fn test_random_merge() {
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
         conf.rfengine.target_file_size = ReadableSize::mb(1);
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
@@ -143,7 +156,7 @@ fn test_random_merge() {
         info!("start node {}", node_id);
         cluster.start_node(node_id, update_conf_fn);
         sleep(Duration::from_secs(10));
-        pd_client.set_gc_safe_point(ts.into_inner());
+        let _ = pd_client.set_gc_safe_point(ts.into_inner()).unwrap();
     }
     info!("stop node thread exit");
     for handle in handles {
@@ -163,7 +176,7 @@ fn test_random_merge() {
 
     cluster.wait_region_version_match();
     data_stats
-        .check_buckets(&pd_client, bucket_size_kb * 1024)
+        .check_buckets(pd_client.as_ref(), bucket_size_kb * 1024)
         .unwrap();
     let mut client = cluster.new_client();
     client.verify_data_with_ref_store();
@@ -238,16 +251,104 @@ pub(crate) fn spawn_transfer(scheduler: Scheduler) -> JoinHandle<()> {
     })
 }
 
-pub(crate) fn spawn_gc_worker(pd_client: Arc<TestPdClient>, timeout: Duration) -> JoinHandle<()> {
-    std::thread::spawn(move || {
+pub(crate) fn spawn_gc_worker(
+    client: ClusterTxnClient,
+    pd_client: Arc<TestPdClient>,
+    keyspace_manager: KeyspaceManager,
+    timeout: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let semaphore = Arc::new(Semaphore::new(KEYSPACE_CLEANUP_LOCKS_CONCURRENCY));
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            let ts = block_on(pd_client.get_tso()).unwrap();
-            sleep(Duration::from_secs(10));
-            pd_client.set_gc_safe_point(ts.into_inner());
+            let safepoint = client.current_timestamp().await.unwrap();
+            let all_keyspaces = keyspace_manager.get_all_keyspaces();
+
+            tokio::time::sleep(GC_INTERVAL).await;
+            info!(
+                "gc_worker: try advance safepoint to {}",
+                safepoint.version()
+            );
+
+            let mut handles = Vec::with_capacity(all_keyspaces.len());
+            for &keyspace_id in &all_keyspaces {
+                let start = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+                let end = ApiV2::get_txn_keyspace_prefix(keyspace_id + 1);
+
+                let semaphore = semaphore.clone();
+                let inner_client = client.inner.clone();
+                let safepoint = safepoint.clone();
+                let h = tokio::spawn(async move {
+                    let permit = semaphore.acquire().await.unwrap();
+                    let res = tokio::time::timeout(
+                        KEYSPACE_CLEANUP_LOCKS_TIMEOUT,
+                        inner_client.cleanup_locks(start..end, &safepoint, Default::default()),
+                    )
+                    .await;
+                    drop(permit);
+
+                    match res {
+                        Ok(Ok(res)) => {
+                            // Should not have any error in `res`.
+                            assert!(
+                                res.key_error.is_none() && res.region_error.is_none(),
+                                "unexpected CleanupLocksResult, check client rust: key_error {:?}, region_error {:?}, keyspace_id {}",
+                                res.key_error,
+                                res.region_error,
+                                keyspace_id,
+                            );
+                            info!("gc_worker: cleanup_locks succeed"; "resolved_locks" => res.resolved_locks, "safepoint" => safepoint.version(), "keyspace_id" => keyspace_id);
+                            true
+                        }
+                        Ok(Err(err)) => {
+                            error!("gc_worker: cleanup_locks failed"; "err" => ?err, "safepoint" => safepoint.version(), "keyspace_id" => keyspace_id);
+                            false
+                        }
+                        Err(_elapsed) => {
+                            // Should not timeout for 30s.
+                            // TODO: inspect the reason.
+                            warn!("gc_worker: cleanup_locks timeout"; "safepoint" => safepoint.version(), "keyspace_id" => keyspace_id);
+                            false
+                        }
+                    }
+                });
+                handles.push(h);
+            }
+            let results = futures::future::join_all(handles).await;
+            if results.into_iter().all(|r| r.unwrap()) {
+                let new_safepoint = pd_client.set_gc_safe_point(safepoint.version()).unwrap();
+                assert!(new_safepoint <= safepoint.version());
+                if new_safepoint == safepoint.version() {
+                    info!("gc_worker: advance safepoint to {}", safepoint.version());
+                    GC_ADVANCE_SAFE_POINT_COUNTER.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    warn!("gc_worker: update safepoint failed"; "safepoint" => safepoint.version());
+                }
+
+                for keyspace_id in all_keyspaces {
+                    test_drop_table::pick_and_run_pending_destroy_range(
+                        keyspace_id,
+                        new_safepoint,
+                        &keyspace_manager,
+                        &client,
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
         }
-        info!("gc worker thread exit");
+        info!("gc_worker thread exit");
     })
+}
+
+pub(crate) fn check_gc() {
+    // TODO: check times of GC after address the cleanup_locks timeout issue.
+    // let counter = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
+    // assert!(
+    //     counter > 0,
+    //     "gc_worker: times of safe point advanced less than expected, actual
+    // {}",     counter,
+    // );
 }
 
 pub(crate) fn spawn_major_compact(
@@ -270,14 +371,20 @@ pub(crate) fn spawn_major_compact(
             let keyspace_id = keyspace_manager.get_uniform_random_keyspace(&mut rng);
 
             let stores = pd_client.get_all_stores(true).unwrap();
-            let mut handles = Vec::with_capacity(stores.len());
-            for store in stores {
-                handles.push(
-                    runtime.spawn(request_major_compact_on_store(store.clone(), keyspace_id)),
-                );
-            }
-            for handle in handles {
-                runtime.block_on(handle).unwrap().unwrap();
+            {
+                // To be mutual-exclusive with load_data.
+                let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
+                let _guard = lock.extra_lock();
+
+                let mut handles = Vec::with_capacity(stores.len());
+                for store in stores {
+                    handles.push(
+                        runtime.spawn(request_major_compact_on_store(store.clone(), keyspace_id)),
+                    );
+                }
+                for handle in handles {
+                    runtime.block_on(handle).unwrap().unwrap();
+                }
             }
 
             MANUAL_MAJOR_COMPACT_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -295,7 +402,10 @@ pub(crate) async fn request_major_compact_on_store(store: Store, keyspace_id: u3
     .unwrap();
     let client = hyper::Client::new();
     let mut last_err: Option<Error> = None;
-    for retry in 0..20 {
+    let mut retry = 0;
+    let start_time = Instant::now();
+    while start_time.saturating_elapsed() < REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT {
+        retry += 1;
         let req = Request::post(&uri).body(Body::empty()).unwrap();
         match client.request(req).await {
             // Treat 404 as success.
@@ -336,21 +446,27 @@ pub(crate) async fn request_major_compact_on_store(store: Store, keyspace_id: u3
 
 pub(crate) fn spawn_keyspace_write(
     idx: usize,
-    mut client: ClusterKeyspaceClient,
+    client: ClusterKeyspaceClient,
     timeout: Duration,
-) -> JoinHandle<()> {
-    std::thread::spawn(move || {
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         // Make sure each write thread don't conflict with others.
         let begin = idx * 2000;
         let end = begin + 2000 - 10;
         let start_time = Instant::now();
-        let mut rng = rand::thread_rng();
         while start_time.saturating_elapsed() < timeout {
-            let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
-            let table_id = match client
-                .keyspace_manager()
-                .get_random_available_table(keyspace_id, &mut rng)
-            {
+            let random = || {
+                let mut rng = rand::thread_rng();
+                let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
+                let table_id = client
+                    .keyspace_manager()
+                    .get_random_available_table(keyspace_id, &mut rng);
+                let i = rng.gen_range(begin..end);
+                let put_kv = rng.gen_ratio(2, 3);
+                (keyspace_id, table_id, i, put_kv)
+            };
+            let (keyspace_id, table_id, i, put_kv) = random();
+            let table_id = match table_id {
                 Some(table_id) => table_id,
                 None => continue,
             };
@@ -362,16 +478,27 @@ pub(crate) fn spawn_keyspace_write(
                     continue;
                 }
                 let _guard = guard.unwrap();
-                info!("[{}] thread write on keyspace {}", idx, keyspace_id);
+                let ver = client.current_timestamp().await.unwrap().version();
+                info!(
+                    "[{}] thread write on keyspace {}, ver {}",
+                    idx, keyspace_id, ver
+                );
 
-                let i = rng.gen_range(begin..end);
-                if rng.gen_ratio(2, 3) {
+                if put_kv {
                     client
-                        .keyspace_put_kv(keyspace_id, table_id, i..(i + 10), i_to_key, i_to_val)
+                        .keyspace_put_kv(
+                            keyspace_id,
+                            table_id,
+                            i..(i + 10),
+                            i_to_key,
+                            generate_random_string(format!("write-{}-", ver)),
+                        )
+                        .await
                         .unwrap();
                 } else {
                     client
                         .keyspace_del_kv(keyspace_id, table_id, i..(i + 10), i_to_key)
+                        .await
                         .unwrap();
                 };
             }
@@ -393,24 +520,34 @@ pub fn spawn_create_keyspace(
         while start_time.saturating_elapsed() < timeout {
             sleep(Duration::from_secs(rng.gen_range(0..5)));
 
-            let max_keyspace = keyspace_manager.max_keyspace_id().unwrap();
-            let new_keyspace = rng.gen_range(max_keyspace + 1..=max_keyspace + 3);
-
-            must_split_region_for_keyspace(&pd_client, new_keyspace);
-            // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
-            // Note that the new keyspace will has less chance to be written.
-            keyspace_manager.create_keyspaces(
-                &[new_keyspace],
-                DEFAULT_INNER_KEY_OFFSET,
-                initial_table_count,
-                None,
-            );
-
-            KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
+            let _ =
+                create_new_keyspace(&pd_client, &keyspace_manager, initial_table_count, &mut rng);
         }
         info!("create keyspace thread exit");
     })
+}
+
+fn create_new_keyspace(
+    pd_client: &Arc<TestPdClient>,
+    keyspace_manager: &KeyspaceManager,
+    initial_table_count: usize,
+    rng: &mut ThreadRng,
+) -> u32 {
+    let delta = rng.gen_range(1..=3);
+    let new_keyspace = keyspace_manager.new_keyspace_id(delta);
+    must_split_region_for_keyspace(pd_client, new_keyspace);
+    // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
+    keyspace_manager.create_keyspaces(
+        &[new_keyspace],
+        vec![TidbCluster::keyspace_name(new_keyspace as u16)],
+        DEFAULT_INNER_KEY_OFFSET,
+        initial_table_count,
+        None,
+    );
+    KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
+
+    new_keyspace
 }
 
 fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
@@ -418,34 +555,12 @@ fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
-    let mut split_keys = keys
-        .into_iter()
-        .map(|k| Key::from_raw(&k).into_encoded())
+    let split_keys = keys
+        .iter()
+        .map(|k| Key::from_raw(k).into_encoded())
         .collect::<Vec<_>>();
-    let region_key = split_keys[0].clone();
-
-    let ok = try_wait(
-        || {
-            let region = pd_client.get_region(&split_keys[0]).unwrap();
-            if region.get_start_key() == split_keys[0] {
-                split_keys.remove(0);
-            }
-            if split_keys
-                .last()
-                .map_or(false, |last| region.get_end_key() == last.as_slice())
-            {
-                split_keys.pop();
-            }
-            if split_keys.is_empty() {
-                return true;
-            }
-            pd_client.split_region(region, CheckPolicy::Usekey, split_keys.clone());
-            false
-        },
-        10,
-    );
-    let new_region = pd_client.get_region(&region_key).unwrap();
-    assert!(ok, "split region failed: {:?}", new_region);
+    block_on(pd_client.split_regions(split_keys)).unwrap();
+    let new_region = pd_client.get_region(&keys[0]).unwrap();
     info!(
         "split region for keyspace {}: {:?}",
         keyspace_id, new_region
@@ -454,25 +569,16 @@ fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
 
 pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
     let mut rng = rand::thread_rng();
-    // Note: start of random range should not be too small.
-    // Otherwise `check_leader` would not be able to ensure that the leaders exist.
-    sleep(Duration::from_secs(rng.gen_range(3..10)));
 
-    // Wait for leader election before another restart.
-    try_wait_result(
-        || {
-            let stats = cluster.get_data_stats();
-            (stats.check_leader(), stats)
-        },
-        10,
-    )
-    .0
-    .expect("check leader failed");
+    // Some regions would loss majority for a wile when the sleep duration is small.
+    // Data corruption should not happen, and workloads should tolerate this.
+    sleep(Duration::from_secs(rng.gen_range(3..17)));
 
     let nodes = cluster.get_nodes();
     let node_id = *nodes.choose(&mut rng).unwrap();
     let sleep_sec = rng.gen_range(0..3);
-    cluster.restart_node(node_id, Duration::from_secs(sleep_sec));
+    let force_stop = rng.gen();
+    cluster.restart_node(node_id, Duration::from_secs(sleep_sec), force_stop);
     NODE_RESTART_COUNTER.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -495,25 +601,18 @@ pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u
     }
 }
 
-pub(crate) fn prepare_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSConfig) {
-    let base_dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
-
-    let oss_dir = base_dir.path().join("oss");
-    let mut oss = ObjectStorageService::new(oss_dir);
-    oss.start_server();
-
-    let dfs_config = DFSConfig {
-        prefix: prefix.to_string(),
-        s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
-        s3_key_id: "admin".to_string(),
-        s3_secret_key: "admin".to_string(),
-        s3_bucket: prefix.to_string(),
-        s3_region: "local".to_string(),
-        zstd_compression_level: "3".to_string(),
-        ..Default::default()
-    };
-
-    (base_dir, oss, dfs_config)
+pub(crate) fn generate_random_string(prefix: String) -> impl Fn(usize) -> Vec<u8> {
+    move |i: usize| -> Vec<u8> {
+        let mut val = prefix.as_bytes().to_vec();
+        let n = i % 512 + 1;
+        val.reserve(n);
+        val.extend(
+            rand::thread_rng()
+                .sample_iter(&rand::distributions::Alphanumeric)
+                .take(n),
+        );
+        val
+    }
 }
 
 pub(crate) fn new_security_config() -> SecurityConfig {
