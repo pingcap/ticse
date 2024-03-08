@@ -72,7 +72,7 @@ impl WalIterator {
             Box::new(BufReader::new(fd))
         };
         match self.check_wal_header(&mut buf_reader) {
-            Ok(header) => header,
+            Ok(()) => {}
             Err(Error::Eof) => {
                 return Ok(());
             }
