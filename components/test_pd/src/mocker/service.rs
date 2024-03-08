@@ -355,4 +355,11 @@ impl PdMocker for Service {
         resp.set_header(header);
         Some(Ok(resp))
     }
+
+    fn report_buckets(&self, _: &ReportBucketsRequest) -> Option<Result<ReportBucketsResponse>> {
+        let mut resp = ReportBucketsResponse::default();
+        let header = self.header();
+        resp.set_header(header);
+        Some(Ok(resp))
+    }
 }

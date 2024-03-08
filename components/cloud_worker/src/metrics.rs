@@ -43,4 +43,10 @@ lazy_static! {
         "Bucketed histogram of remote copr request duration",
         exponential_buckets(0.0005, 2.0, 20).unwrap()
     ).unwrap();
+
+    pub static ref REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_worker_remote_compact_request_duration_seconds",
+        "Bucketed histogram of remote compaction request duration",
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    ).unwrap();
 }

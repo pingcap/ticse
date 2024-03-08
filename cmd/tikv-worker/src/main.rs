@@ -178,7 +178,7 @@ fn main() {
     }
 
     info!("config is {:?}", &config);
-    cloud_worker::start_cloud_worker(config, config_file_path);
+    cloud_worker::run_cloud_worker(config, config_file_path);
 }
 
 fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {

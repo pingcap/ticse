@@ -12,6 +12,7 @@ mod worker_scaler;
 
 use std::{
     fs,
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -25,6 +26,8 @@ use kvengine::{
     BLOCK_CACHE_KEY_SIZE,
 };
 use kvproto::metapb::Store;
+#[cfg(feature = "testexport")]
+pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use pd_client::{PdClient, RpcClient};
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info};
@@ -34,6 +37,7 @@ use tikv_util::{
     sys::SysQuota,
     time::Instant,
 };
+use tokio::{runtime::Runtime, task::JoinHandle};
 
 use crate::{
     load_data::{LoadDataManager, MAX_IN_MEM_SIZE},
@@ -44,9 +48,32 @@ use crate::{
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
 const RG_CONFIG_PATH: &str = "resource_group/controller";
 
+pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
+    let thread_pool = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(SysQuota::cpu_cores_quota() as usize)
+            .thread_name("worker-server")
+            .build()
+            .unwrap(),
+    );
+
+    let server = start_server(config, config_file_path, thread_pool.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread_pool.spawn(async move {
+        let res = server.await;
+        tx.send(res).unwrap();
+    });
+    rx.recv().unwrap().unwrap();
+}
+
 // `config_file_path`: optional path to the config file which cloud_worker will
 // periodically reload config from it.
-pub fn start_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
+fn start_server(
+    config: Config,
+    config_file_path: Option<PathBuf>,
+    thread_pool: Arc<Runtime>,
+) -> Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin> {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_config.prefix,
@@ -75,14 +102,6 @@ pub fn start_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
         Some(cache)
     };
 
-    let thread_pool = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(SysQuota::cpu_cores_quota() as usize)
-            .thread_name("worker-server")
-            .build()
-            .unwrap(),
-    );
     let addr = config.addr.parse().expect("Unable to parse socket address");
 
     let compression_lvl: i32 = config
@@ -151,7 +170,7 @@ pub fn start_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
         rg_config,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
-        thread_pool.clone(),
+        thread_pool,
         pd.clone(),
         s3fs.clone(),
         Some(config.data_dir.clone()),
@@ -208,12 +227,75 @@ pub fn start_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
         server.start();
         info!("remote cop server started");
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    thread_pool.spawn(async move {
-        let res = server.await;
-        tx.send(res).unwrap();
-    });
-    rx.recv().unwrap().unwrap();
+
+    server
+}
+
+pub struct CloudWorker {
+    config: Config,
+    config_file_path: Option<PathBuf>,
+    thread_pool: Arc<Runtime>,
+
+    svc_handle: Option<JoinHandle<()>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CloudWorker {
+    pub fn new(config: Config, config_file_path: Option<PathBuf>, threads_cnt: usize) -> Self {
+        let thread_pool = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(threads_cnt)
+                .thread_name("worker-server")
+                .build()
+                .unwrap(),
+        );
+        CloudWorker {
+            config,
+            config_file_path,
+            thread_pool,
+            svc_handle: None,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn addr(&self) -> &str {
+        self.config.addr.as_str()
+    }
+
+    pub fn start(&mut self) {
+        let server = start_server(
+            self.config.clone(),
+            self.config_file_path.clone(),
+            self.thread_pool.clone(),
+        );
+        let addr = self.addr().to_string();
+        info!("{} worker server start", addr; "config" => ?self.config);
+
+        let notify = self.notify.clone();
+        let svc_handle = self.thread_pool.spawn(async move {
+            tokio::select! {
+                _ = notify.notified() => {
+                    info!("{} worker server shutdown", addr);
+                }
+                res = server => {
+                    if let Err(e) = res {
+                        error!("{} worker server error: {:?}", addr, e);
+                    } else {
+                        info!("{} worker server graceful shutdown", addr);
+                    }
+                }
+            }
+        });
+        self.svc_handle = Some(svc_handle);
+    }
+
+    pub fn shutdown(mut self) {
+        if let Some(handle) = self.svc_handle.take() {
+            self.notify.notify_waiters();
+            self.thread_pool.block_on(async { handle.await.unwrap() })
+        }
+    }
 }
 
 fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<PathBuf>) {
