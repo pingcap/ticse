@@ -11,7 +11,7 @@ mod txn_chunk;
 mod worker_scaler;
 
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -19,7 +19,6 @@ use std::{
 
 use ::load_data::task::ResourceGroupConfig;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
-use clap::{App, Arg, ArgMatches};
 use grpcio::EnvBuilder;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
@@ -28,7 +27,6 @@ use kvengine::{
 use kvproto::metapb::Store;
 use pd_client::{PdClient, RpcClient};
 use security::{SecurityConfig, SecurityManager};
-use slog::Level;
 use slog_global::{error, info};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -43,8 +41,6 @@ use crate::{
     worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV},
 };
 
-const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
-const DEFAULT_LOG_LEVEL: Level = Level::Info;
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
 const RG_CONFIG_PATH: &str = "resource_group/controller";
 
@@ -202,7 +198,7 @@ pub fn start_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
     let mut cop_server_opt = None;
     if !config.cop_addr.is_empty() {
         let cop_config = remote_cop::Config {
-            addr: config.cop_addr.clone(),
+            addr: config.cop_addr,
             max_handle_duration: Duration::from_secs(60),
         };
         let cop_server = remote_cop::RemoteCopServer::new(ctx, cop_config);
@@ -218,15 +214,6 @@ pub fn start_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
         tx.send(res).unwrap();
     });
     rx.recv().unwrap().unwrap();
-}
-
-fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {
-    use slog::Drain;
-    let decorator = slog_term::PlainDecorator::new(writer);
-    let drain = slog_term::CompactFormat::new(decorator).build();
-    let drain = std::sync::Mutex::new(drain).filter_level(level).fuse();
-    let logger = slog::Logger::root(drain, slog::o!());
-    slog_global::set_global(logger);
 }
 
 fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<PathBuf>) {
@@ -414,80 +401,5 @@ impl Config {
             max_retry: self.native_br.restore_max_retry,
             ..Default::default()
         }
-    }
-}
-
-fn rename_by_timestamp(path: &Path) -> io::Result<PathBuf> {
-    let mut new_path = path.parent().unwrap().to_path_buf();
-    let mut new_fname = path.file_stem().unwrap().to_os_string();
-    let dt = chrono::Local::now().format("%Y-%m-%dT%H-%M-%S%.3f");
-    new_fname.push(format!("-{}", dt));
-    if let Some(ext) = path.extension() {
-        new_fname.push(".");
-        new_fname.push(ext);
-    };
-    new_path.push(new_fname);
-    Ok(new_path)
-}
-
-fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
-    if let Some(file) = matches.value_of("log-file") {
-        config.log_file = file.to_owned();
-    }
-
-    if let Some(addr) = matches.value_of("addr") {
-        config.addr = addr.to_owned();
-    }
-
-    if let Some(endpoints) = matches.values_of("pd-endpoints") {
-        config.pd.endpoints = endpoints.map(ToOwned::to_owned).collect();
-    }
-
-    if let Some(cacert) = matches.value_of("cacert") {
-        config.security.ca_path = cacert.to_owned();
-    }
-
-    if let Some(cert) = matches.value_of("cert") {
-        config.security.cert_path = cert.to_owned();
-    }
-
-    if let Some(key) = matches.value_of("key") {
-        config.security.key_path = key.to_owned();
-    }
-
-    if let Some(interval) = matches.value_of("interval") {
-        config.update_interval = ReadableDuration::secs(interval.parse().unwrap());
-    }
-
-    if let Some(register) = matches.value_of("register") {
-        config.register = register == "true";
-    }
-
-    if let Some(dir) = matches.value_of("data-dir") {
-        config.data_dir = dir.to_string();
-    }
-
-    if let Some(log_file) = matches.value_of("log-file") {
-        config.log_file = log_file.to_string();
-    }
-
-    if let Some(log_level) = matches.value_of("log-level") {
-        config.log_level = log_level.to_string();
-    }
-
-    if let Some(cop_addr) = matches.value_of("cop-addr") {
-        config.cop_addr = cop_addr.to_string();
-    }
-
-    if let Some(run_worker_scaler) = matches.value_of("run-worker-scaler") {
-        config.worker_scaler.run = run_worker_scaler == "true";
-    }
-
-    if let Some(report_wru) = matches.value_of("report-wru") {
-        config.report_wru = report_wru == "true";
-    }
-
-    if let Some(enable_check_point) = matches.value_of("enable-load-data-check-point") {
-        config.enable_load_data_check_point = enable_check_point == "true";
     }
 }

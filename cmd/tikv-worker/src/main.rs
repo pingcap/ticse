@@ -3,32 +3,15 @@
 mod metrics;
 
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
 };
 
-use ::load_data::task::ResourceGroupConfig;
-use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use clap::{App, Arg, ArgMatches};
 use cloud_worker::Config;
-use grpcio::EnvBuilder;
-use kvengine::{
-    dfs::{DFSConfig, Dfs, S3Fs},
-    BLOCK_CACHE_KEY_SIZE,
-};
-use kvproto::metapb::Store;
-use pd_client::{PdClient, RpcClient};
-use security::{SecurityConfig, SecurityManager};
 use slog::Level;
 use slog_global::{error, info};
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    quota_limiter::QuotaLimiter,
-    sys::SysQuota,
-    time::Instant,
-};
+use tikv_util::{config::ReadableDuration, sys::SysQuota};
 
 use crate::metrics::CPU_CORES_QUOTA_GAUGE;
 
