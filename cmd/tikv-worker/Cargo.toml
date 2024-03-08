@@ -2,7 +2,6 @@
 name = "tikv-worker"
 version = "0.1.0"
 edition = "2018"
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
 api_version = { path = "../../components/api_version" }
@@ -12,6 +11,7 @@ bytes = "1.1"
 chrono = "0.4"
 clap = "2.32"
 cloud_encryption = { workspace = true }
+cloud_worker = { workspace = true }
 crc32c = "0.6.3"
 dashmap = "4.0"
 file_system = { path = "../../components/file_system" }
