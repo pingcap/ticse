@@ -39,6 +39,16 @@ pub struct TableInfo {
     pub partition: Option<PartitionInfo>,
     pub version: u16,
     pub is_columnar: bool,
+    pub tiflash_replica: Option<TiFlashReplica>,
+}
+
+// TiFlashReplicaInfo means the columnar replica info.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TiFlashReplica {
+    pub count: u64,
+    pub location_labels: Vec<String>,
+    pub available: bool,
+    pub available_partition_ids: Vec<i64>,
 }
 
 // ColumnInfo provides meta data describing of a table column.
@@ -150,4 +160,31 @@ pub struct PartitionDefinition {
     pub less_than: Option<Vec<String>>,
     pub in_values: Option<Vec<Vec<String>>>,
     pub comment: Option<String>,
+}
+
+// SchemaDiff contains the schema modification at a particular schema version.
+// It is used to reduce schema reload cost.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaDiff {
+    pub version: i64,
+    #[serde(rename = "type")]
+    pub action_type: ActionType,
+    pub schema_id: i64,
+    pub table_id: i64,
+    pub old_table_id: i64,
+    pub old_schema_id: i64,
+    pub regenerate_schema_map: bool,
+    pub affected_opts: Vec<AffectedOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionType(u8);
+
+// AffectedOption is used when a ddl affects multi tables.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AffectedOption {
+    pub schema_id: i64,
+    pub table_id: i64,
+    pub old_table_id: i64,
+    pub old_schema_id: i64,
 }

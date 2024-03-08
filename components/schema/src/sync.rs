@@ -2,31 +2,31 @@
 
 use std::{ops::Range, sync::Arc};
 
+use api_version::ApiV2;
 use async_trait::async_trait;
-use tikv_util::{
-    codec::{
-        bytes::{decode_bytes, encode_bytes},
-        number::NumberEncoder,
-    },
-    info, warn,
+use tikv_util::{codec::bytes::encode_bytes, info, warn};
+
+use crate::{
+    load_schema,
+    schema::{DbInfo, SchemaDiff},
+    KvScanner,
 };
 
-use crate::schema::{self, DbInfo, SchemaDiff, TableInfo, STATE_PUBLIC};
-
-const TIDB_SCHEMA_VERSION_KEY: &[u8] = b"SchemaVersionKeys";
+const TIDB_SCHEMA_VERSION_KEY: &[u8] = b"SchemaVersionKey";
 const TIDB_SCHEMA_DIFF_PREFIX: &[u8] = b"Diff";
 const TIDB_META_KEY_PREFIX: u8 = b'm';
 const STRING_DATA_TYPE: u8 = b's';
-const HASH_DATA_TYPE: u8 = b'h';
 
 // Sync schema for keyspace_id if needed.
 pub async fn sync_schema(
     kv_getter: Arc<dyn KvGetter>,
+    kv_scanner: Arc<dyn KvScanner>,
     keyspace_id: u32,
     cur_version: Option<i64>,
-) -> Result<i64, String> {
+) -> Result<(i64, Vec<DbInfo>), String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter.get(&schema_version_key(keyspace_id)).await?;
+    // This is a empty keyspace.
     if schema_version_data.is_none() {
         return Err(format!("keyspace {} schema version not found", keyspace_id));
     }
@@ -37,29 +37,30 @@ pub async fn sync_schema(
     if let Some(cur_version) = cur_version {
         if cur_version == schema_version {
             // Schema version not changed.
-            return Ok(schema_version);
+            return Ok((schema_version, vec![]));
         }
         if cur_version > schema_version {
             warn!(
                 "sync schema, but current version {} is greater than schema meta version {}, ignore it",
                 cur_version, schema_version
             );
-            return Ok(schema_version);
         }
 
-        // Diff the schema version and sync schema.
-        info!(
-            "sync schema, current version is {}, schema meta version {}",
-            cur_version, schema_version
-        );
-        let schema_diffs =
-            get_schema_diff(kv_getter.clone(), cur_version..schema_version, keyspace_id).await?;
-        // Apply schema diff.
+        // TODO: support apply diff meta.
+        // // Diff the schema version and sync schema.
+        // info!(
+        //     "sync schema, current version is {}, schema meta version {}",
+        //     cur_version, schema_version
+        // );
+        // let schema_diffs =
+        //     get_schema_diff(kv_getter.clone(), cur_version..schema_version,
+        // keyspace_id).await?; // Apply schema diff.
     }
-    // Schema not synced yet, start full sync schema.
-    // TODO
 
-    Ok(schema_version)
+    // Full load schema from meta.
+    let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    let db_infos = load_schema(kv_scanner, &keyspace_prefix).await?;
+    Ok((schema_version, db_infos))
 }
 
 async fn get_schema_diff(
@@ -103,22 +104,26 @@ async fn get_schema_diff(
 
 fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
     let mut key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-    key.reserve(TIDB_SCHEMA_VERSION_KEY.len() + 2);
+    let encoded_key = encode_bytes(TIDB_SCHEMA_VERSION_KEY);
+    key.reserve(encoded_key.len() + 1 + 8);
     key.push(TIDB_META_KEY_PREFIX);
-    key.extend_from_slice(TIDB_SCHEMA_VERSION_KEY);
-    key.push(STRING_DATA_TYPE);
+    key.extend_from_slice(&encoded_key);
+    let encoded_data_type = (STRING_DATA_TYPE as u64).to_be_bytes();
+    key.extend_from_slice(&encoded_data_type);
     key
 }
 
 fn schema_diff_key(keyspace_id: u32, ver: i64) -> Vec<u8> {
     let ver_str = ver.to_string();
     let mut key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-    key.reserve(TIDB_SCHEMA_DIFF_PREFIX.len() + ver_str.len() + 3);
+    let encoded_key = encode_bytes(TIDB_SCHEMA_DIFF_PREFIX);
+    key.reserve(encoded_key.len() + ver_str.len() + 1 + 1 + 8);
     key.push(TIDB_META_KEY_PREFIX);
     key.extend_from_slice(TIDB_SCHEMA_DIFF_PREFIX);
     key.push(b':');
     key.extend_from_slice(ver_str.as_bytes());
-    key.push(STRING_DATA_TYPE);
+    let encoded_data_type = (STRING_DATA_TYPE as u64).to_be_bytes();
+    key.extend_from_slice(&encoded_data_type);
     key
 }
 

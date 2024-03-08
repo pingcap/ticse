@@ -25,7 +25,7 @@ use crate::{
     table::{
         columnar::builder::ColumnarTableBuilder,
         memtable,
-        memtable::{CfTable},
+        memtable::CfTable,
         sstable,
         sstable::{Builder, L0Table, SsTable, NO_COMPRESSION},
         InnerKey,
@@ -161,28 +161,41 @@ impl Engine {
             return Ok(cs);
         }
 
-        let num_l0s = results.len();
+        let mut num_l0s = results.len();
         let (tx, rx) = mpsc::bounded(num_l0s);
         for (l0_create, data) in results {
-            self.persist_table(Persisted::L0{table: l0_create}, data, tx.clone(), task.id_ver);
+            self.persist_table(
+                Persisted::L0 { table: l0_create },
+                data,
+                tx.clone(),
+                task.id_ver,
+            );
         }
 
         // TODO: the columnar files need split?
         if let Some((table_create, data)) = self.build_l0_columnar(m, &task) {
-            self.persist_table(Persisted::Columnar{table: Some(table_create)}, data, tx.clone(), task.id_ver);
+            num_l0s += 1;
+            self.persist_table(
+                Persisted::Columnar {
+                    table: Some(table_create),
+                },
+                data,
+                tx.clone(),
+                task.id_ver,
+            );
         }
 
         let mut errs = vec![];
-        for _ in 0..num_l0s + 1 {
+        for _ in 0..num_l0s {
             match rx.recv().unwrap() {
-                Ok(Persisted::L0{table: l0_create}) => {
+                Ok(Persisted::L0 { table: l0_create }) => {
                     if self.opts.table_builder_options.flush_split_l0 {
                         flush.mut_l0_creates().push(l0_create);
                     } else {
                         flush.set_l0_create(l0_create);
                     }
                 }
-                Ok(Persisted::Columnar{table}) => {
+                Ok(Persisted::Columnar { table }) => {
                     if let Some(table) = table {
                         flush.set_columnar_create(table);
                     }
@@ -270,23 +283,35 @@ impl Engine {
         for m in &flush.mem_tbls {
             let results = self.build_l0_tables(m, &task);
             for (l0_create, data) in results {
-                self.persist_table(Persisted::L0{table: l0_create}, data, tx.clone(), task.id_ver);
+                self.persist_table(
+                    Persisted::L0 { table: l0_create },
+                    data,
+                    tx.clone(),
+                    task.id_ver,
+                );
                 send_cnt += 1;
             }
 
             // TODO: the columnar files need split?
             if let Some((table_create, data)) = self.build_l0_columnar(m, &task) {
                 send_cnt += 1;
-                self.persist_table(Persisted::Columnar{table: Some(table_create)}, data, tx.clone(), task.id_ver);
+                self.persist_table(
+                    Persisted::Columnar {
+                        table: Some(table_create),
+                    },
+                    data,
+                    tx.clone(),
+                    task.id_ver,
+                );
             }
         }
         let mut errs = vec![];
         for _ in 0..send_cnt {
             match rx.recv().unwrap() {
-                Ok(Persisted::L0{table: l0_create}) => {
+                Ok(Persisted::L0 { table: l0_create }) => {
                     initial_flush.mut_l0_creates().push(l0_create);
                 }
-                Ok(Persisted::Columnar{table}) => {
+                Ok(Persisted::Columnar { table }) => {
                     initial_flush.mut_columnar_creates().push(table.unwrap());
                 }
                 Err(err) => {
@@ -313,10 +338,7 @@ impl Engine {
                 (1, WRITE_CF)
             };
         let mut l0s = vec![];
-        let mut fids = self
-            .id_allocator
-            .alloc_id(fid_count as usize)
-            .unwrap();
+        let mut fids = self.id_allocator.alloc_id(fid_count as usize).unwrap();
         let l0_fid = fids.pop().unwrap();
         if l0_builder_start_cf == LOCK_CF {
             let mut write_cf_builder = Builder::new(
@@ -414,14 +436,13 @@ impl Engine {
     }
 
     pub(crate) fn build_l0_columnar(
-        &self, m: &CfTable, task: &FlushTask
+        &self,
+        m: &CfTable,
+        task: &FlushTask,
     ) -> Option<(TableCreate, Bytes)> {
         let keyspace_id = try_parse_txn_keyspace_id(&task.range.outer_start)?;
         let schema_loader = self.schema_loader.clone()?;
-        let mut file_ids = self
-            .id_allocator
-            .alloc_id(1)
-            .unwrap();
+        let mut file_ids = self.id_allocator.alloc_id(1).unwrap();
         let file_id = file_ids.pop().unwrap();
         let mut builder = ColumnarTableBuilder::new(keyspace_id, file_id, schema_loader);
         let mem_tbl = m.get_cf(0);
@@ -453,11 +474,7 @@ impl Engine {
         };
         self.fs.get_runtime().spawn(async move {
             let res = fs_clone
-                .create(
-                    fid,
-                    data,
-                    dfs::Options::new(id_ver.id, id_ver.ver),
-                )
+                .create(fid, data, dfs::Options::new(id_ver.id, id_ver.ver))
                 .await;
             if let Err(e) = res {
                 tx.send(Err(e.into())).unwrap();

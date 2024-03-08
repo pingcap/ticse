@@ -1,8 +1,7 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use api_version::ApiV2;
 use async_trait::async_trait;
-use collections::HashMap;
 use kvengine::table::columnar::{
     builder::MIN_COLUMNAR_TABLE_ID,
     columnar::{
@@ -12,22 +11,32 @@ use kvengine::table::columnar::{
 };
 use schema::schema::TableInfo;
 use tidb_query_datatype::FieldTypeTp;
-use tikv_client::{request::codec::ApiV2TxnCodec, BoundRange, TransactionOptions};
+use tikv_client::{BoundRange, Key, TransactionOptions, Value};
 
+#[derive(Clone, Default)]
+pub struct ApiV2NoPrefixCodec {}
+
+impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
+    fn encode_request<R: tikv_client::request::KvRequest>(&self, req: &mut R) {
+        req.set_api_version(tikv_client::proto::kvrpcpb::ApiVersion::V2);
+    }
+}
+
+type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 #[derive(Clone)]
 pub struct SchemaLoader {
     runtime: Arc<tokio::runtime::Runtime>,
     client: TxnClient,
     schema_cache: dashmap::DashMap<(u32, i64), EngineSchema>,
+    schema_version_cache: dashmap::DashMap<u32, i64>,
 }
 
-type TxnClient = tikv_client::TransactionClient<ApiV2TxnCodec>;
-
+#[async_trait]
 impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
-    fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> EngineSchema {
+    fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Option<EngineSchema> {
         if !refresh {
             if let Some(r) = self.schema_cache.get(&(keyspace_id, table_id)) {
-                return r.value().clone();
+                return Some(r.value().clone());
             }
         }
         let kv_scanner = Arc::new(self.clone());
@@ -46,13 +55,74 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                 if table_info.id < MIN_COLUMNAR_TABLE_ID {
                     continue;
                 }
+                // Skip the table that has no tiflash replica.
+                if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
+                    if tiflash_replica.count == 0 {
+                        self.schema_cache.remove(&(keyspace_id, table_info.id));
+                        continue;
+                    }
+                } else {
+                    self.schema_cache.remove(&(keyspace_id, table_info.id));
+                    continue;
+                }
                 let schema = self.convert_schema(&table_info).unwrap();
                 self.schema_cache
                     .insert((keyspace_id, table_info.id), schema);
             }
         }
-        let schema = self.schema_cache.get(&(keyspace_id, table_id)).unwrap();
-        schema.clone()
+        match self.schema_cache.get(&(keyspace_id, table_id)) {
+            Some(s) => Some(s.clone()),
+            None => None,
+        }
+    }
+
+    // Sync schema for keyspace_id if needed. Return the updated schema version.
+    async fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
+        // Get schema version key from meta.
+        let kv_getter = Arc::new(self.clone());
+        let kv_scanner = Arc::new(self.clone());
+        let cur_version = self.schema_version_cache.get(&keyspace_id);
+        let cur_version = if let Some(cur_version) = cur_version {
+            Some(*cur_version)
+        } else {
+            None
+        };
+        info!("sync_schema cur_version {:?}", cur_version);
+        let (schema_version, db_infos) =
+            schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_version).await?;
+        if cur_version.is_none()
+            || (cur_version.is_some() && cur_version.unwrap() != schema_version)
+        {
+            self.schema_version_cache
+                .insert(keyspace_id, schema_version);
+
+            for db_info in db_infos {
+                for table_info in db_info.tables {
+                    if table_info.id < MIN_COLUMNAR_TABLE_ID {
+                        continue;
+                    }
+                    info!(
+                        "sync_schema for keyspace {} db {} db_name {:?} table {} table_name {:?}",
+                        keyspace_id, db_info.id, db_info.name, table_info.id, table_info.name
+                    );
+                    // Skip the table that has no tiflash replica.
+                    if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
+                        if tiflash_replica.count == 0 {
+                            self.schema_cache.remove(&(keyspace_id, table_info.id));
+                            continue;
+                        }
+                    } else {
+                        self.schema_cache.remove(&(keyspace_id, table_info.id));
+                        continue;
+                    }
+
+                    let schema = self.convert_schema(&table_info).unwrap();
+                    self.schema_cache
+                        .insert((keyspace_id, table_info.id), schema);
+                }
+            }
+        }
+        Ok(schema_version)
     }
 }
 
@@ -82,6 +152,43 @@ impl schema::KvScanner for SchemaLoader {
     }
 }
 
+#[async_trait]
+impl schema::KvGetter for SchemaLoader {
+    async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let start_ts = self.client.current_timestamp().await.unwrap();
+        let mut snapshot = self
+            .client
+            .snapshot(start_ts.clone(), TransactionOptions::new_pessimistic());
+        let val = snapshot
+            .get(key.to_vec())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(val)
+    }
+
+    async fn batch_get(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let start_ts = self.client.current_timestamp().await.unwrap();
+        let mut snapshot = self
+            .client
+            .snapshot(start_ts, TransactionOptions::new_pessimistic());
+        let pairs: HashMap<Key, Value> = snapshot
+            .batch_get(keys.to_vec())
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|pair| (pair.0, pair.1))
+            .collect();
+        let mut vals = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(val) = pairs.get(&Key::from(key.to_vec())) {
+                vals.push(Some(val.clone()));
+            } else {
+                vals.push(None);
+            }
+        }
+        Ok(vals)
+    }
+}
+
 const PRI_KEY_FLAG: u64 = 1 << 1;
 
 impl SchemaLoader {
@@ -93,17 +200,19 @@ impl SchemaLoader {
             .build()
             .unwrap();
         let client = runtime
-            .block_on(tikv_client::TransactionClient::new_with_config_v2(
-                "",
+            .block_on(tikv_client::TransactionClient::new_with_codec(
                 pd_endpoints,
                 tikv_client::Config::default(),
+                ApiV2NoPrefixCodec::default(),
             ))
             .unwrap();
+
         info!("schema loader init success");
         Self {
             runtime: Arc::new(runtime),
             client,
             schema_cache: dashmap::DashMap::new(),
+            schema_version_cache: dashmap::DashMap::new(),
         }
     }
 

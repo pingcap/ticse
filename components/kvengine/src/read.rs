@@ -1329,7 +1329,7 @@ mod tests {
             &master_key,
         );
 
-        let (l0s, blob_tbls, scfs, lock_txn_files) =
+        let (l0s, blob_tbls, scfs, columnar_files, lock_txn_files) =
             create_snapshot_tables(cs.get_snapshot(), &cs, false);
         let data = ShardData::new(
             shard.range.clone(),
@@ -1338,6 +1338,7 @@ mod tests {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            Arc::new(columnar_files),
             lock_txn_files,
             RegionLimiter::dummy(),
         );

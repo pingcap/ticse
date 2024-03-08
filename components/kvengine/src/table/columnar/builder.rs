@@ -2,21 +2,19 @@
 
 use std::{iter::Iterator as StdIterator, sync::Arc};
 
+use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
 
-use crate::{
-    table::{
-        add_property,
-        columnar::{
-            columnar::{ColumnPack, ColumnarFileReader, MergeIterator, Schema, COLUMN_TYPE_BYTES},
-            row_decoder::RowDecoder,
-        },
-        memtable,
-        sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
-        InnerKey,
+use crate::table::{
+    add_property,
+    columnar::{
+        columnar::{ColumnPack, ColumnarFileReader, MergeIterator, Schema, COLUMN_TYPE_BYTES},
+        row_decoder::RowDecoder,
     },
+    memtable,
+    sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
+    InnerKey,
 };
-
 pub(crate) const PACK_ENTRIES: usize = 8192;
 
 pub(crate) const PACK_TYPE_NULL_BITMAP: u8 = 1;
@@ -30,8 +28,10 @@ pub const LZ4_COMPRESSION: u8 = 1;
 pub const MIN_COLUMNAR_TABLE_ID: i64 = 80;
 pub const MAX_COLUMNAR_TABLE_ID: i64 = i32::MAX as i64;
 
+#[async_trait]
 pub trait SchemaLoader: Send + Sync {
-    fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Schema;
+    fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Option<Schema>;
+    async fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String>;
 }
 
 pub struct ColumnarTableBuilder {
@@ -77,6 +77,17 @@ impl ColumnarTableBuilder {
                 it.next();
                 continue;
             }
+
+            // TODO: better way to skip tables with no tiflash replica
+            if self
+                .schema_loader
+                .load_schema(self.keyspace_id, table_id, true)
+                .is_none()
+            {
+                it.next();
+                continue;
+            }
+
             if self.current_builder.schema.table_id != table_id {
                 self.table_first_handle = Some(handle);
                 self.change_table(table_id, None);
@@ -130,6 +141,7 @@ impl ColumnarTableBuilder {
         let schema = schema.unwrap_or_else(|| {
             self.schema_loader
                 .load_schema(self.keyspace_id, table_id, false)
+                .unwrap()
         });
         if self.current_builder.schema.table_id != 0 {
             self.current_builder.finish();
@@ -147,7 +159,8 @@ impl ColumnarTableBuilder {
         );
         let schema = self
             .schema_loader
-            .load_schema(self.keyspace_id, table_id, true);
+            .load_schema(self.keyspace_id, table_id, true)
+            .unwrap();
         self.current_builder = TableDataBuilder::new(schema);
     }
 

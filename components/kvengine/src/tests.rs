@@ -17,7 +17,7 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
-use kvenginepb::{TxnFileRef, TxnFileRefs, IngestFiles};
+use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use security::SecurityManager;
 use tempfile::TempDir;
@@ -1102,7 +1102,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_overlap_ingest_files() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let cf = WRITE_CF;

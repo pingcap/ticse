@@ -2,24 +2,21 @@
 mod tests {
     use std::sync::Arc;
 
+    use async_trait::async_trait;
     use bytes::{Buf, BufMut};
     use tidb_query_datatype::codec::row::v2::CODEC_VERSION;
 
-    use crate::{
-        table::{
+    use crate::table::{
+        columnar::{
+            builder::{ColumnarTableBuilder, SchemaLoader},
             columnar::{
-                builder::{ColumnarTableBuilder, SchemaLoader},
-                columnar::{
-                    ColumnarFile, MemReader, Schema, UnionIterator, COLUMN_TYPE_BYTES,
-                    COLUMN_TYPE_I64,
-                },
-                row_decoder::RowDecoder,
+                ColumnarFile, MemReader, Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64,
             },
-            memtable::{SkipList, WriteBatch},
-            sstable::InMemFile,
-            InnerKey,
+            row_decoder::RowDecoder,
         },
-        tests::init_logger,
+        memtable::{skl_ext::SkipListExt, SkipList, WriteBatch},
+        sstable::InMemFile,
+        InnerKey,
     };
 
     #[inline]
@@ -73,35 +70,42 @@ mod tests {
     }
 
     struct TestSchemaLoader {}
+
+    #[async_trait]
     impl SchemaLoader for TestSchemaLoader {
-        fn load_schema(&self, _keyspace_id: u32, table_id: i64, _refresh: bool) -> Schema {
+        fn load_schema(&self, _keyspace_id: u32, table_id: i64, _refresh: bool) -> Option<Schema> {
             let mut schema = Schema::default();
             schema.table_id = table_id;
             schema.columns.push((-1, COLUMN_TYPE_I64));
             schema.columns.push((-1024, COLUMN_TYPE_I64));
             schema.columns.push((1, COLUMN_TYPE_I64));
             schema.columns.push((2, COLUMN_TYPE_BYTES));
-            schema
+            Some(schema)
+        }
+
+        // TODO:
+        async fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
+            Ok(0)
         }
     }
 
     #[test]
     fn it_works() {
-        init_logger();
+        ::test_util::init_log_for_test();
         let schema_loader = TestSchemaLoader {};
-        let schema = schema_loader.load_schema(1, 100, false);
+        let schema = schema_loader.load_schema(1, 100, false).unwrap();
         let table_101 = build_columnar_table(1, schema.table_id, 5, 16, 101);
         let table_101_reader = Box::new(table_101.new_reader(schema.table_id, None));
         let table_100 = build_columnar_table(2, schema.table_id, 1, 11, 100);
         let table_100_reader = Box::new(table_100.new_reader(schema.table_id, None));
         let col_ids = vec![-1, -1024, 1, 2];
 
-        let mem_tbl_102 = build_mem_table(schema.table_id, 3, 7, 102);
+        let mem_tbl_102 = SkipListExt::new(build_mem_table(schema.table_id, 3, 7, 102));
         let mem_tbl_102_reader = Box::new(MemReader::new(
             schema.clone(),
             mem_tbl_102.new_iterator(false),
         ));
-        let mem_tbl_103 = build_mem_table(schema.table_id, 13, 18, 103);
+        let mem_tbl_103 = SkipListExt::new(build_mem_table(schema.table_id, 13, 18, 103));
         let mem_tbl_103_reader = Box::new(MemReader::new(
             schema.clone(),
             mem_tbl_103.new_iterator(false),
@@ -166,7 +170,7 @@ mod tests {
     ) -> ColumnarFile {
         let schema_loader = Arc::new(TestSchemaLoader {});
         let mut builder = ColumnarTableBuilder::new(1, file_id, schema_loader);
-        let skl = build_mem_table(table_id, start_handle, end_handle, version);
+        let skl = SkipListExt::new(build_mem_table(table_id, start_handle, end_handle, version));
         builder.build_from_mem_table(&skl);
         let data = builder.finish();
         let file = Arc::new(InMemFile::new(file_id, data.into()));

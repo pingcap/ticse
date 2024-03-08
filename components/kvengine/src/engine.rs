@@ -185,6 +185,13 @@ impl Engine {
                 free_mem(free_rx);
             })
             .unwrap();
+        let schema_sync_en = en.clone();
+        thread::Builder::new()
+            .name("sync_schema".to_string())
+            .spawn_wrapper(move || {
+                schema_sync_en.sync_schemas();
+            })
+            .unwrap();
         Ok(en)
     }
 
@@ -384,11 +391,8 @@ impl EngineCore {
             shard.load_mem_table_version(),
             &cs,
         );
-        let (l0s, blob_tbls, scfs, columnar_tables, lock_txn_files) = create_snapshot_tables(
-            cs.get_snapshot(),
-            &cs,
-            self.opts.for_restore,
-        );
+        let (l0s, blob_tbls, scfs, columnar_tables, lock_txn_files) =
+            create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
         let data = ShardData::new(
             shard.range.clone(),
             vec![CfTable::new()],
@@ -807,6 +811,75 @@ impl EngineCore {
 
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
         self.txn_chunk_mgr.clone()
+    }
+
+    fn sync_schemas_once(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        last_shard_max_ts: &mut HashMap<u64, u64>,
+    ) {
+        if self.schema_loader.is_none() {
+            info!("schema_loader is not enabled");
+            return;
+        }
+        let keyspaces_need_sync: HashSet<_> = self
+            .get_all_shard_id_vers()
+            .into_iter()
+            .filter_map(|id_ver| self.get_shard(id_ver.id))
+            .filter_map(|shard| {
+                let shard_id = shard.id;
+                let shard_stat = shard.get_stats();
+                let max_ts = shard_stat.max_ts;
+                let last_max_ts = last_shard_max_ts
+                    .entry(shard_id)
+                    .and_modify(|v| *v = shard_stat.max_ts)
+                    .or_insert(max_ts);
+                if *last_max_ts < max_ts {
+                    return Some(shard.keyspace_id);
+                }
+                // TODO: for test
+                Some(shard.keyspace_id)
+                // None
+            })
+            .collect();
+        let len = keyspaces_need_sync.len();
+        info!("sync_schemas for {} count keyspaces", len);
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(len);
+
+        for keyspace_id in keyspaces_need_sync {
+            info!("sync_schema for keyspace {}", keyspace_id);
+            let tx = result_tx.clone();
+            let schema_loader_clone = self.schema_loader.clone().unwrap();
+            runtime.spawn(async move {
+                let updated_schema_version = schema_loader_clone.sync_schema(keyspace_id).await;
+                let _ = tx.send((keyspace_id, updated_schema_version));
+            });
+        }
+
+        for _ in 0..len {
+            let (keyspace_id, result) = result_rx.recv().unwrap();
+            if let Err(e) = result {
+                warn!("sync schema for keyspace {} failed: {}", keyspace_id, e);
+            } else {
+                info!("sync_schema for keyspace {} done", keyspace_id);
+            }
+        }
+    }
+
+    pub fn sync_schemas(&self) {
+        let mut last_shard_max_ts = HashMap::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("schema_sync")
+            .build()
+            .unwrap();
+        loop {
+            info!("sync_schemas loop check");
+            self.sync_schemas_once(&runtime, &mut last_shard_max_ts);
+
+            std::thread::sleep(Duration::from_secs(5));
+        }
     }
 }
 
