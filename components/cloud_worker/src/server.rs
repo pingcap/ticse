@@ -24,7 +24,7 @@ use kvengine::{
     table::sstable::BlockCacheKey,
     SnapAccess,
 };
-use pd_client::RpcClient;
+use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
@@ -60,7 +60,7 @@ pub(crate) struct Context {
     pub cache_fs: Arc<CacheFs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
-    pub pd: Arc<RpcClient>,
+    pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: Option<moka::sync::SegmentedCache<BlockCacheKey, Bytes>>,

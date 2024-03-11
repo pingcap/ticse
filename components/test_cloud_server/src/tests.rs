@@ -518,7 +518,7 @@ fn test_tikv_worker() {
         register: true,
         ..Default::default()
     };
-    let mut tikv_worker = CloudWorker::new(tikv_worker_conf, None, 4);
+    let mut tikv_worker = CloudWorker::new(tikv_worker_conf, None, 4, cluster.get_pure_pd_client());
     tikv_worker.start();
 
     let rt = Runtime::new().unwrap();

@@ -5,10 +5,14 @@ mod metrics;
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use clap::{App, Arg, ArgMatches};
 use cloud_worker::Config;
+use grpcio::EnvBuilder;
+use pd_client::RpcClient;
+use security::SecurityManager;
 use slog::Level;
 use slog_global::{error, info};
 use tikv_util::{config::ReadableDuration, sys::SysQuota};
@@ -177,8 +181,18 @@ fn main() {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string();
     }
 
+    let security_mgr = Arc::new(
+        SecurityManager::new(&config.security)
+            .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
+    );
+    let env = Arc::new(EnvBuilder::new().cq_count(1).build());
+    let pd = Arc::new(
+        RpcClient::new(&config.pd, Some(env), security_mgr)
+            .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e)),
+    );
+
     info!("config is {:?}", &config);
-    cloud_worker::run_cloud_worker(config, config_file_path);
+    cloud_worker::run_cloud_worker(config, config_file_path, pd);
 }
 
 fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {

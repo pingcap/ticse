@@ -160,54 +160,6 @@ fn hijack_unary<F, R, C: PdMocker>(
     }
 }
 
-#[allow(unused_mut)]
-fn hijack_stream<F, Req, Resp, C: PdMocker + Sync + Send + 'static>(
-    mock: &mut PdMock<C>,
-    ctx: RpcContext<'_>,
-    stream_req: RequestStream<Req>,
-    sink: ClientStreamingSink<Resp>,
-    f: F,
-) where
-    Req: Send + 'static,
-    Resp: Send + 'static,
-    F: Fn(&dyn PdMocker, &Req) -> Option<Result<Resp>> + Send + 'static,
-{
-    let mock = mock.clone();
-    ctx.spawn(async move {
-        let res = stream_req.try_for_each(move |mut req| {
-            let resp = mock
-                .case
-                .as_ref()
-                .and_then(|case| f(case.as_ref(), &req))
-                .or_else(|| f(mock.default_handler.as_ref(), &req));
-            match resp {
-                Some(Ok(_resp)) => future::ok(()),
-                Some(Err(err)) => {
-                    let status =
-                        RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", err));
-                    future::err(grpcio::Error::RpcFailure(status))
-                }
-                None => {
-                    let mut status = RpcStatus::with_message(
-                        RpcStatusCode::UNIMPLEMENTED,
-                        "Unimplemented".to_owned(),
-                    );
-                    future::err(grpcio::Error::RpcFailure(status))
-                }
-            }
-        });
-        let status = match res.await {
-            Ok(_) => RpcStatus::new(RpcStatusCode::UNKNOWN),
-            Err(grpcio::Error::RpcFailure(status)) => status,
-            _ => unreachable!(),
-        };
-        let _ = sink
-            .fail(status)
-            .map_err(|e| error!("failed to reply: {:?}", e))
-            .await;
-    });
-}
-
 #[derive(Debug)]
 struct PdMock<C: PdMocker> {
     default_handler: Arc<Service>,
@@ -570,11 +522,11 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
 
     fn report_buckets(
         &mut self,
-        ctx: RpcContext<'_>,
-        stream_req: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
-        sink: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
+        _: RpcContext<'_>,
+        _: RequestStream<kvproto::pdpb::ReportBucketsRequest>,
+        _: ClientStreamingSink<kvproto::pdpb::ReportBucketsResponse>,
     ) {
-        hijack_stream(self, ctx, stream_req, sink, |c, req| c.report_buckets(req))
+        unimplemented!()
     }
 
     fn report_min_resolved_ts(

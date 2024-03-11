@@ -20,7 +20,6 @@ use std::{
 
 use ::load_data::task::ResourceGroupConfig;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
-use grpcio::EnvBuilder;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     BLOCK_CACHE_KEY_SIZE,
@@ -28,7 +27,7 @@ use kvengine::{
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
-use pd_client::{PdClient, RpcClient};
+use pd_client::PdClient;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info};
 use tikv_util::{
@@ -48,7 +47,7 @@ use crate::{
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
 const RG_CONFIG_PATH: &str = "resource_group/controller";
 
-pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
+pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -58,7 +57,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>) {
             .unwrap(),
     );
 
-    let server = start_server(config, config_file_path, thread_pool.clone());
+    let server = start_server(config, config_file_path, thread_pool.clone(), pd);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
@@ -73,6 +72,7 @@ fn start_server(
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<Runtime>,
+    pd: Arc<dyn PdClient>,
 ) -> Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin> {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
@@ -115,18 +115,10 @@ fn start_server(
         hyper::server::conn::AddrIncoming::bind(&addr)
     }
     .unwrap();
-    let security_mgr = Arc::new(
-        SecurityManager::new(&config.security)
-            .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
-    );
+    let security_mgr = pd.get_security_mgr();
     let master_key = s3fs
         .get_runtime()
         .block_on(config.security.new_master_key());
-    let env = Arc::new(EnvBuilder::new().cq_count(1).build());
-    let pd = Arc::new(
-        RpcClient::new(&config.pd, Some(env), security_mgr.clone())
-            .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e)),
-    );
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
     if config.worker_scaler.run && !is_load_data_worker {
@@ -235,13 +227,19 @@ pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<Runtime>,
+    pd: Arc<dyn PdClient>,
 
     svc_handle: Option<JoinHandle<()>>,
     notify: Arc<tokio::sync::Notify>,
 }
 
 impl CloudWorker {
-    pub fn new(config: Config, config_file_path: Option<PathBuf>, threads_cnt: usize) -> Self {
+    pub fn new(
+        config: Config,
+        config_file_path: Option<PathBuf>,
+        threads_cnt: usize,
+        pd: Arc<dyn PdClient>,
+    ) -> Self {
         let thread_pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -254,6 +252,7 @@ impl CloudWorker {
             config,
             config_file_path,
             thread_pool,
+            pd,
             svc_handle: None,
             notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -268,6 +267,7 @@ impl CloudWorker {
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
+            self.pd.clone(),
         );
         let addr = self.addr().to_string();
         info!("{} worker server start", addr; "config" => ?self.config);
@@ -324,7 +324,7 @@ fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
 }
 
 fn get_rg_config_from_pd(
-    pd_client: &Arc<RpcClient>,
+    pd_client: &Arc<dyn PdClient>,
     runtime: &Arc<tokio::runtime::Runtime>,
 ) -> Result<ResourceGroupConfig, error::Error> {
     let configs =
@@ -340,7 +340,7 @@ fn get_rg_config_from_pd(
 }
 
 pub(crate) fn get_all_stores_except_tiflash(
-    pd_client: &Arc<RpcClient>,
+    pd_client: &Arc<dyn PdClient>,
 ) -> Result<Vec<Store>, pd_client::Error> {
     Ok(pd_client
         .get_all_stores(true)?
@@ -355,7 +355,7 @@ pub(crate) fn get_all_stores_except_tiflash(
 }
 
 fn register_compactor_to_all_stores(
-    pd: Arc<RpcClient>,
+    pd: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
     remote_url: String,
     security_mgr: Arc<SecurityManager>,
