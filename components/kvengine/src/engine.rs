@@ -506,6 +506,7 @@ impl EngineCore {
         let data = shard.get_data();
         // A newly split shard's meta_sequence is an in-mem state until initial flush.
         let data_sequence = shard.get_meta_sequence();
+        let base_version = shard.get_base_version();
         let mut max_ts = shard.get_sst_max_ts();
         for mem_tbl in &data.mem_tbls.as_slice()[1..] {
             debug!(
@@ -515,8 +516,7 @@ impl EngineCore {
                 parent_snap.base_version,
                 parent_snap.data_sequence,
             );
-            if mem_tbl.get_version() > parent_snap.base_version + parent_snap.data_sequence
-                && mem_tbl.get_version() <= shard.get_base_version() + data_sequence
+            if mem_tbl.get_version() <= base_version + data_sequence
                 && mem_tbl.has_data_in_range(shard.inner_start(), shard.inner_end())
             {
                 max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
@@ -535,10 +535,10 @@ impl EngineCore {
             shard,
             InitialFlush {
                 mem_tbls,
-                base_version: shard.get_base_version(),
+                base_version,
                 data_sequence,
                 props: Some(props),
-                shard_data: shard.get_data(),
+                shard_data: data,
                 max_ts,
             },
         ))));
