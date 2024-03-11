@@ -537,6 +537,10 @@ impl Shard {
         )
     }
 
+    pub fn get_sst_max_ts(&self) -> u64 {
+        self.sst_max_ts.load(Ordering::Relaxed)
+    }
+
     pub fn get_estimated_kv_size(&self) -> u64 {
         self.estimated_kv_size.load(Ordering::Relaxed)
     }
