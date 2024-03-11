@@ -500,8 +500,6 @@ impl EngineCore {
     }
 
     fn trigger_initial_flush(&self, shard: &Shard) {
-        let guard = shard.parent_snap.read().unwrap();
-        let parent_snap = guard.as_ref().unwrap().clone();
         let mut mem_tbls = vec![];
         let data = shard.get_data();
         // A newly split shard's meta_sequence is an in-mem state until initial flush.
@@ -510,11 +508,9 @@ impl EngineCore {
         let mut max_ts = shard.get_sst_max_ts();
         for mem_tbl in &data.mem_tbls.as_slice()[1..] {
             debug!(
-                "trigger initial flush check mem table version {}, size {}, parent base {} parent write {}",
+                "trigger initial flush check mem table version {}, size {}",
                 mem_tbl.get_version(),
                 mem_tbl.size(),
-                parent_snap.base_version,
-                parent_snap.data_sequence,
             );
             if mem_tbl.get_version() <= base_version + data_sequence
                 && mem_tbl.has_data_in_range(shard.inner_start(), shard.inner_end())
