@@ -1493,15 +1493,14 @@ impl Applier {
     // bound has already applied, or we may have overlapping sst in the LSM
     // tree.
     fn maybe_pause_for_split_merge(&mut self) {
-        // we are about to split or commit_merge, there must be no paused seq in the
-        // queue.
-        debug_assert!(self.paused_apply_queue.paused_sequences.is_empty());
         for &(seq, cs_tp) in &self.scheduled_change_sets {
             if cs_tp == ChangeSetType::InitialFlush || cs_tp == ChangeSetType::TrimOverBound {
                 self.paused_apply_queue
                     .pause(seq, &format!("{} {:?}", self.tag(), cs_tp));
             }
         }
+        self.paused_apply_queue.paused_sequences.sort_unstable();
+        self.paused_apply_queue.paused_sequences.dedup();
     }
 
     fn handle_resume_commit_merge(
@@ -2173,7 +2172,7 @@ pub struct ApplyMetrics {
 #[derive(Default)]
 pub(crate) struct PausedApplyQueue {
     queue: VecDeque<MsgApply>,
-    paused_sequences: VecDeque<u64>,
+    paused_sequences: Vec<u64>,
 }
 
 impl PausedApplyQueue {
@@ -2194,18 +2193,21 @@ impl PausedApplyQueue {
     }
 
     pub fn paused_sequence(&self) -> Option<u64> {
-        self.paused_sequences.front().cloned()
+        self.paused_sequences.first().cloned()
     }
 
     pub fn pause(&mut self, seq: u64, label: &str) {
         info!("{} pause apply at {}", label, seq);
-        self.paused_sequences.push_back(seq);
+        self.paused_sequences.push(seq);
     }
 
     pub fn unpause(&mut self, label: &str) -> Option<u64> {
-        let paused_seq = self.paused_sequences.pop_front();
+        if self.paused_sequences.is_empty() {
+            return None;
+        }
+        let paused_seq = self.paused_sequences.remove(0);
         info!("{} unpause apply at {:?}", label, paused_seq);
-        paused_seq
+        Some(paused_seq)
     }
 
     /// Unpause by picking the expected seq in queue, and return true if found.
@@ -2242,7 +2244,7 @@ impl PausedApplyQueue {
         if self.queue.is_empty() {
             return None;
         }
-        if let Some(&seq) = self.paused_sequences.front() {
+        if let Some(&seq) = self.paused_sequences.first() {
             let front = self.queue.front_mut().unwrap();
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
