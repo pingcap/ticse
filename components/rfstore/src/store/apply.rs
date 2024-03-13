@@ -245,7 +245,7 @@ pub(crate) struct Applier {
 
     // The sequence of snapshot change set can be equal to other types, so we use
     // (sequence, is_snapshot) to track.
-    pub(crate) scheduled_change_sets: VecDeque<(u64, bool)>,
+    pub(crate) scheduled_change_sets: VecDeque<(u64, ChangeSetType)>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
 
@@ -261,6 +261,28 @@ pub(crate) struct Applier {
 
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ChangeSetType {
+    Normal,
+    Snapshot,
+    TrimOverBound,
+    InitialFlush,
+}
+
+impl ChangeSetType {
+    fn from_change_set(cs: &kvenginepb::ChangeSet) -> Self {
+        if cs.has_snapshot() {
+            ChangeSetType::Snapshot
+        } else if cs.has_trim_over_bound() {
+            ChangeSetType::TrimOverBound
+        } else if cs.has_initial_flush() {
+            ChangeSetType::InitialFlush
+        } else {
+            ChangeSetType::Normal
+        }
+    }
 }
 
 impl Applier {
@@ -1216,10 +1238,11 @@ impl Applier {
     }
 
     fn handle_apply_change_set(&mut self, ctx: &mut ApplyContext, cs: ChangeSet) {
+        let change_set_tp = ChangeSetType::from_change_set(&cs.change_set);
         if !self
             .scheduled_change_sets
             .iter()
-            .any(|&(seq, is_snapshot)| seq == cs.sequence && is_snapshot == cs.has_snapshot())
+            .any(|&(seq, cs_tp)| seq == cs.sequence && cs_tp == change_set_tp)
         {
             info!(
                 "{} discard outdated change set {:?}",
@@ -1382,9 +1405,8 @@ impl Applier {
         } else if cs.has_restore_shard() {
             self.handle_prepare_restore_shard(&cs);
         }
-
-        self.scheduled_change_sets
-            .push_back((cs.sequence, cs.has_snapshot()));
+        let cs_tp = ChangeSetType::from_change_set(&cs);
+        self.scheduled_change_sets.push_back((cs.sequence, cs_tp));
         let engine = ctx.engine.clone();
         let router = ctx.router.clone().unwrap();
         let is_leader = self.is_leader();
@@ -1445,25 +1467,8 @@ impl Applier {
         source: kvenginepb::ChangeSet,
         commit_index: u64,
     ) {
+        self.maybe_pause_for_split_merge();
         let is_leader = self.is_leader();
-        if let Ok(source_shard) = ctx
-            .engine
-            .get_shard_with_ver(source.shard_id, source.shard_ver)
-        {
-            if source_shard.get_meta_sequence() == source.sequence {
-                // TODO(optimize):
-                // All the files already in the local disk, prepare_change_set is non-blocking.
-                // But we still need to load block index for each file, later we can optimize to
-                // copy the opened tables from source shard.
-                let source_tables = ctx
-                    .engine
-                    .prepare_change_set(source, !is_leader, None)
-                    .unwrap();
-                self.commit_merge_source_tables
-                    .insert(source_shard.id, source_tables);
-                return;
-            }
-        }
         let engine = ctx.engine.clone();
 
         self.paused_apply_queue
@@ -1479,6 +1484,24 @@ impl Applier {
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
             );
         });
+    }
+
+    // When split or merge, the leader must have already initial flushed, but the
+    // follower may not. To avoid the follower diverge too much from the leader,
+    // we need to make sure the follower already initial flushed before apply
+    // split or merge. For commit merge, we also need to make sure the trim over
+    // bound has already applied, or we may have overlapping sst in the LSM
+    // tree.
+    fn maybe_pause_for_split_merge(&mut self) {
+        // we are about to split or commit_merge, there must be no paused seq in the
+        // queue.
+        debug_assert!(self.paused_apply_queue.paused_sequences.is_empty());
+        for &(seq, cs_tp) in &self.scheduled_change_sets {
+            if cs_tp == ChangeSetType::InitialFlush || cs_tp == ChangeSetType::TrimOverBound {
+                self.paused_apply_queue
+                    .pause(seq, &format!("{} {:?}", self.tag(), cs_tp));
+            }
+        }
     }
 
     fn handle_resume_commit_merge(
@@ -1589,6 +1612,7 @@ impl Applier {
             ApplyMsg::PendingSplit(pending_split) => {
                 self.pending_split
                     .insert(pending_split.sequence, pending_split);
+                self.maybe_pause_for_split_merge();
             }
             ApplyMsg::PrepareChangeSet(cs) => {
                 self.handle_prepare_change_set(ctx, cs);
