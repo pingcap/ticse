@@ -3427,7 +3427,7 @@ impl Peer {
             ));
         }
         if !store.initial_flushed() {
-            return Err(box_err!("{} peer has not initial flushed", self.tag(),));
+            return Err(box_err!("{} peer has not initial flushed", self.tag()));
         }
         if let Some(index) = self.cmd_epoch_checker.propose_check_epoch(req, self.term()) {
             return Ok(Either::Right(index));
