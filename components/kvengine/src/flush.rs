@@ -444,7 +444,10 @@ impl Engine {
         let schema_loader = self.schema_loader.clone()?;
         let mut file_ids = self.id_allocator.alloc_id(1).unwrap();
         let file_id = file_ids.pop().unwrap();
-        let mut builder = ColumnarTableBuilder::new(keyspace_id, file_id, schema_loader);
+        let mut builder = ColumnarTableBuilder::new(keyspace_id, file_id, schema_loader.clone());
+        // Sync schema for keyspace_id.
+        schema_loader.sync_schema(keyspace_id);
+
         let mem_tbl = m.get_cf(0);
         builder.build_from_mem_table(mem_tbl);
         if builder.is_empty() {

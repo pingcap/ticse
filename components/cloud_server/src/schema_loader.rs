@@ -76,8 +76,13 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
         }
     }
 
+    fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
+        let rt = self.get_runtime();
+        rt.block_on(self.sync_schema_async(keyspace_id))
+    }
+
     // Sync schema for keyspace_id if needed. Return the updated schema version.
-    async fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
+    async fn sync_schema_async(&self, keyspace_id: u32) -> Result<i64, String> {
         // Get schema version key from meta.
         let kv_getter = Arc::new(self.clone());
         let kv_scanner = Arc::new(self.clone());
@@ -88,7 +93,7 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
             None
         };
         info!("sync_schema cur_version {:?}", cur_version);
-        let (schema_version, db_infos) =
+        let (schema_version, table_infos) =
             schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_version).await?;
         if cur_version.is_none()
             || (cur_version.is_some() && cur_version.unwrap() != schema_version)
@@ -96,33 +101,45 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
             self.schema_version_cache
                 .insert(keyspace_id, schema_version);
 
-            for db_info in db_infos {
-                for table_info in db_info.tables {
-                    if table_info.id < MIN_COLUMNAR_TABLE_ID {
-                        continue;
-                    }
-                    info!(
-                        "sync_schema for keyspace {} db {} db_name {:?} table {} table_name {:?}",
-                        keyspace_id, db_info.id, db_info.name, table_info.id, table_info.name
-                    );
-                    // Skip the table that has no tiflash replica.
-                    if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
-                        if tiflash_replica.count == 0 {
-                            self.schema_cache.remove(&(keyspace_id, table_info.id));
-                            continue;
-                        }
-                    } else {
+            for table_info in table_infos {
+                if table_info.id < MIN_COLUMNAR_TABLE_ID {
+                    continue;
+                }
+                info!(
+                    "sync_schema for keyspace {}  table {} table_name {:?}",
+                    keyspace_id, table_info.id, table_info.name
+                );
+                // Skip the table that has no tiflash replica.
+                if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
+                    if tiflash_replica.count == 0 {
                         self.schema_cache.remove(&(keyspace_id, table_info.id));
                         continue;
                     }
-
-                    let schema = self.convert_schema(&table_info).unwrap();
-                    self.schema_cache
-                        .insert((keyspace_id, table_info.id), schema);
+                } else {
+                    self.schema_cache.remove(&(keyspace_id, table_info.id));
+                    continue;
                 }
+
+                let schema = self.convert_schema(&table_info).unwrap();
+                self.schema_cache
+                    .insert((keyspace_id, table_info.id), schema);
             }
         }
         Ok(schema_version)
+    }
+
+    fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool {
+        self.schema_cache.contains_key(&(keyspace_id, table_id))
+    }
+
+    fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<EngineSchema> {
+        self.schema_cache
+            .get(&(keyspace_id, table_id))
+            .map(|s| s.clone())
+    }
+
+    fn get_runtime(&self) -> Arc<tokio::runtime::Runtime> {
+        self.runtime.clone()
     }
 }
 

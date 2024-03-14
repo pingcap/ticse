@@ -4,11 +4,14 @@ use std::{ops::Range, sync::Arc};
 
 use api_version::ApiV2;
 use async_trait::async_trait;
-use tikv_util::{codec::bytes::encode_bytes, info, warn};
+use tikv_util::{
+    codec::{bytes::encode_bytes, number::NumberEncoder},
+    info, warn,
+};
 
 use crate::{
     load_schema,
-    schema::{DbInfo, SchemaDiff},
+    schema::{self, SchemaDiff, TableInfo, STATE_PUBLIC},
     KvScanner,
 };
 
@@ -16,6 +19,7 @@ const TIDB_SCHEMA_VERSION_KEY: &[u8] = b"SchemaVersionKey";
 const TIDB_SCHEMA_DIFF_PREFIX: &[u8] = b"Diff";
 const TIDB_META_KEY_PREFIX: u8 = b'm';
 const STRING_DATA_TYPE: u8 = b's';
+const HASH_DATA_TYPE: u8 = b'h';
 
 // Sync schema for keyspace_id if needed.
 pub async fn sync_schema(
@@ -23,7 +27,7 @@ pub async fn sync_schema(
     kv_scanner: Arc<dyn KvScanner>,
     keyspace_id: u32,
     cur_version: Option<i64>,
-) -> Result<(i64, Vec<DbInfo>), String> {
+) -> Result<(i64, Vec<TableInfo>), String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter.get(&schema_version_key(keyspace_id)).await?;
     // This is a empty keyspace.
@@ -37,30 +41,88 @@ pub async fn sync_schema(
     if let Some(cur_version) = cur_version {
         if cur_version == schema_version {
             // Schema version not changed.
+            info!("sync_schema, schema version not changed");
             return Ok((schema_version, vec![]));
         }
+        let mut table_infos = vec![];
         if cur_version > schema_version {
             warn!(
-                "sync schema, but current version {} is greater than schema meta version {}, ignore it",
+                "sync_schema, but current version {} is greater than schema meta version {}, need full sync",
                 cur_version, schema_version
             );
+            return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
         }
 
-        // TODO: support apply diff meta.
-        // // Diff the schema version and sync schema.
-        // info!(
-        //     "sync schema, current version is {}, schema meta version {}",
-        //     cur_version, schema_version
-        // );
-        // let schema_diffs =
-        //     get_schema_diff(kv_getter.clone(), cur_version..schema_version,
-        // keyspace_id).await?; // Apply schema diff.
-    }
+        info!(
+            "sync_schema, current version is {}, schema meta version {}",
+            cur_version, schema_version
+        );
+        let version_range = cur_version + 1..schema_version + 1;
+        let schema_diffs = get_schema_diff(kv_getter.clone(), version_range, keyspace_id).await?;
+        info!("sync_schema, schema diffs {:?}", schema_diffs);
+        for diff in schema_diffs {
+            if diff.regenerate_schema_map {
+                return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
+            }
+            // TODO: diff type.
 
-    // Full load schema from meta.
+            let db_id = diff.schema_id;
+            if db_id == 1 {
+                continue;
+            }
+
+            let table_id = diff.table_id;
+            let schema_data_key = schema_data_key(keyspace_id, db_id, table_id);
+            let schema_data = kv_getter.get(&schema_data_key).await?.unwrap_or_default();
+            if schema_data.is_empty() {
+                warn!(
+                    "sync_schema, schema data in diff keyspace: {} db: {} table: {}, diff: {} not found, skip",
+                    keyspace_id, db_id, table_id, diff.version
+                );
+                continue;
+            }
+            let res: serde_json::Result<TableInfo> = serde_json::from_slice(&schema_data);
+            match res {
+                Ok(tbl) => {
+                    info!(
+                        "sync_schema, keyspace {} table {} schema {:?}",
+                        keyspace_id, table_id, tbl
+                    );
+                    if tbl.state == STATE_PUBLIC {
+                        table_infos.push(tbl);
+                    }
+                }
+                Err(err) => {
+                    let val_str = String::from_utf8_lossy(&schema_data);
+                    warn!(
+                        "invalid key {:?}, val {} err {:?}",
+                        schema_data_key, val_str, err
+                    );
+                }
+            }
+        }
+
+        return Ok((schema_version, table_infos));
+    } else {
+        return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
+    }
+}
+
+async fn sync_all_schemas(
+    kv_scanner: Arc<dyn KvScanner>,
+    keyspace_id: u32,
+    schema_version: i64,
+) -> Result<(i64, Vec<TableInfo>), String> {
     let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
     let db_infos = load_schema(kv_scanner, &keyspace_prefix).await?;
-    Ok((schema_version, db_infos))
+    return Ok((
+        schema_version,
+        db_infos
+            .into_iter()
+            .map(|db_info| db_info.tables)
+            .flatten()
+            .collect(),
+    ));
 }
 
 async fn get_schema_diff(
@@ -77,11 +139,17 @@ async fn get_schema_diff(
     let mut schema_diffs_res = Vec::with_capacity(schema_diffs.len());
     for (idx, schema_diff) in schema_diffs.into_iter().enumerate() {
         if schema_diff.is_none() {
-            return Err(format!(
-                "keyspace {} schema diff ver {} for not found",
+            warn!(
+                "sync_schema, keyspace {} schema diff for ver {} not found",
                 keyspace_id,
                 start + 1 + idx as i64
-            ));
+            );
+            continue;
+            // return Err(format!(
+            //     "keyspace {} schema diff for ver {} not found",
+            //     keyspace_id,
+            //     start + 1 + idx as i64
+            // ));
         }
         let schema_diff = schema_diff.unwrap();
         let res: serde_json::Result<SchemaDiff> = serde_json::from_slice(&schema_diff);
@@ -108,22 +176,33 @@ fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
     key.reserve(encoded_key.len() + 1 + 8);
     key.push(TIDB_META_KEY_PREFIX);
     key.extend_from_slice(&encoded_key);
-    let encoded_data_type = (STRING_DATA_TYPE as u64).to_be_bytes();
-    key.extend_from_slice(&encoded_data_type);
+    key.encode_u64(STRING_DATA_TYPE as u64).unwrap();
     key
 }
 
 fn schema_diff_key(keyspace_id: u32, ver: i64) -> Vec<u8> {
     let ver_str = ver.to_string();
     let mut key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-    let encoded_key = encode_bytes(TIDB_SCHEMA_DIFF_PREFIX);
-    key.reserve(encoded_key.len() + ver_str.len() + 1 + 1 + 8);
+    let mut raw_key = TIDB_SCHEMA_DIFF_PREFIX.to_vec();
+    raw_key.push(b':');
+    raw_key.extend_from_slice(ver_str.as_bytes());
+    key.reserve(raw_key.len() + 1 + 1 + 8);
     key.push(TIDB_META_KEY_PREFIX);
-    key.extend_from_slice(TIDB_SCHEMA_DIFF_PREFIX);
-    key.push(b':');
-    key.extend_from_slice(ver_str.as_bytes());
-    let encoded_data_type = (STRING_DATA_TYPE as u64).to_be_bytes();
-    key.extend_from_slice(&encoded_data_type);
+    key.extend_from_slice(&encode_bytes(&raw_key));
+    key.encode_u64(STRING_DATA_TYPE as u64).unwrap();
+    key
+}
+
+fn schema_data_key(keyspace_id: u32, db_id: i64, table_id: i64) -> Vec<u8> {
+    let mut key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    let enc_db_key = encode_bytes(format!("DB:{}", db_id).as_bytes());
+    let enc_table_key = encode_bytes(format!("Table:{}", table_id).as_bytes());
+    key.reserve(enc_db_key.len() + enc_table_key.len() + 1);
+    key.push(TIDB_META_KEY_PREFIX);
+    key.extend_from_slice(&enc_db_key);
+    key.encode_u64(HASH_DATA_TYPE as u64).unwrap();
+    key.extend_from_slice(&enc_table_key);
+
     key
 }
 

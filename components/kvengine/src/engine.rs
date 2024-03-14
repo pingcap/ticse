@@ -813,15 +813,8 @@ impl EngineCore {
         self.txn_chunk_mgr.clone()
     }
 
-    fn sync_schemas_once(
-        &self,
-        runtime: &tokio::runtime::Runtime,
-        last_shard_max_ts: &mut HashMap<u64, u64>,
-    ) {
-        if self.schema_loader.is_none() {
-            info!("schema_loader is not enabled");
-            return;
-        }
+    fn sync_schemas_once(&self, last_shard_max_ts: &mut HashMap<u64, u64>) {
+        let runtime = self.schema_loader.as_ref().unwrap().get_runtime();
         let keyspaces_need_sync: HashSet<_> = self
             .get_all_shard_id_vers()
             .into_iter()
@@ -851,7 +844,8 @@ impl EngineCore {
             let tx = result_tx.clone();
             let schema_loader_clone = self.schema_loader.clone().unwrap();
             runtime.spawn(async move {
-                let updated_schema_version = schema_loader_clone.sync_schema(keyspace_id).await;
+                let updated_schema_version =
+                    schema_loader_clone.sync_schema_async(keyspace_id).await;
                 let _ = tx.send((keyspace_id, updated_schema_version));
             });
         }
@@ -867,16 +861,14 @@ impl EngineCore {
     }
 
     pub fn sync_schemas(&self) {
+        if self.schema_loader.is_none() {
+            info!("schema_loader is not enabled");
+            return;
+        }
         let mut last_shard_max_ts = HashMap::new();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .thread_name("schema_sync")
-            .build()
-            .unwrap();
         loop {
             info!("sync_schemas loop check");
-            self.sync_schemas_once(&runtime, &mut last_shard_max_ts);
+            self.sync_schemas_once(&mut last_shard_max_ts);
 
             std::thread::sleep(Duration::from_secs(5));
         }

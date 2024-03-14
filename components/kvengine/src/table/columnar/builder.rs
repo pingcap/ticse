@@ -31,7 +31,11 @@ pub const MAX_COLUMNAR_TABLE_ID: i64 = i32::MAX as i64;
 #[async_trait]
 pub trait SchemaLoader: Send + Sync {
     fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Option<Schema>;
-    async fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String>;
+    async fn sync_schema_async(&self, keyspace_id: u32) -> Result<i64, String>;
+    fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String>;
+    fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool;
+    fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema>;
+    fn get_runtime(&self) -> Arc<tokio::runtime::Runtime>;
 }
 
 pub struct ColumnarTableBuilder {
@@ -78,12 +82,8 @@ impl ColumnarTableBuilder {
                 continue;
             }
 
-            // TODO: better way to skip tables with no tiflash replica
-            if self
-                .schema_loader
-                .load_schema(self.keyspace_id, table_id, true)
-                .is_none()
-            {
+            // Schema already synced after the builder created. Check schema from cache.
+            if !self.schema_loader.schema_exists(self.keyspace_id, table_id) {
                 it.next();
                 continue;
             }
@@ -157,9 +157,10 @@ impl ColumnarTableBuilder {
             "keyspace" => self.keyspace_id,
             "table_id" => table_id,
         );
+        self.schema_loader.sync_schema(self.keyspace_id).unwrap();
         let schema = self
             .schema_loader
-            .load_schema(self.keyspace_id, table_id, true)
+            .get_schema(self.keyspace_id, table_id)
             .unwrap();
         self.current_builder = TableDataBuilder::new(schema);
     }

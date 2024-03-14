@@ -45,10 +45,14 @@ pub struct TableInfo {
 // TiFlashReplicaInfo means the columnar replica info.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TiFlashReplica {
+    #[serde(rename = "Count")]
     pub count: u64,
+    #[serde(rename = "LocationLabels")]
     pub location_labels: Vec<String>,
+    #[serde(rename = "Available")]
     pub available: bool,
-    pub available_partition_ids: Vec<i64>,
+    #[serde(rename = "AvailablePartitionIDs")]
+    pub available_partition_ids: Option<Vec<i64>>,
 }
 
 // ColumnInfo provides meta data describing of a table column.
@@ -174,7 +178,7 @@ pub struct SchemaDiff {
     pub old_table_id: i64,
     pub old_schema_id: i64,
     pub regenerate_schema_map: bool,
-    pub affected_opts: Vec<AffectedOption>,
+    pub affected_opts: Option<Vec<AffectedOption>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

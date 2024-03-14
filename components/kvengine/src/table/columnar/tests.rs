@@ -84,8 +84,24 @@ mod tests {
         }
 
         // TODO:
-        async fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
+        async fn sync_schema_async(&self, keyspace_id: u32) -> Result<i64, String> {
             Ok(0)
+        }
+
+        fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
+            Ok(0)
+        }
+
+        fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool {
+            false
+        }
+
+        fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema> {
+            None
+        }
+
+        fn get_runtime(&self) -> Arc<tokio::runtime::Runtime> {
+            tokio::runtime::Runtime::new().unwrap().into()
         }
     }
 
