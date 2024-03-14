@@ -269,6 +269,7 @@ pub(crate) enum ChangeSetType {
     Snapshot,
     TrimOverBound,
     InitialFlush,
+    DestroyRange,
 }
 
 impl ChangeSetType {
@@ -279,9 +280,20 @@ impl ChangeSetType {
             ChangeSetType::TrimOverBound
         } else if cs.has_initial_flush() {
             ChangeSetType::InitialFlush
+        } else if cs.has_destroy_range() {
+            ChangeSetType::DestroyRange
         } else {
             ChangeSetType::Normal
         }
+    }
+
+    fn should_pause_for_split_merge(&self) -> bool {
+        matches!(
+            self,
+            ChangeSetType::TrimOverBound
+                | ChangeSetType::InitialFlush
+                | ChangeSetType::DestroyRange
+        )
     }
 }
 
@@ -1494,7 +1506,7 @@ impl Applier {
     // tree.
     fn maybe_pause_for_split_merge(&mut self) {
         for &(seq, cs_tp) in &self.scheduled_change_sets {
-            if cs_tp == ChangeSetType::InitialFlush || cs_tp == ChangeSetType::TrimOverBound {
+            if cs_tp.should_pause_for_split_merge() {
                 self.paused_apply_queue
                     .pause(seq, &format!("{} {:?}", self.tag(), cs_tp));
             }
