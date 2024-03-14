@@ -370,19 +370,12 @@ impl EngineCore {
         shard.set_data(new_data);
         shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
 
-        if initial_flush.has_properties() {
-            let props = initial_flush.get_properties();
-            debug!("{} apply_initial_flush: overwrite properties", shard.tag(); "props" => ?props, "old" => ?shard.properties,);
-            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
-            for (key, val) in props.keys.iter().zip(props.values.iter()) {
-                shard.set_property(key, val);
-            }
-        }
-
         store_bool(&shard.initial_flushed, true);
         // Switched memtables can't be flushed until initial flush finished, so we
         // trigger it actively.
-        self.trigger_flush(shard);
+        if let Err(err) = self.trigger_flush(shard) {
+            warn!("{} trigger_flush error: {:?}", shard.tag(), err);
+        }
     }
 
     fn apply_compaction(&self, shard: &Shard, cs: &ChangeSet) {
