@@ -243,8 +243,7 @@ pub(crate) struct Applier {
 
     pub(crate) paused_apply_queue: PausedApplyQueue,
 
-    // The sequence of snapshot change set can be equal to other types, so we use
-    // (sequence, is_snapshot) to track.
+    // The ChangeSetType is used to decide whether to pause the apply task for split/merge.
     pub(crate) scheduled_change_sets: VecDeque<(u64, ChangeSetType)>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
