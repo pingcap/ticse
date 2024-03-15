@@ -2,6 +2,7 @@
 
 #![feature(drain_filter)]
 #![feature(trait_upcasting)]
+#![feature(slice_pattern)]
 
 pub mod client;
 pub mod cluster;
@@ -12,9 +13,11 @@ pub mod scheduler;
 mod table;
 pub mod tidb;
 pub mod tpc;
+pub mod txn_file;
 mod txnlock;
 
 pub use cluster::*;
 
 #[cfg(test)]
 mod tests;
+mod util;

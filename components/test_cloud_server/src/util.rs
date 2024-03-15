@@ -1,0 +1,172 @@
+// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{fmt, mem};
+
+use bytes::Bytes;
+use kvproto::{
+    kvrpcpb,
+    metapb::{Peer, Region, RegionEpoch},
+};
+use log_wrappers::Value;
+use rfstore::store::RegionIdVer;
+use tikv_util::codec::bytes::decode_bytes;
+
+/// A cheaply cloneable version of `kvrpcpb::Mutaton`.
+#[derive(Default, Clone)]
+pub struct Mutation {
+    pub op: kvrpcpb::Op,
+    pub key: Bytes,
+    pub value: Bytes,
+}
+
+impl fmt::Debug for Mutation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mutation")
+            .field("op", &self.op)
+            .field("key", &Value::key(&self.key))
+            .field("value", &Value::value(&self.value))
+            .finish()
+    }
+}
+
+impl From<Mutation> for kvrpcpb::Mutation {
+    fn from(m: Mutation) -> Self {
+        kvrpcpb::Mutation {
+            op: m.op,
+            key: m.key.to_vec(),
+            value: m.value.to_vec(),
+            ..Default::default()
+        }
+    }
+}
+
+impl Mutation {
+    pub fn get_op(&self) -> kvrpcpb::Op {
+        self.op
+    }
+
+    pub fn set_op(&mut self, op: kvrpcpb::Op) {
+        self.op = op;
+    }
+
+    pub fn get_key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub fn set_key(&mut self, key: Vec<u8>) {
+        self.key = key.into();
+    }
+
+    pub fn get_value(&self) -> &[u8] {
+        &self.value
+    }
+
+    pub fn set_value(&mut self, value: Vec<u8>) {
+        self.value = value.into();
+    }
+
+    pub fn take_key(&mut self) -> Vec<u8> {
+        mem::take(&mut self.key).into()
+    }
+
+    pub fn take_value(&mut self) -> Vec<u8> {
+        mem::take(&mut self.value).into()
+    }
+}
+
+#[derive(Clone)]
+pub struct RawRegion {
+    id: u64,
+    raw_start: Vec<u8>,
+    raw_end: Vec<u8>,
+    epoch: RegionEpoch,
+    peers: Vec<Peer>,
+    leader_idx: Option<usize>,
+}
+
+impl From<Region> for RawRegion {
+    fn from(mut region: Region) -> Self {
+        let raw_start = if region.start_key.is_empty() {
+            vec![]
+        } else {
+            let mut slice = region.start_key.as_slice();
+            decode_bytes(&mut slice, false).unwrap()
+        };
+        let raw_end = if region.end_key.is_empty() {
+            vec![255; 8]
+        } else {
+            let mut slice = region.end_key.as_slice();
+            decode_bytes(&mut slice, false).unwrap()
+        };
+        RawRegion {
+            id: region.id,
+            raw_start,
+            raw_end,
+            epoch: region.take_region_epoch(),
+            peers: region.take_peers().into_vec(),
+            leader_idx: None,
+        }
+    }
+}
+
+impl RawRegion {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(id: u64, ver: u64, raw_start: Vec<u8>, raw_end: Vec<u8>) -> Self {
+        let epoch = RegionEpoch {
+            version: ver,
+            ..Default::default()
+        };
+        RawRegion {
+            id,
+            raw_start,
+            raw_end,
+            epoch,
+            peers: vec![],
+            leader_idx: None,
+        }
+    }
+
+    pub fn get_leader(&self) -> Option<&Peer> {
+        self.leader_idx.map(|idx| &self.peers[idx])
+    }
+
+    pub fn id_ver(&self) -> RegionIdVer {
+        RegionIdVer::new(self.id, self.epoch.version)
+    }
+
+    pub fn update_leader(&mut self, leader: &Peer) -> bool {
+        if let Some(idx) = self.peers.iter().position(|p| p.id == leader.id) {
+            self.leader_idx = Some(idx);
+            true
+        } else {
+            self.leader_idx = None;
+            false
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn epoch(&self) -> &RegionEpoch {
+        &self.epoch
+    }
+
+    pub fn raw_start(&self) -> &[u8] {
+        &self.raw_start
+    }
+
+    pub fn raw_end(&self) -> &[u8] {
+        &self.raw_end
+    }
+
+    pub fn peers(&self) -> &[Peer] {
+        &self.peers
+    }
+
+    pub fn equal(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.epoch == other.epoch
+            && self.get_leader().map(|p| p.id) == other.get_leader().map(|p| p.id)
+    }
+}

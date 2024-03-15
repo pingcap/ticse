@@ -1911,8 +1911,12 @@ impl<'a> Insert<'a> {
             }
         }
 
-        self.client
-            .kv_prewrite(mutations.clone(), first_key.unwrap().to_vec(), start_ts);
+        self.client.kv_prewrite(
+            mutations.clone(),
+            None,
+            first_key.unwrap().to_vec(),
+            start_ts,
+        );
 
         mutations
     }

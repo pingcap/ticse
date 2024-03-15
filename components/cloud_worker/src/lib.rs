@@ -37,6 +37,7 @@ use tikv_util::{
     time::Instant,
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
+pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
     load_data::{LoadDataManager, MAX_IN_MEM_SIZE},

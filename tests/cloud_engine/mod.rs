@@ -25,6 +25,7 @@ mod native_backup;
 mod replica_read;
 mod transaction;
 mod truncate_ts;
+mod txn_file;
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 

@@ -182,7 +182,7 @@ impl RestfulClient {
         &self,
         path: impl AsRef<str>,
         method: Method,
-        body_data: Option<Vec<u8>>,
+        body_data: Option<Bytes>,
     ) -> Result<Bytes> {
         let path = path.as_ref();
         let client = self.security_mgr.http_client(hyper::Client::builder())?;
@@ -198,7 +198,7 @@ impl RestfulClient {
                 .method(method.clone())
                 .uri(uri)
                 .body(match body_data {
-                    Some(ref data) => Body::from(data.to_owned()),
+                    Some(ref data) => Body::from(data.clone()),
                     None => Body::empty(),
                 })
                 .unwrap();
@@ -248,7 +248,10 @@ impl RestfulClient {
     {
         let path = path.as_ref();
         let body_data = serde_json::to_vec(data)?;
-        match self.request(path, Method::POST, Some(body_data)).await {
+        match self
+            .request(path, Method::POST, Some(Bytes::from(body_data)))
+            .await
+        {
             Ok(resp) => {
                 let t: Resp = serde_json::from_slice(&resp)?;
                 debug!("{}: post", self.tag; "path" => path, "resp" => ?t);
