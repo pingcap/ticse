@@ -754,7 +754,7 @@ impl PdCluster {
                 {
                     let policy = SchedulePolicy::Repeat(1);
                     let mut voter = learner.clone();
-                    voter.role == PeerRole::Voter;
+                    voter.role = PeerRole::Voter;
                     return Some(Operator::AddPeer {
                         peer: Either::Left(voter),
                         policy,
