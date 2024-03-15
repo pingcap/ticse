@@ -138,6 +138,14 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
             .map(|s| s.clone())
     }
 
+    fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool {
+        if let Some(ver) = self.schema_version_cache.get(&keyspace_id) {
+            *ver == schema_ver
+        } else {
+            false
+        }
+    }
+
     fn get_runtime(&self) -> Arc<tokio::runtime::Runtime> {
         self.runtime.clone()
     }

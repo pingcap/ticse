@@ -22,7 +22,7 @@ use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
-            columnar::{MemReader, Schema, UnionIterator},
+            columnar::{ColumnarFile, MemReader, Schema, UnionIterator},
             row_decoder::RowDecoder,
         },
         memtable::{CfTable, Hint, WriteBatch},
@@ -244,6 +244,9 @@ impl SnapAccessCore {
             for blob in snap.get_blob_creates() {
                 ids.insert(blob.id, BLOB_LEVEL);
             }
+            for columnar in snap.get_columnar_creates() {
+                ids.insert(columnar.id, columnar.level);
+            }
             get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
         } else {
@@ -281,6 +284,9 @@ impl SnapAccessCore {
                     if is_blob_file(level) {
                         let blob_table = BlobTable::new(Arc::new(file)).unwrap();
                         cs.blob_tables.insert(id, blob_table);
+                    } else if is_columnar_file(level) {
+                        let columnar = ColumnarFile::new(Arc::new(file));
+                        cs.columnar_files.insert(id, columnar);
                     } else if level == 0 {
                         let l0_table = L0Table::new(
                             Arc::new(file),
@@ -770,6 +776,15 @@ impl SnapAccessCore {
             }
             false
         });
+        for (lvl, col) in self.data.columnar_files.iter() {
+            count += 1;
+            let mut tbl = pb::TableCreate::new();
+            tbl.set_id(col.id());
+            tbl.set_level(*lvl as u32);
+            tbl.set_smallest(col.smallest_key.clone());
+            tbl.set_biggest(col.biggest_key.clone());
+            snap.mut_columnar_creates().push(tbl);
+        }
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}",
             self.get_tag(),

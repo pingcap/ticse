@@ -796,6 +796,10 @@ impl EngineCore {
         self.txn_chunk_mgr.clone()
     }
 
+    pub fn get_schema_loader(&self) -> Option<Arc<dyn SchemaLoader>> {
+        self.schema_loader.clone()
+    }
+
     fn sync_schemas_once(&self, last_shard_max_ts: &mut HashMap<u64, u64>) {
         let runtime = self.schema_loader.as_ref().unwrap().get_runtime();
         let keyspaces_need_sync: HashSet<_> = self

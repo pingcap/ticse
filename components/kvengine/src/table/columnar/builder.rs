@@ -35,6 +35,7 @@ pub trait SchemaLoader: Send + Sync {
     fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String>;
     fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool;
     fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema>;
+    fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool;
     fn get_runtime(&self) -> Arc<tokio::runtime::Runtime>;
 }
 

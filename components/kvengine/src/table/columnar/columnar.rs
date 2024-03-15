@@ -186,6 +186,10 @@ impl ColumnarFileCore {
     pub fn biggest(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(&self.biggest_key)
     }
+
+    pub fn id(&self) -> u64 {
+        self.file.id()
+    }
 }
 
 #[derive(Default, Debug)]
@@ -673,12 +677,12 @@ impl RowBuf {
 pub struct MemReader {
     schema: Schema,
     decoder: RowDecoder,
-    skl: Box<dyn Iterator> ,
+    skl: Box<dyn Iterator>,
     row_buf: RowBuf,
 }
 
 impl MemReader {
-    pub(crate) fn new(schema: Schema, skl: Box<dyn Iterator> ) -> Self {
+    pub(crate) fn new(schema: Schema, skl: Box<dyn Iterator>) -> Self {
         Self {
             schema,
             decoder: RowDecoder::default(),

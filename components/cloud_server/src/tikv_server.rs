@@ -689,6 +689,12 @@ impl TikvServer {
             self.config.kvengine.remote_coprocessor_addr.clone(),
             self.config.kvengine.remote_coprocessor_min_blocks,
         );
+
+        if let Some(kvengine) = engines.engine.get_kvengine() {
+            let schema_loader = kvengine.get_schema_loader();
+            copr.set_schema_loader(schema_loader);
+        }
+
         // Create server
         let server = Server::new(
             node.id(),

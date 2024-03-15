@@ -14,7 +14,7 @@ use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
 use futures_executor::block_on;
-use kvengine::UserMeta;
+use kvengine::{table::columnar::builder::SchemaLoader, UserMeta};
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{ScanDetailV2, TimeDetail},
@@ -95,6 +95,8 @@ pub struct Endpoint<E: Engine> {
 
     remote_ctx: Option<RemoteContext>,
 
+    schema_loader: Option<Arc<dyn SchemaLoader>>,
+
     pub overload_protector: Option<OverloadProtector>,
 
     security_mgr: Arc<SecurityManager>,
@@ -137,6 +139,7 @@ impl<E: Engine> Endpoint<E> {
             _phantom: Default::default(),
             quota_limiter,
             remote_ctx: None,
+            schema_loader: None,
             overload_protector,
             security_mgr,
         }
@@ -154,6 +157,36 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_min_blocks,
             self.security_mgr.clone(),
         );
+    }
+
+    pub fn set_schema_loader(&mut self, schema_loader: Option<Arc<dyn SchemaLoader>>) {
+        self.schema_loader = schema_loader;
+    }
+
+    fn check_and_sync_schema_version(
+        &self,
+        keyspace_id: Option<u32>,
+        schema_ver: i64,
+    ) -> Result<()> {
+        if let Some(keyspace_id) = keyspace_id {
+            if let Some(schema_loader) = self.schema_loader.as_ref() {
+                if !schema_loader.schema_version_synced(keyspace_id, schema_ver) {
+                    let schema_ver = schema_loader.sync_schema(keyspace_id).map_err(|e| {
+                        warn!("sync schema failed"; "err" => ?e);
+                        Error::Other("sync schema failed".to_string())
+                    })?;
+                    if schema_ver != schema_ver {
+                        return Err(box_err!(
+                            "schema version mismatch, expected: {}, actual: {}",
+                            schema_ver,
+                            schema_ver
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_memory_locks(
@@ -234,6 +267,14 @@ impl<E: Engine> Endpoint<E> {
         } else {
             None
         };
+
+        // Check schema synced.
+        let keyspace_id = if context.get_keyspace_id() == 0 {
+            None
+        } else {
+            Some(context.get_keyspace_id())
+        };
+        self.check_and_sync_schema_version(keyspace_id, req.schema_ver)?;
 
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);

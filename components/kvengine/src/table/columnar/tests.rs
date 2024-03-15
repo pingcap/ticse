@@ -100,6 +100,10 @@ mod tests {
             None
         }
 
+        fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool {
+            false
+        }
+
         fn get_runtime(&self) -> Arc<tokio::runtime::Runtime> {
             tokio::runtime::Runtime::new().unwrap().into()
         }
