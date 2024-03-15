@@ -337,7 +337,7 @@ fn region_merge_keyspaces(enable_inner_key_offset: bool) {
         conf.enable_inner_key_offset = enable_inner_key_offset;
     });
 
-    let mut client_v1 = cluster.new_client_opt(true, kvrpcpb::ApiVersion::V1);
+    let mut client_v1 = cluster.new_client_opt(true, kvrpcpb::ApiVersion::V1, None);
     let mut client = cluster.new_client();
     // 1. Generate 1 APIv1 region and 2 keyspace regions.
     // 2. Put some keys to the regions.

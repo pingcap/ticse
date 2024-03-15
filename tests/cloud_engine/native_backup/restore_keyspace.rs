@@ -24,7 +24,7 @@ use native_br::{
 use pd_client::PdClient;
 use rand::{seq::SliceRandom, Rng};
 use test_cloud_server::{
-    client::{CommitAction, RequestOptions, RequestPeerRole},
+    client::{CommitAction, RequestOptions, RequestPeerRole, TxnWriteMethod},
     oss::prepare_dfs,
     try_wait, ServerCluster,
 };
@@ -243,6 +243,7 @@ fn test_restore_keyspace_impl(
             &i_to_key,
             i_to_val(IMPORT_DATA_LEN),
             commit_action,
+            TxnWriteMethod::Normal,
         )
         .unwrap();
     let origin_ref_store = client.dump_ref_store();
@@ -784,6 +785,7 @@ fn test_restore_keyspace_with_resolve_locks() {
                 range,
                 &i_to_key,
                 CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+                TxnWriteMethod::Normal,
             )
             .unwrap();
     }
@@ -1226,7 +1228,7 @@ fn check_learners_impl(
     start: &[u8],
     end: &[u8],
     min_count: usize,
-) -> Vec<test_cloud_server::client::RawRegion> {
+) -> Vec<test_cloud_server::util::RawRegion> {
     let mut client = cluster.new_client();
 
     let mut res = vec![];

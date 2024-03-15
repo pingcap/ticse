@@ -27,11 +27,10 @@ use kvengine::ShardTag;
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{
-        CommitRequest, Context, GetRequest, IsolationLevel, Mutation as PbMutation, Op,
-        PrewriteRequest, SplitRegionRequest,
+        CommitRequest, Context, GetRequest, IsolationLevel, Op, PrewriteRequest, SplitRegionRequest,
     },
     metapb,
-    metapb::{Peer, Region, RegionEpoch},
+    metapb::Peer,
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
@@ -42,13 +41,7 @@ use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
     proto::kvrpcpb::Mutation as KvMutation, CheckLevel, IntoOwnedRange, TransactionOptions,
 };
-use tikv_util::{
-    box_err,
-    codec::bytes::{decode_bytes, encode_bytes},
-    debug, error, info,
-    time::Instant,
-    warn,
-};
+use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, time::Instant, warn};
 
 use crate::{
     must_wait, try_wait,
@@ -225,13 +218,11 @@ impl ClusterClient {
 
     pub fn del_table_rows_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) {
         let commit_ts = self.get_ts();
-        let muts = block_on(TxnMutations::build(
-            mutations.to_vec(),
-            TxnWriteMethod::Normal,
-            None,
-        ))
-        .unwrap();
-        self.kv_commit(muts.clone(), start_ts, commit_ts);
+        self.kv_commit(
+            TxnMutations::from_normal(mutations.to_vec()),
+            start_ts,
+            commit_ts,
+        );
         self.del_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
     }
@@ -274,8 +265,7 @@ impl ClusterClient {
             write_method,
             self.txn_file_helper.clone(),
         ))?;
-        let pk = txn_muts.primary();
-        self.kv_prewrite(txn_muts.clone(), pk, start_ts);
+        self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts);
         let commit_ts = self.get_ts();
 
         match commit_action {
@@ -301,11 +291,7 @@ impl ClusterClient {
         let put_time = Instant::now();
         let commit_ts = self.get_ts();
         let first = mutations.first().unwrap().clone();
-        let txn_muts = block_on(TxnMutations::build(
-            mutations.to_vec(),
-            TxnWriteMethod::Normal,
-            None,
-        ))?;
+        let txn_muts = TxnMutations::from_normal(mutations.to_vec());
         self.kv_commit(txn_muts, start_ts, commit_ts);
         self.verify_key_value(
             first.get_key(),
@@ -356,15 +342,14 @@ impl ClusterClient {
             mutations.push(m)
         }
         let first = mutations.first().unwrap().clone();
-        let mut txn_muts = block_on(TxnMutations::build(
+        let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
             write_method,
             self.txn_file_helper.clone(),
         ))?;
-        let pk = txn_muts.primary();
 
         let put_time = Instant::now();
-        self.kv_prewrite(txn_muts.clone(), pk, start_ts);
+        self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts);
         let commit_ts = self.get_ts();
 
         match commit_action {
@@ -402,10 +387,9 @@ impl ClusterClient {
 
     pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
         assert!(!muts.is_empty());
-        let txn_muts = block_on(TxnMutations::build(muts, TxnWriteMethod::Normal, None))?;
-        let pk = txn_muts.primary();
+        let txn_muts = TxnMutations::from_normal(muts);
         let start_ts = self.get_ts();
-        self.kv_prewrite(txn_muts.clone(), pk, start_ts);
+        self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts);
 
         let commit_ts = self.get_ts();
         self.kv_commit(txn_muts, start_ts, commit_ts);
@@ -413,8 +397,9 @@ impl ClusterClient {
         Ok(())
     }
 
-    pub fn kv_prewrite(&mut self, muts: TxnMutations, pk: Bytes, ts: TimeStamp) {
-        let pk = muts.primary();
+    pub fn kv_prewrite(&mut self, pk: Bytes, muts: TxnMutations, ts: TimeStamp) {
+        // Don't use muts.primary() as pk, as `kv_prewrite` will recursively be invoked
+        // in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
             self.kv_prewrite_single_region(id_ver, group_muts, pk.clone(), ts);
@@ -437,7 +422,7 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                self.kv_prewrite(muts, pk, ts);
+                self.kv_prewrite(pk, muts, ts);
                 return;
             }
             let ctx = ctx.unwrap();
@@ -467,7 +452,7 @@ impl ClusterClient {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
-                    self.kv_prewrite(muts, pk, ts);
+                    self.kv_prewrite(pk, muts, ts);
                     return;
                 }
                 panic!("unexpected error {:?}", region_err);
@@ -527,7 +512,7 @@ impl ClusterClient {
                             .group_by_regions(&mut client, PrimaryFilter::Secondaries)
                             .unwrap();
                         for (id_ver, group_muts) in secondary_groups {
-                            self.kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts);
+                            client.kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts);
                         }
                     });
                 }
@@ -744,18 +729,6 @@ impl ClusterClient {
         groups
     }
 
-    fn group_keys_by_region(
-        &mut self,
-        mut keys: Vec<Vec<u8>>,
-    ) -> HashMap<RegionIdVer, Vec<Vec<u8>>> {
-        let mut groups: HashMap<RegionIdVer, Vec<Vec<u8>>> = HashMap::new();
-        for key in keys.drain(..) {
-            let region = self.get_region_by_key(&key);
-            groups.entry(region.id_ver()).or_default().push(key);
-        }
-        groups
-    }
-
     pub fn get_region_id(&mut self, key: &[u8]) -> u64 {
         let region = self.get_region_by_key(key);
         region.id()
@@ -789,7 +762,7 @@ impl ClusterClient {
         start_key: &[u8],
         end_key: &[u8],
         limit: usize,
-    ) -> Vec<RawRegion> {
+    ) -> Result<Vec<RawRegion>> {
         let mut regions = vec![];
         let mut start = encode_bytes(start_key);
         let end = encode_bytes(end_key);
@@ -803,23 +776,23 @@ impl ClusterClient {
                 start.clone(),
                 end.clone(),
                 batch_size,
-            ))
-            .unwrap();
+            ))?;
             if batch.is_empty() {
                 break;
             }
             let return_size = batch.len();
             start = batch.last().unwrap().get_region().end_key.clone();
-            for region in batch {
-                let region: RawRegion = region.into();
-                self.update_cache_by_id(region.id(), Some(region.clone()));
-                regions.push(region);
+            for mut region in batch {
+                let mut raw_region: RawRegion = region.take_region().into();
+                raw_region.update_leader(region.get_leader());
+                self.update_cache_by_id(raw_region.id(), Some(raw_region.clone()));
+                regions.push(raw_region);
             }
             if start.is_empty() || return_size < batch_size {
                 break;
             }
         }
-        regions
+        Ok(regions)
     }
 
     pub fn clear_region_cache(&mut self) {
@@ -847,7 +820,7 @@ impl ClusterClient {
         }
 
         for (raw_end, id) in
-            self.get_regions_in_range_from_cache(&region.raw_start(), &region.raw_end())
+            self.get_regions_in_range_from_cache(region.raw_start(), region.raw_end())
         {
             self.region_ranges.remove(&raw_end);
             self.regions.remove(&id);
@@ -1902,10 +1875,21 @@ impl TxnMutations {
         }
     }
 
+    pub fn from_normal(muts: Vec<Mutation>) -> Self {
+        TxnMutations::Muts { muts }
+    }
+
     pub fn primary(&self) -> Bytes {
-        match Self {
+        match self {
             Self::Muts { muts } => muts.first().unwrap().key.clone(),
             Self::Chunks { chunks, .. } => chunks.first().unwrap().smallest.clone(),
+        }
+    }
+
+    pub fn first(&self) -> Option<&Mutation> {
+        match self {
+            Self::Muts { muts } => muts.first(),
+            Self::Chunks { .. } => None,
         }
     }
 
@@ -1914,12 +1898,12 @@ impl TxnMutations {
         client: &mut ClusterClient,
         primary_filter: PrimaryFilter,
     ) -> Result<Vec<(RegionIdVer, Self)>> {
-        Ok(match Self {
+        Ok(match self {
             Self::Muts { muts } => {
                 let muts = match primary_filter {
                     PrimaryFilter::All => muts.clone(),
-                    PrimaryFilter::PrimaryOnly => vec![muts[0].clone()],
-                    PrimaryFilter::Secondaries => muts[1..].clone(),
+                    PrimaryFilter::PrimaryOnly => muts[..1].to_vec(),
+                    PrimaryFilter::Secondaries => muts[1..].to_vec(),
                 };
                 client
                     .group_mutations_by_region(muts)
@@ -1941,7 +1925,7 @@ impl TxnMutations {
                 end_key.push(0);
 
                 let regions = client.scan_regions(start_key, &end_key, 0)?;
-                let mut region_muts = TxnFileHelper::group_txn_chunks_by_regions(chunks, regions)
+                let region_muts = TxnFileHelper::group_txn_chunks_by_regions(&chunks, regions)
                     .into_iter()
                     .map(|(r, chunks)| {
                         (
@@ -1962,9 +1946,13 @@ impl TxnMutations {
     }
 
     pub fn set_prewrite_req(&self, prewrite_req: &mut PrewriteRequest) {
-        match Self {
+        match self {
             Self::Muts { muts } => {
-                prewrite_req.set_mutations(muts.clone().into());
+                let mutations = muts
+                    .iter()
+                    .map(|m| kvrpcpb::Mutation::from(m))
+                    .collect::<Vec<_>>();
+                prewrite_req.set_mutations(mutations.into());
             }
             Self::Chunks { chunks, .. } => {
                 let chunk_ids = chunks.iter().map(|c| c.chunk_id).collect::<Vec<_>>();
@@ -1974,12 +1962,12 @@ impl TxnMutations {
     }
 
     pub fn set_commit_req(&self, commit_req: &mut CommitRequest) {
-        match Self {
+        match self {
             Self::Muts { muts } => {
                 let keys = muts.iter().map(|m| m.key.to_vec()).collect::<Vec<_>>();
                 commit_req.set_keys(keys.into());
             }
-            Self::Chunks { chunks, .. } => {
+            Self::Chunks { .. } => {
                 commit_req.set_is_txn_file(true);
             }
         }

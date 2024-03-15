@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use core::slice::SlicePattern;
-use std::{collections::HashMap, error::Error, fmt, mem, sync::Arc};
+use std::{error::Error, fmt, mem, sync::Arc};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cloud_worker::CreateTxnChunkResp;
@@ -52,10 +52,10 @@ impl TxnFileHelper {
         let mut buf = BytesMut::with_capacity(total_size.min(self.max_chunk_size));
 
         let mut smallest = None;
-        let mut last_key = Bytes::new();
+        // let mut last_key = Bytes::new();
         let mut chunks = vec![];
 
-        for m in muts {
+        for (i, m) in muts.iter().enumerate() {
             if !buf.is_empty()
                 && buf.len() + m.key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
                     > self.max_chunk_size
@@ -66,19 +66,18 @@ impl TxnFileHelper {
                 chunks.push(TxnFileChunk {
                     chunk_id,
                     smallest: smallest.take().unwrap(),
-                    biggest: last_key.clone(),
+                    biggest: muts[i - 1].key.clone(),
                 });
             }
 
-            let key = Bytes::from(m.key);
-            smallest.get_or_insert_with(|| key.clone());
-            last_key = key.clone();
+            smallest.get_or_insert_with(|| m.key.clone());
+            // last_key = m.key.clone();
 
-            buf.put_u16_le(key.len() as u16);
-            buf.put(key);
+            buf.put_u16_le(m.key.len() as u16);
+            buf.put(m.key.clone());
             buf.put_u8(m.op as u8);
             buf.put_u32_le(m.value.len() as u32);
-            buf.put(Bytes::from(m.value));
+            buf.put(m.value.clone());
         }
 
         if !buf.is_empty() {
@@ -86,7 +85,7 @@ impl TxnFileHelper {
             chunks.push(TxnFileChunk {
                 chunk_id,
                 smallest: smallest.unwrap(),
-                biggest: last_key,
+                biggest: muts.last().unwrap().value.clone(),
             });
         }
 

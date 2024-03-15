@@ -9,6 +9,7 @@ use std::{
 };
 
 use cloud_server::TikvServer;
+use cloud_worker::CloudWorker;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
@@ -44,6 +45,7 @@ use crate::{
     client::{ApiV2NoPrefixCodec, ClusterClient, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
+    txn_file::TxnFileHelper,
     txnlock::lock_resolver::LockResolver,
 };
 
@@ -66,6 +68,7 @@ pub struct ServerCluster {
     confs: HashMap<u16 /* node_id */, TikvConfig>,
     keyspace_manager: KeyspaceManager,
     nodes_count: usize,
+    tikv_workers: Vec<CloudWorker>,
 }
 
 impl ServerCluster {
@@ -107,6 +110,7 @@ impl ServerCluster {
             confs: Default::default(),
             keyspace_manager: Default::default(),
             nodes_count: nodes.len(),
+            tikv_workers: Default::default(),
         };
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
@@ -217,6 +221,9 @@ impl ServerCluster {
         let nodes = self.get_nodes();
         for node_id in nodes {
             self.stop_node(node_id);
+        }
+        for worker in self.tikv_workers.drain(..) {
+            worker.shutdown();
         }
     }
 
@@ -435,15 +442,17 @@ impl ServerCluster {
     }
 
     pub fn new_client(&self) -> ClusterClient {
-        self.new_client_opt(true, kvrpcpb::ApiVersion::V2)
+        self.new_client_opt(true, kvrpcpb::ApiVersion::V2, None)
     }
 
     pub fn new_client_opt(
         &self,
         with_lock_resolver: bool,
         api_version: kvrpcpb::ApiVersion,
+        max_chunk_size: Option<usize>,
     ) -> ClusterClient {
         let lock_resolver = with_lock_resolver.then(|| Box::new(self.new_lock_resolver()));
+        let txn_file_helper = max_chunk_size.and_then(|size| self.new_txn_client_helper(size));
         ClusterClient {
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
@@ -453,6 +462,7 @@ impl ServerCluster {
             max_ts: Default::default(),
             lock_resolver,
             api_version,
+            txn_file_helper,
         }
     }
 
@@ -474,7 +484,7 @@ impl ServerCluster {
 
     pub fn new_lock_resolver(&self) -> LockResolver {
         // `with_lock_resolver` must be false, otherwise it will cause dead loop.
-        LockResolver::new(self.new_client_opt(false, kvrpcpb::ApiVersion::V2))
+        LockResolver::new(self.new_client_opt(false, kvrpcpb::ApiVersion::V2, None))
     }
 
     pub fn get_data_stats(&self) -> ClusterDataStats {
@@ -663,6 +673,49 @@ impl ServerCluster {
             "wait del_prefixes timeout, pending_shards: {:?}",
             get_pending_shards(false)
         );
+    }
+
+    fn tikv_worker_addr(idx: u16) -> String {
+        format!("127.0.0.1:{}", 19000 + idx)
+    }
+
+    pub fn start_tikv_workers(&mut self, workers_cnt: usize, threads_cnt: usize, register: bool) {
+        assert!(
+            self.tikv_workers.is_empty(),
+            "should not start tikv workers more than once"
+        );
+        let dfs_config = self.confs.iter().next().unwrap().1.dfs.clone();
+        for i in 0..workers_cnt {
+            let tikv_worker_conf = cloud_worker::Config {
+                addr: Self::tikv_worker_addr(i as u16),
+                pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
+                dfs: dfs_config.clone(),
+                register,
+                ..Default::default()
+            };
+
+            let mut worker = CloudWorker::new(
+                tikv_worker_conf,
+                None,
+                threads_cnt,
+                self.get_pure_pd_client(),
+            );
+            worker.start();
+            self.tikv_workers.push(worker);
+        }
+    }
+
+    pub fn new_txn_client_helper(&self, max_chunk_size: usize) -> Option<Arc<TxnFileHelper>> {
+        if self.tikv_workers.is_empty() {
+            None
+        } else {
+            let endpoints = (0..self.tikv_workers.len())
+                .map(|idx| Self::tikv_worker_addr(idx as u16))
+                .collect::<Vec<_>>();
+            let helper =
+                TxnFileHelper::new(max_chunk_size, endpoints, self.security_mgr.clone()).unwrap();
+            Some(Arc::new(helper))
+        }
     }
 }
 

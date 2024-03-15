@@ -15,9 +15,8 @@ pub mod tidb;
 pub mod tpc;
 pub mod txn_file;
 mod txnlock;
-
+pub mod util;
 pub use cluster::*;
 
 #[cfg(test)]
 mod tests;
-mod util;

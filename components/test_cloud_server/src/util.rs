@@ -4,8 +4,8 @@ use std::{fmt, mem};
 
 use bytes::Bytes;
 use kvproto::{
-    kvrpcpb,
-    metapb::{Peer, Region, RegionEpoch},
+    kvrpcpb, metapb,
+    metapb::{Peer, RegionEpoch},
 };
 use log_wrappers::Value;
 use rfstore::store::RegionIdVer;
@@ -29,8 +29,8 @@ impl fmt::Debug for Mutation {
     }
 }
 
-impl From<Mutation> for kvrpcpb::Mutation {
-    fn from(m: Mutation) -> Self {
+impl From<&Mutation> for kvrpcpb::Mutation {
+    fn from(m: &Mutation) -> Self {
         kvrpcpb::Mutation {
             op: m.op,
             key: m.key.to_vec(),
@@ -84,8 +84,21 @@ pub struct RawRegion {
     leader_idx: Option<usize>,
 }
 
-impl From<Region> for RawRegion {
-    fn from(mut region: Region) -> Self {
+impl fmt::Debug for RawRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawRegion")
+            .field("id", &self.id)
+            .field("raw_start", &Value::key(&self.raw_start))
+            .field("raw_end", &Value::key(&self.raw_end))
+            .field("epoch", &self.epoch)
+            .field("peers", &self.peers)
+            .field("leader_idx", &self.leader_idx)
+            .finish()
+    }
+}
+
+impl From<metapb::Region> for RawRegion {
+    fn from(mut region: metapb::Region) -> Self {
         let raw_start = if region.start_key.is_empty() {
             vec![]
         } else {
