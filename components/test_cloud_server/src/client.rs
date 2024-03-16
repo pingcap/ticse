@@ -139,7 +139,7 @@ impl Default for ClusterClientOptions {
     fn default() -> Self {
         Self {
             with_lock_resolver: true,
-            api_version: kvrpcpb::ApiVersion::V1,
+            api_version: kvrpcpb::ApiVersion::V2,
             txn_file_max_chunk_size: None,
         }
     }
@@ -1056,7 +1056,7 @@ impl ClusterClient {
         self.regions
             .get(&region_id)
             .and_then(|region| match options.peer_role {
-                RequestPeerRole::Leader => Some((region, region.get_leader().unwrap())),
+                RequestPeerRole::Leader => region.get_leader().map(|leader| (region, leader)),
                 RequestPeerRole::Learner => {
                     let learner = region
                         .peers

@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use cloud_worker::CloudWorker;
 use futures::executor::block_on;
 use pd_client::{
     pd_control::{CreateKeyspaceParams, SchedulerStatus},
@@ -515,16 +514,7 @@ fn test_tikv_worker() {
         },
         pd_wrapper,
     );
-
-    let tikv_worker_conf = cloud_worker::Config {
-        addr: "127.0.0.1:19000".to_string(),
-        pd: pd_client::Config::new(cluster.pd_endpoints().to_vec()),
-        dfs: dfs_config,
-        register: true,
-        ..Default::default()
-    };
-    let mut tikv_worker = CloudWorker::new(tikv_worker_conf, None, 4, cluster.get_pure_pd_client());
-    tikv_worker.start();
+    cluster.start_tikv_workers(2, 2, true);
 
     let rt = Runtime::new().unwrap();
 
@@ -583,7 +573,6 @@ fn test_tikv_worker() {
     });
 
     cluster.stop();
-    tikv_worker.shutdown();
     oss.shutdown();
 }
 
