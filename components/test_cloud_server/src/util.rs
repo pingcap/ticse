@@ -76,12 +76,12 @@ impl Mutation {
 
 #[derive(Clone)]
 pub struct RawRegion {
-    id: u64,
-    raw_start: Vec<u8>,
-    raw_end: Vec<u8>,
-    epoch: RegionEpoch,
-    peers: Vec<Peer>,
-    leader_idx: Option<usize>,
+    pub id: u64,
+    pub raw_start: Vec<u8>,
+    pub raw_end: Vec<u8>,
+    pub epoch: RegionEpoch,
+    pub peers: Vec<Peer>,
+    pub leader_idx: Option<usize>,
 }
 
 impl fmt::Debug for RawRegion {
@@ -157,14 +157,6 @@ impl RawRegion {
         }
     }
 
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    pub fn epoch(&self) -> &RegionEpoch {
-        &self.epoch
-    }
-
     pub fn raw_start(&self) -> &[u8] {
         &self.raw_start
     }
@@ -173,13 +165,27 @@ impl RawRegion {
         &self.raw_end
     }
 
-    pub fn peers(&self) -> &[Peer] {
-        &self.peers
-    }
-
     pub fn equal(&self, other: &Self) -> bool {
         self.id == other.id
             && self.epoch == other.epoch
             && self.get_leader().map(|p| p.id) == other.get_leader().map(|p| p.id)
+    }
+}
+
+impl pd_client::util::RegionLike for RawRegion {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn epoch(&self) -> &metapb::RegionEpoch {
+        &self.epoch
+    }
+
+    fn start_key(&self) -> &[u8] {
+        &self.raw_start
+    }
+
+    fn end_key(&self) -> &[u8] {
+        &self.raw_end
     }
 }

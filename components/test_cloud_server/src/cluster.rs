@@ -15,7 +15,6 @@ use futures::executor::block_on;
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
-    kvrpcpb,
     kvrpcpb::{Mutation, Op},
     metapb::PeerRole,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
@@ -43,11 +42,10 @@ use tikv_util::{
 };
 
 use crate::{
-    client::{ApiV2NoPrefixCodec, ClusterClient, ClusterTxnClient, RefStore},
+    client::{ApiV2NoPrefixCodec, ClusterClient, ClusterClientOptions, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
-    txn_file::TxnFileHelper,
-    txnlock::lock_resolver::LockResolver,
+    txn::{lock_resolver::LockResolver, txn_file::TxnFileHelper},
 };
 
 const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
@@ -448,17 +446,16 @@ impl ServerCluster {
     }
 
     pub fn new_client(&self) -> ClusterClient {
-        self.new_client_opt(true, kvrpcpb::ApiVersion::V2, None)
+        self.new_client_opt(ClusterClientOptions::default())
     }
 
-    pub fn new_client_opt(
-        &self,
-        with_lock_resolver: bool,
-        api_version: kvrpcpb::ApiVersion,
-        max_chunk_size: Option<usize>,
-    ) -> ClusterClient {
-        let lock_resolver = with_lock_resolver.then(|| Box::new(self.new_lock_resolver()));
-        let txn_file_helper = max_chunk_size.and_then(|size| self.new_txn_client_helper(size));
+    pub fn new_client_opt(&self, options: ClusterClientOptions) -> ClusterClient {
+        let lock_resolver = options
+            .with_lock_resolver
+            .then(|| Box::new(self.new_lock_resolver()));
+        let txn_file_helper = options
+            .txn_file_max_chunk_size
+            .and_then(|size| self.new_txn_client_helper(size));
         ClusterClient {
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
@@ -467,7 +464,7 @@ impl ServerCluster {
             ref_store: self.ref_store.clone(),
             max_ts: Default::default(),
             lock_resolver,
-            api_version,
+            api_version: options.api_version,
             txn_file_helper,
         }
     }
@@ -490,7 +487,10 @@ impl ServerCluster {
 
     pub fn new_lock_resolver(&self) -> LockResolver {
         // `with_lock_resolver` must be false, otherwise it will cause dead loop.
-        LockResolver::new(self.new_client_opt(false, kvrpcpb::ApiVersion::V2, None))
+        LockResolver::new(self.new_client_opt(ClusterClientOptions {
+            with_lock_resolver: false,
+            ..Default::default()
+        }))
     }
 
     pub fn get_data_stats(&self) -> ClusterDataStats {
@@ -688,7 +688,7 @@ impl ServerCluster {
     pub fn start_tikv_workers(&mut self, workers_cnt: usize, threads_cnt: usize, register: bool) {
         assert!(
             self.tikv_workers.is_empty(),
-            "should not start tikv workers more than once"
+            "start tikv workers more than once is not supported"
         );
         let dfs_config = self.confs.iter().next().unwrap().1.dfs.clone();
         for i in 0..workers_cnt {

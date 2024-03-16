@@ -4,7 +4,7 @@ use std::{thread, time::Duration};
 
 use bytes::Bytes;
 use kvproto::kvrpcpb;
-use test_cloud_server::{client::TxnMutations, ServerCluster};
+use test_cloud_server::{client::TxnMutations, util::Mutation, ServerCluster};
 use tikv_util::time::Instant;
 
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
@@ -27,7 +27,7 @@ fn test_resolve_lock() {
     {
         let mut mutations = vec![];
         for i in 0..10 {
-            mutations.push(test_cloud_server::util::Mutation {
+            mutations.push(Mutation {
                 key: Bytes::from(i_to_key(i)),
                 value: Bytes::from(i_to_val(i)),
                 op: kvrpcpb::Op::Put,
@@ -47,15 +47,12 @@ fn test_resolve_lock() {
     {
         let mut mutations = vec![];
         for i in 30..40 {
-            mutations.push(test_cloud_server::util::Mutation {
+            mutations.push(Mutation {
                 key: Bytes::from(i_to_key(i)),
                 value: Bytes::from(i_to_val(i)),
                 op: kvrpcpb::Op::Put,
             });
         }
-        // let keys: Vec<Vec<u8>> = mutations.iter().map(|m|
-        // m.get_key().to_vec()).collect();
-
         let start_ts = client.get_ts();
         let put_time = Instant::now();
         let txn_muts = TxnMutations::from_normal(mutations);

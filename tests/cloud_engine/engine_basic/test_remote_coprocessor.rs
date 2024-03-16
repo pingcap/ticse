@@ -1874,7 +1874,6 @@ impl<'a> Insert<'a> {
 
         let mut mutations = vec![];
         let table = row_cache.table();
-        // let mut first_key = None;
 
         for row in row_cache.rows() {
             let handle = row
@@ -1909,10 +1908,6 @@ impl<'a> Insert<'a> {
 
                 mutations.push(m);
             }
-
-            // if first_key.is_none() {
-            //     first_key = Some(key);
-            // }
         }
 
         let txn_muts = TxnMutations::from_normal(mutations.clone());

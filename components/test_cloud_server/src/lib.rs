@@ -13,8 +13,7 @@ pub mod scheduler;
 mod table;
 pub mod tidb;
 pub mod tpc;
-pub mod txn_file;
-mod txnlock;
+pub mod txn;
 pub mod util;
 pub use cluster::*;
 

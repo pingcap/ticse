@@ -33,7 +33,7 @@ use kvproto::{
     metapb::Peer,
     tikvpb::TikvClient,
 };
-use pd_client::PdClient;
+use pd_client::{check_regions_boundary, PdClient};
 use protobuf::ProtobufEnum;
 use rfstore::store::RegionIdVer;
 use test_pd_client;
@@ -45,8 +45,10 @@ use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, time::I
 
 use crate::{
     must_wait, try_wait,
-    txn_file::{TxnFileChunk, TxnFileHelper},
-    txnlock::lock_resolver::{LockResolver, ResolveLocksOptions},
+    txn::{
+        lock_resolver::{LockResolver, ResolveLocksOptions},
+        txn_file::{TxnFileChunk, TxnFileHelper},
+    },
     util::{Mutation, RawRegion},
 };
 
@@ -123,6 +125,23 @@ impl Deref for RefStore {
 impl DerefMut for RefStore {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+#[derive(Clone)]
+pub struct ClusterClientOptions {
+    pub with_lock_resolver: bool,
+    pub api_version: kvrpcpb::ApiVersion,
+    pub txn_file_max_chunk_size: Option<usize>,
+}
+
+impl Default for ClusterClientOptions {
+    fn default() -> Self {
+        Self {
+            with_lock_resolver: true,
+            api_version: kvrpcpb::ApiVersion::V1,
+            txn_file_max_chunk_size: None,
+        }
     }
 }
 
@@ -250,7 +269,6 @@ impl ClusterClient {
     where
         F: Fn(usize) -> Vec<u8>,
     {
-        // let start_key = gen_key(rng.start);
         let start_ts = self.get_ts();
 
         let mut mutations = vec![];
@@ -402,15 +420,15 @@ impl ClusterClient {
         // in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region(id_ver, group_muts, pk.clone(), ts);
+            self.kv_prewrite_single_region(id_ver, pk.clone(), group_muts, ts);
         }
     }
 
     pub fn kv_prewrite_single_region(
         &mut self,
         id_ver: RegionIdVer,
-        muts: TxnMutations,
         pk: Bytes,
+        muts: TxnMutations,
         ts: TimeStamp,
     ) {
         let region_id = id_ver.id();
@@ -662,7 +680,7 @@ impl ClusterClient {
                 return Ok(());
             }
 
-            let ctx = self.new_rpc_ctx(region.id()).unwrap();
+            let ctx = self.new_rpc_ctx(region.id).unwrap();
             tag = Self::tag_from_ctx(&ctx);
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             let mut req = kvrpcpb::ResolveLockRequest::default();
@@ -680,7 +698,7 @@ impl ClusterClient {
                 ));
                 warn!("{:?}", last_err);
                 sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region.id(), None);
+                self.update_cache_by_id(region.id, None);
                 continue;
             }
 
@@ -693,7 +711,7 @@ impl ClusterClient {
                     region_err
                 ));
                 warn!("{:?}", last_err);
-                if self.handle_retryable_error(region.id(), region_err) {
+                if self.handle_retryable_error(region.id, region_err) {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
@@ -731,13 +749,13 @@ impl ClusterClient {
 
     pub fn get_region_id(&mut self, key: &[u8]) -> u64 {
         let region = self.get_region_by_key(key);
-        region.id()
+        region.id
     }
 
     pub fn get_peer_id(&mut self, key: &[u8], store_id: u64) -> u64 {
         let region = self.get_region_by_key(key);
         region
-            .peers()
+            .peers
             .iter()
             .find(|x| x.store_id == store_id)
             .unwrap()
@@ -753,7 +771,7 @@ impl ClusterClient {
             .get_region(&encode_bytes(key))
             .unwrap()
             .into();
-        self.update_cache_by_id(region.id(), Some(region.clone()));
+        self.update_cache_by_id(region.id, Some(region.clone()));
         region
     }
 
@@ -785,13 +803,15 @@ impl ClusterClient {
             for mut region in batch {
                 let mut raw_region: RawRegion = region.take_region().into();
                 raw_region.update_leader(region.get_leader());
-                self.update_cache_by_id(raw_region.id(), Some(raw_region.clone()));
+                self.update_cache_by_id(raw_region.id, Some(raw_region.clone()));
                 regions.push(raw_region);
             }
             if start.is_empty() || return_size < batch_size {
                 break;
             }
         }
+
+        check_regions_boundary(start_key, end_key, &regions)?;
         Ok(regions)
     }
 
@@ -820,14 +840,14 @@ impl ClusterClient {
         }
 
         for (raw_end, id) in
-            self.get_regions_in_range_from_cache(region.raw_start(), region.raw_end())
+            self.get_regions_in_range_from_cache(&region.raw_start, &region.raw_end)
         {
             self.region_ranges.remove(&raw_end);
             self.regions.remove(&id);
         }
         self.region_ranges
-            .insert(region.raw_end().to_vec(), region.id_ver());
-        self.regions.insert(region.id(), region);
+            .insert(region.raw_end.clone(), region.id_ver());
+        self.regions.insert(region.id, region);
     }
 
     fn get_region_from_cache(&self, key: &[u8]) -> Option<RawRegion> {
@@ -837,7 +857,7 @@ impl ClusterClient {
             .next()
         {
             if let Some(region) = self.regions.get(&id_ver.id()) {
-                if region.id_ver() == id_ver && region.raw_start() <= key {
+                if region.id_ver() == id_ver && region.raw_start.as_slice() <= key {
                     return Some(region.clone());
                 }
             }
@@ -915,7 +935,7 @@ impl ClusterClient {
         if region_err.has_region_not_found() {
             let region_id = region_err.get_region_not_found().get_region_id();
             if let Some(region) = self.regions.remove(&region_id) {
-                self.region_ranges.remove(&region.raw_end().to_vec());
+                self.region_ranges.remove(&region.raw_end);
             }
             return true;
         }
@@ -1039,7 +1059,7 @@ impl ClusterClient {
                 RequestPeerRole::Leader => Some((region, region.get_leader().unwrap())),
                 RequestPeerRole::Learner => {
                     let learner = region
-                        .peers()
+                        .peers
                         .iter()
                         .find(|peer| peer.role == metapb::PeerRole::Learner);
                     if learner.is_none() {
@@ -1067,7 +1087,7 @@ impl ClusterClient {
         let mut ctx = Context::new();
         ctx.set_api_version(self.api_version);
         ctx.set_region_id(region_id);
-        ctx.set_region_epoch(region.epoch().clone());
+        ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(peer.clone());
         ctx.set_replica_read(options.replica_read());
         Some(ctx)

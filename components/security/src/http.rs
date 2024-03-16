@@ -247,11 +247,8 @@ impl RestfulClient {
         Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
     {
         let path = path.as_ref();
-        let body_data = serde_json::to_vec(data)?;
-        match self
-            .request(path, Method::POST, Some(Bytes::from(body_data)))
-            .await
-        {
+        let body_data = Bytes::from(serde_json::to_vec(data)?);
+        match self.request(path, Method::POST, Some(body_data)).await {
             Ok(resp) => {
                 let t: Resp = serde_json::from_slice(&resp)?;
                 debug!("{}: post", self.tag; "path" => path, "resp" => ?t);

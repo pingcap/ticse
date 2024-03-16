@@ -106,27 +106,24 @@ impl TxnFileHelper {
     }
 
     // `chunks` & `regions` should be sorted and no overlapping.
+    // The returned chunks should keep the order of input chunks.
     pub fn group_txn_chunks_by_regions(
         chunks: &[TxnFileChunk],
         regions: Vec<RawRegion>,
     ) -> Vec<(RegionIdVer, Vec<TxnFileChunk>)> {
         assert!(!chunks.is_empty());
         assert!(!regions.is_empty());
-        assert!(
-            chunks.first().unwrap().smallest.as_slice() >= regions.first().unwrap().raw_start()
-        );
-        assert!(chunks.last().unwrap().biggest.as_slice() < regions.last().unwrap().raw_end());
+        assert!(chunks.first().unwrap().smallest >= regions.first().unwrap().raw_start());
+        assert!(chunks.last().unwrap().biggest < regions.last().unwrap().raw_end());
 
         let mut chunks_by_regions = vec![];
         let mut chunks_idx = 0;
         for region in regions {
             let mut region_chunks = vec![];
-            if chunks_idx > 0 && chunks[chunks_idx - 1].biggest.as_slice() >= region.raw_start() {
+            if chunks_idx > 0 && chunks[chunks_idx - 1].biggest >= region.raw_start() {
                 chunks_idx -= 1;
             }
-            while chunks_idx < chunks.len()
-                && chunks[chunks_idx].smallest.as_slice() < region.raw_end()
-            {
+            while chunks_idx < chunks.len() && chunks[chunks_idx].smallest < region.raw_end() {
                 region_chunks.push(chunks[chunks_idx].clone());
                 chunks_idx += 1;
             }
@@ -136,6 +133,10 @@ impl TxnFileHelper {
             }
         }
 
+        debug_assert_eq!(
+            chunks[0].chunk_id, chunks_by_regions[0].1[0].chunk_id,
+            "group_txn_chunks_by_regions should keep the order"
+        );
         chunks_by_regions
     }
 }
