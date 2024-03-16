@@ -40,11 +40,10 @@ pub struct OverloadConfig {
     // considered as an overload transaction. Upcoming coprocesor read requests of the same transaction
     // will be rejected by the coprocessor with an 'OverloadProtection' error.
     pub max_keys: u64,
-
-    // The maximum data size in bytes that a transaction can read during `process_interval`.
     pub max_data_size: ReadableSize,
 
-    // If a task read less than discard_keys, it will not be taken into account.
+    // If a transaction read less than discard_keys during 'process_interval', it will not be taken into account
+    // when calculating the cumulative read requests and data size.
     #[online_config(skip)]
     pub discard_keys: u64,
 
@@ -52,7 +51,8 @@ pub struct OverloadConfig {
     #[online_config(skip)]
     pub process_interval: ReadableDuration,
 
-    // If the processing time of calculate overload tasks exceeds task_expire, the task will be discarded.
+    // If a task's physical time has a gap to now and exceeds task_expire, and its stats will not be taken into account
+    // for the next round of calculation.
     #[online_config(skip)]
     pub task_expire: ReadableDuration,
 }
