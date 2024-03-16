@@ -36,9 +36,8 @@ pub struct CopTaskStats {
 #[serde(rename_all = "kebab-case")]
 pub struct OverloadConfig {
     pub enable: bool,
-    // If a transaction read more than max_keys during `process_interval`, it will be considered as
-    // an overload transaction. If a transaction read more than max_data_size during `process_interval`,
-    // it will be considered as an overload transaction. Upcoming read requests of the same transaction
+    // If a transaction cumulatively read more than max_keys or more than max_data_size, it will be 
+    // considered as an overload transaction. Upcoming coprocesor read requests of the same transaction
     // will be rejected by the coprocessor with an 'OverloadProtection' error.
     pub max_keys: u64,
 
@@ -92,7 +91,7 @@ pub struct OverloadProtectorWorker {
     // The receiver to receive the CopTaskStats after cop task execution.
     receiver: Receiver<WorkerMsg>,
 
-    // Task id -> CopTaskStats
+    // Task id (transaction start ts) -> CopTaskStats
     cop_tasks: HashMap<u64, CopTaskStats>,
     // Overload task id -> CopTaskStats
     overload_tasks: HashMap<u64, CopTaskStats>,
