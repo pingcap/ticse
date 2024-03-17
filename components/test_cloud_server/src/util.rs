@@ -81,7 +81,7 @@ pub struct RawRegion {
     pub raw_end: Vec<u8>,
     pub epoch: RegionEpoch,
     pub peers: Vec<Peer>,
-    pub leader_idx: Option<usize>,
+    pub leader_idx: usize,
 }
 
 impl fmt::Debug for RawRegion {
@@ -117,7 +117,7 @@ impl From<metapb::Region> for RawRegion {
             raw_end,
             epoch: region.take_region_epoch(),
             peers: region.take_peers().into_vec(),
-            leader_idx: None,
+            leader_idx: 0,
         }
     }
 }
@@ -135,12 +135,12 @@ impl RawRegion {
             raw_end,
             epoch,
             peers: vec![],
-            leader_idx: None,
+            leader_idx: 0,
         }
     }
 
-    pub fn get_leader(&self) -> Option<&Peer> {
-        self.leader_idx.map(|idx| &self.peers[idx])
+    pub fn get_leader(&self) -> &Peer {
+        &self.peers[self.leader_idx]
     }
 
     pub fn id_ver(&self) -> RegionIdVer {
@@ -149,10 +149,9 @@ impl RawRegion {
 
     pub fn update_leader(&mut self, leader: &Peer) -> bool {
         if let Some(idx) = self.peers.iter().position(|p| p.id == leader.id) {
-            self.leader_idx = Some(idx);
+            self.leader_idx = idx;
             true
         } else {
-            self.leader_idx = None;
             false
         }
     }
@@ -168,7 +167,7 @@ impl RawRegion {
     pub fn equal(&self, other: &Self) -> bool {
         self.id == other.id
             && self.epoch == other.epoch
-            && self.get_leader().map(|p| p.id) == other.get_leader().map(|p| p.id)
+            && self.get_leader().id == other.get_leader().id
     }
 }
 

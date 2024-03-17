@@ -7,6 +7,8 @@ use std::{
     thread::sleep,
     time::Duration,
 };
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::Ordering::Relaxed;
 
 use cloud_server::TikvServer;
 use cloud_worker::CloudWorker;
@@ -49,6 +51,7 @@ use crate::{
 };
 
 const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
+static TIKV_WORKER_IDX_ALLOCATOR: AtomicU16 = AtomicU16::new(0);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -67,7 +70,7 @@ pub struct ServerCluster {
     confs: HashMap<u16 /* node_id */, TikvConfig>,
     keyspace_manager: KeyspaceManager,
     nodes_count: usize,
-    tikv_workers: Vec<CloudWorker>,
+    tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
 }
 
 impl ServerCluster {
@@ -221,7 +224,7 @@ impl ServerCluster {
         for node_id in nodes {
             self.stop_node(node_id);
         }
-        for worker in self.tikv_workers.drain(..) {
+        for (_, worker) in self.tikv_workers.drain() {
             worker.shutdown();
         }
     }
@@ -691,9 +694,10 @@ impl ServerCluster {
             "start tikv workers more than once is not supported"
         );
         let dfs_config = self.confs.iter().next().unwrap().1.dfs.clone();
-        for i in 0..workers_cnt {
+        for _ in 0..workers_cnt {
+            let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
             let tikv_worker_conf = cloud_worker::Config {
-                addr: Self::tikv_worker_addr(i as u16),
+                addr: Self::tikv_worker_addr(idx),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
                 dfs: dfs_config.clone(),
                 register,
@@ -707,7 +711,7 @@ impl ServerCluster {
                 self.get_pure_pd_client(),
             );
             worker.start();
-            self.tikv_workers.push(worker);
+            self.tikv_workers.insert(idx, worker);
         }
     }
 
@@ -715,8 +719,8 @@ impl ServerCluster {
         if self.tikv_workers.is_empty() {
             None
         } else {
-            let endpoints = (0..self.tikv_workers.len())
-                .map(|idx| Self::tikv_worker_addr(idx as u16))
+            let endpoints = self.tikv_workers.keys()
+                .map(|&idx| Self::tikv_worker_addr(idx))
                 .collect::<Vec<_>>();
             let helper =
                 TxnFileHelper::new(max_chunk_size, endpoints, self.security_mgr.clone()).unwrap();

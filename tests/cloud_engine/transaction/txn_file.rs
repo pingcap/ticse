@@ -19,9 +19,8 @@ use tikv_util::time::Instant;
 
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
-#[allow(clippy::redundant_clone)]
 #[test]
-fn test_txn_file() {
+fn test_txn_file_commands() {
     test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
@@ -38,7 +37,7 @@ fn test_txn_file() {
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids.clone());
+    req.set_txn_file_chunks(chunk_ids);
     req.set_primary_lock(primary_lock.clone());
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
@@ -64,7 +63,7 @@ fn test_txn_file() {
     let mut req = TxnHeartBeatRequest::new();
     req.set_context(ctx.clone());
     req.set_start_version(start_ts);
-    req.set_primary_lock(primary_lock.clone());
+    req.set_primary_lock(primary_lock);
     req.set_advise_lock_ttl(10000);
     req.set_is_txn_file(true);
     let resp = kv_client.kv_txn_heart_beat(&req).unwrap();
@@ -84,8 +83,8 @@ fn test_txn_file() {
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_primary_lock(primary_lock.clone());
+    req.set_txn_file_chunks(chunk_ids);
+    req.set_primary_lock(primary_lock);
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
@@ -104,8 +103,8 @@ fn test_txn_file() {
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_primary_lock(primary_lock.clone());
+    req.set_txn_file_chunks(chunk_ids);
+    req.set_primary_lock(primary_lock);
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
@@ -124,15 +123,15 @@ fn test_txn_file() {
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
-    req.set_txn_file_chunks(chunk_ids.clone());
-    req.set_primary_lock(primary_lock.clone());
+    req.set_txn_file_chunks(chunk_ids);
+    req.set_primary_lock(primary_lock);
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
     kv_client.kv_prewrite(&req).unwrap();
 
     let mut req = CommitRequest::new();
-    req.set_context(ctx.clone());
+    req.set_context(ctx);
     req.set_start_version(start_ts);
     req.set_is_txn_file(true);
     let commit_ts = client.get_ts().into_inner();

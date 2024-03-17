@@ -1056,7 +1056,7 @@ impl ClusterClient {
         self.regions
             .get(&region_id)
             .and_then(|region| match options.peer_role {
-                RequestPeerRole::Leader => region.get_leader().map(|leader| (region, leader)),
+                RequestPeerRole::Leader => Some((region, region.get_leader())),
                 RequestPeerRole::Learner => {
                     let learner = region
                         .peers
