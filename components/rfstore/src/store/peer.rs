@@ -3300,8 +3300,20 @@ impl Peer {
             }
         };
         let propose_index = self.next_proposal_index();
+        info!(
+            "propose_normal peer {} term {} index {} encryption {:?}",
+            self.tag(),
+            self.term(),
+            propose_index,
+            self.encryption_key.as_ref().map(|k| k
+                .export()
+                .iter()
+                .map(|&num| format!("{:02X}", num))
+                .collect::<String>())
+        );
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
             let encryption_key = self.encryption_key.as_ref().unwrap();
+
             let buf = &mut self.encryption_buf;
             buf.truncate(0);
             req.write_to_vec(buf)?;

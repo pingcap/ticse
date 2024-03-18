@@ -16,8 +16,8 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvengine::{
-    encode_extra_txn_status_key, mvcc, util::PropertiesHelper, ChangeSet, Engine, SnapAccess,
-    UserMeta, ENCRYPTION_KEY, EXTRA_CF, LOCK_CF, MANUAL_MAJOR_COMPACTION,
+    encode_extra_txn_status_key, get_shard_property, mvcc, util::PropertiesHelper, ChangeSet,
+    Engine, SnapAccess, UserMeta, ENCRYPTION_KEY, EXTRA_CF, LOCK_CF, MANUAL_MAJOR_COMPACTION,
     MANUAL_MAJOR_COMPACTION_ENABLE, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
@@ -778,7 +778,7 @@ impl Applier {
                 ExecResult::RollbackMerge { region, .. } => {
                     self.region = region.clone();
                 }
-                ExecResult::RestoreShard { .. } => unreachable!(),
+                ExecResult::RestoreShard { .. } => {}
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -839,6 +839,22 @@ impl Applier {
                 key_ver,
                 &mut self.decryption_buf,
             );
+            let mut result = RaftCmdRequest::default();
+            result
+                .merge_from_bytes(&self.decryption_buf)
+                .unwrap_or_else(|_| {
+                    error!(
+                        "peer {}, term {}, index{}, invalid encryption_key: {:?}",
+                        tag,
+                        entry.get_term(),
+                        entry.get_index(),
+                        encryption_key
+                            .export()
+                            .iter()
+                            .map(|x| format!("{:02X}", x))
+                            .collect::<String>()
+                    );
+                });
             parse_data_at(&self.decryption_buf, index, tag)
         } else {
             parse_data_at(data, index, tag)
@@ -1319,6 +1335,27 @@ impl Applier {
             router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
         } else if cs.has_restore_shard() {
             debug_assert_eq!(self.region.get_region_epoch().get_version(), cs.shard_ver);
+            // The encryption key maybe updated after restore shard.
+            let snap = cs.get_restore_shard();
+            let master_key = ctx.engine.get_master_key();
+            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
+                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            info!(
+                "{} handle_apply_change_set_result, update encryption key {:?} to {:?}",
+                self.tag(),
+                self.encryption_key.as_ref().map(|k| k
+                    .export()
+                    .iter()
+                    .map(|&num| format!("{:02X}", num))
+                    .collect::<String>()),
+                encryption_key.as_ref().map(|k| k
+                    .export()
+                    .iter()
+                    .map(|&num| format!("{:02X}", num))
+                    .collect::<String>())
+            );
+            self.encryption_key = encryption_key;
+
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
         }
