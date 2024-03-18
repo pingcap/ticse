@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use kvengine::{
@@ -11,13 +11,18 @@ use kvproto::kvrpcpb::{
     BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
     ResolveLockRequest, TxnHeartBeatRequest,
 };
+use security::SecurityConfig;
 use test_cloud_server::{
-    client::{ClusterClient, RequestOptions},
+    client::{ClusterClient, ClusterClientOptions, CommitAction, RequestOptions, TxnWriteMethod},
+    oss::prepare_dfs,
     ServerCluster,
 };
+use test_pd_client::PdWrapper;
 use tikv_util::time::Instant;
 
-use crate::{alloc_node_id_vec, i_to_key, i_to_val};
+use crate::{alloc_node_id_vec, i_to_key, i_to_val, i_to_val_opt};
+
+const NODES_COUNT: usize = 3;
 
 #[test]
 fn test_txn_file_commands() {
@@ -140,6 +145,113 @@ fn test_txn_file_commands() {
 
     verify_range(&mut client, 0, 300);
     cluster.stop();
+}
+
+#[test]
+fn test_txn_file_basic() {
+    test_util::init_log_for_test();
+
+    test_txn_file_basic_impl(true);
+}
+
+fn test_txn_file_basic_impl(enable_inner_key_off: bool) {
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+    let mut cluster = ServerCluster::new_opt(
+        node_ids,
+        |_, conf| {
+            conf.dfs = dfs_config.clone();
+            conf.enable_inner_key_offset = enable_inner_key_off;
+        },
+        pd_wrapper,
+    );
+    cluster.start_tikv_workers(1, 2, false);
+    cluster.wait_region_replicated(&[], 3);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+
+    {
+        // To work around the issue that data not existed in ref store will not be
+        // checked.
+        let guard = client.ref_store();
+        let mut ref_store = guard.lock().unwrap();
+        for k in 0..100 {
+            ref_store.del_kv(i_to_key(k));
+        }
+    }
+
+    {
+        client
+            .try_put_kv(
+                0..10,
+                i_to_key,
+                i_to_val_opt("value0_", 3),
+                CommitAction::SyncCommit,
+                TxnWriteMethod::FileBased,
+            )
+            .unwrap();
+        client.verify_data_with_ref_store();
+    }
+
+    {
+        // Verify locks of committed txn.
+        client
+            .try_put_kv(
+                1..11,
+                i_to_key,
+                i_to_val_opt("value1_", 3),
+                CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+                TxnWriteMethod::FileBased,
+            )
+            .unwrap();
+        let guard = client.ref_store();
+        let ref_store = guard.lock().unwrap();
+        let cnt = client
+            .verify_data_with_given_ref_store(
+                &ref_store,
+                Some((&i_to_key(6), &i_to_key(11))),
+                &RequestOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(cnt, 5);
+    }
+
+    {
+        // Verify rollback & resolve locks.
+        client
+            .try_put_kv(
+                2..12,
+                i_to_key,
+                i_to_val_opt("value2_", 3),
+                CommitAction::NoCommit,
+                TxnWriteMethod::FileBased,
+            )
+            .unwrap();
+        let guard = client.ref_store();
+        let ref_store = guard.lock().unwrap();
+        let start = Instant::now_coarse();
+        let cnt = client
+            .verify_data_with_given_ref_store(
+                &ref_store,
+                Some((&i_to_key(7), &i_to_key(12))),
+                &RequestOptions::default(),
+            )
+            .expect("verify data");
+        assert_eq!(cnt, 5);
+        // Wait until locks expired.
+        assert!(start.saturating_elapsed() > Duration::from_secs(2));
+    }
+
+    cluster.stop();
+    oss.shutdown();
 }
 
 fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {

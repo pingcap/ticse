@@ -99,7 +99,7 @@ impl TxnFileHelper {
         let data = buf.freeze();
         let resp = self
             .cli
-            .request("/txn_chunk", Method::POST, Some(data))
+            .request("txn_chunk", Method::POST, Some(data))
             .await?;
         let resp: CreateTxnChunkResp = serde_json::from_slice(&resp)?;
         Ok(resp.chunk_id)

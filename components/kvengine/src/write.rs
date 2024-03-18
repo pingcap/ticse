@@ -116,7 +116,7 @@ impl Engine {
     pub fn switch_mem_table(&self, shard: &Shard, version: u64) {
         let data = shard.get_data();
         let mem_table = data.get_writable_mem_table();
-        if mem_table.size() == 0 {
+        if mem_table.flushable_size() == 0 {
             return;
         }
         mem_table.set_version(version);
@@ -248,8 +248,9 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
-        let size = mem_tbl.size();
+        let size = mem_tbl.flushable_size();
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+            info!("{} write: switch mem-table", shard.tag(); "size" => size, "wb.switch_mem_table" => wb.switch_mem_table);
             self.switch_mem_table(&shard, version);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
@@ -298,11 +299,17 @@ impl Engine {
         Self::merge_txn_file_ref(shard, txn_file_ref, is_rollback);
 
         // lock txn files will be merged into ShardData.
-        Self::merge_lock_txn_files(&mut lock_txn_files, &txn_file, is_commit || is_rollback);
+        Self::merge_lock_txn_files(
+            shard,
+            &mut lock_txn_files,
+            &txn_file,
+            is_commit || is_rollback,
+        );
 
         // commit txn files will be added to the writable mem-table.
         let mut mem_tbls = old_data.mem_tbls.clone();
         if is_commit {
+            info!("{} write txn file ref, add to mem-table", shard.tag(); "txn_file" => ?txn_file);
             mem_tbls[0] = old_data
                 .get_writable_mem_table()
                 .add_write_cf_txn_files(txn_file);
@@ -334,21 +341,26 @@ impl Engine {
             .position(|x| x.start_ts == wb_ref.start_ts)
         {
             if is_rollback {
+                info!("{} merge txn file ref, remove by rollback", shard.tag(); "idx" => idx, "old_ref" => ?shard_refs[idx], "wb_ref" => ?wb_ref);
                 shard_refs.remove(idx);
             } else {
+                info!("{} merge txn file ref, replace by commit", shard.tag(); "idx" => idx, "old_ref" => ?shard_refs[idx], "wb_ref" => ?wb_ref);
                 shard_refs[idx] = wb_ref;
             }
         } else {
             debug_assert!(wb_ref.get_user_meta().is_empty());
+            info!("{} merge txn file ref, push by lock", shard.tag(); "idx" => shard_refs.len(), "wb_ref" => ?wb_ref);
             shard_refs.push(wb_ref);
         }
         shard_txn_file_refs.set_txn_file_refs(shard_refs.into());
+        info!("{} merge txn file ref", shard.tag(); "shard_txn_file_refs (merged)" => ?shard_txn_file_refs);
         shard
             .properties
             .set(TXN_FILE_REF, &shard_txn_file_refs.write_to_bytes().unwrap());
     }
 
     fn merge_lock_txn_files(
+        shard: &Shard,
         shard_lock_txn_files: &mut Vec<TxnFile>,
         txn_file: &TxnFile,
         is_commit_or_rollback: bool,
@@ -358,12 +370,15 @@ impl Engine {
             .position(|x| x.start_ts() == txn_file.start_ts())
         {
             if is_commit_or_rollback {
-                shard_lock_txn_files.remove(idx);
+                let old_ref = shard_lock_txn_files.remove(idx);
+                info!("{} merge lock txn files, remove by commit/rollback", shard.tag(); "idx" => idx, "old_ref" => ?old_ref, "txn_file" => ?txn_file, "flushable_size" => txn_file.flushable_size());
             } else {
-                shard_lock_txn_files[idx] = txn_file.clone()
+                let old_ref = std::mem::replace(&mut shard_lock_txn_files[idx], txn_file.clone());
+                info!("{} merge lock txn files, replace by lock", shard.tag(); "idx" => idx, "old_ref" => ?old_ref, "txn_file" => ?txn_file, "flushable_size" => txn_file.flushable_size());
             }
         } else {
             debug_assert!(!is_commit_or_rollback);
+            info!("{} merge lock txn files, push by lock", shard.tag(); "idx" => shard_lock_txn_files.len(), "txn_file" => ?txn_file, "flushable_size" => txn_file.flushable_size());
             shard_lock_txn_files.push(txn_file.clone());
         }
     }

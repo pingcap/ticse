@@ -541,6 +541,7 @@ impl Applier {
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+        info!("{} exec txn file ref", self.tag(); "wb.property(TXN_FILE_REF)" => ?txn_file_refs);
         wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
     }
 

@@ -127,7 +127,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 /// mem-table would be applied lately than in `ShardMeta`.
 #[inline]
 pub fn is_property_need_flush(key: &str) -> bool {
-    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
+    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY || key == TXN_FILE_REF)
 }
 
 impl Deref for Shard {
@@ -814,10 +814,11 @@ impl Shard {
         if let Some(val) = self.get_property(TXN_FILE_REF) {
             let mut txn_file_refs = TxnFileRefs::new();
             txn_file_refs.merge_from_bytes(&val).unwrap();
-            info!("before clear refs {:?}", txn_file_refs);
+            info!("{} clear finished txn file ref", self.tag(); "before" => ?txn_file_refs);
             let mut refs = txn_file_refs.take_txn_file_refs().into_vec();
             refs.retain(|r| r.get_version() > version || !r.get_lock_val_prefix().is_empty());
             txn_file_refs.set_txn_file_refs(refs.into());
+            info!("{} clear finished txn file ref", self.tag(); "after" => ?txn_file_refs);
             let new_val = txn_file_refs.write_to_bytes().unwrap();
             self.set_property(TXN_FILE_REF, &new_val);
         }

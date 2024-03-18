@@ -12,10 +12,10 @@ use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::{L0Create, TxnFileRefs};
+use log_wrappers::Value;
 use protobuf::Message;
-use slog_global::info;
 use tikv_util::{
-    mpsc,
+    info, mpsc,
     time::{monotonic_raw_now, timespec_to_ns},
     Either,
 };
@@ -132,10 +132,11 @@ impl Engine {
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         let max_ts = m.data_max_ts();
         info!(
-            "{} flush mem-table version {}, size {}, data max ts {}",
+            "{} flush mem-table version {}, size {}, flushable_size {}, data max ts {}",
             tag,
             flush_version,
             m.size(),
+            m.flushable_size(),
             max_ts,
         );
         let flush = cs.mut_flush();
@@ -145,9 +146,12 @@ impl Engine {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
+                info!("{} flush property", tag; "key" => &key, "val" => Value::value(&val));
                 if is_property_need_flush(&key) {
                     if key == TXN_FILE_REF {
+                        info!("{} clear finished txn files", tag; "before" => Value::value(&val));
                         val = clear_finished_txn_files(val);
+                        info!("{} clear finished txn files", tag; "after" => Value::value(&val));
                     }
                     filtered_props.mut_keys().push(key);
                     filtered_props.mut_values().push(val);

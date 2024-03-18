@@ -3,12 +3,13 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU16, Ordering::Relaxed},
+        Arc, Mutex,
+    },
     thread::sleep,
     time::Duration,
 };
-use std::sync::atomic::AtomicU16;
-use std::sync::atomic::Ordering::Relaxed;
 
 use cloud_server::TikvServer;
 use cloud_worker::CloudWorker;
@@ -719,7 +720,9 @@ impl ServerCluster {
         if self.tikv_workers.is_empty() {
             None
         } else {
-            let endpoints = self.tikv_workers.keys()
+            let endpoints = self
+                .tikv_workers
+                .keys()
                 .map(|&idx| Self::tikv_worker_addr(idx))
                 .collect::<Vec<_>>();
             let helper =

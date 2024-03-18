@@ -45,8 +45,8 @@ impl TxnFileCommand {
             Some(txn_types::Lock::parse(&txn_file_ref.lock_val_prefix).unwrap())
         };
         info!(
-            "new txn file command {:?}, lock {:?}",
-            txn_file_ref, lock_prefix
+            "new txn file command {:?}, txn_file_ref {:?}, lock {:?}",
+            inner_cmd, txn_file_ref, lock_prefix
         );
         Command::TxnFile(TxnFileCommand {
             inner_cmd: Some(Box::new(inner_cmd)),
@@ -442,17 +442,39 @@ impl TxnFileCommand {
     fn process_rollback(
         &mut self,
         snap_access: &SnapAccess,
+        keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         if snap_access
             .get_lock_txn_file(self.txn_file_ref.start_ts)
             .is_none()
         {
-            return Err(ErrorInner::TxnLockNotFound {
-                start_ts: self.txn_file_ref.start_ts.into(),
-                commit_ts: Default::default(),
-                key: vec![],
+            if let Some(keys) = keys {
+                let mut cloud_reader = CloudReader::new(snap_access.clone(), true);
+                for key in keys {
+                    match self
+                        .process_check_txn_status_missing_lock(&mut cloud_reader, key.clone())?
+                    {
+                        TxnStatus::RolledBack | TxnStatus::LockNotExist => {}
+                        TxnStatus::Committed { commit_ts } => {
+                            return Err(ErrorInner::Committed {
+                                start_ts: self.ts(),
+                                commit_ts,
+                                key: key.into_raw()?,
+                            }
+                            .into());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                return Ok(ProcessResult::Res);
+            } else {
+                return Err(ErrorInner::TxnLockNotFound {
+                    start_ts: self.txn_file_ref.start_ts.into(),
+                    commit_ts: Default::default(),
+                    key: vec![],
+                }
+                .into());
             }
-            .into());
         }
         self.modified = true;
         Ok(ProcessResult::Res)
@@ -475,7 +497,8 @@ impl TxnFileCommand {
                 );
             }
         }
-        self.process_check_txn_status_missing_lock(&mut reader, primary_key)
+        let txn_status = self.process_check_txn_status_missing_lock(&mut reader, primary_key)?;
+        Ok(ProcessResult::TxnStatus { txn_status })
     }
 
     fn process_check_txn_status_lock_exists(
@@ -529,7 +552,7 @@ impl TxnFileCommand {
         &mut self,
         reader: &mut CloudReader,
         primary_key: Key,
-    ) -> crate::storage::mvcc::Result<ProcessResult> {
+    ) -> crate::storage::mvcc::Result<TxnStatus> {
         let txn_status =
             match reader.get_txn_commit_record(&primary_key, self.txn_file_ref.start_ts.into())? {
                 TxnCommitRecord::SingleRecord { commit_ts, write } => {
@@ -542,7 +565,7 @@ impl TxnFileCommand {
                 TxnCommitRecord::None { .. } => TxnStatus::LockNotExist,
                 _ => unreachable!(),
             };
-        Ok(ProcessResult::TxnStatus { txn_status })
+        Ok(txn_status)
     }
 
     fn process_txn_heartbeat(
@@ -583,9 +606,10 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
         commit_ts: TimeStamp,
+        resolve_keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         if commit_ts.is_zero() {
-            return self.process_rollback(snap_access);
+            return self.process_rollback(snap_access, resolve_keys);
         }
         self.process_commit(snap_access, commit_ts)?;
         Ok(ProcessResult::Res)
@@ -597,7 +621,7 @@ impl TxnFileCommand {
         mut resolve_lock: ResolveLock,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let um = UserMeta::from_slice(self.txn_file_ref.get_user_meta());
-        self.process_resolve_txn_lock(snap_access, um.commit_ts.into())?;
+        self.process_resolve_txn_lock(snap_access, um.commit_ts.into(), None)?;
         resolve_lock.txn_file_status.remove(&self.ts());
         if resolve_lock.txn_file_status.is_empty() && resolve_lock.txn_status.is_empty() {
             // All locks are resolved.
@@ -668,7 +692,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap)?,
             Command::Commit(commit) => self.process_commit(snap, commit.commit_ts)?,
-            Command::Rollback(_) => self.process_rollback(snap)?,
+            Command::Rollback(_) => self.process_rollback(snap, None)?,
             Command::TxnHeartBeat(txn_heartbeat) => {
                 let primary_key = txn_heartbeat.primary_key.to_raw().unwrap();
                 self.process_txn_heartbeat(snap, primary_key, txn_heartbeat.advise_ttl)?
@@ -681,7 +705,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
             )?,
             Command::ResolveLock(resolve) => self.process_resolve_lock(snap, resolve)?,
             Command::ResolveLockLite(resolve) => {
-                self.process_resolve_txn_lock(snap, resolve.commit_ts)?
+                self.process_resolve_txn_lock(snap, resolve.commit_ts, Some(resolve.resolve_keys))?
             }
             _ => {
                 return Err(box_err!("unsupported txn file command"));

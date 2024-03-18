@@ -605,6 +605,7 @@ impl ClusterClient {
         rollback_if_not_exist: bool,
         force_sync_commit: bool,
         resolving_pessimistic_lock: bool,
+        is_txn_file: bool,
     ) -> Result<kvrpcpb::CheckTxnStatusResponse> {
         let stat_time = Instant::now();
         let timeout = Duration::from_secs(5);
@@ -624,6 +625,7 @@ impl ClusterClient {
             req.set_rollback_if_not_exist(rollback_if_not_exist);
             req.set_force_sync_commit(force_sync_commit);
             req.set_resolving_pessimistic_lock(resolving_pessimistic_lock);
+            req.set_is_txn_file(is_txn_file);
             // TODO: req.set_verify_is_primary
             let result = client.kv_check_txn_status(&req);
             if result.is_err() {
@@ -668,12 +670,22 @@ impl ClusterClient {
         start_version: u64,
         commit_version: Option<u64>,
         key: Vec<u8>,
+        is_txn_file: bool,
         clean_regions: &mut HashSet<RegionIdVer>,
     ) -> Result<()> {
         let stat_time = Instant::now();
         let timeout = Duration::from_secs(15);
         let mut last_err: Option<Error> = None;
         let mut tag = ShardTag::default();
+
+        let mut req = kvrpcpb::ResolveLockRequest::default();
+        req.set_start_version(start_version);
+        if let Some(commit_version) = commit_version {
+            req.set_commit_version(commit_version);
+        }
+        req.set_keys(vec![key.clone()].into());
+        req.set_is_txn_file(is_txn_file);
+
         while stat_time.saturating_elapsed() < timeout {
             let region = self.get_region_by_key(&key);
             if clean_regions.contains(&region.id_ver()) {
@@ -683,12 +695,14 @@ impl ClusterClient {
             let ctx = self.new_rpc_ctx(region.id).unwrap();
             tag = Self::tag_from_ctx(&ctx);
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
-            let mut req = kvrpcpb::ResolveLockRequest::default();
+            // let mut req = kvrpcpb::ResolveLockRequest::default();
             req.set_context(ctx);
-            req.set_start_version(start_version);
-            if let Some(commit_version) = commit_version {
-                req.set_commit_version(commit_version);
-            }
+            // req.set_start_version(start_version);
+            // if let Some(commit_version) = commit_version {
+            //     req.set_commit_version(commit_version);
+            // }
+            // req.set_is_txn_file(is_txn_file);
+            info!("{} kv_resolve_lock", tag; "req" => ?req);
             let result = client.kv_resolve_lock(&req);
             if result.is_err() {
                 last_err = Some(box_err!(
@@ -1467,6 +1481,10 @@ impl ClusterClient {
             ));
         }
         Ok(())
+    }
+
+    pub fn ref_store(&self) -> Arc<Mutex<RefStore>> {
+        self.ref_store.clone()
     }
 
     pub fn ref_store_contains_key(&self, key: &[u8]) -> bool {
