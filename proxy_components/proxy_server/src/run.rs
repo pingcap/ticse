@@ -607,6 +607,11 @@ impl<ER: RaftEngine> TiKvServer<ER> {
         let pd_client =
             Self::connect_to_pd_cluster(&mut config, env.clone(), Arc::clone(&security_mgr));
 
+        #[cfg(feature = "external-jemalloc")]
+        info!("linked with external jemalloc");
+        #[cfg(not(feature = "external-jemalloc"))]
+        info!("linked without external jemalloc");
+
         // Initialize and check config
         info!("using proxy config"; "config" => ?proxy_config);
 
