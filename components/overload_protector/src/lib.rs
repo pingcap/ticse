@@ -36,14 +36,14 @@ pub struct CopTaskStats {
 #[serde(rename_all = "kebab-case")]
 pub struct OverloadConfig {
     pub enable: bool,
-    // If a transaction cumulatively read more than max_keys or more than max_data_size, it will be 
-    // considered as an overload transaction. Upcoming coprocesor read requests of the same transaction
-    // will be rejected by the coprocessor with an 'OverloadProtection' error.
+    // If a transaction cumulatively read more than max_keys or more than max_data_size, it will be
+    // considered as an overload transaction. Upcoming coprocesor read requests of the same
+    // transaction will be rejected by the coprocessor with an 'OverloadProtection' error.
     pub max_keys: u64,
     pub max_data_size: ReadableSize,
 
-    // If a transaction read less than discard_keys during 'process_interval', it will not be taken into account
-    // when calculating the cumulative read requests and data size.
+    // If a transaction read less than discard_keys during 'process_interval', it will not be taken
+    // into account when calculating the cumulative read requests and data size.
     #[online_config(skip)]
     pub discard_keys: u64,
 
@@ -51,8 +51,8 @@ pub struct OverloadConfig {
     #[online_config(skip)]
     pub process_interval: ReadableDuration,
 
-    // If a task's physical time has a gap to now and exceeds task_expire, and its stats will not be taken into account
-    // for the next round of calculation.
+    // If a task's physical time has a gap to now and exceeds task_expire, and its stats will not
+    // be taken into account for the next round of calculation.
     #[online_config(skip)]
     pub task_expire: ReadableDuration,
 }
@@ -170,8 +170,10 @@ impl OverloadProtectorWorker {
     fn process_cop_task_stats(&mut self) {
         let mut not_expired_tasks = HashMap::with_capacity(self.cop_tasks.len());
         // Todo:
-        // If a task is calculated as an overload task, it will stay in the overload_tasks map forever. There is a potential
-        // risk that the map will grow infinitely. We need to find a way to remove the task from the map after a certain period.
+        // If a task is calculated as an overload task, it will stay in the
+        // overload_tasks map forever. There is a potential risk that the map
+        // will grow infinitely. We need to find a way to remove the task from the map
+        // after a certain period.
         let mut new_overloads = self.overload_tasks.clone();
         let now = TimeStamp::physical_now();
         let task_expire_ms = self.config.task_expire.as_millis();
@@ -186,7 +188,8 @@ impl OverloadProtectorWorker {
                 continue;
             }
 
-            // If the task reads more than max_keys or max_data_size, it will be considered as an overload task.
+            // If the task reads more than max_keys or max_data_size, it will be considered
+            // as an overload task.
             if stats.num_keys > self.config.max_keys
                 || stats.data_size > self.config.max_data_size.0
             {
@@ -199,8 +202,9 @@ impl OverloadProtectorWorker {
             let task_physical_time = TimeStamp::new(task_id).physical();
             if now.saturating_sub(task_physical_time) > task_expire_ms {
                 // Todo:
-                // In the future if we support stale read, a stale read request's physical time might have a gap
-                // with the current time, we probably need to find a better way like amw to handle this case.
+                // In the future if we support stale read, a stale read request's physical time
+                // might have a gap with the current time, we probably need to
+                // find a better way like amw to handle this case.
                 continue;
             }
 
