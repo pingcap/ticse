@@ -6,7 +6,7 @@
 #![feature(min_specialization)]
 #![feature(test)]
 #![feature(str_internals)]
-
+#![feature(pointer_is_aligned)]
 #[macro_use]
 extern crate num_derive;
 #[macro_use]
