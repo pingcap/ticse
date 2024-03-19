@@ -334,7 +334,20 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+        match self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache) {
+            Ok(block) => Ok(block),
+            Err(e) => {
+                error!(
+                    "load_block failed, encryption {:?}",
+                    self.encryption_key.as_ref().map(|k| k
+                        .export()
+                        .iter()
+                        .map(|&num| format!("{:02X}", num))
+                        .collect::<String>())
+                );
+                Err(e)
+            }
+        }
     }
 
     fn load_block_by_addr_len(

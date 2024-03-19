@@ -16,7 +16,6 @@ use std::{
 
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
-use kvengine::{get_shard_property, ENCRYPTION_KEY};
 use kvproto::{
     metapb::{self, Region, RegionEpoch},
     pdpb,
@@ -1208,11 +1207,7 @@ impl<'a> StoreMsgHandler<'a> {
             "register region {}, peer {}, encryption_key {:?}",
             tag,
             peer.peer.peer_id(),
-            peer.peer.encryption_key.as_ref().map(|k| k
-                .export()
-                .iter()
-                .map(|&num| format!("{:02X}", num))
-                .collect::<String>()),
+            peer.peer.encryption_key,
         );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
@@ -1889,27 +1884,6 @@ impl<'a> StoreMsgHandler<'a> {
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let tag = peer_fsm.peer.tag();
         debug_assert_eq!(region.get_region_epoch().get_version(), ver, "{}", tag);
-
-        // The encryption key maybe updated after restore shard.
-        let snap = cs.get_restore_shard();
-        let master_key = self.ctx.global.engines.kv.get_master_key();
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
-        info!(
-            "{} on_restore_shard_result, update encryption key {:?} => {:?}",
-            peer_fsm.peer.tag(),
-            peer_fsm.peer.encryption_key.as_ref().map(|k| k
-                .export()
-                .iter()
-                .map(|&num| format!("{:02X}", num))
-                .collect::<String>()),
-            encryption_key.as_ref().map(|k| k
-                .export()
-                .iter()
-                .map(|&num| format!("{:02X}", num))
-                .collect::<String>())
-        );
-        peer_fsm.peer.encryption_key = encryption_key.clone();
 
         region.mut_region_epoch().set_version(ver + 1);
         info!(

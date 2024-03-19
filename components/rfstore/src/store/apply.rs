@@ -778,7 +778,7 @@ impl Applier {
                 ExecResult::RollbackMerge { region, .. } => {
                     self.region = region.clone();
                 }
-                ExecResult::RestoreShard { .. } => {}
+                ExecResult::RestoreShard { .. } => unreachable!(),
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -839,22 +839,6 @@ impl Applier {
                 key_ver,
                 &mut self.decryption_buf,
             );
-            let mut result = RaftCmdRequest::default();
-            result
-                .merge_from_bytes(&self.decryption_buf)
-                .unwrap_or_else(|_| {
-                    error!(
-                        "peer {}, term {}, index{}, invalid encryption_key: {:?}",
-                        tag,
-                        entry.get_term(),
-                        entry.get_index(),
-                        encryption_key
-                            .export()
-                            .iter()
-                            .map(|x| format!("{:02X}", x))
-                            .collect::<String>()
-                    );
-                });
             parse_data_at(&self.decryption_buf, index, tag)
         } else {
             parse_data_at(data, index, tag)
@@ -1034,6 +1018,20 @@ impl Applier {
             return Err(box_err!("split conflict with conf change"));
         }
         let cs = cs.unwrap();
+        // Applier `encryption_key` should be updated after split to a whole keyspace
+        // with encryption enabled.
+        let encryption_key = if let Some(properties) = cs
+            .get_split()
+            .get_new_shards()
+            .iter()
+            .find(|s| s.get_shard_id() == self.region_id())
+        {
+            let master_key = ctx.engine.get_master_key();
+            get_shard_property(ENCRYPTION_KEY, properties)
+                .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
+        } else {
+            None
+        };
         let mut resp = AdminResponse::default();
         if let Err(err) = ctx.engine.split(cs, RAFT_INIT_LOG_INDEX) {
             // This must be a follower that fall behind, we need to pause the apply and wait
@@ -1044,6 +1042,8 @@ impl Applier {
                 err
             );
         }
+        self.encryption_key = encryption_key;
+
         self.snap.take(); // snapshot is outdated.
         // clear the cache here or the locks doesn't belong to the new range would never
         // have chance to delete.
@@ -1335,25 +1335,12 @@ impl Applier {
             router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
         } else if cs.has_restore_shard() {
             debug_assert_eq!(self.region.get_region_epoch().get_version(), cs.shard_ver);
-            // The encryption key maybe updated after restore shard.
+            // Applier encryption_key may be updated after branching with encryption
+            // enabled.
             let snap = cs.get_restore_shard();
             let master_key = ctx.engine.get_master_key();
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
-            info!(
-                "{} handle_apply_change_set_result, update encryption key {:?} to {:?}",
-                self.tag(),
-                self.encryption_key.as_ref().map(|k| k
-                    .export()
-                    .iter()
-                    .map(|&num| format!("{:02X}", num))
-                    .collect::<String>()),
-                encryption_key.as_ref().map(|k| k
-                    .export()
-                    .iter()
-                    .map(|&num| format!("{:02X}", num))
-                    .collect::<String>())
-            );
             self.encryption_key = encryption_key;
 
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
@@ -1446,7 +1433,12 @@ impl Applier {
         }
     }
 
-    fn handle_prepare_change_set(&mut self, ctx: &mut ApplyContext, cs: kvenginepb::ChangeSet) {
+    fn handle_prepare_change_set(
+        &mut self,
+        ctx: &mut ApplyContext,
+        cs: kvenginepb::ChangeSet,
+        encryption_key: Option<EncryptionKey>,
+    ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
                 .pause(cs.sequence, &format!("{} ingest", self.tag()));
@@ -1462,7 +1454,7 @@ impl Applier {
         std::thread::spawn(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
-            let res = engine.prepare_change_set(cs, !is_leader, None);
+            let res = engine.prepare_change_set(cs, !is_leader, None, encryption_key);
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
     }
@@ -1524,9 +1516,10 @@ impl Applier {
 
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
+        let encryption_key = self.encryption_key.clone();
         std::thread::spawn(move || {
             tikv_util::set_current_region(source.shard_id);
-            let res = engine.prepare_change_set(source, !is_leader, None);
+            let res = engine.prepare_change_set(source, !is_leader, None, encryption_key);
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -1661,8 +1654,8 @@ impl Applier {
                     .insert(pending_split.sequence, pending_split);
                 self.maybe_pause_for_split_merge();
             }
-            ApplyMsg::PrepareChangeSet(cs) => {
-                self.handle_prepare_change_set(ctx, cs);
+            ApplyMsg::PrepareChangeSet { cs, encryption_key } => {
+                self.handle_prepare_change_set(ctx, cs, encryption_key);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
