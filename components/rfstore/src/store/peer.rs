@@ -645,7 +645,7 @@ impl Peer {
         self.raft_group.raft.raft_log.last_index() + 1
     }
 
-    pub(crate) fn maybe_destroy(&mut self, ctx: &RaftContext) -> bool {
+    pub(crate) fn maybe_destroy(&mut self, ctx: &RaftContext, by_merge: bool) -> bool {
         if self.pending_remove {
             info!(
                 "is being destroyed, skip";
@@ -679,6 +679,8 @@ impl Peer {
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
             );
+            self.delay_destroy = true;
+            self.delay_destroy_merged = by_merge;
             return false;
         }
         self.pending_remove = true;

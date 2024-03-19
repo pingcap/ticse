@@ -662,7 +662,7 @@ impl<'a> PeerMsgHandler<'a> {
                 true
             }
             cmp::Ordering::Greater => {
-                self.maybe_destroy();
+                self.maybe_destroy(false);
                 true
             }
             cmp::Ordering::Equal => false,
@@ -690,7 +690,7 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "to_peer" => ?msg.get_to_peer(),
         );
-        self.maybe_destroy();
+        self.maybe_destroy(false);
     }
 
     fn on_stale_merge(&mut self, target_region_id: u64, from_peer_id: u64) {
@@ -710,7 +710,7 @@ impl<'a> PeerMsgHandler<'a> {
         // index. If the merge succeed, all source peers are impossible in apply
         // snapshot state and must be initialized.
         // So `maybe_destroy` must succeed here.
-        self.maybe_destroy();
+        self.maybe_destroy(true);
     }
 
     // Returns `Vec<(u64, bool)>` indicated (source_region_id, merge_to_this_peer)
@@ -2194,8 +2194,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn maybe_destroy(&mut self) {
-        if self.fsm.peer.maybe_destroy(self.ctx) {
+    fn maybe_destroy(&mut self, by_merge: bool) {
+        if self.fsm.peer.maybe_destroy(self.ctx, by_merge) {
             // Destroy the apply fsm first, wait for the reply msg from apply fsm
             self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
                 region_id: self.region_id(),
