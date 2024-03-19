@@ -1217,8 +1217,10 @@ impl BackupCluster {
             if leader.raft_state.get_commit() < leader.raft_state.get_last_index() {
                 // If we tolerate error, the actual leader maybe missing, it's possible that the
                 // most up-to-date follower's last_index is already committed.
-                // It's ok that the original cluster at that time has not committed to
-                // the last index, the data will be truncated by the backup ts anyway.
+                // It's possible that the original cluster eventually not committed to
+                // the last index, and the last index contains commit primary key timestamp
+                // lower than backup ts. But the probability is very low and the
+                // data is still consistent.
                 let mut hard_state = leader.raft_state.get_hard_state();
                 hard_state.set_commit(leader.raft_state.get_last_index());
                 leader.raft_state.set_hard_state(&hard_state);
