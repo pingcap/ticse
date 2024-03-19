@@ -1820,7 +1820,12 @@ impl<'a> StoreMsgHandler<'a> {
             // The source peer may have dependents, we should not destroy it directly.
             // By sending a gc raft message, the source peer will call maybe_destory to
             // check dependents before destroy.
-            let source_peer_fsm = source_peer.peer_fsm.lock().unwrap();
+            let mut source_peer_fsm = source_peer.peer_fsm.lock().unwrap();
+            if source_peer_fsm.peer.pending_merge_state.is_none() {
+                let mut merge_state = kvproto::raft_serverpb::MergeState::default();
+                merge_state.set_target(region.clone());
+                source_peer_fsm.peer.pending_merge_state = Some(merge_state);
+            }
             let source_peer = source_peer_fsm.get_peer().peer.clone();
             drop(source_peer_fsm);
             let mut gc_msg = RaftMessage::new();
