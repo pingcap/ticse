@@ -679,6 +679,7 @@ impl Peer {
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
             );
+            self.pending_remove = true;
             self.delay_destroy = true;
             self.delay_destroy_merged = by_merge;
             return false;
