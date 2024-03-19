@@ -337,14 +337,7 @@ impl SsTableCore {
         match self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache) {
             Ok(block) => Ok(block),
             Err(e) => {
-                error!(
-                    "load_block failed, encryption {:?}",
-                    self.encryption_key.as_ref().map(|k| k
-                        .export()
-                        .iter()
-                        .map(|&num| format!("{:02X}", num))
-                        .collect::<String>())
-                );
+                error!("load_block failed, encryption {:?}", self.encryption_key);
                 Err(e)
             }
         }
