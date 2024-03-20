@@ -29,6 +29,7 @@ use kvproto::{
         ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
     },
 };
+use log_wrappers::Value;
 use pd_client::{new_bucket_write_stats, BucketStat};
 use prometheus::local::LocalHistogram;
 use protobuf::{Message, RepeatedField};
@@ -490,7 +491,7 @@ impl Applier {
         wb: &mut kvengine::WriteBatch,
         txn_file_ref: TxnFileRef,
     ) {
-        info!("apply txn file ref {:?}", txn_file_ref);
+        info!("{} apply txn file ref {:?}", self.tag(), txn_file_ref);
         if !txn_file_ref.user_meta.is_empty() {
             let txn_file_um = UserMeta::from_slice(&txn_file_ref.user_meta);
             let snap = engine
@@ -523,7 +524,20 @@ impl Applier {
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
-                    let primary_lock = txn_types::Lock::parse(item.get_value()).unwrap();
+                    let primary_lock =
+                        txn_types::Lock::parse(item.get_value()).unwrap_or_else(|err| {
+                            panic!(
+                                "{} apply txn file ref: parse lock error: {:?}, value {}",
+                                self.tag(),
+                                err,
+                                &Value::value(item.get_value())
+                            );
+                        });
+                    info!(
+                        "{} apply txn file ref: primary lock {:?}",
+                        self.tag(),
+                        primary_lock
+                    );
                     if primary_lock.lock_type == LockType::Lock {
                         let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
                         let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
@@ -541,7 +555,7 @@ impl Applier {
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
-        info!("{} exec txn file ref", self.tag(); "wb.property(TXN_FILE_REF)" => ?txn_file_refs);
+        info!("{} apply txn file ref", self.tag(); "wb.property(TXN_FILE_REF)" => ?txn_file_refs);
         wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
     }
 

@@ -39,25 +39,34 @@ impl TxnFileHelper {
 }
 
 impl TxnFileHelper {
-    pub async fn build_txn_chunks(&self, muts: Vec<Mutation>) -> Result<Vec<TxnFileChunk>> {
+    pub async fn build_txn_chunks(
+        &self,
+        muts: Vec<Mutation>,
+        inner_key_off: usize,
+    ) -> Result<Vec<TxnFileChunk>> {
         if muts.is_empty() {
             return Ok(vec![]);
         }
 
         let total_size = muts
             .iter()
-            .map(|m| m.key.len() + m.value.len() + TXN_ENTRY_OVERHEAD)
+            .map(|m| m.key.len() - inner_key_off + m.value.len() + TXN_ENTRY_OVERHEAD)
             .sum::<usize>()
             + TXN_CHUNK_OVERHEAD;
         let mut buf = BytesMut::with_capacity(total_size.min(self.max_chunk_size));
 
-        let mut smallest = None;
-        // let mut last_key = Bytes::new();
+        let mut outer_smallest = None;
         let mut chunks = vec![];
 
         for (i, m) in muts.iter().enumerate() {
+            let key = if inner_key_off > 0 {
+                m.key.slice(inner_key_off..)
+            } else {
+                m.key.clone()
+            };
+
             if !buf.is_empty()
-                && buf.len() + m.key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
+                && buf.len() + key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
                     > self.max_chunk_size
             {
                 let buf_to_flush =
@@ -65,16 +74,15 @@ impl TxnFileHelper {
                 let chunk_id = self.flush_to_tikv_worker(buf_to_flush).await?;
                 chunks.push(TxnFileChunk {
                     chunk_id,
-                    smallest: smallest.take().unwrap(),
-                    biggest: muts[i - 1].key.clone(),
+                    outer_smallest: outer_smallest.take().unwrap(),
+                    outer_biggest: muts[i - 1].key.clone(),
                 });
             }
 
-            smallest.get_or_insert_with(|| m.key.clone());
-            // last_key = m.key.clone();
+            outer_smallest.get_or_insert_with(|| m.key.clone());
 
-            buf.put_u16_le(m.key.len() as u16);
-            buf.put(m.key.clone());
+            buf.put_u16_le(key.len() as u16);
+            buf.put(key);
             buf.put_u8(m.op as u8);
             buf.put_u32_le(m.value.len() as u32);
             buf.put(m.value.clone());
@@ -84,8 +92,8 @@ impl TxnFileHelper {
             let chunk_id = self.flush_to_tikv_worker(buf).await?;
             chunks.push(TxnFileChunk {
                 chunk_id,
-                smallest: smallest.unwrap(),
-                biggest: muts.last().unwrap().value.clone(),
+                outer_smallest: outer_smallest.unwrap(),
+                outer_biggest: muts.last().unwrap().key.clone(),
             });
         }
 
@@ -113,17 +121,18 @@ impl TxnFileHelper {
     ) -> Vec<(RegionIdVer, Vec<TxnFileChunk>)> {
         assert!(!chunks.is_empty());
         assert!(!regions.is_empty());
-        assert!(chunks.first().unwrap().smallest >= regions.first().unwrap().raw_start());
-        assert!(chunks.last().unwrap().biggest < regions.last().unwrap().raw_end());
+        assert!(chunks.first().unwrap().outer_smallest >= regions.first().unwrap().raw_start());
+        assert!(chunks.last().unwrap().outer_biggest < regions.last().unwrap().raw_end());
 
         let mut chunks_by_regions = vec![];
         let mut chunks_idx = 0;
         for region in regions {
             let mut region_chunks = vec![];
-            if chunks_idx > 0 && chunks[chunks_idx - 1].biggest >= region.raw_start() {
+            if chunks_idx > 0 && chunks[chunks_idx - 1].outer_biggest >= region.raw_start() {
                 chunks_idx -= 1;
             }
-            while chunks_idx < chunks.len() && chunks[chunks_idx].smallest < region.raw_end() {
+            while chunks_idx < chunks.len() && chunks[chunks_idx].outer_smallest < region.raw_end()
+            {
                 region_chunks.push(chunks[chunks_idx].clone());
                 chunks_idx += 1;
             }
@@ -144,16 +153,16 @@ impl TxnFileHelper {
 #[derive(Clone, PartialEq)]
 pub struct TxnFileChunk {
     pub chunk_id: u64,
-    pub smallest: Bytes,
-    pub biggest: Bytes,
+    pub outer_smallest: Bytes,
+    pub outer_biggest: Bytes,
 }
 
 impl fmt::Debug for TxnFileChunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TxnFileChunk")
             .field("chunk_id", &self.chunk_id)
-            .field("smallest", &Value::key(&self.smallest))
-            .field("biggest", &Value::key(&self.biggest))
+            .field("outer_smallest", &Value::key(&self.outer_smallest))
+            .field("outer_biggest", &Value::key(&self.outer_biggest))
             .finish()
     }
 }
@@ -168,8 +177,8 @@ mod tests {
     fn test_group_txn_chunks_by_regions() {
         let generate_chunk = |id: u64, smallest: u32, biggest: u32| TxnFileChunk {
             chunk_id: id,
-            smallest: Bytes::from(format!("{:04}", smallest)),
-            biggest: Bytes::from(format!("{:04}", biggest)),
+            outer_smallest: Bytes::from(format!("{:04}", smallest)),
+            outer_biggest: Bytes::from(format!("{:04}", biggest)),
         };
 
         let generate_region = |id: u64, start: u32, end: u32| {

@@ -13,6 +13,7 @@ MEMORY=3g
 MEMORY_PROFILE=0
 declare -a MAKE_BIN_ARGS
 MAKE_BIN_ARGS=()
+GIT_UPDATE=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -38,6 +39,9 @@ while [ $# -gt 0 ]; do
     --debug)
         MAKE_BIN_ARGS+=("--debug")
         ;;
+    --git-no-update)
+        GIT_UPDATE=0
+        ;;
     *)
         echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --cpu <CPU> --memory <MEMORY> --memory-profile"
         exit 1
@@ -53,8 +57,10 @@ source "$HOME/.cargo/env"
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
-git pull
-git merge origin/cloud-engine --signoff --no-edit
+if [ "$GIT_UPDATE" -eq 1 ]; then
+    git pull
+    git merge origin/cloud-engine --signoff --no-edit
+fi
 ./make-bin.sh "${MAKE_BIN_ARGS[@]}"
 
 mkdir -p "$WORKDIR"

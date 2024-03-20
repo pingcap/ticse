@@ -1878,7 +1878,7 @@ impl ClusterTxnClient {
 #[derive(Clone, Copy, Debug)]
 pub enum TxnWriteMethod {
     Normal,
-    FileBased,
+    FileBased { inner_key_off: usize },
 }
 
 #[derive(Clone)]
@@ -1906,9 +1906,9 @@ impl TxnMutations {
     ) -> Result<Self> {
         match write_method {
             TxnWriteMethod::Normal => Ok(TxnMutations::Muts { muts }),
-            TxnWriteMethod::FileBased => {
+            TxnWriteMethod::FileBased { inner_key_off } => {
                 let helper = txn_file_helper.unwrap();
-                let chunks = helper.build_txn_chunks(muts).await?;
+                let chunks = helper.build_txn_chunks(muts, inner_key_off).await?;
                 Ok(TxnMutations::Chunks { chunks, helper })
             }
         }
@@ -1921,7 +1921,7 @@ impl TxnMutations {
     pub fn primary(&self) -> Bytes {
         match self {
             Self::Muts { muts } => muts.first().unwrap().key.clone(),
-            Self::Chunks { chunks, .. } => chunks.first().unwrap().smallest.clone(),
+            Self::Chunks { chunks, .. } => chunks.first().unwrap().outer_smallest.clone(),
         }
     }
 
@@ -1957,8 +1957,8 @@ impl TxnMutations {
                     PrimaryFilter::Secondaries => Cow::from(chunks),
                 };
 
-                let start_key = chunks.first().unwrap().smallest.as_slice();
-                let biggest = chunks.last().unwrap().biggest.as_slice();
+                let start_key = chunks.first().unwrap().outer_smallest.as_slice();
+                let biggest = chunks.last().unwrap().outer_biggest.as_slice();
                 let mut end_key = Vec::with_capacity(biggest.len());
                 end_key.extend_from_slice(biggest);
                 end_key.push(0);

@@ -21,9 +21,10 @@ use test_pd_client::PdWrapper;
 use tikv_client::proto::kvrpcpb::{Mutation as KvMutation, Op as KvOp};
 use tikv_util::{info, time::Instant};
 
-use crate::{alloc_node_id_vec, i_to_key, i_to_val, i_to_val_opt};
+use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_key, i_to_val, i_to_val_opt};
 
 const NODES_COUNT: usize = 3;
+const KEYSPACE_ID: u32 = 10;
 
 #[test]
 fn test_txn_file_commands() {
@@ -153,29 +154,28 @@ fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
     let cases = vec![
-        (10, true, TxnWriteMethod::FileBased, true),
+        (10, TxnWriteMethod::FileBased { inner_key_off: 4 }, true),
         // Regression tests:
-        (1, true, TxnWriteMethod::FileBased, true),
-        (1, true, TxnWriteMethod::FileBased, false),
-        (1, false, TxnWriteMethod::FileBased, true),
-        (1, true, TxnWriteMethod::Normal, true),
+        (1, TxnWriteMethod::FileBased { inner_key_off: 4 }, true),
+        (1, TxnWriteMethod::FileBased { inner_key_off: 4 }, false),
+        (1, TxnWriteMethod::FileBased { inner_key_off: 0 }, true),
+        (1, TxnWriteMethod::Normal, true),
     ];
-    for (size_factor, enable_inner_key_off, txn_write_method, use_txn_client) in cases {
-        test_txn_file_basic_impl(
-            size_factor,
-            enable_inner_key_off,
-            txn_write_method,
-            use_txn_client,
-        );
+    for (size_factor, txn_write_method, use_txn_client) in cases {
+        test_txn_file_basic_impl(size_factor, txn_write_method, use_txn_client);
     }
 }
 
 fn test_txn_file_basic_impl(
     size_factor: usize,
-    enable_inner_key_off: bool,
     txn_write_method: TxnWriteMethod,
     use_txn_client: bool,
 ) {
+    let enable_inner_key_off = match txn_write_method {
+        TxnWriteMethod::Normal => true,
+        TxnWriteMethod::FileBased { inner_key_off } if inner_key_off > 0 => true,
+        _ => false,
+    };
     info!("test_txn_file_basic";
         "size_factor" => size_factor,
         "enable_inner_key_off" => enable_inner_key_off,
@@ -195,6 +195,8 @@ fn test_txn_file_basic_impl(
     );
     cluster.start_tikv_workers(1, 2, false);
     cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
 
     let mut verify_data = {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -241,13 +243,15 @@ fn test_txn_file_basic_impl(
     });
     let txn_client = rt.block_on(cluster.new_txn_client());
 
+    client.split_keyspace(KEYSPACE_ID);
+
     if !use_txn_client {
         // To work around the issue that data not existed in ref store will not be
         // checked.
         let guard = client.ref_store();
         let mut ref_store = guard.lock().unwrap();
         for k in 0..20 * size_factor {
-            ref_store.del_kv(i_to_key(k));
+            ref_store.del_kv(gen_key(k));
         }
     }
 
@@ -255,7 +259,7 @@ fn test_txn_file_basic_impl(
         client
             .try_put_kv(
                 0..10 * size_factor,
-                i_to_key,
+                &gen_key,
                 i_to_val_opt("value0_", 3),
                 CommitAction::SyncCommit,
                 txn_write_method,
@@ -269,14 +273,14 @@ fn test_txn_file_basic_impl(
         client
             .try_put_kv(
                 size_factor..11 * size_factor,
-                i_to_key,
+                &gen_key,
                 i_to_val_opt("value1_", 3),
                 CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
                 txn_write_method,
             )
             .unwrap();
         verify_data(
-            Some((&i_to_key(6 * size_factor), &i_to_key(11 * size_factor))),
+            Some((&gen_key(6 * size_factor), &gen_key(11 * size_factor))),
             5 * size_factor,
             5 * size_factor,
         )
@@ -288,7 +292,7 @@ fn test_txn_file_basic_impl(
         client
             .try_put_kv(
                 2 * size_factor..12 * size_factor,
-                i_to_key,
+                &gen_key,
                 i_to_val_opt("value2_", 3),
                 CommitAction::NoCommit,
                 txn_write_method,
@@ -296,7 +300,7 @@ fn test_txn_file_basic_impl(
             .unwrap();
         let start = Instant::now_coarse();
         verify_data(
-            Some((&i_to_key(7 * size_factor), &i_to_key(12 * size_factor))),
+            Some((&gen_key(7 * size_factor), &gen_key(12 * size_factor))),
             5 * size_factor,
             4 * size_factor,
         )
@@ -310,7 +314,7 @@ fn test_txn_file_basic_impl(
                 let ref_store = client.ref_store();
                 let mut ref_store = ref_store.lock().unwrap();
                 for i in 3 * size_factor..13 * size_factor {
-                    let key = i_to_key(i);
+                    let key = gen_key(i);
                     let value = i_to_val_opt("value3_", 3)(i);
                     ref_store.insert(key.clone(), Some(value.clone()));
 
@@ -328,7 +332,7 @@ fn test_txn_file_basic_impl(
                 txn.commit().await.unwrap();
             });
             verify_data(
-                Some((&i_to_key(8 * size_factor), &i_to_key(20 * size_factor))),
+                Some((&gen_key(8 * size_factor), &gen_key(20 * size_factor))),
                 12 * size_factor,
                 5 * size_factor,
             )
