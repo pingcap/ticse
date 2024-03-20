@@ -464,7 +464,7 @@ pub(crate) struct Peer {
     /// True if the peer is being destroyed, but waiting for dependents empty.
     pub(crate) delay_destroy: bool,
     /// True if the delay_destroy is caused by successful commit merge.
-    pub(crate) delay_destroy_merged: bool,
+    pub(crate) delay_destroy_merged_target: Option<Region>,
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
@@ -579,7 +579,7 @@ impl Peer {
             down_peer_ids: vec![],
             pending_remove: false,
             delay_destroy: false,
-            delay_destroy_merged: false,
+            delay_destroy_merged_target: None,
             leader_missing_time: Some(Instant::now()),
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
@@ -688,7 +688,7 @@ impl Peer {
     pub(crate) fn destroy(
         &mut self,
         raft_wb: &mut rfengine::WriteBatch,
-        merged_by_target: bool,
+        merged_target: Option<Region>,
     ) -> Result<()> {
         let t = Instant::now();
 
@@ -709,16 +709,21 @@ impl Peer {
         if !self.get_store().is_initialized() {
             region.mut_peers().push(self.peer.clone());
         }
+        let merge_state = if self.pending_merge_state.is_some() {
+            self.pending_merge_state.clone()
+        } else {
+            merged_target.map(|r| {
+                let mut merge_state = MergeState::default();
+                merge_state.set_target(r);
+                merge_state
+            })
+        };
         write_peer_state(
             raft_wb,
             self.peer_id(),
             &region,
             PeerState::Tombstone,
-            if merged_by_target {
-                self.pending_merge_state.clone()
-            } else {
-                None
-            },
+            merge_state,
         );
 
         self.pending_reads.clear_all(Some(self.region_id));
