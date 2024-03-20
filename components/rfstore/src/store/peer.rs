@@ -673,18 +673,7 @@ impl Peer {
             );
             return false;
         }
-        let mut wait_dependent = false;
-        ctx.global
-            .engines
-            .raft
-            .with_dependents(self.region_id, |deps| {
-                wait_dependent = if deps.contains(&self.region_id) {
-                    deps.len() > 1
-                } else {
-                    !deps.is_empty()
-                };
-            });
-        if wait_dependent {
+        if !self.dependents_is_empty_or_only_self(ctx) {
             info!(
                 "region has dependent, wait for destroy";
                 "tag" => self.tag(),
@@ -834,19 +823,16 @@ impl Peer {
         self.get_pending_snapshot().is_some()
     }
 
-    pub fn ready_to_handle_pending_snapshot(&self, ctx: &RaftContext) -> bool {
-        // We can't apply snapshot until dependents are empty, because applying snapshot
-        // will clear meta and truncate raft logs which makes other peers fail
-        // to recover. If ourself is the last dependent, we can apply snapshot.
-        let mut ready = true;
+    pub fn dependents_is_empty_or_only_self(&self, ctx: &RaftContext) -> bool {
+        let mut empty_or_only_self = true;
         ctx.global
             .engines
             .raft
             .with_dependents(self.region_id, |dependents| {
-                ready = dependents.is_empty()
+                empty_or_only_self = dependents.is_empty()
                     || (dependents.len() == 1 && dependents.contains(&self.region_id))
             });
-        ready
+        empty_or_only_self
     }
 
     #[inline]
@@ -1554,7 +1540,10 @@ impl Peer {
             return;
         }
         if self.has_pending_snapshot() {
-            if !self.ready_to_handle_pending_snapshot(ctx) {
+            if !self.dependents_is_empty_or_only_self(ctx) {
+                // We can't apply snapshot until dependents are empty, because applying snapshot
+                // will clear meta and truncate raft logs which makes other peers fail
+                // to recover. If ourself is the last dependent, we can apply snapshot.
                 debug!(
                     "not ready to handle pending snapshot, skip";
                     "tag" => self.tag(),

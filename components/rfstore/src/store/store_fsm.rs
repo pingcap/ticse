@@ -1821,17 +1821,15 @@ impl<'a> StoreMsgHandler<'a> {
             // By sending a gc raft message, the source peer will call maybe_destory to
             // check dependents before destroy.
             let source_peer_fsm = source_peer.peer_fsm.lock().unwrap();
-            let source_peer = source_peer_fsm.get_peer().peer.clone();
+            let deps_empty_or_only_self = source_peer_fsm
+                .get_peer()
+                .dependents_is_empty_or_only_self(&self.ctx.raft_ctx);
             drop(source_peer_fsm);
-            let mut gc_msg = RaftMessage::new();
-            gc_msg.set_from_peer(source_peer.clone());
-            gc_msg.set_to_peer(source_peer);
-            gc_msg.set_region_epoch(source.get_region_epoch().clone());
-            gc_msg.set_merge_target(region);
-            self.ctx
-                .global
-                .router
-                .send(source_id, PeerMsg::RaftMessage(gc_msg));
+            if deps_empty_or_only_self {
+                let mut applier = source_peer.applier.lock().unwrap();
+                applier.destroy();
+            }
+            self.on_destroy_peer(source.id, true);
         }
     }
 
