@@ -1875,6 +1875,7 @@ impl ClusterTxnClient {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum TxnWriteMethod {
     Normal,
     FileBased,

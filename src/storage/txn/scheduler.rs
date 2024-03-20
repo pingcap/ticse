@@ -268,6 +268,9 @@ struct SchedulerInner<L: LockManager> {
     // high priority commands and system commands will be delivered to this pool
     high_priority_pool: SchedPool,
 
+    // txn file worker pool for preparing txn files.
+    txn_file_worker_pool: tokio::runtime::Runtime,
+
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
 
@@ -472,6 +475,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 feature_gate.clone(),
                 "sched-high-pri-pool",
             ),
+            txn_file_worker_pool: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(config.scheduler_txn_file_worker_pool_size)
+                .thread_name("txn-file-worker-pool")
+                .enable_all()
+                .build()
+                .unwrap(),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -546,7 +555,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     ) {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
-        debug!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
+        info!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
 
         let tag = cmd.tag();
         let priority_tag = get_priority_tag(cmd.priority());
@@ -555,6 +564,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .get(priority_tag)
             .inc();
 
+        let region_id = cmd.ctx().get_region_id();
+        tikv_util::set_current_region(region_id);
         let (cmd, load_chunks) = if let Some(engine) = self.inner.engine.as_ref() {
             TxnFileCommand::try_from(cmd, engine)
         } else {
@@ -563,7 +574,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if !load_chunks.is_empty() {
             let cloned_sched = self.clone();
             let engine = self.inner.engine.as_ref().unwrap().clone();
-            std::thread::spawn(move || {
+            self.inner.txn_file_worker_pool.spawn_blocking(move || {
+                tikv_util::set_current_region(region_id);
                 let manager = engine.get_txn_chunk_manager();
                 for chunk_id in load_chunks {
                     if let Err(err) = manager.prepare(chunk_id) {
@@ -578,7 +590,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
         let ts = cmd.ts().into_inner();
-        let region_id = cmd.ctx().get_region_id();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner

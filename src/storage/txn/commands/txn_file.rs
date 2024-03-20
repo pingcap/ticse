@@ -489,6 +489,7 @@ impl TxnFileCommand {
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let mut reader = CloudReader::new(snap_access.clone(), true);
         if let Some(lock) = reader.load_lock(&primary_key).unwrap() {
+            info!("process_check_txn_status"; "lock" => ?lock);
             if lock.ts == self.txn_file_ref.start_ts.into() {
                 return self.process_check_txn_status_lock_exists(
                     lock,
@@ -528,10 +529,11 @@ impl TxnFileCommand {
 
                 if lock.min_commit_ts < current_ts {
                     lock.min_commit_ts = current_ts;
-                    lock.short_value = None;
-                    self.txn_file_ref.set_lock_val_prefix(lock.to_bytes());
-                    self.modified = true;
                 }
+
+                lock.short_value = None;
+                self.txn_file_ref.set_lock_val_prefix(lock.to_bytes());
+                self.modified = true;
             }
 
             // As long as the primary lock's min_commit_ts > caller_start_ts, locks belong

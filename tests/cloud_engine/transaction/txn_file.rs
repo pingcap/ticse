@@ -18,7 +18,8 @@ use test_cloud_server::{
     ServerCluster,
 };
 use test_pd_client::PdWrapper;
-use tikv_util::time::Instant;
+use tikv_client::proto::kvrpcpb::{Mutation as KvMutation, Op as KvOp};
+use tikv_util::{info, time::Instant};
 
 use crate::{alloc_node_id_vec, i_to_key, i_to_val, i_to_val_opt};
 
@@ -151,10 +152,35 @@ fn test_txn_file_commands() {
 fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
-    test_txn_file_basic_impl(true);
+    let cases = vec![
+        (10, true, TxnWriteMethod::FileBased, true),
+        // Regression tests:
+        (1, true, TxnWriteMethod::FileBased, true),
+        (1, true, TxnWriteMethod::FileBased, false),
+        (1, false, TxnWriteMethod::FileBased, true),
+        (1, true, TxnWriteMethod::Normal, true),
+    ];
+    for (size_factor, enable_inner_key_off, txn_write_method, use_txn_client) in cases {
+        test_txn_file_basic_impl(
+            size_factor,
+            enable_inner_key_off,
+            txn_write_method,
+            use_txn_client,
+        );
+    }
 }
 
-fn test_txn_file_basic_impl(enable_inner_key_off: bool) {
+fn test_txn_file_basic_impl(
+    size_factor: usize,
+    enable_inner_key_off: bool,
+    txn_write_method: TxnWriteMethod,
+    use_txn_client: bool,
+) {
+    info!("test_txn_file_basic";
+        "size_factor" => size_factor,
+        "enable_inner_key_off" => enable_inner_key_off,
+        "txn_write_method" => ?txn_write_method,
+        "use_txn_client" => use_txn_client);
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -170,6 +196,42 @@ fn test_txn_file_basic_impl(enable_inner_key_off: bool) {
     cluster.start_tikv_workers(1, 2, false);
     cluster.wait_region_replicated(&[], 3);
 
+    let mut verify_data = {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut client = cluster.new_client();
+        let mut txn_client = rt.block_on(cluster.new_txn_client());
+
+        move |range: Option<(&[u8], &[u8])>,
+              client_expected: usize,
+              txn_client_expected: usize|
+              -> std::result::Result<(), String> {
+            let guard = client.ref_store();
+            let ref_store = guard.lock().unwrap();
+            if use_txn_client {
+                let cnt = rt
+                    .block_on(txn_client.verify_data_by_scan(&ref_store, range))
+                    .unwrap();
+                if cnt != txn_client_expected {
+                    return Err(format!(
+                        "txn client verify data failed, expect {}, got {}",
+                        txn_client_expected, cnt
+                    ));
+                }
+            } else {
+                let cnt = client
+                    .verify_data_with_given_ref_store(&ref_store, range, &RequestOptions::default())
+                    .unwrap();
+                if cnt != client_expected {
+                    return Err(format!(
+                        "client verify data failed, expect {}, got {}",
+                        client_expected, cnt
+                    ));
+                }
+            }
+            Ok(())
+        }
+    };
+
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _enter = rt.enter();
 
@@ -177,13 +239,14 @@ fn test_txn_file_basic_impl(enable_inner_key_off: bool) {
         txn_file_max_chunk_size: Some(1024),
         ..Default::default()
     });
+    let txn_client = rt.block_on(cluster.new_txn_client());
 
-    {
+    if !use_txn_client {
         // To work around the issue that data not existed in ref store will not be
         // checked.
         let guard = client.ref_store();
         let mut ref_store = guard.lock().unwrap();
-        for k in 0..100 {
+        for k in 0..20 * size_factor {
             ref_store.del_kv(i_to_key(k));
         }
     }
@@ -191,63 +254,89 @@ fn test_txn_file_basic_impl(enable_inner_key_off: bool) {
     {
         client
             .try_put_kv(
-                0..10,
+                0..10 * size_factor,
                 i_to_key,
                 i_to_val_opt("value0_", 3),
                 CommitAction::SyncCommit,
-                TxnWriteMethod::FileBased,
+                txn_write_method,
             )
             .unwrap();
-        client.verify_data_with_ref_store();
+        verify_data(None, 20 * size_factor, 10 * size_factor).unwrap();
     }
 
     {
         // Verify locks of committed txn.
         client
             .try_put_kv(
-                1..11,
+                size_factor..11 * size_factor,
                 i_to_key,
                 i_to_val_opt("value1_", 3),
                 CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-                TxnWriteMethod::FileBased,
+                txn_write_method,
             )
             .unwrap();
-        let guard = client.ref_store();
-        let ref_store = guard.lock().unwrap();
-        let cnt = client
-            .verify_data_with_given_ref_store(
-                &ref_store,
-                Some((&i_to_key(6), &i_to_key(11))),
-                &RequestOptions::default(),
-            )
-            .unwrap();
-        assert_eq!(cnt, 5);
+        verify_data(
+            Some((&i_to_key(6 * size_factor), &i_to_key(11 * size_factor))),
+            5 * size_factor,
+            5 * size_factor,
+        )
+        .unwrap();
     }
 
     {
         // Verify rollback & resolve locks.
         client
             .try_put_kv(
-                2..12,
+                2 * size_factor..12 * size_factor,
                 i_to_key,
                 i_to_val_opt("value2_", 3),
                 CommitAction::NoCommit,
-                TxnWriteMethod::FileBased,
+                txn_write_method,
             )
             .unwrap();
-        let guard = client.ref_store();
-        let ref_store = guard.lock().unwrap();
         let start = Instant::now_coarse();
-        let cnt = client
-            .verify_data_with_given_ref_store(
-                &ref_store,
-                Some((&i_to_key(7), &i_to_key(12))),
-                &RequestOptions::default(),
+        verify_data(
+            Some((&i_to_key(7 * size_factor), &i_to_key(12 * size_factor))),
+            5 * size_factor,
+            4 * size_factor,
+        )
+        .unwrap();
+
+        if use_txn_client {
+            // txn client will not wait lock timeout during scan as min commit ts pushed.
+            // So do another write to wait for lock expired.
+            let mut muts = vec![];
+            {
+                let ref_store = client.ref_store();
+                let mut ref_store = ref_store.lock().unwrap();
+                for i in 3 * size_factor..13 * size_factor {
+                    let key = i_to_key(i);
+                    let value = i_to_val_opt("value3_", 3)(i);
+                    ref_store.insert(key.clone(), Some(value.clone()));
+
+                    let mut m = KvMutation::default();
+                    m.op = KvOp::Put as i32;
+                    m.key = key;
+                    m.value = value;
+                    muts.push(m);
+                }
+            }
+
+            rt.block_on(async {
+                let mut txn = txn_client.begin_pessimistic().await.unwrap();
+                txn.batch_mutate(muts).await.unwrap();
+                txn.commit().await.unwrap();
+            });
+            verify_data(
+                Some((&i_to_key(8 * size_factor), &i_to_key(20 * size_factor))),
+                12 * size_factor,
+                5 * size_factor,
             )
-            .expect("verify data");
-        assert_eq!(cnt, 5);
+            .unwrap();
+        }
         // Wait until locks expired.
-        assert!(start.saturating_elapsed() > Duration::from_secs(2));
+        let elapsed = start.saturating_elapsed();
+        assert!(elapsed > Duration::from_secs(2), "elapsed {:?}", elapsed);
     }
 
     cluster.stop();

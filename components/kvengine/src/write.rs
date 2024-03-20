@@ -344,7 +344,7 @@ impl Engine {
                 info!("{} merge txn file ref, remove by rollback", shard.tag(); "idx" => idx, "old_ref" => ?shard_refs[idx], "wb_ref" => ?wb_ref);
                 shard_refs.remove(idx);
             } else {
-                info!("{} merge txn file ref, replace by commit", shard.tag(); "idx" => idx, "old_ref" => ?shard_refs[idx], "wb_ref" => ?wb_ref);
+                info!("{} merge txn file ref, replace (commit or lock update)", shard.tag(); "idx" => idx, "old_ref" => ?shard_refs[idx], "wb_ref" => ?wb_ref);
                 shard_refs[idx] = wb_ref;
             }
         } else {
