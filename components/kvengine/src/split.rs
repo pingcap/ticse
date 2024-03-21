@@ -203,13 +203,13 @@ impl Engine {
             &source_shard.outer_start,
             &target_shard.outer_start,
         );
-        // If the source and target shards belong to same keyspace but with different
-        // encryption key property. This may be happened during keyspace restoration. We
-        // should avoid merge in this case.
-        // If the source and target shards belong to different keyspaces, we can ignore
-        // the encryption key property handling. After merge, the new shard should be
-        // empty and new encryption key will be set when the keyspace is re-split to a
-        // whole keyspace.
+        // Check if the source and target shards belong to the same keyspace but have
+        // different encryption key properties. This situation might occur during
+        // keyspace restoration. In such cases, merging should be avoided.
+        // If the source and target shards are from different keyspaces, handling of
+        // the encryption key property can be ignored. After the merge, the new shard
+        // will be empty, and a new encryption key will be set when the keyspace is
+        // re-split into a complete keyspace.
         let inconsistent_encryption_key = belongs_to_same_keyspace
             && source_shard.encryption_key.as_ref().map(|k| k.export())
                 != target_shard.encryption_key.as_ref().map(|k| k.export());
