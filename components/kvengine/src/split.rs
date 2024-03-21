@@ -204,15 +204,19 @@ impl Engine {
             &target_shard.outer_start,
         );
         // Check if the source and target shards belong to the same keyspace but have
-        // different encryption key properties. This situation might occur during
+        // different encryption key property. This situation might occur during
         // keyspace restoration. In such cases, merging should be avoided.
-        // If the source and target shards are from different keyspaces, handling of
-        // the encryption key property can be ignored. After the merge, the new shard
-        // will be empty, and a new encryption key will be set when the keyspace is
-        // re-split into a complete keyspace.
+        // If the source and target shards are from different keyspaces, the encryption
+        // key property will be removed in `commit_merge`.
         let inconsistent_encryption_key = belongs_to_same_keyspace
-            && source_shard.encryption_key.as_ref().map(|k| k.export())
-                != target_shard.encryption_key.as_ref().map(|k| k.export());
+            && source_shard
+                .encryption_key
+                .as_ref()
+                .map(|k| k.cipher_text.clone())
+                != target_shard
+                    .encryption_key
+                    .as_ref()
+                    .map(|k| k.cipher_text.clone());
 
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
@@ -267,6 +271,12 @@ impl Engine {
         let old_shard = self.get_shard_with_ver(shard_id, shard_ver)?;
         self.prepare_update_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
+
+        let belongs_to_same_keyspace =
+            ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
+        if !belongs_to_same_keyspace {
+            old_shard.del_property(ENCRYPTION_KEY);
+        }
 
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_snap.outer_start, &old_shard.outer_start);
