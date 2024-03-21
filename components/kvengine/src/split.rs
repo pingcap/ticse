@@ -28,6 +28,9 @@ pub struct CheckMergeResult {
     /// source/target region is required to be empty, but it's not.
     pub source_require_empty: bool,
     pub target_require_empty: bool,
+
+    // source and target shards belong to same keyspace but with different encryption key.
+    pub inconsistent_encryption_key: bool,
 }
 
 impl Engine {
@@ -196,6 +199,21 @@ impl Engine {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
 
+        let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
+            &source_shard.outer_start,
+            &target_shard.outer_start,
+        );
+        // If the source and target shards belong to same keyspace but with different
+        // encryption key property. This may be happened during keyspace restoration. We
+        // should avoid merge in this case.
+        // If the source and target shards belong to different keyspaces, we can ignore
+        // the encryption key property handling. After merge, the new shard should be
+        // empty and new encryption key will be set when the keyspace is re-split to a
+        // whole keyspace.
+        let inconsistent_encryption_key = belongs_to_same_keyspace
+            && source_shard.encryption_key.as_ref().map(|k| k.export())
+                != target_shard.encryption_key.as_ref().map(|k| k.export());
+
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
         let shard_is_empty = |shard: &Shard| -> bool {
@@ -212,6 +230,7 @@ impl Engine {
             target_overbound: target_shard.has_over_bound_data(),
             source_require_empty,
             target_require_empty,
+            inconsistent_encryption_key,
         })
     }
 
