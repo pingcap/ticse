@@ -1,14 +1,17 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, ops::Index};
+use std::{
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+    ops::Index,
+};
 
-use bytemuck;
-use codec::{number::NumberCodec, prelude::*};
+use codec::{prelude::*};
 
 use crate::codec::Result;
 
 // TODO: Implement generic version
-#[derive(Clone, Hash)]
+#[derive(Clone)]
 pub struct VectorFloat32 {
     pub value: Vec<u8>,
 }
@@ -58,6 +61,12 @@ impl PartialOrd for VectorFloat32 {
     }
 }
 
+impl Hash for VectorFloat32 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
+    }
+}
+
 impl VectorFloat32 {
     pub fn new(value: Vec<f32>) -> Result<Self> {
         // Check again that NaN and ±Inf is not contained
@@ -77,34 +86,10 @@ impl VectorFloat32 {
 
     pub fn as_ref(&self) -> VectorFloat32Ref<'_> {
         VectorFloat32Ref {
-            value: &self.value[..],
+            value: &self.value.as_slice(),
         }
-    }
-    fn primitive_value(&self) -> std::slice::Chunks<u8> {
-        self.value.chunks(4)
     }
 
-    pub fn to_string2(&self) -> String {
-        if self.value.len() == 0 {
-            let mut str = String::new();
-            str.push_str("[]");
-            return str;
-        }
-        let chunks = self.primitive_value();
-        let mut result = String::new();
-        result.push_str("[");
-        for chunk in chunks {
-            if chunk.len() == 4 {
-                let ptr = chunk.as_ptr() as *const f32;
-                let nums: f32 = unsafe { ptr.read_unaligned() };
-                result.push_str(&nums.to_string());
-                result.push_str(",");
-            }
-        }
-        result.pop();
-        result.push_str("]");
-        result
-    }
 }
 
 impl std::fmt::Display for VectorFloat32 {
@@ -145,9 +130,6 @@ pub trait VectorFloat32Decoder: NumberDecoder {
         let n = self.read_u32_le()? as usize;
         let data_size = n * 4;
         let data = self.read_bytes(data_size)?;
-        // assert!((data.as_ptr() as *const f32).is_aligned() );
-        // let data_in_f32 = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const
-        // f32, n) };
         VectorFloat32Ref::new(data)
     }
 
@@ -172,52 +154,28 @@ impl<'a> Index<usize> for VectorFloat32Ref<'a> {
 
     fn index(&self, index: usize) -> &Self::Output {
         let byte_index = index * 4;
-        let bytes = &self.value[byte_index..byte_index + 4];
-        let float_ptr = bytes.as_ptr() as *const f32;
-        unsafe { &*float_ptr }
+        if byte_index + 4 <= self.value.len() {
+            let bytes = &self.value[byte_index..byte_index + 4];
+            let float_ptr = bytes.as_ptr() as *const f32;
+            unsafe { &*float_ptr }
+        } else {
+            panic!("Index out of bounds");
+        }
     }
 }
 
 impl<'a> VectorFloat32Ref<'a> {
     pub fn new(value: &[u8]) -> Result<VectorFloat32Ref<'_>> {
-        let chunks = value.chunks(4);
-        for chunk in chunks {
-            if chunk.len() == 4 {
-                let ptr = chunk.as_ptr() as *const f32;
-                let nums: f32 = unsafe { ptr.read_unaligned() };
-                if nums.is_nan() {
-                    return Err(box_err!("NaN not allowed in vector"));
-                }
-                if nums.is_infinite() {
-                    return Err(box_err!("infinite value not allowed in vector"));
-                }
-            } else {
-                return Err(box_err!("the vector length is not correct"));
+        let vec_ref = VectorFloat32Ref{value};
+        for i in 0..vec_ref.len(){
+            if vec_ref[i].is_nan(){
+                return Err(box_err!("NaN not allowed in vector"));
+            }
+            if vec_ref[i].is_infinite(){
+                return Err(box_err!("infinite value not allowed in vector"));
             }
         }
-        Ok(VectorFloat32Ref { value })
-    }
-
-    pub fn to_string2(&self) -> String {
-        if self.len() == 0 {
-            let mut str = String::new();
-            str.push_str("[]");
-            return str;
-        }
-        let chunks = self.primitive_value();
-        let mut result = String::new();
-        result.push_str("[");
-        for chunk in chunks {
-            if chunk.len() == 4 {
-                let ptr = chunk.as_ptr() as *const f32;
-                let nums: f32 = unsafe { ptr.read_unaligned() };
-                result.push_str(&nums.to_string());
-                result.push_str(",");
-            }
-        }
-        result.pop();
-        result.push_str("]");
-        result
+        Ok(vec_ref)
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -238,10 +196,6 @@ impl<'a> VectorFloat32Ref<'a> {
         self.len() == 0
     }
 
-    fn primitive_value(&self) -> std::slice::Chunks<u8> {
-        self.value.chunks(4)
-    }
-
     fn check_dims(&self, b: VectorFloat32Ref<'a>) -> Result<()> {
         if self.len() != b.len() {
             return Err(box_err!(
@@ -258,9 +212,7 @@ impl<'a> VectorFloat32Ref<'a> {
         let mut distance: f32 = 0.0;
 
         for i in 0..self.len() {
-            let na = self.index(i);
-            let nb = b.index(i);
-            let diff = na - nb;
+            let diff = self[i] - b[i];
             distance += diff * diff;
         }
 
@@ -275,10 +227,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            let na = self.index(i);
-            let nb = b.index(i);
-
-            distance += na * nb;
+            distance += self[i] * b[i];
         }
 
         Ok(distance as f64)
@@ -290,12 +239,9 @@ impl<'a> VectorFloat32Ref<'a> {
         let mut norma: f32 = 0.0;
         let mut normb: f32 = 0.0;
         for i in 0..self.len() {
-            let na = self.index(i);
-            let nb = b.index(i);
-
-            distance += na * nb;
-            norma += na * na;
-            normb += nb * nb;
+            distance += self[i] * b[i];
+            norma += self[i] * self[i];
+            normb += b[i] * b[i];
         }
 
         let similarity = (distance as f64) / ((norma as f64) * (normb as f64)).sqrt();
@@ -311,10 +257,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            let na = self.index(i);
-            let nb = b.index(i);
-
-            let diff = na - nb;
+            let diff = self[i] - b[i];
             distance += diff.abs();
         }
 
@@ -342,11 +285,10 @@ pub trait VectorFloat32Encoder: NumberEncoder {
         }
 
         self.write_u32_le(data.len() as u32)?;
-        unsafe {
-            let data_in_bytes =
-                std::slice::from_raw_parts(data.value.as_ptr() as *const u8, data.len() * 4);
-            self.write_bytes(data_in_bytes)?;
-        }
+        
+        let res:&[u8]  = bytemuck::cast_slice(data.value);
+        self.write_bytes(res)?;
+        
         Ok(())
     }
 }
@@ -355,15 +297,12 @@ impl std::fmt::Display for VectorFloat32Ref<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "[")?;
         let mut is_first = true;
-        // va is a Chunks<u8> type
-        let va = self.primitive_value();
-        for chunk in va {
-            let nums = NumberCodec::decode_f32_le(chunk);
+        for i in 0..self.len() {
             if is_first {
-                write!(f, "{}", nums)?;
+                write!(f, "{}", self[i])?;
                 is_first = false;
             } else {
-                write!(f, ", {}", nums)?;
+                write!(f, ", {}", self[i])?;
             }
         }
         write!(f, "]")?;
@@ -391,15 +330,12 @@ mod tests {
     fn test_nan_inf() {
         let v = VectorFloat32::new(vec![1.0, std::f32::NAN]);
         v.unwrap_err();
-        println!("{}", 1);
 
         let v = VectorFloat32::new(vec![1.0, std::f32::INFINITY]);
         v.unwrap_err();
-        println!("{}", 2);
 
         let v = VectorFloat32::new(vec![1.0, std::f32::NEG_INFINITY]);
         v.unwrap_err();
-        println!("{}", 3);
 
         let refvec = vec![
             0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
@@ -408,27 +344,26 @@ mod tests {
         ];
         let v = VectorFloat32Ref::new(&refvec);
         v.unwrap();
-        println!("{}", 4);
 
         let v = VectorFloat32Ref::new(&refvec);
         v.unwrap();
-        println!("{}", 5);
 
         let v = VectorFloat32Ref::new(&refvec);
         v.unwrap();
-        println!("{}", 6);
     }
 
     #[test]
     fn test_to_string() {
         let v = VectorFloat32::new(vec![1.0, 2.0]).unwrap();
-        assert_eq!("[1,2]", v.to_string2());
+        // [1, 2] there have one blankspace between elements. 
+        assert_eq!("[1, 2]", v.to_string());
 
         let v = VectorFloat32::new(vec![1.1, 2.2]).unwrap();
-        assert_eq!("[1.1,2.2]", v.to_string2());
+        // there have one blankspace between elements. 
+        assert_eq!("[1.1, 2.2]", v.to_string());
 
         let v = VectorFloat32::new(vec![]).unwrap();
-        assert_eq!("[]", v.to_string2());
+        assert_eq!("[]", v.to_string());
     }
 
     #[test]
@@ -438,9 +373,7 @@ mod tests {
         assert!(v1 < v2);
 
         let v3 = VectorFloat32::new(vec![1.0, 2.0]).unwrap();
-        // assert!(v1>=v3);
         assert!(v1 == v3);
-        // assert!(v1<=v3);
 
         let v4 = VectorFloat32::new(vec![0.3, 0.4]).unwrap();
         assert!(v1 > v4);
@@ -453,48 +386,11 @@ mod tests {
     }
 
     #[test]
-    fn test_to_32() {
-        let refvec = vec![
-            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-            0xcd, 0xcc, 0x0c, 0x40, /* Element 2 = 0x400ccccd
-                   * 1,2,3,4 */
-        ];
-        let v = VectorFloat32Ref::new(&refvec).unwrap();
-        let va = v.primitive_value();
-        for chunk in va {
-            let nums1 = NumberCodec::decode_f32_le(chunk);
-            println!("{}", nums1);
-        }
-    }
-
-    #[test]
-    fn test_chunk_tof32() {
-        let refvec = vec![
-            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-            0xcd, 0xcc, 0x0c, 0x40, /* Element 2 = 0x400ccccd
-                   * 1,2,3,4 */
-        ];
-        let v = VectorFloat32Ref::new(&refvec).unwrap();
-
-        let mut norm: f64 = 0.0;
-        let va = v.primitive_value();
-        for chunk in va {
-            let nums = NumberCodec::decode_f32_le(chunk);
-            norm += nums as f64 * nums as f64;
-        }
-        println!("{}", norm.sqrt());
-    }
-
-    #[test]
     fn test_encode() {
         let v = VectorFloat32::new(vec![1.1, 2.2]).unwrap();
-        println!("{:?}", v.value);
         let mut encoded = Vec::new();
 
-        // println!("pointer 1 is : {:?}",encoded.as_ptr_range());
         encoded.write_vector_float32(v.as_ref()).unwrap();
-        // println!("pointer 2 is : {:?}",encoded.as_ptr_range());
-        println!("{:?}", encoded);
         assert_eq!(
             encoded,
             vec![
@@ -521,16 +417,12 @@ mod tests {
         ];
 
         let mut buf_slice = &buf[..];
-        println!("the buf_slice is {}", buf_slice.len());
-        println!("the buf_slice pointer is {:?}", buf_slice.as_ptr());
+
         let v = buf_slice.read_vector_float32_ref().unwrap();
-        println!("the length is {}", v.len());
-        println!("the vector is {:?}", v.primitive_value());
+
         assert_eq!(v.len(), 2);
-        assert_eq!(v.to_string2(), "[1.1,2.2]");
-        println!("to_string2 is correct ");
-        // assert_eq!(v.to_string(), "[1.1,2.2]");
-        // println!("the buf_slice is {}", buf_slice.len());
+        assert_eq!(v.to_string(), "[1.1, 2.2]");
+
         assert_eq!(buf_slice.len(), 1);
         assert_eq!(buf_slice, &[0xff]);
 
