@@ -53,7 +53,7 @@ impl<'a> CustomRaftLog<'a> {
         self.data[0] as CustomRaftlogType
     }
 
-    // F: (key, val)
+    // F: (key, val, old_value)
     pub fn iterate_lock<F>(&self, mut f: F)
     where
         F: FnMut(&[u8], &[u8]),
@@ -68,7 +68,17 @@ impl<'a> CustomRaftLog<'a> {
             i += 4;
             let val = &self.data[i..i + val_len];
             i += val_len;
-            f(key, val)
+            let has_old_value = self.data[i] != 0;
+            i += 1;
+            if has_old_value {
+                let old_value_len = LittleEndian::read_u32(&self.data[i..]) as usize;
+                i += 4;
+                let old_value = &self.data[i..i + old_value_len];
+                i += old_value_len;
+                f(key, val, Some(old_value));
+            } else {
+                f(key, val, None)
+            }
         }
     }
 
@@ -89,7 +99,7 @@ impl<'a> CustomRaftLog<'a> {
         }
     }
 
-    // F: (key, val, is_extra, del_lock, start_ts, commit_ts)
+    // F: (key, val, is_extra, del_lock, start_ts, commit_ts, old_value)
     pub fn iterate_one_pc<F>(&self, mut f: F)
     where
         F: FnMut(&[u8], &[u8], bool, bool, u64, u64),
@@ -112,7 +122,25 @@ impl<'a> CustomRaftLog<'a> {
             i += 8;
             let commit_ts = LittleEndian::read_u64(&self.data[i..]);
             i += 8;
-            f(key, val, is_extra, del_lock, start_ts, commit_ts)
+            let has_old_value = self.data[i] != 0;
+            i += 1;
+            if has_old_value {
+                let old_value_len = LittleEndian::read_u32(&self.data[i..]) as usize;
+                i += 4;
+                let old_value = &self.data[i..i + old_value_len];
+                i += old_value_len;
+                f(
+                    key,
+                    val,
+                    is_extra,
+                    del_lock,
+                    start_ts,
+                    commit_ts,
+                    Some(old_value),
+                );
+            } else {
+                f(key, val, is_extra, del_lock, start_ts, commit_ts, None);
+            }
         }
     }
 
@@ -216,11 +244,19 @@ impl CustomBuilder {
         }
     }
 
-    pub fn append_lock(&mut self, key: &[u8], val: &[u8]) {
+    // Todo: add version control to support rolling upgrade.
+    pub fn append_lock(&mut self, key: &[u8], val: &[u8], old_value: Option<&[u8]>) {
         self.buf.put_u16_le(key.len() as u16);
         self.buf.extend_from_slice(key);
         self.buf.put_u32_le(val.len() as u32);
         self.buf.extend_from_slice(val);
+        if let Some(old_value) = old_value {
+            self.buf.put_u8(1);
+            self.buf.put_u32_le(old_value.len() as u32);
+            self.buf.extend_from_slice(old_value);
+        } else {
+            self.buf.put_u8(0);
+        }
         self.cnt += 1;
     }
 
@@ -239,6 +275,7 @@ impl CustomBuilder {
         del_lock: bool,
         start_ts: u64,
         commit_ts: u64,
+        old_value: Option<&[u8]>,
     ) {
         self.buf.put_u16_le(key.len() as u16);
         self.buf.extend_from_slice(key);
@@ -248,6 +285,15 @@ impl CustomBuilder {
         self.buf.put_u8(del_lock as u8);
         self.buf.put_u64_le(start_ts);
         self.buf.put_u64_le(commit_ts);
+        // Carry the old value if it exists. The old value will be routed to downstream
+        // consumers like CDC via raft log.
+        if let Some(old_value) = old_value {
+            self.buf.put_u8(1);
+            self.buf.put_u32_le(old_value.len() as u32);
+            self.buf.extend_from_slice(old_value);
+        } else {
+            self.buf.put_u8(0);
+        }
         self.cnt += 1;
     }
 

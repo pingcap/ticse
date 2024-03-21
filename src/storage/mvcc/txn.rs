@@ -62,8 +62,8 @@ pub struct MvccTxn {
     pub(crate) modifies: Vec<Modify>,
     // When 1PC is enabled, locks will be collected here instead of marshalled and put into
     // `writes`, so it can be further processed. The elements are tuples representing
-    // (key, lock, remove_pessimistic_lock)
-    pub(crate) locks_for_1pc: Vec<(Key, Lock, bool)>,
+    // (key, lock, remove_pessimistic_lock, old_value)
+    pub(crate) locks_for_1pc: Vec<(Key, Lock, bool, Option<&[u8]>)>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -107,14 +107,21 @@ impl MvccTxn {
         self.modifies.len() == 0 && self.locks_for_1pc.len() == 0
     }
 
-    pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock) {
-        let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
+    pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock, old_value: Option<&[u8]>) {
+        let write = Modify::Put(CF_LOCK, key, lock.to_bytes(), old_value);
         self.write_size += write.size();
         self.modifies.push(write);
     }
 
-    pub(crate) fn put_locks_for_1pc(&mut self, key: Key, lock: Lock, remove_pessimstic_lock: bool) {
-        self.locks_for_1pc.push((key, lock, remove_pessimstic_lock));
+    pub(crate) fn put_locks_for_1pc(
+        &mut self,
+        key: Key,
+        lock: Lock,
+        remove_pessimstic_lock: bool,
+        old_value: Option<&[u8]>,
+    ) {
+        self.locks_for_1pc
+            .push((key, lock, remove_pessimstic_lock, old_value));
     }
 
     pub(crate) fn put_pessimistic_lock(&mut self, key: Key, lock: PessimisticLock) {
@@ -142,7 +149,7 @@ impl MvccTxn {
     }
 
     pub(crate) fn put_value(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_DEFAULT, key.append_ts(ts), value);
+        let write = Modify::Put(CF_DEFAULT, key.append_ts(ts), value, None);
         self.write_size += write.size();
         self.modifies.push(write);
     }
@@ -155,8 +162,8 @@ impl MvccTxn {
 
     /// Note: This method is also used by resolving locks during restoring
     /// keyspace.
-    pub fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value) {
-        let write = Modify::Put(CF_WRITE, key.append_ts(ts), value);
+    pub fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value, old_value: Option<&[u8]>) {
+        let write = Modify::Put(CF_WRITE, key.append_ts(ts), value, old_value);
         self.write_size += write.size();
         self.modifies.push(write);
     }

@@ -78,9 +78,10 @@ pub type Result<T> = result::Result<T, Error>;
 #[derive(Debug, PartialEq, Clone)]
 pub enum Modify {
     Delete(CfName, Key),
-    Put(CfName, Key, Value),
+    // (cf_name, key, value, old_value)
+    Put(CfName, Key, Value, Option<Value>),
     PessimisticLock(Key, PessimisticLock),
-    // cf_name, start_key, end_key, notify_only
+    // (cf_name, start_key, end_key, notify_only)
     DeleteRange(CfName, Key, Key, bool),
 }
 
@@ -96,7 +97,7 @@ impl Modify {
 
         match self {
             Modify::Delete(_, k) => cf_size + k.as_encoded().len(),
-            Modify::Put(_, k, v) => cf_size + k.as_encoded().len() + v.len(),
+            Modify::Put(_, k, v, _) => cf_size + k.as_encoded().len() + v.len(),
             Modify::PessimisticLock(k, _) => cf_size + k.as_encoded().len(), // FIXME: inaccurate
             Modify::DeleteRange(..) => unreachable!(),
         }
@@ -105,7 +106,7 @@ impl Modify {
     pub fn key(&self) -> &Key {
         match self {
             Modify::Delete(_, ref k) => k,
-            Modify::Put(_, ref k, _) => k,
+            Modify::Put(_, ref k, ..) => k,
             Modify::PessimisticLock(ref k, _) => k,
             Modify::DeleteRange(..) => unreachable!(),
         }

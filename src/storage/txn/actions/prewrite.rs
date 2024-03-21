@@ -36,7 +36,7 @@ pub fn prewrite<S: Snapshot>(
     mutation: Mutation,
     secondary_keys: &Option<Vec<Vec<u8>>>,
     pessimistic_action: PrewriteRequestPessimisticAction,
-) -> Result<(TimeStamp, OldValue)> {
+) -> Result<TimeStamp> {
     let mut mutation =
         PrewriteMutation::from_mutation(mutation, secondary_keys, pessimistic_action, txn_props)?;
 
@@ -153,11 +153,27 @@ pub fn prewrite<S: Snapshot>(
         OldValue::Unspecified
     };
 
-    let final_min_commit_ts = mutation.write_lock(lock_status, txn)?;
+    let mut old = None;
+    match old_value {
+        OldValue::Value { value } => {
+            old = Some(value);
+        }
+        OldValue::None | OldValue::Unspecified | OldValue::SeekWrite(_) => {}
+        OldValue::ValueTimeStamp { start_ts, .. } => {
+            // Todo: For the vanilla TiKV with RocksDB, we should get the value from the
+            // default cf.
+            return Err(box_err!(
+                "unexpected OldValue::ValueTimeStamp: start_ts: {}",
+                start_ts
+            ));
+        }
+    }
+
+    let final_min_commit_ts = mutation.write_lock(lock_status, txn, old)?;
 
     fail_point!("after_prewrite_one_key");
 
-    Ok((final_min_commit_ts, old_value))
+    Ok(final_min_commit_ts)
 }
 
 #[derive(Clone, Debug)]
@@ -456,7 +472,12 @@ impl<'a> PrewriteMutation<'a> {
         Ok(None)
     }
 
-    fn write_lock(self, lock_status: LockStatus, txn: &mut MvccTxn) -> Result<TimeStamp> {
+    fn write_lock(
+        self,
+        lock_status: LockStatus,
+        txn: &mut MvccTxn,
+        old_value: Option<&[u8]>,
+    ) -> Result<TimeStamp> {
         let mut try_one_pc = self.try_one_pc();
 
         let mut lock = Lock::new(
@@ -512,9 +533,14 @@ impl<'a> PrewriteMutation<'a> {
         };
 
         if try_one_pc {
-            txn.put_locks_for_1pc(self.key, lock, lock_status.has_pessimistic_lock());
+            txn.put_locks_for_1pc(
+                self.key,
+                lock,
+                lock_status.has_pessimistic_lock(),
+                old_value,
+            );
         } else {
-            txn.put_lock(self.key, &lock);
+            txn.put_lock(self.key, &lock, old_value);
         }
 
         final_min_commit_ts

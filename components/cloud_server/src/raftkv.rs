@@ -685,7 +685,7 @@ fn build_pessimistic_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
                 let val = lock.into_lock().to_bytes();
                 builder.append_lock(&raw_key, &val);
             }
-            Modify::Put(CF_LOCK, key, val) => {
+            Modify::Put(CF_LOCK, key, val, _) => {
                 let raw_key = key.into_raw().unwrap();
                 builder.append_lock(&raw_key, &val);
             }
@@ -700,7 +700,7 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     let mut default_vals = modifies
         .iter_mut()
         .filter_map(|m| {
-            if let Modify::Put(CF_DEFAULT, k, v) = m {
+            if let Modify::Put(CF_DEFAULT, k, v, _) = m {
                 Some((k.to_raw().unwrap(), mem::take(v)))
             } else {
                 None
@@ -710,14 +710,14 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 
     for m in modifies {
         match m {
-            Modify::Put(CF_LOCK, key, mut val) => {
+            Modify::Put(CF_LOCK, key, mut val, old_value) => {
                 let raw_key = key.into_raw().unwrap();
                 if let Some(default_val) = default_vals.remove(&raw_key) {
                     let mut lock = Lock::parse(&val).unwrap();
                     lock.short_value = Some(default_val);
                     val = lock.to_bytes();
                 }
-                builder.append_lock(&raw_key, &val);
+                builder.append_lock(&raw_key, &val, old_value);
             }
             Modify::Put(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify {:?}", m),
@@ -729,7 +729,7 @@ fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     builder.set_type(rlog::TYPE_COMMIT);
     for m in modifies {
         match m {
-            Modify::Put(CF_WRITE, key, _) => {
+            Modify::Put(CF_WRITE, key, ..) => {
                 let commit_ts = key.decode_ts().unwrap();
                 let raw_key = key.into_raw().unwrap();
                 builder.append_commit(&raw_key, commit_ts.into_inner());
@@ -759,8 +759,8 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     let mut default_vals = modifies
         .iter_mut()
         .filter_map(|m| {
-            if let Modify::Put(CF_DEFAULT, k, v) = m {
-                Some((k.to_raw().unwrap(), mem::take(v)))
+            if let Modify::Put(CF_DEFAULT, k, v, old_value) = m {
+                Some((k.to_raw().unwrap(), (mem::take(v), old_value.take())))
             } else {
                 None
             }
@@ -769,21 +769,27 @@ fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 
     for m in modifies {
         match m {
-            Modify::Put(CF_WRITE, key, val) => {
+            Modify::Put(CF_WRITE, key, val, old_value) => {
                 let commit_ts = key.decode_ts().unwrap().into_inner();
                 let key = key.truncate_ts().unwrap();
                 let del_lock = deleted_lock.contains(&key);
                 let raw_key = key.into_raw().unwrap();
                 let write = WriteRef::parse(&val).unwrap();
                 let mut value = vec![];
+                let mut old = None;
                 if write.write_type == WriteType::Put {
-                    value = default_vals
+                    (value, old) = default_vals
                         .remove(&raw_key)
-                        .unwrap_or_else(|| write.short_value.unwrap().to_vec());
+                        .unwrap_or_else(|| (write.short_value.unwrap().to_vec(), None));
+                }
+                if old.is_none() && let Some(old_value) = old_value {
+                    old = Some(old_value);
                 }
                 let is_extra = write.write_type == WriteType::Lock;
                 let start_ts = write.start_ts.into_inner();
-                builder.append_one_pc(&raw_key, &value, is_extra, del_lock, start_ts, commit_ts);
+                builder.append_one_pc(
+                    &raw_key, &value, is_extra, del_lock, start_ts, commit_ts, old,
+                );
             }
             Modify::Delete(CF_LOCK, _) | Modify::Put(CF_DEFAULT, ..) => {}
             _ => unreachable!("unexpected modify: {:?}", m),
@@ -820,7 +826,7 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 
     for m in modifies {
         match m {
-            Modify::Put(CF_WRITE, key, _) => {
+            Modify::Put(CF_WRITE, key, ..) => {
                 let start_ts = key.decode_ts().unwrap().into_inner();
                 let key = key.truncate_ts().unwrap();
                 let del_lock = deleted_locks.remove(&key);
@@ -851,7 +857,7 @@ fn build_rollback(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
 
 fn build_check_txn_status(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
+        Modify::Put(CF_LOCK, _, v, _) => match Lock::parse(v).unwrap().lock_type {
             LockType::Pessimistic => rlog::TYPE_PESSIMISTIC_LOCK,
             _ => rlog::TYPE_PREWRITE,
         },
@@ -883,7 +889,7 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     }
     for (_, modifies) in grouped {
         if modifies.len() == 2 {
-            if let Modify::Put(CF_WRITE, _, v) = &modifies[0] {
+            if let Modify::Put(CF_WRITE, _, v, _) = &modifies[0] {
                 let write = WriteRef::parse(v).unwrap();
                 if write.write_type != WriteType::Rollback {
                     assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
@@ -901,7 +907,7 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
 
 fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     let tp = match &modifies[0] {
-        Modify::Put(CF_LOCK, _, v) => match Lock::parse(v).unwrap().lock_type {
+        Modify::Put(CF_LOCK, _, v, _) => match Lock::parse(v).unwrap().lock_type {
             LockType::Pessimistic => rlog::TYPE_PESSIMISTIC_LOCK,
             _ => rlog::TYPE_PREWRITE,
         },
@@ -1018,7 +1024,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = mpsc::channel();
         let get_modify_value = |modify: &_| match modify {
-            Modify::Put(_, _, v) => v.clone(),
+            Modify::Put(_, _, v, _) => v.clone(),
             Modify::PessimisticLock(_, lock) => lock.to_lock().to_bytes(),
             _ => unreachable!("unexpected modify: {:?}", modify),
         };

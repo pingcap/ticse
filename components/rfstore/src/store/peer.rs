@@ -1644,6 +1644,8 @@ impl Peer {
         committed_entries: Vec<Entry>,
         new_role: Option<raft::StateRole>,
     ) {
+        // Todo: send committed entries to RfLogUploader if current peer is leader.
+
         if committed_entries.is_empty() && new_role.is_none() {
             return;
         }

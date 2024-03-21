@@ -575,19 +575,12 @@ impl<K: PrewriteKind> Prewriter<K> {
             let need_min_commit_ts = secondaries.is_some() || self.try_one_pc;
             let prewrite_result = prewrite(txn, reader, &props, m, secondaries, pessimistic_action);
             match prewrite_result {
-                Ok((ts, old_value)) if !(need_min_commit_ts && ts.is_zero()) => {
+                Ok(ts) if !(need_min_commit_ts && ts.is_zero()) => {
                     if need_min_commit_ts && final_min_commit_ts < ts {
                         final_min_commit_ts = ts;
                     }
-                    insert_old_value_if_resolved(
-                        &mut self.old_values,
-                        key,
-                        txn.start_ts,
-                        old_value,
-                        Some(mutation_type),
-                    );
                 }
-                Ok((..)) => {
+                Ok(..) => {
                     // If it needs min_commit_ts but min_commit_ts is zero, the lock
                     // has been prewritten and has fallen back from async commit or 1PC.
                     // We should let later keys prewrite in the old 2PC way.
@@ -857,7 +850,7 @@ pub fn one_pc_commit(
 fn handle_1pc_locks(txn: &mut MvccTxn, commit_ts: TimeStamp) -> ReleasedLocks {
     let mut released_locks = ReleasedLocks::new();
 
-    for (key, lock, delete_pessimistic_lock) in std::mem::take(&mut txn.locks_for_1pc) {
+    for (key, lock, delete_pessimistic_lock, old_value) in std::mem::take(&mut txn.locks_for_1pc) {
         let write = Write::new(
             WriteType::from_lock_type(lock.lock_type).unwrap(),
             txn.start_ts,
@@ -867,7 +860,7 @@ fn handle_1pc_locks(txn: &mut MvccTxn, commit_ts: TimeStamp) -> ReleasedLocks {
         .set_txn_source(lock.txn_source);
         // Transactions committed with 1PC should be impossible to overwrite rollback
         // records.
-        txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
+        txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes(), old_value);
         if delete_pessimistic_lock {
             released_locks.push(txn.unlock_key(key, true, commit_ts));
         }
@@ -878,8 +871,8 @@ fn handle_1pc_locks(txn: &mut MvccTxn, commit_ts: TimeStamp) -> ReleasedLocks {
 
 /// Change all 1pc locks in txn to 2pc locks.
 pub(in crate::storage::txn) fn fallback_1pc_locks(txn: &mut MvccTxn) {
-    for (key, lock, _) in std::mem::take(&mut txn.locks_for_1pc) {
-        txn.put_lock(key, &lock);
+    for (key, lock, old_value) in std::mem::take(&mut txn.locks_for_1pc) {
+        txn.put_lock(key, &lock, old_value);
     }
 }
 
