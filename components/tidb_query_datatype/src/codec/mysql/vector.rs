@@ -339,8 +339,7 @@ mod tests {
 
         let refvec = vec![
             0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-            0xcd, 0xcc, 0x0c, 0x40, /* Element 2 = 0x400ccccd
-                   * 1,2,3,4 */
+            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
         ];
         let v = VectorFloat32Ref::new(&refvec);
         v.unwrap();
