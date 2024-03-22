@@ -1233,6 +1233,19 @@ impl ClusterClient {
         true
     }
 
+    /// Try to merge and wait for regions merged.
+    /// Return true: merged.
+    /// Return false: timeout.
+    pub fn try_merge_and_wait(&mut self, source_key: &[u8], target_key: &[u8], timeout_secs: usize) -> bool /* merged or not */ {
+        try_wait(
+            || {
+                let sent = self.try_merge(source_key, target_key);
+                !sent // `sent` == true only when not merged.
+            },
+            timeout_secs,
+        )
+    }
+
     pub fn try_merge_adjacent_region(
         &mut self,
         source_key: &[u8],

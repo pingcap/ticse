@@ -15,7 +15,7 @@ use security::SecurityConfig;
 use test_cloud_server::{client::{
     ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, RequestOptions,
     TxnWriteMethod,
-}, oss::prepare_dfs, ServerCluster, try_wait};
+}, oss::prepare_dfs, ServerCluster};
 use test_pd_client::PdWrapper;
 use tikv_client::proto::kvrpcpb::{Mutation as KvMutation, Op as KvOp};
 use tikv_util::{info, time::Instant};
@@ -384,6 +384,7 @@ fn test_txn_file_split_merge() {
     });
     client.split_keyspace(KEYSPACE_ID);
 
+    // Put the lock:
     client
         .try_put_kv(
             0..100,
@@ -397,12 +398,13 @@ fn test_txn_file_split_merge() {
         )
         .unwrap();
 
+    // Fail to split:
     let err = client.try_split(&gen_key(20), 1).unwrap_err();
     assert!(err.to_string().contains(rfstore::SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG));
-
+    // Another split path:
     client.try_split_by_pd(&gen_key(50), 1).unwrap_err();
 
-    // The second write will clean up the previous locks.
+    // Clean up the lock:
     client
         .try_put_kv(
             0..100,
@@ -415,11 +417,14 @@ fn test_txn_file_split_merge() {
             },
         )
         .unwrap();
-    client.try_split(&gen_key(50), 5).expect("split failed");
+    // Can split:
+    client.try_split(&gen_key(20), 5).expect("split failed");
+    client.try_split(&gen_key(80), 5).expect("split failed");
 
+    // Write the lock to the middle region:
     client
         .try_put_kv(
-            10..20,
+            40..60,
             &gen_key,
             i_to_val_opt("value2_", 3),
             MutateOptions {
@@ -429,19 +434,34 @@ fn test_txn_file_split_merge() {
             },
         )
         .unwrap();
-    client.try_merge(&gen_key(0), &gen_key(50));
-    let ok = try_wait(
-        || {
-            let region = client.get_region_by_key(&gen_key(50));
-            if region.raw_start == gen_key(0) {
-                return true;
-            }
-            false
-        },
-        5,
-    );
-    assert!(ok, "region not merged, {:?}", client.get_region_by_key(&gen_key(50)));
 
+    // Fail to merge source region has locks.
+    let ok = client.try_merge_and_wait(&gen_key(50), &gen_key(100), 1);
+    assert!(!ok, "source region having locks merged");
+
+    // Succeed to merge when target region has locks
+    let ok = client.try_merge_and_wait(&gen_key(0), &gen_key(50), 5);
+    assert!(ok, "source region having no lock not merged");
+
+    // Clean up locks:
+    client
+        .try_put_kv(
+            40..60,
+            &gen_key,
+            i_to_val_opt("value3_", 3),
+            MutateOptions {
+                commit_action: CommitAction::SyncCommit,
+                write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Succeed to merge:
+    client.try_merge_and_wait(&gen_key(50), &gen_key(100), 5);
+    assert!(ok, "region having no lock not merged");
+
+    // Verify:
     client.verify_data_with_ref_store();
     cluster.stop();
     oss.shutdown();

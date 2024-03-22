@@ -494,14 +494,15 @@ impl Shard {
     // In theory the region can not be split or merged only when it has `lock_txn_files`, but also require no `TXN_FILE_REF` currently for simplicity.
     // TODO: support split/merge `TXN_FILE_REF` property.
     pub fn has_txn_file_data(&self) -> bool {
-        let property_not_empty = || -> bool {
-            self.get_property(TXN_FILE_REF).map(|val| !val.is_empty() && {
-                let mut txn_file_refs = TxnFileRefs::new();
-                txn_file_refs.merge_from_bytes(&val).unwrap();
-                !txn_file_refs.txn_file_refs.is_empty()
-            }).unwrap_or_default()
-        };
-        !self.get_data().lock_txn_files.is_empty() || property_not_empty()
+        // let property_not_empty = || -> bool {
+        //     self.get_property(TXN_FILE_REF).map(|val| !val.is_empty() && {
+        //         let mut txn_file_refs = TxnFileRefs::new();
+        //         txn_file_refs.merge_from_bytes(&val).unwrap();
+        //         !txn_file_refs.txn_file_refs.is_empty()
+        //     }).unwrap_or_default()
+        // };
+        // !self.get_data().lock_txn_files.is_empty() || property_not_empty()
+        !self.get_data().lock_txn_files.is_empty()
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {

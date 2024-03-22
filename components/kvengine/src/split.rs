@@ -203,9 +203,9 @@ impl Engine {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
         // TODO: permit target region has txn file data.
-        if target_shard.has_txn_file_data() {
-            return Err(Error::CheckMerge("target has txn file data".to_string()));
-        }
+        // if target_shard.has_txn_file_data() {
+        //     return Err(Error::CheckMerge("target has txn file data".to_string()));
+        // }
 
         let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
