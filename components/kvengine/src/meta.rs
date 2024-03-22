@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{cmp::max, collections::HashMap, iter::Iterator};
+use std::collections::HashSet;
 
 use api_version::api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, Bytes};
@@ -9,7 +10,7 @@ use protobuf::Message;
 use slog_global::*;
 
 use super::*;
-use crate::table::{InnerKey, TableExt};
+use crate::table::{InnerKey, TableExt, TxnFile};
 
 #[derive(Default, Clone)]
 pub struct ShardMeta {
@@ -28,6 +29,8 @@ pub struct ShardMeta {
     // max_ts is the max ts in all sst files.
     pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
+
+    pub(crate) txn_file_locks: HashSet<u64 /* start_ts */>,
 }
 
 impl ShardMeta {

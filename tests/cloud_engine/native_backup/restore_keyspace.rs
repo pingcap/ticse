@@ -24,7 +24,7 @@ use native_br::{
 use pd_client::PdClient;
 use rand::{seq::SliceRandom, Rng};
 use test_cloud_server::{
-    client::{CommitAction, RequestOptions, RequestPeerRole, TxnWriteMethod},
+    client::{CommitAction, MutateOptions, RequestOptions, RequestPeerRole},
     oss::prepare_dfs,
     try_wait, ServerCluster,
 };
@@ -242,8 +242,10 @@ fn test_restore_keyspace_impl(
             0..data_count,
             &i_to_key,
             i_to_val(IMPORT_DATA_LEN),
-            commit_action,
-            TxnWriteMethod::Normal,
+            MutateOptions {
+                commit_action,
+                ..Default::default()
+            },
         )
         .unwrap();
     let origin_ref_store = client.dump_ref_store();
@@ -784,8 +786,10 @@ fn test_restore_keyspace_with_resolve_locks() {
             .try_del_kv(
                 range,
                 &i_to_key,
-                CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-                TxnWriteMethod::Normal,
+                MutateOptions {
+                    commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+                    ..Default::default()
+                },
             )
             .unwrap();
     }

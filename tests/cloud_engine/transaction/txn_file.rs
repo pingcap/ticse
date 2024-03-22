@@ -13,13 +13,17 @@ use kvproto::kvrpcpb::{
 };
 use security::SecurityConfig;
 use test_cloud_server::{
-    client::{ClusterClient, ClusterClientOptions, CommitAction, RequestOptions, TxnWriteMethod},
+    client::{
+        ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, RequestOptions,
+        TxnWriteMethod,
+    },
     oss::prepare_dfs,
     ServerCluster,
 };
 use test_pd_client::PdWrapper;
 use tikv_client::proto::kvrpcpb::{Mutation as KvMutation, Op as KvOp};
 use tikv_util::{info, time::Instant};
+use tikv_util::codec::bytes::encode_bytes;
 
 use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_key, i_to_val, i_to_val_opt};
 
@@ -168,10 +172,10 @@ fn test_txn_file_basic() {
 
 fn test_txn_file_basic_impl(
     size_factor: usize,
-    txn_write_method: TxnWriteMethod,
+    write_method: TxnWriteMethod,
     use_txn_client: bool,
 ) {
-    let enable_inner_key_off = match txn_write_method {
+    let enable_inner_key_off = match write_method {
         TxnWriteMethod::Normal => true,
         TxnWriteMethod::FileBased { inner_key_off } if inner_key_off > 0 => true,
         _ => false,
@@ -179,7 +183,7 @@ fn test_txn_file_basic_impl(
     info!("test_txn_file_basic";
         "size_factor" => size_factor,
         "enable_inner_key_off" => enable_inner_key_off,
-        "txn_write_method" => ?txn_write_method,
+        "write_method" => ?write_method,
         "use_txn_client" => use_txn_client);
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -261,8 +265,11 @@ fn test_txn_file_basic_impl(
                 0..10 * size_factor,
                 &gen_key,
                 i_to_val_opt("value0_", 3),
-                CommitAction::SyncCommit,
-                txn_write_method,
+                MutateOptions {
+                    commit_action: CommitAction::SyncCommit,
+                    write_method,
+                    ..Default::default()
+                },
             )
             .unwrap();
         verify_data(None, 20 * size_factor, 10 * size_factor).unwrap();
@@ -275,8 +282,11 @@ fn test_txn_file_basic_impl(
                 size_factor..11 * size_factor,
                 &gen_key,
                 i_to_val_opt("value1_", 3),
-                CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-                txn_write_method,
+                MutateOptions {
+                    commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+                    write_method,
+                    ..Default::default()
+                },
             )
             .unwrap();
         verify_data(
@@ -294,8 +304,11 @@ fn test_txn_file_basic_impl(
                 2 * size_factor..12 * size_factor,
                 &gen_key,
                 i_to_val_opt("value2_", 3),
-                CommitAction::NoCommit,
-                txn_write_method,
+                MutateOptions {
+                    commit_action: CommitAction::NoCommit,
+                    write_method,
+                    ..Default::default()
+                },
             )
             .unwrap();
         let start = Instant::now_coarse();
@@ -342,6 +355,59 @@ fn test_txn_file_basic_impl(
         let elapsed = start.saturating_elapsed();
         assert!(elapsed > Duration::from_secs(2), "elapsed {:?}", elapsed);
     }
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_txn_file_split_merge() {
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+    let mut cluster = ServerCluster::new_opt(
+        node_ids,
+        |_, conf| {
+            conf.dfs = dfs_config.clone();
+            conf.enable_inner_key_offset = true;
+        },
+        pd_wrapper,
+    );
+    cluster.start_tikv_workers(1, 2, false);
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+
+    {
+        client
+            .try_put_kv(
+                0..100,
+                &gen_key,
+                i_to_val_opt("value0_", 3),
+                MutateOptions {
+                    commit_action: CommitAction::NoCommit,
+                    write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    let region = client.pd_client.get_region(&encode_bytes(&gen_key(0))).unwrap();
+    client.pd_client.must_split_region_opt(region, kvproto::pdpb::CheckPolicy::Usekey, vec![encode_bytes(&gen_key(20))], Duration::from_secs(1)).unwrap_err();
+
+    client.verify_data_with_ref_store();
 
     cluster.stop();
     oss.shutdown();

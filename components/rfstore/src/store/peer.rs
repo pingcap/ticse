@@ -1989,6 +1989,14 @@ impl<'a> PreprocessRef<'a> {
             warn!("{} preprocess pending split failed {:?}", tag, err);
             return;
         }
+        if let Some(kv) = ctx.kv {
+            if let Some(shard) = kv.get_shard(self.region_id()) {
+                if shard.has_txn_file_data() {
+                    warn!("{} preprocess pending split failed, shard has txn file data", tag);
+                    return;
+                }
+            }
+        }
         let regions = split_gen_new_region_metas(
             self.store_id(),
             self.get_preprocessed_region(),
@@ -2253,17 +2261,17 @@ impl<'a> PreprocessRef<'a> {
         entry: &Entry,
         custom_req: &CustomRequest,
     ) -> Result<()> {
-        let custom_data = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
-        let txn_file_ref = custom_data.get_txn_file_ref()?;
         if ctx.kv.is_none() {
             // kv is none in restore, we don't need to load txn file.
             return Ok(());
         }
-        let kv = ctx.kv.unwrap();
-        let chunk_manager = kv.get_txn_chunk_manager();
-        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
-            return Ok(());
-        }
+        let custom_data = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        let txn_file_ref = custom_data.get_txn_file_ref()?;
+        // let kv = ctx.kv.unwrap();
+        // let chunk_manager = kv.get_txn_chunk_manager();
+        // if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+        //     return Ok(());
+        // }
         ctx.apply_msgs
             .msgs
             .push(ApplyMsg::PrepareTxnFile(txn_file_ref, entry.index));

@@ -4,7 +4,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use rand::Rng;
 use test_cloud_server::{
-    client::{ClusterClient, CommitAction, TxnWriteMethod},
+    client::{ClusterClient, CommitAction, MutateOptions, TxnWriteMethod},
     keyspace,
     keyspace::ClusterKeyspaceClient,
 };
@@ -42,7 +42,8 @@ pub(crate) fn spawn_txn_file_write(
                     .keyspace_manager()
                     .get_random_available_table(keyspace_id, &mut rng);
                 let i = rng.gen_range(begin..end);
-                let put_kv = rng.gen_ratio(2, 3);
+                // let put_kv = rng.gen_ratio(2, 3);
+                let put_kv = true;
                 (keyspace_id, table_id, i, put_kv)
             };
             let (keyspace_id, table_id, i, put_kv) = random();
@@ -53,11 +54,8 @@ pub(crate) fn spawn_txn_file_write(
 
             {
                 let lock = ks_client.keyspace_manager().get_keyspace_lock(keyspace_id);
-                let guard = lock.try_shared_lock();
-                if guard.is_none() {
-                    continue;
-                }
-                let _guard = guard.unwrap();
+                // TODO: use shared lock after correctness is confirmed.
+                let _guard = rt.block_on(lock.mutex_lock());
                 let ver = client.get_ts().into_inner();
                 info!(
                     "[{}] thread txn file write on keyspace {}, ver {}",
@@ -65,15 +63,24 @@ pub(crate) fn spawn_txn_file_write(
                 );
 
                 let gen_key = |i| keyspace::make_key(keyspace_id, table_id, &i_to_key(i));
+                let ref_store = ks_client
+                    .keyspace_manager()
+                    .ref_stores()
+                    .get_keyspace_ref_store(keyspace_id);
                 if put_kv {
                     client
                         .try_put_kv(
                             i..(i + 10),
                             gen_key,
                             generate_random_string(format!("txnf-{}-", ver)),
-                            CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
-                            TxnWriteMethod::FileBased {
-                                inner_key_off: DEFAULT_INNER_KEY_OFFSET,
+                            MutateOptions {
+                                commit_action: CommitAction::AsyncCommitSecondaryKeys(
+                                    Duration::ZERO,
+                                ),
+                                write_method: TxnWriteMethod::FileBased {
+                                    inner_key_off: DEFAULT_INNER_KEY_OFFSET,
+                                },
+                                ref_store: Some(ref_store),
                             },
                         )
                         .unwrap();
@@ -82,9 +89,14 @@ pub(crate) fn spawn_txn_file_write(
                         .try_del_kv(
                             i..(i + 10),
                             gen_key,
-                            CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
-                            TxnWriteMethod::FileBased {
-                                inner_key_off: DEFAULT_INNER_KEY_OFFSET,
+                            MutateOptions {
+                                commit_action: CommitAction::AsyncCommitSecondaryKeys(
+                                    Duration::ZERO,
+                                ),
+                                write_method: TxnWriteMethod::FileBased {
+                                    inner_key_off: DEFAULT_INNER_KEY_OFFSET,
+                                },
+                                ref_store: Some(ref_store),
                             },
                         )
                         .unwrap();

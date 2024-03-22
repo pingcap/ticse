@@ -189,6 +189,7 @@ impl RequestOptions {
     }
 }
 
+#[derive(Clone)]
 pub enum CommitAction {
     /// Sync commit all keys.
     SyncCommit,
@@ -197,6 +198,23 @@ pub enum CommitAction {
     AsyncCommitSecondaryKeys(Duration /* delay */),
     /// No key is committed. The transaction should be rolled back.
     NoCommit,
+}
+
+#[derive(Clone)]
+pub struct MutateOptions {
+    pub commit_action: CommitAction,
+    pub write_method: TxnWriteMethod,
+    pub ref_store: Option<Arc<Mutex<RefStore>>>,
+}
+
+impl Default for MutateOptions {
+    fn default() -> Self {
+        Self {
+            commit_action: CommitAction::SyncCommit,
+            write_method: TxnWriteMethod::Normal,
+            ref_store: None,
+        }
+    }
 }
 
 impl Clone for ClusterClient {
@@ -242,7 +260,7 @@ impl ClusterClient {
             start_ts,
             commit_ts,
         );
-        self.del_kv_in_ref_store(mutations.to_vec());
+        self.del_kv_in_ref_store(mutations.to_vec(), None);
         self.set_max_ts(commit_ts.into_inner());
     }
 
@@ -250,21 +268,15 @@ impl ClusterClient {
     where
         F: Fn(usize) -> Vec<u8>,
     {
-        self.try_del_kv(
-            rng,
-            gen_key,
-            CommitAction::SyncCommit,
-            TxnWriteMethod::Normal,
-        )
-        .unwrap();
+        self.try_del_kv(rng, gen_key, MutateOptions::default())
+            .unwrap();
     }
 
     pub fn try_del_kv<F>(
         &mut self,
         rng: Range<usize>,
         gen_key: F,
-        commit_action: CommitAction,
-        write_method: TxnWriteMethod,
+        options: MutateOptions,
     ) -> Result<()>
     where
         F: Fn(usize) -> Vec<u8>,
@@ -280,26 +292,31 @@ impl ClusterClient {
         }
         let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
-            write_method,
+            options.write_method,
             self.txn_file_helper.clone(),
         ))?;
         self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts);
         let commit_ts = self.get_ts();
 
-        match commit_action {
+        match options.commit_action {
             CommitAction::NoCommit => {
                 return Ok(());
             }
             commit_action => self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action),
         }
 
-        self.del_kv_in_ref_store(mutations);
+        self.del_kv_in_ref_store(mutations, options.ref_store);
         self.set_max_ts(commit_ts.into_inner());
         Ok(())
     }
 
-    fn del_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
-        let mut ref_store = self.ref_store.lock().unwrap();
+    fn del_kv_in_ref_store(
+        &mut self,
+        mutations: Vec<Mutation>,
+        ref_store: Option<Arc<Mutex<RefStore>>>,
+    ) {
+        let ref_store = ref_store.as_ref().unwrap_or(&self.ref_store);
+        let mut ref_store = ref_store.lock().unwrap();
         for mut m in mutations {
             ref_store.del_kv(m.take_key());
         }
@@ -317,7 +334,7 @@ impl ClusterClient {
             put_time,
             &RequestOptions::default(),
         )?;
-        self.put_kv_in_ref_store(mutations.to_vec());
+        self.put_kv_in_ref_store(mutations.to_vec(), None);
         self.set_max_ts(commit_ts.into_inner());
         Ok(commit_ts)
     }
@@ -327,14 +344,8 @@ impl ClusterClient {
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
-        self.try_put_kv(
-            rng,
-            gen_key,
-            gen_val,
-            CommitAction::SyncCommit,
-            TxnWriteMethod::Normal,
-        )
-        .unwrap();
+        self.try_put_kv(rng, gen_key, gen_val, MutateOptions::default())
+            .unwrap();
     }
 
     pub fn try_put_kv<F, G>(
@@ -342,8 +353,7 @@ impl ClusterClient {
         rng: Range<usize>,
         gen_key: F,
         gen_val: G,
-        commit_action: CommitAction,
-        write_method: TxnWriteMethod,
+        options: MutateOptions,
     ) -> Result<()>
     where
         F: Fn(usize) -> Vec<u8>,
@@ -362,7 +372,7 @@ impl ClusterClient {
         let first = mutations.first().unwrap().clone();
         let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
-            write_method,
+            options.write_method,
             self.txn_file_helper.clone(),
         ))?;
 
@@ -370,7 +380,7 @@ impl ClusterClient {
         self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts);
         let commit_ts = self.get_ts();
 
-        match commit_action {
+        match options.commit_action {
             CommitAction::NoCommit => {
                 return Ok(());
             }
@@ -383,13 +393,18 @@ impl ClusterClient {
             put_time,
             &RequestOptions::default(),
         )?;
-        self.put_kv_in_ref_store(mutations);
+        self.put_kv_in_ref_store(mutations, options.ref_store);
         self.set_max_ts(commit_ts.into_inner());
         Ok(())
     }
 
-    fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
-        let mut ref_store = self.ref_store.lock().unwrap();
+    fn put_kv_in_ref_store(
+        &mut self,
+        mutations: Vec<Mutation>,
+        ref_store: Option<Arc<Mutex<RefStore>>>,
+    ) {
+        let ref_store = ref_store.as_ref().unwrap_or(&self.ref_store);
+        let mut ref_store = ref_store.lock().unwrap();
         for mut m in mutations {
             ref_store.put_kv(m.take_key(), m.take_value());
         }

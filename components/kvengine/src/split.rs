@@ -128,7 +128,7 @@ impl Engine {
                 }
             }
             // Shards with txn files are not allowed to split.
-            debug_assert!(old_data.lock_txn_files.is_empty());
+            debug_assert!(old_data.lock_txn_files.is_empty(), "{} shard with txn files are not allowed to split.", old_shard.tag());
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -191,9 +191,17 @@ impl Engine {
         if !source_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
         }
+        if source_shard.has_txn_file_data() {
+            return Err(Error::CheckMerge("source has txn file data".to_string()));
+        }
+
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
+        }
+        // TODO: permit target region has txn file data.
+        if target_shard.has_txn_file_data() {
+            return Err(Error::CheckMerge("target has txn file data".to_string()));
         }
 
         let (clear_source, clear_target) =

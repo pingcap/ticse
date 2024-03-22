@@ -19,7 +19,7 @@ use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::runtime::Runtime;
 
 use crate::{
-    client::{CommitAction, TxnWriteMethod},
+    client::{CommitAction, MutateOptions},
     oss::prepare_dfs,
     try_wait, try_wait_result_async, ServerCluster,
 };
@@ -58,8 +58,10 @@ fn it_works() {
             50..250,
             i_to_key,
             prefixed_i_to_val("async".to_string()),
-            CommitAction::AsyncCommitSecondaryKeys(Duration::from_millis(100)),
-            TxnWriteMethod::Normal,
+            MutateOptions {
+                commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::from_millis(100)),
+                ..Default::default()
+            },
         )
         .unwrap();
     client.verify_data_with_ref_store();
@@ -69,8 +71,10 @@ fn it_works() {
             150..300,
             i_to_key,
             prefixed_i_to_val("no".to_string()),
-            CommitAction::NoCommit,
-            TxnWriteMethod::Normal,
+            MutateOptions {
+                commit_action: CommitAction::NoCommit,
+                ..Default::default()
+            },
         )
         .unwrap();
     client.verify_data_with_ref_store();
@@ -79,8 +83,10 @@ fn it_works() {
         .try_del_kv(
             100..200,
             i_to_key,
-            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-            TxnWriteMethod::Normal,
+            MutateOptions {
+                commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+                ..Default::default()
+            },
         )
         .unwrap();
     client.verify_data_with_ref_store();
