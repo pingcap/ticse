@@ -1,68 +1,26 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    cmp::Ordering,
-    hash::{Hash, Hasher},
-    ops::Index,
-};
+use std::{cmp::Ordering, ops::Index};
 
 use codec::prelude::*;
 
 use crate::codec::Result;
 
 // TODO: Implement generic version
-#[derive(Clone)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct VectorFloat32 {
     pub value: Vec<u8>,
 }
 
-impl PartialEq for VectorFloat32 {
-    fn eq(&self, other: &Self) -> bool {
-        if self.value.len() != other.value.len() {
-            return false;
-        }
-        for i in 0..self.value.len() {
-            if self.value[i] != other.value[i] {
-                return false;
-            }
-        }
-        true
-    }
-}
-impl Eq for VectorFloat32 {}
-
 impl Ord for VectorFloat32 {
     fn cmp(&self, other: &Self) -> Ordering {
-        let la = self.as_ref().len();
-        let lb = other.as_ref().len();
-        let mut common_len = la;
-        if lb < common_len {
-            common_len = lb;
-        }
-        for i in 0..common_len {
-            if self.as_ref().index(i) > other.as_ref().index(i) {
-                return Ordering::Greater;
-            } else if self.as_ref().index(i) < other.as_ref().index(i) {
-                return Ordering::Less;
-            }
-        }
-        match la.cmp(&lb) {
-            Ordering::Less => Ordering::Less,
-            Ordering::Greater => Ordering::Greater,
-            _ => Ordering::Equal,
-        }
+        self.as_ref().cmp_vec(&other.as_ref())
     }
 }
 
 impl PartialOrd for VectorFloat32 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-impl Hash for VectorFloat32 {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.value.hash(state);
     }
 }
 
@@ -158,10 +116,21 @@ pub trait VectorFloat32Decoder: NumberDecoder {
 impl<T: BufferReader> VectorFloat32Decoder for T {}
 
 /// Represents a reference of VectorFloat32 value aiming to reduce memory copy.
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct VectorFloat32Ref<'a> {
     // Referred value
     value: &'a [u8],
+}
+impl<'a> Ord for VectorFloat32Ref<'a> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_vec(other)
+    }
+}
+
+impl<'a> PartialOrd for VectorFloat32Ref<'a> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl<'a> Index<usize> for VectorFloat32Ref<'a> {
@@ -169,17 +138,16 @@ impl<'a> Index<usize> for VectorFloat32Ref<'a> {
 
     fn index(&self, index: usize) -> &Self::Output {
         let byte_index = index * 4;
-        if byte_index + 4 <= self.value.len() {
-            let bytes = &self.value[byte_index..byte_index + 4];
-            let float_ptr = bytes.as_ptr() as *const f32;
-            unsafe { &*float_ptr }
-        } else {
+        if byte_index + 4 > self.value.len() {
             panic!(
                 "Index out of bounds: index = {}, length = {}",
                 index,
                 self.len()
             );
         }
+        let bytes = &self.value[byte_index..byte_index + 4];
+        let float_ptr = bytes.as_ptr() as *const f32;
+        unsafe { &*float_ptr }
     }
 }
 
@@ -207,6 +175,27 @@ impl<'a> VectorFloat32Ref<'a> {
             }
         }
         Ok(true)
+    }
+
+    pub fn cmp_vec(&self, other: &Self) -> Ordering {
+        let la = self.len();
+        let lb = other.len();
+        let mut common_len = la;
+        if lb < common_len {
+            common_len = lb;
+        }
+        for i in 0..common_len {
+            if self[i] > other[i] {
+                return Ordering::Greater;
+            } else if self[i] < other[i] {
+                return Ordering::Less;
+            }
+        }
+        match la.cmp(&lb) {
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
+            _ => Ordering::Equal,
+        }
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -300,9 +289,8 @@ impl<'a> VectorFloat32Ref<'a> {
         // precision during calculation.
         let mut norm: f64 = 0.0;
         for i in 0..self.len() {
-            let na = self.index(i);
-            let nums = *na;
-            norm += nums as f64 * nums as f64;
+            let v = self[i] as f64;
+            norm += v * v;
         }
 
         norm.sqrt()
@@ -426,11 +414,6 @@ mod tests {
 
     #[test]
     fn test_decode() {
-        if cfg!(debug_assertions) {
-            println!("debug_assertions is enabled");
-        } else {
-            println!("debug_assertions is disabled");
-        }
         let buf: Vec<u8> = vec![
             0x02, 0x00, 0x00, 0x00, // Length = 0x02
             0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
