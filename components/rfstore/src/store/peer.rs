@@ -14,7 +14,7 @@ use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY};
+use kvengine::{get_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY};
 use kvproto::{
     disk_usage::DiskUsage,
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -464,7 +464,7 @@ pub(crate) struct Peer {
     /// True if the peer is being destroyed, but waiting for dependents empty.
     pub(crate) delay_destroy: bool,
     /// True if the delay_destroy is caused by successful commit merge.
-    pub(crate) delay_destroy_merged: bool,
+    pub(crate) delay_destroy_merged_target: Option<Region>,
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
@@ -579,7 +579,7 @@ impl Peer {
             down_peer_ids: vec![],
             pending_remove: false,
             delay_destroy: false,
-            delay_destroy_merged: false,
+            delay_destroy_merged_target: None,
             leader_missing_time: Some(Instant::now()),
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
@@ -673,18 +673,7 @@ impl Peer {
             );
             return false;
         }
-        let mut wait_dependent = false;
-        ctx.global
-            .engines
-            .raft
-            .with_dependents(self.region_id, |deps| {
-                wait_dependent = if deps.contains(&self.region_id) {
-                    deps.len() > 1
-                } else {
-                    !deps.is_empty()
-                };
-            });
-        if wait_dependent {
+        if !self.dependents_is_empty_or_only_self(ctx) {
             info!(
                 "region has dependent, wait for destroy";
                 "tag" => self.tag(),
@@ -699,7 +688,7 @@ impl Peer {
     pub(crate) fn destroy(
         &mut self,
         raft_wb: &mut rfengine::WriteBatch,
-        merged_by_target: bool,
+        merged_target: Option<Region>,
     ) -> Result<()> {
         let t = Instant::now();
 
@@ -720,16 +709,21 @@ impl Peer {
         if !self.get_store().is_initialized() {
             region.mut_peers().push(self.peer.clone());
         }
+        let merge_state = if self.pending_merge_state.is_some() {
+            self.pending_merge_state.clone()
+        } else {
+            merged_target.map(|r| {
+                let mut merge_state = MergeState::default();
+                merge_state.set_target(r);
+                merge_state
+            })
+        };
         write_peer_state(
             raft_wb,
             self.peer_id(),
             &region,
             PeerState::Tombstone,
-            if merged_by_target {
-                self.pending_merge_state.clone()
-            } else {
-                None
-            },
+            merge_state,
         );
 
         self.pending_reads.clear_all(Some(self.region_id));
@@ -834,19 +828,16 @@ impl Peer {
         self.get_pending_snapshot().is_some()
     }
 
-    pub fn ready_to_handle_pending_snapshot(&self, ctx: &RaftContext) -> bool {
-        // We can't apply snapshot until dependents are empty, because applying snapshot
-        // will clear meta and truncate raft logs which makes other peers fail
-        // to recover. If ourself is the last dependent, we can apply snapshot.
-        let mut ready = true;
+    pub fn dependents_is_empty_or_only_self(&self, ctx: &RaftContext) -> bool {
+        let mut empty_or_only_self = true;
         ctx.global
             .engines
             .raft
             .with_dependents(self.region_id, |dependents| {
-                ready = dependents.is_empty()
+                empty_or_only_self = dependents.is_empty()
                     || (dependents.len() == 1 && dependents.contains(&self.region_id))
             });
-        ready
+        empty_or_only_self
     }
 
     #[inline]
@@ -1554,7 +1545,10 @@ impl Peer {
             return;
         }
         if self.has_pending_snapshot() {
-            if !self.ready_to_handle_pending_snapshot(ctx) {
+            if !self.dependents_is_empty_or_only_self(ctx) {
+                // We can't apply snapshot until dependents are empty, because applying snapshot
+                // will clear meta and truncate raft logs which makes other peers fail
+                // to recover. If ourself is the last dependent, we can apply snapshot.
                 debug!(
                     "not ready to handle pending snapshot, skip";
                     "tag" => self.tag(),
@@ -1781,6 +1775,7 @@ impl<'a> PreprocessRef<'a> {
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
             return None;
         }
+        *self.preprocessed_index = entry.index;
         let mut no_kv = entry.data.is_empty();
         if let Some(cmd) = get_preprocess_cmd(entry) {
             no_kv = true;
@@ -1819,7 +1814,6 @@ impl<'a> PreprocessRef<'a> {
         if no_kv {
             self.try_advance_meta(ctx, entry);
         }
-        *self.preprocessed_index = entry.index;
         preprocess_err
     }
 
@@ -1927,7 +1921,10 @@ impl<'a> PreprocessRef<'a> {
                 ctx.remove_dependent(parent_id, self.region_id());
             }
         }
-        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
+        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+            cs,
+            encryption_key: self.encryption_key.clone(),
+        });
         Ok(())
     }
 
@@ -1964,6 +1961,15 @@ impl<'a> PreprocessRef<'a> {
         let props = snap.mut_properties();
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
+
+        // Peer's encryption_key should be updated when branching with encryption
+        // enabled.
+        if let Some(en) = ctx.kv {
+            let master_key = en.get_master_key();
+            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
+                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            *self.encryption_key = encryption_key;
+        }
 
         // Set pending truncate raft log to trigger TiFlash acquiring latest snapshot.
         let old = self.pending_truncate.replace((entry.term, entry.index));
@@ -2102,6 +2108,15 @@ impl<'a> PreprocessRef<'a> {
         // shard_meta has updated, we also need to set the new version's raft state.
         self.write_raft_state(ctx);
         *self.preprocessed_region = Some(new_region.clone());
+        // Update peer's encryption_key when split a whole keyspace with encryption
+        // enabled.
+        if let Some(en) = ctx.kv {
+            let master_key = en.get_master_key();
+            let encryption_key = new_meta
+                .get_property(ENCRYPTION_KEY)
+                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            *self.encryption_key = encryption_key;
+        }
     }
 
     pub(crate) fn preprocess_prepare_merge(
@@ -3792,6 +3807,8 @@ pub struct PreprocessRef<'a> {
     pub pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
     pub pending_merge_state: &'a mut Option<MergeState>,
     pub learner_skip_idx: &'a mut u64,
+
+    pub encryption_key: &'a mut Option<EncryptionKey>,
 }
 
 impl<'a> PreprocessRef<'a> {
@@ -3807,6 +3824,7 @@ impl<'a> PreprocessRef<'a> {
             first_no_kv_idx,
             last_no_kv_idx,
             learner_skip_idx,
+            encryption_key,
         ) = (
             &mut peer.peer,
             &mut peer.last_committed_split_idx,
@@ -3816,6 +3834,7 @@ impl<'a> PreprocessRef<'a> {
             &mut peer.first_no_kv_idx,
             &mut peer.last_no_kv_idx,
             &mut peer.learner_skip_idx,
+            &mut peer.encryption_key,
         );
 
         let store = peer.raft_group.mut_store();
@@ -3840,6 +3859,7 @@ impl<'a> PreprocessRef<'a> {
             pending_truncate,
             pending_merge_state,
             learner_skip_idx,
+            encryption_key,
         }
     }
 
