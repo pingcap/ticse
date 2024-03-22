@@ -1123,11 +1123,13 @@ impl ClusterClient {
     }
 
     pub fn split(&mut self, key: &[u8]) {
-        self.try_split(key).expect("ClusterClient::split");
+        self.try_split(key, 1).expect("ClusterClient::split");
     }
 
-    pub fn try_split(&mut self, key: &[u8]) -> Result<()> {
-        for _ in 0..10 {
+    pub fn try_split(&mut self, key: &[u8], timeout_secs: usize) -> Result<()> {
+        let start = Instant::now_coarse();
+        let timeout = Duration::from_secs(timeout_secs as u64);
+        while start.saturating_elapsed() < timeout {
             let region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx(region_id).unwrap();
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
@@ -1157,6 +1159,15 @@ impl ClusterClient {
             return Ok(());
         }
         Err(box_err!("failed to split key {:?}", key))
+    }
+
+    pub fn try_split_by_pd(&self, key: &[u8], timeout_secs: u64) -> Result<()> {
+        let encoded_key = encode_bytes(key);
+        let region = self.pd_client.get_region(&encoded_key)?;
+        if region.start_key == encoded_key || region.end_key == encoded_key {
+            return Ok(())
+        }
+        Ok(self.pd_client.must_split_region_opt(region, kvproto::pdpb::CheckPolicy::Usekey, vec![encoded_key], Duration::from_secs(timeout_secs as u64))?)
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {

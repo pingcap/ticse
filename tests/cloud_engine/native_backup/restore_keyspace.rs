@@ -318,7 +318,7 @@ fn test_restore_keyspace_impl(
         let mut i = 0;
         while i < shuffle_regions {
             let split_key = rng.gen::<usize>() % data_count;
-            if let Err(e) = client.try_split(&i_to_key(split_key)) {
+            if let Err(e) = client.try_split(&i_to_key(split_key), 1) {
                 warn!("try split error: {:?}", e);
                 continue;
             }
@@ -633,7 +633,7 @@ fn test_restore_archived_keyspace_impl(
             let mut i = 0;
             while i < shuffle_regions {
                 let split_key = rng.gen::<usize>() % data_count;
-                if let Err(e) = client.try_split(&i_to_key(split_key)) {
+                if let Err(e) = client.try_split(&i_to_key(split_key), 1) {
                     warn!("try split error: {:?}", e);
                     continue;
                 }

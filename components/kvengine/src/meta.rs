@@ -11,9 +11,10 @@ use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use protobuf::Message;
 use slog_global::*;
+use kvenginepb::{TxnFileRef, TxnFileRefs};
 
 use super::*;
-use crate::table::{InnerKey, TableExt, TxnFile};
+use crate::table::{InnerKey, TableExt};
 
 #[derive(Default, Clone)]
 pub struct ShardMeta {
@@ -33,7 +34,13 @@ pub struct ShardMeta {
     pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
 
-    pub(crate) txn_file_locks: HashSet<u64 /* start_ts */>,
+    pub(crate) txn_file_locks: Vec<TxnFileLockMeta>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TxnFileLockMeta {
+    start_ts: u64,
+    version: u64,
 }
 
 impl ShardMeta {
@@ -437,6 +444,7 @@ impl ShardMeta {
     fn apply_flush(&mut self, cs: &pb::ChangeSet) {
         let flush = cs.get_flush();
         self.apply_properties(flush.get_properties());
+        self.clear_finished_txn_file_locks(flush.version);
         if flush.has_l0_create() {
             let l0 = flush.get_l0_create();
             self.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
@@ -945,6 +953,42 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+    }
+
+    pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
+        if wb_ref.get_user_meta().is_empty() {
+            self.txn_file_locks.push(TxnFileLockMeta {
+                start_ts: wb_ref.start_ts,
+                version: self.base_version + log_index,
+            });
+            info!("{} ShardMeta merge txn file, push by lock", self.tag();
+                "wb_ref" => ?wb_ref,
+                "txn_file_locks" => ?self.txn_file_locks,
+            );
+        }
+    }
+
+    pub fn has_txn_file_locks(&self) -> bool {
+        !self.txn_file_locks.is_empty()
+    }
+
+    fn clear_finished_txn_file_locks(&mut self, version: u64) {
+        if self.txn_file_locks.is_empty() {
+            return;
+        }
+
+        let mut keep_txns: HashSet<u64> = HashSet::default();
+        if let Some(val) = self.get_property(TXN_FILE_REF) {
+            let mut txn_file_refs = TxnFileRefs::new();
+            txn_file_refs.merge_from_bytes(&val).unwrap();
+            for txn_file_ref in txn_file_refs.take_txn_file_refs().into_iter() {
+                keep_txns.insert(txn_file_ref.start_ts);
+            }
+        }
+
+        info!("{} ShardMeta clear finished txn file locks", self.tag(); "before" => ?self.txn_file_locks);
+        self.txn_file_locks.retain(|r| r.version > version || keep_txns.contains(&r.start_ts));
+        info!("{} ShardMeta clear finished txn file locks", self.tag(); "after" => ?self.txn_file_locks);
     }
 }
 
