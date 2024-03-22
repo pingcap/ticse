@@ -46,12 +46,11 @@ impl Ord for VectorFloat32 {
                 return Ordering::Less;
             }
         }
-        if la < lb {
-            return Ordering::Less;
-        } else if la > lb {
-            return Ordering::Greater;
+        match la.cmp(&lb) {
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
+            _ => Ordering::Equal,
         }
-        Ordering::Equal
     }
 }
 
