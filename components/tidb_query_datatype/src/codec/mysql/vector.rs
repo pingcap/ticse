@@ -6,7 +6,7 @@ use std::{
     ops::Index,
 };
 
-use codec::{prelude::*};
+use codec::prelude::*;
 
 use crate::codec::Result;
 
@@ -86,10 +86,22 @@ impl VectorFloat32 {
 
     pub fn as_ref(&self) -> VectorFloat32Ref<'_> {
         VectorFloat32Ref {
-            value: &self.value.as_slice(),
+            value: self.value.as_slice(),
         }
     }
 
+    pub fn check_number_scope(&self) -> Result<bool> {
+        let vec_ref = self.as_ref();
+        for i in 0..vec_ref.len() {
+            if vec_ref[i].is_nan() {
+                return Err(box_err!("NaN not allowed in vector"));
+            }
+            if vec_ref[i].is_infinite() {
+                return Err(box_err!("infinite value not allowed in vector"));
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl std::fmt::Display for VectorFloat32 {
@@ -130,7 +142,11 @@ pub trait VectorFloat32Decoder: NumberDecoder {
         let n = self.read_u32_le()? as usize;
         let data_size = n * 4;
         let data = self.read_bytes(data_size)?;
-        VectorFloat32Ref::new(data)
+        let res = VectorFloat32Ref { value: data };
+        if !res.check_number_scope()? {
+            return Err(box_err!("Invalid numbers in vector"));
+        }
+        Ok(res)
     }
 
     // `read_vector_float32` decodes value encoded by `write_vector_float32` before.
@@ -159,23 +175,39 @@ impl<'a> Index<usize> for VectorFloat32Ref<'a> {
             let float_ptr = bytes.as_ptr() as *const f32;
             unsafe { &*float_ptr }
         } else {
-            panic!("Index out of bounds");
+            panic!(
+                "Index out of bounds: index = {}, length = {}",
+                index,
+                self.len()
+            );
         }
     }
 }
 
 impl<'a> VectorFloat32Ref<'a> {
-    pub fn new(value: &[u8]) -> Result<VectorFloat32Ref<'_>> {
-        let vec_ref = VectorFloat32Ref{value};
-        for i in 0..vec_ref.len(){
-            if vec_ref[i].is_nan(){
+    pub fn new(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
+        for i in 0..value.len() {
+            if value[i].is_nan() {
                 return Err(box_err!("NaN not allowed in vector"));
             }
-            if vec_ref[i].is_infinite(){
+            if value[i].is_infinite() {
                 return Err(box_err!("infinite value not allowed in vector"));
             }
         }
-        Ok(vec_ref)
+        let vecref: &[u8] = bytemuck::cast_slice(value);
+        Ok(VectorFloat32Ref { value: vecref })
+    }
+
+    pub fn check_number_scope(&self) -> Result<bool> {
+        for i in 0..self.len() {
+            if self[i].is_nan() {
+                return Err(box_err!("NaN not allowed in vector"));
+            }
+            if self[i].is_infinite() {
+                return Err(box_err!("infinite value not allowed in vector"));
+            }
+        }
+        Ok(true)
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -285,10 +317,8 @@ pub trait VectorFloat32Encoder: NumberEncoder {
         }
 
         self.write_u32_le(data.len() as u32)?;
-        
-        let res:&[u8]  = bytemuck::cast_slice(data.value);
-        self.write_bytes(res)?;
-        
+        self.write_bytes(data.value)?;
+
         Ok(())
     }
 }
@@ -302,7 +332,7 @@ impl std::fmt::Display for VectorFloat32Ref<'_> {
                 write!(f, "{}", self[i])?;
                 is_first = false;
             } else {
-                write!(f, ", {}", self[i])?;
+                write!(f, ",{}", self[i])?;
             }
         }
         write!(f, "]")?;
@@ -337,29 +367,23 @@ mod tests {
         let v = VectorFloat32::new(vec![1.0, std::f32::NEG_INFINITY]);
         v.unwrap_err();
 
-        let refvec = vec![
-            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
-        ];
-        let v = VectorFloat32Ref::new(&refvec);
-        v.unwrap();
+        let v = VectorFloat32Ref::new(&[1.0, std::f32::NAN]);
+        v.unwrap_err();
 
-        let v = VectorFloat32Ref::new(&refvec);
-        v.unwrap();
+        let v = VectorFloat32Ref::new(&[1.0, std::f32::INFINITY]);
+        v.unwrap_err();
 
-        let v = VectorFloat32Ref::new(&refvec);
-        v.unwrap();
+        let v = VectorFloat32Ref::new(&[1.0, std::f32::NEG_INFINITY]);
+        v.unwrap_err();
     }
 
     #[test]
     fn test_to_string() {
         let v = VectorFloat32::new(vec![1.0, 2.0]).unwrap();
-        // [1, 2] there have one blankspace between elements. 
-        assert_eq!("[1, 2]", v.to_string());
+        assert_eq!("[1,2]", v.to_string());
 
         let v = VectorFloat32::new(vec![1.1, 2.2]).unwrap();
-        // there have one blankspace between elements. 
-        assert_eq!("[1.1, 2.2]", v.to_string());
+        assert_eq!("[1.1,2.2]", v.to_string());
 
         let v = VectorFloat32::new(vec![]).unwrap();
         assert_eq!("[]", v.to_string());
@@ -420,7 +444,7 @@ mod tests {
         let v = buf_slice.read_vector_float32_ref().unwrap();
 
         assert_eq!(v.len(), 2);
-        assert_eq!(v.to_string(), "[1.1, 2.2]");
+        assert_eq!(v.to_string(), "[1.1,2.2]");
 
         assert_eq!(buf_slice.len(), 1);
         assert_eq!(buf_slice, &[0xff]);
