@@ -14,7 +14,7 @@ pub struct VectorFloat32 {
 
 impl Ord for VectorFloat32 {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.as_ref().cmp_vec(&other.as_ref())
+        self.as_ref().cmp(&other.as_ref())
     }
 }
 
@@ -27,37 +27,17 @@ impl PartialOrd for VectorFloat32 {
 impl VectorFloat32 {
     pub fn new(value: Vec<f32>) -> Result<Self> {
         // Check again that NaN and ±Inf is not contained
-        for v in &value {
-            if v.is_nan() {
-                return Err(box_err!("NaN not allowed in vector"));
-            }
-            if v.is_infinite() {
-                return Err(box_err!("infinite value not allowed in vector"));
-            }
-        }
         let value_u8: &[u8] = bytemuck::cast_slice(&value);
-        Ok(Self {
-            value: value_u8.to_vec(),
-        })
+        let exmp = value_u8.to_vec();
+        let vec_check = VectorFloat32{value:exmp};
+        vec_check.as_ref().check_number_scope()?;
+        Ok(vec_check)
     }
 
     pub fn as_ref(&self) -> VectorFloat32Ref<'_> {
         VectorFloat32Ref {
             value: self.value.as_slice(),
         }
-    }
-
-    pub fn check_number_scope(&self) -> Result<bool> {
-        let vec_ref = self.as_ref();
-        for i in 0..vec_ref.len() {
-            if vec_ref[i].is_nan() {
-                return Err(box_err!("NaN not allowed in vector"));
-            }
-            if vec_ref[i].is_infinite() {
-                return Err(box_err!("infinite value not allowed in vector"));
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -100,9 +80,7 @@ pub trait VectorFloat32Decoder: NumberDecoder {
         let data_size = n * 4;
         let data = self.read_bytes(data_size)?;
         let res = VectorFloat32Ref { value: data };
-        if !res.check_number_scope()? {
-            return Err(box_err!("Invalid numbers in vector"));
-        }
+        res.check_number_scope()?;
         Ok(res)
     }
 
@@ -123,7 +101,17 @@ pub struct VectorFloat32Ref<'a> {
 }
 impl<'a> Ord for VectorFloat32Ref<'a> {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.cmp_vec(other)
+        let la = self.len();
+        let lb = other.len();
+        let common_len = std::cmp::min(la,lb);
+        for i in 0..common_len {
+            if self[i] > other[i] {
+                return Ordering::Greater;
+            } else if self[i] < other[i] {
+                return Ordering::Less;
+            }
+        }
+        la.cmp(&lb)
     }
 }
 
@@ -137,7 +125,7 @@ impl<'a> Index<usize> for VectorFloat32Ref<'a> {
     type Output = f32;
 
     fn index(&self, index: usize) -> &Self::Output {
-        let byte_index = index * 4;
+        let byte_index: usize = index * 4;
         if byte_index + 4 > self.value.len() {
             panic!(
                 "Index out of bounds: index = {}, length = {}",
@@ -145,27 +133,22 @@ impl<'a> Index<usize> for VectorFloat32Ref<'a> {
                 self.len()
             );
         }
-        let bytes = &self.value[byte_index..byte_index + 4];
+        let bytes: &[u8] = &self.value[byte_index..byte_index + 4];
         let float_ptr = bytes.as_ptr() as *const f32;
+        //let number = unsafe{float_ptr.read_unaligned()};
         unsafe { &*float_ptr }
     }
 }
 
 impl<'a> VectorFloat32Ref<'a> {
     pub fn new(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
-        for i in 0..value.len() {
-            if value[i].is_nan() {
-                return Err(box_err!("NaN not allowed in vector"));
-            }
-            if value[i].is_infinite() {
-                return Err(box_err!("infinite value not allowed in vector"));
-            }
-        }
         let vecref: &[u8] = bytemuck::cast_slice(value);
+        let check_vec = VectorFloat32Ref { value: vecref };
+        check_vec.check_number_scope()?;
         Ok(VectorFloat32Ref { value: vecref })
     }
 
-    pub fn check_number_scope(&self) -> Result<bool> {
+    fn check_number_scope(&self) -> Result<()> {
         for i in 0..self.len() {
             if self[i].is_nan() {
                 return Err(box_err!("NaN not allowed in vector"));
@@ -174,28 +157,7 @@ impl<'a> VectorFloat32Ref<'a> {
                 return Err(box_err!("infinite value not allowed in vector"));
             }
         }
-        Ok(true)
-    }
-
-    pub fn cmp_vec(&self, other: &Self) -> Ordering {
-        let la = self.len();
-        let lb = other.len();
-        let mut common_len = la;
-        if lb < common_len {
-            common_len = lb;
-        }
-        for i in 0..common_len {
-            if self[i] > other[i] {
-                return Ordering::Greater;
-            } else if self[i] < other[i] {
-                return Ordering::Less;
-            }
-        }
-        match la.cmp(&lb) {
-            Ordering::Less => Ordering::Less,
-            Ordering::Greater => Ordering::Greater,
-            _ => Ordering::Equal,
-        }
+        Ok(())
     }
 
     pub fn encoded_len(&self) -> usize {
