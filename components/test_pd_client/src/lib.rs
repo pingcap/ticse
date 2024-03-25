@@ -9,6 +9,7 @@ mod pd;
 mod real_pd;
 
 use std::time::Duration;
+
 pub use real_pd::PdWrapper;
 mod service;
 
@@ -37,7 +38,8 @@ pub trait PdClientExt: pd_client::PdClient {
         policy: pdpb::CheckPolicy,
         keys: Vec<Vec<u8>>,
     ) {
-        self.must_split_region_opt(region, policy, keys, Duration::from_secs(5)).expect("must_split_region");
+        self.must_split_region_opt(region, policy, keys, Duration::from_secs(5))
+            .expect("must_split_region");
     }
 
     fn must_split_region_opt(

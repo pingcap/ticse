@@ -1161,13 +1161,18 @@ impl ClusterClient {
         Err(box_err!("failed to split key {:?}", key))
     }
 
-    pub fn try_split_by_pd(&self, key: &[u8], timeout_secs: u64) -> Result<()> {
+    pub fn try_split_by_pd(&self, key: &[u8], timeout_secs: usize) -> Result<()> {
         let encoded_key = encode_bytes(key);
         let region = self.pd_client.get_region(&encoded_key)?;
         if region.start_key == encoded_key || region.end_key == encoded_key {
-            return Ok(())
+            return Ok(());
         }
-        Ok(self.pd_client.must_split_region_opt(region, kvproto::pdpb::CheckPolicy::Usekey, vec![encoded_key], Duration::from_secs(timeout_secs as u64))?)
+        Ok(self.pd_client.must_split_region_opt(
+            region,
+            kvproto::pdpb::CheckPolicy::Usekey,
+            vec![encoded_key],
+            Duration::from_secs(timeout_secs as u64),
+        )?)
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
@@ -1236,7 +1241,12 @@ impl ClusterClient {
     /// Try to merge and wait for regions merged.
     /// Return true: merged.
     /// Return false: timeout.
-    pub fn try_merge_and_wait(&mut self, source_key: &[u8], target_key: &[u8], timeout_secs: usize) -> bool /* merged or not */ {
+    pub fn try_merge_and_wait(
+        &mut self,
+        source_key: &[u8],
+        target_key: &[u8],
+        timeout_secs: usize,
+    ) -> bool /* merged or not */ {
         try_wait(
             || {
                 let sent = self.try_merge(source_key, target_key);

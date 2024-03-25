@@ -52,12 +52,13 @@ use crate::{
         peer::{Peer, StaleState},
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
+        RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
+        SwitchMemTableCtx, Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE,
+        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
         PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
-    DiscardReason, Error, RaftStoreRouter, Result,
+    DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
+    SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
 };
 
 /// Limits the maximum number of regions returned by error.
@@ -1217,7 +1218,10 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::CheckSwitchMemTable { region_id });
+            .push(ApplyMsg::CheckSwitchMemTable {
+                region_id,
+                switch_ctx: SwitchMemTableCtx::default(),
+            });
     }
 
     fn on_prepare_split_region(
@@ -1325,6 +1329,28 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.peer.get_store().initial_flushed() {
             return Err(Error::Transport(DiscardReason::Full));
         }
+
+        if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
+            if shard_meta.has_txn_file_locks() {
+                info!("prepare split: txn file locks exist, retry later";
+                    "tag" => self.peer.tag(),
+                    "txn_file_locks" => ?shard_meta.txn_file_locks(),
+                );
+                let msg = ApplyMsg::CheckSwitchMemTable {
+                    region_id: self.region_id(),
+                    switch_ctx: SwitchMemTableCtx {
+                        meta_has_txn_file_locks: true,
+                    },
+                };
+                self.ctx.apply_msgs.msgs.push(msg);
+                return Err(box_err!(
+                    "{} prepare split: {}, retry later",
+                    self.fsm.peer.tag(),
+                    SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG
+                ));
+            }
+        }
+
         Ok(())
     }
 
@@ -1504,13 +1530,13 @@ impl<'a> PeerMsgHandler<'a> {
         let cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
-                warn!("{} failed to propose engine change set {:?}", tag, err_msg);
+                warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
                     router.send_store(StoreMsg::GenerateEngineChangeSet(cs));
                 }
             } else {
-                info!("{} proposed meta change event", tag);
+                info!("{} proposed meta change event", tag; "cs" => ?cs);
             }
         }));
         self.propose_raft_command(req, cb, None);
@@ -1981,6 +2007,28 @@ impl<'a> PeerMsgHandler<'a> {
         let (request, target_id) = {
             let state = self.fsm.peer.pending_merge_state.as_ref().unwrap();
             let expect_region = state.get_target();
+
+            if let Some(source_meta) = self.fsm.peer.get_store().shard_meta.as_ref() {
+                if source_meta.has_txn_file_locks() {
+                    let tag = self.peer.tag();
+                    info!("{} fail to schedule merge: source region has txn file locks", tag;
+                        "target" => ?expect_region,
+                        "txn_file_locks" => ?source_meta.txn_file_locks(),
+                    );
+                    let msg = ApplyMsg::CheckSwitchMemTable {
+                        region_id: self.region_id(),
+                        switch_ctx: SwitchMemTableCtx {
+                            meta_has_txn_file_locks: true,
+                        },
+                    };
+                    self.ctx.apply_msgs.msgs.push(msg);
+                    return Err(box_err!(
+                        "{}: {}",
+                        tag,
+                        MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG
+                    ));
+                }
+            }
 
             if !self.validate_merge_peer(expect_region, store_meta)? {
                 // Wait till next round.

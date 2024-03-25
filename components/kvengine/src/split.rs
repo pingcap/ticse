@@ -45,6 +45,12 @@ impl Engine {
         let new_shard_props = split.get_new_shards();
         let new_ver = old_shard.ver + new_shard_props.len() as u64 - 1;
         let old_data = old_shard.get_data();
+        // Shards with txn files are not allowed to split.
+        debug_assert!(
+            old_data.lock_txn_files.is_empty(),
+            "{} shard with txn files are not allowed to split.",
+            old_shard.tag()
+        );
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         for i in 0..=split.keys.len() {
             let (start_key, end_key) = get_splitting_start_end(
@@ -130,8 +136,6 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
-            // Shards with txn files are not allowed to split.
-            debug_assert!(old_data.lock_txn_files.is_empty(), "{} shard with txn files are not allowed to split.", old_shard.tag());
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -178,7 +182,7 @@ impl Engine {
         let version = shard.load_mem_table_version();
         // Switch the old shard mem-table, so the first mem-table is always empty.
         // ignore the read-only mem-table to be flushed. let the new shard handle it.
-        self.switch_mem_table(shard, version);
+        self.switch_mem_table(shard, version, false);
         self.send_flush_msg(FlushMsg::Clear(shard.id));
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
     }
@@ -194,7 +198,7 @@ impl Engine {
         if !source_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
         }
-        if source_shard.has_txn_file_data() {
+        if source_shard.has_txn_file_locks() {
             return Err(Error::CheckMerge("source has txn file data".to_string()));
         }
 
@@ -381,8 +385,14 @@ impl Engine {
             for (&id, tbl) in old_data.unloaded_tbls.iter() {
                 unloaded_tbls.insert(id, tbl.clone());
             }
-            let mut lock_txn_files = old_data.lock_txn_files.clone();
-            lock_txn_files.extend_from_slice(&source.lock_txn_files);
+            let lock_txn_files = old_data.lock_txn_files.clone();
+            // Shards with txn files are not allowed to split.
+            debug_assert!(
+                source.lock_txn_files.is_empty(),
+                "{} source shard with txn file locks are not allowed to merge, source {:?}",
+                old_shard.tag(),
+                source
+            );
             ShardData::new(
                 new_shard.range.clone(),
                 mem_tbls,

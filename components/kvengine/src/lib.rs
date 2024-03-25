@@ -2,6 +2,7 @@
 
 #![feature(hash_drain_filter)]
 #![feature(is_sorted)]
+#![feature(drain_filter)]
 #![cfg_attr(test, feature(test))]
 #[cfg(test)]
 extern crate test;

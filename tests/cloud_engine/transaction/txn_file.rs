@@ -12,10 +12,14 @@ use kvproto::kvrpcpb::{
     ResolveLockRequest, TxnHeartBeatRequest,
 };
 use security::SecurityConfig;
-use test_cloud_server::{client::{
-    ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, RequestOptions,
-    TxnWriteMethod,
-}, oss::prepare_dfs, ServerCluster};
+use test_cloud_server::{
+    client::{
+        ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, RequestOptions,
+        TxnWriteMethod,
+    },
+    oss::prepare_dfs,
+    try_wait, ServerCluster,
+};
 use test_pd_client::PdWrapper;
 use tikv_client::proto::kvrpcpb::{Mutation as KvMutation, Op as KvOp};
 use tikv_util::{info, time::Instant};
@@ -245,8 +249,7 @@ fn test_txn_file_basic_impl(
     client.split_keyspace(KEYSPACE_ID);
 
     if !use_txn_client {
-        // To work around the issue that data not existed in ref store will not be
-        // checked.
+        // To work around that data not existed in ref store will not be checked.
         let guard = client.ref_store();
         let mut ref_store = guard.lock().unwrap();
         for k in 0..20 * size_factor {
@@ -383,13 +386,34 @@ fn test_txn_file_split_merge() {
         ..Default::default()
     });
     client.split_keyspace(KEYSPACE_ID);
+    client.try_split(&gen_key(100), 5).unwrap();
+    {
+        // To work around that data not existed in ref store will not be checked.
+        let guard = client.ref_store();
+        let mut ref_store = guard.lock().unwrap();
+        for k in 0..200 {
+            ref_store.del_kv(gen_key(k));
+        }
+    }
 
-    // Put the lock:
+    // Put the locks:
+    client
+        .try_put_kv(
+            100..200,
+            &gen_key,
+            i_to_val_opt("value0_", 3),
+            MutateOptions {
+                commit_action: CommitAction::NoCommit,
+                write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                ..Default::default()
+            },
+        )
+        .unwrap();
     client
         .try_put_kv(
             0..100,
             &gen_key,
-            i_to_val_opt("value0_", 3),
+            i_to_val_opt("value1_", 3),
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
@@ -400,16 +424,21 @@ fn test_txn_file_split_merge() {
 
     // Fail to split:
     let err = client.try_split(&gen_key(20), 1).unwrap_err();
-    assert!(err.to_string().contains(rfstore::SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG));
-    // Another split path:
+    assert!(
+        err.to_string()
+            .contains(rfstore::SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG)
+    );
+    // Another split path. Note this split request would succeed after locks are
+    // cleanup.
     client.try_split_by_pd(&gen_key(50), 1).unwrap_err();
 
     // Clean up the lock:
+    info!("cleanup the locks (0..100");
     client
         .try_put_kv(
             0..100,
             &gen_key,
-            i_to_val_opt("value1_", 3),
+            i_to_val_opt("value2_", 3),
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
                 write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
@@ -418,15 +447,61 @@ fn test_txn_file_split_merge() {
         )
         .unwrap();
     // Can split:
-    client.try_split(&gen_key(20), 5).expect("split failed");
-    client.try_split(&gen_key(80), 5).expect("split failed");
+    let ok = try_wait(
+        || {
+            info!("split on {:?}", gen_key(20));
+            match client.try_split(&gen_key(20), 5) {
+                Ok(_) => true,
+                Err(err)
+                    if err
+                        .to_string()
+                        .contains(rfstore::SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG) =>
+                {
+                    false
+                }
+                Err(err) => panic!("split failed: {:?}", err),
+            }
+        },
+        5,
+    );
+    assert!(ok, "split key 20 failed");
+    client
+        .try_split(&gen_key(80), 5)
+        .expect("split key 80 failed");
 
-    // Write the lock to the middle region:
+    // Clean up the lock:
+    info!("cleanup the locks (100..200");
+    // Note: verify data will not clean up locks when locks are not expired.
+    client.verify_data_with_ref_store();
+    // Can split:
+    let ok = try_wait(
+        || {
+            info!("split on {:?}", gen_key(150));
+            match client.try_split(&gen_key(150), 5) {
+                Ok(_) => true,
+                Err(err)
+                    if err
+                        .to_string()
+                        .contains(rfstore::SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG) =>
+                {
+                    false
+                }
+                Err(err) => panic!("split failed: {:?}", err),
+            }
+        },
+        5,
+    );
+    assert!(ok, "split key 150 failed");
+
+    // Current regions in [, 100):
+    // [, 20), [20, 80), [80, 100), or [,20), [20,50), [50,80), [80, 100)
+
+    // Write the lock to the middle region(s):
     client
         .try_put_kv(
             40..60,
             &gen_key,
-            i_to_val_opt("value2_", 3),
+            i_to_val_opt("value3_", 3),
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
@@ -440,7 +515,7 @@ fn test_txn_file_split_merge() {
     assert!(!ok, "source region having locks merged");
 
     // Succeed to merge when target region has locks
-    let ok = client.try_merge_and_wait(&gen_key(0), &gen_key(50), 5);
+    let ok = client.try_merge_and_wait(&gen_key(0), &gen_key(45), 5);
     assert!(ok, "source region having no lock not merged");
 
     // Clean up locks:
@@ -448,7 +523,7 @@ fn test_txn_file_split_merge() {
         .try_put_kv(
             40..60,
             &gen_key,
-            i_to_val_opt("value3_", 3),
+            i_to_val_opt("value4_", 3),
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
                 write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },

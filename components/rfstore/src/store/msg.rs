@@ -70,6 +70,12 @@ impl PeerMsg {
     }
 }
 
+#[derive(Default, Debug)]
+pub(crate) struct SwitchMemTableCtx {
+    // Indicate that shard meta has txn file locks, and is blocking split or merge.
+    pub(crate) meta_has_txn_file_locks: bool,
+}
+
 #[derive(Debug)]
 pub(crate) enum ApplyMsg {
     Apply(MsgApply),
@@ -95,6 +101,7 @@ pub(crate) enum ApplyMsg {
     },
     CheckSwitchMemTable {
         region_id: u64,
+        switch_ctx: SwitchMemTableCtx,
     },
     PrepareTxnFile(TxnFileRef, u64 /* commit index */),
     ResumeTxnFile(u64 /* commit index */),

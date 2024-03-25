@@ -8,7 +8,7 @@ use protobuf::Message;
 use slog_global::info;
 
 use crate::{
-    table::{self, memtable, InnerKey, TxnCtx, TxnFile, TxnFileId},
+    table::{self, memtable, InnerKey, TxnFile},
     *,
 };
 
@@ -18,6 +18,7 @@ pub struct WriteBatch {
     properties: HashMap<String, BytesMut>,
     sequence: u64,
     switch_mem_table: bool,
+    force_switch_mem_table: bool,
     inner_key_off: usize,
 }
 
@@ -34,6 +35,7 @@ impl WriteBatch {
             properties: HashMap::new(),
             sequence: 1,
             switch_mem_table: false,
+            force_switch_mem_table: false,
             inner_key_off,
         }
     }
@@ -86,6 +88,10 @@ impl WriteBatch {
         self.switch_mem_table = true;
     }
 
+    pub fn set_force_switch_mem_table(&mut self) {
+        self.force_switch_mem_table = true;
+    }
+
     pub fn num_entries(&self) -> usize {
         let mut num = 0;
         for wb in &self.cf_batches {
@@ -101,6 +107,7 @@ impl WriteBatch {
         self.sequence = 0;
         self.properties.clear();
         self.switch_mem_table = false;
+        self.force_switch_mem_table = false;
     }
 
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
@@ -113,10 +120,10 @@ impl WriteBatch {
 }
 
 impl Engine {
-    pub fn switch_mem_table(&self, shard: &Shard, version: u64) {
+    pub fn switch_mem_table(&self, shard: &Shard, version: u64, force: bool) {
         let data = shard.get_data();
         let mem_table = data.get_writable_mem_table();
-        if mem_table.flushable_size() == 0 {
+        if mem_table.flushable_size() == 0 && !force {
             return;
         }
         mem_table.set_version(version);
@@ -137,16 +144,23 @@ impl Engine {
         new_data.refresh_for_limiter(&shard.tag());
         shard.set_data(new_data);
         info!(
-            "shard {} switch mem-table version {}, size {}",
+            "shard {} switch mem-table version {}, size {}, force {}",
             shard.tag(),
             version,
-            mem_table.size()
+            mem_table.size(),
+            force,
         );
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
     }
 
-    pub fn write(&self, wb: &mut WriteBatch) -> u64 {
+    pub fn write(
+        &self,
+        wb: &mut WriteBatch,
+    ) -> (
+        u64,          // mem_table_size
+        Option<bool>, // has_txn_file_locks
+    ) {
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
@@ -162,6 +176,7 @@ impl Engine {
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
         }
         let mut need_refresh_shard_states = false;
+        let mut has_txn_file_locks_opt = None;
 
         // Property may be duplicated when `Shard.properties` is restored from
         // `ShardMeta.properties`, in scene of recover shard or restore snapshot. But
@@ -233,11 +248,13 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    let need_switch = self.write_txn_file_ref(&shard, v.chunk());
+                    let (need_switch, has_txn_file_locks) =
+                        self.write_txn_file_ref(&shard, v.chunk());
                     if need_switch {
                         wb.set_switch_mem_table();
                     }
                     need_refresh_shard_states = true;
+                    has_txn_file_locks_opt = Some(has_txn_file_locks);
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
@@ -249,43 +266,34 @@ impl Engine {
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let size = mem_tbl.flushable_size();
-        if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+        let mem_table_size = if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             info!("{} write: switch mem-table", shard.tag(); "size" => size, "wb.switch_mem_table" => wb.switch_mem_table);
-            self.switch_mem_table(&shard, version);
+            self.switch_mem_table(&shard, version, wb.force_switch_mem_table);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
             0
         } else {
             size
-        }
+        };
+        (mem_table_size, has_txn_file_locks_opt)
     }
 
-    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) -> bool {
+    fn write_txn_file_ref(
+        &self,
+        shard: &Shard,
+        v: &[u8],
+    ) -> (
+        bool, // need_switch
+        bool, // has_txn_file_locks
+    ) {
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.merge_from_bytes(v).unwrap();
+        debug_assert_eq!(txn_file_refs.txn_file_refs.len(), 1);
         let txn_file_ref = txn_file_refs.take_txn_file_refs().pop().unwrap();
         let old_data = shard.get_data();
         let mut lock_txn_files = old_data.lock_txn_files.clone();
 
-        let mut chunks = vec![];
-        for &chunk_id in &txn_file_ref.chunk_ids {
-            self.txn_chunk_mgr.prepare(chunk_id).unwrap();
-            let txn_chunk = self.txn_chunk_mgr.get(chunk_id).unwrap();
-            chunks.push(txn_chunk);
-        }
-        // txn_ctx_version is the data version
-        let txn_ctx_version = if !txn_file_ref.user_meta.is_empty() {
-            let um = UserMeta::from_slice(&txn_file_ref.user_meta);
-            um.commit_ts
-        } else {
-            txn_file_ref.version
-        };
-        let txn_ctx = TxnCtx::new(
-            txn_file_ref.user_meta.clone().into(),
-            txn_file_ref.lock_val_prefix.clone().into(),
-            txn_ctx_version,
-        );
         let mut is_commit = false;
         let mut is_rollback = false;
         if !txn_file_ref.user_meta.is_empty() {
@@ -293,8 +301,10 @@ impl Engine {
             is_rollback = user_meta.is_rollback();
             is_commit = !is_rollback;
         }
-        let txn_file_id = TxnFileId::new(shard.id, shard.ver, txn_file_ref.start_ts);
-        let txn_file = TxnFile::new(txn_file_id, chunks, txn_ctx).unwrap();
+        let txn_file = self
+            .txn_chunk_mgr
+            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref)
+            .unwrap();
 
         Self::merge_txn_file_ref(shard, txn_file_ref, is_rollback);
 
@@ -305,6 +315,7 @@ impl Engine {
             &txn_file,
             is_commit || is_rollback,
         );
+        let has_txn_file_locks = !lock_txn_files.is_empty();
 
         // commit txn files will be added to the writable mem-table.
         let mut mem_tbls = old_data.mem_tbls.clone();
@@ -325,7 +336,7 @@ impl Engine {
             old_data.limiter.clone(),
         );
         shard.set_data(data);
-        is_commit
+        (is_commit, has_txn_file_locks)
     }
 
     fn merge_txn_file_ref(shard: &Shard, wb_ref: TxnFileRef, is_rollback: bool) {
@@ -418,7 +429,7 @@ impl Engine {
         if !shard.get_initial_flushed() {
             self.load_unloaded_tables(shard.id, shard.ver, false)?;
         }
-        self.switch_mem_table(shard, ver);
+        self.switch_mem_table(shard, ver, false);
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }

@@ -127,7 +127,10 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 /// mem-table would be applied lately than in `ShardMeta`.
 #[inline]
 pub fn is_property_need_flush(key: &str) -> bool {
-    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY || key == TXN_FILE_REF)
+    match key {
+        DEL_PREFIXES_KEY | TRUNCATE_TS_KEY => false,
+        _ => true,
+    }
 }
 
 impl Deref for Shard {
@@ -491,17 +494,7 @@ impl Shard {
     }
 
     // Used to check the region can be split or merged (as source).
-    // In theory the region can not be split or merged only when it has `lock_txn_files`, but also require no `TXN_FILE_REF` currently for simplicity.
-    // TODO: support split/merge `TXN_FILE_REF` property.
-    pub fn has_txn_file_data(&self) -> bool {
-        // let property_not_empty = || -> bool {
-        //     self.get_property(TXN_FILE_REF).map(|val| !val.is_empty() && {
-        //         let mut txn_file_refs = TxnFileRefs::new();
-        //         txn_file_refs.merge_from_bytes(&val).unwrap();
-        //         !txn_file_refs.txn_file_refs.is_empty()
-        //     }).unwrap_or_default()
-        // };
-        // !self.get_data().lock_txn_files.is_empty() || property_not_empty()
+    pub fn has_txn_file_locks(&self) -> bool {
         !self.get_data().lock_txn_files.is_empty()
     }
 

@@ -341,6 +341,12 @@ impl CmdEpochChecker {
         while !self.proposed_admin_cmd.is_empty() {
             let cmd = self.proposed_admin_cmd.front_mut().unwrap();
             if cmd.index <= index {
+                info!("advance_apply: notify stale cmd";
+                    "cmd.type" => ?cmd.cmd_type,
+                    "cmd.index" => cmd.index,
+                    "current index" => index,
+                    "region" => ?region,
+                );
                 for cb in cmd.cbs.drain(..) {
                     let mut resp = cmd_resp::new_error(Error::EpochNotMatch(
                         format!(
@@ -1998,8 +2004,12 @@ impl<'a> PreprocessRef<'a> {
             return Err(err);
         }
         if self.shard_meta().has_txn_file_locks() {
-            warn!("{} preprocess_pending_splits failed, shard has txn file locks", tag);
-            return Err(Error::Other(crate::errors::SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG.into()));
+            warn!("{} preprocess_pending_splits failed, shard has txn file locks", tag;
+                "txn_file_locks" => ?self.shard_meta().txn_file_locks(),
+            );
+            return Err(Error::Other(
+                SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG.into(),
+            ));
         }
         let regions = split_gen_new_region_metas(
             self.store_id(),
