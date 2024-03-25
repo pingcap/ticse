@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, ops::Index};
+use std::{cmp::Ordering, usize};
 
 use codec::prelude::*;
 
@@ -9,6 +9,8 @@ use crate::codec::Result;
 // TODO: Implement generic version
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct VectorFloat32 {
+    // Use Vec<u8> instead of Vec<f32> to avoid reading from unaligned bytes. For example,
+    // bytes read from protobuf is usually not aligned by f32.
     pub value: Vec<u8>,
 }
 
@@ -25,18 +27,24 @@ impl PartialOrd for VectorFloat32 {
 }
 
 impl VectorFloat32 {
-    pub fn new(value: Vec<f32>) -> Result<Self> {
+    pub fn new(value: Vec<u8>) -> Result<Self> {
+        // check if the new() can success. vec_check no use, just for non or inf check.
+        let vec_check = VectorFloat32Ref::new(&value[..])?;
+        _ = vec_check;
+        Ok(VectorFloat32 { value })
+    }
+
+    // for test using [1.0,2.0,...]
+    pub fn from_f32(value: Vec<f32>) -> Result<Self> {
         // Check again that NaN and ±Inf is not contained
         let value_u8: &[u8] = bytemuck::cast_slice(&value);
-        let exmp = value_u8.to_vec();
-        let vec_check = VectorFloat32{value:exmp};
-        vec_check.as_ref().check_number_scope()?;
-        Ok(vec_check)
+        VectorFloat32::new(value_u8.to_owned())
     }
 
     pub fn as_ref(&self) -> VectorFloat32Ref<'_> {
-        VectorFloat32Ref {
-            value: self.value.as_slice(),
+        match VectorFloat32Ref::new(self.value.as_slice()) {
+            Ok(vec_ref) => vec_ref,
+            Err(err) => panic!("Error: {}", err),
         }
     }
 }
@@ -79,8 +87,7 @@ pub trait VectorFloat32Decoder: NumberDecoder {
         let n = self.read_u32_le()? as usize;
         let data_size = n * 4;
         let data = self.read_bytes(data_size)?;
-        let res = VectorFloat32Ref { value: data };
-        res.check_number_scope()?;
+        let res = VectorFloat32Ref::new(data)?;
         Ok(res)
     }
 
@@ -96,18 +103,20 @@ impl<T: BufferReader> VectorFloat32Decoder for T {}
 /// Represents a reference of VectorFloat32 value aiming to reduce memory copy.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct VectorFloat32Ref<'a> {
-    // Referred value
+    // Use &[u8] instead of &[u32] to allow reading from unaligned bytes. For example,
+    // bytes read from protobuf is usually not aligned by f32.
     value: &'a [u8],
 }
+
 impl<'a> Ord for VectorFloat32Ref<'a> {
     fn cmp(&self, other: &Self) -> Ordering {
         let la = self.len();
         let lb = other.len();
-        let common_len = std::cmp::min(la,lb);
+        let common_len = std::cmp::min(la, lb);
         for i in 0..common_len {
-            if self[i] > other[i] {
+            if self.index(i) > other.index(i) {
                 return Ordering::Greater;
-            } else if self[i] < other[i] {
+            } else if self.index(i) < other.index(i) {
                 return Ordering::Less;
             }
         }
@@ -121,43 +130,24 @@ impl<'a> PartialOrd for VectorFloat32Ref<'a> {
     }
 }
 
-impl<'a> Index<usize> for VectorFloat32Ref<'a> {
-    type Output = f32;
-
-    fn index(&self, index: usize) -> &Self::Output {
-        let byte_index: usize = index * 4;
-        if byte_index + 4 > self.value.len() {
-            panic!(
-                "Index out of bounds: index = {}, length = {}",
-                index,
-                self.len()
-            );
-        }
-        let bytes: &[u8] = &self.value[byte_index..byte_index + 4];
-        let float_ptr = bytes.as_ptr() as *const f32;
-        //let number = unsafe{float_ptr.read_unaligned()};
-        unsafe { &*float_ptr }
-    }
-}
-
 impl<'a> VectorFloat32Ref<'a> {
-    pub fn new(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
-        let vecref: &[u8] = bytemuck::cast_slice(value);
-        let check_vec = VectorFloat32Ref { value: vecref };
-        check_vec.check_number_scope()?;
-        Ok(VectorFloat32Ref { value: vecref })
-    }
-
-    fn check_number_scope(&self) -> Result<()> {
-        for i in 0..self.len() {
-            if self[i].is_nan() {
+    pub fn new(value: &[u8]) -> Result<VectorFloat32Ref<'_>> {
+        let check_vec = VectorFloat32Ref { value };
+        for i in 0..check_vec.len() {
+            if check_vec.index(i).is_nan() {
                 return Err(box_err!("NaN not allowed in vector"));
             }
-            if self[i].is_infinite() {
+            if check_vec.index(i).is_infinite() {
                 return Err(box_err!("infinite value not allowed in vector"));
             }
         }
-        Ok(())
+        Ok(check_vec)
+    }
+    // for test to use [1.0,2.0,...].
+    pub fn from_f32(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
+        let vec_u8: &[u8] = bytemuck::cast_slice(value);
+        let vec_ref = VectorFloat32Ref::new(vec_u8)?;
+        Ok(vec_ref)
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -189,12 +179,25 @@ impl<'a> VectorFloat32Ref<'a> {
         Ok(())
     }
 
+    fn index(&self, idx: usize) -> f32 {
+        let byte_index: usize = idx * 4;
+        if byte_index + 4 > self.value.len() {
+            panic!(
+                "Index out of bounds: index = {}, length = {}",
+                idx,
+                self.len()
+            );
+        }
+        let float_ptr = unsafe { self.value.as_ptr().add(byte_index) as *const f32 };
+        unsafe { float_ptr.read_unaligned() }
+    }
+
     pub fn l2_squared_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
 
         for i in 0..self.len() {
-            let diff = self[i] - b[i];
+            let diff = self.index(i) - b.index(i);
             distance += diff * diff;
         }
 
@@ -209,7 +212,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            distance += self[i] * b[i];
+            distance += self.index(i) * b.index(i);
         }
 
         Ok(distance as f64)
@@ -221,9 +224,9 @@ impl<'a> VectorFloat32Ref<'a> {
         let mut norma: f32 = 0.0;
         let mut normb: f32 = 0.0;
         for i in 0..self.len() {
-            distance += self[i] * b[i];
-            norma += self[i] * self[i];
-            normb += b[i] * b[i];
+            distance += self.index(i) * b.index(i);
+            norma += self.index(i) * self.index(i);
+            normb += b.index(i) * b.index(i);
         }
 
         let similarity = (distance as f64) / ((norma as f64) * (normb as f64)).sqrt();
@@ -239,7 +242,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            let diff = self[i] - b[i];
+            let diff = self.index(i) - b.index(i);
             distance += diff.abs();
         }
 
@@ -251,7 +254,7 @@ impl<'a> VectorFloat32Ref<'a> {
         // precision during calculation.
         let mut norm: f64 = 0.0;
         for i in 0..self.len() {
-            let v = self[i] as f64;
+            let v = self.index(i) as f64;
             norm += v * v;
         }
 
@@ -278,10 +281,10 @@ impl std::fmt::Display for VectorFloat32Ref<'_> {
         let mut is_first = true;
         for i in 0..self.len() {
             if is_first {
-                write!(f, "{}", self[i])?;
+                write!(f, "{}", self.index(i))?;
                 is_first = false;
             } else {
-                write!(f, ",{}", self[i])?;
+                write!(f, ",{}", self.index(i))?;
             }
         }
         write!(f, "]")?;
@@ -307,59 +310,59 @@ mod tests {
 
     #[test]
     fn test_nan_inf() {
-        let v = VectorFloat32::new(vec![1.0, std::f32::NAN]);
+        let v = VectorFloat32::from_f32(vec![1.0, std::f32::NAN]);
         v.unwrap_err();
 
-        let v = VectorFloat32::new(vec![1.0, std::f32::INFINITY]);
+        let v = VectorFloat32::from_f32(vec![1.0, std::f32::INFINITY]);
         v.unwrap_err();
 
-        let v = VectorFloat32::new(vec![1.0, std::f32::NEG_INFINITY]);
+        let v = VectorFloat32::from_f32(vec![1.0, std::f32::NEG_INFINITY]);
         v.unwrap_err();
 
-        let v = VectorFloat32Ref::new(&[1.0, std::f32::NAN]);
+        let v = VectorFloat32Ref::from_f32(&[1.0, std::f32::NAN]);
         v.unwrap_err();
 
-        let v = VectorFloat32Ref::new(&[1.0, std::f32::INFINITY]);
+        let v = VectorFloat32Ref::from_f32(&[1.0, std::f32::INFINITY]);
         v.unwrap_err();
 
-        let v = VectorFloat32Ref::new(&[1.0, std::f32::NEG_INFINITY]);
+        let v = VectorFloat32Ref::from_f32(&[1.0, std::f32::NEG_INFINITY]);
         v.unwrap_err();
     }
 
     #[test]
     fn test_to_string() {
-        let v = VectorFloat32::new(vec![1.0, 2.0]).unwrap();
+        let v = VectorFloat32::from_f32(vec![1.0, 2.0]).unwrap();
         assert_eq!("[1,2]", v.to_string());
 
-        let v = VectorFloat32::new(vec![1.1, 2.2]).unwrap();
+        let v = VectorFloat32::from_f32(vec![1.1, 2.2]).unwrap();
         assert_eq!("[1.1,2.2]", v.to_string());
 
-        let v = VectorFloat32::new(vec![]).unwrap();
+        let v = VectorFloat32::from_f32(vec![]).unwrap();
         assert_eq!("[]", v.to_string());
     }
 
     #[test]
     fn test_compare() {
-        let v1 = VectorFloat32::new(vec![1.0, 2.0]).unwrap();
-        let v2 = VectorFloat32::new(vec![1.1, 2.2]).unwrap();
+        let v1 = VectorFloat32::from_f32(vec![1.0, 2.0]).unwrap();
+        let v2 = VectorFloat32::from_f32(vec![1.1, 2.2]).unwrap();
         assert!(v1 < v2);
 
-        let v3 = VectorFloat32::new(vec![1.0, 2.0]).unwrap();
+        let v3 = VectorFloat32::from_f32(vec![1.0, 2.0]).unwrap();
         assert!(v1 == v3);
 
-        let v4 = VectorFloat32::new(vec![0.3, 0.4]).unwrap();
+        let v4 = VectorFloat32::from_f32(vec![0.3, 0.4]).unwrap();
         assert!(v1 > v4);
 
-        let v4 = VectorFloat32::new(vec![1.0]).unwrap();
+        let v4 = VectorFloat32::from_f32(vec![1.0]).unwrap();
         assert!(v1 > v4);
 
-        let v5 = VectorFloat32::new(vec![1.0, 2.0, 0.5]).unwrap();
+        let v5 = VectorFloat32::from_f32(vec![1.0, 2.0, 0.5]).unwrap();
         assert!(v1 < v5);
     }
 
     #[test]
     fn test_encode() {
-        let v = VectorFloat32::new(vec![1.1, 2.2]).unwrap();
+        let v = VectorFloat32::from_f32(vec![1.1, 2.2]).unwrap();
         let mut encoded = Vec::new();
 
         encoded.write_vector_float32(v.as_ref()).unwrap();
