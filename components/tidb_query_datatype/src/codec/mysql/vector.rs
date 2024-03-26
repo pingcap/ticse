@@ -124,10 +124,10 @@ impl<'a> PartialOrd for VectorFloat32Ref<'a> {
 
 impl<'a> VectorFloat32Ref<'a> {
     pub fn new(value: &[u8]) -> Result<VectorFloat32Ref<'_>> {
-        let check_vec = VectorFloat32Ref { value };
-        if check_vec.len() != value.chunks(4).len() {
+        if value.len() % 4 != 0 {
             return Err(box_err!("Vector length error. Please check the input."));
         }
+        let check_vec = VectorFloat32Ref { value };
         for i in 0..check_vec.len() {
             if check_vec.index(i).is_nan() {
                 return Err(box_err!("NaN not allowed in vector"));
@@ -304,15 +304,6 @@ mod tests {
 
     #[test]
     fn test_nan_inf() {
-        let buf: Vec<u8> = vec![
-            0x02, 0x00, 0x00, 0x00, // Length = 0x02
-            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
-            0xff,
-        ];
-        let v = VectorFloat32Ref::new(&buf[..]);
-        v.unwrap_err();
-
         let v = VectorFloat32::from_f32(vec![1.0, std::f32::NAN]);
         v.unwrap_err();
 
@@ -342,6 +333,25 @@ mod tests {
 
         let v = VectorFloat32::from_f32(vec![]).unwrap();
         assert_eq!("[]", v.to_string());
+    }
+
+    #[test]
+    fn test_input_length() {
+        let buf: Vec<u8> = vec![
+            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
+            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
+            0xcd, 0xcc, 0x0c,
+        ];
+        let v = VectorFloat32Ref::new(&buf[..]);
+        v.unwrap_err();
+
+        let buf: Vec<u8> = vec![
+            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
+            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
+            0xcd, 0xcc, 0x0c, 0x40,
+        ];
+        let v = VectorFloat32Ref::new(&buf[..]);
+        v.unwrap();
     }
 
     #[test]
