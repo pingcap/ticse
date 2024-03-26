@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, usize};
+use std::cmp::Ordering;
 
 use codec::prelude::*;
 
@@ -28,13 +28,11 @@ impl PartialOrd for VectorFloat32 {
 
 impl VectorFloat32 {
     pub fn new(value: Vec<u8>) -> Result<Self> {
-        // check if the new() can success. vec_check no use, just for non or inf check.
-        let vec_check = VectorFloat32Ref::new(&value[..])?;
-        _ = vec_check;
+        // check if the new() can success. no use, just for non or inf check.
+        _ = VectorFloat32Ref::new(&value[..])?;
         Ok(VectorFloat32 { value })
     }
 
-    // for test using [1.0,2.0,...]
     pub fn from_f32(value: Vec<f32>) -> Result<Self> {
         // Check again that NaN and ±Inf is not contained
         let value_u8: &[u8] = bytemuck::cast_slice(&value);
@@ -42,10 +40,7 @@ impl VectorFloat32 {
     }
 
     pub fn as_ref(&self) -> VectorFloat32Ref<'_> {
-        match VectorFloat32Ref::new(self.value.as_slice()) {
-            Ok(vec_ref) => vec_ref,
-            Err(err) => panic!("Error: {}", err),
-        }
+        VectorFloat32Ref { value: &self.value }
     }
 }
 
@@ -87,8 +82,7 @@ pub trait VectorFloat32Decoder: NumberDecoder {
         let n = self.read_u32_le()? as usize;
         let data_size = n * 4;
         let data = self.read_bytes(data_size)?;
-        let res = VectorFloat32Ref::new(data)?;
-        Ok(res)
+        VectorFloat32Ref::new(data)
     }
 
     // `read_vector_float32` decodes value encoded by `write_vector_float32` before.
@@ -133,6 +127,9 @@ impl<'a> PartialOrd for VectorFloat32Ref<'a> {
 impl<'a> VectorFloat32Ref<'a> {
     pub fn new(value: &[u8]) -> Result<VectorFloat32Ref<'_>> {
         let check_vec = VectorFloat32Ref { value };
+        if check_vec.len() != value.chunks(4).len() {
+            return Err(box_err!("Vector length error. Please check the input."));
+        }
         for i in 0..check_vec.len() {
             if check_vec.index(i).is_nan() {
                 return Err(box_err!("NaN not allowed in vector"));
@@ -143,11 +140,10 @@ impl<'a> VectorFloat32Ref<'a> {
         }
         Ok(check_vec)
     }
-    // for test to use [1.0,2.0,...].
+
     pub fn from_f32(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
         let vec_u8: &[u8] = bytemuck::cast_slice(value);
-        let vec_ref = VectorFloat32Ref::new(vec_u8)?;
-        Ok(vec_ref)
+        VectorFloat32Ref::new(vec_u8)
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -310,6 +306,15 @@ mod tests {
 
     #[test]
     fn test_nan_inf() {
+        let buf: Vec<u8> = vec![
+            0x02, 0x00, 0x00, 0x00, // Length = 0x02
+            0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
+            0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
+            0xff, // Remaining dummy data
+        ];
+        let v = VectorFloat32Ref::new(&buf[..]);
+        v.unwrap_err();
+
         let v = VectorFloat32::from_f32(vec![1.0, std::f32::NAN]);
         v.unwrap_err();
 
