@@ -38,9 +38,7 @@ impl VectorFloat32 {
     }
 
     pub fn as_ref(&self) -> VectorFloat32Ref<'_> {
-        VectorFloat32Ref{
-            value:&self.value
-        }
+        VectorFloat32Ref { value: &self.value }
     }
 }
 
@@ -127,7 +125,7 @@ impl<'a> PartialOrd for VectorFloat32Ref<'a> {
 impl<'a> VectorFloat32Ref<'a> {
     pub fn new(value: &[u8]) -> Result<VectorFloat32Ref<'_>> {
         let check_vec = VectorFloat32Ref { value };
-        if check_vec.len()!=value.chunks(4).len(){
+        if check_vec.len() != value.chunks(4).len() {
             return Err(box_err!("Vector length error. Please check the input."));
         }
         for i in 0..check_vec.len() {
