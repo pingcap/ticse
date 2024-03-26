@@ -308,7 +308,7 @@ mod tests {
             0x02, 0x00, 0x00, 0x00, // Length = 0x02
             0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
             0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
-            0xff, // Remaining dummy data
+            0xff,
         ];
         let v = VectorFloat32Ref::new(&buf[..]);
         v.unwrap_err();
