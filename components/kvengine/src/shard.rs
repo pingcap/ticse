@@ -22,6 +22,7 @@ use protobuf::Message;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
+use log_wrappers::Value;
 
 use crate::{
     limiter::RegionLimiter,
@@ -283,7 +284,7 @@ impl Shard {
     }
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
-        info!("{} Shard::merge_del_prefix: {:?}", self.tag(), val);
+        info!("{} Shard::merge_del_prefix: {}", self.tag(), Value::value(val));
         let mut pending_ops = self.pending_ops.write().unwrap();
         let mut del_prefixes = (*pending_ops.del_prefixes).merge_prefix(val);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
@@ -291,7 +292,7 @@ impl Shard {
     }
 
     pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
-        info!("{} Shard::set_del_prefixes: {:?}", self.tag(), val);
+        info!("{} Shard::set_del_prefixes: {}", self.tag(), Value::value(val));
         let mut pending_ops = self.pending_ops.write().unwrap();
         if val.is_empty() {
             pending_ops.del_prefixes =

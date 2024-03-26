@@ -561,8 +561,8 @@ fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32, rn
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
-    // let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
-    // pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
+    let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
+    pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     let split_keys = keys
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())

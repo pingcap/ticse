@@ -694,13 +694,14 @@ impl ServerCluster {
             self.tikv_workers.is_empty(),
             "start tikv workers more than once is not supported"
         );
-        let dfs_config = self.confs.iter().next().unwrap().1.dfs.clone();
+        let tikv_config = self.confs.iter().next().unwrap().1;
         for _ in 0..workers_cnt {
             let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
             let tikv_worker_conf = cloud_worker::Config {
                 addr: Self::tikv_worker_addr(idx),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
-                dfs: dfs_config.clone(),
+                security: tikv_config.security.clone(),
+                dfs: tikv_config.dfs.clone(),
                 register,
                 ..Default::default()
             };

@@ -214,6 +214,10 @@ impl TxnFileInner {
     pub fn size(&self) -> usize {
         self.size
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
 }
 
 #[derive(Clone)]

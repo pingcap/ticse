@@ -342,13 +342,13 @@ fn prepare_cluster(
         for i in 0..rng.gen_range(0..10) {
             data_keys.push(Key::from_raw(&i_to_key(i * 100)).into_encoded());
         }
-        // let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
-        // match pd_client.set_keyspace_encryption(keyspace_id, cfg) {
-        //     Ok(_) => {}
-        //     Err(err) => {
-        //         panic!("set_keyspace_encryption failed: {:?}", err)
-        //     }
-        // }
+        let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
+        match pd_client.set_keyspace_encryption(keyspace_id, cfg) {
+            Ok(_) => {}
+            Err(err) => {
+                panic!("set_keyspace_encryption failed: {:?}", err)
+            }
+        }
     }
     keys.push(ApiV2::get_txn_keyspace_prefix(
         initial_keyspace_count as u32,

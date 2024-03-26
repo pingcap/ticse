@@ -83,7 +83,7 @@ impl EngineCore {
         if cs.has_snapshot() {
             self.collect_snap_ids(cs.get_snapshot(), &mut ids);
             txn_file_refs
-                .extend(Self::collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
+                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
         }
         if cs.has_initial_flush() {
             self.collect_snap_ids(cs.get_initial_flush(), &mut ids);
@@ -91,7 +91,7 @@ impl EngineCore {
         if cs.has_restore_shard() {
             self.collect_snap_ids(cs.get_restore_shard(), &mut ids);
             txn_file_refs
-                .extend(Self::collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
+                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
@@ -341,23 +341,6 @@ impl EngineCore {
         Ok(())
     }
 
-    fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFileRef> {
-        let props = snap.get_properties();
-        debug_assert_eq!(props.keys.len(), props.values.len());
-        for (key, val) in props.get_keys().iter().zip(props.get_values().iter()) {
-            if key == TXN_FILE_REF {
-                let mut txn_file_refs = TxnFileRefs::new();
-                txn_file_refs.merge_from_bytes(val).unwrap();
-                return txn_file_refs
-                    .take_txn_file_refs()
-                    .into_iter()
-                    .filter(|r| !r.lock_val_prefix.is_empty())
-                    .collect::<Vec<_>>();
-            }
-        }
-        vec![]
-    }
-
     fn load_txn_files_from_refs(
         &self,
         shard_id: u64,
@@ -445,4 +428,21 @@ impl EngineCore {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.opts.local_dir.join(new_tmp_filename(file_id, tmp_id))
     }
+}
+
+pub(crate) fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFileRef> {
+    let props = snap.get_properties();
+    debug_assert_eq!(props.keys.len(), props.values.len());
+    for (key, val) in props.get_keys().iter().zip(props.get_values().iter()) {
+        if key == TXN_FILE_REF {
+            let mut txn_file_refs = TxnFileRefs::new();
+            txn_file_refs.merge_from_bytes(val).unwrap();
+            return txn_file_refs
+                .take_txn_file_refs()
+                .into_iter()
+                .filter(|r| !r.lock_val_prefix.is_empty())
+                .collect::<Vec<_>>();
+        }
+    }
+    vec![]
 }

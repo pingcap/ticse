@@ -1249,7 +1249,7 @@ fn test_txn_file() {
     let conflict_txn_file = TxnFile::new(
         TxnFileId::new(1, 1, conflict_start_ts),
         vec![conflict_chunk],
-        conflict_ctx,
+        conflict_ctx.clone(),
     )
     .unwrap();
     let snap = engine.get_snap_access(1).unwrap();
@@ -1261,6 +1261,14 @@ fn test_txn_file() {
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
     assert_eq!(key, i_to_key(300, 0).into_bytes());
     assert_eq!(lock.ts.into_inner(), txn2_start_ts);
+
+    let empty_txn_file = TxnFile::new(
+        TxnFileId::new(1, 1, conflict_start_ts),
+        vec![],
+        conflict_ctx,
+    ).unwrap();
+    assert!(snap.get_txn_file_conflict_write(&empty_txn_file).is_none());
+    assert!(snap.get_txn_file_conflict_lock(&empty_txn_file).is_none());
 
     let mut flushed = false;
     for _ in 0..10 {
