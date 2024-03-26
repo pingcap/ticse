@@ -16,6 +16,7 @@ use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
     kvrpcpb,
     kvrpcpb::{Mutation, Op},
+    metapb::PeerRole,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
@@ -341,7 +342,12 @@ impl ServerCluster {
             };
             let region_id = region_info.id;
             let region_ver = region_info.get_region_epoch().version;
-            if region_info.region.get_peers().len() >= replica_cnt {
+            let voter_count = region_info
+                .get_peers()
+                .iter()
+                .filter(|p| p.get_role() == PeerRole::Voter)
+                .count();
+            if voter_count >= replica_cnt {
                 let all_applied_snapshot = region_info.get_peers().iter().all(|peer| {
                     let node_id = self.get_server_node_id(peer.store_id);
                     let kv = self.get_kvengine(node_id);
@@ -538,6 +544,10 @@ impl ServerCluster {
         self.pd.endpoints().unwrap()
     }
 
+    pub fn status_addr(&self, node_id: u16) -> String {
+        node_status_addr(node_id)
+    }
+
     pub async fn new_txn_client(&self) -> ClusterTxnClient {
         let pd_endpoints = self.pd_endpoints().to_vec();
         let client = tikv_client::TransactionClient::new_with_codec(
@@ -673,6 +683,7 @@ pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> Tik
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
     config.storage.enable_ttl = true;
+    config.storage.scheduler_concurrency = 4096;
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);

@@ -1203,7 +1203,12 @@ impl<'a> StoreMsgHandler<'a> {
     pub(crate) fn register(&mut self, peer: PeerFsm) {
         let id = peer.peer.region().id;
         let tag = peer.peer.tag();
-        info!("register region {}, peer {}", tag, peer.peer.peer_id());
+        info!(
+            "register region {}, peer {}, encryption_key {:?}",
+            tag,
+            peer.peer.peer_id(),
+            peer.peer.encryption_key,
+        );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);
         self.ctx.insert_peer(id, new_peer);
@@ -1479,7 +1484,7 @@ impl<'a> StoreMsgHandler<'a> {
             .handle_raft_ready(&mut self.ctx.raft_ctx, None);
         if remove_self {
             drop(peer_fsm);
-            self.on_destroy_peer(region_id, false);
+            self.on_destroy_peer(region_id, None);
         }
         remove_self
     }
@@ -1509,7 +1514,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_destroy_peer(&mut self, region_id: u64, merged_by_target: bool) {
+    fn on_destroy_peer(&mut self, region_id: u64, merged_target: Option<Region>) {
         let peer = self.get_peer(region_id);
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         fail_point!("destroy_peer");
@@ -1539,7 +1544,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
             );
             peer_fsm.peer.delay_destroy = true;
-            peer_fsm.peer.delay_destroy_merged = merged_by_target;
+            peer_fsm.peer.delay_destroy_merged_target = merged_target;
             return;
         }
 
@@ -1561,10 +1566,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "err" => %e,
             );
         }
-        if let Err(e) = peer_fsm
-            .peer
-            .destroy(&mut self.ctx.raft_wb, merged_by_target)
-        {
+        if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb, merged_target) {
             // If not panic here, the peer will be recreated in the next restart,
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
@@ -1692,7 +1694,7 @@ impl<'a> StoreMsgHandler<'a> {
                         // TODO: clean user properties?
                     }
                     ExecResult::UnsafeDestroy => {
-                        self.on_destroy_peer(region_id, false);
+                        self.on_destroy_peer(region_id, None);
                         return None;
                     }
                     ExecResult::PrepareMerge { region } => {
@@ -1738,9 +1740,12 @@ impl<'a> StoreMsgHandler<'a> {
             "tag" => peer_fsm.peer.tag(),
             "peer_id" => peer_fsm.peer_id(),
         );
-        let merged_by_target = peer_fsm.peer.delay_destroy_merged;
+        let merged_target = peer_fsm.peer.delay_destroy_merged_target.clone();
         drop(peer_fsm);
-        self.on_destroy_peer(region_id, merged_by_target);
+        let mut applier = peer.applier.lock().unwrap();
+        applier.destroy();
+        drop(applier);
+        self.on_destroy_peer(region_id, merged_target);
     }
 
     fn on_prepare_merge_request(&mut self, region_id: u64, req: RaftCmdRequest) {
@@ -1798,9 +1803,11 @@ impl<'a> StoreMsgHandler<'a> {
             .engines
             .kv
             .set_shard_active(region.id, is_leader);
-        self.ctx
-            .store_meta
-            .set_region(region, &mut peer_fsm.peer, RegionChangeReason::CommitMerge);
+        self.ctx.store_meta.set_region(
+            region.clone(),
+            &mut peer_fsm.peer,
+            RegionChangeReason::CommitMerge,
+        );
         let tag = peer_fsm.peer.tag();
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx);
@@ -1813,11 +1820,21 @@ impl<'a> StoreMsgHandler<'a> {
         }
         peer_fsm.peer.reset_buckets();
         drop(peer_fsm);
-        if let Some(source_peer) = self.ctx.try_get_peer(source.get_id()) {
-            let mut applier = source_peer.applier.lock().unwrap();
-            applier.destroy();
-            drop(applier);
-            self.on_destroy_peer(source.id, true);
+        let source_id = source.get_id();
+        if let Some(source_peer) = self.ctx.try_get_peer(source_id) {
+            // The source peer may have dependents, we should not destroy it directly.
+            // By sending a gc raft message, the source peer will call maybe_destory to
+            // check dependents before destroy.
+            let source_peer_fsm = source_peer.peer_fsm.lock().unwrap();
+            let deps_empty_or_only_self = source_peer_fsm
+                .get_peer()
+                .dependents_is_empty_or_only_self(&self.ctx.raft_ctx);
+            drop(source_peer_fsm);
+            if deps_empty_or_only_self {
+                let mut applier = source_peer.applier.lock().unwrap();
+                applier.destroy();
+            }
+            self.on_destroy_peer(source.id, Some(region));
         }
     }
 

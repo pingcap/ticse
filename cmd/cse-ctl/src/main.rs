@@ -15,11 +15,12 @@ mod unsafe_recover;
 
 use std::{env, fs::OpenOptions, io};
 
+use backup::{execute_show_backup_list, ShowBackupListArgs};
 use clap::{Args, Parser, Subcommand};
 use slog::Drain;
 
 use crate::{
-    archive::{execute_archive, ArchiveArgs},
+    archive::{execute_archive, execute_show_archive, ArchiveArgs, ShowArchiveArgs},
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
@@ -136,7 +137,9 @@ pub struct ShowArgs {
 enum ShowCommands {
     /// Show the backup meta data.
     Backup(ShowBackupArgs),
+    BackupList(ShowBackupListArgs),
     Sst(ShowSstArgs),
+    Archive(ShowArchiveArgs),
 }
 
 fn execute_show(args: ShowArgs) {
@@ -144,8 +147,14 @@ fn execute_show(args: ShowArgs) {
         ShowCommands::Backup(args) => {
             execute_show_backup(args);
         }
+        ShowCommands::BackupList(args) => {
+            execute_show_backup_list(args);
+        }
         ShowCommands::Sst(args) => {
             execute_show_sst(args);
+        }
+        ShowCommands::Archive(args) => {
+            execute_show_archive(args);
         }
     }
 }

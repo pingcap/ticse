@@ -28,6 +28,9 @@ pub struct CheckMergeResult {
     /// source/target region is required to be empty, but it's not.
     pub source_require_empty: bool,
     pub target_require_empty: bool,
+
+    // source and target shards belong to same keyspace but with different encryption key.
+    pub inconsistent_encryption_key: bool,
 }
 
 impl Engine {
@@ -41,6 +44,8 @@ impl Engine {
         let mut new_shards = vec![];
         let new_shard_props = split.get_new_shards();
         let new_ver = old_shard.ver + new_shard_props.len() as u64 - 1;
+        let old_data = old_shard.get_data();
+        let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         for i in 0..=split.keys.len() {
             let (start_key, end_key) = get_splitting_start_end(
                 old_shard.outer_start.chunk(),
@@ -72,10 +77,6 @@ impl Engine {
                 &self.master_key,
             );
             new_shard.parent_id = old_shard.id;
-            {
-                let mut guard = new_shard.parent_snap.write().unwrap();
-                *guard = Some(cs.get_snapshot().clone());
-            }
             if new_shard.id == old_shard.id {
                 new_shard.set_active(old_shard.is_active());
                 store_u64(&new_shard.base_version, old_shard.get_base_version());
@@ -89,9 +90,18 @@ impl Engine {
                 store_u64(&new_shard.meta_seq, initial_seq);
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
+            if !old_del_prefixes.is_empty() {
+                // We need to use the old shard's DEL_PREFIXES_KEY to overwrite the new shard's
+                // DEL_PREFIXES_KEY. because the destroy_range compaction may have not
+                // applied to the shard.
+                let new_del_prefixes =
+                    old_del_prefixes.build_split(start_key, end_key, old_shard.inner_key_off);
+                if !new_del_prefixes.is_empty() {
+                    new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
+                }
+            }
             new_shards.push(Arc::new(new_shard));
         }
-        let old_data = old_shard.get_data();
         for new_shard in &new_shards {
             let new_mem_tbls = new_shard.split_mem_tables(&old_data.mem_tbls);
             let mut new_l0s = vec![];
@@ -120,6 +130,8 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
+            // Shards with txn files are not allowed to split.
+            debug_assert!(old_data.lock_txn_files.is_empty());
             let new_data = ShardData::new(
                 new_shard.range.clone(),
                 new_mem_tbls,
@@ -127,6 +139,7 @@ impl Engine {
                 Arc::new(new_blob_tbl_map),
                 new_cfs,
                 old_data.unloaded_tbls.clone(),
+                vec![],
                 RegionLimiter::new_from(&old_data.limiter),
             );
             new_shard.set_data(new_data);
@@ -186,6 +199,25 @@ impl Engine {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
 
+        let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
+            &source_shard.outer_start,
+            &target_shard.outer_start,
+        );
+        // Check if the source and target shards belong to the same keyspace but have
+        // different encryption key property. This situation might occur during
+        // keyspace restoration. In such cases, merging should be avoided.
+        // If the source and target shards are from different keyspaces, the encryption
+        // key property will be removed in `commit_merge`.
+        let inconsistent_encryption_key = belongs_to_same_keyspace
+            && source_shard
+                .encryption_key
+                .as_ref()
+                .map(|k| k.cipher_text.clone())
+                != target_shard
+                    .encryption_key
+                    .as_ref()
+                    .map(|k| k.cipher_text.clone());
+
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
         let shard_is_empty = |shard: &Shard| -> bool {
@@ -202,16 +234,11 @@ impl Engine {
             target_overbound: target_shard.has_over_bound_data(),
             source_require_empty,
             target_require_empty,
+            inconsistent_encryption_key,
         })
     }
 
-    pub fn prepare_merge(
-        &self,
-        shard_id: u64,
-        shard_ver: u64,
-        parent_snap: kvenginepb::Snapshot,
-        sequence: u64,
-    ) {
+    pub fn prepare_merge(&self, shard_id: u64, shard_ver: u64, sequence: u64) {
         let old_shard = self.get_shard_with_ver(shard_id, shard_ver).unwrap();
         self.prepare_update_shard_version(&old_shard, sequence);
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
@@ -219,10 +246,6 @@ impl Engine {
         // commit merge. The initial_flushed of the new shard is false, set the
         // parent for later initial flush.
         new_shard.parent_id = old_shard.id;
-        {
-            let mut guard = new_shard.parent_snap.write().unwrap();
-            *guard = Some(parent_snap);
-        }
         info!("{} shard prepared merge", new_shard.tag());
         self.shards.insert(new_shard.id, Arc::new(new_shard));
     }
@@ -242,13 +265,18 @@ impl Engine {
         &self,
         shard_id: u64,
         shard_ver: u64,
-        parent_snap: kvenginepb::Snapshot,
         source: &ChangeSet,
         sequence: u64,
     ) -> Result<()> {
         let old_shard = self.get_shard_with_ver(shard_id, shard_ver)?;
         self.prepare_update_shard_version(&old_shard, sequence);
         let source_snap = source.get_snapshot();
+
+        let belongs_to_same_keyspace =
+            ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
+        if !belongs_to_same_keyspace {
+            old_shard.del_property(ENCRYPTION_KEY);
+        }
 
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_snap.outer_start, &old_shard.outer_start);
@@ -345,6 +373,8 @@ impl Engine {
             for (&id, tbl) in old_data.unloaded_tbls.iter() {
                 unloaded_tbls.insert(id, tbl.clone());
             }
+            let mut lock_txn_files = old_data.lock_txn_files.clone();
+            lock_txn_files.extend_from_slice(&source.lock_txn_files);
             ShardData::new(
                 new_shard.range.clone(),
                 mem_tbls,
@@ -352,6 +382,7 @@ impl Engine {
                 Arc::new(blob_tbl_map),
                 new_cfs,
                 unloaded_tbls,
+                lock_txn_files,
                 old_data.limiter.clone(),
             )
         } else {
@@ -370,6 +401,7 @@ impl Engine {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                old_data.lock_txn_files.clone(),
                 old_data.limiter.clone(),
             )
         };
@@ -377,10 +409,6 @@ impl Engine {
         debug_assert_eq!(new_shard.range, new_shard.get_data().range);
 
         new_shard.parent_id = shard_id;
-        {
-            let mut guard = new_shard.parent_snap.write().unwrap();
-            *guard = Some(parent_snap);
-        }
         let all_files = new_shard.get_all_files();
         info!(
             "merged new shard {}, start {:x}, end {:x}, all files {:?}",

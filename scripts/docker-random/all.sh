@@ -7,7 +7,12 @@
 set -xeuo pipefail
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
-CONCURRENCY=8
+CONCURRENCY=12
+CPU=3
+MEMORY=3g
+MEMORY_PROFILE=0
+declare -a MAKE_BIN_ARGS
+MAKE_BIN_ARGS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -19,8 +24,22 @@ while [ $# -gt 0 ]; do
         CONCURRENCY="$2"
         shift
         ;;
+    --cpu)
+        CPU="$2"
+        shift
+        ;;
+    --memory)
+        MEMORY="$2"
+        shift
+        ;;
+    --memory-profile)
+        MEMORY_PROFILE=1
+        ;;
+    --debug)
+        MAKE_BIN_ARGS+=("--debug")
+        ;;
     *)
-        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY>"
+        echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --cpu <CPU> --memory <MEMORY> --memory-profile"
         exit 1
         ;;
     esac
@@ -34,15 +53,28 @@ source "$HOME/.cargo/env"
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
-./docker-stop-random.sh
-
 git pull
-git merge origin/cloud-engine --signoff
-./make-bin.sh
+git merge origin/cloud-engine --signoff --no-edit
+./make-bin.sh "${MAKE_BIN_ARGS[@]}"
 
 mkdir -p "$WORKDIR"
 export CONCURRENCY
+export CPU
+export MEMORY
 
-./docker-run-random.sh \
-    --path-with-suffix \
-    --log-path "$WORKDIR/all-logs"
+declare -a RUN_ARGS
+RUN_ARGS=(
+    "--path-with-suffix"
+    "--log-path" "$WORKDIR/all-logs"
+    "--tmp-path" "$WORKDIR/all-tmp"
+)
+
+if [ "$MEMORY_PROFILE" -eq 1 ]; then
+    RUN_ARGS+=(
+        "--memory-profile"
+        "--keep-tmp-on-error"
+    )
+fi
+
+./docker-stop-random.sh
+./docker-run-random.sh "${RUN_ARGS[@]}"
