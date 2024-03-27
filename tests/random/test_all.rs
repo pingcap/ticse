@@ -321,7 +321,7 @@ fn prepare_cluster(
         conf.kvengine.flush_split_l0 = true;
         conf.storage.flow_control.enable = true;
     };
-    let pd_wrapper = PdWrapper::new_test(1, security_conf);
+    let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
     let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
     cluster.start_tikv_workers(TIKV_WORKERS_COUNT, TIKV_WORKERS_THREADS_COUNT, true);
     cluster.wait_region_replicated(&[], 3);

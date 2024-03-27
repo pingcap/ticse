@@ -197,15 +197,17 @@ fn test_txn_file_basic_impl(
         TxnWriteMethod::FileBased { inner_key_off } if inner_key_off > 0 => true,
         _ => false,
     };
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
         "size_factor" => size_factor,
         "enable_inner_key_off" => enable_inner_key_off,
         "write_method" => ?write_method,
-        "use_txn_client" => use_txn_client);
-    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-
-    let node_ids = alloc_node_id_vec(NODES_COUNT);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+        "use_txn_client" => use_txn_client,
+        "cluster_id" => cluster_id);
     let mut cluster = ServerCluster::new_opt(
         node_ids,
         |_, conf| {
@@ -382,7 +384,7 @@ fn test_txn_file_split_merge() {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerCluster::new_opt(
         node_ids,
         |_, conf| {
@@ -593,11 +595,12 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
     } else {
         TxnWriteMethod::Normal
     };
-    info!("test_txn_file_abnormal_process"; "data_count" => data_count, "write_method" => ?write_method);
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
+    info!("test_txn_file_abnormal_process"; "data_count" => data_count, "write_method" => ?write_method, "cluster_id" => cluster_id);
     let mut cluster = ServerCluster::new_opt(
         node_ids,
         |_, conf| {

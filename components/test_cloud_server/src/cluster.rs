@@ -82,7 +82,7 @@ impl ServerCluster {
         Self::new_opt(
             nodes,
             update_conf,
-            PdWrapper::new_test(0, &SecurityConfig::default()),
+            PdWrapper::new_test(0, &SecurityConfig::default(), None),
         )
     }
 

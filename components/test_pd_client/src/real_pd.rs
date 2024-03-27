@@ -136,8 +136,13 @@ pub enum PdWrapper {
 
 impl PdWrapper {
     /// No PD server when `pd_server_count` is zero.
-    pub fn new_test(pd_server_count: usize, _security_conf: &SecurityConfig) -> Self {
-        let cluster_id = CLUSTER_ID_ALLOCATOR.fetch_add(1, Ordering::Relaxed);
+    pub fn new_test(
+        pd_server_count: usize,
+        _security_conf: &SecurityConfig,
+        cluster_id: Option<u64>,
+    ) -> Self {
+        let cluster_id =
+            cluster_id.unwrap_or_else(|| CLUSTER_ID_ALLOCATOR.fetch_add(1, Ordering::Relaxed));
         let client = Arc::new(TestPdClient::new(cluster_id, false));
         let server = (pd_server_count > 0).then(|| {
             let pd_service = crate::Service::new(client.clone());
