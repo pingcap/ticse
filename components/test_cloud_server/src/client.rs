@@ -1487,6 +1487,7 @@ type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 /// ClusterTxnClient provides transaction operations.
 pub struct ClusterTxnClient {
     pub inner: TxnClient,
+    async_commit: bool,
 
     // Used to get extra info for debug.
     pd_client: Arc<dyn PdClient>,
@@ -1506,9 +1507,11 @@ impl ClusterTxnClient {
         inner: TxnClient,
         pd_client: Arc<dyn PdClient>,
         cluster_client: ClusterClient,
+        async_commit: bool,
     ) -> Self {
         Self {
             inner,
+            async_commit,
             pd_client,
             cluster_client,
         }
@@ -1699,7 +1702,10 @@ impl ClusterTxnClient {
         // Must use the same transaction during retries.
         // Otherwise the later transaction in retries would be blocked by the locks of a
         // previous one.
-        let option = TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn);
+        let mut option = TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn);
+        if self.async_commit && muts.len() < 64 {
+            option = option.use_async_commit().try_one_pc();
+        }
         let mut txn = self.begin_with_options(option).await?;
         let mut started_commit = false;
 

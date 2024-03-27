@@ -557,7 +557,13 @@ impl ServerCluster {
         )
         .await
         .unwrap();
-        ClusterTxnClient::new(client, self.get_pure_pd_client(), self.new_client())
+        let async_commit = rand::random::<bool>();
+        ClusterTxnClient::new(
+            client,
+            self.get_pure_pd_client(),
+            self.new_client(),
+            async_commit,
+        )
     }
 
     pub fn set_gc_safe_point(&self, ts: u64) {
