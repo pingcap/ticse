@@ -10,17 +10,19 @@ use kvengine::{
 };
 use kvenginepb::TxnFileRef;
 use kvproto::kvrpcpb::{Context, WriteConflictReason};
+use rfstore::store::RegionSnapshot;
 use tikv_kv::{Snapshot, WriteData};
 use txn_types::{Key, LockType, TimeStamp, WriteType};
 
 use crate::storage::{
     lock_manager::LockManager,
-    mvcc::{CloudReader, ErrorInner, TxnCommitRecord},
+    mvcc,
+    mvcc::{CloudReader, ErrorInner, SnapshotReader, TxnCommitRecord},
     txn::{
         commands::{
-            CheckTxnStatus, CommandExt, Commit, Prewrite, ReleasedLocks, ResolveLock,
-            ResolveLockLite, ResolveLockReadPhase, ResponsePolicy, Rollback, TxnHeartBeat,
-            WriteCommand, WriteContext, WriteResult,
+            find_mvcc_infos_by_key, CheckTxnStatus, CommandExt, Commit, Prewrite, ReleasedLocks,
+            ResolveLock, ResolveLockLite, ResolveLockReadPhase, ResponsePolicy, Rollback,
+            TxnHeartBeat, WriteCommand, WriteContext, WriteResult,
         },
         Command, Lock,
     },
@@ -496,38 +498,81 @@ impl TxnFileCommand {
         snap_access: &SnapAccess,
         keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if snap_access
-            .get_lock_txn_file(self.txn_file_ref.start_ts)
-            .is_none()
-        {
+        let start_ts = self.ts();
+        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
+            // Verify the consistency of txn records.
             if let Some(keys) = keys {
-                let mut cloud_reader = CloudReader::new(snap_access.clone(), true);
+                let mut reader = CloudReader::new(snap_access.clone(), true);
                 for key in keys {
-                    match self
-                        .process_check_txn_status_missing_lock(&mut cloud_reader, key.clone())?
+                    let raw_key = key.to_raw()?;
+                    if snap_access.get_start_key() <= raw_key.as_slice()
+                        && raw_key.as_slice() < snap_access.get_end_key()
                     {
-                        TxnStatus::RolledBack | TxnStatus::LockNotExist => {}
-                        TxnStatus::Committed { commit_ts } => {
-                            return Err(ErrorInner::Committed {
-                                start_ts: self.ts(),
-                                commit_ts,
-                                key: key.into_raw()?,
-                            }
-                            .into());
+                        if let TxnCommitRecord::SingleRecord { write, .. } = reader
+                            .get_txn_commit_record(&key, start_ts)
+                            .map_err(|err| -> mvcc::Error {
+                                box_err!(
+                                    "get_txn_commit_record error: start_ts:{start_ts}: {:?}",
+                                    err
+                                )
+                            })?
+                        {
+                            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
+                            debug_assert_eq!(lock.ts, start_ts);
+
+                            let snapshot = RegionSnapshot::from_snapshot(snap_access.clone());
+                            let mut snapshot_reader = SnapshotReader::new(start_ts, snapshot, true);
+                            let (_, writes, _) = find_mvcc_infos_by_key(
+                                &mut snapshot_reader,
+                                &key,
+                                TimeStamp::max(),
+                            )
+                            .map_err(|err| -> mvcc::Error {
+                                box_err!(
+                                    "find_mvcc_infos_by_key failed, start_ts:{start_ts}: {:?}",
+                                    err
+                                )
+                            })?;
+                            error!(
+                                "txn record found but not expected: start_ts: {}, key: {:?}, record: {:?}, lock: {:?}, writes: {:?}",
+                                start_ts, key, write, lock, writes
+                            );
+                            return Err(box_err!(
+                                "txn record found but not expected, start_ts:{start_ts}"
+                            ));
                         }
-                        _ => unreachable!(),
                     }
                 }
-                return Ok(ProcessResult::Res);
-            } else {
-                return Err(ErrorInner::TxnLockNotFound {
-                    start_ts: self.txn_file_ref.start_ts.into(),
-                    commit_ts: Default::default(),
-                    key: vec![],
-                }
-                .into());
             }
+        } else if let Some(keys) = keys {
+            let mut cloud_reader = CloudReader::new(snap_access.clone(), true);
+            for key in keys {
+                match self.process_check_txn_status_missing_lock(&mut cloud_reader, key.clone())? {
+                    TxnStatus::RolledBack | TxnStatus::LockNotExist => {}
+                    TxnStatus::Committed { commit_ts } => {
+                        return Err(ErrorInner::Committed {
+                            start_ts: self.ts(),
+                            commit_ts,
+                            key: key.into_raw()?,
+                        }
+                        .into());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            // Note: normal txn will proceed to write the rollback record when lock not
+            // exist. But we can not do so here because when lock file not
+            // exist, we don't know all the keys.
+            return Ok(ProcessResult::Res);
+        } else {
+            return Err(ErrorInner::TxnLockNotFound {
+                start_ts,
+                commit_ts: Default::default(),
+                key: vec![],
+            }
+            .into());
         }
+
         self.modified = true;
         Ok(ProcessResult::Res)
     }
@@ -662,11 +707,21 @@ impl TxnFileCommand {
         commit_ts: TimeStamp,
         resolve_keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if commit_ts.is_zero() {
+        let res = if commit_ts.is_zero() {
             return self.process_rollback(snap_access, resolve_keys);
+        } else {
+            self.process_commit(snap_access, commit_ts, resolve_keys)
+        };
+        match res {
+            Ok(_) => Ok(ProcessResult::Res),
+            Err(err @ mvcc::Error(box ErrorInner::TxnLockNotFound { .. })) => {
+                // If the lock is not found, it means the transaction is already committed or
+                // rollbacked by others. We can safely ignore it.
+                info!("process_resolve_txn_lock: txn lock not found"; "err" => ?err, "start_ts" => self.ts());
+                Ok(ProcessResult::Res)
+            }
+            Err(err) => Err(err),
         }
-        self.process_commit(snap_access, commit_ts, resolve_keys)?;
-        Ok(ProcessResult::Res)
     }
 
     fn process_resolve_lock(
@@ -748,7 +803,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
             Command::Commit(commit) => {
                 self.process_commit(snap, commit.commit_ts, Some(commit.keys))?
             }
-            Command::Rollback(_) => self.process_rollback(snap, None)?,
+            Command::Rollback(rollback) => self.process_rollback(snap, Some(rollback.keys))?,
             Command::TxnHeartBeat(txn_heartbeat) => {
                 let primary_key = txn_heartbeat.primary_key.to_raw().unwrap();
                 self.process_txn_heartbeat(snap, primary_key, txn_heartbeat.advise_ttl)?
