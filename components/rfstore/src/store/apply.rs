@@ -1498,7 +1498,7 @@ impl Applier {
         let tag = self.tag();
         let mem_state = self.mut_mem_table_state(&ctx.engine);
         let need_switch = mem_state.need_switch(&tag, now, switch_ctx);
-        info!("{} maybe_propose_switch_mem_table", tag; "mem_state" => ?mem_state, "switch_ctx" => ?switch_ctx, "need_switch" => need_switch);
+        debug!("{} maybe_propose_switch_mem_table", tag; "mem_state" => ?mem_state, "switch_ctx" => ?switch_ctx, "need_switch" => need_switch);
         if need_switch {
             let mut custom_builder = CustomBuilder::new();
             custom_builder.set_switch_mem_table(mem_state.mem_table_size);

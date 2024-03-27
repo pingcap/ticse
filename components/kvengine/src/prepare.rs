@@ -82,16 +82,14 @@ impl EngineCore {
         }
         if cs.has_snapshot() {
             self.collect_snap_ids(cs.get_snapshot(), &mut ids);
-            txn_file_refs
-                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
+            txn_file_refs.extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
         }
         if cs.has_initial_flush() {
             self.collect_snap_ids(cs.get_initial_flush(), &mut ids);
         }
         if cs.has_restore_shard() {
             self.collect_snap_ids(cs.get_restore_shard(), &mut ids);
-            txn_file_refs
-                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
+            txn_file_refs.extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
@@ -355,11 +353,10 @@ impl EngineCore {
                 txn_chunk_mgr.load_txn_file_from_ref(shard_id, shard_ver, &txn_file_ref)
             }));
         }
-        let res = block_on(join_all(handles))
+        block_on(join_all(handles))
             .into_iter()
             .map(|x| x.unwrap_or_else(|err| Err(box_err!("{}:{}: {:?}", shard_id, shard_ver, err))))
-            .collect::<Result<Vec<_>>>();
-        Ok(res?)
+            .collect::<Result<Vec<_>>>()
     }
 
     fn write_local_file(

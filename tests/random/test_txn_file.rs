@@ -31,31 +31,25 @@ pub(crate) fn spawn_txn_file_write(
         // Make sure each write thread don't conflict with others.
         let begin = idx * 2000;
         let end = begin + 2000 - 10;
+
+        let mut rng = rand::thread_rng();
+        let keyspace_manager = ks_client.keyspace_manager().clone();
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            let random = || {
-                let mut rng = rand::thread_rng();
-                let keyspace_id = ks_client
-                    .keyspace_manager()
-                    .get_zipf_random_keyspace(&mut rng);
-                let table_id = ks_client
-                    .keyspace_manager()
-                    .get_random_available_table(keyspace_id, &mut rng);
-                let i = rng.gen_range(begin..end);
-                // let put_kv = rng.gen_ratio(2, 3);
-                let put_kv = true;
-                (keyspace_id, table_id, i, put_kv)
-            };
-            let (keyspace_id, table_id, i, put_kv) = random();
-            let table_id = match table_id {
-                Some(table_id) => table_id,
-                None => continue,
-            };
-
+            let keyspace_id = keyspace_manager.get_zipf_random_keyspace(&mut rng);
             {
-                let lock = ks_client.keyspace_manager().get_keyspace_lock(keyspace_id);
+                let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
                 // TODO: use shared lock after correctness is confirmed.
                 let _guard = rt.block_on(lock.mutex_lock());
+
+                let table_id =
+                    match keyspace_manager.get_random_available_table(keyspace_id, &mut rng) {
+                        Some(table_id) => table_id,
+                        None => continue,
+                    };
+                let i = rng.gen_range(begin..end);
+                let put_kv = rng.gen_ratio(2, 3);
+
                 let ver = client.get_ts().into_inner();
                 info!(
                     "[{}] thread txn file write on keyspace {}, ver {}",
@@ -63,8 +57,7 @@ pub(crate) fn spawn_txn_file_write(
                 );
 
                 let gen_key = |i| keyspace::make_key(keyspace_id, table_id, &i_to_key(i));
-                let ref_store = ks_client
-                    .keyspace_manager()
+                let ref_store = keyspace_manager
                     .ref_stores()
                     .get_keyspace_ref_store(keyspace_id);
                 if put_kv {

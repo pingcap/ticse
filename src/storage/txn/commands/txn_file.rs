@@ -392,25 +392,76 @@ impl TxnFileCommand {
         Ok(None)
     }
 
+    // Return Ok(None) when all keys are out of region, and the status of txn is
+    // unknown.
+    fn check_txn_commit_record_by_keys(
+        &self,
+        keys: &[Key],
+        start_ts: TimeStamp,
+        commit_ts: TimeStamp,
+        snap_access: &SnapAccess,
+    ) -> crate::storage::mvcc::Result<Option<TimeStamp>> {
+        let mut reader = CloudReader::new(snap_access.clone(), true);
+        for key in keys {
+            let raw_key = key.to_raw()?;
+            if snap_access.get_start_key() <= raw_key.as_slice()
+                && raw_key.as_slice() < snap_access.get_end_key()
+            {
+                return match reader.get_txn_commit_record(key, start_ts)?.info() {
+                    Some((_, WriteType::Rollback)) | None => {
+                        // None: related Rollback has been collapsed.
+                        // Rollback: rollback by concurrent transaction.
+                        info!(
+                            "txn conflict (lock not found)";
+                            "key" => %key,
+                            "start_ts" => start_ts,
+                            "commit_ts" => commit_ts,
+                        );
+                        Err(ErrorInner::TxnLockNotFound {
+                            start_ts,
+                            commit_ts,
+                            key: raw_key,
+                        }
+                        .into())
+                    }
+                    // Committed by concurrent transaction.
+                    Some((commit_ts, WriteType::Put))
+                    | Some((commit_ts, WriteType::Delete))
+                    | Some((commit_ts, WriteType::Lock)) => Ok(Some(commit_ts)),
+                };
+            }
+        }
+        Ok(None)
+    }
+
     fn process_commit(
         &mut self,
         snap_access: &SnapAccess,
         commit_ts: TimeStamp,
+        keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
-            if conflict_lock.ts != self.ts() {
-                return Err(ErrorInner::TxnLockNotFound {
-                    start_ts: self.ts(),
+        let start_ts = self.ts();
+        if commit_ts <= start_ts {
+            return Err(box_err!(
+                "Invalid transaction tso with start_ts:{start_ts}, commit_ts:{commit_ts}"
+            ));
+        }
+        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
+            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
+            debug_assert_eq!(lock.ts, self.ts());
+            if commit_ts < lock.min_commit_ts {
+                info!(
+                    "trying to commit with smaller commit_ts than min_commit_ts";
+                    "lock" => ?lock,
+                    "start_ts" => start_ts,
+                    "commit_ts" => commit_ts,
+                    "min_commit_ts" => lock.min_commit_ts,
+                );
+                return Err(ErrorInner::CommitTsExpired {
+                    start_ts,
                     commit_ts,
-                    key,
-                }
-                .into());
-            }
-            if conflict_lock.is_pessimistic_lock() {
-                return Err(ErrorInner::LockTypeNotMatch {
-                    start_ts: self.ts(),
-                    key,
-                    pessimistic: true,
+                    key: lock.primary.clone(),
+                    min_commit_ts: lock.min_commit_ts,
                 }
                 .into());
             }
@@ -418,14 +469,15 @@ impl TxnFileCommand {
             return Ok(ProcessResult::TxnStatus {
                 txn_status: TxnStatus::committed(commit_ts),
             });
-        }
-        if let Some(commit_ts) = self.check_txn_commit_record(snap_access)? {
-            return Ok(ProcessResult::TxnStatus {
-                txn_status: TxnStatus::committed(commit_ts),
-            });
-        }
-        if let Some((_, user_meta)) = self.get_conflict_write(snap_access) {
-            if user_meta.start_ts == self.txn_file_ref.start_ts {
+        } else if let Some(keys) = keys.as_ref() {
+            if let Some(_new_commit_ts) = self.check_txn_commit_record_by_keys(
+                keys.as_slice(),
+                start_ts,
+                commit_ts,
+                snap_access,
+            )? {
+                // Normal txn return the commit_ts in request other than the committed record.
+                // We keep the same here.
                 return Ok(ProcessResult::TxnStatus {
                     txn_status: TxnStatus::committed(commit_ts),
                 });
@@ -613,7 +665,7 @@ impl TxnFileCommand {
         if commit_ts.is_zero() {
             return self.process_rollback(snap_access, resolve_keys);
         }
-        self.process_commit(snap_access, commit_ts)?;
+        self.process_commit(snap_access, commit_ts, resolve_keys)?;
         Ok(ProcessResult::Res)
     }
 
@@ -693,7 +745,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
         let ctx = cmd.ctx().clone();
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap)?,
-            Command::Commit(commit) => self.process_commit(snap, commit.commit_ts)?,
+            Command::Commit(commit) => {
+                self.process_commit(snap, commit.commit_ts, Some(commit.keys))?
+            }
             Command::Rollback(_) => self.process_rollback(snap, None)?,
             Command::TxnHeartBeat(txn_heartbeat) => {
                 let primary_key = txn_heartbeat.primary_key.to_raw().unwrap();

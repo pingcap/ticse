@@ -18,11 +18,11 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
+use log_wrappers::Value;
 use protobuf::Message;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
-use log_wrappers::Value;
 
 use crate::{
     limiter::RegionLimiter,
@@ -128,10 +128,8 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 /// mem-table would be applied lately than in `ShardMeta`.
 #[inline]
 pub fn is_property_need_flush(key: &str) -> bool {
-    match key {
-        DEL_PREFIXES_KEY | TRUNCATE_TS_KEY => false,
-        _ => true,
-    }
+    let no_flush = matches!(key, DEL_PREFIXES_KEY | TRUNCATE_TS_KEY);
+    !no_flush
 }
 
 impl Deref for Shard {
@@ -284,7 +282,11 @@ impl Shard {
     }
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
-        info!("{} Shard::merge_del_prefix: {}", self.tag(), Value::value(val));
+        info!(
+            "{} Shard::merge_del_prefix: {}",
+            self.tag(),
+            Value::value(val)
+        );
         let mut pending_ops = self.pending_ops.write().unwrap();
         let mut del_prefixes = (*pending_ops.del_prefixes).merge_prefix(val);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
@@ -292,7 +294,11 @@ impl Shard {
     }
 
     pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
-        info!("{} Shard::set_del_prefixes: {}", self.tag(), Value::value(val));
+        info!(
+            "{} Shard::set_del_prefixes: {}",
+            self.tag(),
+            Value::value(val)
+        );
         let mut pending_ops = self.pending_ops.write().unwrap();
         if val.is_empty() {
             pending_ops.del_prefixes =

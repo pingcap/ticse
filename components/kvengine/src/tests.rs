@@ -1266,7 +1266,8 @@ fn test_txn_file() {
         TxnFileId::new(1, 1, conflict_start_ts),
         vec![],
         conflict_ctx,
-    ).unwrap();
+    )
+    .unwrap();
     assert!(snap.get_txn_file_conflict_write(&empty_txn_file).is_none());
     assert!(snap.get_txn_file_conflict_lock(&empty_txn_file).is_none());
 

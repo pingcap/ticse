@@ -1,24 +1,30 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, thread, time::Duration};
 
 use bytes::Bytes;
+use futures::executor::block_on;
 use kvengine::{
     dfs::Dfs,
     table::txn_file::{TxnChunkBuilder, OP_PUT},
 };
-use kvproto::kvrpcpb::{
-    BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
-    ResolveLockRequest, TxnHeartBeatRequest,
+use kvproto::{
+    kvrpcpb,
+    kvrpcpb::{
+        BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
+        ResolveLockRequest, TxnHeartBeatRequest,
+    },
 };
 use security::SecurityConfig;
 use test_cloud_server::{
     client::{
         ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, RequestOptions,
-        TxnWriteMethod,
+        TxnMutations, TxnWriteMethod,
     },
     oss::prepare_dfs,
-    try_wait, ServerCluster,
+    try_wait,
+    util::Mutation,
+    ServerCluster,
 };
 use test_pd_client::PdWrapper;
 use tikv_client::proto::kvrpcpb::{Mutation as KvMutation, Op as KvOp};
@@ -538,6 +544,170 @@ fn test_txn_file_split_merge() {
 
     // Verify:
     client.verify_data_with_ref_store();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_txn_file_abnormal_process() {
+    test_txn_file_abnormal_process_impl(100, TxnWriteMethod::FileBased { inner_key_off: 4 });
+    test_txn_file_abnormal_process_impl(100, TxnWriteMethod::Normal); // To verify that the behavior is the same as normal txn.
+}
+
+fn test_txn_file_abnormal_process_impl(data_count: usize, write_method: TxnWriteMethod) {
+    test_util::init_log_for_test();
+    info!("test_txn_file_abnormal_process"; "data_count" => data_count, "write_method" => ?write_method);
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+    let mut cluster = ServerCluster::new_opt(
+        node_ids,
+        |_, conf| {
+            conf.dfs = dfs_config.clone();
+            conf.enable_inner_key_offset = true;
+        },
+        pd_wrapper,
+    );
+    cluster.start_tikv_workers(1, 2, false);
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("test-abnormal-process")
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    {
+        // To work around that data not existed in ref store will not be checked.
+        let guard = client.ref_store();
+        let mut ref_store = guard.lock().unwrap();
+        for k in 0..data_count {
+            ref_store.del_kv(gen_key(k));
+        }
+    }
+
+    let txn_file_helper = client.txn_file_helper();
+    let make_mutations = |value: &str| -> (Vec<Mutation>, TxnMutations) {
+        let gen_val = i_to_val_opt(value, 3);
+        let mut mutations = vec![];
+        for i in 0..data_count {
+            let mut m = Mutation::default();
+            m.set_op(kvrpcpb::Op::Put);
+            m.set_key(gen_key(i));
+            m.set_value(gen_val(i));
+            mutations.push(m);
+        }
+        let txn_muts = block_on(TxnMutations::build(
+            mutations.clone(),
+            write_method,
+            txn_file_helper.clone(),
+        ))
+            .unwrap();
+        (mutations, txn_muts)
+    };
+
+    // Commit without prewrite:
+    {
+        let (_, txn_muts) = make_mutations("val00_");
+        let start_ts = client.get_ts();
+        let commit_ts = client.get_ts();
+        let err = client.kv_commit(txn_muts, start_ts, commit_ts).unwrap_err();
+        assert!(
+            err.to_string().contains("TxnLockNotFound"),
+            "err: {:?}",
+            err
+        );
+        client.verify_data_with_ref_store();
+    }
+
+    // Commit after rollback.
+    {
+        let (_, txn_muts0) = make_mutations("val10_");
+        let start_ts0 = client.get_ts();
+        client
+            .kv_prewrite(txn_muts0.primary(), txn_muts0.clone(), start_ts0)
+            .unwrap();
+
+        let (muts1, txn_muts1) = make_mutations("val11_");
+        let start_ts1 = client.get_ts();
+        // Will rollback txn0.
+        client
+            .kv_prewrite(txn_muts1.primary(), txn_muts1.clone(), start_ts1)
+            .unwrap();
+
+        let commit_ts0 = client.get_ts();
+        let err = client
+            .kv_commit(txn_muts0, start_ts0, commit_ts0)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("TxnLockNotFound"),
+            "err: {:?}",
+            err
+        );
+
+        let commit_ts1 = client.get_ts();
+        client.kv_commit(txn_muts1, start_ts1, commit_ts1).unwrap();
+        client.put_kv_in_ref_store(muts1, None);
+        client.verify_data_with_ref_store();
+    }
+
+    // Write conflict & duplicated commit.
+    {
+        let (muts0, txn_muts0) = make_mutations("val20_");
+        let start_ts0 = client.get_ts();
+        client
+            .kv_prewrite(txn_muts0.primary(), txn_muts0.clone(), start_ts0)
+            .unwrap();
+
+        let commit_ts0 = client.get_ts();
+        let txn_muts0_clone = txn_muts0.clone();
+        let mut client_clone = client.clone();
+        let txn0 = rt.spawn_blocking(move || {
+            thread::sleep(Duration::from_secs(1));
+            let new_commit_ts = client_clone
+                .kv_commit(txn_muts0_clone.clone(), start_ts0, commit_ts0)
+                .unwrap();
+            assert!(
+                new_commit_ts > commit_ts0,
+                "commit_ts0: {}, new_commit_ts: {}",
+                commit_ts0,
+                new_commit_ts
+            );
+            new_commit_ts
+        });
+
+        let (_, txn_muts1) = make_mutations("val21");
+        let start_ts1 = client.get_ts();
+        let err = client
+            .kv_prewrite(txn_muts1.primary(), txn_muts1, start_ts1)
+            .unwrap_err();
+        assert!(err.to_string().contains("WriteConflict"), "err: {:?}", err);
+
+        let _new_commit_ts0 = rt.block_on(txn0).unwrap();
+        client.put_kv_in_ref_store(muts0, None);
+        client.verify_data_with_ref_store();
+
+        // Duplicated commit.
+        let dup_commit_ts = client.kv_commit(txn_muts0, start_ts0, commit_ts0).unwrap();
+        // Will return the commit_ts in request other than of committed record.
+        assert_eq!(dup_commit_ts, commit_ts0);
+        client.verify_data_with_ref_store();
+    }
+
+    // TODO: duplicated rollback
+
+    // TODO: resolve lock
+
     cluster.stop();
     oss.shutdown();
 }

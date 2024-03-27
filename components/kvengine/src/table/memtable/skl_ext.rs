@@ -51,7 +51,7 @@ impl SkipListExt {
     pub fn flushable_size(&self) -> usize {
         let skl_size = self.skl.size();
         let txn_file_size = self.txn_file.as_ref().map_or(0, |x| x.flushable_size());
-        info!(
+        debug!(
             "flushable size: skl: {}, txn_file: {}",
             skl_size, txn_file_size
         );
