@@ -170,6 +170,12 @@ pub extern "C" fn ffi_gc_rust_ptr(data: RawVoidPtr, type_: interfaces_ffi::RawRu
         RawRustPtrType::VecOfString => unsafe {
             drop(Box::from_raw(data as *mut RustStrWithViewVecInner));
         },
+        RawRustPtrType::String => unsafe {
+            drop(Box::from_raw(data as *mut RustStrWithViewInner));
+        },
+        RawRustPtrType::VecOfString => unsafe {
+            drop(Box::from_raw(data as *mut RustStrWithViewVecInner));
+        },
         _ => unreachable!(),
     }
 }

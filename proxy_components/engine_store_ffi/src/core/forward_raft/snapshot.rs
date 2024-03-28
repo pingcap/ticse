@@ -1,10 +1,13 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+
+use proxy_ffi::interfaces_ffi::SSTReaderPtr;
+
 use crate::{
     core::{common::*, PrehandleTask, ProxyForwarder, PtrWrapper},
     fatal,
 };
 
-fn retrieve_sst_files(snap: &store::Snapshot) -> Vec<(PathBuf, ColumnFamilyType)> {
+pub fn retrieve_sst_files(snap: &store::Snapshot) -> Vec<(PathBuf, ColumnFamilyType)> {
     let mut sst_views: Vec<(PathBuf, ColumnFamilyType)> = vec![];
     let mut ssts = vec![];
     for cf_file in snap.cf_files() {
@@ -81,36 +84,19 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         );
         fail::fail_point!("on_ob_pre_handle_snapshot", |_| {});
 
-        let mut should_skip = false;
-        #[allow(clippy::collapsible_if)]
-        if self.packed_envs.engine_store_cfg.enable_fast_add_peer {
-            if self.get_cached_manager().access_cached_region_info_mut(
-                region_id,
-                |info: MapEntry<u64, Arc<CachedRegionInfo>>| match info {
-                    MapEntry::Occupied(o) => {
-                        let is_first_snapsot = !o.get().inited_or_fallback.load(Ordering::SeqCst);
-                        if is_first_snapsot {
-                            info!("fast path: prehandle first snapshot {}:{} {}", self.store_id, region_id, peer_id;
-                                "snap_key" => ?snap_key,
-                                "region_id" => region_id,
-                            );
-                            should_skip = true;
-                        }
-                    }
-                    MapEntry::Vacant(_) => {
-                        // Compat no fast add peer logic
-                        // panic!("unknown snapshot!");
-                    }
-                },
-            ).is_err() {
-                fatal!("post_apply_snapshot poisoned")
-            };
-        }
+        defer!({
+            fail::fail_point!("on_ob_cancel_after_pre_handle_snapshot", |_| {
+                self.cancel_apply_snapshot(region_id, peer_id)
+            });
+        });
 
-        if should_skip {
+        if self.pre_apply_snapshot_for_fap_snapshot(ob_region, peer_id, snap_key) {
             return;
         }
 
+        fail::fail_point!("fap_core_no_prehandle", |_| {
+            return;
+        });
         match self.apply_snap_pool.as_ref() {
             Some(p) => {
                 let (sender, receiver) = mpsc::channel();
@@ -121,7 +107,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                         Err(_) => fatal!("pre_apply_snapshot poisoned"),
                     };
                     let ctx = lock.deref_mut();
-                    ctx.tracer.insert(snap_key.clone(), task.clone());
+                    ctx.tracer.insert(snap_key.region_id, task.clone());
                 }
 
                 let engine_store_server_helper = self.engine_store_server_helper;
@@ -178,6 +164,11 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             return;
         });
         let region_id = ob_region.get_id();
+        if self.post_apply_snapshot_for_fap_snapshot(ob_region, peer_id, snap_key, Some(snap)) {
+            // Already handled as an fap snapshot.
+            return;
+        }
+
         info!("post apply snapshot";
             "peer_id" => ?peer_id,
             "snap_key" => ?snap_key,
@@ -185,45 +176,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             "region" => ?ob_region,
             "pending" => self.engine.proxy_ext.pending_applies_count.load(Ordering::SeqCst),
         );
-        let mut should_skip = false;
-        #[allow(clippy::collapsible_if)]
-        if self.packed_envs.engine_store_cfg.enable_fast_add_peer {
-            if self.get_cached_manager().access_cached_region_info_mut(
-                region_id,
-                |info: MapEntry<u64, Arc<CachedRegionInfo>>| match info {
-                    MapEntry::Occupied(mut o) => {
-                        let is_first_snapsot = !o.get().inited_or_fallback.load(Ordering::SeqCst);
-                        if is_first_snapsot {
-                            let last = o.get().snapshot_inflight.load(Ordering::SeqCst);
-                            let total = o.get().fast_add_peer_start.load(Ordering::SeqCst);
-                            let current = SystemTime::now()
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .unwrap();
-                            info!("fast path: applied first snapshot {}:{} {}, recover MsgAppend", self.store_id, region_id, peer_id;
-                                "snap_key" => ?snap_key,
-                                "region_id" => region_id,
-                                "cost_snapshot" => current.as_millis() - last,
-                                "cost_total" => current.as_millis() - total,
-                            );
-                            should_skip = true;
-                            o.get_mut().snapshot_inflight.store(0, Ordering::SeqCst);
-                            o.get_mut().fast_add_peer_start.store(0, Ordering::SeqCst);
-                            o.get_mut().inited_or_fallback.store(true, Ordering::SeqCst);
-                        }
-                    }
-                    MapEntry::Vacant(_) => {
-                        // Compat no fast add peer logic
-                        // panic!("unknown snapshot!");
-                    }
-                },
-            ).is_err() {
-                fatal!("post_apply_snapshot poisoned")
-            };
-        }
-
-        if should_skip {
-            return;
-        }
 
         let maybe_prehandle_task = {
             let mut lock = match self.pre_handle_snapshot_ctx.lock() {
@@ -231,7 +183,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 Err(_) => fatal!("post_apply_snapshot poisoned"),
             };
             let ctx = lock.deref_mut();
-            ctx.tracer.remove(snap_key)
+            ctx.tracer.remove(&snap_key.region_id)
         };
 
         let need_retry = match maybe_prehandle_task {
@@ -244,10 +196,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                             "region_id" => ob_region.get_id(),
                             "pending" => self.engine.proxy_ext.pending_applies_count.load(Ordering::SeqCst),
                         );
-                        if !should_skip {
-                            self.engine_store_server_helper
-                                .apply_pre_handled_snapshot(snap_ptr.0);
-                        }
+                        // We must fetch snapshot here, as a consumer.
+                        self.engine_store_server_helper
+                            .apply_pre_handled_snapshot(snap_ptr.0);
                         false
                     }
                     Err(_) => {
@@ -293,7 +244,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
         };
 
-        if need_retry && !should_skip {
+        if need_retry {
             // Blocking pre handle.
             let ptr = pre_handle_snapshot_impl(
                 self.engine_store_server_helper,
@@ -320,5 +271,63 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
 
     pub fn should_pre_apply_snapshot(&self) -> bool {
         true
+    }
+
+    pub fn cancel_apply_snapshot(&self, region_id: u64, peer_id: u64) {
+        info!("start cancel apply snapshot";
+            "peer_id" => peer_id,
+            "region_id" => region_id,
+        );
+        // Notify TiFlash to stop pre handling snapshot. No blocking wait.
+        let maybe_prehandle_task = {
+            let mut lock = match self.pre_handle_snapshot_ctx.lock() {
+                Ok(l) => l,
+                Err(_) => fatal!("cancel_apply_snapshot poisoned"),
+            };
+            let ctx = lock.deref_mut();
+            ctx.tracer.remove(&region_id)
+        };
+
+        // We don't clear fap snapshot, because applying could be resumed after restart.
+        // Once resumed, the fap snapshot could be reused.
+        if let Some(t) = maybe_prehandle_task {
+            // If `cancel_applying_snap` is called, applying snapshot is cancelled.
+            // It will happen only if the peer is scheduled away.
+            // However, if the region will somehow request for a prehandled snapshot,
+            // We can still reply on regenerate snapshot though it will take much time.
+            // See `test_apply_cancelled_pre_handle`.
+            self.engine_store_server_helper
+                .abort_pre_handle_snapshot(region_id, peer_id);
+
+            let current_cnt = self
+                .engine
+                .proxy_ext
+                .pending_applies_count
+                .fetch_sub(1, Ordering::SeqCst)
+                - 1;
+            match t.recv.recv() {
+                Ok(f) => {
+                    info!("cancel apply snapshot start cancel pre handled snapshot";
+                        "peer_id" => peer_id,
+                        "region_id" => region_id,
+                        "pending_applies_count" => current_cnt,
+                    );
+                    self.engine_store_server_helper
+                        .release_pre_handled_snapshot(f.0);
+                }
+                Err(e) => {
+                    info!("cancel apply snapshot find error in prehandle task {:?}", e;
+                        "peer_id" => peer_id,
+                        "region_id" => region_id,
+                        "pending_applies_count" => current_cnt,
+                    );
+                }
+            }
+        } else {
+            info!("cancel apply snapshot find no prehandle task";
+                "peer_id" => peer_id,
+                "region_id" => region_id,
+            );
+        }
     }
 }

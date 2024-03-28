@@ -449,6 +449,10 @@ pub fn address_proxy_config(config: &mut TikvConfig, proxy_config: &ProxyConfig)
     config.server.status_thread_pool_size = proxy_config.server.status_thread_pool_size;
     config.server.reject_messages_on_memory_ratio =
         proxy_config.server.reject_messages_on_memory_ratio;
+
+    if proxy_config.engine_store.enable_fast_add_peer && !proxy_config.engine_store.enable_unips {
+        fatal!("fast add peer can only work when using unips");
+    }
 }
 
 pub fn validate_and_persist_config(config: &mut TikvConfig, persist: bool) {
