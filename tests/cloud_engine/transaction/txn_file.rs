@@ -672,14 +672,14 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (_, txn_muts0) = make_mutations("after_rollback");
         let start_ts0 = client.get_ts();
         client
-            .kv_prewrite(txn_muts0.primary(), txn_muts0.clone(), start_ts0)
+            .kv_prewrite(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
             .unwrap();
 
         let (muts1, txn_muts1) = make_mutations("after_rollback_1");
         let start_ts1 = client.get_ts();
         // Will rollback txn0.
         client
-            .kv_prewrite(txn_muts1.primary(), txn_muts1.clone(), start_ts1)
+            .kv_prewrite(txn_muts1.primary(), None, txn_muts1.clone(), start_ts1)
             .unwrap();
 
         let commit_ts0 = client.get_ts();
@@ -699,7 +699,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (muts0, txn_muts0) = make_mutations("write_conflict");
         let start_ts0 = client.get_ts();
         client
-            .kv_prewrite(txn_muts0.primary(), txn_muts0.clone(), start_ts0)
+            .kv_prewrite(txn_muts0.primary(), None, txn_muts0.clone(), start_ts0)
             .unwrap();
 
         let commit_ts0 = client.get_ts();
@@ -722,7 +722,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let (_, txn_muts1) = make_mutations("write_conflict_1");
         let start_ts1 = client.get_ts();
         let err = client
-            .kv_prewrite(txn_muts1.primary(), txn_muts1, start_ts1)
+            .kv_prewrite(txn_muts1.primary(), None, txn_muts1, start_ts1)
             .unwrap_err();
         expect_err_msg(&err, "WriteConflict");
 
@@ -740,6 +740,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
                 commit_ts0,
                 CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
             )
+            .unwrap()
             .unwrap();
         // Will return the commit_ts in request other than of committed record.
         assert_eq!(dup_commit_ts, commit_ts0);
@@ -757,13 +758,13 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
             // Normal txn will write rollback record even the txn is not exist.
             // But file based txn can not do so.
             let err = client
-                .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+                .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
                 .unwrap_err();
             expect_err_msg(&err, "WriteConflict");
             start_ts = client.get_ts();
         }
         client
-            .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client.kv_rollback(txn_muts.clone(), start_ts).unwrap();
 
@@ -772,7 +773,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 
         // Prewrite after rollback.
         let err = client
-            .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap_err();
         expect_err_msg(&err, "WriteConflict");
 
@@ -789,7 +790,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let start_ts = client.get_ts();
         let commit_ts = client.get_ts();
         client
-            .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client
             .kv_commit(txn_muts.clone(), start_ts, commit_ts)
@@ -815,13 +816,13 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
             // Normal txn will write rollback record even the txn is not exist.
             // But file based txn can not do so.
             let err = client
-                .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+                .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
                 .unwrap_err();
             expect_err_msg(&err, "WriteConflict");
             start_ts = client.get_ts();
         }
         client
-            .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         // Rollback the not committed txn.
         client
@@ -835,7 +836,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 
         // Prewrite after rollback.
         let err = client
-            .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap_err();
         expect_err_msg(&err, "WriteConflict");
 
@@ -852,7 +853,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let start_ts = client.get_ts();
         let commit_ts = client.get_ts();
         client
-            .kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)
+            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client.kv_commit(txn_muts, start_ts, commit_ts).unwrap();
         // Rollback after committed.

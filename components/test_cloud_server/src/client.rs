@@ -158,6 +158,7 @@ pub struct ClusterClient {
     pub(crate) regions: HashMap<u64, RawRegion>,
     pub(crate) ref_store: Arc<Mutex<RefStore>>,
     pub(crate) max_ts: AtomicU64,
+    pub(crate) async_commit: bool,
 
     // `lock_resolver` embed a `ClusterClient` to reuse methods to communicate with tikv-server.
     // So we need the `Option<Box>` to resolve circular dependency.
@@ -202,6 +203,8 @@ pub enum CommitAction {
     AsyncCommitSecondaryKeys(Duration /* delay */),
     /// No key is committed. The transaction should be rolled back.
     NoCommit,
+    /// Async commit all keys.
+    AsyncCommit(Duration /* delay */),
 }
 
 #[derive(Clone)]
@@ -232,6 +235,7 @@ impl Clone for ClusterClient {
                 regions: Default::default(),
                 ref_store: self.ref_store.clone(),
                 max_ts: Default::default(),
+                async_commit: self.async_commit,
                 lock_resolver: None,
                 api_version: self.api_version,
                 txn_file_helper: self.txn_file_helper.clone(),
@@ -300,7 +304,13 @@ impl ClusterClient {
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
-        self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)?;
+        let secondaries = self.async_commit.then(|| txn_muts.secondaries());
+        self.kv_prewrite(
+            txn_muts.primary(),
+            secondaries.as_ref(),
+            txn_muts.clone(),
+            start_ts,
+        )?;
         let commit_ts = self.get_ts();
 
         match options.commit_action {
@@ -383,9 +393,15 @@ impl ClusterClient {
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
+        let secondaries = self.async_commit.then(|| txn_muts.secondaries());
 
         let put_time = Instant::now();
-        self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)?;
+        self.kv_prewrite(
+            txn_muts.primary(),
+            secondaries.as_ref(),
+            txn_muts.clone(),
+            start_ts,
+        )?;
         let commit_ts = self.get_ts();
 
         match options.commit_action {
@@ -431,8 +447,14 @@ impl ClusterClient {
     pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
         assert!(!muts.is_empty());
         let txn_muts = TxnMutations::from_normal(muts);
+        let secondaries = self.async_commit.then(|| txn_muts.secondaries());
         let start_ts = self.get_ts();
-        self.kv_prewrite(txn_muts.primary(), txn_muts.clone(), start_ts)?;
+        self.kv_prewrite(
+            txn_muts.primary(),
+            secondaries.as_ref(),
+            txn_muts.clone(),
+            start_ts,
+        )?;
 
         let commit_ts = self.get_ts();
         self.kv_commit(txn_muts, start_ts, commit_ts)?;
@@ -440,12 +462,18 @@ impl ClusterClient {
         Ok(())
     }
 
-    pub fn kv_prewrite(&mut self, pk: Bytes, muts: TxnMutations, ts: TimeStamp) -> Result<()> {
-        // Don't use muts.primary() as pk, as `kv_prewrite` will recursively be invoked
-        // in `kv_prewrite_single_region`.
+    pub fn kv_prewrite(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        ts: TimeStamp,
+    ) -> Result<()> {
+        // Don't use muts.primary() for pk & muts.secondaries() for secondary keys, as
+        // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region(id_ver, pk.clone(), group_muts, ts)?;
+            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, ts)?;
         }
         Ok(())
     }
@@ -454,6 +482,7 @@ impl ClusterClient {
         &mut self,
         id_ver: RegionIdVer,
         pk: Bytes,
+        secondary_keys: Option<&Vec<Bytes>>,
         muts: TxnMutations,
         ts: TimeStamp,
     ) -> Result<()> {
@@ -466,7 +495,7 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_prewrite(pk, muts, ts);
+                return self.kv_prewrite(pk, secondary_keys, muts, ts);
             }
             let ctx = ctx.unwrap();
             let tag = Self::tag_from_ctx(&ctx);
@@ -479,6 +508,18 @@ impl ClusterClient {
             prewrite_req.start_version = ts.into_inner();
             prewrite_req.lock_ttl = 3000;
             prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
+            prewrite_req.use_async_commit = self.async_commit;
+            if let Some(secondary_keys) = secondary_keys {
+                if muts.primary() == pk {
+                    prewrite_req.set_secondaries(
+                        secondary_keys
+                            .iter()
+                            .map(|k| k.to_vec())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                }
+            }
             debug!("{} prewrite {:?}", tag, prewrite_req);
             let result = kv_client.kv_prewrite(&prewrite_req);
             if let Err(err) = result {
@@ -495,7 +536,7 @@ impl ClusterClient {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_prewrite(pk, muts, ts);
+                    return self.kv_prewrite(pk, secondary_keys, muts, ts);
                 }
                 error!("{} unexpected error {:?}", tag, region_err);
                 return Err(Error::RegionError(region_err));
@@ -543,9 +584,9 @@ impl ClusterClient {
         start_ts: TimeStamp,
         mut commit_ts: TimeStamp,
         commit_action: CommitAction,
-    ) -> Result<TimeStamp> {
+    ) -> Result<Option<TimeStamp>> {
         match commit_action {
-            CommitAction::SyncCommit => self.kv_commit(muts, start_ts, commit_ts),
+            CommitAction::SyncCommit => Ok(Some(self.kv_commit(muts, start_ts, commit_ts)?)),
             CommitAction::AsyncCommitSecondaryKeys(delay) => {
                 let mut primary_groups = muts
                     .group_by_regions(self, PrimaryFilter::PrimaryOnly)
@@ -566,14 +607,24 @@ impl ClusterClient {
                             if let Err(err) = client
                                 .kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts)
                             {
-                                error!("secondaries commit failed: {:?}", err);
+                                warn!("secondaries commit failed: {:?}", err; "start_ts" => ?start_ts);
                             }
                         }
                     });
                 }
-                Ok(commit_ts)
+                Ok(Some(commit_ts))
             }
-            CommitAction::NoCommit => Ok(TimeStamp::zero()),
+            CommitAction::NoCommit => Ok(None),
+            CommitAction::AsyncCommit(delay) => {
+                let mut client = self.clone();
+                thread::spawn(move || {
+                    thread::sleep(delay);
+                    if let Err(err) = client.kv_commit(muts, start_ts, commit_ts) {
+                        warn!("async commit failed: {:?}", err; "start_ts" => ?start_ts);
+                    }
+                });
+                Ok(None)
+            }
         }
     }
 
@@ -1664,6 +1715,10 @@ impl ClusterClient {
         *self.ref_store.lock().unwrap() = std::mem::take(&mut ref_store);
     }
 
+    pub fn set_async_commit(&mut self) {
+        self.async_commit = true;
+    }
+
     pub fn txn_file_helper(&self) -> Option<Arc<TxnFileHelper>> {
         self.txn_file_helper.clone()
     }
@@ -2091,6 +2146,13 @@ impl TxnMutations {
         match self {
             Self::Muts { muts } => muts.first().unwrap().key.clone(),
             Self::Chunks { chunks, .. } => chunks.first().unwrap().outer_smallest.clone(),
+        }
+    }
+
+    pub fn secondaries(&self) -> Vec<Bytes> {
+        match self {
+            Self::Muts { muts } => muts.iter().skip(1).map(|m| m.key.clone()).collect(),
+            Self::Chunks { .. } => panic!("async commit for file based is not supported"),
         }
     }
 
