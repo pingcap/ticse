@@ -48,6 +48,25 @@ pub fn name_to_cf(cf: &str) -> ColumnFamilyType {
     }
 }
 
+pub fn cf_to_name(cf: ColumnFamilyType) -> &'static str {
+    match cf {
+        ColumnFamilyType::Default => CF_DEFAULT,
+        ColumnFamilyType::Lock => CF_LOCK,
+        ColumnFamilyType::Write => CF_WRITE,
+    }
+}
+
+// impl From<usize> for ColumnFamilyType {
+//     fn from(i: usize) -> Self {
+//         match i {
+//             0 => ColumnFamilyType::Lock,
+//             1 => ColumnFamilyType::Write,
+//             2 => ColumnFamilyType::Default,
+//             _ => unreachable!(),
+//         }
+//     }
+// }
+
 #[derive(Default)]
 pub struct WriteCmds {
     keys: Vec<BaseBuffView>,
@@ -91,24 +110,6 @@ impl WriteCmds {
             cmd_types: self.cmd_type.as_ptr(),
             cmd_cf: self.cf.as_ptr(),
             len: self.cmd_type.len() as u64,
-        }
-    }
-}
-
-pub struct WriteCmd {
-    pub key: Vec<u8>,
-    pub val: Vec<u8>,
-    pub cmd_type: WriteCmdType,
-    pub cf: ColumnFamilyType,
-}
-
-impl WriteCmd {
-    pub fn new(key: Vec<u8>, val: Vec<u8>, cmd_type: WriteCmdType, cf: ColumnFamilyType) -> Self {
-        Self {
-            key,
-            val,
-            cmd_type,
-            cf,
         }
     }
 }
@@ -162,6 +163,12 @@ pub extern "C" fn ffi_gc_rust_ptr(data: RawVoidPtr, type_: interfaces_ffi::RawRu
         },
         RawRustPtrType::TimerTask => unsafe {
             drop(Box::from_raw(data as *mut utils::TimerTask));
+        }, 
+        RawRustPtrType::String => unsafe {
+            drop(Box::from_raw(data as *mut RustStrWithViewInner));
+        },
+        RawRustPtrType::VecOfString => unsafe {
+            drop(Box::from_raw(data as *mut RustStrWithViewVecInner));
         },
         RawRustPtrType::String => unsafe {
             drop(Box::from_raw(data as *mut RustStrWithViewInner));
@@ -186,6 +193,49 @@ impl RawRustPtr {
     pub fn is_null(&self) -> bool {
         self.ptr.is_null()
     }
+}
+
+#[derive(Default)]
+pub struct TestGcObjectMonitor {
+    rust: std::sync::Mutex<collections::HashMap<interfaces_ffi::RawRustPtrType, isize>>,
+}
+
+impl TestGcObjectMonitor {
+    pub fn add_rust(&self, t: &interfaces_ffi::RawRustPtrType, x: isize) {
+        use std::collections::hash_map::Entry;
+        let data = &mut *self.rust.lock().unwrap();
+        match data.entry(*t) {
+            Entry::Occupied(mut v) => {
+                *v.get_mut() += x;
+            }
+            Entry::Vacant(v) => {
+                v.insert(x);
+            }
+        }
+    }
+    pub fn valid_clean_rust(&self) -> bool {
+        let data = &*self.rust.lock().unwrap();
+        for (k, v) in data {
+            if *v != 0 {
+                tikv_util::error!(
+                    "TestGcObjectMonitor::valid_clean failed at type {} refcount {}",
+                    k,
+                    v
+                );
+                return false;
+            }
+        }
+        true
+    }
+    pub fn is_empty_rust(&self) -> bool {
+        let data = &*self.rust.lock().unwrap();
+        data.is_empty()
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+lazy_static::lazy_static! {
+    pub static ref TEST_GC_OBJ_MONITOR: TestGcObjectMonitor = TestGcObjectMonitor::default();
 }
 
 impl Default for RustStrWithViewVec {
