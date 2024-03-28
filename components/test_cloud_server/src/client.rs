@@ -1704,7 +1704,7 @@ impl ClusterTxnClient {
         // previous one.
         let mut option = TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn);
         if self.async_commit && muts.len() < 64 {
-            option = option.use_async_commit().try_one_pc();
+            option = option.use_async_commit();
         }
         let mut txn = self.begin_with_options(option).await?;
         let mut started_commit = false;
