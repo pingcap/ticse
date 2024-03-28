@@ -513,7 +513,7 @@ impl Applier {
             let start_ts = txn_file_ref.start_ts;
             let lock_txn_file_opt = snap.get_lock_txn_file(start_ts);
             if lock_txn_file_opt.is_none() {
-                error!("{} txn file not found, maybe duplicated", self.tag());
+                error!("{} lock txn file not found, maybe duplicated", self.tag());
                 // TODO: verify it is duplicated
                 return;
             }

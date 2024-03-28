@@ -162,6 +162,7 @@ impl ServerCluster {
 
         std::fs::create_dir_all(&config.storage.data_dir).unwrap();
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
+        config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         let dfs = self.dfs.get_or_insert_with(|| Self::prepare_dfs(&config));
         let mut server = TikvServer::setup(
             config,

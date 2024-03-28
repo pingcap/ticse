@@ -284,7 +284,7 @@ fn test_txn_file_basic_impl(
                 &gen_key,
                 i_to_val_opt("value0_", 3),
                 MutateOptions {
-                    commit_action: CommitAction::SyncCommit,
+                    commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
                     write_method,
                     ..Default::default()
                 },
