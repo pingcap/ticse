@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{iter::Iterator as StdIterator, sync::Arc};
+use std::{convert::TryInto, iter::Iterator as StdIterator, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
@@ -99,9 +99,38 @@ impl ColumnarTableBuilder {
                 handle,
                 value.version,
                 value.get_value(),
+                true,
             );
             if !schema_ok {
+                let old_col_ids = self
+                    .schema_loader
+                    .get_schema(self.keyspace_id, table_id)
+                    .map(|s| s.columns.iter().map(|c| c.0).collect::<Vec<_>>())
+                    .unwrap_or_default();
                 self.refresh_schema(table_id);
+                assert!(self.row_decoder.decode_row(
+                    &mut self.current_builder,
+                    handle,
+                    value.version,
+                    value.get_value(),
+                    false,
+                ));
+                let new_col_ids = self
+                    .schema_loader
+                    .get_schema(self.keyspace_id, table_id)
+                    .map(|s| s.columns.iter().map(|c| c.0).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let added_col_ids = new_col_ids
+                    .into_iter()
+                    .filter(|c| !old_col_ids.contains(c))
+                    .collect::<Vec<_>>();
+                for col in added_col_ids {
+                    for col_builder in &mut self.current_builder.columns {
+                        if col_builder.column_id == col {
+                            col_builder.set_start_offset(self.table_first_handle.unwrap() as usize);
+                        }
+                    }
+                }
                 let table_first_key = self
                     .row_decoder
                     .encode_row_key(table_id, self.table_first_handle.unwrap());
@@ -194,7 +223,7 @@ impl ColumnarTableBuilder {
             .encode_row_key(biggest_table, biggest_handle);
         add_property(&mut property_buf, PROP_KEY_BIGGEST.as_bytes(), &biggest_key);
         self.biggest_key = biggest_key;
-        let mut size = 12; // magic_numer + index_length + property_length;
+        let mut size = 12; // magic_number + index_length + property_length;
         size += property_buf.len();
         for builder in &mut self.builders {
             size += 4; // table_index_length
@@ -228,7 +257,7 @@ pub struct TableDataBuilder {
 impl TableDataBuilder {
     fn new(schema: Schema) -> Self {
         let mut columns = vec![];
-        for &(col_id, col_type) in &schema.columns {
+        for &(col_id, col_type, _) in &schema.columns {
             columns.push(ColumnDataBuilder::new(col_id, col_type));
         }
         Self {
@@ -273,6 +302,7 @@ pub struct ColumnDataBuilder {
     column_id: i32,
     column_type: u8,
     pack: ColumnPack,
+    start_offset: usize, // This column is added by ddl at handle offset.
     total_count: usize,
     compression_type: u8,
     compression_buf: Vec<u8>,
@@ -285,11 +315,16 @@ impl ColumnDataBuilder {
             column_id,
             column_type,
             pack: ColumnPack::new(column_type),
+            start_offset: 0,
             total_count: 0,
             compression_type: 0,
             compression_buf: vec![],
             compressed_packs: vec![],
         }
+    }
+
+    pub fn set_start_offset(&mut self, offset: usize) {
+        self.start_offset = offset;
     }
 
     pub fn append_bytes(&mut self, val: &[u8]) {
@@ -305,6 +340,28 @@ impl ColumnDataBuilder {
     pub fn append_null(&mut self) {
         self.maybe_switch_pack();
         self.pack.append_null();
+    }
+
+    pub fn append_default(&mut self, default_value: Option<&[u8]>) {
+        self.maybe_switch_pack();
+        if self.column_type == COLUMN_TYPE_BYTES {
+            if let Some(v) = default_value {
+                self.append_bytes(v);
+            } else {
+                self.append_null()
+            }
+        } else {
+            // TODO: data type convert
+            if let Some(v) = default_value {
+                let value_int = match v.try_into() {
+                    Ok(v) => i64::from_le_bytes(v),
+                    Err(_) => 0,
+                };
+                self.append_int(value_int);
+            } else {
+                self.append_int(0);
+            }
+        }
     }
 
     fn maybe_switch_pack(&mut self) {
@@ -340,6 +397,7 @@ impl ColumnDataBuilder {
         let mut idx_buf = vec![];
         idx_buf.put_i32_le(self.column_id);
         idx_buf.push(self.column_type);
+        idx_buf.put_u32_le(self.start_offset as u32); // start row offset idx.
         idx_buf.put_u32_le(self.total_count as u32); // number of rows.
         idx_buf.put_u32_le(data_buf.len() as u32);
         for pack in &self.compressed_packs {
@@ -350,7 +408,7 @@ impl ColumnDataBuilder {
     }
 
     pub fn finish(&mut self) -> usize {
-        let mut idx_size = 4 + 1 + 4 + 4; // col_id + col_type + total_count + col_offset
+        let mut idx_size = 4 + 1 + 4 + 4 + 4; // col_id + col_type + total_count + col_offset + col_start_offset
         let mut data_size = 0;
         self.finish_pack();
         for pack in &self.compressed_packs {

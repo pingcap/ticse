@@ -1,6 +1,7 @@
 use std::{
     cmp::{min, Ordering},
     collections::HashMap,
+    convert::TryInto,
     iter::Iterator as StdIterator,
     ops::Deref,
     sync::Arc,
@@ -35,7 +36,7 @@ pub const VERSION_COL_ID: i32 = -1024;
 #[derive(Default, Clone, Debug)]
 pub struct Schema {
     pub table_id: i64,
-    pub columns: Vec<(i32, ColumnType)>,
+    pub columns: Vec<(i32, ColumnType, Option<Vec<u8>> /* default value */)>,
 }
 
 #[derive(Clone)]
@@ -72,13 +73,17 @@ impl ColumnarFile {
                 } else {
                     &tbl_idx.schema
                 };
-                let mut col_ids: Vec<i32> = read_schema.columns.iter().map(|(id, _)| *id).collect();
+                let mut cols = read_schema.columns.clone();
                 // replace the extra handle id with the actual handle id if the table pk is
                 // handle.
-                col_ids[0] = tbl_idx.schema.columns[0].0;
+                cols[0] = tbl_idx.schema.columns[0].clone();
                 let mut pack = Pack::default();
-                pack.columns = Vec::with_capacity(col_ids.len());
-                for column_id in &col_ids {
+                pack.columns = Vec::with_capacity(cols.len());
+                for (column_id, ..) in &cols {
+                    if !tbl_idx.column_indexes.contains_key(column_id) {
+                        pack.columns.push(ColumnPack::default());
+                        continue;
+                    }
                     let column_idx = &tbl_idx.column_indexes[column_id];
                     let column_pack =
                         ColumnPack::new_with_capacity(column_idx.col_type, PACK_ENTRIES);
@@ -87,7 +92,7 @@ impl ColumnarFile {
                 return ColumnarFileReader {
                     columnar_file: self.clone(),
                     tbl_idx_off,
-                    read_col_ids: col_ids,
+                    read_cols: cols,
                     pack_idx: 0,
                     pack,
                     pack_valid: false,
@@ -157,6 +162,7 @@ impl ColumnarFileCore {
                 let mut col_idx = ColumnIndex::default();
                 col_idx.col_id = column_idx_data_buf.get_i32_le();
                 col_idx.col_type = column_idx_data_buf.get_u8();
+                col_idx.col_start_offset = column_idx_data_buf.get_u32_le();
                 col_idx.col_row_count = column_idx_data_buf.get_u32_le();
                 col_idx.col_offset = column_idx_data_buf.get_u32_le();
                 col_idx.end_offsets = Vec::with_capacity(column_idx_data_buf.len() / 4);
@@ -166,7 +172,7 @@ impl ColumnarFileCore {
                 tbl_idx
                     .schema
                     .columns
-                    .push((col_idx.col_id, col_idx.col_type));
+                    .push((col_idx.col_id, col_idx.col_type, None));
                 tbl_idx.column_indexes.insert(col_idx.col_id, col_idx);
             }
             tables.push(tbl_idx);
@@ -190,6 +196,15 @@ impl ColumnarFileCore {
     pub fn id(&self) -> u64 {
         self.file.id()
     }
+
+    pub fn has_column(&self, table_id: i64, column_id: i32) -> bool {
+        for table in &self.tables {
+            if table.schema.table_id == table_id {
+                return table.column_indexes.contains_key(&column_id);
+            }
+        }
+        false
+    }
 }
 
 #[derive(Default, Debug)]
@@ -204,6 +219,7 @@ pub struct TableIndex {
 pub struct ColumnIndex {
     pub(crate) col_id: i32,
     pub(crate) col_type: ColumnType,
+    pub(crate) col_start_offset: u32, // The start row_idx offset of the column.
     pub(crate) col_row_count: u32,
     pub(crate) col_offset: u32,
     pub(crate) end_offsets: Vec<u32>,
@@ -212,7 +228,7 @@ pub struct ColumnIndex {
 pub struct ColumnarFileReader {
     pub(crate) columnar_file: ColumnarFile,
     pub(crate) tbl_idx_off: usize,
-    pub(crate) read_col_ids: Vec<i32>,
+    pub(crate) read_cols: Vec<(i32, u8, Option<Vec<u8>>)>,
     pub(crate) pack_idx: usize,
     pub(crate) pack: Pack,
     pub(crate) pack_valid: bool,
@@ -258,25 +274,67 @@ impl ColumnarReader for ColumnarFileReader {
     }
 
     fn get_bytes(&self, col_off: usize) -> &[u8] {
+        let (col_id, ..) = self.read_cols[col_off];
+        if !self.columnar_file.tables[self.tbl_idx_off]
+            .column_indexes
+            .contains_key(&col_id)
+        {
+            // TODO: default value maybe None.
+            return self.read_cols[col_off].2.as_ref().unwrap().as_slice();
+        }
         let column = &self.pack.columns[col_off];
-        column.get_bytes(self.row_idx)
+        let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
+        let col_start_offset = column_idx.col_start_offset as usize;
+        if self.row_idx < col_start_offset {
+            return self.read_cols[col_off].2.as_ref().unwrap().as_slice();
+        }
+        column.get_bytes(self.row_idx - col_start_offset)
     }
 
     fn get_int(&self, col_off: usize) -> i64 {
         let column = &self.pack.columns[col_off];
-        column.get_int(self.row_idx)
+        let (col_id, ..) = self.read_cols[col_off];
+        if !self.columnar_file.tables[self.tbl_idx_off]
+            .column_indexes
+            .contains_key(&col_id)
+        {
+            return if let Some(v) = self.read_cols[col_off].2.as_ref() {
+                match v.as_slice().try_into() {
+                    Ok(v) => i64::from_le_bytes(v),
+                    Err(_) => 0,
+                }
+            } else {
+                0
+            };
+        }
+        let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
+        let col_start_offset = column_idx.col_start_offset as usize;
+        column.get_int(self.row_idx - col_start_offset)
     }
 
     fn is_null(&self, col_off: usize) -> bool {
         let column = &self.pack.columns[col_off];
-        column.is_null(self.row_idx)
+        let (col_id, ..) = self.read_cols[col_off];
+        if !self.columnar_file.tables[self.tbl_idx_off]
+            .column_indexes
+            .contains_key(&col_id)
+        {
+            return true;
+        }
+        let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
+        let col_start_offset = column_idx.col_start_offset as usize;
+        column.is_null(self.row_idx - col_start_offset)
     }
 }
 
 impl ColumnarFileReader {
     fn load_pack(&mut self) {
         let table_idx = &self.columnar_file.tables[self.tbl_idx_off];
-        for (col_off, column_id) in self.read_col_ids.iter().enumerate() {
+        for (col_off, (column_id, ..)) in self.read_cols.iter().enumerate() {
+            // Skip load column if it's not in the table.
+            if !table_idx.column_indexes.contains_key(column_id) {
+                continue;
+            }
             let column_idx = &table_idx.column_indexes[column_id];
             let pack_begin_offset = if self.pack_idx == 0 {
                 column_idx.col_offset

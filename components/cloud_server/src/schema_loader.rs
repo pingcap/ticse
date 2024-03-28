@@ -250,15 +250,15 @@ impl SchemaLoader {
         if tbl_info.pk_is_handle {
             for col in tbl_info.cols.as_ref().unwrap() {
                 if col.field_type.flag & PRI_KEY_FLAG > 0 {
-                    columns.push((col.id as i32, COLUMN_TYPE_I64));
+                    columns.push((col.id as i32, COLUMN_TYPE_I64, None));
                     pk_handle_col_id = col.id;
                     break;
                 }
             }
         } else {
-            columns.push((EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64));
+            columns.push((EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None));
         }
-        columns.push((VERSION_COL_ID, COLUMN_TYPE_I64));
+        columns.push((VERSION_COL_ID, COLUMN_TYPE_I64, None));
         for col in tbl_info.cols.as_ref().unwrap() {
             if col.id == pk_handle_col_id {
                 continue;
@@ -280,7 +280,11 @@ impl SchemaLoader {
                 FieldTypeTp::NewDecimal => COLUMN_TYPE_DECIMAL,
                 _ => COLUMN_TYPE_BYTES,
             };
-            columns.push((col.id as i32, col_tp))
+            columns.push((
+                col.id as i32,
+                col_tp,
+                col.origin_default.as_ref().map(|v| v.as_bytes().to_vec()),
+            ));
         }
         Some(EngineSchema {
             table_id: tbl_info.id,

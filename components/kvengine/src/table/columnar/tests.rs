@@ -76,10 +76,10 @@ mod tests {
         fn load_schema(&self, _keyspace_id: u32, table_id: i64, _refresh: bool) -> Option<Schema> {
             let mut schema = Schema::default();
             schema.table_id = table_id;
-            schema.columns.push((-1, COLUMN_TYPE_I64));
-            schema.columns.push((-1024, COLUMN_TYPE_I64));
-            schema.columns.push((1, COLUMN_TYPE_I64));
-            schema.columns.push((2, COLUMN_TYPE_BYTES));
+            schema.columns.push((-1, COLUMN_TYPE_I64, None));
+            schema.columns.push((-1024, COLUMN_TYPE_I64, None));
+            schema.columns.push((1, COLUMN_TYPE_I64, None));
+            schema.columns.push((2, COLUMN_TYPE_BYTES, None));
             Some(schema)
         }
 

@@ -41,7 +41,7 @@ impl ColumnarScanner {
     pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
         let mut vec_vals = Vec::with_capacity(self.output_offsets.len());
         for &offset in &self.output_offsets {
-            let &(col_id, col_tp) = &self.schema.columns[offset];
+            let &(_, col_tp, _) = &self.schema.columns[offset];
             let vec_val = if col_tp == COLUMN_TYPE_I64 {
                 VectorValue::with_capacity(scan_rows, EvalType::Int)
             } else {
@@ -59,7 +59,7 @@ impl ColumnarScanner {
                 continue;
             }
             for (i, &offset) in self.output_offsets.iter().enumerate() {
-                let &(_, col_tp) = &self.schema.columns[offset];
+                let &(_, col_tp, _) = &self.schema.columns[offset];
                 if col_tp == COLUMN_TYPE_I64 {
                     vec_vals[i].push_int(Some(self.iter.get_int(offset)));
                 } else {
@@ -97,8 +97,10 @@ pub fn build_columnar_scanner(
     let table_id = table::decode_table_id(&key_range.start[KEYSPACE_PREFIX_LEN..]).unwrap();
     let mut schema = Schema::default();
     schema.table_id = table_id;
-    schema.columns.push((EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64));
-    schema.columns.push((VERSION_COL_ID, COLUMN_TYPE_I64));
+    schema
+        .columns
+        .push((EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None));
+    schema.columns.push((VERSION_COL_ID, COLUMN_TYPE_I64, None));
     let mut output_offsets = vec![];
     for col in column_info {
         if col.get_column_id() == EXTRA_HANDLE_COL_ID as i64 || col.get_pk_handle() {
@@ -110,7 +112,11 @@ pub fn build_columnar_scanner(
                 COLUMN_TYPE_I64
             };
             output_offsets.push(schema.columns.len());
-            schema.columns.push((col.get_column_id() as i32, col_type));
+            schema.columns.push((
+                col.get_column_id() as i32,
+                col_type,
+                Some(col.get_default_val().to_vec()),
+            ));
         }
     }
     let union_iter =

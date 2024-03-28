@@ -1039,6 +1039,11 @@ impl SnapAccessCore {
             InnerKey::from_outer_key(outer_lower_bound_include, self.data.inner_key_off);
         let inner_upper_bound =
             InnerKey::from_outer_end_key(outer_upper_bound_exclude, self.data.inner_key_off);
+        // Need to check if there is missing column to read in tbl_idx.schema.
+        // In this case, we should try to update schema first.
+        if self.access_missing_columns(inner_lower_bound, inner_upper_bound, schema) {
+            return None;
+        }
         let mut columnar_files = vec![];
         for (_, file) in self.data.columnar_files.iter() {
             if file.biggest() < inner_lower_bound || file.smallest() >= inner_upper_bound {
@@ -1071,6 +1076,36 @@ impl SnapAccessCore {
             .map(|(_, upper)| upper);
         let union_iterator = UnionIterator::new(mem_readers, columnar_files, schema, lower, upper);
         Some(union_iterator)
+    }
+
+    fn access_missing_columns(
+        &self,
+        inner_lower_bound: InnerKey<'_>,
+        inner_upper_bound: InnerKey<'_>,
+        schema: &Schema,
+    ) -> bool {
+        for column in schema.columns.iter() {
+            if !self
+                .data
+                .columnar_files
+                .iter()
+                .filter(|(_, file)| {
+                    file.smallest() < inner_upper_bound && file.biggest() >= inner_lower_bound
+                })
+                .any(|(_, file)| file.has_column(schema.table_id, column.0))
+            {
+                continue;
+            }
+            warn!(
+                "missing column in shard {:?}, schema {:?}, missing columns id {}",
+                self.get_tag(),
+                schema,
+                column.0,
+            );
+            return true;
+        }
+
+        false
     }
 }
 

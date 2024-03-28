@@ -1,4 +1,5 @@
 use bytes::Buf;
+use codec::prelude::*;
 use tidb_query_datatype::codec::row::v2::{decode_v2_u64, RowSlice};
 
 use crate::table::columnar::{
@@ -37,12 +38,20 @@ impl RowDecoder {
         handle: i64,
         version: u64,
         value: &[u8],
+        first_try: bool,
     ) -> bool {
         builder.columns[0].append_int(handle);
         builder.columns[1].append_int(version as i64);
+        let mut origin_value = value;
         let row_slice = RowSlice::from_bytes(value).unwrap();
+        // Skip the first u16 values.
+        codec::buffer::BufferReader::advance(&mut origin_value, 2);
+        let non_null_cnt = origin_value.read_u16_le().unwrap() as usize;
+        let null_cnt = origin_value.read_u16_le().unwrap() as usize;
         let values = row_slice.values();
-        for (offset, &(col_id, col_tp)) in builder.schema.columns.iter().enumerate() {
+        for (offset, (col_id, col_tp, default_value)) in
+            builder.schema.columns.iter().cloned().enumerate()
+        {
             if offset <= 1 {
                 continue;
             }
@@ -60,10 +69,35 @@ impl RowDecoder {
                 }
             } else {
                 warn!("missing column {} in row", col_id);
-                // TODO: handle missing column.
+                // Missing column. The column exists in schema but not in row value.
+                // 1. The schema is stale and the column data is propagated with extra column
+                // which should be dropped. -> Update schema and retry.
+                // 2. The schema is updated but the row value is propagated by raft log before
+                // adding the new column. -> Fill the column with default value and retry.
+                // If this is the first try, we return false. Otherwise, we fill this column
+                // with default value.
+                if first_try {
+                    return false;
+                }
+                //
+                builder.columns[offset]
+                    .append_default(default_value.as_ref().map(|v| v.as_slice()));
+                return true;
             }
         }
-        // TODO: handle meet new column.
+        // Unknown column. The column exists in row value but not in schema.
+        // 1. The schema is stale and the column data is propagated with new column. ->
+        // Update schema and retry.
+        // 2. The schema is updated but the row value is propagated with additional
+        // column. -> Ignore the column.
+        if non_null_cnt + null_cnt > builder.schema.columns.len() - 2 {
+            warn!("unknown column in row");
+            if first_try {
+                return false;
+            }
+            return true;
+        }
+
         true
     }
 
@@ -79,7 +113,7 @@ impl RowDecoder {
         row_buf.append_int(version as i64);
         let row_slice = RowSlice::from_bytes(value).unwrap();
         let values = row_slice.values();
-        for (offset, &(col_id, col_tp)) in schema.columns.iter().enumerate() {
+        for (offset, &(col_id, col_tp, _)) in schema.columns.iter().enumerate() {
             if offset <= 1 {
                 continue;
             }
