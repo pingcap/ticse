@@ -457,6 +457,7 @@ impl ServerCluster {
             regions: Default::default(),
             ref_store: self.ref_store.clone(),
             max_ts: Default::default(),
+            async_commit: false,
             lock_resolver,
             api_version,
         }
@@ -557,13 +558,7 @@ impl ServerCluster {
         )
         .await
         .unwrap();
-        let async_commit = rand::random::<bool>();
-        ClusterTxnClient::new(
-            client,
-            self.get_pure_pd_client(),
-            self.new_client(),
-            async_commit,
-        )
+        ClusterTxnClient::new(client, self.get_pure_pd_client(), self.new_client())
     }
 
     pub fn set_gc_safe_point(&self, ts: u64) {
