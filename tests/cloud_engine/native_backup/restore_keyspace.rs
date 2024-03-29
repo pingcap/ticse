@@ -72,14 +72,22 @@ fn test_restore_keyspace() {
         .unwrap_or(DEFAULT_TARGET_REGIONS);
 
     test_restore_keyspace_opt(loop_count, target_regions, true, true, false);
+}
+
+#[test]
+fn test_restore_keyspace_regression() {
     // Regression test for `inner_key_off` disabled.
-    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, target_regions, false, false, false);
+    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, DEFAULT_TARGET_REGIONS, false, false, false);
     // Regression test for `lightweight` disabled.
-    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, target_regions, true, false, false);
+    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, DEFAULT_TARGET_REGIONS, true, false, false);
+}
+
+#[test]
+fn test_restore_keyspace_with_archive() {
     // Test archiving without `inner_key_off`and lightweight backup.
-    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, target_regions, false, false, true);
+    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, DEFAULT_TARGET_REGIONS, false, false, true);
     // Test archiving with `inner_key_off` and lightweight backup.
-    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, target_regions, true, true, true);
+    test_restore_keyspace_opt(DEFAULT_LOOP_COUNT, DEFAULT_TARGET_REGIONS, true, true, true);
 }
 
 fn test_restore_keyspace_opt(
