@@ -284,7 +284,6 @@ fn test_txn_file_basic_impl(
                 MutateOptions {
                     commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
                     write_method,
-                    ..Default::default()
                 },
             )
             .unwrap();
@@ -301,7 +300,6 @@ fn test_txn_file_basic_impl(
                 MutateOptions {
                     commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
                     write_method,
-                    ..Default::default()
                 },
             )
             .unwrap();
@@ -323,7 +321,6 @@ fn test_txn_file_basic_impl(
                 MutateOptions {
                     commit_action: CommitAction::NoCommit,
                     write_method,
-                    ..Default::default()
                 },
             )
             .unwrap();

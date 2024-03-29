@@ -69,10 +69,6 @@ pub enum Error {
     Grpc(#[from] grpcio::Error),
     #[error("TiKV Client error {0}")]
     TikvClient(#[from] tikv_client::Error),
-    #[error("Region error {0:?}")]
-    RegionError(errorpb::Error),
-    #[error("Key error {0:?}")]
-    KeyError(kvrpcpb::KeyError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -211,7 +207,6 @@ pub enum CommitAction {
 pub struct MutateOptions {
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
-    pub ref_store: Option<Arc<Mutex<RefStore>>>,
 }
 
 impl Default for MutateOptions {
@@ -219,7 +214,6 @@ impl Default for MutateOptions {
         Self {
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
-            ref_store: None,
         }
     }
 }
@@ -267,9 +261,8 @@ impl ClusterClient {
             TxnMutations::from_normal(mutations.to_vec()),
             start_ts,
             commit_ts,
-        )
-        .expect("kv_commit");
-        self.del_kv_in_ref_store(mutations.to_vec(), None);
+        );
+        self.del_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
     }
 
@@ -310,7 +303,7 @@ impl ClusterClient {
             secondaries.as_ref(),
             txn_muts.clone(),
             start_ts,
-        )?;
+        );
         let commit_ts = self.get_ts();
 
         match options.commit_action {
@@ -318,22 +311,17 @@ impl ClusterClient {
                 return Ok(());
             }
             commit_action => {
-                self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action)?;
+                self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action);
             }
         }
 
-        self.del_kv_in_ref_store(mutations, options.ref_store);
+        self.del_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
         Ok(())
     }
 
-    fn del_kv_in_ref_store(
-        &mut self,
-        mutations: Vec<Mutation>,
-        ref_store: Option<Arc<Mutex<RefStore>>>,
-    ) {
-        let ref_store = ref_store.as_ref().unwrap_or(&self.ref_store);
-        let mut ref_store = ref_store.lock().unwrap();
+    fn del_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
+        let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
             ref_store.del_kv(m.take_key());
         }
@@ -344,15 +332,14 @@ impl ClusterClient {
         let commit_ts = self.get_ts();
         let first = mutations.first().unwrap().clone();
         let txn_muts = TxnMutations::from_normal(mutations.to_vec());
-        self.kv_commit(txn_muts, start_ts, commit_ts)
-            .expect("kv_commit");
+        self.kv_commit(txn_muts, start_ts, commit_ts);
         self.verify_key_value(
             first.get_key(),
             Some(first.get_value()),
             put_time,
             &RequestOptions::default(),
         )?;
-        self.put_kv_in_ref_store(mutations.to_vec(), None);
+        self.put_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
         Ok(commit_ts)
     }
@@ -401,7 +388,7 @@ impl ClusterClient {
             secondaries.as_ref(),
             txn_muts.clone(),
             start_ts,
-        )?;
+        );
         let commit_ts = self.get_ts();
 
         match options.commit_action {
@@ -409,7 +396,7 @@ impl ClusterClient {
                 return Ok(());
             }
             commit_action => {
-                self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action)?;
+                self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action);
             }
         }
 
@@ -419,18 +406,13 @@ impl ClusterClient {
             put_time,
             &RequestOptions::default(),
         )?;
-        self.put_kv_in_ref_store(mutations, options.ref_store);
+        self.put_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
         Ok(())
     }
 
-    pub fn put_kv_in_ref_store(
-        &mut self,
-        mutations: Vec<Mutation>,
-        ref_store: Option<Arc<Mutex<RefStore>>>,
-    ) {
-        let ref_store = ref_store.as_ref().unwrap_or(&self.ref_store);
-        let mut ref_store = ref_store.lock().unwrap();
+    fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
+        let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
             ref_store.put_kv(m.take_key(), m.take_value());
         }
@@ -454,10 +436,10 @@ impl ClusterClient {
             secondaries.as_ref(),
             txn_muts.clone(),
             start_ts,
-        )?;
+        );
 
         let commit_ts = self.get_ts();
-        self.kv_commit(txn_muts, start_ts, commit_ts)?;
+        self.kv_commit(txn_muts, start_ts, commit_ts);
         self.set_max_ts(commit_ts.into_inner());
         Ok(())
     }
@@ -468,14 +450,13 @@ impl ClusterClient {
         secondaries: Option<&Vec<Bytes>>,
         muts: TxnMutations,
         ts: TimeStamp,
-    ) -> Result<()> {
+    ) {
         // Don't use muts.primary() for pk & muts.secondaries() for secondary keys, as
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, ts)?;
+            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, ts);
         }
-        Ok(())
     }
 
     pub fn kv_prewrite_single_region(
@@ -485,9 +466,9 @@ impl ClusterClient {
         secondary_keys: Option<&Vec<Bytes>>,
         muts: TxnMutations,
         ts: TimeStamp,
-    ) -> Result<()> {
+    ) {
         let region_id = id_ver.id();
-        let mut errors: Vec<(ShardTag, Error)> = vec![];
+        let mut store_id_errors = vec![];
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
         while start_time.saturating_elapsed() < timeout {
@@ -495,7 +476,8 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_prewrite(pk, secondary_keys, muts, ts);
+                self.kv_prewrite(pk, secondary_keys, muts, ts);
+                return;
             }
             let ctx = ctx.unwrap();
             let tag = Self::tag_from_ctx(&ctx);
@@ -511,33 +493,35 @@ impl ClusterClient {
             prewrite_req.use_async_commit = self.async_commit;
             if let Some(secondary_keys) = secondary_keys {
                 if muts.primary() == pk {
-                    let secondaries = secondary_keys
-                        .iter()
-                        .map(|k| k.to_vec())
-                        .collect::<Vec<_>>();
-                    prewrite_req.set_secondaries(secondaries.into());
+                    prewrite_req.set_secondaries(
+                        secondary_keys
+                            .iter()
+                            .map(|k| k.to_vec())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
                 }
             }
             debug!("{} prewrite {:?}", tag, prewrite_req);
             let result = kv_client.kv_prewrite(&prewrite_req);
-            if let Err(err) = result {
-                errors.push((tag, err.into()));
+            if result.is_err() {
+                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
                 sleep(Duration::from_millis(100));
                 self.update_cache_by_id(region_id, None);
                 continue;
             }
             let mut resp = result.unwrap();
             if resp.has_region_error() {
-                let region_err = resp.take_region_error();
-                if self.handle_retryable_error(region_id, &region_err) {
-                    errors.push((tag, Error::RegionError(region_err)));
+                let region_err = resp.get_region_error();
+                if self.handle_retryable_error(region_id, region_err) {
+                    store_id_errors.push((store_id, format!("{:?}", region_err)));
                     continue;
                 }
-                if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_prewrite(pk, secondary_keys, muts, ts);
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    self.kv_prewrite(pk, secondary_keys, muts, ts);
+                    return;
                 }
-                error!("{} unexpected error {:?}", tag, region_err);
-                return Err(Error::RegionError(region_err));
+                panic!("unexpected error {:?}", region_err);
             }
             let key_errors = resp.take_errors();
             if !key_errors.is_empty() {
@@ -547,32 +531,23 @@ impl ClusterClient {
                     prewrite_req.start_version,
                     false,
                     key_errors.into_vec(),
-                )?;
+                )
+                .expect("handle_key_errors");
                 continue;
             }
-            return Ok(());
+            return;
         }
-        error!("{} prewrite failed {:?}", region_id, errors);
-        Err(errors.pop().unwrap().1)
+        panic!("{} prewrite failed {:?}", region_id, store_id_errors,);
     }
 
-    // Return the actual commit_ts, which would be larger than commit_ts in request.
-    pub fn kv_commit(
-        &mut self,
-        muts: TxnMutations,
-        start_ts: TimeStamp,
-        mut commit_ts: TimeStamp,
-    ) -> Result<TimeStamp> {
+    pub fn kv_commit(&mut self, muts: TxnMutations, start_ts: TimeStamp, commit_ts: TimeStamp) {
         // fail_point!("kv_commmit");
         // println!("{:?}", fail::list());
 
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            commit_ts = self
-                .kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts)?
-                .max(commit_ts);
+            self.kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts);
         }
-        Ok(commit_ts)
     }
 
     /// Primary key is the first item of `keys`.
@@ -580,19 +555,18 @@ impl ClusterClient {
         &mut self,
         muts: TxnMutations,
         start_ts: TimeStamp,
-        mut commit_ts: TimeStamp,
+        commit_ts: TimeStamp,
         commit_action: CommitAction,
-    ) -> Result<Option<TimeStamp>> {
+    ) {
         match commit_action {
-            CommitAction::SyncCommit => Ok(Some(self.kv_commit(muts, start_ts, commit_ts)?)),
+            CommitAction::SyncCommit => self.kv_commit(muts, start_ts, commit_ts),
             CommitAction::AsyncCommitSecondaryKeys(delay) => {
                 let mut primary_groups = muts
                     .group_by_regions(self, PrimaryFilter::PrimaryOnly)
                     .unwrap();
                 assert_eq!(primary_groups.len(), 1);
                 let (id_ver, group_muts) = primary_groups.swap_remove(0);
-                commit_ts =
-                    self.kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts)?;
+                self.kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts);
 
                 if delay < Duration::MAX {
                     let mut client = self.clone();
@@ -602,26 +576,18 @@ impl ClusterClient {
                             .group_by_regions(&mut client, PrimaryFilter::Secondaries)
                             .unwrap();
                         for (id_ver, group_muts) in secondary_groups {
-                            if let Err(err) = client
-                                .kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts)
-                            {
-                                warn!("secondaries commit failed: {:?}", err; "start_ts" => ?start_ts);
-                            }
+                            client.kv_commit_single_region(id_ver, group_muts, start_ts, commit_ts);
                         }
                     });
                 }
-                Ok(Some(commit_ts))
             }
-            CommitAction::NoCommit => Ok(None),
+            CommitAction::NoCommit => {}
             CommitAction::AsyncCommit(delay) => {
                 let mut client = self.clone();
                 thread::spawn(move || {
                     thread::sleep(delay);
-                    if let Err(err) = client.kv_commit(muts, start_ts, commit_ts) {
-                        warn!("async commit failed: {:?}", err; "start_ts" => ?start_ts);
-                    }
+                    client.kv_commit(muts, start_ts, commit_ts);
                 });
-                Ok(None)
             }
         }
     }
@@ -631,10 +597,10 @@ impl ClusterClient {
         id_ver: RegionIdVer,
         muts: TxnMutations,
         start_ts: TimeStamp,
-        mut commit_ts: TimeStamp,
-    ) -> Result<TimeStamp> {
+        commit_ts: TimeStamp,
+    ) {
         let region_id = id_ver.id();
-        let mut errors: Vec<(ShardTag, Error)> = vec![];
+        let mut store_id_errors = vec![];
         let start_time = Instant::now();
         let timeout = Duration::from_secs(15);
         while start_time.saturating_elapsed() < timeout {
@@ -642,10 +608,10 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_commit(muts, start_ts, commit_ts);
+                self.kv_commit(muts, start_ts, commit_ts);
+                return;
             }
             let ctx = ctx.unwrap();
-            let tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
             let mut commit_req = CommitRequest::default();
@@ -654,105 +620,32 @@ impl ClusterClient {
             muts.set_commit_req(&mut commit_req);
             commit_req.commit_version = commit_ts.into_inner();
             let result = kv_client.kv_commit(&commit_req);
-            if let Err(err) = result {
-                errors.push((tag, err.into()));
+            if result.is_err() {
+                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
                 sleep(Duration::from_millis(100));
                 self.update_cache_by_id(region_id, None);
                 continue;
             }
-            let mut commit_resp = result.unwrap();
+            let commit_resp = result.unwrap();
             if commit_resp.has_region_error() {
-                let region_err = commit_resp.take_region_error();
-                if self.handle_retryable_error(region_id, &region_err) {
-                    errors.push((tag, Error::RegionError(region_err)));
+                let region_err = commit_resp.get_region_error();
+                if self.handle_retryable_error(region_id, region_err) {
+                    store_id_errors.push((store_id, format!("{:?}", region_err)));
                     continue;
                 }
-                if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_commit(muts, start_ts, commit_ts);
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    self.kv_commit(muts, start_ts, commit_ts);
+                    return;
                 }
-                error!("{} unexpected error {:?}", tag, region_err);
-                return Err(Error::RegionError(region_err));
+                panic!("unexpected error {:?}", region_err);
             }
             if commit_resp.has_error() {
-                let key_err = commit_resp.take_error();
-                if key_err.has_commit_ts_expired() {
-                    errors.push((tag, Error::KeyError(key_err)));
-                    commit_ts = self.get_ts();
-                    info!("{} commit_ts expired, retry {:?}", tag, commit_ts);
-                    continue;
-                }
-                error!("{} commit failed with key error {:?}", tag, key_err);
-                return Err(Error::KeyError(key_err));
+                let key_err = commit_resp.get_error();
+                panic!("{} commit failed with key error {:?}", region_id, key_err);
             }
-            commit_ts = TimeStamp::from(commit_resp.commit_version);
-            return Ok(commit_ts);
+            return;
         }
-        error!("{} commit failed {:?}", region_id, errors);
-        Err(errors.pop().unwrap().1)
-    }
-
-    pub fn kv_rollback(&mut self, muts: TxnMutations, start_ts: TimeStamp) -> Result<()> {
-        let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
-        for (id_ver, group_muts) in groups {
-            self.kv_rollback_single_region(id_ver, group_muts, start_ts)?;
-        }
-        Ok(())
-    }
-
-    pub fn kv_rollback_single_region(
-        &mut self,
-        id_ver: RegionIdVer,
-        muts: TxnMutations,
-        start_ts: TimeStamp,
-    ) -> Result<()> {
-        let region_id = id_ver.id();
-        let mut errors: Vec<(ShardTag, Error)> = vec![];
-        let start_time = Instant::now();
-        let timeout = Duration::from_secs(15);
-        while start_time.saturating_elapsed() < timeout {
-            let ctx = self
-                .new_rpc_ctx(region_id)
-                .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
-            if ctx.is_none() {
-                return self.kv_rollback(muts, start_ts);
-            }
-            let ctx = ctx.unwrap();
-            let tag = Self::tag_from_ctx(&ctx);
-            let store_id = ctx.get_peer().get_store_id();
-            let kv_client = self.get_kv_client(store_id);
-            let mut rollback_req = kvrpcpb::BatchRollbackRequest::default();
-            rollback_req.set_context(ctx);
-            rollback_req.start_version = start_ts.into_inner();
-            muts.set_rollback_req(&mut rollback_req);
-            let result = kv_client.kv_batch_rollback(&rollback_req);
-            if let Err(err) = result {
-                errors.push((tag, err.into()));
-                sleep(Duration::from_millis(100));
-                self.update_cache_by_id(region_id, None);
-                continue;
-            }
-            let mut rollback_resp = result.unwrap();
-            if rollback_resp.has_region_error() {
-                let region_err = rollback_resp.take_region_error();
-                if self.handle_retryable_error(region_id, &region_err) {
-                    errors.push((tag, Error::RegionError(region_err)));
-                    continue;
-                }
-                if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_rollback(muts, start_ts);
-                }
-                error!("{} unexpected error {:?}", tag, region_err);
-                return Err(Error::RegionError(region_err));
-            }
-            if rollback_resp.has_error() {
-                let key_err = rollback_resp.take_error();
-                error!("{} commit failed with key error {:?}", tag, key_err);
-                return Err(Error::KeyError(key_err));
-            }
-            return Ok(());
-        }
-        error!("{} commit failed {:?}", region_id, errors);
-        Err(errors.pop().unwrap().1)
+        panic!("{} commit failed {:?}", region_id, store_id_errors,);
     }
 
     // TODO: eliminate duplicated codes for handling network & region errors.
@@ -870,43 +763,37 @@ impl ClusterClient {
                 continue;
             }
 
-            let mut resp = result.unwrap();
+            let resp = result.unwrap();
             if resp.has_region_error() {
-                let region_err = resp.take_region_error();
+                let region_err = resp.get_region_error();
                 last_err = Some(box_err!(
                     "{} kv_resolve_lock: region_err {:?}",
                     tag,
                     region_err
                 ));
                 warn!("{:?}", last_err);
-                if self.handle_retryable_error(region.id, &region_err) {
+                if self.handle_retryable_error(region.id, region_err) {
                     continue;
                 }
-                if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                error!(
-                    "{} kv_resolve_lock failed, start_version {}, error {:?}",
-                    tag, start_version, region_err
-                );
-                return Err(Error::RegionError(region_err));
+                panic!("{:?}", last_err);
             }
 
             if resp.has_error() {
-                let key_err = resp.take_error();
-                error!(
+                panic!(
                     "{} kv_resolve_lock failed, start_version {}, error {:?}",
-                    tag, start_version, key_err
+                    tag,
+                    start_version,
+                    resp.get_error()
                 );
-                return Err(Error::KeyError(key_err));
             }
 
             clean_regions.insert(region.id_ver());
             return Ok(());
         }
-        let last_err = last_err.unwrap();
-        error!("{} kv_resolve_lock failed {:?}", tag, last_err);
-        Err(last_err)
+        panic!("{} kv_resolve_lock failed {:?}", tag, last_err.unwrap());
     }
 
     pub fn kv_resolve_lock_for_mutations(

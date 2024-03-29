@@ -269,9 +269,7 @@ fn test_cloud_store_reset_range_with_opt(enable_inner_key: bool) {
         .collect();
     let start_ts = block_on(cluster.get_pd_client().get_tso()).unwrap();
     let txn_muts = TxnMutations::from_normal(mutations);
-    client
-        .kv_prewrite(txn_muts.primary(), None, txn_muts, start_ts)
-        .expect("kv_prewrite");
+    client.kv_prewrite(txn_muts.primary(), None, txn_muts, start_ts);
 
     let snap = engine.get_snap_access(region_id).unwrap();
     let (locked, seeked) = (true, true);
