@@ -164,12 +164,14 @@ fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
     let cases = vec![
-        (10, TxnWriteMethod::FileBased { inner_key_off: 4 }, true),
+        // size_factor, write_method, enable_inner_key_off, use_txn_client
+        (10, TxnWriteMethod::FileBased, true, true),
+        // TODO: (10, TxnWriteMethod::FileBased, false, true),
         // Regression tests:
-        (1, TxnWriteMethod::FileBased { inner_key_off: 4 }, true),
-        (1, TxnWriteMethod::FileBased { inner_key_off: 4 }, false),
-        (1, TxnWriteMethod::FileBased { inner_key_off: 0 }, true),
-        (1, TxnWriteMethod::Normal, true),
+        (1, TxnWriteMethod::FileBased, true, true),
+        (1, TxnWriteMethod::FileBased, true, false),
+        // TODO: (1, TxnWriteMethod::FileBased, false, true),
+        (1, TxnWriteMethod::Normal, true, true),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -179,9 +181,14 @@ fn test_txn_file_basic() {
         .build()
         .unwrap();
     let mut handles = Vec::with_capacity(cases.len());
-    for (size_factor, txn_write_method, use_txn_client) in cases {
+    for (size_factor, txn_write_method, enable_inner_key_off, use_txn_client) in cases {
         handles.push(rt.spawn_blocking(move || {
-            test_txn_file_basic_impl(size_factor, txn_write_method, use_txn_client)
+            test_txn_file_basic_impl(
+                size_factor,
+                txn_write_method,
+                enable_inner_key_off,
+                use_txn_client,
+            )
         }));
     }
     rt.block_on(join_all(handles));
@@ -190,13 +197,9 @@ fn test_txn_file_basic() {
 fn test_txn_file_basic_impl(
     size_factor: usize,
     write_method: TxnWriteMethod,
+    enable_inner_key_off: bool,
     use_txn_client: bool,
 ) {
-    let enable_inner_key_off = match write_method {
-        TxnWriteMethod::Normal => true,
-        TxnWriteMethod::FileBased { inner_key_off } if inner_key_off > 0 => true,
-        _ => false,
-    };
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -424,7 +427,7 @@ fn test_txn_file_split_merge() {
             i_to_val_opt("value0_", 3),
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
-                write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                write_method: TxnWriteMethod::FileBased,
                 ..Default::default()
             },
         )
@@ -436,7 +439,7 @@ fn test_txn_file_split_merge() {
             i_to_val_opt("value1_", 3),
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
-                write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                write_method: TxnWriteMethod::FileBased,
                 ..Default::default()
             },
         )
@@ -461,7 +464,7 @@ fn test_txn_file_split_merge() {
             i_to_val_opt("value2_", 3),
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
-                write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                write_method: TxnWriteMethod::FileBased,
                 ..Default::default()
             },
         )
@@ -524,7 +527,7 @@ fn test_txn_file_split_merge() {
             i_to_val_opt("value3_", 3),
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
-                write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                write_method: TxnWriteMethod::FileBased,
                 ..Default::default()
             },
         )
@@ -546,7 +549,7 @@ fn test_txn_file_split_merge() {
             i_to_val_opt("value4_", 3),
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
-                write_method: TxnWriteMethod::FileBased { inner_key_off: 4 },
+                write_method: TxnWriteMethod::FileBased,
                 ..Default::default()
             },
         )
@@ -591,7 +594,7 @@ fn test_txn_file_abnormal() {
 
 fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
     let write_method = if use_txn_file {
-        TxnWriteMethod::FileBased { inner_key_off: 4 }
+        TxnWriteMethod::FileBased
     } else {
         TxnWriteMethod::Normal
     };

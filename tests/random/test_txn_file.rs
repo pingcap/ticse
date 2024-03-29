@@ -10,7 +10,7 @@ use test_cloud_server::{
 };
 use tikv_util::{info, time::Instant};
 
-use crate::{generate_random_string, i_to_key, DEFAULT_INNER_KEY_OFFSET, TXN_FILE_WRITE_COUNTER};
+use crate::{generate_random_string, i_to_key, TXN_FILE_WRITE_COUNTER};
 
 pub(crate) const TXN_FILE_MAX_CHUNK_SIZE: usize = 1024;
 
@@ -70,9 +70,7 @@ pub(crate) fn spawn_txn_file_write(
                                 commit_action: CommitAction::AsyncCommitSecondaryKeys(
                                     Duration::ZERO,
                                 ),
-                                write_method: TxnWriteMethod::FileBased {
-                                    inner_key_off: DEFAULT_INNER_KEY_OFFSET,
-                                },
+                                write_method: TxnWriteMethod::FileBased,
                                 ref_store: Some(ref_store),
                             },
                         )
@@ -86,9 +84,7 @@ pub(crate) fn spawn_txn_file_write(
                                 commit_action: CommitAction::AsyncCommitSecondaryKeys(
                                     Duration::ZERO,
                                 ),
-                                write_method: TxnWriteMethod::FileBased {
-                                    inner_key_off: DEFAULT_INNER_KEY_OFFSET,
-                                },
+                                write_method: TxnWriteMethod::FileBased,
                                 ref_store: Some(ref_store),
                             },
                         )

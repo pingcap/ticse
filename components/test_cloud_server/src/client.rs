@@ -1007,7 +1007,7 @@ impl ClusterClient {
             }
         }
 
-        check_regions_boundary(start_key, end_key, &regions)?;
+        check_regions_boundary(start_key, end_key, false, &regions)?;
         Ok(regions)
     }
 
@@ -2102,7 +2102,7 @@ impl ClusterTxnClient {
 #[derive(Clone, Copy, Debug)]
 pub enum TxnWriteMethod {
     Normal,
-    FileBased { inner_key_off: usize },
+    FileBased,
 }
 
 #[derive(Clone)]
@@ -2130,9 +2130,9 @@ impl TxnMutations {
     ) -> Result<Self> {
         match write_method {
             TxnWriteMethod::Normal => Ok(TxnMutations::Muts { muts }),
-            TxnWriteMethod::FileBased { inner_key_off } => {
+            TxnWriteMethod::FileBased => {
                 let helper = txn_file_helper.unwrap();
-                let chunks = helper.build_txn_chunks(muts, inner_key_off).await?;
+                let chunks = helper.build_txn_chunks(muts).await?;
                 Ok(TxnMutations::Chunks { chunks, helper })
             }
         }
