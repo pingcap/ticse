@@ -11,6 +11,8 @@ use log_wrappers::Value;
 use rfstore::store::RegionIdVer;
 use tikv_util::codec::bytes::decode_bytes;
 
+pub(crate) const DEFAULT_INNER_KEY_OFFSET: usize = 4;
+
 /// A cheaply cloneable version of `kvrpcpb::Mutation`.
 #[derive(Default, Clone)]
 pub struct Mutation {
@@ -172,6 +174,8 @@ impl RawRegion {
 }
 
 impl pd_client::util::RegionLike for RawRegion {
+    const KEY_ENCODED: bool = false;
+
     fn id(&self) -> u64 {
         self.id
     }
