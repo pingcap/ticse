@@ -1322,7 +1322,7 @@ pub fn compare_region_end_key(lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
     lhs.cmp(rhs)
 }
 
-// `start_key` & `end_key` must be of the same encoding with `regions`.
+// `key_is_encoded` indicates that whether `start_key` & `end_key` are encoded.
 pub fn check_regions_boundary<R: RegionLike + fmt::Debug>(
     start_key: &[u8],
     end_key: &[u8],
