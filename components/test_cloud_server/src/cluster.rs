@@ -45,7 +45,7 @@ use crate::{
     client::{ApiV2NoPrefixCodec, ClusterClient, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
-    txnlock::lock_resolver::LockResolver,
+    txn::lock_resolver::LockResolver,
 };
 
 const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
