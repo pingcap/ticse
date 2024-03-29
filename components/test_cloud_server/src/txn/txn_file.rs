@@ -10,7 +10,7 @@ use log_wrappers::Value;
 use rfstore::store::RegionIdVer;
 use security::{RestfulClient, SecurityManager};
 
-use crate::util::{Mutation, RawRegion};
+use crate::util::{Mutation, RawRegion, DEFAULT_INNER_KEY_OFFSET};
 
 const TXN_ENTRY_OVERHEAD: usize =
     mem::size_of::<u16>() + mem::size_of::<u8>() + mem::size_of::<u32>();
@@ -39,18 +39,15 @@ impl TxnFileHelper {
 }
 
 impl TxnFileHelper {
-    pub async fn build_txn_chunks(
-        &self,
-        muts: Vec<Mutation>,
-        inner_key_off: usize,
-    ) -> Result<Vec<TxnFileChunk>> {
+    // `muts` should contain keyspace prefix.
+    pub async fn build_txn_chunks(&self, muts: Vec<Mutation>) -> Result<Vec<TxnFileChunk>> {
         if muts.is_empty() {
             return Ok(vec![]);
         }
 
         let total_size = muts
             .iter()
-            .map(|m| m.key.len() - inner_key_off + m.value.len() + TXN_ENTRY_OVERHEAD)
+            .map(|m| m.key.len() - DEFAULT_INNER_KEY_OFFSET + m.value.len() + TXN_ENTRY_OVERHEAD)
             .sum::<usize>()
             + TXN_CHUNK_OVERHEAD;
         let mut buf = BytesMut::with_capacity(total_size.min(self.max_chunk_size));
@@ -59,12 +56,7 @@ impl TxnFileHelper {
         let mut chunks = vec![];
 
         for (i, m) in muts.iter().enumerate() {
-            let key = if inner_key_off > 0 {
-                m.key.slice(inner_key_off..)
-            } else {
-                m.key.clone()
-            };
-
+            let key = m.key.slice(DEFAULT_INNER_KEY_OFFSET..);
             if !buf.is_empty()
                 && buf.len() + key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
                     > self.max_chunk_size

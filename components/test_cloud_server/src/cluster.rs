@@ -961,7 +961,7 @@ impl ClusterDataStats {
 
     pub fn check_region_version_match(&self, pd_client: &dyn PdClientExt) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
-        check_regions_boundary(&[], &[], &regions)
+        check_regions_boundary(&[], &[], true, &regions)
             .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
         for region in &regions {
             let region_id = region.get_id();
@@ -993,7 +993,7 @@ impl ClusterDataStats {
         bucket_size: u64,
     ) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
-        check_regions_boundary(&[], &[], &regions)
+        check_regions_boundary(&[], &[], true, &regions)
             .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
         for region in &regions {
             let region_id = region.get_id();
