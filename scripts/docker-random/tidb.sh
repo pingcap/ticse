@@ -8,6 +8,9 @@ set -xeuo pipefail
 CONCURRENCY=4
 CPU=4
 MEMORY=8g
+declare -a MAKE_BIN_ARGS
+MAKE_BIN_ARGS=()
+GIT_UPDATE=1
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
 
@@ -29,6 +32,12 @@ while [ $# -gt 0 ]; do
         MEMORY="$2"
         shift
         ;;
+    --debug)
+        MAKE_BIN_ARGS+=("--debug")
+        ;;
+    --git-no-update)
+        GIT_UPDATE=0
+        ;;
     *)
         echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --cpu <CPU> --memory <MEMORY>"
         exit 1
@@ -37,16 +46,18 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-echo "================== Radnom Test for TiDB $(date) =================="
+echo "================== Random Test for TiDB $(date) =================="
 
 source "$HOME/.cargo/env"
 
 CWD=$(dirname "$(realpath -s "$0")")
 cd "$CWD" || exit 1
 
-git pull
-git merge origin/cloud-engine --signoff --no-edit
-./make-bin.sh
+if [ "$GIT_UPDATE" -eq 1 ]; then
+  git pull
+  git merge origin/cloud-engine --signoff --no-edit
+fi
+./make-bin.sh "${MAKE_BIN_ARGS[@]}"
 
 mkdir -p "$WORKDIR"
 

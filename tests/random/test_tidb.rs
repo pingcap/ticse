@@ -6,6 +6,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
+use std::collections::HashMap;
 
 use kvengine::dfs::DFSConfig;
 use pd_client::{
@@ -40,6 +41,9 @@ const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
 
+const TIKV_WORKERS_COUNT: usize = 2;
+const TIKV_WORKERS_THREADS_COUNT: usize = 2;
+
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
@@ -63,6 +67,8 @@ const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(10);
+
+const TXN_FILE_MIN_SIZE: u64 = 64;
 
 #[test]
 fn test_random_with_tidb() {
@@ -97,6 +103,12 @@ fn test_random_with_tidb() {
         INITIAL_KEYSPACE_COUNT as u16,
         TIDB_HEALTHY_TIMEOUT,
         TIDB_LOG_LEVEL,
+        HashMap::from([
+            (0, StartTidbOptions {
+                file_based_txn_min_size: Some(TXN_FILE_MIN_SIZE),
+                tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),
+            })
+        ]),
     ));
     runtime.block_on(prepare_tpcc(
         tc.clone(),
@@ -272,7 +284,8 @@ fn prepare_cluster(
         Some(tc) => PdWrapper::new_real(tc.pd.endpoints(), security_conf),
         None => PdWrapper::new_test(1, security_conf, None),
     };
-    let cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
+    let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
+    cluster.start_tikv_workers(TIKV_WORKERS_COUNT, TIKV_WORKERS_THREADS_COUNT, true);
     cluster.wait_region_replicated(&[], 3);
 
     let mut keyspaces: Vec<u32> = vec![];
@@ -456,6 +469,9 @@ async fn prepare_tpcc(
                 let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", db);
                 let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
                 sqlx::query(&sql).execute(&pool).await.unwrap();
+
+                let sql = "SET GLOBAL tidb_txn_mode = 'optimistic'";
+                sqlx::query(sql).execute(&pool).await.unwrap();
 
                 tpc.prepare(TPCC_THREADS).await.unwrap();
                 tpc.check().await.unwrap();

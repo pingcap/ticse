@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use std::collections::HashMap;
 
 use dashmap::DashMap;
 use futures::executor::block_on;
@@ -373,15 +374,20 @@ impl TidbServers {
         }
     }
 
-    pub fn start(&self, idx: u16, pd_endpoints: &[String], log_level: &str) {
+    pub fn start(&self, idx: u16, pd_endpoints: &[String], log_level: &str, options: StartTidbOptions) {
         let pd_endpoints = pd_endpoints.join(",");
         let log_file = self.data_path.join(format!("tidb-{idx}.log"));
         let slow_log_file = self.data_path.join(format!("tidb-slow-{idx}.log"));
 
         let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
-        let config = TidbConfig {
+        let mut config = TidbConfig {
             keyspace_name: keyspace_name_by_idx(idx),
+            ..Default::default()
         };
+        if let Some(file_based_txn_min_size) = options.file_based_txn_min_size {
+            config.tikv_client.file_based_txn_min_size = file_based_txn_min_size;
+            config.tikv_client.file_based_txn_chunk_writer_addr = options.tikv_worker_addr;
+        }
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
@@ -525,6 +531,12 @@ impl TidbCluster {
     }
 }
 
+#[derive(Default)]
+pub struct StartTidbOptions {
+    pub file_based_txn_min_size: Option<u64>,
+    pub tikv_worker_addr: String,
+}
+
 pub struct TidbClusterCore {
     _data_path: TempDir,
 
@@ -539,11 +551,11 @@ impl TidbClusterCore {
         self.pd.must_healthy(timeout).await;
     }
 
-    pub async fn start_tidb(&self, count: u16, timeout: Duration, log_level: &str) {
+    pub async fn start_tidb(&self, count: u16, timeout: Duration, log_level: &str, mut options: HashMap<u16, StartTidbOptions>) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
-            self.tidb.start(idx, &pd_endpoints, log_level);
+            self.tidb.start(idx, &pd_endpoints, log_level, options.remove(&idx).unwrap_or_default());
         }
         self.tidb.must_all_healthy(timeout).await;
     }
@@ -616,6 +628,14 @@ struct TsoSvcStatus {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
+    tikv_client: TikvClientConfig,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct TikvClientConfig {
+    file_based_txn_chunk_writer_addr: String,
+    file_based_txn_min_size: u64,
 }
 
 const TIDB_HEALTH_PATH: &str = "health";

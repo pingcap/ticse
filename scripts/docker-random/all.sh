@@ -50,7 +50,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-echo "================== Radnom Test for All $(date) =================="
+echo "================== Random Test for All $(date) =================="
 
 source "$HOME/.cargo/env"
 
