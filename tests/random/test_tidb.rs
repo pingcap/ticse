@@ -1,12 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
-use std::collections::HashMap;
 
 use kvengine::dfs::DFSConfig;
 use pd_client::{
@@ -103,12 +103,13 @@ fn test_random_with_tidb() {
         INITIAL_KEYSPACE_COUNT as u16,
         TIDB_HEALTHY_TIMEOUT,
         TIDB_LOG_LEVEL,
-        HashMap::from([
-            (0, StartTidbOptions {
+        HashMap::from([(
+            0,
+            StartTidbOptions {
                 file_based_txn_min_size: Some(TXN_FILE_MIN_SIZE),
                 tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),
-            })
-        ]),
+            },
+        )]),
     ));
     runtime.block_on(prepare_tpcc(
         tc.clone(),

@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     fs, ops,
     path::{Path, PathBuf},
     process::{
@@ -9,7 +10,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use std::collections::HashMap;
 
 use dashmap::DashMap;
 use futures::executor::block_on;
@@ -374,7 +374,13 @@ impl TidbServers {
         }
     }
 
-    pub fn start(&self, idx: u16, pd_endpoints: &[String], log_level: &str, options: StartTidbOptions) {
+    pub fn start(
+        &self,
+        idx: u16,
+        pd_endpoints: &[String],
+        log_level: &str,
+        options: StartTidbOptions,
+    ) {
         let pd_endpoints = pd_endpoints.join(",");
         let log_file = self.data_path.join(format!("tidb-{idx}.log"));
         let slow_log_file = self.data_path.join(format!("tidb-slow-{idx}.log"));
@@ -551,11 +557,22 @@ impl TidbClusterCore {
         self.pd.must_healthy(timeout).await;
     }
 
-    pub async fn start_tidb(&self, count: u16, timeout: Duration, log_level: &str, mut options: HashMap<u16, StartTidbOptions>) {
+    pub async fn start_tidb(
+        &self,
+        count: u16,
+        timeout: Duration,
+        log_level: &str,
+        mut options: HashMap<u16, StartTidbOptions>,
+    ) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
-            self.tidb.start(idx, &pd_endpoints, log_level, options.remove(&idx).unwrap_or_default());
+            self.tidb.start(
+                idx,
+                &pd_endpoints,
+                log_level,
+                options.remove(&idx).unwrap_or_default(),
+            );
         }
         self.tidb.must_all_healthy(timeout).await;
     }

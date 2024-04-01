@@ -688,8 +688,7 @@ impl ServerCluster {
     }
 
     pub fn tikv_worker_endpoints(&self) -> Vec<String> {
-        self
-            .tikv_workers
+        self.tikv_workers
             .keys()
             .map(|&idx| tikv_worker_addr(idx))
             .collect()
