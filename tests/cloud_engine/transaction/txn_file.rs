@@ -191,7 +191,7 @@ fn test_txn_file_basic_impl(
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default());
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
         "size_factor" => size_factor,
