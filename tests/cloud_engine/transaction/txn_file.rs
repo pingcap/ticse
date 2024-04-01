@@ -23,7 +23,6 @@ use test_cloud_server::{
     ServerCluster,
 };
 use test_pd_client::PdWrapper;
-use tikv_client::proto::kvrpcpb::{Mutation as KvMutation, Op as KvOp};
 use tikv_util::{info, time::Instant};
 
 use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_key, i_to_val, i_to_val_opt};
