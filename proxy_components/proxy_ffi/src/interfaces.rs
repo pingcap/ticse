@@ -312,6 +312,18 @@ pub mod root {
                 ) -> root::DB::RustStrWithViewVec,
             >,
         }
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct CloudStorageEngineInterfaces {
+            pub fn_get_keyspace_encryption: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::RaftStoreProxyPtr, arg2: u32) -> bool,
+            >,
+            pub fn_get_master_key: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::RaftStoreProxyPtr,
+                ) -> root::DB::RawCppStringPtr,
+            >,
+        }
         #[repr(u32)]
         #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
         pub enum MsgPBType {
@@ -421,6 +433,7 @@ pub mod root {
                 ),
             >,
             pub sst_reader_interfaces: root::DB::SSTReaderInterfaces,
+            pub cloud_storage_engine_interfaces: root::DB::CloudStorageEngineInterfaces,
             pub fn_server_info: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::RaftStoreProxyPtr,
@@ -746,7 +759,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 17846048657732109645;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 9739651323003945183;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }

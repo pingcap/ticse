@@ -10,6 +10,7 @@ use std::{
     time,
 };
 
+use cloud_encryption::MasterKey;
 use encryption::DataKeyManager;
 use kvproto::kvrpcpb;
 use protobuf::Message;
@@ -21,9 +22,9 @@ use super::{
     engine_store_helper_impls::*,
     interfaces_ffi,
     interfaces_ffi::{
-        BaseBuffView, ConfigJsonType, CppStrVecView, KVGetStatus, RaftProxyStatus,
-        RaftStoreProxyFFIHelper, RaftStoreProxyPtr, RaftstoreVer, RawCppPtr, RawCppStringPtr,
-        RawRustPtr, RawVoidPtr, RustStrWithView, RustStrWithViewVec, SSTReaderInterfaces,
+        BaseBuffView, CloudStorageEngineInterfaces, ConfigJsonType, CppStrVecView, KVGetStatus,
+        RaftProxyStatus, RaftStoreProxyFFIHelper, RaftStoreProxyPtr, RaftstoreVer, RawCppPtr,
+        RawCppStringPtr, RawRustPtr, RawVoidPtr, RustStrWithView, SSTReaderInterfaces,
     },
     read_index_helper,
     sst_reader_impls::*,
@@ -46,6 +47,8 @@ pub trait RaftStoreProxyFFI: Sync {
     fn set_status(&mut self, s: RaftProxyStatus);
     fn maybe_key_manager(&self) -> &Option<Arc<DataKeyManager>>;
     fn maybe_read_index_client(&self) -> &Option<Box<dyn read_index_helper::ReadIndex>>;
+    fn get_keyspace_encryption(&self, keyspace_id: u32) -> bool;
+    fn maybe_master_key(&self) -> &Option<MasterKey>;
     // Only for test.
     fn set_read_index_client(&mut self, _: Option<Box<dyn read_index_helper::ReadIndex>>);
     // fn get_value_cf<F>(&self, cf: &str, key: &[u8], cb: F)
@@ -79,6 +82,10 @@ impl RaftStoreProxyFFIHelper {
                 fn_approx_size: Some(ffi_approx_size),
                 fn_get_split_keys: Some(ffi_get_split_keys),
             },
+            cloud_storage_engine_interfaces: CloudStorageEngineInterfaces {
+                fn_get_keyspace_encryption: Some(ffi_get_keyspace_encryption),
+                fn_get_master_key: Some(ffi_get_master_key),
+            },
             fn_server_info: None,
             fn_make_read_index_task: Some(ffi_make_read_index_task),
             fn_make_async_waker: Some(ffi_make_async_waker),
@@ -106,9 +113,9 @@ pub extern "C" fn ffi_notify_compact_log(
 }
 
 unsafe extern "C" fn ffi_get_cluster_raftstore_version(
-    proxy_ptr: RaftStoreProxyPtr,
-    refresh_strategy: u8,
-    timeout_ms: i64,
+    _proxy_ptr: RaftStoreProxyPtr,
+    _refresh_strategy: u8,
+    _timeout_ms: i64,
 ) -> RaftstoreVer {
     RaftstoreVer::V1
 }

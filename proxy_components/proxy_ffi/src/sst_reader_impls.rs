@@ -8,8 +8,8 @@ use protobuf::Message;
 
 use super::{
     interfaces_ffi::{
-        BaseBuffView, ColumnFamilyType, RaftStoreProxyPtr, RawVoidPtr, SSTReaderInterfaces,
-        SSTReaderPtr, SSTView, RustStrWithViewVec
+        BaseBuffView, ColumnFamilyType, RaftStoreProxyPtr, RawVoidPtr, RustStrWithViewVec,
+        SSTReaderInterfaces, SSTReaderPtr, SSTView,
     },
     CloudSstReader,
 };
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: Column
 // It will generate `splits_count-1` keys to make `splits_count` parts.
 pub unsafe extern "C" fn ffi_get_split_keys(
     mut reader: SSTReaderPtr,
-    splits_count: u64,
+    _splits_count: u64,
 ) -> RustStrWithViewVec {
     match reader.kind {
         SSTFormatKind::KIND_SST => RustStrWithViewVec::default(),
