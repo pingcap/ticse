@@ -11,13 +11,14 @@ pub mod root {
             _unused: [u8; 0],
         }
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
-        #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-        pub enum ColumnFamilyType {
-            Lock = 0,
-            Write = 1,
-            Default = 2,
-        }
+        pub use raftstore::coprocessor::ColumnFamilyType;
+        // #[repr(u8)]
+        // #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        // pub enum ColumnFamilyType {
+        //     Lock = 0,
+        //     Write = 1,
+        //     Default = 2,
+        // }
         #[repr(u8)]
         #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
