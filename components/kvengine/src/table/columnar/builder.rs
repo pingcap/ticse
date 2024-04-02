@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryInto, iter::Iterator as StdIterator, sync::Arc};
+use std::{collections::HashMap, convert::TryInto, iter::Iterator as StdIterator, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
@@ -13,6 +13,7 @@ use crate::table::{
     },
     memtable,
     sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
+    table::Iterator,
     InnerKey,
 };
 pub(crate) const PACK_ENTRIES: usize = 8192;
@@ -33,6 +34,7 @@ pub trait SchemaLoader: Send + Sync {
     fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Option<Schema>;
     async fn sync_schema_async(&self, keyspace_id: u32) -> Result<i64, String>;
     fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String>;
+    fn get_newest_schemas(&self, keyspace_id: u32) -> Vec<Schema>;
     fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool;
     fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema>;
     fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool;
@@ -42,11 +44,12 @@ pub trait SchemaLoader: Send + Sync {
 pub struct ColumnarTableBuilder {
     pub keyspace_id: u32,
     pub file_id: u64,
-    current_builder: TableDataBuilder,
+    pub current_builder: TableDataBuilder,
     builders: Vec<TableDataBuilder>,
-    row_decoder: RowDecoder,
-    schema_loader: Arc<dyn SchemaLoader>,
-    table_first_handle: Option<i64>,
+    pub(crate) row_decoder: RowDecoder,
+    schema_loader: Option<Arc<dyn SchemaLoader>>,
+    schemas: HashMap<i64, Schema>,
+    pub table_first_handle: Option<i64>,
     pub smallest_key: Vec<u8>,
     pub biggest_key: Vec<u8>,
 }
@@ -59,11 +62,62 @@ impl ColumnarTableBuilder {
             current_builder: TableDataBuilder::default(),
             builders: vec![],
             row_decoder: RowDecoder {},
-            schema_loader,
+            schema_loader: Some(schema_loader),
+            schemas: HashMap::new(),
             table_first_handle: None,
             smallest_key: vec![],
             biggest_key: vec![],
         }
+    }
+
+    pub fn new_for_compaction(keyspace_id: u32, file_id: u64, schemas: &[Schema]) -> Self {
+        let schemas = schemas
+            .into_iter()
+            .map(|s| (s.table_id, s.clone()))
+            .collect::<HashMap<i64, Schema>>();
+        Self {
+            keyspace_id,
+            file_id,
+            current_builder: TableDataBuilder::default(),
+            builders: vec![],
+            row_decoder: RowDecoder {},
+            schema_loader: None,
+            schemas,
+            table_first_handle: None,
+            smallest_key: vec![],
+            biggest_key: vec![],
+        }
+    }
+
+    pub fn estimated_size(&mut self) -> usize {
+        self.builders
+            .iter()
+            .map(|tb| {
+                tb.columns
+                    .iter()
+                    .map(|cb| cb.estimated_size())
+                    .sum::<usize>()
+            })
+            .sum::<usize>()
+    }
+
+    pub fn mut_current_builder(&mut self) -> &mut TableDataBuilder {
+        &mut self.current_builder
+    }
+
+    pub fn get_schema(&self, table_id: i64) -> Option<Schema> {
+        if self.schema_loader.is_none() {
+            self.schemas.get(&table_id).cloned()
+        } else {
+            self.schema_loader
+                .as_ref()
+                .unwrap()
+                .get_schema(self.keyspace_id, table_id)
+        }
+    }
+
+    pub fn need_change_table(&self, table_id: i64) -> bool {
+        self.current_builder.schema.table_id != table_id
     }
 
     pub fn build_from_mem_table(&mut self, mem_table: &memtable::skl_ext::SkipListExt) {
@@ -84,7 +138,12 @@ impl ColumnarTableBuilder {
             }
 
             // Schema already synced after the builder created. Check schema from cache.
-            if !self.schema_loader.schema_exists(self.keyspace_id, table_id) {
+            if !self
+                .schema_loader
+                .as_ref()
+                .unwrap()
+                .schema_exists(self.keyspace_id, table_id)
+            {
                 it.next();
                 continue;
             }
@@ -104,6 +163,8 @@ impl ColumnarTableBuilder {
             if !schema_ok {
                 let old_col_ids = self
                     .schema_loader
+                    .as_ref()
+                    .unwrap()
                     .get_schema(self.keyspace_id, table_id)
                     .map(|s| s.columns.iter().map(|c| c.0).collect::<Vec<_>>())
                     .unwrap_or_default();
@@ -117,6 +178,8 @@ impl ColumnarTableBuilder {
                 ));
                 let new_col_ids = self
                     .schema_loader
+                    .as_ref()
+                    .unwrap()
                     .get_schema(self.keyspace_id, table_id)
                     .map(|s| s.columns.iter().map(|c| c.0).collect::<Vec<_>>())
                     .unwrap_or_default();
@@ -142,7 +205,43 @@ impl ColumnarTableBuilder {
         }
     }
 
-    fn update_handle(&mut self, handle: i64) {
+    pub fn build_from_sstable_merge_iterator(&mut self, it: &mut Box<dyn Iterator>) {
+        it.rewind();
+        while it.valid() {
+            let key = it.key();
+            let value = it.value();
+            let row_key = self.row_decoder.parse_row_key(key.as_ref());
+            if row_key.is_none() {
+                it.next();
+                continue;
+            }
+            let (table_id, handle) = row_key.unwrap();
+            if table_id <= MIN_COLUMNAR_TABLE_ID || table_id > MAX_COLUMNAR_TABLE_ID {
+                it.next();
+                continue;
+            }
+
+            if self.need_change_table(table_id) {
+                self.table_first_handle = Some(handle);
+                self.change_table(table_id, self.schemas.get(&table_id).cloned());
+            }
+            self.update_handle(handle);
+            let schema_ok = self.row_decoder.decode_row(
+                &mut self.current_builder,
+                handle,
+                value.version,
+                value.get_value(),
+                true,
+            );
+            if !schema_ok {
+                // Before build from sstable, schema already synced.
+                panic!("schema outdated");
+            }
+            it.next();
+        }
+    }
+
+    pub fn update_handle(&mut self, handle: i64) {
         self.current_builder.max_handle = handle;
         if self.current_builder.columns[0].pack.count() % PACK_ENTRIES == 0 {
             self.current_builder.pack_handles.push(handle);
@@ -167,9 +266,11 @@ impl ColumnarTableBuilder {
         }
     }
 
-    fn change_table(&mut self, table_id: i64, schema: Option<Schema>) {
+    pub fn change_table(&mut self, table_id: i64, schema: Option<Schema>) {
         let schema = schema.unwrap_or_else(|| {
             self.schema_loader
+                .as_ref()
+                .unwrap()
                 .load_schema(self.keyspace_id, table_id, false)
                 .unwrap()
         });
@@ -187,16 +288,33 @@ impl ColumnarTableBuilder {
             "keyspace" => self.keyspace_id,
             "table_id" => table_id,
         );
-        self.schema_loader.sync_schema(self.keyspace_id).unwrap();
+        self.schema_loader
+            .as_ref()
+            .unwrap()
+            .sync_schema(self.keyspace_id)
+            .unwrap();
         let schema = self
             .schema_loader
+            .as_ref()
+            .unwrap()
             .get_schema(self.keyspace_id, table_id)
             .unwrap();
+        self.current_builder.finish();
         self.current_builder = TableDataBuilder::new(schema);
     }
 
     pub fn is_empty(&self) -> bool {
         self.current_builder.schema.table_id == 0 && self.builders.is_empty()
+    }
+
+    pub fn reset(&mut self, file_id: u64) {
+        self.current_builder = TableDataBuilder::default();
+        self.builders.clear();
+        self.current_builder = TableDataBuilder::default();
+        self.table_first_handle = None;
+        self.smallest_key.clear();
+        self.biggest_key.clear();
+        self.file_id = file_id;
     }
 
     pub fn finish(&mut self) -> Bytes {
@@ -416,6 +534,10 @@ impl ColumnDataBuilder {
             idx_size += 4;
         }
         data_size + idx_size
+    }
+
+    pub fn estimated_size(&self) -> usize {
+        self.pack.data_len()
     }
 }
 

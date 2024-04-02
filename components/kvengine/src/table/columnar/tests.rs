@@ -96,6 +96,10 @@ mod tests {
             false
         }
 
+        fn get_newest_schemas(&self, keyspace_id: u32) -> Vec<Schema> {
+            vec![]
+        }
+
         fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema> {
             None
         }

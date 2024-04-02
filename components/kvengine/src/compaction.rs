@@ -23,6 +23,15 @@ use security::SecurityManager;
 use slog_global::error;
 use tikv_util::mpsc;
 
+use self::{
+    table::columnar::{
+        builder::{
+            ColumnarTableBuilder, SchemaLoader, MAX_COLUMNAR_TABLE_ID, MIN_COLUMNAR_TABLE_ID,
+        },
+        columnar::Schema,
+    },
+    util::try_parse_txn_keyspace_id,
+};
 use crate::{
     dfs,
     table::{
@@ -366,6 +375,8 @@ pub struct CompactionRequest {
     pub max_table_size: usize,
     pub compression_tp: u8,
     pub exported_encryption_key: Vec<u8>,
+    // All tables schema in this keyspace.
+    pub keyspace_schemas: Vec<Schema>,
 }
 
 impl CompactionRequest {
@@ -385,6 +396,7 @@ pub struct MajorCompaction {
     // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
     ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
     blob_tables: Vec<u64>,
+    columnar_tables: Vec<(usize, Vec<u64>)>,
     sst_config: TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
 }
@@ -521,7 +533,19 @@ impl Engine {
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
                 self.trigger_l1_plus_compaction(&shard, cf, level, id_ver)
             }
-            Some(CompactionPriority::Major { .. }) => self.trigger_major_compaction(&shard),
+            Some(CompactionPriority::Major {
+                score: _score,
+                columnar,
+            }) => {
+                if columnar {
+                    self.trigger_columnar_major_compaction(
+                        &shard,
+                        self.schema_loader.as_ref().unwrap().clone(),
+                    )
+                } else {
+                    self.trigger_major_compaction(&shard)
+                }
+            }
             Some(CompactionPriority::DestroyRange) => self.destroy_range(&shard).transpose(),
             Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).transpose(),
             Some(CompactionPriority::TrimOverBound) => self.trim_over_bound(&shard).transpose(),
@@ -627,6 +651,7 @@ impl Engine {
             bottoms: vec![],
             multi_cf_bottoms: vec![],
             exported_encryption_key,
+            keyspace_schemas: vec![],
         }
     }
 
@@ -1246,6 +1271,7 @@ impl Engine {
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
+            columnar_tables: vec![],
             sst_config,
             bt_config,
         };
@@ -1259,6 +1285,84 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
+    pub(crate) fn trigger_columnar_major_compaction(
+        &self,
+        shard: &Shard,
+        schema_loader: Arc<dyn SchemaLoader>,
+    ) -> Option<Result<pb::ChangeSet>> {
+        if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
+            return Some(Err(CompactionNotRetryable(format!(
+                "trigger_major_compaction: compaction_request_version must >= {}",
+                MAJOR_COMPACTION_MIN_REQUEST_VERSION
+            ))));
+        }
+        let mut req = self.new_compact_request_with_shard(shard, 0, 0);
+        let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
+        let mut total_size = 0;
+        let data = shard.get_data();
+        let mut num_ln_files = 0;
+        let shard_cf = data.get_cf(0);
+        let mut ssts_for_cf = vec![];
+        for lh in &shard_cf.levels {
+            if lh.tables.is_empty() {
+                continue;
+            }
+            num_ln_files += lh.tables.len();
+            ssts_for_cf.push((lh.level, lh.tables.iter().map(|t| t.id()).collect()));
+            total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
+        }
+        ln_tables.insert(0, ssts_for_cf);
+
+        let mut columnar_tables_map = HashMap::new();
+        data.columnar_files.iter().for_each(|(level, table)| {
+            columnar_tables_map
+                .entry(level)
+                .or_insert(vec![])
+                .push(table.id());
+        });
+        let columnar_tables = columnar_tables_map
+            .into_iter()
+            .map(|(level, tables)| (*level, tables))
+            .collect::<Vec<_>>();
+
+        total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
+        total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
+        let sst_config = self.opts.table_builder_options;
+        let bt_config = self.get_blob_table_build_options_or_none(shard);
+        let estimated_num_files = total_size as usize
+            / std::cmp::min(
+                bt_config.map_or(usize::MAX, |bt_config| bt_config.max_blob_table_size),
+                sst_config.max_table_size,
+            );
+        // TODO: calculate the number of files for columnar.
+        self.set_alloc_ids_for_request(
+            &mut req,
+            data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
+            estimated_num_files,
+        );
+        let major_compaction = MajorCompaction {
+            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
+            ln_tables,
+            blob_tables: data.blob_tbl_map.keys().copied().collect(),
+            columnar_tables,
+            sst_config,
+            bt_config: None,
+        };
+        req.compaction_tp = CompactionType::Major(major_compaction);
+        info!(
+            "start major compact for {}, num_ids: {}, input_size: {}",
+            shard.tag(),
+            req.file_ids.len(),
+            total_size,
+        );
+        // Serialize schemas to compact request.
+        let schemas = schema_loader.get_newest_schemas(shard.keyspace_id);
+        req.keyspace_schemas = schemas;
+
+        Some(self.comp_client.compact(req))
+    }
+
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
     }
@@ -1268,7 +1372,7 @@ impl Engine {
 pub(crate) enum CompactionPriority {
     L0 { score: f64 },
     L1Plus { cf: isize, score: f64, level: usize },
-    Major { score: f64 },
+    Major { score: f64, columnar: bool },
     DestroyRange,
     TruncateTs,
     TrimOverBound,
@@ -1279,7 +1383,7 @@ impl CompactionPriority {
         match self {
             CompactionPriority::L0 { score } => *score,
             CompactionPriority::L1Plus { score, .. } => *score,
-            CompactionPriority::Major { score } => *score,
+            CompactionPriority::Major { score, .. } => *score,
             CompactionPriority::DestroyRange => f64::MAX,
             CompactionPriority::TruncateTs => f64::MAX,
             CompactionPriority::TrimOverBound => f64::MAX,
@@ -1658,7 +1762,15 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             )?);
         }
         CompactionType::Major(major_compaction) => {
-            cs.set_major_compaction(major_compact_v3(ctx, major_compaction, &mut allocate_id)?);
+            if !major_compaction.columnar_tables.is_empty() {
+                cs.set_major_compaction(major_compact_columnar(
+                    ctx,
+                    major_compaction,
+                    &mut allocate_id,
+                )?);
+            } else {
+                cs.set_major_compaction(major_compact_v3(ctx, major_compaction, &mut allocate_id)?);
+            }
         }
         CompactionType::Unknown => unreachable!(),
     }
@@ -2028,6 +2140,7 @@ fn compact_trim_over_bound(
 enum FilePersistResult {
     SsTableCreate(pb::TableCreate),
     BlobTableCreate(pb::BlobCreate),
+    ColumnarCreate(pb::TableCreate),
 }
 
 fn persist_sst(
@@ -2080,6 +2193,36 @@ fn persist_blob_table(
                 .create(id, buf, opts)
                 .await
                 .map(|_| FilePersistResult::BlobTableCreate(blob_table_create)),
+        )
+        .unwrap();
+    });
+}
+
+fn persist_columnar(
+    id: u64,
+    target_lvl: u32,
+    builder: &mut ColumnarTableBuilder,
+    tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
+    fs: Arc<dyn dfs::Dfs>,
+    opts: dfs::Options,
+) {
+    let data = builder.finish();
+    let smallest = builder.smallest_key.clone();
+    let biggest = builder.biggest_key.clone();
+    let mut tbl_create = pb::TableCreate::new();
+    tbl_create.set_id(id);
+    tbl_create.set_cf(0);
+    tbl_create.set_level(target_lvl);
+    tbl_create.set_smallest(smallest);
+    tbl_create.set_biggest(biggest);
+
+    let fs_clone = fs.clone();
+    fs.get_runtime().spawn(async move {
+        tx.send(
+            fs_clone
+                .create(id, data, opts)
+                .await
+                .map(|_| FilePersistResult::ColumnarCreate(tbl_create)),
         )
         .unwrap();
     });
@@ -2311,12 +2454,142 @@ fn compact_for_cf(
             Ok(FilePersistResult::BlobTableCreate(blob_table_create)) => {
                 blob_table_creates.push(blob_table_create);
             }
+            Ok(_) => unreachable!(),
         }
     }
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
     Ok((sst_creates, blob_table_creates))
+}
+
+fn compact_for_columnar(
+    ctx: &CompactionCtx,
+    iter: &mut Box<dyn Iterator>,
+    safe_ts: u64,
+    opts: dfs::Options,
+    target_lvl: u32,
+    sst_config: &TableBuilderOptions,
+    blob_tables: &HashMap<u64, BlobTable>, // read blob ref from blob tables
+    allocate_id: &mut dyn FnMut() -> u64,
+) -> Result<Vec<TableCreate>> {
+    let shard_id = ctx.req.shard_id;
+    let start = ctx.req.inner_start();
+    let end = ctx.req.inner_end();
+    let fs = &ctx.dfs;
+    let _compression_lvl = ctx.compression_lvl;
+    let schemas = &ctx.req.keyspace_schemas;
+    let (tx, rx) = tikv_util::mpsc::bounded(ctx.req.file_ids.len());
+    let mut cur_fid = allocate_id();
+
+    let keyspace_id = try_parse_txn_keyspace_id(&ctx.req.outer_start).unwrap();
+    let mut columnar_builder =
+        ColumnarTableBuilder::new_for_compaction(keyspace_id, cur_fid, schemas);
+    let mut decompressed_blob_buf = vec![];
+
+    let mut cnt = 0;
+    iter.seek(start);
+    while iter.valid() && iter.key() < end {
+        let key = iter.key();
+        let mut value = iter.value();
+        let row_key = columnar_builder.row_decoder.parse_row_key(key.as_ref());
+        if row_key.is_none() {
+            iter.next();
+            continue;
+        }
+        let (table_id, handle) = row_key.unwrap();
+        if table_id <= MIN_COLUMNAR_TABLE_ID || table_id > MAX_COLUMNAR_TABLE_ID {
+            iter.next();
+            continue;
+        }
+        let user_meta = value.user_meta();
+        if user_meta.len() == USER_META_SIZE {
+            let um = UserMeta::from_slice(user_meta);
+            if um.commit_ts < safe_ts && value.is_value_empty() {
+                iter.next_all_version();
+                continue;
+            }
+        }
+        if value.is_blob_ref() {
+            let blob_ref = value.get_blob_ref();
+            let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                panic!(
+                    "[{}] blob table {} not found for key {:?}",
+                    shard_id, blob_ref.fid, key,
+                )
+            });
+
+            // The blob value is either the original blob value or the compressed blob
+            // depending on whether need_recompress_blob is true.
+            let blob_or_compressed_blob = blob_table
+                .get_from_preloaded(&blob_ref, false, &mut decompressed_blob_buf)
+                .unwrap();
+            value.fill_in_blob(blob_or_compressed_blob);
+        }
+
+        if columnar_builder.need_change_table(table_id) {
+            columnar_builder.table_first_handle = Some(handle);
+            columnar_builder.change_table(table_id, columnar_builder.get_schema(table_id));
+        }
+        columnar_builder.update_handle(handle);
+        let schema_ok = columnar_builder.row_decoder.decode_row(
+            &mut columnar_builder.current_builder,
+            handle,
+            value.version,
+            value.get_value(),
+            true,
+        );
+        if !schema_ok {
+            return Err(CompactionNotRetryable(format!(
+                "decode row failed, key: {:?}, value: {:?}",
+                key, value
+            )));
+        }
+
+        if columnar_builder.estimated_size() > sst_config.max_table_size {
+            cnt += 1;
+            persist_columnar(
+                cur_fid,
+                target_lvl,
+                &mut columnar_builder,
+                tx.clone(),
+                fs.clone(),
+                opts,
+            );
+            cur_fid = allocate_id();
+            columnar_builder.reset(cur_fid);
+        }
+
+        iter.next_all_version();
+    }
+
+    if !columnar_builder.is_empty() {
+        cnt += 1;
+        persist_columnar(
+            cur_fid,
+            target_lvl,
+            &mut columnar_builder,
+            tx.clone(),
+            fs.clone(),
+            opts,
+        );
+    }
+
+    let mut errors = vec![];
+    let mut columnar_creates = Vec::with_capacity(cnt);
+    for _ in 0..cnt {
+        match rx.recv().unwrap() {
+            Err(err) => errors.push(err),
+            Ok(FilePersistResult::ColumnarCreate(tbl_create)) => {
+                columnar_creates.push(tbl_create);
+            }
+            Ok(_) => unreachable!(),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    Ok(columnar_creates)
 }
 
 fn l0_compact_v3(
@@ -2532,6 +2805,83 @@ fn major_compact_v3(
         for blob_table_create in blob_table_creates {
             ret.mut_new_blob_tables().push(blob_table_create);
         }
+    }
+    Ok(ret)
+}
+
+fn major_compact_columnar(
+    ctx: &CompactionCtx,
+    major_compaction: &MajorCompaction,
+    allocate_id: &mut dyn FnMut() -> u64,
+) -> Result<pb::MajorCompaction> {
+    let req = &ctx.req;
+    let fs = &ctx.dfs;
+    let opts = dfs::Options::new(req.shard_id, req.shard_ver);
+    let mut ret = pb::MajorCompaction::new();
+    ret.mut_old_blob_tables()
+        .extend_from_slice(&major_compaction.blob_tables);
+    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts)?;
+    let l0_files = load_table_files(
+        &major_compaction.l0_tables,
+        fs.clone(),
+        opts,
+        ctx.local_dir.as_ref(),
+        ctx.for_restore,
+    )?;
+    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
+    let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
+    for l0_tbl in &l0_tbls {
+        if let Some(tbl) = l0_tbl.get_cf(0) {
+            let iter = tbl.new_iterator(false, false);
+            iters.push(iter);
+        }
+    }
+    if let Some(sstables) = major_compaction.ln_tables.get(&0) {
+        for (_, table_ids) in sstables.iter() {
+            let files = load_table_files(
+                table_ids,
+                fs.clone(),
+                opts,
+                ctx.local_dir.as_ref(),
+                ctx.for_restore,
+            )?;
+            let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+            tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+            let level_concat_iter = Box::new(ConcatIterator::new_with_tables(tables, false, false));
+            iters.push(level_concat_iter);
+        }
+    }
+    if iters.is_empty() {
+        return Ok(ret);
+    }
+    for (level, columnar_table_ids) in major_compaction.columnar_tables.iter() {
+        columnar_table_ids.iter().for_each(|t| {
+            let mut tbl_delete = pb::TableDelete::new();
+            tbl_delete.set_cf(0);
+            tbl_delete.set_level(*level as u32);
+            tbl_delete.set_id(*t);
+            ret.mut_sstable_change()
+                .mut_table_deletes()
+                .push(tbl_delete);
+        });
+    }
+
+    let mut iter = table::new_merge_iterator(iters, false);
+    let columnar_creates = compact_for_columnar(
+        ctx,
+        &mut iter,
+        major_compaction.safe_ts,
+        opts,
+        COLUMNAR_BASE_LEVEL + 3, // TODO: Columnar compaction level
+        &major_compaction.sst_config,
+        &blob_tables,
+        allocate_id,
+    )?;
+    for columnar_create in columnar_creates {
+        ret.mut_sstable_change()
+            .mut_table_creates()
+            .push(columnar_create);
     }
     Ok(ret)
 }

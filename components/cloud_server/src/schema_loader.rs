@@ -12,7 +12,6 @@ use kvengine::table::columnar::{
 use schema::schema::TableInfo;
 use tidb_query_datatype::FieldTypeTp;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
-
 #[derive(Clone, Default)]
 pub struct ApiV2NoPrefixCodec {}
 
@@ -148,6 +147,18 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
 
     fn get_runtime(&self) -> Arc<tokio::runtime::Runtime> {
         self.runtime.clone()
+    }
+
+    fn get_newest_schemas(&self, keyspace_id: u32) -> Vec<EngineSchema> {
+        let _ = self.sync_schema(keyspace_id);
+        let mut schemas = vec![];
+        for entry in self.schema_cache.iter() {
+            if entry.key().0 == keyspace_id {
+                schemas.push(entry.value().clone());
+            }
+        }
+
+        schemas
     }
 }
 

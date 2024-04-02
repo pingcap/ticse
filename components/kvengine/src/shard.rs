@@ -579,8 +579,10 @@ impl Shard {
         } else if pending_ops.manual_major_compaction {
             // Set major compaction priority to 2.0 to make it less likely to be picked up
             // when there are other shards waiting to be compacted.
-            *self.compaction_priority.write().unwrap() =
-                Some(CompactionPriority::Major { score: 2.0 });
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major {
+                score: 2.0,
+                columnar: false, // TODO
+            });
             return;
         }
         if !data.blob_tbl_map.is_empty() {
@@ -609,7 +611,10 @@ impl Shard {
             };
             if blob_table_utilization < self.opt.blob_table_gc_ratio {
                 let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::Major { score: f64::MAX });
+                *lock = Some(CompactionPriority::Major {
+                    score: f64::MAX,
+                    columnar: false,
+                });
                 return;
             }
         }
@@ -707,7 +712,10 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
-            *priority = Some(CompactionPriority::Major { score: tombs_ratio });
+            *priority = Some(CompactionPriority::Major {
+                score: tombs_ratio,
+                columnar: false,
+            });
             return true;
         }
 

@@ -33,7 +33,9 @@ pub const COLUMN_TYPE_DECIMAL: ColumnType = 3;
 pub const EXTRA_HANDLE_COL_ID: i32 = -1;
 pub const VERSION_COL_ID: i32 = -1024;
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct Schema {
     pub table_id: i64,
     pub columns: Vec<(i32, ColumnType, Option<Vec<u8>> /* default value */)>,
