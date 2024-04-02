@@ -208,6 +208,68 @@ impl EngineStoreServerHelper {
         }
     }
 
+    pub fn abort_pre_handle_snapshot(&self, region_id: u64, peer_id: u64) {
+        debug_assert!(self.fn_abort_pre_handle_snapshot.is_some());
+        unsafe { (self.fn_abort_pre_handle_snapshot.into_inner())(self.inner, region_id, peer_id) }
+    }
+
+    pub fn release_pre_handled_snapshot(&self, snap: RawCppPtr) {
+        debug_assert!(self.fn_release_pre_handled_snapshot.is_some());
+        unsafe {
+            (self.fn_release_pre_handled_snapshot.into_inner())(self.inner, snap.ptr, snap.type_)
+        }
+    }
+
+    pub fn apply_fap_snapshot(
+        &self,
+        region_id: u64,
+        peer_id: u64,
+        assert_exist: bool,
+        index: u64,
+        term: u64,
+    ) -> bool {
+        debug_assert!(self.fn_apply_fap_snapshot.is_some());
+        unsafe {
+            (self.fn_apply_fap_snapshot.into_inner())(
+                self.inner,
+                region_id,
+                peer_id,
+                assert_exist as u8,
+                index,
+                term,
+            ) != 0
+        }
+    }
+
+    pub fn query_fap_snapshot_state(
+        &self,
+        region_id: u64,
+        new_peer_id: u64,
+        index: u64,
+        term: u64,
+    ) -> interfaces_ffi::FapSnapshotState {
+        debug_assert!(self.fn_query_fap_snapshot_state.is_some());
+        unsafe {
+            (self.fn_query_fap_snapshot_state.into_inner())(
+                self.inner,
+                region_id,
+                new_peer_id,
+                index,
+                term,
+            )
+        }
+    }
+
+    pub fn kvstore_region_exist(&self, region_id: u64) -> bool {
+        debug_assert!(self.fn_kvstore_region_exists.is_some());
+        unsafe { (self.fn_kvstore_region_exists.into_inner())(self.inner, region_id) }
+    }
+
+    pub fn clear_fap_snapshot(&self, region_id: u64) {
+        debug_assert!(self.fn_clear_fap_snapshot.is_some());
+        unsafe { (self.fn_clear_fap_snapshot.into_inner())(self.inner, region_id) }
+    }
+
     pub fn handle_ingest_sst(
         &self,
         snaps: Vec<(&[u8], ColumnFamilyType)>,

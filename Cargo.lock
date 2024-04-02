@@ -4737,6 +4737,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "cloud_encryption",
+ "collections",
  "encryption",
  "engine_rocks",
  "engine_traits",

@@ -82,7 +82,6 @@ pub fn copy_meta_from<EK: engine_traits::KvEngine, ER: RaftEngine + engine_trait
     copy_raft_state: bool,
 ) -> raftstore::Result<()> {
     let region_id = source.region.get_id();
-
     let mut wb = target_engines.kv.write_batch();
 
     // Can't copy this key, otherwise will cause a bootstrap.
@@ -135,8 +134,32 @@ pub fn copy_data_from(
     // kv data in memory
     for cf in 0..3 {
         for (k, v) in &source.data[cf] {
-            // debug!("copy_data_from region {} {:?} {:?}", region_id, k, v);
-            write_kv_in_mem(target, cf, k.as_slice(), v.as_slice());
+            if (k.as_slice() >= source.region.get_start_key()
+                || source.region.get_start_key().is_empty())
+                && (k.as_slice() < source.region.get_end_key()
+                    || source.region.get_end_key().is_empty())
+            {
+                debug!(
+                    "copy_data_from {} to {} write to region {} {:?} {:?} S {:?} E {:?}",
+                    source.peer.get_store_id(),
+                    target.peer.get_store_id(),
+                    region_id,
+                    k,
+                    v,
+                    source.region.get_start_key(),
+                    source.region.get_end_key()
+                );
+                write_kv_in_mem(target, cf, k.as_slice(), v.as_slice());
+            } else {
+                debug!(
+                    "copy_data_from skip write to region {} {:?} {:?} S {:?} E {:?}",
+                    region_id,
+                    k,
+                    v,
+                    source.region.get_start_key(),
+                    source.region.get_end_key()
+                );
+            }
         }
     }
 

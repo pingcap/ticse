@@ -1,3 +1,4 @@
 #pragma once
 #include <cstdint>
+
 namespace DB { constexpr uint64_t RAFT_STORE_PROXY_VERSION = 17905267233704993950ull; }
