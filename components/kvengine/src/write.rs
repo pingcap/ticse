@@ -277,7 +277,7 @@ impl Engine {
         }
         let txn_file = self
             .txn_chunk_mgr
-            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref)
+            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true)
             .unwrap();
 
         Self::merge_txn_file_ref(shard, txn_file_ref, is_rollback);

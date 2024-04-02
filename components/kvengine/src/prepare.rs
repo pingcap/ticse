@@ -11,15 +11,14 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use file_system::{IoOp, IoType};
-use futures::{executor::block_on, future::join_all};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
-use tikv_util::{box_err, mpsc::Receiver, time::Instant};
+use tikv_util::{mpsc::Receiver, time::Instant};
 
 use crate::{
     apply::ChangeSet,
     metrics::ENGINE_LEVEL_WRITE_VEC,
-    table::{sstable::LocalFile, table::TableExt, TxnFile},
+    table::{sstable::LocalFile, table::TableExt},
     EngineCore, *,
 };
 
@@ -40,7 +39,7 @@ impl EngineCore {
                                                 * snapshot or restore_shard */
     ) -> Result<ChangeSet> {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
-        let mut txn_file_refs: Vec<TxnFileRef> = vec![];
+        let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
         let mut cs = ChangeSet::new(cs);
         if cs.has_flush() {
             let flush = cs.get_flush();
@@ -82,14 +81,16 @@ impl EngineCore {
         }
         if cs.has_snapshot() {
             self.collect_snap_ids(cs.get_snapshot(), &mut ids);
-            txn_file_refs.extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
+            lock_txn_file_refs
+                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
         }
         if cs.has_initial_flush() {
             self.collect_snap_ids(cs.get_initial_flush(), &mut ids);
         }
         if cs.has_restore_shard() {
             self.collect_snap_ids(cs.get_restore_shard(), &mut ids);
-            txn_file_refs.extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
+            lock_txn_file_refs
+                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()).into_iter());
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
@@ -150,9 +151,12 @@ impl EngineCore {
             encryption_key.clone(),
         )?;
 
-        if !txn_file_refs.is_empty() {
-            cs.lock_txn_files =
-                self.load_txn_files_from_refs(cs.shard_id, cs.shard_ver, txn_file_refs)?;
+        if !lock_txn_file_refs.is_empty() {
+            cs.lock_txn_files = self.txn_chunk_mgr.load_txn_files_from_refs(
+                cs.shard_id,
+                cs.shard_ver,
+                &lock_txn_file_refs,
+            )?;
             info!(
                 "{} is preparing change set, load lock txn files", tag;
                 "lock_txn_files" => ?cs.lock_txn_files,
@@ -337,26 +341,6 @@ impl EngineCore {
         );
         shard.set_data(new_data);
         Ok(())
-    }
-
-    fn load_txn_files_from_refs(
-        &self,
-        shard_id: u64,
-        shard_ver: u64,
-        txn_file_refs: Vec<TxnFileRef>,
-    ) -> Result<Vec<TxnFile>> {
-        let runtime = self.txn_chunk_mgr.get_runtime();
-        let mut handles = Vec::with_capacity(txn_file_refs.len());
-        for txn_file_ref in txn_file_refs {
-            let txn_chunk_mgr = self.txn_chunk_mgr.clone();
-            handles.push(runtime.spawn_blocking(move || {
-                txn_chunk_mgr.load_txn_file_from_ref(shard_id, shard_ver, &txn_file_ref)
-            }));
-        }
-        block_on(join_all(handles))
-            .into_iter()
-            .map(|x| x.unwrap_or_else(|err| Err(box_err!("{}:{}: {:?}", shard_id, shard_ver, err))))
-            .collect::<Result<Vec<_>>>()
     }
 
     fn write_local_file(
