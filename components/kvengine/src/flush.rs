@@ -132,11 +132,10 @@ impl Engine {
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         let max_ts = m.data_max_ts();
         info!(
-            "{} flush mem-table version {}, size {}, flushable_size {}, data max ts {}",
+            "{} flush mem-table version {}, size {}, data max ts {}",
             tag,
             flush_version,
             m.size(),
-            m.flushable_size(),
             max_ts,
         );
         let flush = cs.mut_flush();

@@ -145,14 +145,6 @@ impl TxnFile {
     pub fn biggest(&self) -> InnerKey<'_> {
         self.chunks.last().unwrap().index.biggest()
     }
-
-    pub fn flushable_size(&self) -> usize {
-        if self.get_lock_val_prefix().is_empty() {
-            self.size()
-        } else {
-            0
-        }
-    }
 }
 
 impl fmt::Debug for TxnFile {

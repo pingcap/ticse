@@ -122,10 +122,6 @@ impl CfTableCore {
         self.tbls.iter().map(|t| t.size() as u64).sum()
     }
 
-    pub fn flushable_size(&self) -> u64 {
-        self.tbls.iter().map(|t| t.flushable_size() as u64).sum()
-    }
-
     pub fn set_version(&self, ver: u64) {
         self.ver.store(ver, Ordering::Release)
     }
