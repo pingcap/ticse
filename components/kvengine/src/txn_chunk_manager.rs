@@ -19,8 +19,9 @@ use crate::{
     table::{
         sstable::{BlockCacheKey, LocalFile},
         txn_file::TxnChunk,
+        TxnCtx, TxnFile, TxnFileId,
     },
-    Result,
+    Result, UserMeta,
 };
 
 #[derive(Clone)]
@@ -153,6 +154,38 @@ impl TxnChunkManagerCore {
 
     fn local_file_path(&self, txn_chunk_id: u64) -> PathBuf {
         self.local_path.join(format!("{:016x}.txn", txn_chunk_id))
+    }
+
+    pub fn load_txn_file_from_ref(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        txn_file_ref: &kvenginepb::TxnFileRef,
+    ) -> Result<TxnFile> {
+        let mut chunks = vec![];
+        for &chunk_id in &txn_file_ref.chunk_ids {
+            self.prepare(chunk_id)?;
+            let txn_chunk = self.get(chunk_id).unwrap();
+            chunks.push(txn_chunk);
+        }
+        // txn_ctx_version is the data version
+        let txn_ctx_version = if !txn_file_ref.user_meta.is_empty() {
+            let um = UserMeta::from_slice(&txn_file_ref.user_meta);
+            um.commit_ts
+        } else {
+            txn_file_ref.version
+        };
+        let txn_ctx = TxnCtx::new(
+            txn_file_ref.user_meta.clone().into(),
+            txn_file_ref.lock_val_prefix.clone().into(),
+            txn_ctx_version,
+        );
+        let txn_file_id = TxnFileId::new(shard_id, shard_ver, txn_file_ref.start_ts);
+        Ok(TxnFile::new(txn_file_id, chunks, txn_ctx)?)
+    }
+
+    pub fn get_runtime(&self) -> &tokio::runtime::Runtime {
+        self.dfs.get_runtime()
     }
 }
 
