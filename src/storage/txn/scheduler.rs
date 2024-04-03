@@ -1763,7 +1763,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
-    // Convert commands with `is_txn_file() == true` to TxnFileCommand, and re-schedule it.
+    // Convert commands with `is_txn_file() == true` to TxnFileCommand, and
+    // re-schedule it.
     // Note that TxnFileCommand::is_txn_file() is false.
     fn process_cmd_is_txn_file(
         &self,
@@ -1802,7 +1803,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     match unsafe {
                         with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx))
                     }
-                        .await
+                    .await
                     {
                         Ok(snapshot) => {
                             SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
