@@ -302,7 +302,9 @@ impl EngineCore {
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
 
-        let (l0s, blob_tbl_map, scfs, _) =
+        // initial_flush do not carry TXN_FILE_REF property, `lock_txn_files` is always
+        // empty.
+        let (l0s, blob_tbl_map, scfs, _lock_txn_files) =
             create_snapshot_tables(initial_flush, cs, self.opts.for_restore);
         let mut max_flushed_mem_tbl_version = 0;
         mem_tbls.retain(|x| {

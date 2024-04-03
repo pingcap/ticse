@@ -233,7 +233,7 @@ impl TxnChunkManagerCore {
         txn_file_ref: &kvenginepb::TxnFileRef,
         is_prepared: bool,
     ) -> Result<TxnFile> {
-        let mut chunks = vec![];
+        let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
             if !is_prepared {
                 self.prepare(chunk_id)?;

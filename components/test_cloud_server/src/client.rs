@@ -748,12 +748,12 @@ impl ClusterClient {
             }
             if rollback_resp.has_error() {
                 let key_err = rollback_resp.take_error();
-                error!("{} commit failed with key error {:?}", tag, key_err);
+                error!("{} rollback failed with key error {:?}", tag, key_err);
                 return Err(Error::KeyError(key_err));
             }
             return Ok(());
         }
-        error!("{} commit failed {:?}", region_id, errors);
+        error!("{} rollback failed {:?}", region_id, errors);
         Err(errors.pop().unwrap().1)
     }
 
