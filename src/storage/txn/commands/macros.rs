@@ -196,3 +196,11 @@ macro_rules! property {
         }
     };
 }
+
+macro_rules! is_txn_file {
+    () => {
+        fn is_txn_file(&self) -> bool {
+            self.is_txn_file
+        }
+    };
+}
