@@ -567,67 +567,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let region_id = cmd.ctx().get_region_id();
         tikv_util::set_current_region(region_id);
         if cmd.is_txn_file() {
-            // Convert to TxnFileCommand. Note that TxnFileCommand::is_txn_file() is false.
-            let sched = self.clone();
-            let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
-            self.inner.txn_file_worker_pool.spawn_blocking(move || {
-                tikv_util::set_current_region(region_id);
-
-                // Prepare txn chunks from request.
-                // Concurrent prepare is not used to limit disk load.
-                for &chunk_id in txn_file::command_chunks_to_load(&cmd) {
-                    if let Err(err) = manager.prepare(chunk_id) {
-                        callback.execute(ProcessResult::Failed {
-                            err: StorageErrorInner::Other(box_err!(err)).into(),
-                        });
-                        return;
-                    }
-                }
-
-                sched
-                    .clone()
-                    .get_sched_pool(cmd.priority())
-                    .pool
-                    .spawn(async move {
-                        let snap_ctx = SnapContext {
-                            pb_ctx: cmd.ctx(),
-                            ..Default::default()
-                        };
-                        match unsafe {
-                            with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx))
-                        }
-                        .await
-                        {
-                            Ok(snapshot) => {
-                                SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
-                                let txn_file_cmd =
-                                    match TxnFileCommand::try_from(cmd, snapshot, manager) {
-                                        Ok(txn_file_cmd) => txn_file_cmd,
-                                        Err(err) => {
-                                            callback.execute(ProcessResult::Failed {
-                                                err: StorageError::from(err),
-                                            });
-                                            return;
-                                        }
-                                    };
-                                sched.schedule_command(
-                                    Some(cid),
-                                    txn_file_cmd,
-                                    callback,
-                                    prepared_latches,
-                                );
-                            }
-                            Err(err) => {
-                                SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
-                                info!("get snapshot failed"; "cid" => cid, "err" => ?err);
-                                callback.execute(ProcessResult::Failed {
-                                    err: StorageError::from(err),
-                                });
-                            }
-                        }
-                    })
-                    .unwrap();
-            });
+            self.process_cmd_is_txn_file(tag, cid, cmd, callback, prepared_latches);
             return;
         }
         let ts = cmd.ts().into_inner();
@@ -1821,6 +1761,79 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 .lock_wait_queues
                 .push_lock_wait(entry, Default::default());
         }
+    }
+
+    // Convert commands with `is_txn_file() == true` to TxnFileCommand, and re-schedule it.
+    // Note that TxnFileCommand::is_txn_file() is false.
+    fn process_cmd_is_txn_file(
+        &self,
+        tag: CommandKind,
+        cid: u64,
+        cmd: Command,
+        callback: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+    ) {
+        let sched = self.clone();
+        let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
+        self.inner.txn_file_worker_pool.spawn_blocking(move || {
+            let region_id = cmd.ctx().get_region_id();
+            tikv_util::set_current_region(region_id);
+
+            // Prepare txn chunks from request.
+            // Concurrent prepare is not used to limit disk load.
+            for &chunk_id in txn_file::command_chunks_to_load(&cmd) {
+                if let Err(err) = manager.prepare(chunk_id) {
+                    callback.execute(ProcessResult::Failed {
+                        err: StorageErrorInner::Other(box_err!(err)).into(),
+                    });
+                    return;
+                }
+            }
+
+            sched
+                .clone()
+                .get_sched_pool(cmd.priority())
+                .pool
+                .spawn(async move {
+                    let snap_ctx = SnapContext {
+                        pb_ctx: cmd.ctx(),
+                        ..Default::default()
+                    };
+                    match unsafe {
+                        with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx))
+                    }
+                        .await
+                    {
+                        Ok(snapshot) => {
+                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                            let txn_file_cmd =
+                                match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                                    Ok(txn_file_cmd) => txn_file_cmd,
+                                    Err(err) => {
+                                        callback.execute(ProcessResult::Failed {
+                                            err: StorageError::from(err),
+                                        });
+                                        return;
+                                    }
+                                };
+                            sched.schedule_command(
+                                Some(cid),
+                                txn_file_cmd,
+                                callback,
+                                prepared_latches,
+                            );
+                        }
+                        Err(err) => {
+                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+                            info!("get snapshot failed"; "cid" => cid, "err" => ?err);
+                            callback.execute(ProcessResult::Failed {
+                                err: StorageError::from(err),
+                            });
+                        }
+                    }
+                })
+                .unwrap();
+        });
     }
 }
 
