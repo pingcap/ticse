@@ -79,8 +79,8 @@ use crate::{
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
             commands::{
-                self, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks, ResponsePolicy,
-                WriteContext, WriteResult, WriteResultLockInfo,
+                self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
+                ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -566,18 +566,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let region_id = cmd.ctx().get_region_id();
         tikv_util::set_current_region(region_id);
-        let (cmd, load_chunks) = if let Some(engine) = self.inner.engine.as_ref() {
-            TxnFileCommand::try_from(cmd, engine)
-        } else {
-            (cmd, vec![])
-        };
-        if !load_chunks.is_empty() {
-            let cloned_sched = self.clone();
-            let engine = self.inner.engine.as_ref().unwrap().clone();
+        if cmd.is_txn_file() {
+            // Convert to TxnFileCommand. Note that TxnFileCommand::is_txn_file() is false.
+            let sched = self.clone();
+            let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
             self.inner.txn_file_worker_pool.spawn_blocking(move || {
                 tikv_util::set_current_region(region_id);
-                let manager = engine.get_txn_chunk_manager();
-                for chunk_id in load_chunks {
+
+                // Prepare txn chunks from request.
+                // Concurrent prepare is not used to limit disk load.
+                for &chunk_id in txn_file::command_chunks_to_load(&cmd) {
                     if let Err(err) = manager.prepare(chunk_id) {
                         callback.execute(ProcessResult::Failed {
                             err: StorageErrorInner::Other(box_err!(err)).into(),
@@ -585,7 +583,50 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         return;
                     }
                 }
-                cloned_sched.schedule_command(Some(cid), cmd, callback, prepared_latches);
+
+                sched
+                    .clone()
+                    .get_sched_pool(cmd.priority())
+                    .pool
+                    .spawn(async move {
+                        let snap_ctx = SnapContext {
+                            pb_ctx: cmd.ctx(),
+                            ..Default::default()
+                        };
+                        match unsafe {
+                            with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx))
+                        }
+                        .await
+                        {
+                            Ok(snapshot) => {
+                                SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                                let txn_file_cmd =
+                                    match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                                        Ok(txn_file_cmd) => txn_file_cmd,
+                                        Err(err) => {
+                                            callback.execute(ProcessResult::Failed {
+                                                err: StorageError::from(err),
+                                            });
+                                            return;
+                                        }
+                                    };
+                                sched.schedule_command(
+                                    Some(cid),
+                                    txn_file_cmd,
+                                    callback,
+                                    prepared_latches,
+                                );
+                            }
+                            Err(err) => {
+                                SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+                                info!("get snapshot failed"; "cid" => cid, "err" => ?err);
+                                callback.execute(ProcessResult::Failed {
+                                    err: StorageError::from(err),
+                                });
+                            }
+                        }
+                    })
+                    .unwrap();
             });
             return;
         }
