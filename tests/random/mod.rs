@@ -17,6 +17,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use http::{Request, StatusCode, Uri};
 use hyper::Body;
@@ -457,22 +458,11 @@ pub(crate) fn spawn_keyspace_write(
         let end = begin + 2000 - 10;
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            let random = || {
+            let random_keyspace = || {
                 let mut rng = rand::thread_rng();
-                let keyspace_id = client.keyspace_manager().get_zipf_random_keyspace(&mut rng);
-                let table_id = client
-                    .keyspace_manager()
-                    .get_random_available_table(keyspace_id, &mut rng);
-                let i = rng.gen_range(begin..end);
-                let put_kv = rng.gen_ratio(2, 3);
-                (keyspace_id, table_id, i, put_kv)
+                client.keyspace_manager().get_zipf_random_keyspace(&mut rng)
             };
-            let (keyspace_id, table_id, i, put_kv) = random();
-            let table_id = match table_id {
-                Some(table_id) => table_id,
-                None => continue,
-            };
-
+            let keyspace_id = random_keyspace();
             {
                 let lock = client.keyspace_manager().get_keyspace_lock(keyspace_id);
                 let guard = lock.try_shared_lock();
@@ -480,6 +470,22 @@ pub(crate) fn spawn_keyspace_write(
                     continue;
                 }
                 let _guard = guard.unwrap();
+
+                let random = || {
+                    let mut rng = rand::thread_rng();
+                    let table_id = client
+                        .keyspace_manager()
+                        .get_random_available_table(keyspace_id, &mut rng);
+                    let i = rng.gen_range(begin..end);
+                    let put_kv = rng.gen_ratio(2, 3);
+                    (table_id, i, put_kv)
+                };
+                let (table_id, i, put_kv) = random();
+                let table_id = match table_id {
+                    Some(table_id) => table_id,
+                    None => continue,
+                };
+
                 let ver = client.current_timestamp().await.unwrap().version();
                 info!(
                     "[{}] thread write on keyspace {}, ver {}",
@@ -537,7 +543,7 @@ fn create_new_keyspace(
 ) -> u32 {
     let delta = rng.gen_range(1..=3);
     let new_keyspace = keyspace_manager.new_keyspace_id(delta);
-    must_split_region_for_keyspace(pd_client, new_keyspace);
+    must_split_region_for_keyspace(pd_client, new_keyspace, rng);
     // Don't shuffle keyspaces. Otherwise we will not have a few big keyspaces.
     keyspace_manager.create_keyspaces(
         &[new_keyspace],
@@ -552,11 +558,13 @@ fn create_new_keyspace(
     new_keyspace
 }
 
-fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32) {
+fn must_split_region_for_keyspace(pd_client: &TestPdClient, keyspace_id: u32, rng: &mut ThreadRng) {
     let keys = vec![
         ApiV2::get_txn_keyspace_prefix(keyspace_id),
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
+    let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
+    pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     let split_keys = keys
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())

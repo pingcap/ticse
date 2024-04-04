@@ -884,9 +884,9 @@ checksum = "72feb31ffc86498dacdbd0fcebb56138e7177a8cc5cea4516031d15ae85a742e"
 
 [[package]]
 name = "bytemuck"
-version = "1.9.1"
+version = "1.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdead85bdec19c194affaeeb670c0e41fe23de31459efd1c174d049269cf02cc"
+checksum = "a2ef034f05691a48569bd920a96c81b9d91bbad1ab5ac7c4616c1f6ef36cb79f"
 
 [[package]]
 name = "byteorder"
@@ -4258,6 +4258,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "chrono",
+ "cloud_encryption",
  "cloud_server",
  "concurrency_manager",
  "dashmap 4.0.2",
@@ -4853,6 +4854,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bstr",
+ "bytes",
  "cloud_encryption",
  "collections",
  "dashmap 4.0.2",
@@ -7620,6 +7622,7 @@ dependencies = [
  "chrono",
  "cloud_server",
  "cloud_worker",
+ "crc32c",
  "dashmap 4.0.2",
  "engine_traits",
  "futures 0.3.28",
@@ -7643,6 +7646,7 @@ dependencies = [
  "security",
  "serde",
  "serde_derive",
+ "serde_json",
  "slog",
  "slog-global",
  "tempfile",
@@ -7825,6 +7829,7 @@ dependencies = [
 name = "tests"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "arrow",
  "async-trait",
@@ -8023,6 +8028,7 @@ dependencies = [
  "bitflags",
  "boolinator",
  "bstr",
+ "bytemuck",
  "chrono",
  "chrono-tz",
  "codec",
@@ -8260,7 +8266,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.3.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=bd14485ca796a4026fb404b9b56c61a83c13284a#bd14485ca796a4026fb404b9b56c61a83c13284a"
+source = "git+https://github.com/pingyu/client-rust.git?branch=txn-file#bc1ac81632507c8f3ed4b94f4fcafe02e5266114"
 dependencies = [
  "async-recursion",
  "async-trait",

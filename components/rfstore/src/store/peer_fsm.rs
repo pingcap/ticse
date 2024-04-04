@@ -507,7 +507,10 @@ impl<'a> PeerMsgHandler<'a> {
 
         if msg.has_merge_target() {
             fail_point!("on_has_merge_target", |_| Ok(()));
-            self.on_stale_merge(msg.get_merge_target().get_id());
+            self.on_stale_merge(
+                msg.get_merge_target().get_id(),
+                msg.get_from_peer().get_id(),
+            );
             return Ok(());
         }
 
@@ -690,14 +693,15 @@ impl<'a> PeerMsgHandler<'a> {
         self.maybe_destroy();
     }
 
-    fn on_stale_merge(&mut self, target_region_id: u64) {
+    fn on_stale_merge(&mut self, target_region_id: u64, from_peer_id: u64) {
         if self.fsm.peer.pending_remove {
             return;
         }
         info!(
             "successful merge can't be continued, try to gc stale peer";
             "tag" => self.peer.tag(),
-            "peer_id" => self.fsm.peer_id(),
+            "from_peer_id" => from_peer_id,
+            "to_peer_id" => self.fsm.peer_id(),
             "target_region_id" => target_region_id,
             "merge_state" => ?self.fsm.peer.pending_merge_state,
         );
@@ -794,7 +798,19 @@ impl<'a> PeerMsgHandler<'a> {
                 target_overbound,
                 source_require_empty,
                 target_require_empty,
+                inconsistent_encryption_key,
             } = check_result;
+
+            // If the two regions belongs to different keyspaces,
+            // `inconsistent_encryption_key` will always be false.
+            if inconsistent_encryption_key {
+                return Err(kvengine::Error::CheckMerge(format!(
+                    "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    IdVer::new(id, version),
+                    IdVer::new(target_id, target_version)
+                ))
+                .into());
+            }
 
             if source_overbound || target_overbound {
                 let parameter = TrimOverBoundParameter {
@@ -1392,13 +1408,9 @@ impl<'a> PeerMsgHandler<'a> {
             not_leader.set_region_id(self.region_id());
             let leader_id = self.peer.leader_id();
             if leader_id != 0 {
-                let leader_peer = self
-                    .region()
-                    .get_peers()
-                    .iter()
-                    .find(|p| p.id == leader_id)
-                    .unwrap();
-                not_leader.set_leader(leader_peer.clone());
+                if let Some(p) = self.region().get_peers().iter().find(|p| p.id == leader_id) {
+                    not_leader.set_leader(p.clone());
+                }
             }
             callback.invoke_with_response(resp);
             return;
@@ -1581,10 +1593,10 @@ impl<'a> PeerMsgHandler<'a> {
             let change_set = store.restored_snapshot.take().unwrap().0;
             let reg = MsgRegistration::new(&self.peer);
             self.ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
-            self.ctx
-                .apply_msgs
-                .msgs
-                .push(ApplyMsg::PrepareChangeSet(change_set));
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+                cs: change_set,
+                encryption_key: self.peer.encryption_key.clone(),
+            });
         }
     }
 
