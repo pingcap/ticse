@@ -1780,16 +1780,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let region_id = cmd.ctx().get_region_id();
             tikv_util::set_current_region(region_id);
 
-            // Prepare txn chunks from request.
-            // Concurrent prepare is not used to limit disk load.
-            for &chunk_id in txn_file::command_chunks_to_load(&cmd) {
-                if let Err(err) = manager.prepare(chunk_id) {
-                    callback.execute(ProcessResult::Failed {
-                        err: StorageErrorInner::Other(box_err!(err)).into(),
-                    });
-                    return;
-                }
+            let chunks_id = txn_file::command_chunks_to_load(&cmd);
+            let start = Instant::now();
+            if let Err(err) = manager.prepare_txn_chunks(chunks_id) {
+                callback.execute(ProcessResult::Failed {
+                    err: StorageErrorInner::Other(box_err!(err)).into(),
+                });
+                return;
             }
+            info!("process_cmd_is_txn_file: prepare txn file chunks";
+                "region_id" => region_id,
+                "cid" => cid,
+                "chunks_id" => ?chunks_id,
+                "chunks_count" => chunks_id.len(),
+                "takes" => ?start.saturating_elapsed(),
+            );
 
             sched
                 .clone()
