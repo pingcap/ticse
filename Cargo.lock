@@ -6041,6 +6041,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "lz4",
  "online_config",
  "pd_client",
  "prometheus",
