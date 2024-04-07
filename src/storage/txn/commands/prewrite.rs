@@ -251,7 +251,7 @@ impl CommandExt for Prewrite {
 
     gen_lock!(mutations: multiple(|x| x.key()));
 
-    fn is_txn_file(&self) -> bool {
+    fn can_build_txn_file(&self) -> bool {
         !self.txn_file_chunks.is_empty()
     }
 }

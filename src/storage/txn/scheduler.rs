@@ -566,8 +566,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let region_id = cmd.ctx().get_region_id();
         tikv_util::set_current_region(region_id);
-        if cmd.is_txn_file() {
-            self.process_cmd_is_txn_file(tag, cid, cmd, callback, prepared_latches);
+        if cmd.can_build_txn_file() {
+            self.build_and_schedule_txn_file_cmd(tag, cid, cmd, callback, prepared_latches);
             return;
         }
         let ts = cmd.ts().into_inner();
@@ -1763,10 +1763,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
-    // Convert commands with `is_txn_file() == true` to TxnFileCommand, and
+    // Build commands with `can_build_txn_file() == true` to TxnFileCommand, and
     // re-schedule it.
-    // Note that TxnFileCommand::is_txn_file() is false.
-    fn process_cmd_is_txn_file(
+    fn build_and_schedule_txn_file_cmd(
         &self,
         tag: CommandKind,
         cid: u64,
@@ -1788,12 +1787,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 });
                 return;
             }
-            info!("process_cmd_is_txn_file: prepare txn file chunks";
+            let prepare_dur = start.saturating_elapsed();
+            SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
+                .get(tag)
+                .prepare
+                .observe(prepare_dur.as_secs_f64());
+            info!("build_and_schedule_txn_file_cmd: prepare txn file chunks";
                 "region_id" => region_id,
                 "cid" => cid,
                 "chunks_id" => ?chunks_id,
                 "chunks_count" => chunks_id.len(),
-                "takes" => ?start.saturating_elapsed(),
+                "takes" => ?prepare_dur,
             );
 
             sched
