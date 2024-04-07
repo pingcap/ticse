@@ -265,6 +265,9 @@ impl RaftWorker {
             // If the raft worker is not busy, use aux worker introduces extra latency.
             return;
         }
+        if self.ctx.cfg.aux_worker_count == 0 {
+            return;
+        }
         let mut aux_inboxes = vec![];
         let mut aux_msg_count = 0;
         let mut aux_worker_idx = 0;
