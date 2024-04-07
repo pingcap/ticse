@@ -104,7 +104,7 @@ fn test_random_with_tidb() {
         TIDB_HEALTHY_TIMEOUT,
         TIDB_LOG_LEVEL,
         HashMap::from([(
-            0,
+            1,
             StartTidbOptions {
                 file_based_txn_min_size: Some(TXN_FILE_MIN_SIZE),
                 tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),

@@ -536,6 +536,15 @@ impl Applier {
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
+                    if item.is_value_empty() {
+                        panic!(
+                            "{} apply txn file ref: primary lock not found, primary_key {}, start_ts {}, lock_txn_file {:?}",
+                            self.tag(),
+                            &Value::key(primary_key),
+                            start_ts,
+                            lock_txn_file,
+                        );
+                    }
                     let primary_lock =
                         txn_types::Lock::parse(item.get_value()).unwrap_or_else(|err| {
                             panic!(
