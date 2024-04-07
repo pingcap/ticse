@@ -281,7 +281,6 @@ impl RaftWorker {
                     .unwrap();
                 self.sent_aux_task[aux_worker_idx] = true;
                 aux_msg_count = 0;
-                // Only send half of the messages to aux thread.
                 aux_worker_idx += 1;
                 if aux_worker_idx == self.ctx.cfg.aux_worker_count {
                     break;
