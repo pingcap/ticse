@@ -1115,6 +1115,7 @@ impl PdClient for RpcClient {
             let ts_fut = Compat::new(Box::pin(if new_tso_guard.is_some() {
                 new_tso_guard.as_ref().unwrap().get_timestamp(count)
             } else {
+                drop(new_tso_guard);
                 client.inner.rl().tso.get_timestamp(count)
             }));
             let with_timeout = GLOBAL_TIMER_HANDLE
