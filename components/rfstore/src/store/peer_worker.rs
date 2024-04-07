@@ -21,6 +21,7 @@ use rfengine::WriteBatch;
 use tikv_util::{
     debug, error, info,
     mpsc::{Receiver, Sender},
+    sys::thread::StdThreadBuildWrapper,
     time::{duration_to_sec, InstantExt},
     warn,
 };
@@ -139,10 +140,11 @@ pub(crate) struct RaftWorker {
     store_fsm: StoreFsm,
     batch_msg_count: usize,
     process_inbox_duration: Duration,
-    aux_task_sender: Option<Sender<Vec<PeerInbox>>>,
-    aux_res_receiver: Option<Receiver<()>>,
-    sent_aux_task: bool,
+    aux_task_senders: Vec<Sender<Vec<PeerInbox>>>,
+    aux_res_receivers: Vec<Receiver<()>>,
+    sent_aux_task: Vec<bool>,
     enable_aux_duration: Duration,
+    aux_handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 const MAX_BATCH_COUNT: usize = 1024;
@@ -180,10 +182,11 @@ impl RaftWorker {
                 store_fsm,
                 batch_msg_count: 0,
                 process_inbox_duration: Duration::ZERO,
-                aux_task_sender: None,
-                aux_res_receiver: None,
-                sent_aux_task: false,
+                aux_task_senders: vec![],
+                aux_res_receivers: vec![],
+                sent_aux_task: vec![],
                 enable_aux_duration,
+                aux_handles: vec![],
             },
             apply_receivers,
         )
@@ -193,15 +196,22 @@ impl RaftWorker {
         let mut inboxes: Inboxes = Inboxes::new();
         let mut inbox_peer_stats = vec![InboxPeerStat::default(); PEER_INBOX_STATISTIC_COUNT];
         let store_id = self.ctx.store_id();
-        let (mut aux_worker, aux_result_rx) = RaftAuxWorker::new(
-            self.ctx.global.clone(),
-            self.apply_senders.clone(),
-            self.io_sender.clone(),
-        );
-        let aux_task_tx = aux_worker.task_tx.clone();
-        self.aux_task_sender = Some(aux_task_tx.clone());
-        self.aux_res_receiver = Some(aux_result_rx);
-        std::thread::spawn(move || aux_worker.run());
+        for i in 0..self.ctx.cfg.aux_worker_count {
+            let (mut aux_worker, aux_result_rx) = RaftAuxWorker::new(
+                self.ctx.global.clone(),
+                self.apply_senders.clone(),
+                self.io_sender.clone(),
+            );
+            let aux_task_tx = aux_worker.task_tx.clone();
+            self.aux_task_senders.push(aux_task_tx);
+            self.aux_res_receivers.push(aux_result_rx);
+            self.sent_aux_task.push(false);
+            let aux_handle = std::thread::Builder::new()
+                .name(format!("raft-aux-worker_{}", i))
+                .spawn_wrapper(move || aux_worker.run())
+                .unwrap();
+            self.aux_handles.push(aux_handle);
+        }
         loop {
             self.handle_store_msg();
             if self.store_fsm.stopped {
@@ -217,7 +227,7 @@ impl RaftWorker {
             self.sync_aux_worker();
             let mut inboxes_vec: Vec<PeerInbox> =
                 inboxes.inboxes.drain().map(|(_, inbox)| inbox).collect();
-            self.try_send_aux_task(&mut inboxes_vec, &aux_task_tx);
+            self.try_send_aux_task(&mut inboxes_vec);
             inboxes_vec.into_iter().for_each(|mut inbox| {
                 inbox.process(
                     &mut self.ctx,
@@ -245,11 +255,7 @@ impl RaftWorker {
         }
     }
 
-    fn try_send_aux_task(
-        &mut self,
-        inboxes: &mut Vec<PeerInbox>,
-        aux_task_tx: &Sender<Vec<PeerInbox>>,
-    ) {
+    fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
         if !self.ctx.raft_ctx.raft_wb.is_empty() {
             // The raft_wb is written by handling store messages, do not use aux worker to
             // avoid race.
@@ -261,24 +267,32 @@ impl RaftWorker {
         }
         let mut aux_inboxes = vec![];
         let mut aux_msg_count = 0;
+        let mut aux_worker_idx = 0;
+        let target_aux_msg_count = self.batch_msg_count / (self.ctx.cfg.aux_worker_count + 1);
         while let Some(inbox) = inboxes.pop() {
             aux_msg_count += inbox.msgs.len();
             aux_inboxes.push(inbox);
-            if aux_msg_count * 2 > self.batch_msg_count {
+            if aux_msg_count > target_aux_msg_count {
+                self.aux_task_senders[aux_worker_idx]
+                    .send(mem::take(&mut aux_inboxes))
+                    .unwrap();
+                self.sent_aux_task[aux_worker_idx] = true;
+                aux_msg_count = 0;
                 // Only send half of the messages to aux thread.
-                break;
+                aux_worker_idx += 1;
+                if aux_worker_idx == self.ctx.cfg.aux_worker_count {
+                    break;
+                }
             }
-        }
-        if !aux_inboxes.is_empty() {
-            aux_task_tx.send(aux_inboxes).unwrap();
-            self.sent_aux_task = true;
         }
     }
 
     fn sync_aux_worker(&mut self) {
-        if self.sent_aux_task {
-            self.aux_res_receiver.as_ref().unwrap().recv().unwrap();
-            self.sent_aux_task = false;
+        for i in 0..self.ctx.cfg.aux_worker_count {
+            if self.sent_aux_task[i] {
+                self.aux_res_receivers[i].recv().unwrap();
+                self.sent_aux_task[i] = false;
+            }
         }
     }
 
@@ -293,8 +307,11 @@ impl RaftWorker {
                 peer_fsm.peer.pending_reads.clear_all(None);
             }
         }
-        if let Some(aux_task_tx) = self.aux_task_sender.as_ref() {
+        for aux_task_tx in self.aux_task_senders.drain(..) {
             let _ = aux_task_tx.send(vec![]);
+        }
+        for handle in self.aux_handles.drain(..) {
+            let _ = handle.join();
         }
     }
 
