@@ -197,9 +197,9 @@ macro_rules! property {
     };
 }
 
-macro_rules! is_txn_file {
+macro_rules! can_build_txn_file {
     () => {
-        fn is_txn_file(&self) -> bool {
+        fn can_build_txn_file(&self) -> bool {
             self.is_txn_file
         }
     };

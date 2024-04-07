@@ -592,7 +592,7 @@ pub trait CommandExt: Display {
 
     fn gen_lock(&self) -> latch::Lock;
 
-    fn is_txn_file(&self) -> bool {
+    fn can_build_txn_file(&self) -> bool {
         false
     }
 }
@@ -796,8 +796,8 @@ impl Command {
         self.command_ext().deadline()
     }
 
-    pub fn is_txn_file(&self) -> bool {
-        self.command_ext().is_txn_file()
+    pub fn can_build_txn_file(&self) -> bool {
+        self.command_ext().can_build_txn_file()
     }
 }
 

@@ -148,7 +148,7 @@ impl TxnFileCommand {
     }
 
     fn try_build_txn_file_ref(cmd: &Command, snap: &SnapAccess) -> Result<TxnFileRef> {
-        debug_assert!(cmd.is_txn_file());
+        debug_assert!(cmd.can_build_txn_file());
         Ok(match cmd {
             Command::Prewrite(req) => {
                 if !req.mutations.is_empty() {
