@@ -1111,15 +1111,12 @@ impl PdClient for RpcClient {
         let begin = Instant::now();
         let executor = move |client: &Client, _| {
             // Remove Box::pin and Compat when GLOBAL_TIMER_HANDLE supports futures 0.3
-            let legacy_tso = &client.inner.rl().tso;
-            let ts_fut = Compat::new(Box::pin(
-                client
-                    .new_tso
-                    .rl()
-                    .as_ref()
-                    .unwrap_or(legacy_tso)
-                    .get_timestamp(count),
-            ));
+            let new_tso_guard = client.new_tso.rl();
+            let ts_fut = Compat::new(Box::pin(if new_tso_guard.is_some() {
+                new_tso_guard.as_ref().unwrap().get_timestamp(count)
+            } else {
+                client.inner.rl().tso.get_timestamp(count)
+            }));
             let with_timeout = GLOBAL_TIMER_HANDLE
                 .timeout(
                     ts_fut,
