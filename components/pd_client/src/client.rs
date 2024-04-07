@@ -1117,7 +1117,7 @@ impl PdClient for RpcClient {
                     .new_tso
                     .rl()
                     .as_ref()
-                    .unwrap_or_else(|| legacy_tso)
+                    .unwrap_or(legacy_tso)
                     .get_timestamp(count),
             ));
             let with_timeout = GLOBAL_TIMER_HANDLE
