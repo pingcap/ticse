@@ -162,6 +162,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         tikv.dfs.clone(),
         Some(master_key.clone()),
         proxy_config_str,
+        Some(tikv.pd_client.clone()),
     );
 
     let proxy_ref = &proxy;
@@ -285,6 +286,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         tikv.dfs.clone(),
         Some(master_key),
         proxy_config_str,
+        Some(tikv.pd_client.clone()),
     );
 
     let proxy_ref = &proxy;

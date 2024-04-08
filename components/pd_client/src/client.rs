@@ -10,6 +10,7 @@ use std::{
     u64,
 };
 
+use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::{
     channel::mpsc,
     compat::{Compat, Future01CompatExt},
@@ -20,6 +21,8 @@ use futures::{
 };
 use grpcio::{EnvBuilder, Environment, WriteFlags};
 use kvproto::{
+    keyspacepb,
+    keyspacepb_grpc::KeyspaceClient,
     metapb,
     pdpb::{self, Member},
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
@@ -1115,5 +1118,29 @@ impl PdClient for RpcClient {
         self.pd_client
             .request(req, executor, LEADER_CHANGE_RETRY)
             .execute()
+    }
+
+    fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .get_all_keyspace
+            .start_coarse_timer();
+        let mut req = keyspacepb::GetAllKeyspacesRequest::default();
+        req.set_header(self.header());
+        req.set_start_id(keyspace_id);
+        req.set_limit(1);
+        let resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+            keyspace_client.get_all_keyspaces_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
+        if let Some(keyspace_meta) = resp.get_keyspaces().first() {
+            if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
+                let cfg: KeyspaceEncryptionConfig =
+                    serde_json::from_str(encryption_cfg).unwrap_or_default();
+                info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
+                return Ok(cfg);
+            }
+        }
+        Ok(KeyspaceEncryptionConfig::default())
     }
 }

@@ -164,3 +164,19 @@ pub extern "C" fn ffi_handle_link_file(
         )
     }
 }
+
+pub extern "C" fn ffi_get_keyspace_encryption(
+    proxy_ptr: RaftStoreProxyPtr,
+    keyspace_id: u32,
+) -> bool {
+    unsafe { proxy_ptr.as_ref().get_keyspace_encryption(keyspace_id) }
+}
+
+pub extern "C" fn ffi_get_master_key(proxy_ptr: RaftStoreProxyPtr) -> RawCppStringPtr {
+    unsafe {
+        proxy_ptr.as_ref().maybe_master_key().as_ref().map_or(
+            get_engine_store_server_helper().gen_cpp_string(b""),
+            |master_key| get_engine_store_server_helper().gen_cpp_string(&master_key.export()),
+        )
+    }
+}

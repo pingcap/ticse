@@ -29,6 +29,7 @@ make_static_metric! {
         min_resolved_ts,
         get_operator,
         alloc_id,
+        get_all_keyspace,
         is_recovering_marked,
         store_heartbeat,
         tso,
