@@ -2822,8 +2822,14 @@ impl MemoryConfig {
                 error!("failed to enable heap profiling"; "err" => ?e);
                 return;
             }
-            tikv_alloc::set_prof_sample(self.profiling_sample_per_bytes.0).unwrap();
-            info!("heap profiling is enabled");
+            if let Err(e) = tikv_alloc::set_prof_sample(self.profiling_sample_per_bytes.0) {
+                error!("failed to set heap profiling sample"; "err" => ?e);
+                return;
+            }
+            info!(
+                "heap profiling is enabled";
+                "sample_per_bytes" => ?self.profiling_sample_per_bytes,
+            );
         } else {
             info!("heap profiling is not enabled");
         }
@@ -2843,7 +2849,7 @@ impl ConfigManager for MemoryConfigManager {
         }
 
         if let Some(ConfigValue::Size(sample_rate)) = changes.get("profiling_sample_per_bytes") {
-            tikv_alloc::set_prof_sample(*sample_rate).unwrap();
+            tikv_alloc::set_prof_sample(*sample_rate)?;
         }
         info!("update memory config"; "config" => ?changes);
         Ok(())
