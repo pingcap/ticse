@@ -1,8 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{
-    fs::File,
-    io::Read,
-};
+use std::{fs::File, io::Read};
 
 use tempfile::NamedTempFile;
 #[cfg(not(test))]

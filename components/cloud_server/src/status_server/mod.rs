@@ -259,7 +259,10 @@ impl StatusServer {
 
         let use_jeprof = query_pairs.get("jeprof").map(|x| x.as_ref()) == Some("true");
         if use_jeprof {
-            return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, "jeprof=true is not supported on CSE"))
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "jeprof=true is not supported on CSE",
+            ));
         }
 
         let result = {
