@@ -271,12 +271,9 @@ impl StatusServer {
                 Err(e) => return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, e)),
             };
             let path = file.path();
-            if use_jeprof {
-                unreachable!();
-                // jeprof_heap_profile(path.to_str().unwrap())
-            } else {
-                read_file(path.to_str().unwrap())
-            }
+            read_file(path.to_string_lossy().as_ref())
+            // Note: file, which is a NamedTempFile, is supposed to be unlinked when
+            // it is dropped here.
         };
 
         match result {
@@ -369,7 +366,11 @@ impl StatusServer {
         assert_eq!(req.method(), Method::POST);
         let mut text = String::new();
         let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
-        let body = String::from_utf8(body_bytes.to_vec()).unwrap();
+        let body = String::from_utf8(body_bytes.to_vec());
+        if body.is_err() {
+            return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, "Body is not a valid UTF8"));
+        }
+        let body = body.unwrap();
 
         // The request body is a list of addr to be resolved joined by '+'.
         // Resolve addrs with addr2line and write the symbols each per line in

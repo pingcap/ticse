@@ -14,7 +14,7 @@ pub use self::test_utils::TEST_PROFILE_MUTEX;
 pub fn dump_one_heap_profile() -> Result<NamedTempFile, String> {
     let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
     let path = f.path();
-    dump_prof(path.to_str().unwrap()).map_err(|e| format!("dump_prof: {}", e))?;
+    dump_prof(path.to_string_lossy().as_ref()).map_err(|e| format!("dump_prof: {}", e))?;
     Ok(f)
 }
 
