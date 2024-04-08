@@ -1413,6 +1413,7 @@ impl Peer {
                     "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
                 return;
             }
+            self.last_bucket_update_meta_sequence = meta_sequence;
             let bucket_size = ctx.cfg.region_bucket_size.0;
             let estimated_size = shard.get_estimated_size();
             let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
@@ -1431,14 +1432,26 @@ impl Peer {
                 bucket_keys.dedup();
             }
             bucket_keys.push(self.region().get_end_key().to_vec());
+            if let Some(old_buckets) = self.buckets.as_ref() {
+                if old_buckets.meta.keys == bucket_keys {
+                    // Skip update if the keys are same.
+                    info!("{} skip update buckets for same keys", self.tag());
+                    return;
+                }
+            }
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
             bucket_meta.version = self.bucket_version;
             bucket_meta.incr_version(self.term());
+            info!(
+                "{} update buckets version {}, keys {}",
+                self.tag(),
+                bucket_meta.version,
+                bucket_meta.keys.len()
+            );
             let stats = new_bucket_write_stats(&bucket_meta);
             let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
             self.bucket_version = bucket_stat.meta.version;
             self.buckets = Some(bucket_stat);
-            self.last_bucket_update_meta_sequence = meta_sequence;
             if let Some(mut reader) = ctx.global.readers.get_mut(&self.region_id) {
                 reader.update(ReadProgress::RegionBuckets(
                     self.buckets.as_ref().unwrap().meta.clone(),
