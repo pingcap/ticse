@@ -125,7 +125,6 @@ mod profiling {
     const PROF_ACTIVE: &[u8] = b"prof.active\0";
     const PROF_DUMP: &[u8] = b"prof.dump\0";
     const PROF_RESET: &[u8] = b"prof.reset\0";
-    const OPT_PROF: &[u8] = b"opt.prof\0";
 
     pub fn set_prof_sample(rate: u64) -> ProfResult<()> {
         let rate = (rate as f64).log2().ceil() as usize;
@@ -177,24 +176,6 @@ mod profiling {
             }
         }
         Ok(())
-    }
-
-    pub fn is_profiling_active() -> bool {
-        match unsafe { tikv_jemalloc_ctl::raw::read(PROF_ACTIVE) } {
-            Err(_) => {
-                false
-            }
-            Ok(prof) => prof,
-        }
-    }
-
-    pub fn is_profiling_enabled() -> bool {
-        match unsafe { tikv_jemalloc_ctl::raw::read(OPT_PROF) } {
-            Err(_) => {
-                false
-            }
-            Ok(prof) => prof,
-        }
     }
 
     #[cfg(test)]
@@ -279,8 +260,5 @@ mod profiling {
     }
     pub fn set_prof_sample(_rate: u64) -> ProfResult<()> {
         Err(ProfError::MemProfilingNotEnabled)
-    }
-    pub fn is_profiling_active() -> bool {
-        false
     }
 }

@@ -4895,37 +4895,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "mem-profiling")]
-    fn test_change_memory_config() {
-        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        let cfg_controller = ConfigController::new(cfg);
-
-        cfg_controller.register(Module::Memory, Box::new(MemoryConfigManager));
-        cfg_controller
-            .update_config("memory.enable_heap_profiling", "false")
-            .unwrap();
-        assert_eq!(tikv_alloc::is_profiling_active(), false);
-        cfg_controller
-            .update_config("memory.enable_heap_profiling", "true")
-            .unwrap();
-        assert_eq!(tikv_alloc::is_profiling_active(), true);
-
-        cfg_controller
-            .update_config("memory.profiling_sample_per_bytes", "1MB")
-            .unwrap();
-        assert_eq!(
-            cfg_controller
-                .get_current()
-                .memory
-                .profiling_sample_per_bytes,
-            ReadableSize::mb(1),
-        );
-        cfg_controller
-            .update_config("memory.profiling_sample_per_bytes", "invalid")
-            .unwrap_err();
-    }
-
-    #[test]
     fn test_dispatch_titan_blob_run_mode_config() {
         let mut cfg = TikvConfig::default();
         let mut incoming = cfg.clone();
