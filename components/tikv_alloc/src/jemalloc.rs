@@ -181,8 +181,8 @@ mod profiling {
 
     pub fn is_profiling_active() -> bool {
         match unsafe { tikv_jemalloc_ctl::raw::read(PROF_ACTIVE) } {
-            Err(e) => {
-                panic!("is_profiling_active: {:?}", e);
+            Err(_) => {
+                false
             }
             Ok(prof) => prof,
         }
@@ -190,9 +190,8 @@ mod profiling {
 
     pub fn is_profiling_enabled() -> bool {
         match unsafe { tikv_jemalloc_ctl::raw::read(OPT_PROF) } {
-            Err(e) => {
-                // Shouldn't be possible since mem-profiling is set
-                panic!("is_profiling_enabled: {:?}", e);
+            Err(_) => {
+                false
             }
             Ok(prof) => prof,
         }
