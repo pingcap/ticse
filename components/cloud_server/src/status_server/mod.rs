@@ -272,8 +272,8 @@ impl StatusServer {
             };
             let path = file.path();
             read_file(path.to_string_lossy().as_ref())
-            // Note: file, which is a NamedTempFile, is supposed to be unlinked when
-            // it is dropped here.
+            // Note: file, which is a NamedTempFile, is supposed to be unlinked
+            // when it is dropped here.
         };
 
         match result {
@@ -368,7 +368,10 @@ impl StatusServer {
         let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
         let body = String::from_utf8(body_bytes.to_vec());
         if body.is_err() {
-            return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, "Body is not a valid UTF8"));
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Body is not a valid UTF8",
+            ));
         }
         let body = body.unwrap();
 
