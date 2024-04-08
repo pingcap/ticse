@@ -190,9 +190,10 @@ impl<'a> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
     }
 
-    pub fn handle_msgs(&mut self, msgs: &mut Vec<PeerMsg>) {
+    #[allow(clippy::vec_box)]
+    pub fn handle_msgs(&mut self, msgs: &mut Vec<Box<PeerMsg>>) {
         for m in msgs.drain(..) {
-            match m {
+            match *m {
                 PeerMsg::RaftMessage(msg) => {
                     let msg_type = msg.get_message().get_msg_type();
                     let from_store = msg.get_from_peer().get_store_id();
@@ -232,6 +233,9 @@ impl<'a> PeerMsgHandler<'a> {
                 }
                 PeerMsg::PrepareCommitMergeResult(res, commit_index) => {
                     self.on_prepared_commit_merge(res, commit_index);
+                }
+                PeerMsg::PrepareTxnFileResult(entry_index) => {
+                    self.on_prepared_txn_file(entry_index);
                 }
             }
         }
@@ -504,7 +508,10 @@ impl<'a> PeerMsgHandler<'a> {
 
         if msg.has_merge_target() {
             fail_point!("on_has_merge_target", |_| Ok(()));
-            self.on_stale_merge(msg.get_merge_target().get_id());
+            self.on_stale_merge(
+                msg.get_merge_target().get_id(),
+                msg.get_from_peer().get_id(),
+            );
             return Ok(());
         }
 
@@ -656,13 +663,7 @@ impl<'a> PeerMsgHandler<'a> {
                 true
             }
             cmp::Ordering::Greater => {
-                if self.fsm.peer.maybe_destroy() {
-                    self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
-                        region_id: self.region_id(),
-                    });
-                } else {
-                    self.ctx.raft_metrics.message_dropped.applying_snap.inc();
-                }
+                self.maybe_destroy();
                 true
             }
             cmp::Ordering::Equal => false,
@@ -690,24 +691,18 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "to_peer" => ?msg.get_to_peer(),
         );
-        if self.fsm.peer.maybe_destroy() {
-            // Destroy the apply fsm first, wait for the reply msg from apply fsm
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
-                region_id: self.region_id(),
-            });
-        } else {
-            self.ctx.raft_metrics.message_dropped.applying_snap.inc();
-        }
+        self.maybe_destroy();
     }
 
-    fn on_stale_merge(&mut self, target_region_id: u64) {
+    fn on_stale_merge(&mut self, target_region_id: u64, from_peer_id: u64) {
         if self.fsm.peer.pending_remove {
             return;
         }
         info!(
             "successful merge can't be continued, try to gc stale peer";
             "tag" => self.peer.tag(),
-            "peer_id" => self.fsm.peer_id(),
+            "from_peer_id" => from_peer_id,
+            "to_peer_id" => self.fsm.peer_id(),
             "target_region_id" => target_region_id,
             "merge_state" => ?self.fsm.peer.pending_merge_state,
         );
@@ -716,12 +711,7 @@ impl<'a> PeerMsgHandler<'a> {
         // index. If the merge succeed, all source peers are impossible in apply
         // snapshot state and must be initialized.
         // So `maybe_destroy` must succeed here.
-        if self.fsm.peer.maybe_destroy() {
-            // Destroy the apply fsm first, wait for the reply msg from apply fsm
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
-                region_id: self.region_id(),
-            });
-        }
+        self.maybe_destroy();
     }
 
     // Returns `Vec<(u64, bool)>` indicated (source_region_id, merge_to_this_peer)
@@ -809,7 +799,19 @@ impl<'a> PeerMsgHandler<'a> {
                 target_overbound,
                 source_require_empty,
                 target_require_empty,
+                inconsistent_encryption_key,
             } = check_result;
+
+            // If the two regions belongs to different keyspaces,
+            // `inconsistent_encryption_key` will always be false.
+            if inconsistent_encryption_key {
+                return Err(kvengine::Error::CheckMerge(format!(
+                    "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    IdVer::new(id, version),
+                    IdVer::new(target_id, target_version)
+                ))
+                .into());
+            }
 
             if source_overbound || target_overbound {
                 let parameter = TrimOverBoundParameter {
@@ -1412,13 +1414,9 @@ impl<'a> PeerMsgHandler<'a> {
             not_leader.set_region_id(self.region_id());
             let leader_id = self.peer.leader_id();
             if leader_id != 0 {
-                let leader_peer = self
-                    .region()
-                    .get_peers()
-                    .iter()
-                    .find(|p| p.id == leader_id)
-                    .unwrap();
-                not_leader.set_leader(leader_peer.clone());
+                if let Some(p) = self.region().get_peers().iter().find(|p| p.id == leader_id) {
+                    not_leader.set_leader(p.clone());
+                }
             }
             callback.invoke_with_response(resp);
             return;
@@ -1601,10 +1599,10 @@ impl<'a> PeerMsgHandler<'a> {
             let change_set = store.restored_snapshot.take().unwrap().0;
             let reg = MsgRegistration::new(&self.peer);
             self.ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
-            self.ctx
-                .apply_msgs
-                .msgs
-                .push(ApplyMsg::PrepareChangeSet(change_set));
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+                cs: change_set,
+                encryption_key: self.peer.encryption_key.clone(),
+            });
         }
     }
 
@@ -1655,6 +1653,13 @@ impl<'a> PeerMsgHandler<'a> {
             source: res.unwrap(),
             commit_index,
         });
+    }
+
+    pub(crate) fn on_prepared_txn_file(&mut self, entry_index: u64) {
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::ResumeTxnFile(entry_index));
     }
 
     pub(crate) fn update_max_lag_metrics(&mut self) {
@@ -2200,6 +2205,21 @@ impl<'a> PeerMsgHandler<'a> {
             if shard.check_need_gc_tombstones(safe_ts) {
                 kv.trigger_compact(shard.id_ver());
             }
+        }
+    }
+
+    fn maybe_destroy(&mut self) {
+        if self.fsm.peer.maybe_destroy(self.ctx) {
+            // Destroy the apply fsm first, wait for the reply msg from apply fsm
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
+                region_id: self.region_id(),
+            });
+        } else {
+            self.ctx
+                .raft_metrics
+                .message_dropped
+                .region_tombstone_peer
+                .inc();
         }
     }
 }

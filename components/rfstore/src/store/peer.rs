@@ -14,7 +14,7 @@ use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY};
+use kvengine::{get_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY};
 use kvproto::{
     disk_usage::DiskUsage,
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -464,7 +464,7 @@ pub(crate) struct Peer {
     /// True if the peer is being destroyed, but waiting for dependents empty.
     pub(crate) delay_destroy: bool,
     /// True if the delay_destroy is caused by successful commit merge.
-    pub(crate) delay_destroy_merged: bool,
+    pub(crate) delay_destroy_merged_target: Option<Region>,
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
@@ -578,7 +578,7 @@ impl Peer {
             down_peer_ids: vec![],
             pending_remove: false,
             delay_destroy: false,
-            delay_destroy_merged: false,
+            delay_destroy_merged_target: None,
             leader_missing_time: Some(Instant::now()),
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
@@ -644,7 +644,7 @@ impl Peer {
         self.raft_group.raft.raft_log.last_index() + 1
     }
 
-    pub(crate) fn maybe_destroy(&mut self) -> bool {
+    pub(crate) fn maybe_destroy(&mut self, ctx: &RaftContext) -> bool {
         if self.pending_remove {
             info!(
                 "is being destroyed, skip";
@@ -672,6 +672,14 @@ impl Peer {
             );
             return false;
         }
+        if !self.dependents_is_empty_or_only_self(ctx) {
+            info!(
+                "region has dependent, wait for destroy";
+                "tag" => self.tag(),
+                "peer_id" => self.peer.get_id(),
+            );
+            return false;
+        }
         self.pending_remove = true;
         true
     }
@@ -679,7 +687,7 @@ impl Peer {
     pub(crate) fn destroy(
         &mut self,
         raft_wb: &mut rfengine::WriteBatch,
-        merged_by_target: bool,
+        merged_target: Option<Region>,
     ) -> Result<()> {
         let t = Instant::now();
 
@@ -700,16 +708,21 @@ impl Peer {
         if !self.get_store().is_initialized() {
             region.mut_peers().push(self.peer.clone());
         }
+        let merge_state = if self.pending_merge_state.is_some() {
+            self.pending_merge_state.clone()
+        } else {
+            merged_target.map(|r| {
+                let mut merge_state = MergeState::default();
+                merge_state.set_target(r);
+                merge_state
+            })
+        };
         write_peer_state(
             raft_wb,
             self.peer_id(),
             &region,
             PeerState::Tombstone,
-            if merged_by_target {
-                self.pending_merge_state.clone()
-            } else {
-                None
-            },
+            merge_state,
         );
 
         self.pending_reads.clear_all(Some(self.region_id));
@@ -814,19 +827,16 @@ impl Peer {
         self.get_pending_snapshot().is_some()
     }
 
-    pub fn ready_to_handle_pending_snapshot(&self, ctx: &RaftContext) -> bool {
-        // We can't apply snapshot until dependents are empty, because applying snapshot
-        // will clear meta and truncate raft logs which makes other peers fail
-        // to recover. If ourself is the last dependent, we can apply snapshot.
-        let mut ready = true;
+    pub fn dependents_is_empty_or_only_self(&self, ctx: &RaftContext) -> bool {
+        let mut empty_or_only_self = true;
         ctx.global
             .engines
             .raft
             .with_dependents(self.region_id, |dependents| {
-                ready = dependents.is_empty()
+                empty_or_only_self = dependents.is_empty()
                     || (dependents.len() == 1 && dependents.contains(&self.region_id))
             });
-        ready
+        empty_or_only_self
     }
 
     #[inline]
@@ -1528,7 +1538,10 @@ impl Peer {
             return;
         }
         if self.has_pending_snapshot() {
-            if !self.ready_to_handle_pending_snapshot(ctx) {
+            if !self.dependents_is_empty_or_only_self(ctx) {
+                // We can't apply snapshot until dependents are empty, because applying snapshot
+                // will clear meta and truncate raft logs which makes other peers fail
+                // to recover. If ourself is the last dependent, we can apply snapshot.
                 debug!(
                     "not ready to handle pending snapshot, skip";
                     "tag" => self.tag(),
@@ -1755,6 +1768,7 @@ impl<'a> PreprocessRef<'a> {
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
             return None;
         }
+        *self.preprocessed_index = entry.index;
         let mut no_kv = entry.data.is_empty();
         if let Some(cmd) = get_preprocess_cmd(entry) {
             no_kv = true;
@@ -1762,6 +1776,11 @@ impl<'a> PreprocessRef<'a> {
                 let custom_req = cmd.get_custom_request();
                 if is_engine_meta_log(custom_req.get_data()) {
                     if let Err(e) = self.preprocess_change_set(ctx, entry, custom_req) {
+                        preprocess_err = Some(e);
+                    }
+                } else if is_txn_file_ref(custom_req.get_data()) {
+                    no_kv = false;
+                    if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
                         preprocess_err = Some(e);
                     }
                 }
@@ -1788,7 +1807,6 @@ impl<'a> PreprocessRef<'a> {
         if no_kv {
             self.try_advance_meta(ctx, entry);
         }
-        *self.preprocessed_index = entry.index;
         preprocess_err
     }
 
@@ -1896,7 +1914,10 @@ impl<'a> PreprocessRef<'a> {
                 ctx.remove_dependent(parent_id, self.region_id());
             }
         }
-        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet(cs));
+        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+            cs,
+            encryption_key: self.encryption_key.clone(),
+        });
         Ok(())
     }
 
@@ -1934,12 +1955,26 @@ impl<'a> PreprocessRef<'a> {
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
 
+        // Peer's encryption_key should be updated when branching with encryption
+        // enabled.
+        if let Some(en) = ctx.kv {
+            let master_key = en.get_master_key();
+            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
+                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            *self.encryption_key = encryption_key;
+        }
+
         // Set pending truncate raft log to trigger TiFlash acquiring latest snapshot.
         let old = self.pending_truncate.replace((entry.term, entry.index));
         info!(
             "{} set pending truncate raft log for restore_shard, term {} index {} old {:?}",
             tag, entry.term, entry.index, old
         );
+        // We use the last_index to set learner_skip_idx, but the last_index may not be
+        // committed and later truncated, so we need to check and update it here.
+        if *self.learner_skip_idx > entry.index - 1 {
+            *self.learner_skip_idx = entry.index - 1;
+        }
     }
 
     pub(crate) fn preprocess_pending_splits(
@@ -2058,6 +2093,15 @@ impl<'a> PreprocessRef<'a> {
         // shard_meta has updated, we also need to set the new version's raft state.
         self.write_raft_state(ctx);
         *self.preprocessed_region = Some(new_region.clone());
+        // Update peer's encryption_key when split a whole keyspace with encryption
+        // enabled.
+        if let Some(en) = ctx.kv {
+            let master_key = en.get_master_key();
+            let encryption_key = new_meta
+                .get_property(ENCRYPTION_KEY)
+                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            *self.encryption_key = encryption_key;
+        }
     }
 
     pub(crate) fn preprocess_prepare_merge(
@@ -2083,15 +2127,12 @@ impl<'a> PreprocessRef<'a> {
         merge_state.set_commit(entry.index);
         merge_state.set_min_index(prepare_merge.get_min_index());
         let parent_meta = self.shard_meta().clone();
-        let parent_snap = parent_meta.to_change_set().take_snapshot();
-        ctx.apply_msgs
-            .msgs
-            .push(ApplyMsg::PendingPrepareMerge(parent_snap, entry.index));
         let mut new_meta = parent_meta;
         new_meta.prepare_merge(entry.index);
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, Some(merge_state.clone()));
         *self.pending_merge_state = Some(merge_state);
+        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareMerge);
     }
 
     pub(crate) fn preprocess_rollback_merge(
@@ -2164,14 +2205,7 @@ impl<'a> PreprocessRef<'a> {
             PeerState::Tombstone,
             Some(merge_state),
         );
-        let parent_snap = new_meta
-            .parent
-            .as_ref()
-            .unwrap()
-            .to_change_set()
-            .take_snapshot();
         let apply_msg = ApplyMsg::PrepareCommitMerge {
-            parent_snap,
             source,
             commit_index: entry.index,
         };
@@ -2219,6 +2253,29 @@ impl<'a> PreprocessRef<'a> {
             }
             *self.preprocessed_region = Some(region);
         }
+    }
+
+    pub(crate) fn preprocess_txn_file_ref(
+        &mut self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &Entry,
+        custom_req: &CustomRequest,
+    ) -> Result<()> {
+        let custom_data = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        let txn_file_ref = custom_data.get_txn_file_ref()?;
+        if ctx.kv.is_none() {
+            // kv is none in restore, we don't need to load txn file.
+            return Ok(());
+        }
+        let kv = ctx.kv.unwrap();
+        let chunk_manager = kv.get_txn_chunk_manager();
+        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+            return Ok(());
+        }
+        ctx.apply_msgs
+            .msgs
+            .push(ApplyMsg::PrepareTxnFile(txn_file_ref, entry.index));
+        Ok(())
     }
 }
 
@@ -3153,7 +3210,10 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
-            if rlog::is_engine_meta_log(data) || rlog::is_trigger_trim_over_bound(data) {
+            if rlog::is_engine_meta_log(data)
+                || rlog::is_trigger_trim_over_bound(data)
+                || rlog::is_txn_file_ref(data)
+            {
                 ctx.insert(ProposalContext::PRE_PROCESS);
             } else if self.encryption_key.is_some() {
                 // only encrypt entry with user data.
@@ -3381,13 +3441,17 @@ impl Peer {
         // check must be passed if the previous check that `pending_conf_index`
         // should be less than or equal to `self.get_store().applied_index()` is
         // passed.
-        if self.get_store().applied_index_term() != self.term() {
+        let store = self.get_store();
+        if store.applied_index_term() != self.term() {
             return Err(box_err!(
                 "{} peer has not applied to current term, applied_term {}, current_term {}",
                 self.tag(),
-                self.get_store().applied_index_term(),
+                store.applied_index_term(),
                 self.term()
             ));
+        }
+        if !store.initial_flushed() {
+            return Err(box_err!("{} peer has not initial flushed", self.tag()));
         }
         if let Some(index) = self.cmd_epoch_checker.propose_check_epoch(req, self.term()) {
             return Ok(Either::Right(index));
@@ -3727,6 +3791,9 @@ pub struct PreprocessRef<'a> {
     pub last_committed_split_idx: &'a mut u64,
     pub pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
     pub pending_merge_state: &'a mut Option<MergeState>,
+    pub learner_skip_idx: &'a mut u64,
+
+    pub encryption_key: &'a mut Option<EncryptionKey>,
 }
 
 impl<'a> PreprocessRef<'a> {
@@ -3741,6 +3808,8 @@ impl<'a> PreprocessRef<'a> {
             preprocessed_index,
             first_no_kv_idx,
             last_no_kv_idx,
+            learner_skip_idx,
+            encryption_key,
         ) = (
             &mut peer.peer,
             &mut peer.last_committed_split_idx,
@@ -3749,6 +3818,8 @@ impl<'a> PreprocessRef<'a> {
             &mut peer.preprocessed_index,
             &mut peer.first_no_kv_idx,
             &mut peer.last_no_kv_idx,
+            &mut peer.learner_skip_idx,
+            &mut peer.encryption_key,
         );
 
         let store = peer.raft_group.mut_store();
@@ -3772,6 +3843,8 @@ impl<'a> PreprocessRef<'a> {
             last_committed_split_idx,
             pending_truncate,
             pending_merge_state,
+            learner_skip_idx,
+            encryption_key,
         }
     }
 

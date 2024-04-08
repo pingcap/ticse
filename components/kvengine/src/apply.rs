@@ -274,7 +274,12 @@ impl EngineCore {
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
         } else {
             // If there is no L0Create, it means the mem-table is empty during flush.
-            if new_mem_tbls.len() > 1 && new_mem_tbls.last().unwrap().is_empty() {
+            // It's possible that the mem-table is not empty but doesn't have any data.
+            // So we need to use has_data_in_range to check.
+            let last = new_mem_tbls.last().unwrap();
+            if new_mem_tbls.len() > 1
+                && !last.has_data_in_range(shard.inner_start(), shard.inner_end())
+            {
                 let last = new_mem_tbls.pop().unwrap();
                 let new_data = ShardData::new(
                     old_data.range.clone(),
@@ -297,7 +302,9 @@ impl EngineCore {
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
 
-        let (l0s, blob_tbl_map, scfs, lock_txn_files) =
+        // initial_flush do not carry TXN_FILE_REF property, `lock_txn_files` is always
+        // empty.
+        let (l0s, blob_tbl_map, scfs, _lock_txn_files) =
             create_snapshot_tables(initial_flush, cs, self.opts.for_restore);
         let mut max_flushed_mem_tbl_version = 0;
         mem_tbls.retain(|x| {
@@ -319,25 +326,19 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             scfs,
             data.unloaded_tbls.clone(),
-            lock_txn_files,
+            data.lock_txn_files.clone(),
             data.limiter.clone(),
         );
+        info!("{} apply_initial_flush", shard.tag(); "lock txn files" => ?new_data.lock_txn_files);
         shard.set_data(new_data);
         shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
-
-        if initial_flush.has_properties() {
-            let props = initial_flush.get_properties();
-            debug!("{} apply_initial_flush: overwrite properties", shard.tag(); "props" => ?props, "old" => ?shard.properties,);
-            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
-            for (key, val) in props.keys.iter().zip(props.values.iter()) {
-                shard.set_property(key, val);
-            }
-        }
 
         store_bool(&shard.initial_flushed, true);
         // Switched memtables can't be flushed until initial flush finished, so we
         // trigger it actively.
-        self.trigger_flush(shard);
+        if let Err(err) = self.trigger_flush(shard) {
+            warn!("{} trigger_flush error: {:?}", shard.tag(), err);
+        }
     }
 
     fn apply_compaction(&self, shard: &Shard, cs: &ChangeSet) {

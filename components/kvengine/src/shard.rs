@@ -95,15 +95,12 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) parent_snap: RwLock<Option<pb::Snapshot>>,
-
     pub(crate) encryption_key: Option<EncryptionKey>,
 }
 
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
 // * `is_property_need_flush`
-// * `PROPERTIES_NEED_INITIAL_FLUSH`
 // * `is_property_change_set`
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
@@ -132,12 +129,6 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub fn is_property_need_flush(key: &str) -> bool {
     !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
 }
-
-/// Split/merge process would probably bring inconsistent between peers, and we
-/// utilize initial flush to fix the inconsistency.
-/// PROPERTIES_NEED_INITIAL_FLUSH are properties should be overwritten during
-/// initial flush by leader.
-pub const PROPERTIES_NEED_INITIAL_FLUSH: &[&str] = &[DEL_PREFIXES_KEY];
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -183,7 +174,6 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            parent_snap: RwLock::new(None),
             encryption_key,
         };
         {
@@ -233,8 +223,6 @@ impl Shard {
             store_bool(&shard.initial_flushed, true);
         } else {
             shard.parent_id = cs.get_parent().shard_id;
-            let mut guard = shard.parent_snap.write().unwrap();
-            *guard = Some(cs.get_parent().get_snapshot().clone());
         }
         shard.base_version.store(snap.base_version, Release);
         shard.meta_seq.store(cs.sequence, Release);
@@ -484,6 +472,10 @@ impl Shard {
         }
     }
 
+    pub fn del_property(&self, key: &str) {
+        self.properties.remove(key);
+    }
+
     pub(crate) fn load_mem_table_version(&self) -> u64 {
         self.get_base_version() + self.write_sequence.load(Acquire)
     }
@@ -535,6 +527,10 @@ impl Shard {
             self.max_ts.load(Ordering::Relaxed),
             self.get_data().get_mem_table_max_ts(),
         )
+    }
+
+    pub fn get_sst_max_ts(&self) -> u64 {
+        self.sst_max_ts.load(Ordering::Relaxed)
     }
 
     pub fn get_estimated_kv_size(&self) -> u64 {

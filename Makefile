@@ -459,12 +459,12 @@ x-build-dist-debug:
 test-cloud-engine:
 	cargo test \
 		-p kvengine -p rfstore -p rfengine \
-		-p cse-ctl -p tikv-worker \
+		-p cse-ctl -p tikv-worker -p cloud_worker \
 		-p test_cloud_server -p test_pd_client \
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client \
 		--tests
 
 test-cloud-engine-integration:
-	# --test-threads=1 to run test case in serial for stability.
-	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=1 --nocapture
+	# --test-threads=2 to limit work loads for stability.
+	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=2 --nocapture

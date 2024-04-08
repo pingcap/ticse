@@ -79,11 +79,12 @@ use crate::{
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
             commands::{
-                self, Command, RawExt, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo,
+                self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
+                ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
             },
             flow_controller::{FlowControlHelper, FlowController},
-            latch::{Latches, Lock},
+            latch::Lock,
+            region_latch::GlobalLatches,
             sched_pool::{tls_collect_query, tls_collect_scan_details, SchedPool},
             Error, ErrorInner, ProcessResult,
         },
@@ -158,9 +159,15 @@ struct TaskContext {
 }
 
 impl TaskContext {
-    fn new(task: Task, cb: SchedulerTaskCallback, prepared_latches: Option<Lock>) -> TaskContext {
+    fn new(
+        mut task: Task,
+        cb: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+    ) -> TaskContext {
         let tag = task.cmd.tag();
         let lock = prepared_latches.unwrap_or_else(|| task.cmd.gen_lock());
+        task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id); // keyspace_id may be fixed in `Lock::new`.
+
         // The initial locks should be either all acquired or all not acquired.
         assert!(lock.owned_count == 0 || lock.owned_count == lock.required_hashes.len());
         // Write command should acquire write lock.
@@ -249,7 +256,9 @@ struct SchedulerInner<L: LockManager> {
     id_alloc: CachePadded<AtomicU64>,
 
     // write concurrency control
-    latches: Latches,
+    latches: GlobalLatches,
+
+    engine: Option<kvengine::Engine>,
 
     sched_pending_write_threshold: usize,
 
@@ -258,6 +267,9 @@ struct SchedulerInner<L: LockManager> {
 
     // high priority commands and system commands will be delivered to this pool
     high_priority_pool: SchedPool,
+
+    // txn file worker pool for preparing txn files.
+    txn_file_worker_pool: tokio::runtime::Runtime,
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
@@ -445,7 +457,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let inner = Arc::new(SchedulerInner {
             task_slots,
             id_alloc: AtomicU64::new(0).into(),
-            latches: Latches::new(config.scheduler_concurrency),
+            latches: GlobalLatches::new(config.scheduler_concurrency),
+            engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
             worker_pool: SchedPool::new(
@@ -462,6 +475,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 feature_gate.clone(),
                 "sched-high-pri-pool",
             ),
+            txn_file_worker_pool: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(config.scheduler_txn_file_worker_pool_size)
+                .thread_name("txn-file-worker-pool")
+                .enable_all()
+                .build()
+                .unwrap(),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -545,11 +564,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .get(priority_tag)
             .inc();
 
+        let region_id = cmd.ctx().get_region_id();
+        tikv_util::set_current_region(region_id);
+        if cmd.can_build_txn_file() {
+            self.build_and_schedule_txn_file_cmd(tag, cid, cmd, callback, prepared_latches);
+            return;
+        }
+        let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner
                 .new_task_context(Task::new(cid, tracker, cmd), callback, prepared_latches)
         });
+        tctx.lock.set_region_id_start_ts(region_id, ts);
 
         if self.inner.latches.acquire(&mut tctx.lock, cid) {
             fail_point!("txn_scheduler_acquire_success");
@@ -1291,7 +1318,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 .store_lock_changes(cid, woken_up_resumable_entries);
         }
 
-        if to_be_write.modifies.is_empty() {
+        if to_be_write.modifies.is_empty() && to_be_write.txn_file.is_none() {
             scheduler.on_write_finished(cid, pr, Ok(()), lock_guards, false, false, tag);
             return;
         }
@@ -1734,6 +1761,89 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 .lock_wait_queues
                 .push_lock_wait(entry, Default::default());
         }
+    }
+
+    // Build commands with `can_build_txn_file() == true` to TxnFileCommand, and
+    // re-schedule it.
+    fn build_and_schedule_txn_file_cmd(
+        &self,
+        tag: CommandKind,
+        cid: u64,
+        cmd: Command,
+        callback: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+    ) {
+        let sched = self.clone();
+        let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
+        self.inner.txn_file_worker_pool.spawn_blocking(move || {
+            let region_id = cmd.ctx().get_region_id();
+            tikv_util::set_current_region(region_id);
+
+            let chunks_id = txn_file::command_chunks_to_load(&cmd);
+            let start = Instant::now();
+            if let Err(err) = manager.prepare_txn_chunks(chunks_id) {
+                callback.execute(ProcessResult::Failed {
+                    err: StorageErrorInner::Other(box_err!(err)).into(),
+                });
+                return;
+            }
+            let prepare_dur = start.saturating_elapsed();
+            SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
+                .get(tag)
+                .prepare
+                .observe(prepare_dur.as_secs_f64());
+            info!("build_and_schedule_txn_file_cmd: prepare txn file chunks";
+                "region_id" => region_id,
+                "cid" => cid,
+                "chunks_id" => ?chunks_id,
+                "chunks_count" => chunks_id.len(),
+                "takes" => ?prepare_dur,
+            );
+
+            sched
+                .clone()
+                .get_sched_pool(cmd.priority())
+                .pool
+                .spawn(async move {
+                    let snap_ctx = SnapContext {
+                        pb_ctx: cmd.ctx(),
+                        ..Default::default()
+                    };
+                    match unsafe {
+                        with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx))
+                    }
+                    .await
+                    {
+                        Ok(snapshot) => {
+                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                            let txn_file_cmd =
+                                match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                                    Ok(txn_file_cmd) => txn_file_cmd,
+                                    Err(err) => {
+                                        callback.execute(ProcessResult::Failed {
+                                            err: StorageError::from(err),
+                                        });
+                                        return;
+                                    }
+                                };
+                            sched.schedule_command(
+                                Some(cid),
+                                txn_file_cmd,
+                                callback,
+                                prepared_latches,
+                            );
+                        }
+                        Err(err) => {
+                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+                            info!("get snapshot failed"; "cid" => cid, "err" => ?err);
+                            callback.execute(ProcessResult::Failed {
+                                err: StorageError::from(err),
+                            });
+                        }
+                    }
+                })
+                .unwrap();
+        });
     }
 }
 
