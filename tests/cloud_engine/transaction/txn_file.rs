@@ -374,7 +374,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -386,7 +385,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -411,7 +409,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -474,7 +471,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -496,7 +492,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();

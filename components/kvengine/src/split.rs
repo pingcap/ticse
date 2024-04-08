@@ -199,7 +199,7 @@ impl Engine {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
         }
         if source_shard.has_txn_file_locks() {
-            return Err(Error::CheckMerge("source has txn file data".to_string()));
+            return Err(Error::CheckMerge("source has txn file locks".to_string()));
         }
 
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;

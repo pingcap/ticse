@@ -276,7 +276,7 @@ pub fn raw_end_key(region: &metapb::Region) -> Vec<u8> {
     }
     let mut slice = region.end_key.as_slice();
     decode_bytes(&mut slice, false).unwrap_or_else(|err| {
-        panic!("failed to decode end_key of region {:?}: {:?}", region, err);
+        panic!("decode_bytes: {:?}: {:?}", region, err);
     })
 }
 

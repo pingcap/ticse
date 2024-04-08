@@ -688,7 +688,9 @@ impl Applier {
                 let switch_mem_table_size = cl.get_switch_mem_table();
                 if self.mut_mem_table_state(engine).mem_table_size >= switch_mem_table_size {
                     wb.set_switch_mem_table();
-                    wb.set_force_switch_mem_table();
+                    if switch_mem_table_size == 0 {
+                        wb.set_force_switch_mem_table();
+                    }
                 }
             }
             TYPE_TRIGGER_TRIM_OVER_BOUND => {

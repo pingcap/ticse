@@ -18,6 +18,7 @@ pub struct WriteBatch {
     properties: HashMap<String, BytesMut>,
     sequence: u64,
     switch_mem_table: bool,
+    // To switch mem table forcedly even if it's empty.
     force_switch_mem_table: bool,
     inner_key_off: usize,
 }
