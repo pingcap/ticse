@@ -536,22 +536,16 @@ impl Applier {
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
-                    if item.is_value_empty() {
-                        panic!(
-                            "{} apply txn file ref: primary lock not found, primary_key {}, start_ts {}, lock_txn_file {:?}",
-                            self.tag(),
-                            &Value::key(primary_key),
-                            start_ts,
-                            lock_txn_file,
-                        );
-                    }
                     let primary_lock =
                         txn_types::Lock::parse(item.get_value()).unwrap_or_else(|err| {
                             panic!(
-                                "{} apply txn file ref: parse lock error: {:?}, value {}",
+                                "{} apply txn file ref: parse lock error: {:?}, value {}, primary_key {}, start_ts {}, lock_txn_file {:?}",
                                 self.tag(),
                                 err,
-                                &Value::value(item.get_value())
+                                &Value::value(item.get_value()),
+                                &Value::key(primary_key),
+                                start_ts,
+                                lock_txn_file,
                             );
                         });
                     info!(
@@ -2262,7 +2256,7 @@ impl ApplyContext {
                 bucket_stat: applier.buckets.take().map(Box::new),
             };
             let region_id = applier.region.get_id();
-            let msg = PeerMsg::ApplyResult(apply_res);
+            let msg = Box::new(PeerMsg::ApplyResult(apply_res));
             if let Err(err) = router.peer_sender.send((region_id, msg)) {
                 warn!("send apply result error {:?}", err);
             }

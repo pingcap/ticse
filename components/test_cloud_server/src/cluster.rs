@@ -890,8 +890,6 @@ where
     Err(last_err.unwrap())
 }
 
-/// A extended version of `try_wait` which can save and return an extra value
-/// from `f`.
 pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> std::result::Result<T, E>
 where
     F: FnMut() -> std::result::Result<T, E>,

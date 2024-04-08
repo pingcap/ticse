@@ -397,14 +397,14 @@ async fn verify_cluster(cluster: &mut ServerCluster) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
-    let res = try_wait_result(
+    try_wait_result(
         || {
             let stats = cluster.get_data_stats();
             stats.check_data().map_err(|err| (err, stats))
         },
         20,
-    );
-    assert!(res.is_ok(), "check_data failed: {:?}", res);
+    )
+    .expect("check_data failed");
     cluster.wait_region_version_match();
     try_wait_result(
         || {

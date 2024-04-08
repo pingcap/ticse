@@ -609,7 +609,7 @@ impl TxnFileCommand {
         resolve_keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let res = if commit_ts.is_zero() {
-            return self.process_rollback(snap_access, resolve_keys);
+            self.process_rollback(snap_access, resolve_keys)
         } else {
             self.process_commit(snap_access, commit_ts, resolve_keys)
         };

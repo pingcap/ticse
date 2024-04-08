@@ -46,7 +46,13 @@ use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
     proto::kvrpcpb::Mutation as KvMutation, CheckLevel, IntoOwnedRange, TransactionOptions,
 };
-use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, time::Instant, warn};
+use tikv_util::{
+    box_err,
+    codec::bytes::{decode_bytes, encode_bytes},
+    debug, error, info,
+    time::Instant,
+    warn,
+};
 
 use crate::{
     must_wait, try_wait, try_wait_result,
@@ -976,22 +982,12 @@ impl ClusterClient {
         region
     }
 
-    pub fn scan_regions(&mut self, raw_start: &[u8], raw_end: &[u8]) -> Result<Vec<RawRegion>> {
+    fn scan_regions(&mut self, raw_start: &[u8], raw_end: &[u8]) -> Result<Vec<RawRegion>> {
         if !raw_end.is_empty() && raw_start >= raw_end {
             return Ok(vec![]);
         }
-        try_wait_result(
-            || {
-                let regions = self.scan_regions_impl(raw_start, raw_end)?;
-                check_regions_boundary(raw_start, raw_end, false, &regions)?;
-                Ok(regions)
-            },
-            30,
-        )
-    }
 
-    fn scan_regions_impl(&mut self, raw_start: &[u8], raw_end: &[u8]) -> Result<Vec<RawRegion>> {
-        let mut regions = vec![];
+        let mut raw_regions: Vec<RawRegion> = vec![];
         let mut encoded_start = encode_bytes(raw_start);
         let encoded_end = encode_bytes(raw_end);
         loop {
@@ -1002,7 +998,7 @@ impl ClusterClient {
                         encoded_end.clone(),
                         SCAN_REGIONS_MAX_BATCH_SIZE,
                     ))?;
-                    info!(
+                    debug!(
                         "scan_regions: {:?}, start {}, end {}",
                         batch,
                         &Value::key(&encoded_start),
@@ -1016,19 +1012,43 @@ impl ClusterClient {
                 },
                 10,
             )?;
+
+            // Handle overlapping with previous batch.
+            if !raw_regions.is_empty() {
+                let raw_first_key = decode_bytes(&mut batch.first().unwrap().start_key(), false)
+                    .map_err(|err| (err, batch.first()))
+                    .expect("decode_bytes");
+                if raw_regions.last().unwrap().end_key() != raw_first_key {
+                    let idx = raw_regions
+                        .iter()
+                        .rev()
+                        .position(|r| r.start_key() <= raw_first_key.as_slice())
+                        .unwrap();
+                    encoded_start = encode_bytes(raw_regions[idx].start_key());
+                    raw_regions.truncate(idx);
+                    continue;
+                }
+            }
+
             encoded_start = batch.last().unwrap().end_key().to_vec();
             for mut region in batch {
                 let mut raw_region: RawRegion = region.take_region().into();
                 raw_region.update_leader(region.get_leader());
                 self.update_cache_by_id(raw_region.id, Some(raw_region.clone()));
-                regions.push(raw_region);
+                raw_regions.push(raw_region);
             }
             if compare_region_end_key(&encoded_start, &encoded_end).is_ge() {
                 break;
             }
         }
 
-        Ok(regions)
+        check_regions_boundary(raw_start, raw_end, false, &raw_regions).unwrap_or_else(|err| {
+            panic!(
+                "check_regions_boundary, err {:?}, regions {:?}",
+                err, raw_regions
+            )
+        });
+        Ok(raw_regions)
     }
 
     pub fn clear_region_cache(&mut self) {
