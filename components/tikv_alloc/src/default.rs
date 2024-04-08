@@ -24,6 +24,14 @@ pub fn deactivate_prof() -> ProfResult<()> {
     Err(ProfError::MemProfilingNotEnabled)
 }
 
+pub fn set_prof_sample(_rate: u64) -> ProfResult<()> {
+    Err(ProfError::MemProfilingNotEnabled)
+}
+
+pub fn is_profiling_active() -> bool {
+    false
+}
+
 pub fn add_thread_memory_accessor() {}
 
 pub fn remove_thread_memory_accessor() {}
