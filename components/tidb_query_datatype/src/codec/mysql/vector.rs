@@ -182,13 +182,27 @@ impl<'a> VectorFloat32Ref<'a> {
                 self.len()
             );
         }
-        let float_ptr = unsafe { self.value.as_ptr().add(byte_index) as *const f32 };
-        unsafe { float_ptr.read_unaligned() }
+        unsafe {
+            let float_ptr = self.value.as_ptr().add(byte_index) as *const f32;
+            float_ptr.read_unaligned()
+        }
     }
 
     // An unsafe function to get the 'f32' value without boundary check.
+    // it will check the bounding in debug model and remove the check in
+    // release.
     fn index_unchecked(&self, idx: usize) -> f32 {
         let byte_index: usize = idx * 4;
+        #[cfg(debug_assertions)]
+        {
+            if byte_index + 4 > self.value.len() {
+                panic!(
+                    "Index out of bounds: index = {}, length = {}",
+                    idx,
+                    self.len()
+                );
+            }
+        }
         unsafe {
             let float_ptr = self.value.as_ptr().add(byte_index) as *const f32;
             float_ptr.read_unaligned()
