@@ -30,6 +30,7 @@ pub struct RaftstoreConfig {
     #[online_config(skip)]
     pub region_worker_tick_interval: ReadableDuration,
     pub apply_low_priority_pool_size: usize,
+    pub apply_pool_size: usize,
     pub evict_cache_on_memory_ratio: f64,
 }
 
@@ -47,6 +48,7 @@ impl Default for RaftstoreConfig {
             // This pool is used when handling ingest SST raft messages, e.g.
             // when using BR / lightning.
             apply_low_priority_pool_size: (cpu_num * 0.3).clamp(2.0, 8.0) as usize,
+            apply_pool_size: (cpu_num * 0.3).clamp(2.0, 8.0) as usize,
             evict_cache_on_memory_ratio: 0.1,
         }
     }
@@ -422,6 +424,7 @@ pub fn address_proxy_config(config: &mut TikvConfig, proxy_config: &ProxyConfig)
     config.raft_store.clean_stale_ranges_tick = clean_stale_ranges_tick;
     config.raft_store.apply_batch_system.low_priority_pool_size =
         proxy_config.raft_store.apply_low_priority_pool_size;
+    config.raft_store.apply_batch_system.pool_size = proxy_config.raft_store.apply_pool_size;
     config.raft_store.evict_cache_on_memory_ratio =
         proxy_config.raft_store.evict_cache_on_memory_ratio;
 
