@@ -17,7 +17,6 @@ chrono = "0.4"
 chrono-tz = "0.5.1"
 codec = { workspace = true }
 collections = { workspace = true }
-criterion = "0.3.0"
 encoding_rs = { git = "https://github.com/xiongjiwei/encoding_rs.git", rev = "68e0bc5a72a37a78228d80cd98047326559cf43c" }
 error_code = { workspace = true }
 hex = "0.4"
@@ -47,6 +46,6 @@ tipb = { workspace = true }
 criterion = "0.3"
 
 [[bench]]
-name = "bench_l1_distance"
-path = "benches/bench_l1_distance.rs"
+name = "bench_vector_calculate"
+path = "benches/bench_vector_calculate.rs"
 harness = false

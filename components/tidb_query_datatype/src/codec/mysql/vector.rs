@@ -106,9 +106,9 @@ impl<'a> Ord for VectorFloat32Ref<'a> {
         let lb = other.len();
         let common_len = std::cmp::min(la, lb);
         for i in 0..common_len {
-            if self.index_uncheck(i) > other.index_uncheck(i) {
+            if self.index(i) > other.index(i) {
                 return Ordering::Greater;
-            } else if self.index_uncheck(i) < other.index_uncheck(i) {
+            } else if self.index(i) < other.index(i) {
                 return Ordering::Less;
             }
         }
@@ -129,10 +129,10 @@ impl<'a> VectorFloat32Ref<'a> {
         }
         let check_vec = VectorFloat32Ref { value };
         for i in 0..check_vec.len() {
-            if check_vec.index_uncheck(i).is_nan() {
+            if check_vec.index(i).is_nan() {
                 return Err(box_err!("NaN not allowed in vector"));
             }
-            if check_vec.index_uncheck(i).is_infinite() {
+            if check_vec.index(i).is_infinite() {
                 return Err(box_err!("infinite value not allowed in vector"));
             }
         }
@@ -173,21 +173,21 @@ impl<'a> VectorFloat32Ref<'a> {
         Ok(())
     }
 
-    // fn index(&self, idx: usize) -> f32 {
-    // let byte_index: usize = idx * 4;
-    // if byte_index + 4 > self.value.len() {
-    // panic!(
-    // "Index out of bounds: index = {}, length = {}",
-    // idx,
-    // self.len()
-    // );
-    // }
-    // let float_ptr = unsafe { self.value.as_ptr().add(byte_index) as *const f32 };
-    // unsafe { float_ptr.read_unaligned() }
-    // }
+    fn index(&self, idx: usize) -> f32 {
+        let byte_index: usize = idx * 4;
+        if byte_index + 4 > self.value.len() {
+            panic!(
+                "Index out of bounds: index = {}, length = {}",
+                idx,
+                self.len()
+            );
+        }
+        let float_ptr = unsafe { self.value.as_ptr().add(byte_index) as *const f32 };
+        unsafe { float_ptr.read_unaligned() }
+    }
 
     // get the 'f32' key without boundary check.
-    fn index_uncheck(&self, idx: usize) -> f32 {
+    fn index_unchecked(&self, idx: usize) -> f32 {
         let byte_index: usize = idx * 4;
 
         let float_ptr = unsafe { self.value.as_ptr().add(byte_index) as *const f32 };
@@ -199,7 +199,7 @@ impl<'a> VectorFloat32Ref<'a> {
         let mut distance: f32 = 0.0;
 
         for i in 0..self.len() {
-            let diff = self.index_uncheck(i) - b.index_uncheck(i);
+            let diff = self.index_unchecked(i) - b.index_unchecked(i);
             distance += diff * diff;
         }
 
@@ -214,7 +214,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            distance += self.index_uncheck(i) * b.index_uncheck(i);
+            distance += self.index_unchecked(i) * b.index_unchecked(i);
         }
 
         Ok(distance as f64)
@@ -226,9 +226,9 @@ impl<'a> VectorFloat32Ref<'a> {
         let mut norma: f32 = 0.0;
         let mut normb: f32 = 0.0;
         for i in 0..self.len() {
-            distance += self.index_uncheck(i) * b.index_uncheck(i);
-            norma += self.index_uncheck(i) * self.index_uncheck(i);
-            normb += b.index_uncheck(i) * b.index_uncheck(i);
+            distance += self.index_unchecked(i) * b.index_unchecked(i);
+            norma += self.index_unchecked(i) * self.index_unchecked(i);
+            normb += b.index_unchecked(i) * b.index_unchecked(i);
         }
 
         let similarity = (distance as f64) / ((norma as f64) * (normb as f64)).sqrt();
@@ -244,7 +244,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            let diff = self.index_uncheck(i) - b.index_uncheck(i);
+            let diff = self.index_unchecked(i) - b.index_unchecked(i);
             distance += diff.abs();
         }
 
@@ -256,7 +256,7 @@ impl<'a> VectorFloat32Ref<'a> {
         // precision during calculation.
         let mut norm: f64 = 0.0;
         for i in 0..self.len() {
-            let v = self.index_uncheck(i) as f64;
+            let v = self.index_unchecked(i) as f64;
             norm += v * v;
         }
 
@@ -283,10 +283,10 @@ impl std::fmt::Display for VectorFloat32Ref<'_> {
         let mut is_first = true;
         for i in 0..self.len() {
             if is_first {
-                write!(f, "{}", self.index_uncheck(i))?;
+                write!(f, "{}", self.index(i))?;
                 is_first = false;
             } else {
-                write!(f, ",{}", self.index_uncheck(i))?;
+                write!(f, ",{}", self.index(i))?;
             }
         }
         write!(f, "]")?;
