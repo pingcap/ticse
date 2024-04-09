@@ -173,19 +173,18 @@ impl<'a> VectorFloat32Ref<'a> {
         Ok(())
     }
 
-    /*
-    fn index(&self, idx: usize) -> f32 {
-        let byte_index: usize = idx * 4;
-        if byte_index + 4 > self.value.len() {
-            panic!(
-                "Index out of bounds: index = {}, length = {}",
-                idx,
-                self.len()
-            );
-        }
-        let float_ptr = unsafe { self.value.as_ptr().add(byte_index) as *const f32 };
-        unsafe { float_ptr.read_unaligned() }
-    }*/
+    // fn index(&self, idx: usize) -> f32 {
+    // let byte_index: usize = idx * 4;
+    // if byte_index + 4 > self.value.len() {
+    // panic!(
+    // "Index out of bounds: index = {}, length = {}",
+    // idx,
+    // self.len()
+    // );
+    // }
+    // let float_ptr = unsafe { self.value.as_ptr().add(byte_index) as *const f32 };
+    // unsafe { float_ptr.read_unaligned() }
+    // }
 
     // get the 'f32' key without boundary check.
     fn index_uncheck(&self, idx: usize) -> f32 {
