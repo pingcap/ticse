@@ -18,7 +18,6 @@ pub struct WriteBatch {
     properties: HashMap<String, BytesMut>,
     sequence: u64,
     switch_mem_table: bool,
-    force_switch_mem_table: bool,
     inner_key_off: usize,
 }
 
@@ -35,7 +34,6 @@ impl WriteBatch {
             properties: HashMap::new(),
             sequence: 1,
             switch_mem_table: false,
-            force_switch_mem_table: false,
             inner_key_off,
         }
     }
@@ -88,10 +86,6 @@ impl WriteBatch {
         self.switch_mem_table = true;
     }
 
-    pub fn set_force_switch_mem_table(&mut self) {
-        self.force_switch_mem_table = true;
-    }
-
     pub fn num_entries(&self) -> usize {
         let mut num = 0;
         for wb in &self.cf_batches {
@@ -107,7 +101,6 @@ impl WriteBatch {
         self.sequence = 0;
         self.properties.clear();
         self.switch_mem_table = false;
-        self.force_switch_mem_table = false;
     }
 
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
@@ -120,10 +113,10 @@ impl WriteBatch {
 }
 
 impl Engine {
-    pub fn switch_mem_table(&self, shard: &Shard, version: u64, force: bool) {
+    pub fn switch_mem_table(&self, shard: &Shard, version: u64) {
         let data = shard.get_data();
         let mem_table = data.get_writable_mem_table();
-        if mem_table.size() == 0 && !force {
+        if mem_table.size() == 0 {
             return;
         }
         mem_table.set_version(version);
@@ -144,23 +137,16 @@ impl Engine {
         new_data.refresh_for_limiter(&shard.tag());
         shard.set_data(new_data);
         info!(
-            "shard {} switch mem-table version {}, size {}, force {}",
+            "shard {} switch mem-table version {}, size {}",
             shard.tag(),
             version,
-            mem_table.size(),
-            force,
+            mem_table.size()
         );
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
     }
 
-    pub fn write(
-        &self,
-        wb: &mut WriteBatch,
-    ) -> (
-        u64,          // mem_table_size
-        Option<bool>, // has_txn_file_locks
-    ) {
+    pub fn write(&self, wb: &mut WriteBatch) -> u64 {
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
@@ -176,7 +162,6 @@ impl Engine {
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
         }
         let mut need_refresh_shard_states = false;
-        let mut has_txn_file_locks_opt = None;
 
         // Property may be duplicated when `Shard.properties` is restored from
         // `ShardMeta.properties`, in scene of recover shard or restore snapshot. But
@@ -248,13 +233,11 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    let (need_switch, has_txn_file_locks) =
-                        self.write_txn_file_ref(&shard, v.chunk());
+                    let need_switch = self.write_txn_file_ref(&shard, v.chunk());
                     if need_switch {
                         wb.set_switch_mem_table();
                     }
                     need_refresh_shard_states = true;
-                    has_txn_file_locks_opt = Some(has_txn_file_locks);
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
@@ -266,27 +249,18 @@ impl Engine {
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let size = mem_tbl.size();
-        let mem_table_size = if wb.switch_mem_table || size > self.opts.max_mem_table_size {
-            info!("{} write: switch mem-table", shard.tag(); "size" => size, "wb.switch_mem_table" => wb.switch_mem_table);
-            self.switch_mem_table(&shard, version, wb.force_switch_mem_table);
+        if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+            self.switch_mem_table(&shard, version);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
             0
         } else {
             size
-        };
-        (mem_table_size, has_txn_file_locks_opt)
+        }
     }
 
-    fn write_txn_file_ref(
-        &self,
-        shard: &Shard,
-        v: &[u8],
-    ) -> (
-        bool, // need_switch
-        bool, // has_txn_file_locks
-    ) {
+    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) -> bool {
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.merge_from_bytes(v).unwrap();
         debug_assert_eq!(txn_file_refs.txn_file_refs.len(), 1);
@@ -315,7 +289,6 @@ impl Engine {
             &txn_file,
             is_commit || is_rollback,
         );
-        let has_txn_file_locks = !lock_txn_files.is_empty();
 
         // commit txn files will be added to the writable mem-table.
         let mut mem_tbls = old_data.mem_tbls.clone();
@@ -336,7 +309,7 @@ impl Engine {
             old_data.limiter.clone(),
         );
         shard.set_data(data);
-        (is_commit, has_txn_file_locks)
+        is_commit
     }
 
     fn merge_txn_file_ref(shard: &Shard, wb_ref: TxnFileRef, is_rollback: bool) {
@@ -429,7 +402,7 @@ impl Engine {
         if !shard.get_initial_flushed() {
             self.load_unloaded_tables(shard.id, shard.ver, false)?;
         }
-        self.switch_mem_table(shard, ver, false);
+        self.switch_mem_table(shard, ver);
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }

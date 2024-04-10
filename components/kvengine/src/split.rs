@@ -45,8 +45,7 @@ impl Engine {
         let new_shard_props = split.get_new_shards();
         let new_ver = old_shard.ver + new_shard_props.len() as u64 - 1;
         let old_data = old_shard.get_data();
-        // Shards with txn files are not allowed to split.
-        debug_assert!(
+        assert!(
             old_data.lock_txn_files.is_empty(),
             "{} shard with txn files are not allowed to split.",
             old_shard.tag()
@@ -182,7 +181,7 @@ impl Engine {
         let version = shard.load_mem_table_version();
         // Switch the old shard mem-table, so the first mem-table is always empty.
         // ignore the read-only mem-table to be flushed. let the new shard handle it.
-        self.switch_mem_table(shard, version, false);
+        self.switch_mem_table(shard, version);
         self.send_flush_msg(FlushMsg::Clear(shard.id));
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
     }
@@ -206,10 +205,6 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        // TODO: permit target region has txn file data.
-        // if target_shard.has_txn_file_data() {
-        //     return Err(Error::CheckMerge("target has txn file data".to_string()));
-        // }
 
         let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
@@ -386,8 +381,7 @@ impl Engine {
                 unloaded_tbls.insert(id, tbl.clone());
             }
             let lock_txn_files = old_data.lock_txn_files.clone();
-            // Shards with txn files are not allowed to split.
-            debug_assert!(
+            assert!(
                 source.lock_txn_files.is_empty(),
                 "{} source shard with txn file locks are not allowed to merge, source {:?}",
                 old_shard.tag(),

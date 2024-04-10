@@ -52,9 +52,9 @@ use crate::{
         peer::{Peer, StaleState},
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
-        SwitchMemTableCtx, Ticker, TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE,
-        PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
+        RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
+        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
         PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
@@ -1219,10 +1219,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx
             .apply_msgs
             .msgs
-            .push(ApplyMsg::CheckSwitchMemTable {
-                region_id,
-                switch_ctx: SwitchMemTableCtx::default(),
-            });
+            .push(ApplyMsg::CheckSwitchMemTable { region_id });
     }
 
     fn on_prepare_split_region(
@@ -1337,13 +1334,6 @@ impl<'a> PeerMsgHandler<'a> {
                     "tag" => self.peer.tag(),
                     "txn_file_locks" => ?shard_meta.txn_file_locks(),
                 );
-                let msg = ApplyMsg::CheckSwitchMemTable {
-                    region_id: self.region_id(),
-                    switch_ctx: SwitchMemTableCtx {
-                        meta_has_txn_file_locks: true,
-                    },
-                };
-                self.ctx.apply_msgs.msgs.push(msg);
                 return Err(box_err!(
                     "{} prepare split: {}, retry later",
                     self.fsm.peer.tag(),
@@ -2012,13 +2002,6 @@ impl<'a> PeerMsgHandler<'a> {
                         "target" => ?expect_region,
                         "txn_file_locks" => ?source_meta.txn_file_locks(),
                     );
-                    let msg = ApplyMsg::CheckSwitchMemTable {
-                        region_id: self.region_id(),
-                        switch_ctx: SwitchMemTableCtx {
-                            meta_has_txn_file_locks: true,
-                        },
-                    };
-                    self.ctx.apply_msgs.msgs.push(msg);
                     return Err(box_err!(
                         "{}: {}",
                         tag,

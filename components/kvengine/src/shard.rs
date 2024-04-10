@@ -500,7 +500,6 @@ impl Shard {
         data.get_txn_chunks()
     }
 
-    // Used to check the region can be split or merged (as source).
     pub fn has_txn_file_locks(&self) -> bool {
         !self.get_data().lock_txn_files.is_empty()
     }

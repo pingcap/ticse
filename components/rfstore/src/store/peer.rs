@@ -2295,11 +2295,11 @@ impl<'a> PreprocessRef<'a> {
             // kv is none in restore, we don't need to load txn file.
             return Ok(());
         }
-        // let kv = ctx.kv.unwrap();
-        // let chunk_manager = kv.get_txn_chunk_manager();
-        // if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
-        //     return Ok(());
-        // }
+        let kv = ctx.kv.unwrap();
+        let chunk_manager = kv.get_txn_chunk_manager();
+        if chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
+            return Ok(());
+        }
         ctx.apply_msgs
             .msgs
             .push(ApplyMsg::PrepareTxnFile(txn_file_ref, entry.index));
