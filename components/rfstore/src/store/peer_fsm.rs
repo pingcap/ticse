@@ -35,7 +35,9 @@ use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
 use tikv_util::{
-    box_err, debug, error, info,
+    box_err,
+    codec::bytes::decode_bytes,
+    debug, error, info,
     store::{find_peer, is_learner, region_on_same_stores},
     time::duration_to_sec,
     trace, warn,
@@ -1285,6 +1287,15 @@ impl<'a> PeerMsgHandler<'a> {
                     "{} split key should not be empty",
                     self.fsm.peer.tag()
                 ));
+            }
+            if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
+                error!(
+                    "split key decode error";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "err" => ?err,
+                );
+                return Err(box_err!("{} split key decode failed", self.fsm.peer.tag()));
             }
         }
         if !self.fsm.peer.is_leader() {

@@ -47,8 +47,9 @@ impl Engine {
         let old_data = old_shard.get_data();
         assert!(
             old_data.lock_txn_files.is_empty(),
-            "{} shard with txn files are not allowed to split.",
-            old_shard.tag()
+            "{} shard with txn files are not allowed to split, lock_txn_files {:?}",
+            old_shard.tag(),
+            old_data.lock_txn_files
         );
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         for i in 0..=split.keys.len() {
@@ -198,7 +199,7 @@ impl Engine {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
         }
         if source_shard.has_txn_file_locks() {
-            return Err(Error::CheckMerge("source has txn file data".to_string()));
+            return Err(Error::CheckMerge("source has txn file locks".to_string()));
         }
 
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
@@ -383,7 +384,7 @@ impl Engine {
             let lock_txn_files = old_data.lock_txn_files.clone();
             assert!(
                 source.lock_txn_files.is_empty(),
-                "{} source shard with txn file locks are not allowed to merge, source {:?}",
+                "{} source shard with txn file locks are not allowed to be merged, source {:?}",
                 old_shard.tag(),
                 source
             );

@@ -465,11 +465,10 @@ impl ShardMeta {
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
         let props = self.properties.clone();
-        let txn_file_locks = self.txn_file_locks.clone();
         let mut new_meta = Self::new(self.engine_id, cs);
         new_meta.range = self.range.clone();
         new_meta.properties = props;
-        new_meta.txn_file_locks = txn_file_locks;
+        new_meta.txn_file_locks = self.txn_file_locks.clone();
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
@@ -989,7 +988,7 @@ impl ShardMeta {
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
         if wb_ref.get_user_meta().is_empty() {
             self.txn_file_locks.insert(wb_ref.start_ts);
-            info!("{} ShardMeta merge txn file locks, push by lock", self.tag();
+            info!("{} ShardMeta merge txn file locks (insert by lock)", self.tag();
                 "wb_ref" => ?wb_ref,
                 "log_index" => log_index,
                 "merged" => ?self.txn_file_locks,
@@ -1005,7 +1004,7 @@ impl ShardMeta {
                 log_index,
                 self.txn_file_locks
             );
-            info!("{} ShardMeta merge txn file locks, remove by commit/rollback", self.tag();
+            info!("{} ShardMeta merge txn file locks (remove by commit/rollback)", self.tag();
                 "wb_ref" => ?wb_ref,
                 "log_index" => log_index,
                 "commit_ts" => user_meta.commit_ts,

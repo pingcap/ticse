@@ -704,7 +704,7 @@ impl ServerCluster {
             let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
-                cop_addr: tikv_worker_cop_addr(idx),
+                cop_addr: "".to_string(),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
                 security: tikv_config.security.clone(),
                 dfs: tikv_config.dfs.clone(),
@@ -816,10 +816,6 @@ fn node_status_addr(node_id: u16) -> String {
 
 fn tikv_worker_addr(idx: u16) -> String {
     format!("127.0.0.1:{}", 19000 + idx)
-}
-
-fn tikv_worker_cop_addr(idx: u16) -> String {
-    format!("127.0.0.1:{}", 9600 + idx)
 }
 
 pub fn put_mut(key: &str, val: &str) -> Mutation {
