@@ -688,9 +688,6 @@ impl Applier {
                 let switch_mem_table_size = cl.get_switch_mem_table();
                 if self.mut_mem_table_state(engine).mem_table_size >= switch_mem_table_size {
                     wb.set_switch_mem_table();
-                    if switch_mem_table_size == 0 {
-                        wb.set_force_switch_mem_table();
-                    }
                 }
             }
             TYPE_TRIGGER_TRIM_OVER_BOUND => {
@@ -709,17 +706,14 @@ impl Applier {
             }
             _ => panic!("unknown custom log type"),
         }
-        let (mem_table_size, has_txn_file_locks_opt) = ctx.engine.write(wb);
+        let mem_table_size = ctx.engine.write(wb);
         wb.reset();
         let mem_states = self.mut_mem_table_state(engine);
         if mem_states.mem_table_size > 0 && mem_table_size == 0 {
             mem_states.set_switch_time(timer);
         }
         mem_states.mem_table_size = mem_table_size;
-        if let Some(has_txn_file_locks) = has_txn_file_locks_opt {
-            mem_states.has_txn_file_locks = has_txn_file_locks;
-        }
-        self.maybe_propose_switch_mem_table(ctx, timer, &SwitchMemTableCtx::default());
+        self.maybe_propose_switch_mem_table(ctx, timer);
         ctx.apply_time.observe(timer.saturating_elapsed_secs());
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
@@ -1497,20 +1491,13 @@ impl Applier {
         })
     }
 
-    fn maybe_propose_switch_mem_table(
-        &mut self,
-        ctx: &mut ApplyContext,
-        now: Instant,
-        switch_ctx: &SwitchMemTableCtx,
-    ) {
+    fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
         if !self.is_leader() {
             return;
         }
         let tag = self.tag();
         let mem_state = self.mut_mem_table_state(&ctx.engine);
-        let need_switch = mem_state.need_switch(&tag, now, switch_ctx);
-        debug!("{} maybe_propose_switch_mem_table", tag; "mem_state" => ?mem_state, "switch_ctx" => ?switch_ctx, "need_switch" => need_switch);
-        if need_switch {
+        if mem_state.need_switch(&tag, now) {
             let mut custom_builder = CustomBuilder::new();
             custom_builder.set_switch_mem_table(mem_state.mem_table_size);
             let mut req = self.new_raft_cmd_request();
@@ -1523,14 +1510,9 @@ impl Applier {
         }
     }
 
-    fn handle_check_switch_mem_table(
-        &mut self,
-        ctx: &mut ApplyContext,
-        region_id: u64,
-        switch_ctx: SwitchMemTableCtx,
-    ) {
+    fn handle_check_switch_mem_table(&mut self, ctx: &mut ApplyContext, region_id: u64) {
         assert_eq!(self.region_id(), region_id);
-        self.maybe_propose_switch_mem_table(ctx, Instant::now(), &switch_ctx);
+        self.maybe_propose_switch_mem_table(ctx, Instant::now());
     }
 
     fn new_raft_cmd_request(&self) -> RaftCmdRequest {
@@ -1703,11 +1685,8 @@ impl Applier {
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
             }
-            ApplyMsg::CheckSwitchMemTable {
-                region_id,
-                switch_ctx,
-            } => {
-                self.handle_check_switch_mem_table(ctx, region_id, switch_ctx);
+            ApplyMsg::CheckSwitchMemTable { region_id } => {
+                self.handle_check_switch_mem_table(ctx, region_id);
             }
             ApplyMsg::PrepareMerge => {
                 self.maybe_pause_for_split_merge();
@@ -1807,10 +1786,8 @@ pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
         && !cs.has_trim_over_bound()
 }
 
-#[derive(Debug)]
 struct MemTableState {
     mem_table_size: u64,
-    has_txn_file_locks: bool,
     init_time: Instant,
     last_switch_time: Option<Instant>,
     proposed_time: Option<Instant>,
@@ -1834,29 +1811,22 @@ impl MemTableState {
     fn new(mem_table_size: u64) -> Self {
         Self {
             mem_table_size,
-            has_txn_file_locks: false,
             init_time: Instant::now(),
             last_switch_time: None,
             proposed_time: None,
         }
     }
 
-    fn need_switch(&self, tag: &PeerTag, now: Instant, switch_ctx: &SwitchMemTableCtx) -> bool {
+    fn need_switch(&self, tag: &PeerTag, now: Instant) -> bool {
+        if self.mem_table_size == 0 {
+            return false;
+        }
         if let Some(proposed_time) = self.proposed_time {
             if now.saturating_duration_since(proposed_time) < PROPOSE_SWITCH_TIMEOUT {
                 return false;
             }
             // The proposal maybe failed for some reason, propose again.
             warn!("{} propose switch mem-table expired, propose again", tag);
-        }
-        if switch_ctx.meta_has_txn_file_locks && !self.has_txn_file_locks {
-            info!("{} propose switch mem-table, to flush txn file locks in shard meta", tag;
-                "mem_table_state" => ?self,
-            );
-            return true;
-        }
-        if self.mem_table_size == 0 {
-            return false;
         }
         // Avoid too many mem-tables flush at the same time.
         let jitter_seconds = self.mem_table_size % MAX_JITTER_SECONDS;
@@ -2489,11 +2459,7 @@ mod tests {
                 .map(|secs| Instant::now() + Duration::from_secs(secs));
             let check_time = Instant::now() + Duration::from_secs(case.check_time);
             assert_eq!(
-                states.need_switch(
-                    &PeerTag::default(),
-                    check_time,
-                    &SwitchMemTableCtx::default(),
-                ),
+                states.need_switch(&PeerTag::default(), check_time),
                 case.check_result,
                 "{:?}",
                 case
