@@ -612,8 +612,7 @@ Some invalid logs 4: Welcome to TiKV - test-filter"#
             vec![],
         )
         .unwrap();
-        let expected = vec![
-            "2019/08/23 18:09:56.387 +08:00",
+        let expected = ["2019/08/23 18:09:56.387 +08:00",
             "2019/08/23 18:09:56.387 +08:00", // for invalid line
             "2019/08/23 18:09:57.387 +08:00",
             "2019/08/23 18:09:58.387 +08:00",
@@ -621,8 +620,7 @@ Some invalid logs 4: Welcome to TiKV - test-filter"#
             "2019/08/23 18:10:01.387 +08:00",
             "2019/08/23 18:10:02.387 +08:00",
             "2019/08/23 18:10:03.387 +08:00",
-            "2019/08/23 18:10:03.387 +08:00", // for invalid line
-        ]
+            "2019/08/23 18:10:03.387 +08:00"]
         .iter()
         .map(|s| timestamp(s))
         .collect::<Vec<i64>>();
@@ -639,12 +637,10 @@ Some invalid logs 4: Welcome to TiKV - test-filter"#
             vec![],
         )
         .unwrap();
-        let expected = vec![
-            "2019/08/23 18:09:56.387 +08:00",
+        let expected = ["2019/08/23 18:09:56.387 +08:00",
             "2019/08/23 18:09:56.387 +08:00", // for invalid line
             "2019/08/23 18:09:57.387 +08:00",
-            "2019/08/23 18:09:58.387 +08:00",
-        ]
+            "2019/08/23 18:09:58.387 +08:00"]
         .iter()
         .map(|s| timestamp(s))
         .collect::<Vec<i64>>();
@@ -662,7 +658,7 @@ Some invalid logs 4: Welcome to TiKV - test-filter"#
             vec![],
         )
         .unwrap();
-        let expected = vec!["2019/08/23 18:09:53.387 +08:00"]
+        let expected = ["2019/08/23 18:09:53.387 +08:00"]
             .iter()
             .map(|s| timestamp(s))
             .collect::<Vec<i64>>();
@@ -680,12 +676,10 @@ Some invalid logs 4: Welcome to TiKV - test-filter"#
                 vec![],
             )
             .unwrap();
-            let expected = vec![
-                "2019/08/23 18:09:58.387 +08:00",
+            let expected = ["2019/08/23 18:09:58.387 +08:00",
                 "2019/08/23 18:09:59.387 +08:00",
                 "2019/08/23 18:10:06.387 +08:00",
-                "2019/08/23 18:10:06.387 +08:00", // for invalid line
-            ]
+                "2019/08/23 18:10:06.387 +08:00"]
             .iter()
             .map(|s| timestamp(s))
             .collect::<Vec<i64>>();
@@ -704,10 +698,8 @@ Some invalid logs 4: Welcome to TiKV - test-filter"#
             vec![regex::Regex::new(".*test-filter.*").unwrap()],
         )
         .unwrap();
-        let expected = vec![
-            "2019/08/23 18:09:58.387 +08:00",
-            "2019/08/23 18:10:06.387 +08:00", // for invalid line
-        ]
+        let expected = ["2019/08/23 18:09:58.387 +08:00",
+            "2019/08/23 18:10:06.387 +08:00"]
         .iter()
         .map(|s| timestamp(s))
         .collect::<Vec<i64>>();
@@ -783,11 +775,9 @@ Some invalid logs 2: Welcome to TiKV - test-filter"#
         req.set_end_time(i64::MAX);
         req.set_levels(vec![LogLevel::Warn as _]);
         req.set_patterns(vec![".*test-filter.*".to_string()].into());
-        let expected = vec![
-            "2019/08/23 18:09:58.387 +08:00",
+        let expected = ["2019/08/23 18:09:58.387 +08:00",
             "2019/08/23 18:11:58.387 +08:00",
-            "2019/08/23 18:11:59.387 +08:00", // for invalid line
-        ]
+            "2019/08/23 18:11:59.387 +08:00"]
         .iter()
         .map(|s| timestamp(s))
         .collect::<Vec<i64>>();
@@ -796,9 +786,7 @@ Some invalid logs 2: Welcome to TiKV - test-filter"#
             s.collect::<Vec<SearchLogResponse>>()
                 .await
                 .into_iter()
-                .map(|mut resp| resp.take_messages().into_iter())
-                .into_iter()
-                .flatten()
+                .flat_map(|mut resp| resp.take_messages().into_iter())
                 .map(|msg| msg.get_time())
                 .collect::<Vec<i64>>()
         });

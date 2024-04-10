@@ -25,7 +25,7 @@ use futures_util::{
     stream::StreamExt,
     TryStreamExt,
 };
-pub use kvproto::brpb::{AzureBlobStorage as InputConfig, Bucket as InputBucket, CloudDynamic};
+pub use kvproto::brpb::{AzureBlobStorage as InputConfig, CloudDynamic};
 use oauth2::{ClientId, ClientSecret};
 use tikv_util::{
     debug,
@@ -613,6 +613,8 @@ impl BlobStorage for AzureStorage {
 
 #[cfg(test)]
 mod tests {
+    use kvproto::brpb::Bucket as InputBucket;
+
     use super::*;
 
     #[test]

@@ -140,7 +140,7 @@ impl BlobTable {
         if self.footer.checksum_type == CRC32C && checksum != crc32c::crc32c(compressed_data) {
             return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
         }
-        return match self.footer.compression_type {
+        match self.footer.compression_type {
             NO_COMPRESSION => Ok(false), // in place decoding
             LZ4_COMPRESSION => {
                 decompressed_buf.resize(original_len as usize, 0);
@@ -163,7 +163,7 @@ impl BlobTable {
                 Ok(true)
             },
             _ => panic!("unknown compression type {}", self.footer.compression_type),
-        };
+        }
     }
 
     pub fn id(&self) -> u64 {

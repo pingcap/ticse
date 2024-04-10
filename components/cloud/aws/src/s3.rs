@@ -12,7 +12,7 @@ use futures_util::{
     io::{AsyncRead, AsyncReadExt},
     stream::TryStreamExt,
 };
-pub use kvproto::brpb::{Bucket as InputBucket, CloudDynamic, S3 as InputConfig};
+pub use kvproto::brpb::{CloudDynamic, S3 as InputConfig};
 use rusoto_core::{request::DispatchSignedRequest, ByteStream, RusotoError};
 use rusoto_credential::{ProvideAwsCredentials, StaticProvider};
 use rusoto_s3::{util::AddressingStyle, *};
@@ -290,7 +290,7 @@ impl<T: 'static + StdError> From<RusotoError<T>> for UploadError {
     }
 }
 
-/// try_read_exact tries to read exact length data as the buffer size.  
+/// try_read_exact tries to read exact length data as the buffer size.
 /// like [`std::io::Read::read_exact`], but won't return `UnexpectedEof` when
 /// cannot read anything more from the `Read`. once returning a size less than
 /// the buffer length, implies a EOF was meet, or nothing read.
@@ -609,6 +609,7 @@ impl BlobStorage for S3Storage {
 mod tests {
     use std::assert_matches::assert_matches;
 
+    use kvproto::brpb::Bucket as InputBucket;
     use rusoto_core::signature::SignedRequest;
     use rusoto_mock::{MockRequestDispatcher, MultipleMockRequestDispatcher};
     use tikv_util::stream::block_on_external_io;

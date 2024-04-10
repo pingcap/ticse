@@ -14,7 +14,7 @@ use futures_util::{
 use http::HeaderValue;
 use hyper::{client::HttpConnector, Body, Client, Request, Response, StatusCode};
 use hyper_tls::HttpsConnector;
-pub use kvproto::brpb::{Bucket as InputBucket, CloudDynamic, Gcs as InputConfig};
+pub use kvproto::brpb::{CloudDynamic, Gcs as InputConfig};
 use tame_gcs::{
     common::{PredefinedAcl, StorageClass},
     objects::{InsertObjectOptional, Metadata, Object},
@@ -529,6 +529,7 @@ mod tests {
     use std::task::Poll;
 
     use futures_util::AsyncReadExt;
+    use kvproto::brpb::Bucket as InputBucket;
     use matches::assert_matches;
 
     use super::*;

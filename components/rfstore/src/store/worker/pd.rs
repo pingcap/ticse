@@ -1056,7 +1056,7 @@ impl PdRunner {
             let peer_stat = self
                 .region_peers
                 .entry(*region_id)
-                .or_insert_with(PeerStat::default);
+                .or_default();
             peer_stat.read_bytes += region_info.flow.read_bytes as u64;
             peer_stat.read_keys += region_info.flow.read_keys as u64;
             self.store_stat.engine_total_bytes_read += region_info.flow.read_bytes as u64;
@@ -1086,7 +1086,7 @@ impl PdRunner {
             let peer_stat = self
                 .region_peers
                 .entry(*region_id)
-                .or_insert_with(PeerStat::default);
+                .or_default();
             peer_stat.query_stats.add_query_stats(&region_info.0);
             self.store_stat
                 .engine_total_query_num
@@ -1352,7 +1352,7 @@ impl PdRunner {
         let peer_stat = self
             .region_peers
             .entry(region_id)
-            .or_insert_with(PeerStat::default);
+            .or_default();
         peer_stat.role = role;
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
@@ -1406,7 +1406,7 @@ impl Runnable for PdRunner {
                     let peer_stat = self
                         .region_peers
                         .entry(hb_task.region.get_id())
-                        .or_insert_with(PeerStat::default);
+                        .or_default();
                     peer_stat.approximate_size = hb_task.approximate_size;
                     peer_stat.approximate_keys = hb_task.approximate_keys;
                     peer_stat.approximate_kv_size = hb_task.approximate_kv_size;

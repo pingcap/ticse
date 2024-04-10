@@ -345,7 +345,7 @@ impl Engine for RaftKv {
         if res.is_ok() {
             // If rid is some, only the specified region reports error.
             // If rid is None, all regions report error.
-            res = (|| {
+            res = {
                 fail_point!("raftkv_early_error_report", |rid| {
                     let region_id = ctx.get_region_id();
                     rid.and_then(|rid| {
@@ -355,7 +355,7 @@ impl Engine for RaftKv {
                     .ok_or_else(|| RaftServerError::RegionNotFound(region_id, None).into())
                 });
                 Ok(())
-            })();
+            };
         }
 
         let req = modifies_to_requests(ctx, &mut batch);
@@ -424,12 +424,12 @@ impl Engine for RaftKv {
 
     type SnapshotRes = impl Future<Output = kv::Result<Self::Snap>> + Send;
     fn async_snapshot(&mut self, mut ctx: SnapContext<'_>) -> Self::SnapshotRes {
-        let mut res: kv::Result<()> = (|| {
+        let mut res: kv::Result<()> = {
             fail_point!("raftkv_async_snapshot_err", |_| {
                 Err(box_err!("injected error for async_snapshot"))
             });
             Ok(())
-        })();
+        };
 
         let mut req = Request::default();
         req.set_cmd_type(CmdType::Snap);
@@ -479,8 +479,7 @@ impl Engine for RaftKv {
             };
             match res {
                 Ok(CmdRes::Resp(mut r)) => {
-                    let e = if r
-                        .get(0)
+                    let e = if r.first()
                         .map(|resp| resp.get_read_index().has_locked())
                         .unwrap_or(false)
                     {

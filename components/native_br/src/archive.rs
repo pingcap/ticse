@@ -551,7 +551,7 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
         start_off: archive_addr.object_addr.offset,
         end_off: Some(archive_addr.object_addr.offset + archive_addr.object_addr.length),
     };
-    return s3fs
+    s3fs
         .get_object(package_key.clone(), package_key, opts)
         .await
         .map_err(|e| {
@@ -561,7 +561,7 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
                 e.to_string()
             );
             Error::DfsError(e)
-        });
+        })
 }
 
 pub fn get_not_found_files(s3fs: &S3Fs, file_ids: Vec<u64>) -> Result<Vec<u64>> {
@@ -902,10 +902,10 @@ impl ArchiveReader {
                     Ok(cluster_backup_meta)
                 });
         }
-        return Err(Error::ArchiveError(format!(
+        Err(Error::ArchiveError(format!(
             "failed to find archive meta file on {}",
             self.start_date
-        )));
+        )))
     }
 
     pub fn get_file_archive_addr(&self, file_id: u64) -> Option<ArchiveAddress> {
@@ -928,10 +928,10 @@ impl ArchiveReader {
                     e
                 });
         }
-        return Err(Error::ArchiveError(format!(
+        Err(Error::ArchiveError(format!(
             "failed to find archive file {}",
             file_id,
-        )));
+        )))
     }
 
     pub fn restore_file(&self, file_id: u64) -> Result<()> {

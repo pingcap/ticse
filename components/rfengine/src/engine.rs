@@ -353,9 +353,7 @@ impl RfEngineCore {
         peer_data
             .meta
             .states
-            .range(range)
-            .rev()
-            .next()
+            .range(range).next_back()
             .map(|(_, v)| v.clone())
     }
 

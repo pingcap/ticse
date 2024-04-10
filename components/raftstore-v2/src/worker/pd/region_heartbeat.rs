@@ -75,7 +75,7 @@ where
         let peer_stat = self
             .region_peers
             .entry(region_id)
-            .or_insert_with(PeerStat::default);
+            .or_default();
         peer_stat.approximate_size = approximate_size;
         peer_stat.approximate_keys = approximate_keys;
 
