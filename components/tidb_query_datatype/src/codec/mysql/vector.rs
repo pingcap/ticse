@@ -174,14 +174,14 @@ impl<'a> VectorFloat32Ref<'a> {
     }
 
     fn index(&self, idx: usize) -> f32 {
-        let byte_index: usize = idx * 4;
-        if byte_index + 4 > self.value.len() {
+        if idx > self.len() {
             panic!(
                 "Index out of bounds: index = {}, length = {}",
                 idx,
                 self.len()
             );
         }
+        let byte_index: usize = idx * 4;
         unsafe {
             let float_ptr = self.value.as_ptr().add(byte_index) as *const f32;
             float_ptr.read_unaligned()
@@ -191,11 +191,10 @@ impl<'a> VectorFloat32Ref<'a> {
     // An unsafe function to get the 'f32' value without boundary check.
     // it will check the bounding in debug model and remove the check in
     // release.
-    fn index_unchecked(&self, idx: usize) -> f32 {
-        let byte_index: usize = idx * 4;
+    unsafe fn index_unchecked(&self, idx: usize) -> f32 {
         #[cfg(debug_assertions)]
         {
-            if byte_index + 4 > self.value.len() {
+            if idx > self.len() {
                 panic!(
                     "Index out of bounds: index = {}, length = {}",
                     idx,
@@ -203,10 +202,9 @@ impl<'a> VectorFloat32Ref<'a> {
                 );
             }
         }
-        unsafe {
-            let float_ptr = self.value.as_ptr().add(byte_index) as *const f32;
-            float_ptr.read_unaligned()
-        }
+        let byte_index: usize = idx * 4;
+        let float_ptr = self.value.as_ptr().add(byte_index) as *const f32;
+        float_ptr.read_unaligned()
     }
 
     pub fn l2_squared_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
@@ -214,7 +212,7 @@ impl<'a> VectorFloat32Ref<'a> {
         let mut distance: f32 = 0.0;
 
         for i in 0..self.len() {
-            let diff = self.index_unchecked(i) - b.index_unchecked(i);
+            let diff = unsafe { self.index_unchecked(i) - b.index_unchecked(i) };
             distance += diff * diff;
         }
 
@@ -229,7 +227,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            distance += self.index_unchecked(i) * b.index_unchecked(i);
+            distance += unsafe { self.index_unchecked(i) * b.index_unchecked(i) };
         }
 
         Ok(distance as f64)
@@ -241,9 +239,11 @@ impl<'a> VectorFloat32Ref<'a> {
         let mut norma: f32 = 0.0;
         let mut normb: f32 = 0.0;
         for i in 0..self.len() {
-            distance += self.index_unchecked(i) * b.index_unchecked(i);
-            norma += self.index_unchecked(i) * self.index_unchecked(i);
-            normb += b.index_unchecked(i) * b.index_unchecked(i);
+            unsafe {
+                distance += self.index_unchecked(i) * b.index_unchecked(i);
+                norma += self.index_unchecked(i) * self.index_unchecked(i);
+                normb += b.index_unchecked(i) * b.index_unchecked(i);
+            }
         }
 
         let similarity = (distance as f64) / ((norma as f64) * (normb as f64)).sqrt();
@@ -259,7 +259,7 @@ impl<'a> VectorFloat32Ref<'a> {
         self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
-            let diff = self.index_unchecked(i) - b.index_unchecked(i);
+            let diff = unsafe { self.index_unchecked(i) - b.index_unchecked(i) };
             distance += diff.abs();
         }
 
@@ -271,7 +271,7 @@ impl<'a> VectorFloat32Ref<'a> {
         // precision during calculation.
         let mut norm: f64 = 0.0;
         for i in 0..self.len() {
-            let v = self.index_unchecked(i) as f64;
+            let v = unsafe { self.index_unchecked(i) as f64 };
             norm += v * v;
         }
 
