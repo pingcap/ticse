@@ -488,10 +488,8 @@ impl<E: Engine> Endpoint<E> {
         let latest_buckets = snapshot.ext().get_buckets();
 
         // Check if the buckets version is latest.
-        // TODO: remove buckets_version != 0 check when tidb fix the bucket version not set bug.
         if let Some(ref buckets) = latest_buckets &&
-            buckets.version > tracker.req_ctx.context.buckets_version &&
-            tracker.req_ctx.context.buckets_version != 0 {
+            buckets.version > tracker.req_ctx.context.buckets_version {
                 // check if the request has large range, we don't need to return error if the range is small.
                 let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
                 let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
