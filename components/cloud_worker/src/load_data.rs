@@ -141,9 +141,11 @@ pub(crate) async fn handle_load_data(
             } else if manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
+                let start = time::Instant::now();
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
+                info!("{} init task with data_size {}", task_id, data_size);
                 if data_size > manager.worker_scaler_conf.max_size.0 {
                     return Ok(make_response(
                         StatusCode::BAD_REQUEST,
@@ -158,7 +160,7 @@ pub(crate) async fn handle_load_data(
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                     let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
                     if let Some(addr) = worker_addr {
-                        info!("Get worker addr from cache: {}", addr);
+                        info!("{} get worker addr from cache: {}", task_id, addr);
                         let resp = Response::builder()
                             .header("Location", addr)
                             .status(StatusCode::FOUND)
@@ -167,6 +169,7 @@ pub(crate) async fn handle_load_data(
                         return Ok(resp);
                     }
                 }
+                info!("{} geting worker addr from cache takes {:?}", task_id, start.saturating_elapsed());
 
                 let spawn_load_data_worker = manager.worker_scaler.is_some()
                     && (data_size > manager.worker_scaler_conf.spawn_data_size.0
@@ -174,15 +177,17 @@ pub(crate) async fn handle_load_data(
                             > manager.worker_scaler_conf.spawn_running_tasks
                             && data_size != 0));
                 if spawn_load_data_worker {
+                    info!("{} spawn load data worker", task_id);
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                     let data_size_gb = data_size / 1024 / 1024 / 1024;
                     let worker_pod_res = worker_scaler
                         .create_worker(&task_id, data_size_gb as usize)
                         .await;
+                    info!("{} creating worker takes {:?}", task_id, start.saturating_elapsed());
                     match worker_pod_res {
                         Ok(worker_pod) => {
                             let worker_addr = worker_scaler.get_worker_addr(&worker_pod).unwrap();
-                            info!("Get worker addr: {}", worker_addr);
+                            info!("{} get worker addr: {}", task_id, worker_addr);
                             let resp = Response::builder()
                                 .header("Location", worker_addr)
                                 .status(StatusCode::FOUND)
@@ -198,6 +203,7 @@ pub(crate) async fn handle_load_data(
                         }
                     }
                 }
+
                 let task_ctx = TaskContext {
                     task_id,
                     start_ts,
@@ -208,6 +214,7 @@ pub(crate) async fn handle_load_data(
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
+                info!("{} int task takes {:?}", task_id, start.saturating_elapsed());
                 Ok(make_response(StatusCode::OK, ""))
             }
         }
@@ -391,6 +398,7 @@ impl LoadDataManager {
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
         let task_id = task_ctx.task_id.clone();
+        info!("{} init load data task", task_id);
         match self.running_tasks.entry(task_id.clone()) {
             Entry::Occupied(_) => {
                 info!("task {} already exists", task_id);
