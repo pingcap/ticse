@@ -6,7 +6,7 @@ use kvengine::table::columnar::{
     builder::MIN_COLUMNAR_TABLE_ID,
     columnar::{
         Schema as EngineSchema, COLUMN_TYPE_BYTES, COLUMN_TYPE_DECIMAL, COLUMN_TYPE_F32,
-        COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, VERSION_COL_ID,
+        COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID, VERSION_COL_ID,
     },
 };
 use schema::schema::TableInfo;
@@ -270,6 +270,7 @@ impl SchemaLoader {
             columns.push((EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None));
         }
         columns.push((VERSION_COL_ID, COLUMN_TYPE_I64, None));
+        columns.push((TAG_COL_ID, COLUMN_TYPE_I64, None));
         for col in tbl_info.cols.as_ref().unwrap() {
             if col.id == pk_handle_col_id {
                 continue;

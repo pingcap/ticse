@@ -13,12 +13,12 @@ use crate::table::{
     },
     memtable,
     sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
-    table::Iterator,
     InnerKey,
 };
 pub(crate) const PACK_ENTRIES: usize = 8192;
 
 pub(crate) const PACK_TYPE_NULL_BITMAP: u8 = 1;
+pub(crate) const PACK_TYPE_DELETED_BITMAP: u8 = 2;
 
 pub(crate) const COLUMNAR_MAGIC_NUMBER: u32 = 3586448031;
 
@@ -39,6 +39,14 @@ pub trait SchemaLoader: Send + Sync {
     fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema>;
     fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool;
     fn get_runtime(&self) -> Arc<tokio::runtime::Runtime>;
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ColumnarTableBuildOptions {
+    pub compression_type: u8,
+    pub max_columnar_table_size: usize,
 }
 
 pub struct ColumnarTableBuilder {
@@ -150,9 +158,42 @@ impl ColumnarTableBuilder {
 
             if self.current_builder.schema.table_id != table_id {
                 self.table_first_handle = Some(handle);
-                self.change_table(table_id, None);
+                let schema = self
+                    .schema_loader
+                    .as_ref()
+                    .unwrap()
+                    .get_schema(self.keyspace_id, table_id);
+                self.change_table(table_id, schema);
             }
             self.update_handle(handle);
+
+            // Tombstone key, set deleted flag.
+            if value.is_deleted() {
+                self.current_builder.columns[0].append_int(handle);
+                self.current_builder.columns[1].append_int(value.version as i64);
+                self.current_builder.columns[2].append_deleted();
+                for (offset, (_, col_tp, _)) in self
+                    .current_builder
+                    .schema
+                    .columns
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                {
+                    if offset <= 2 {
+                        continue;
+                    }
+                    match col_tp {
+                        COLUMN_TYPE_BYTES => {
+                            self.current_builder.columns[offset].append_null();
+                        }
+                        _ => {
+                            self.current_builder.columns[offset].append_int(0);
+                        }
+                    }
+                }
+            }
+
             let schema_ok = self.row_decoder.decode_row(
                 &mut self.current_builder,
                 handle,
@@ -200,42 +241,6 @@ impl ColumnarTableBuilder {
                 let inner_key = InnerKey::from_inner_buf(&table_first_key);
                 it.seek(inner_key);
                 continue;
-            }
-            it.next();
-        }
-    }
-
-    pub fn build_from_sstable_merge_iterator(&mut self, it: &mut Box<dyn Iterator>) {
-        it.rewind();
-        while it.valid() {
-            let key = it.key();
-            let value = it.value();
-            let row_key = self.row_decoder.parse_row_key(key.as_ref());
-            if row_key.is_none() {
-                it.next();
-                continue;
-            }
-            let (table_id, handle) = row_key.unwrap();
-            if table_id <= MIN_COLUMNAR_TABLE_ID || table_id > MAX_COLUMNAR_TABLE_ID {
-                it.next();
-                continue;
-            }
-
-            if self.need_change_table(table_id) {
-                self.table_first_handle = Some(handle);
-                self.change_table(table_id, self.schemas.get(&table_id).cloned());
-            }
-            self.update_handle(handle);
-            let schema_ok = self.row_decoder.decode_row(
-                &mut self.current_builder,
-                handle,
-                value.version,
-                value.get_value(),
-                true,
-            );
-            if !schema_ok {
-                // Before build from sstable, schema already synced.
-                panic!("schema outdated");
             }
             it.next();
         }
@@ -422,7 +427,7 @@ pub struct ColumnDataBuilder {
     pack: ColumnPack,
     start_offset: usize, // This column is added by ddl at handle offset.
     total_count: usize,
-    compression_type: u8,
+    _compression_type: u8,
     compression_buf: Vec<u8>,
     compressed_packs: Vec<Vec<u8>>,
 }
@@ -435,7 +440,7 @@ impl ColumnDataBuilder {
             pack: ColumnPack::new(column_type),
             start_offset: 0,
             total_count: 0,
-            compression_type: 0,
+            _compression_type: 0,
             compression_buf: vec![],
             compressed_packs: vec![],
         }
@@ -458,6 +463,11 @@ impl ColumnDataBuilder {
     pub fn append_null(&mut self) {
         self.maybe_switch_pack();
         self.pack.append_null();
+    }
+
+    pub fn append_deleted(&mut self) {
+        self.maybe_switch_pack();
+        self.pack.append_deleted();
     }
 
     pub fn append_default(&mut self, default_value: Option<&[u8]>) {
@@ -552,6 +562,12 @@ impl Bitmap {
     }
 
     pub fn get(&self, idx: usize) -> bool {
+        // The buf is increased in lazy, so we need to check the length.
+        // If the idx is out of the buf length, it means there is no bit set, return
+        // false.
+        if idx >= self.buf.len() * 8 {
+            return false;
+        }
         self.buf[idx / 8] & (1 << (idx % 8)) != 0
     }
 

@@ -164,11 +164,13 @@ pub(crate) fn create_snapshot_tables(
             assert!(not_all_tables_loaded, "{:?}", columnar_create);
         }
     }
+    // Columnar may contains data from other tables, so we need take table_id
+    // into consideration
     columnar_files.sort_by_key(|x| {
         let level = x.0;
         let table = &x.1.tables[0];
         let handle = table.pack_int_handles[0];
-        (level, handle)
+        (level, table.schema.table_id, handle)
     });
     (
         l0_tbls,

@@ -10,6 +10,7 @@ use std::{
 use bstr::ByteSlice;
 use bytes::Buf;
 
+use super::builder::PACK_TYPE_DELETED_BITMAP;
 use crate::{
     table::{
         columnar::{
@@ -18,7 +19,7 @@ use crate::{
         },
         parse_prop_data,
         sstable::{File, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
-        InnerKey,
+        InnerKey, TableExt,
     },
     Iterator,
 };
@@ -29,9 +30,11 @@ pub const COLUMN_TYPE_I64: ColumnType = 0;
 pub const COLUMN_TYPE_F32: ColumnType = 1;
 pub const COLUMN_TYPE_BYTES: ColumnType = 2;
 pub const COLUMN_TYPE_DECIMAL: ColumnType = 3;
+pub const COLUMN_TYPE_BIT: ColumnType = 4; // Deleted mark column.
 
 pub const EXTRA_HANDLE_COL_ID: i32 = -1;
 pub const VERSION_COL_ID: i32 = -1024;
+pub const TAG_COL_ID: i32 = -1025;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,10 +94,16 @@ impl ColumnarFile {
                         ColumnPack::new_with_capacity(column_idx.col_type, PACK_ENTRIES);
                     pack.columns.push(column_pack);
                 }
+                let read_cols_map = cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (col_id, ..))| (*col_id, i))
+                    .collect::<HashMap<i32, usize>>();
                 return ColumnarFileReader {
                     columnar_file: self.clone(),
                     tbl_idx_off,
                     read_cols: cols,
+                    read_cols_map,
                     pack_idx: 0,
                     pack,
                     pack_valid: false,
@@ -105,6 +114,53 @@ impl ColumnarFile {
             }
         }
         panic!("table {} not found", table_id)
+    }
+
+    pub(crate) fn new_all_readers(
+        &self,
+        read_schemas: Option<&HashMap<i64, Schema>>,
+    ) -> Vec<ColumnarFileReader> {
+        let mut all_readers = vec![];
+        for (tbl_idx_off, tbl_idx) in self.core.tables.iter().enumerate() {
+            let first = tbl_idx.column_indexes.values().next().unwrap();
+            let num_packs = first.end_offsets.len();
+            let read_schema = if let Some(read_schemas) = read_schemas {
+                read_schemas.get(&tbl_idx.schema.table_id).unwrap()
+            } else {
+                &tbl_idx.schema
+            };
+            let mut cols = read_schema.columns.clone();
+            cols[0] = tbl_idx.schema.columns[0].clone();
+            let mut pack = Pack::default();
+            pack.columns = Vec::with_capacity(cols.len());
+            for (column_id, ..) in &cols {
+                if !tbl_idx.column_indexes.contains_key(column_id) {
+                    pack.columns.push(ColumnPack::default());
+                    continue;
+                }
+                let column_idx = &tbl_idx.column_indexes[column_id];
+                let column_pack = ColumnPack::new_with_capacity(column_idx.col_type, PACK_ENTRIES);
+                pack.columns.push(column_pack);
+            }
+            let read_cols_map = cols
+                .iter()
+                .enumerate()
+                .map(|(i, (col_id, ..))| (*col_id, i))
+                .collect::<HashMap<i32, usize>>();
+            all_readers.push(ColumnarFileReader {
+                columnar_file: self.clone(),
+                tbl_idx_off,
+                read_cols: cols,
+                read_cols_map,
+                pack_idx: 0,
+                pack,
+                pack_valid: false,
+                num_packs,
+                compressed_buf: vec![],
+                row_idx: 0,
+            });
+        }
+        all_readers
     }
 }
 
@@ -187,14 +243,6 @@ impl ColumnarFileCore {
         }
     }
 
-    pub fn smallest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.smallest_key)
-    }
-
-    pub fn biggest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.biggest_key)
-    }
-
     pub fn id(&self) -> u64 {
         self.file.id()
     }
@@ -206,6 +254,20 @@ impl ColumnarFileCore {
             }
         }
         false
+    }
+
+    pub fn size(&self) -> u64 {
+        self.file.size()
+    }
+}
+
+impl TableExt for ColumnarFile {
+    fn smallest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.smallest_key)
+    }
+
+    fn biggest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.biggest_key)
     }
 }
 
@@ -231,6 +293,7 @@ pub struct ColumnarFileReader {
     pub(crate) columnar_file: ColumnarFile,
     pub(crate) tbl_idx_off: usize,
     pub(crate) read_cols: Vec<(i32, u8, Option<Vec<u8>>)>,
+    pub(crate) read_cols_map: HashMap<i32, usize>, // column_id -> column offset in read_cols
     pub(crate) pack_idx: usize,
     pub(crate) pack: Pack,
     pub(crate) pack_valid: bool,
@@ -276,7 +339,7 @@ impl ColumnarReader for ColumnarFileReader {
     }
 
     fn get_bytes(&self, col_off: usize) -> &[u8] {
-        let (col_id, ..) = self.read_cols[col_off];
+        let col_id = self.column_id(col_off);
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
             .contains_key(&col_id)
@@ -295,7 +358,7 @@ impl ColumnarReader for ColumnarFileReader {
 
     fn get_int(&self, col_off: usize) -> i64 {
         let column = &self.pack.columns[col_off];
-        let (col_id, ..) = self.read_cols[col_off];
+        let col_id = self.column_id(col_off);
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
             .contains_key(&col_id)
@@ -316,7 +379,7 @@ impl ColumnarReader for ColumnarFileReader {
 
     fn is_null(&self, col_off: usize) -> bool {
         let column = &self.pack.columns[col_off];
-        let (col_id, ..) = self.read_cols[col_off];
+        let col_id = self.column_id(col_off);
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
             .contains_key(&col_id)
@@ -326,6 +389,23 @@ impl ColumnarReader for ColumnarFileReader {
         let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
         let col_start_offset = column_idx.col_start_offset as usize;
         column.is_null(self.row_idx - col_start_offset)
+    }
+
+    fn is_deleted(&self) -> bool {
+        let column = &self.pack.columns[2];
+        column.is_deleted(self.row_idx)
+    }
+
+    fn column_id(&self, column_off: usize) -> i32 {
+        self.read_cols[column_off].0
+    }
+
+    fn column_offset(&self, column_id: i32) -> Option<usize> {
+        self.read_cols_map.get(&column_id).cloned()
+    }
+
+    fn table_id(&self) -> i64 {
+        self.columnar_file.tables[self.tbl_idx_off].schema.table_id
     }
 }
 
@@ -382,6 +462,7 @@ pub struct ColumnPack {
     data: Vec<u8>,
     offsets: Vec<u8>,
     null_bitmap: Bitmap,
+    deleted_bitmap: Bitmap,
 }
 
 impl ColumnPack {
@@ -394,7 +475,10 @@ impl ColumnPack {
     pub fn new_with_capacity(col_type: u8, num_rows: usize) -> Self {
         let mut column_pack = Self::default();
         column_pack.fixed_size = Self::get_fix_size(col_type);
-        if column_pack.fixed_size > 0 {
+
+        // For bit column, no needed to reserve data.
+        if column_pack.fixed_size == 1 {
+        } else if column_pack.fixed_size > 1 {
             column_pack.data.reserve(num_rows * column_pack.fixed_size);
         } else {
             column_pack.data.reserve(num_rows * 8);
@@ -456,8 +540,14 @@ impl ColumnPack {
         self.count += 1;
     }
 
+    pub fn append_deleted(&mut self) {
+        self.deleted_bitmap.append_on(self.count);
+        self.count += 1;
+    }
+
     fn append_default(&mut self) {
-        if self.fixed_size > 0 {
+        if self.fixed_size == 1 {
+        } else if self.fixed_size > 1 {
             self.data.resize(self.data.len() + self.fixed_size, 0);
         } else {
             self.offsets
@@ -470,6 +560,11 @@ impl ColumnPack {
             self.null_bitmap.finish(self.count);
             self.data.push(PACK_TYPE_NULL_BITMAP);
             self.data.extend_from_slice(&self.null_bitmap.buf);
+        }
+        if !self.deleted_bitmap.is_empty() {
+            self.deleted_bitmap.finish(self.count);
+            self.data.push(PACK_TYPE_DELETED_BITMAP);
+            self.data.extend_from_slice(&self.deleted_bitmap.buf);
         }
         if !self.offsets.is_empty() {
             self.data.extend_from_slice(&self.offsets);
@@ -501,6 +596,11 @@ impl ColumnPack {
                 let bitmap_begin = data_len + 1;
                 let bitmap_end = bitmap_begin + (column_pack.count + 7) / 8;
                 column_pack.null_bitmap = Bitmap::from_buf(data[bitmap_begin..bitmap_end].to_vec());
+            } else if pack_type == PACK_TYPE_DELETED_BITMAP {
+                let bitmap_begin = data_len + 1;
+                let bitmap_end = bitmap_begin + (column_pack.count + 7) / 8;
+                column_pack.deleted_bitmap =
+                    Bitmap::from_buf(data[bitmap_begin..bitmap_end].to_vec());
             }
         }
         data.truncate(data_len);
@@ -509,7 +609,11 @@ impl ColumnPack {
     }
 
     fn get_fix_size(col_tp: u8) -> usize {
-        if col_tp == COLUMN_TYPE_I64 { 8 } else { 0 }
+        match col_tp {
+            COLUMN_TYPE_I64 => 8,
+            COLUMN_TYPE_BIT => 1,
+            _ => 0,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -534,6 +638,13 @@ impl ColumnPack {
             return false;
         }
         self.null_bitmap.get(idx)
+    }
+
+    pub fn is_deleted(&self, idx: usize) -> bool {
+        if self.deleted_bitmap.is_empty() {
+            return false;
+        }
+        self.deleted_bitmap.get(idx)
     }
 
     pub fn get_int(&self, idx: usize) -> i64 {
@@ -572,6 +683,10 @@ pub trait ColumnarReader {
     fn get_bytes(&self, column_off: usize) -> &[u8];
     fn get_int(&self, column_off: usize) -> i64;
     fn is_null(&self, column_off: usize) -> bool;
+    fn is_deleted(&self) -> bool;
+    fn column_id(&self, _column_off: usize) -> i32;
+    fn table_id(&self) -> i64;
+    fn column_offset(&self, column_id: i32) -> Option<usize>;
 }
 
 pub struct MergeIterator<R: ColumnarReader> {
@@ -677,6 +792,18 @@ impl<R: ColumnarReader> MergeIterator<R> {
 
     pub fn is_null(&self, column_off: usize) -> bool {
         self.heap[0].is_null(column_off)
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.heap[0].is_deleted()
+    }
+
+    pub fn column_id(&self, column_off: usize) -> i32 {
+        self.heap[0].column_id(column_off)
+    }
+
+    pub fn column_offset(&self, column_id: i32) -> Option<usize> {
+        self.heap[0].column_offset(column_id)
     }
 }
 
@@ -805,6 +932,22 @@ impl ColumnarReader for MemReader {
 
     fn is_null(&self, column_off: usize) -> bool {
         self.row_buf.is_null(column_off)
+    }
+
+    fn is_deleted(&self) -> bool {
+        false
+    }
+
+    fn column_id(&self, _column_off: usize) -> i32 {
+        unimplemented!()
+    }
+
+    fn table_id(&self) -> i64 {
+        unimplemented!()
+    }
+
+    fn column_offset(&self, _column_id: i32) -> Option<usize> {
+        unimplemented!()
     }
 }
 

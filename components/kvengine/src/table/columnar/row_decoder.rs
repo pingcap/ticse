@@ -42,6 +42,7 @@ impl RowDecoder {
     ) -> bool {
         builder.columns[0].append_int(handle);
         builder.columns[1].append_int(version as i64);
+        // If the the row is not deleted, builder.column[2] is no need to append.
         let mut origin_value = value;
         let row_slice = RowSlice::from_bytes(value).unwrap();
         // Skip the first u16 values.
@@ -52,7 +53,7 @@ impl RowDecoder {
         for (offset, (col_id, col_tp, default_value)) in
             builder.schema.columns.iter().cloned().enumerate()
         {
-            if offset <= 1 {
+            if offset <= 2 {
                 continue;
             }
             if row_slice.search_in_null_ids(col_id as i64) {
