@@ -25,7 +25,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, info};
+use tikv_util::{debug, info, time::Instant};
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -141,7 +141,7 @@ pub(crate) async fn handle_load_data(
             } else if manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
-                let start = time::Instant::now();
+                let start = Instant::now();
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
@@ -169,7 +169,11 @@ pub(crate) async fn handle_load_data(
                         return Ok(resp);
                     }
                 }
-                info!("{} geting worker addr from cache takes {:?}", task_id, start.saturating_elapsed());
+                info!(
+                    "{} geting worker addr from cache takes {:?}",
+                    task_id,
+                    start.saturating_elapsed()
+                );
 
                 let spawn_load_data_worker = manager.worker_scaler.is_some()
                     && (data_size > manager.worker_scaler_conf.spawn_data_size.0
@@ -183,7 +187,11 @@ pub(crate) async fn handle_load_data(
                     let worker_pod_res = worker_scaler
                         .create_worker(&task_id, data_size_gb as usize)
                         .await;
-                    info!("{} creating worker takes {:?}", task_id, start.saturating_elapsed());
+                    info!(
+                        "{} creating worker takes {:?}",
+                        task_id,
+                        start.saturating_elapsed()
+                    );
                     match worker_pod_res {
                         Ok(worker_pod) => {
                             let worker_addr = worker_scaler.get_worker_addr(&worker_pod).unwrap();
@@ -205,7 +213,7 @@ pub(crate) async fn handle_load_data(
                 }
 
                 let task_ctx = TaskContext {
-                    task_id,
+                    task_id: task_id.clone(),
                     start_ts,
                     commit_ts,
                     inner_key_off: None,
@@ -214,7 +222,11 @@ pub(crate) async fn handle_load_data(
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
-                info!("{} int task takes {:?}", task_id, start.saturating_elapsed());
+                info!(
+                    "{} int task takes {:?}",
+                    task_id,
+                    start.saturating_elapsed()
+                );
                 Ok(make_response(StatusCode::OK, ""))
             }
         }
