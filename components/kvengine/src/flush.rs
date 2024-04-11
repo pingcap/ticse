@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
-use kvenginepb::{L0Create};
+use kvenginepb::L0Create;
 use log_wrappers::Value;
 use tikv_util::{
     info, mpsc,
