@@ -398,7 +398,7 @@ impl WorkerScaler {
         }
 
         let worker_pod = self
-            .wait_worker_pod_ready(task_id, Duration::from_secs(1))
+            .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
             .await?;
         let start = Instant::now();
         info!("before get lock in create worker2");

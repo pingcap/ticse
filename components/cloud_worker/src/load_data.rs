@@ -196,7 +196,6 @@ pub(crate) async fn handle_load_data(
                         Ok(worker_pod) => {
                             let worker_addr = worker_scaler.get_worker_addr(&worker_pod).unwrap();
                             info!("{} get worker addr: {}", task_id, worker_addr);
-                            tokio::time::sleep(Duration::from_secs(300)).await;
                             let resp = Response::builder()
                                 .header("Location", worker_addr)
                                 .status(StatusCode::FOUND)
