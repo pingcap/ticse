@@ -618,10 +618,22 @@ impl WorkerScaler {
     pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
         let start = Instant::now();
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
+        let mut i = 0;
         loop {
             {
                 let pods_map = self.pods_map.lock().await;
+                info!(
+                    "{} get pods_map lock {:?}",
+                    task_id,
+                    start.saturating_elapsed()
+                );
                 let worker_pod = pods_map.get(task_id)?;
+                info!(
+                    "{} get worker_pod {:?}, retry {}",
+                    task_id,
+                    start.saturating_elapsed(),
+                    i
+                );
                 if !worker_pod.svc_name.is_empty() {
                     return self.get_worker_addr(worker_pod);
                 }
@@ -630,6 +642,7 @@ impl WorkerScaler {
                 warn!("{} wait for load data worker timeout", task_id);
                 return None;
             }
+            i += 1;
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
