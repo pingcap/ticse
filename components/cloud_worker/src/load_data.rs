@@ -142,7 +142,6 @@ pub(crate) async fn handle_load_data(
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
                 let start = Instant::now();
-                tokio::time::sleep(Duration::from_secs(10)).await;
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
@@ -197,6 +196,7 @@ pub(crate) async fn handle_load_data(
                         Ok(worker_pod) => {
                             let worker_addr = worker_scaler.get_worker_addr(&worker_pod).unwrap();
                             info!("{} get worker addr: {}", task_id, worker_addr);
+                            tokio::time::sleep(Duration::from_secs(300)).await;
                             let resp = Response::builder()
                                 .header("Location", worker_addr)
                                 .status(StatusCode::FOUND)

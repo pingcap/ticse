@@ -386,7 +386,7 @@ impl WorkerScaler {
         }
 
         let worker_pod = self
-            .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
+            .wait_worker_pod_ready(task_id, Duration::from_secs(1))
             .await?;
         let mut pods_map = self.pods_map.lock().await;
         pods_map.insert(task_id.to_string(), worker_pod.clone());
@@ -494,7 +494,7 @@ impl WorkerScaler {
                     pod_name
                 ))));
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
 
             let pod = self.pod_api.get(&pod_name).await?;
             if pod.status.is_none() {
