@@ -300,7 +300,10 @@ impl WorkerScaler {
             .timeout(15);
         // TODO: the number of pods may not be consistent with the number of sts.
         let mut pods = self.pod_api.list(&list_params).await?;
+        let start = Instant::now();
+        info!("before get lock in init");
         let mut pods_map = self.pods_map.lock().await;
+        info!("after get lock in init takes {:?}", start.saturating_elapsed());
         for pod in pods.items.drain(..) {
             let name = pod.name_any();
             let task_id = parse_task_id_by_pod_name(name.as_str());
@@ -313,7 +316,10 @@ impl WorkerScaler {
     }
 
     async fn clean_up_finished_workers(&self) {
+        let start = Instant::now();
+        info!("before get lock in clean_up_finished_workers");
         let task_ids: Vec<String> = self.pods_map.lock().await.keys().cloned().collect();
+        info!("after get lock in clean_up_finished_workers takes {:?}", start.saturating_elapsed());
         for task_id in task_ids {
             self.maybe_clean_up(&task_id).await;
         }
@@ -330,7 +336,10 @@ impl WorkerScaler {
         }
         let mut pvcs = res.unwrap();
         let mut orphan_pvc_tasks = vec![];
+        let start = Instant::now();
+        info!("before get lock in clean_up_orphan_pvcs");
         let pods_map = self.pods_map.lock().await;
+        info!("after get lock in clean_up_orphan_pvcs takes {:?}", start.saturating_elapsed());
         for pvc in pvcs.items.iter_mut() {
             let name = pvc.name_any();
             let task_id = parse_task_id_by_pvc_name(&name, &self.pvc_template_name);
@@ -352,7 +361,10 @@ impl WorkerScaler {
         data_size_gb: usize,
     ) -> kube::Result<WorkerPod> {
         {
+            let start = Instant::now();
+            info!("before get lock in create worker1");
             let mut pods_map = self.pods_map.lock().await;
+            info!("after get lock in create worker1 takes {:?}", start.saturating_elapsed());
             if pods_map.len() >= self.config.worker_count_limit {
                 return Err(kube::Error::Service(box_err!(
                     "worker count limit {} reached",
@@ -388,7 +400,10 @@ impl WorkerScaler {
         let worker_pod = self
             .wait_worker_pod_ready(task_id, Duration::from_secs(1))
             .await?;
+        let start = Instant::now();
+        info!("before get lock in create worker2");
         let mut pods_map = self.pods_map.lock().await;
+        info!("after get lock in create worker2 takes {:?}", start.saturating_elapsed());
         pods_map.insert(task_id.to_string(), worker_pod.clone());
         Ok(worker_pod)
     }
@@ -571,7 +586,10 @@ impl WorkerScaler {
     }
 
     async fn maybe_clean_up(&self, task_id: &str) {
+        let start = Instant::now();
+        info!("before get lock in maybe_clean_up");
         let mut pods_map = self.pods_map.lock().await;
+        info!("after get lock in maybe_clean_up takes {:?}", start.saturating_elapsed());
         let worker_pod_opt = pods_map.get_mut(task_id);
         if worker_pod_opt.is_none() {
             return;
