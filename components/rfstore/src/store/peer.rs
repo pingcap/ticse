@@ -341,12 +341,6 @@ impl CmdEpochChecker {
         while !self.proposed_admin_cmd.is_empty() {
             let cmd = self.proposed_admin_cmd.front_mut().unwrap();
             if cmd.index <= index {
-                info!("advance_apply: notify stale cmd";
-                    "cmd.type" => ?cmd.cmd_type,
-                    "cmd.index" => cmd.index,
-                    "current index" => index,
-                    "region" => ?region,
-                );
                 for cb in cmd.cbs.drain(..) {
                     let mut resp = cmd_resp::new_error(Error::EpochNotMatch(
                         format!(
@@ -2291,7 +2285,7 @@ impl<'a> PreprocessRef<'a> {
         let shard_meta = self.shard_meta();
         if shard_meta.ver != txn_file_ref.shard_ver {
             warn!(
-                "{} preprocess txn file ref: shard meta not match", self.tag();
+                "{} preprocess txn file ref: shard meta version not match", self.tag();
                 "shard_meta.ver" => shard_meta.ver,
                 "req.shard_ver" => txn_file_ref.shard_ver,
                 "log_index" => entry.index,

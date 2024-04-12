@@ -12,7 +12,6 @@ use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::L0Create;
-use log_wrappers::Value;
 use tikv_util::{
     info, mpsc,
     time::{monotonic_raw_now, timespec_to_ns},
@@ -144,7 +143,6 @@ impl Engine {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, val) in props.keys.into_iter().zip(props.values.into_iter()) {
-                info!("{} flush property", tag; "key" => &key, "val" => Value::value(&val));
                 if is_property_need_flush(&key) {
                     filtered_props.mut_keys().push(key);
                     filtered_props.mut_values().push(val);

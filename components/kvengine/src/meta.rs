@@ -968,39 +968,6 @@ impl ShardMeta {
         self.seq = sequence;
     }
 
-    // Use with caution, make sure that `kv` is up-to-date.
-    pub fn recover_from_kv(&mut self, kv: &crate::engine::Engine) {
-        if let Some(shard) = kv.get_shard(self.id) {
-            let data = shard.get_data();
-
-            // txn_file_locks:
-            if !data.lock_txn_files.is_empty() {
-                let txn_file_locks = data
-                    .lock_txn_files
-                    .iter()
-                    .map(|lock_txn_file| {
-                        let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())
-                            .unwrap_or_else(|err| {
-                                panic!(
-                                    "{} parse lock_val_prefix error: {:?}, lock_txn_file: {:?}",
-                                    self.tag(),
-                                    err,
-                                    lock_txn_file
-                                );
-                            });
-                        lock.ts.into_inner()
-                    })
-                    .collect();
-                self.txn_file_locks = txn_file_locks;
-                info!(
-                    "{} ShardMeta recover txn file locks: {:?}",
-                    self.tag(),
-                    self.txn_file_locks
-                );
-            }
-        }
-    }
-
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
         let tag = self.tag();
 
@@ -1011,7 +978,7 @@ impl ShardMeta {
 
         if !is_commit && !is_rollback {
             self.txn_file_locks.insert(wb_ref.start_ts);
-            info!("{} ShardMeta merge txn file locks (insert by lock)", self.tag();
+            debug!("{} ShardMeta merge txn file locks (insert by lock)", self.tag();
                 "wb_ref" => ?wb_ref,
                 "log_index" => log_index,
                 "merged" => ?self.txn_file_locks,
@@ -1026,7 +993,7 @@ impl ShardMeta {
                 log_index,
                 self.txn_file_locks
             );
-            info!("{} ShardMeta merge txn file locks (remove by commit/rollback)", self.tag();
+            debug!("{} ShardMeta merge txn file locks (remove by commit/rollback)", self.tag();
                 "wb_ref" => ?wb_ref,
                 "log_index" => log_index,
                 "merged" => ?self.txn_file_locks,
