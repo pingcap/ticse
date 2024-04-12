@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -142,6 +142,7 @@ pub(crate) async fn handle_load_data(
                 Ok(make_response(StatusCode::BAD_REQUEST, "task exists"))
             } else {
                 let start = Instant::now();
+                tokio::time::sleep(Duration::from_secs(10)).await;
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
