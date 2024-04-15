@@ -1,15 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    cmp::max,
-    default::Default,
-    fs,
-    ops::Deref,
-    str::FromStr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cmp::max, default::Default, fs, ops::Deref, str::FromStr, sync::Arc, time::Duration};
 
+use dashmap::{mapref::entry::Entry, DashMap};
 use futures::StreamExt;
 use http::Uri;
 use k8s_openapi::{
@@ -20,7 +13,6 @@ use k8s_openapi::{
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
     serde_json,
 };
-use dashmap::{mapref::entry::Entry, DashMap};
 use kube::{
     api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
     Client as KubeClient,
@@ -323,7 +315,7 @@ impl WorkerScaler {
     }
 
     async fn clean_up_finished_workers(&self) {
-        let task_ids: Vec<String>  = self.pods_map.iter().map(|x| x.key().clone()).collect();
+        let task_ids: Vec<String> = self.pods_map.iter().map(|x| x.key().clone()).collect();
         for task_id in task_ids {
             self.maybe_clean_up(&task_id).await;
         }
@@ -490,11 +482,7 @@ impl WorkerScaler {
         Ok(())
     }
 
-    async fn wait_worker_pod_ready(
-        &self,
-        task_id: &str,
-        timeout: Duration,
-    ) -> kube::Result<Pod> {
+    async fn wait_worker_pod_ready(&self, task_id: &str, timeout: Duration) -> kube::Result<Pod> {
         let start = Instant::now();
         let pod_name = new_worker_pod_name(task_id);
         loop {

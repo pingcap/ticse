@@ -183,7 +183,10 @@ pub(crate) async fn handle_load_data(
                         .await;
                     match res {
                         Ok(()) => {
-                            let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await.unwrap();
+                            let worker_addr = worker_scaler
+                                .get_worker_addr_by_task_id(&task_id)
+                                .await
+                                .unwrap();
                             info!("{} get worker addr: {}", task_id, worker_addr);
                             let resp = Response::builder()
                                 .header("Location", worker_addr)
