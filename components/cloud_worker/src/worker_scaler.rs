@@ -571,11 +571,6 @@ impl WorkerScaler {
     }
 
     async fn maybe_clean_up(&self, task_id: &str) {
-        let mut pods_map = self.pods_map.lock().await;
-        let worker_pod_opt = pods_map.get_mut(task_id);
-        if worker_pod_opt.is_none() {
-            return;
-        }
         let pod_name = new_worker_pod_name(task_id);
         let pod = self.pod_api.get(&pod_name).await;
         if let Err(err) = pod {
@@ -583,10 +578,24 @@ impl WorkerScaler {
             return;
         }
         let pod = pod.unwrap();
-        if pod.status.is_none() || pod.status.unwrap().phase.unwrap() != "Running" {
+        if pod.status.is_none() || pod.status.clone().unwrap().phase.unwrap() != "Running" {
             return;
         }
-        let worker_pod = worker_pod_opt.unwrap();
+
+        // copy a worker_pod for updating to avoid holding the lock for a long time
+        let mut worker_pod;
+        {
+            let pods_map = self.pods_map.lock().await;
+            let worker_pod_opt = pods_map.get(task_id);
+            if worker_pod_opt.is_none() {
+                error!("{} pod is running, but task is not in pods_map", task_id);
+                return;
+            }
+            worker_pod = worker_pod_opt.unwrap().clone();
+            if worker_pod.started_at == 0 {
+                worker_pod = WorkerPod::new(task_id, &pod);
+            }
+        }
         // If this task has been completed during the last round of checks, the
         // `canceled` flag will be set. We did not clean up the task
         // immediately, this way we can ensure that the pod can survive for
@@ -596,12 +605,17 @@ impl WorkerScaler {
             self.delete_sts(task_id).await;
             self.delete_svc(task_id).await;
             self.delete_pvc(task_id).await;
-            pods_map.remove(task_id);
+            self.pods_map.lock().await.remove(task_id);
             return;
         }
-        let tasks = self.get_pod_task_states_with_retry(worker_pod).await;
+        let tasks = self.get_pod_task_states_with_retry(&worker_pod).await;
         let now_timestamp = chrono::Utc::now().timestamp();
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
+        // update woker_pod in pods_map
+        self.pods_map
+            .lock()
+            .await
+            .insert(task_id.to_string(), worker_pod);
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
