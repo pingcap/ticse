@@ -2,7 +2,6 @@
 
 use std::{
     cmp::max,
-    collections::{hash_map::Entry, HashMap},
     default::Default,
     fs,
     ops::Deref,
@@ -21,6 +20,7 @@ use k8s_openapi::{
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
     serde_json,
 };
+use dashmap::{mapref::entry::Entry, DashMap};
 use kube::{
     api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
     Client as KubeClient,
@@ -29,7 +29,7 @@ use load_data::task::LoadTaskStates;
 use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 30;
 const WORKER_MIN_STORAGE_GB: usize = 64;
@@ -118,7 +118,7 @@ pub(crate) struct WorkerScalerCore {
     cluster_id: u64,
     in_k8s: bool,
     http_client: security::HttpClient,
-    pods_map: Mutex<HashMap<String, WorkerPod>>,
+    pods_map: Arc<DashMap<String, RwLock<WorkerPod>>>,
     security_mgr: Arc<SecurityManager>,
 }
 
@@ -147,6 +147,17 @@ impl WorkerPod {
             worker_pod.svc_name = new_worker_svc_name(task_id);
         }
         worker_pod
+    }
+
+    fn init(&mut self, task_id: &str, pod: &Pod) {
+        self.name = pod.name_any();
+        if let Some(status) = &pod.status {
+            if let Some(start) = &status.start_time {
+                self.started_at = start.0.timestamp();
+                self.updated_at = start.0.timestamp();
+            }
+            self.svc_name = new_worker_svc_name(task_id);
+        }
     }
 
     fn update_task_states(
@@ -265,7 +276,7 @@ impl WorkerScaler {
                 sts_api,
                 pvc_api,
                 pod_api,
-                pods_map: Mutex::new(HashMap::new()),
+                pods_map: Arc::new(dashmap::DashMap::default()),
                 config: cfg.clone(),
                 pvc_template_name,
                 cluster_id,
@@ -300,20 +311,19 @@ impl WorkerScaler {
             .timeout(15);
         // TODO: the number of pods may not be consistent with the number of sts.
         let mut pods = self.pod_api.list(&list_params).await?;
-        let mut pods_map = self.pods_map.lock().await;
         for pod in pods.items.drain(..) {
             let name = pod.name_any();
             let task_id = parse_task_id_by_pod_name(name.as_str());
             assert!(!task_id.is_empty());
             info!("load pod {} task {}", name, task_id);
             let worker_pod = WorkerPod::new(&task_id, &pod);
-            pods_map.insert(task_id, worker_pod);
+            self.pods_map.insert(task_id, RwLock::new(worker_pod));
         }
         Ok(())
     }
 
     async fn clean_up_finished_workers(&self) {
-        let task_ids: Vec<String> = self.pods_map.lock().await.keys().cloned().collect();
+        let task_ids: Vec<String>  = self.pods_map.iter().map(|x| x.key().clone()).collect();
         for task_id in task_ids {
             self.maybe_clean_up(&task_id).await;
         }
@@ -330,16 +340,14 @@ impl WorkerScaler {
         }
         let mut pvcs = res.unwrap();
         let mut orphan_pvc_tasks = vec![];
-        let pods_map = self.pods_map.lock().await;
         for pvc in pvcs.items.iter_mut() {
             let name = pvc.name_any();
             let task_id = parse_task_id_by_pvc_name(&name, &self.pvc_template_name);
             assert!(!task_id.is_empty());
-            if !pods_map.contains_key(&task_id) {
+            if !self.pods_map.contains_key(&task_id) {
                 orphan_pvc_tasks.push(task_id);
             }
         }
-        drop(pods_map);
         for task_id in orphan_pvc_tasks {
             info!("delete orphan pvc {}", task_id);
             self.delete_pvc(&task_id).await;
@@ -350,17 +358,16 @@ impl WorkerScaler {
         &self,
         task_id: &str,
         data_size_gb: usize,
-    ) -> kube::Result<WorkerPod> {
+    ) -> kube::Result<()> {
         {
-            let mut pods_map = self.pods_map.lock().await;
-            if pods_map.len() >= self.config.worker_count_limit {
+            if self.pods_map.len() >= self.config.worker_count_limit {
                 return Err(kube::Error::Service(box_err!(
                     "worker count limit {} reached",
                     self.config.worker_count_limit
                 )));
             }
 
-            match pods_map.entry(task_id.to_string()) {
+            match self.pods_map.entry(task_id.to_string()) {
                 Entry::Occupied(_) => {
                     // don't return directly because the pod may be not ready.
                 }
@@ -380,17 +387,20 @@ impl WorkerScaler {
                     info!("created sts {:?} with svc {:?}", sts_name, svc_name);
                     let mut worker_pod = WorkerPod::default();
                     worker_pod.name = new_worker_pod_name(task_id);
-                    e.insert(worker_pod);
+                    e.insert(RwLock::new(worker_pod));
                 }
             }
         }
 
-        let worker_pod = self
+        let pod = self
             .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
             .await?;
-        let mut pods_map = self.pods_map.lock().await;
-        pods_map.insert(task_id.to_string(), worker_pod.clone());
-        Ok(worker_pod)
+        let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap();
+        let mut worker_pod = locked_worker_pod.write().await;
+        if worker_pod.started_at == 0 {
+            worker_pod.init(task_id, &pod);
+        }
+        Ok(())
     }
 
     async fn create_sts(
@@ -484,7 +494,7 @@ impl WorkerScaler {
         &self,
         task_id: &str,
         timeout: Duration,
-    ) -> kube::Result<WorkerPod> {
+    ) -> kube::Result<Pod> {
         let start = Instant::now();
         let pod_name = new_worker_pod_name(task_id);
         loop {
@@ -502,7 +512,7 @@ impl WorkerScaler {
             }
             let status = pod.status.as_ref().unwrap();
             if status.phase == Some("Running".into()) {
-                return Ok(WorkerPod::new(task_id, &pod));
+                return Ok(pod);
             }
         }
     }
@@ -582,21 +592,17 @@ impl WorkerScaler {
             return;
         }
 
-        // copy a worker_pod for updating to avoid holding the lock for a long time
-        let mut worker_pod;
-        {
-            let pods_map = self.pods_map.lock().await;
-            let worker_pod_opt = pods_map.get(task_id);
-            if worker_pod_opt.is_none() {
-                error!("{} pod is running, but task is not in pods_map", task_id);
-                return;
-            }
-            worker_pod = worker_pod_opt.unwrap().clone();
-            if worker_pod.started_at == 0 {
-                worker_pod = WorkerPod::new(task_id, &pod);
-            }
+        let locked_worker_pod_opt = self.pods_map.get_mut(task_id);
+        if locked_worker_pod_opt.is_none() {
+            error!("{} pod is running, but task is not in pods_map", task_id);
+            return;
         }
-        // If this task has been completed during the last round of checks, the
+        let locked_worker_pod = locked_worker_pod_opt.unwrap();
+        let mut worker_pod = locked_worker_pod.write().await;
+        if worker_pod.started_at == 0 {
+            worker_pod.init(task_id, &pod);
+        }
+
         // `canceled` flag will be set. We did not clean up the task
         // immediately, this way we can ensure that the pod can survive for
         // `CLEAN_UP_WORKER_TICK_INTERVAL` after completion.
@@ -605,17 +611,12 @@ impl WorkerScaler {
             self.delete_sts(task_id).await;
             self.delete_svc(task_id).await;
             self.delete_pvc(task_id).await;
-            self.pods_map.lock().await.remove(task_id);
+            self.pods_map.remove(task_id);
             return;
         }
         let tasks = self.get_pod_task_states_with_retry(&worker_pod).await;
         let now_timestamp = chrono::Utc::now().timestamp();
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
-        // update woker_pod in pods_map
-        self.pods_map
-            .lock()
-            .await
-            .insert(task_id.to_string(), worker_pod);
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
@@ -634,10 +635,10 @@ impl WorkerScaler {
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
             {
-                let pods_map = self.pods_map.lock().await;
-                let worker_pod = pods_map.get(task_id)?;
+                let locked_worker_pod = self.pods_map.get(task_id)?;
+                let worker_pod = locked_worker_pod.read().await;
                 if !worker_pod.svc_name.is_empty() {
-                    return self.get_worker_addr(worker_pod);
+                    return self.get_worker_addr(&worker_pod);
                 }
             }
             if start.saturating_elapsed() > timeout {

@@ -178,12 +178,12 @@ pub(crate) async fn handle_load_data(
                 if spawn_load_data_worker {
                     let worker_scaler = manager.worker_scaler.as_ref().unwrap();
                     let data_size_gb = data_size / 1024 / 1024 / 1024;
-                    let worker_pod_res = worker_scaler
+                    let res = worker_scaler
                         .create_worker(&task_id, data_size_gb as usize)
                         .await;
-                    match worker_pod_res {
-                        Ok(worker_pod) => {
-                            let worker_addr = worker_scaler.get_worker_addr(&worker_pod).unwrap();
+                    match res {
+                        Ok(()) => {
+                            let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await.unwrap();
                             info!("{} get worker addr: {}", task_id, worker_addr);
                             let resp = Response::builder()
                                 .header("Location", worker_addr)
