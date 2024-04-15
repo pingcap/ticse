@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Procedural macros used for case conversion.
-
+#![allow(clippy::redundant_closure_call)]
 use proc_macro::{Group, Literal, TokenStream, TokenTree};
 
 macro_rules! transform_idents_in_stream_to_string {

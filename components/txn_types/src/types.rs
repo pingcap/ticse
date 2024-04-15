@@ -449,8 +449,7 @@ impl From<kvrpcpb::Mutation> for Mutation {
 
 /// `OldValue` is used by cdc to read the previous value associated with some
 /// key during the prewrite process.
-#[derive(Debug, Clone, PartialEq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum OldValue {
     /// A real `OldValue`.
     Value { value: Value },
@@ -465,8 +464,6 @@ pub enum OldValue {
     /// the give position to take a look.
     SeekWrite(Key),
 }
-
-
 
 impl OldValue {
     pub fn value(value: Value) -> Self {
@@ -518,8 +515,7 @@ impl OldValue {
 // MutationType is the type of mutation of the current write.
 pub type OldValues = HashMap<Key, (OldValue, Option<MutationType>)>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ReqType {
     #[default]
     Noop,
@@ -533,8 +529,6 @@ pub enum ReqType {
     ResolveLock,
     Heartbeat,
 }
-
-
 
 pub fn insert_old_value_if_resolved(
     old_values: &mut OldValues,

@@ -3043,7 +3043,8 @@ impl Peer {
                     if let Some(read) = self.pending_reads.back_mut() {
                         let max_lease = ctx.cfg.raft_store_max_leader_lease();
                         let is_read_index_request = req
-                            .get_requests().first()
+                            .get_requests()
+                            .first()
                             .map(|req| req.has_read_index())
                             .unwrap_or_default();
                         // A read index request or a read with addition request always needs the

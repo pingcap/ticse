@@ -404,7 +404,7 @@ impl RpcClient {
                 }
             });
     }
-
+    #[allow(clippy::unused_async)]
     async fn load_all_gc_safe_point_v2(&self) {
         let mut req = pdpb::GetAllGcSafePointV2Request::default();
         req.set_header(self.header());

@@ -123,7 +123,7 @@ impl RemoteContext {
         })
     }
 }
-
+#[allow(clippy::extra_unused_type_parameters)]
 pub(crate) fn try_remote_dag_handler<E: Engine>(
     snap: Option<&kvengine::SnapAccess>,
     dag: &DagRequest,
@@ -357,7 +357,7 @@ impl RequestHandler for RemoteDagDispatcher {
             }
         }
     }
-
+    #[allow(clippy::diverging_sub_expression)]
     async fn handle_streaming_request(
         &mut self,
     ) -> Result<(Option<kvproto::coprocessor::Response>, bool)> {

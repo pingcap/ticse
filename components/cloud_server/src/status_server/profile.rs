@@ -8,7 +8,6 @@ use tikv_alloc::dump_prof;
 #[cfg(test)]
 use self::test_utils::dump_prof;
 
-
 /// Trigger a heap profile and return the content.
 pub fn dump_one_heap_profile() -> Result<NamedTempFile, String> {
     let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;

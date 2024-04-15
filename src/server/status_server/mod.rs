@@ -243,7 +243,7 @@ where
             }
         }
     }
-
+    #[allow(clippy::unused_async)]
     async fn get_config(
         req: Request<Body>,
         cfg_controller: &ConfigController,
@@ -317,7 +317,7 @@ where
             ),
         })
     }
-
+    #[allow(clippy::unused_async)]
     async fn update_config_from_toml_file(
         cfg_controller: ConfigController,
         _req: Request<Body>,

@@ -81,16 +81,14 @@ impl EngineCore {
         }
         if cs.has_snapshot() {
             self.collect_snap_ids(cs.get_snapshot(), &mut ids);
-            lock_txn_file_refs
-                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()));
+            lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()));
         }
         if cs.has_initial_flush() {
             self.collect_snap_ids(cs.get_initial_flush(), &mut ids);
         }
         if cs.has_restore_shard() {
             self.collect_snap_ids(cs.get_restore_shard(), &mut ids);
-            lock_txn_file_refs
-                .extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()));
+            lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(cs.get_snapshot()));
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();

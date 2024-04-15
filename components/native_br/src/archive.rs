@@ -551,8 +551,7 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
         start_off: archive_addr.object_addr.offset,
         end_off: Some(archive_addr.object_addr.offset + archive_addr.object_addr.length),
     };
-    s3fs
-        .get_object(package_key.clone(), package_key, opts)
+    s3fs.get_object(package_key.clone(), package_key, opts)
         .await
         .map_err(|e| {
             error!(

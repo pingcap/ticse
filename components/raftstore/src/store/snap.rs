@@ -1973,7 +1973,9 @@ impl TabletSnapManager {
 
     pub fn delete_snapshot(&self, key: &TabletSnapKey) -> bool {
         let path = self.tablet_gen_path(key);
-        if path.exists() && let Err(e) = fs::remove_dir_all(path.as_path()) {
+        if path.exists()
+            && let Err(e) = fs::remove_dir_all(path.as_path())
+        {
             error!(
                 "delete snapshot failed";
                 "path" => %path.display(),
