@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![allow(clippy::useless_vec)]
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -196,7 +196,7 @@ impl Manifest {
             .open(&self.file_path)?;
         Ok(())
     }
-
+    #[allow(clippy::field_reassign_with_default)]
     pub(crate) fn to_change_set(&self, exclude_tombstone: bool) -> rfenginepb::ChangeSet {
         let mut cs = rfenginepb::ChangeSet::default();
         cs.epoch_id = self.epoch_id;

@@ -1,5 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![allow(clippy::useless_vec)]
 use engine_traits::{
     Error, PerfContextExt, PerfContextKind, PerfLevel, RaftEngine, RaftEngineReadOnly,
     RaftLogBatch, Result,

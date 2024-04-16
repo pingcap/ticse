@@ -1,5 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![allow(clippy::useless_vec)]
 use std::{
     cmp::min,
     collections::HashMap,
@@ -53,6 +53,7 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         dir: PathBuf,
         task_rx: Receiver<Task>,
@@ -334,6 +335,7 @@ impl Worker {
 
     // rfenginepb::RaftLogFile format:
     // RlogHeader + [endoffset] + [RaftLogOp + checksum]
+    #[allow(clippy::field_reassign_with_default)]
     fn write_raft_log_file(&mut self, peer_batch: PeerBatch) -> Result<rfenginepb::RaftLogFile> {
         let first = peer_batch.raft_logs.front().unwrap().index;
         let last = peer_batch.raft_logs.back().unwrap().index;
@@ -481,6 +483,7 @@ impl Worker {
     }
 
     // Aggregate all raft logs into one file by keyspace id.
+    #[allow(clippy::field_reassign_with_default)]
     fn backup_raft_log_files(
         &mut self,
         manifest: &rfenginepb::ChangeSet,

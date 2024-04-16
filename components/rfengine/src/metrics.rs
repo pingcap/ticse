@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![allow(clippy::useless_vec)]
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;

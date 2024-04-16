@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![allow(clippy::useless_vec)]
 use std::{
     collections::{hash_map::Entry, HashMap, VecDeque},
     ops::{Deref, DerefMut},

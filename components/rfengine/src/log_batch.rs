@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-
+#![allow(clippy::useless_vec)]
 use std::{cmp::Ordering, collections::VecDeque};
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -60,7 +60,7 @@ impl RaftLogOp {
         buf.put_u8(self.context);
         buf.put_slice(self.data.chunk());
     }
-
+    #[allow(clippy::field_reassign_with_default)]
     pub(crate) fn decode(mut buf: &[u8]) -> Self {
         let mut op = RaftLogOp::default();
         op.index = LittleEndian::read_u64(buf);

@@ -3,7 +3,8 @@
 #![cfg_attr(test, feature(test))]
 // Bytes as map key
 #![allow(clippy::mutable_key_type)]
-
+#![allow(clippy::enum_variant_names)]
+#![allow(clippy::useless_vec)]
 #[cfg(test)]
 extern crate test;
 #[allow(unused_extern_crates)]
