@@ -574,10 +574,13 @@ impl WorkerScaler {
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
         for _ in 0..6 {
+            info!("{} before get_pod_task_states with addr {}", worker_pod_name, worker_addr);
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
+                info!("{} after get_pod_task_states with addr {}", worker_pod_name, worker_addr);
                 return tasks;
             }
+            info!("{} after get_pod_task_states with addr {}, tasks are none", worker_pod_name, worker_addr);
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
         None
