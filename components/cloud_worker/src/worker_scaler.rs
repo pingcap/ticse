@@ -352,6 +352,7 @@ impl WorkerScaler {
         data_size_gb: usize,
     ) -> kube::Result<()> {
         {
+            info!("{} before load data work count", task_id);
             if self.pods_map.len() >= self.config.worker_count_limit {
                 return Err(kube::Error::Service(box_err!(
                     "worker count limit {} reached",
@@ -359,6 +360,7 @@ impl WorkerScaler {
                 )));
             }
 
+            info!("{} after load data work count", task_id);
             match self.pods_map.entry(task_id.to_string()) {
                 Entry::Occupied(_) => {
                     // don't return directly because the pod may be not ready.
