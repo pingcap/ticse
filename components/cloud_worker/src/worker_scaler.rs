@@ -110,7 +110,7 @@ pub(crate) struct WorkerScalerCore {
     cluster_id: u64,
     in_k8s: bool,
     http_client: security::HttpClient,
-    pods_map: Arc<DashMap<String, RwLock<WorkerPod>>>,
+    pods_map: DashMap<String, RwLock<WorkerPod>>,
     security_mgr: Arc<SecurityManager>,
 }
 
@@ -135,8 +135,8 @@ impl WorkerPod {
             if let Some(start) = &status.start_time {
                 worker_pod.started_at = start.0.timestamp();
                 worker_pod.updated_at = start.0.timestamp();
+                worker_pod.svc_name = new_worker_svc_name(task_id);
             }
-            worker_pod.svc_name = new_worker_svc_name(task_id);
         }
         worker_pod
     }
@@ -147,8 +147,8 @@ impl WorkerPod {
             if let Some(start) = &status.start_time {
                 self.started_at = start.0.timestamp();
                 self.updated_at = start.0.timestamp();
+                self.svc_name = new_worker_svc_name(task_id);
             }
-            self.svc_name = new_worker_svc_name(task_id);
         }
     }
 
@@ -268,7 +268,7 @@ impl WorkerScaler {
                 sts_api,
                 pvc_api,
                 pod_api,
-                pods_map: Arc::new(dashmap::DashMap::default()),
+                pods_map: dashmap::DashMap::default(),
                 config: cfg.clone(),
                 pvc_template_name,
                 cluster_id,
@@ -526,8 +526,7 @@ impl WorkerScaler {
         }
     }
 
-    async fn get_pod_task_states(&self, worker_pod: &WorkerPod) -> Option<Vec<LoadTaskStates>> {
-        let worker_addr = self.get_worker_addr(worker_pod)?;
+    async fn get_pod_task_states(&self, worker_pod_name: &str, worker_addr: &str) -> Option<Vec<LoadTaskStates>> {
         let load_data_url = self.get_worker_tasks_url(worker_addr);
         let resp_body = if self.in_k8s {
             let uri = Uri::from_str(load_data_url.as_str()).unwrap();
@@ -545,7 +544,7 @@ impl WorkerScaler {
             let ap = AttachParams::default();
             let proc = self
                 .pod_api
-                .exec(&worker_pod.name, vec!["curl", load_data_url.as_str()], &ap)
+                .exec(worker_pod_name, vec!["curl", load_data_url.as_str()], &ap)
                 .await
                 .ok()?;
             get_proc_output(proc).await
@@ -556,10 +555,11 @@ impl WorkerScaler {
 
     async fn get_pod_task_states_with_retry(
         &self,
-        worker_pod: &WorkerPod,
+        worker_pod_name: &str,
+        worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
         for _ in 0..6 {
-            let tasks = self.get_pod_task_states(worker_pod).await;
+            let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
                 return tasks;
             }
@@ -590,7 +590,6 @@ impl WorkerScaler {
         if worker_pod.started_at == 0 {
             worker_pod.init(task_id, &pod);
         }
-
         // `canceled` flag will be set. We did not clean up the task
         // immediately, this way we can ensure that the pod can survive for
         // `CLEAN_UP_WORKER_TICK_INTERVAL` after completion.
@@ -602,8 +601,17 @@ impl WorkerScaler {
             self.pods_map.remove(task_id);
             return;
         }
-        let tasks = self.get_pod_task_states_with_retry(&worker_pod).await;
+        let worker_addr = self.get_worker_addr(&worker_pod);
+        if worker_addr.is_none() {
+            error!("{} cann't get worker addr", task_id);
+            return;
+        }
+        let worker_pod_name = worker_pod.name.clone();
+        drop(worker_pod);
+        let tasks = self.get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap()).await;
         let now_timestamp = chrono::Utc::now().timestamp();
+
+        let mut worker_pod = locked_worker_pod.write().await;
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
     }
 
@@ -637,7 +645,7 @@ impl WorkerScaler {
         }
     }
 
-    pub(crate) fn get_worker_tasks_url(&self, worker_addr: String) -> String {
+    pub(crate) fn get_worker_tasks_url(&self, worker_addr: &str) -> String {
         format!("{}?cluster_id={}", worker_addr, self.cluster_id)
     }
 
