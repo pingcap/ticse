@@ -352,36 +352,34 @@ impl WorkerScaler {
         task_id: &str,
         data_size_gb: usize,
     ) -> kube::Result<()> {
-        {
-            if self.pods_map.len() >= self.config.worker_count_limit {
-                return Err(kube::Error::Service(box_err!(
-                    "worker count limit {} reached",
-                    self.config.worker_count_limit
-                )));
-            }
+        if self.pods_map.len() >= self.config.worker_count_limit {
+            return Err(kube::Error::Service(box_err!(
+                "worker count limit {} reached",
+                self.config.worker_count_limit
+            )));
+        }
 
-            match self.pods_map.entry(task_id.to_string()) {
-                Entry::Occupied(_) => {
-                    // don't return directly because the pod may be not ready.
-                }
-                Entry::Vacant(e) => {
-                    let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
-                    let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
-                    let sts_name = new_worker_sts_name(task_id);
-                    let svc_name = new_worker_svc_name(task_id);
-                    self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
-                        .await?;
-                    self.create_svc(
-                        svc_name.clone(),
-                        sts_name.clone(),
-                        self.config.worker_port as i32,
-                    )
+        match self.pods_map.entry(task_id.to_string()) {
+            Entry::Occupied(_) => {
+                // don't return directly because the pod may be not ready.
+            }
+            Entry::Vacant(e) => {
+                let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
+                let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
+                let sts_name = new_worker_sts_name(task_id);
+                let svc_name = new_worker_svc_name(task_id);
+                self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
                     .await?;
-                    info!("created sts {:?} with svc {:?}", sts_name, svc_name);
-                    let mut worker_pod = WorkerPod::default();
-                    worker_pod.name = new_worker_pod_name(task_id);
-                    e.insert(Arc::new(RwLock::new(worker_pod)));
-                }
+                self.create_svc(
+                    svc_name.clone(),
+                    sts_name.clone(),
+                    self.config.worker_port as i32,
+                )
+                .await?;
+                info!("created sts {:?} with svc {:?}", sts_name, svc_name);
+                let mut worker_pod = WorkerPod::default();
+                worker_pod.name = new_worker_pod_name(task_id);
+                e.insert(Arc::new(RwLock::new(worker_pod)));
             }
         }
 
@@ -650,7 +648,7 @@ impl WorkerScaler {
                 warn!("{} wait for load data worker timeout", task_id);
                 return None;
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
 
