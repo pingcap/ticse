@@ -296,7 +296,7 @@ impl StatusServer {
             }
         }
     }
-
+    #[allow(clippy::unused_async)]
     async fn get_config(
         req: Request<Body>,
         cfg_controller: &ConfigController,
@@ -507,6 +507,7 @@ impl StatusServer {
         }
     }
 
+    #[allow(clippy::unused_async)]
     async fn dump_kvengine_meta(
         req: Request<Body>,
         engine: kvengine::Engine,
@@ -531,6 +532,7 @@ impl StatusServer {
         Ok(Response::builder().body(Body::from(meta_bin)).unwrap())
     }
 
+    #[allow(clippy::unused_async)]
     async fn dump_kvengine_stats(
         req: Request<Body>,
         engine: kvengine::Engine,
@@ -678,6 +680,7 @@ impl StatusServer {
         }
     }
 
+    #[allow(clippy::unused_async)]
     async fn dump_rfengine_stats(
         req: Request<Body>,
         engine: rfengine::RfEngine,
@@ -751,6 +754,7 @@ impl StatusServer {
 
     // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
+    #[allow(clippy::unused_async)]
     async fn unsafe_recover(
         req: Request<Body>,
         rf: rfengine::RfEngine,
@@ -1330,6 +1334,7 @@ impl StatusServer {
     }
 }
 
+#[allow(clippy::unused_async)]
 fn get_last_path_segment(path: &str) -> &str {
     let mut last = "";
     for i in (0..path.len()).rev() {
@@ -1340,7 +1345,7 @@ fn get_last_path_segment(path: &str) -> &str {
     }
     last
 }
-
+#[allow(clippy::unused_async)]
 impl StatusServer {
     pub async fn dump_region_meta(
         _req: Request<Body>,

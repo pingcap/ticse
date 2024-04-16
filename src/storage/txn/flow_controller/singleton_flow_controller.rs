@@ -308,7 +308,7 @@ where
         v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
         v[((self.records.len() - 1) as f64 * 0.90) as usize].0
     }
-
+    #[allow(clippy::unused_enumerate_index)]
     pub fn trend(&self) -> Trend {
         if self.records.len() <= 1 {
             return Trend::NoTrend;
@@ -332,7 +332,7 @@ where
             }
 
             // Split the record into left and right by the middle of time range
-            for (_, r) in self.records.iter() {
+            for (_, r) in self.records.iter().enumerate() {
                 let elapsed_secs = r.1.saturating_elapsed_secs();
                 if elapsed_secs > time_span / 2.0 {
                     left += r.0;

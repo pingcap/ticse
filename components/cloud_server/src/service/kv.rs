@@ -1594,7 +1594,7 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         Ok(resp)
     }
 }
-
+#[allow(clippy::unused_async)]
 async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {
     Err(Error::Grpc(GrpcError::RpcFailure(RpcStatus::new(
         RpcStatusCode::UNIMPLEMENTED,

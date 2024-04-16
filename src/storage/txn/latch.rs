@@ -557,7 +557,7 @@ mod tests {
             for k2 in bytes_to_keys(&keys[i1 + 1..4]).iter() {
                 let mut lock = Lock::new(0, bytes_to_keys(&keys).iter());
                 assert!(latches.acquire(&mut lock, 21));
-                let mut lock2 = Lock::new(0, vec![k1.clone(), k2.clone()].iter());
+                let mut lock2 = Lock::new(0, [k1.clone(), k2.clone()].iter());
                 let wakeup = latches.release(&lock, 21, Some((22, &lock2)));
                 assert!(wakeup.is_empty());
                 check_latch_holder(&latches, &k1.to_raw().unwrap(), Some(22));
@@ -583,7 +583,7 @@ mod tests {
                     assert!(!latches.acquire(lock, cid));
                 }
 
-                let mut lock2 = Lock::new(0, vec![k1.clone(), k2.clone()].iter());
+                let mut lock2 = Lock::new(0, [k1.clone(), k2.clone()].iter());
                 let mut wakeup = latches.release(&lock, 21, Some((27, &lock2)));
                 assert_eq!(wakeup.len(), 2);
 

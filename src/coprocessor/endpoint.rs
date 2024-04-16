@@ -1031,7 +1031,7 @@ fn parse_request_and_remote_analyze_impl<S: 'static + Snapshot, F: KvFormat>(
             .unwrap();
             return block_on(handler.local_handle_request());
         }
-        tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
+        tp => Err(Error::Other(format!("unsupported tp {}", tp))),
     }
 }
 

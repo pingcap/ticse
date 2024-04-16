@@ -1778,6 +1778,7 @@ pub mod tests {
     #[cfg(test)]
     pub type OldValueRandomTest = Box<dyn Fn(Arc<RocksSnapshot>, TimeStamp) -> Result<OldValue>>;
     #[cfg(test)]
+    #[allow(clippy::useless_conversion)]
     pub fn old_value_random(
         key: &[u8],
         require_old_value_none: bool,

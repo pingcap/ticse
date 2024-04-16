@@ -56,7 +56,7 @@ impl Scheduler {
             .map(|n| n.get_region_epoch().ne(region.get_region_epoch()))
             .unwrap_or(true)
     }
-
+    #[allow(clippy::unused_async)]
     async fn check_region_stats_exists(
         &self,
         store_id: u64,

@@ -290,7 +290,7 @@ impl ObjectStorageService {
     fn is_copy_object_request(req: &Request<Body>) -> bool {
         req.headers().contains_key("x-amz-copy-source")
     }
-
+    #[allow(clippy::unused_async)]
     async fn handle_copy_object(
         ctx: Arc<Mutex<ServiceContext>>,
         req: Request<Body>,
@@ -385,6 +385,7 @@ impl ObjectStorageService {
     /// `backup/20230701/000000.meta`.
     ///
     /// Note: "bucket" should not be included in key.
+    #[allow(clippy::unused_async)]
     async fn handle_list_objects(
         ctx: Arc<Mutex<ServiceContext>>,
         req: Request<Body>,

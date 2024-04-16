@@ -37,7 +37,7 @@ impl SoftLimit {
         self.0.semaphore.acquire_many(n as _).await?.forget();
         Ok(())
     }
-
+    #[allow(clippy::unused_async)]
     async fn grant_tokens(&self, n: usize) {
         self.0.semaphore.add_permits(n);
     }

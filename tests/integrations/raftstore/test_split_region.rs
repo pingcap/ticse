@@ -873,8 +873,8 @@ fn test_node_split_update_region_right_derive() {
     let new_leader = right
         .get_peers()
         .iter()
-        .cloned()
         .find(|p| p.get_id() != origin_leader.get_id())
+        .cloned()
         .unwrap();
 
     // Make sure split is done in the new_leader.

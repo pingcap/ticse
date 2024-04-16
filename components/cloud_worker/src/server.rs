@@ -288,7 +288,7 @@ async fn handle_remote_analysis(
         }
     }
 }
-
+#[allow(clippy::unused_async)]
 async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>> {
     let gz_encoding = client_accept_gzip(&req);
     let metrics = if gz_encoding {

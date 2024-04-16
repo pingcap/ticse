@@ -504,7 +504,7 @@ where
             }
         }
     }
-
+    #[allow(clippy::unused_async)]
     async fn observe_and_scan_region(
         &self,
         init: InitialDataLoader<E, R, RT>,

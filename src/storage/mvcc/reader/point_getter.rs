@@ -1270,12 +1270,13 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::useless_conversion)]
     fn test_point_get_non_exist_skip_lock() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let k = b"k";
 
         // Write enough LOCK recrods
-        for start_ts in (1..30).into_iter().step_by(2) {
+        for start_ts in (1..30).step_by(2) {
             must_prewrite_lock(&mut engine, k, k, start_ts);
             must_commit(&mut engine, k, start_ts, start_ts + 1);
         }

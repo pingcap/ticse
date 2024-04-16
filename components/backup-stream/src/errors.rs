@@ -282,6 +282,7 @@ mod test {
         })
     }
 
+    #[allow(clippy::unnecessary_literal_unwrap)]
     #[bench]
     // 773 ns/iter (+/- 8)
     fn baseline(b: &mut test::Bencher) {

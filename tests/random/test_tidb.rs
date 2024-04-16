@@ -312,7 +312,7 @@ fn prepare_cluster(
 
     cluster
 }
-
+#[allow(clippy::unused_async)]
 async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
     // Pause all schedulers to make stats stable.
     pd_ctl
@@ -379,6 +379,7 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
+#[allow(clippy::unused_async)]
 async fn verify_cluster(cluster: &mut ServerCluster) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
@@ -412,7 +413,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) {
 
     check_tpc();
 }
-
+#[allow(clippy::unused_async)]
 async fn prepare_tpcc(
     tc: TidbCluster,
     keyspace_manager: KeyspaceManager,
