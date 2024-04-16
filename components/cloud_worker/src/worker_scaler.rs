@@ -603,7 +603,9 @@ impl WorkerScaler {
             return;
         }
         let locked_worker_pod = locked_worker_pod_opt.unwrap();
+        info!("before get worker_pod write lock {} in maybe_clean_up", task_id);
         let mut worker_pod = locked_worker_pod.write().await;
+        info!("after get worker_pod write lock {} in maybe_clean_up", task_id);
         if worker_pod.started_at == 0 {
             worker_pod.init(task_id, &pod);
         }
@@ -627,13 +629,16 @@ impl WorkerScaler {
         }
         let worker_pod_name = worker_pod.name.clone();
         drop(worker_pod);
+        info!("release worker_pod write lock {} in maybe_clean_up", task_id);
         let tasks = self
             .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap())
             .await;
         let now_timestamp = chrono::Utc::now().timestamp();
 
+        info!("before worker_pod write lock {} in maybe_clean_up", task_id);
         let mut worker_pod = locked_worker_pod.write().await;
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
+        info!("release worker_pod write lock {} in maybe_clean_up", task_id);
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
