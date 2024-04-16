@@ -633,6 +633,8 @@ impl WorkerScaler {
         let worker_pod_name = worker_pod.name.clone();
         drop(worker_pod);
         info!("release worker_pod write lock {} in maybe_clean_up", task_id);
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        
         let tasks = self
             .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap())
             .await;
