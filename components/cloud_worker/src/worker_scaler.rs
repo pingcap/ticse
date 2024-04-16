@@ -526,7 +526,11 @@ impl WorkerScaler {
         }
     }
 
-    async fn get_pod_task_states(&self, worker_pod_name: &str, worker_addr: &str) -> Option<Vec<LoadTaskStates>> {
+    async fn get_pod_task_states(
+        &self,
+        worker_pod_name: &str,
+        worker_addr: &str,
+    ) -> Option<Vec<LoadTaskStates>> {
         let load_data_url = self.get_worker_tasks_url(worker_addr);
         let resp_body = if self.in_k8s {
             let uri = Uri::from_str(load_data_url.as_str()).unwrap();
@@ -608,7 +612,9 @@ impl WorkerScaler {
         }
         let worker_pod_name = worker_pod.name.clone();
         drop(worker_pod);
-        let tasks = self.get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap()).await;
+        let tasks = self
+            .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap())
+            .await;
         let now_timestamp = chrono::Utc::now().timestamp();
 
         let mut worker_pod = locked_worker_pod.write().await;
