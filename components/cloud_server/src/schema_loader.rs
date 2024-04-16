@@ -64,9 +64,19 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     self.schema_cache.remove(&(keyspace_id, table_info.id));
                     continue;
                 }
+                // If the table not exist in schema cache, insert it.
                 let schema = self.convert_schema(&table_info).unwrap();
-                self.schema_cache
+                let old = self
+                    .schema_cache
                     .insert((keyspace_id, table_info.id), schema);
+                if old.is_none() {
+                    // This is a newly inserted schema, we need to trigger
+                    // columnar major compact.
+                    info!(
+                        "new schema for keyspace {} table {}, trigger columnar major compact",
+                        keyspace_id, table_info.id
+                    );
+                }
             }
         }
         match self.schema_cache.get(&(keyspace_id, table_id)) {

@@ -274,7 +274,9 @@ impl<E: Engine> Endpoint<E> {
         } else {
             Some(context.get_keyspace_id())
         };
-        self.check_and_sync_schema_version(keyspace_id, req.schema_ver)?;
+        if let Err(e) = self.check_and_sync_schema_version(keyspace_id, req.schema_ver) {
+            error!("check and sync schema version failed"; "err" => ?e);
+        }
 
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);

@@ -32,6 +32,10 @@ pub fn is_columnar_file(level: u32) -> bool {
     level >= COLUMNAR_BASE_LEVEL && level < COLUMNAR_BASE_LEVEL + 10
 }
 
+pub fn is_columnar_base(level: u32) -> bool {
+    level == COLUMNAR_BASE_LEVEL
+}
+
 impl EngineCore {
     pub fn prepare_change_set(
         &self,

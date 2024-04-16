@@ -155,6 +155,9 @@ pub struct ShardStats {
     pub blob_table_count: usize,
     pub in_use_blob_size: u64,
     pub total_blob_size: u64,
+    pub columnar_table_count: usize,
+    pub total_columnar_size: u64,
+    pub columnar_table_size: Vec<LevelStats>,
 
     pub l0_table_size: u64,
     pub l0_cf_table_size: [u64; NUM_CFS],
@@ -392,6 +395,19 @@ impl super::Shard {
             cfs.push(cf_stat);
         }
         total_size += in_use_blob_size;
+        let mut total_columnar_size = 0;
+        let mut columnar_table_size = vec![];
+        let columnar_files_map = data.get_columnar_files_map();
+        for (lvl, files) in columnar_files_map {
+            let mut level_stats = LevelStats::default();
+            level_stats.level = lvl;
+            for file in files {
+                level_stats.data_size += file.size();
+            }
+            total_columnar_size += level_stats.data_size;
+            columnar_table_size.push(level_stats);
+        }
+
         let priority = self.compaction_priority.read().unwrap().clone();
         let compaction_cf = priority.as_ref().map_or(0, |x| x.cf());
         let compaction_level = priority.as_ref().map_or(0, |x| x.level());
@@ -413,6 +429,9 @@ impl super::Shard {
             l0_table_size,
             l0_cf_table_size,
             total_blob_size,
+            total_columnar_size,
+            columnar_table_count: data.columnar_files.len(),
+            columnar_table_size,
             in_use_blob_size,
             cfs,
             base_version: self.get_base_version(),

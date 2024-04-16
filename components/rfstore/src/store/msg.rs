@@ -428,6 +428,7 @@ pub enum CasualMessage {
     TriggerTrimOverBound(TrimOverBoundParameter),
     MajorCompact {
         major_compact: bool,
+        columnar: bool,
         callback: Callback,
     },
 }

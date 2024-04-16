@@ -437,7 +437,10 @@ impl Engine {
         let file_id = file_ids.pop().unwrap();
         let mut builder = ColumnarTableBuilder::new(keyspace_id, file_id, schema_loader.clone());
         // Sync schema for keyspace_id.
-        schema_loader.sync_schema(keyspace_id).unwrap();
+        if let Err(e) = schema_loader.sync_schema(keyspace_id) {
+            error!("sync schema failed"; "keyspace_id" => %keyspace_id, "err" => ?e);
+            return None;
+        }
 
         let mem_tbl = m.get_cf(0);
         builder.build_from_mem_table(mem_tbl);

@@ -925,7 +925,7 @@ impl StatusServer {
     }
 
     // URI: /major_compact?major_compact=xxx[&keyspace_id=xxx[&table_id=xxx]][&
-    // region_id=xxx]
+    // region_id=xxx][&columnar=true/false]
     // Note: return 404 when no match region is found.
     async fn major_compact(
         req: Request<Body>,
@@ -950,6 +950,7 @@ impl StatusServer {
             Ok(major_compact) => major_compact,
             Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
         };
+        let columnar = query_pairs.get("columnar").map_or(false, |x| x == "true");
         let region_id = query_pairs.get("region_id");
         let keyspace_id = query_pairs.get("keyspace_id");
         let table_id = query_pairs.get("table_id");
@@ -1017,6 +1018,7 @@ impl StatusServer {
                 *region_id,
                 CasualMessage::MajorCompact {
                     major_compact,
+                    columnar,
                     callback,
                 },
             );

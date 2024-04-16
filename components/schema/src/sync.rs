@@ -11,7 +11,7 @@ use tikv_util::{
 
 use crate::{
     load_schema,
-    schema::{self, SchemaDiff, TableInfo, STATE_PUBLIC},
+    schema::{SchemaDiff, TableInfo, STATE_PUBLIC},
     KvScanner,
 };
 

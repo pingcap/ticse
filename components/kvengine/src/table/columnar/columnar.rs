@@ -169,6 +169,7 @@ pub struct ColumnarFileCore {
     pub smallest_key: Vec<u8>,
     pub biggest_key: Vec<u8>,
     pub tables: Vec<TableIndex>,
+    // TODO: add max_ts
 }
 
 impl ColumnarFileCore {

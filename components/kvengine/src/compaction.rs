@@ -29,10 +29,7 @@ use self::{
             ColumnarTableBuildOptions, ColumnarTableBuilder, SchemaLoader, MAX_COLUMNAR_TABLE_ID,
             MIN_COLUMNAR_TABLE_ID,
         },
-        columnar::{
-            ColumnarFile, ColumnarFileReader, ColumnarReader, MergeIterator, Schema,
-            COLUMN_TYPE_BYTES,
-        },
+        columnar::{ColumnarFile, ColumnarReader, MergeIterator, Schema, COLUMN_TYPE_BYTES},
         row_decoder::RowDecoder,
     },
     util::try_parse_txn_keyspace_id,
@@ -45,9 +42,7 @@ use crate::{
             builder::{BlobTableBuildOptions, BlobTableBuilder},
         },
         columnar, get_tables_in_range,
-        sstable::{
-            self, builder::TableBuilderOptions, File, InMemFile, L0Builder, LocalFile, SsTable,
-        },
+        sstable::{self, builder::TableBuilderOptions, File, InMemFile, L0Builder, LocalFile},
         table::TableExt,
         InnerKey,
     },

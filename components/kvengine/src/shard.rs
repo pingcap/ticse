@@ -4,6 +4,7 @@ use std::{
     cmp,
     collections::HashMap,
     fmt,
+    hash::Hash,
     iter::Iterator,
     ops::Deref,
     sync::{
@@ -45,6 +46,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
+    pub(crate) manual_major_compaction_columnar: bool,
 }
 
 impl ShardPendingOperations {
@@ -54,6 +56,7 @@ impl ShardPendingOperations {
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: false,
+            manual_major_compaction_columnar: false,
         }
     }
 }
@@ -81,6 +84,8 @@ pub struct Shard {
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
     pub(crate) estimated_kv_size: AtomicU64,
+
+    pub(crate) estimated_columnar_size: AtomicU64,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
     pub(crate) tombs: AtomicU64,      // number of tombstone entries
@@ -113,7 +118,10 @@ pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 
 pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
+// Normal major compaction.
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
+// Columnar major compaction.
+pub const MANUAL_MAJOR_COMPACTION_COLUMNAR_ENABLE: &[u8] = &[2];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 pub const TXN_FILE_REF: &str = "_txn_file_ref";
 
@@ -169,6 +177,7 @@ impl Shard {
             estimated_entries: Default::default(),
             max_ts: Default::default(),
             estimated_kv_size: Default::default(),
+            estimated_columnar_size: Default::default(),
             sst_max_ts: Default::default(),
             tombs: Default::default(),
             entries_write_cf: Default::default(),
@@ -196,8 +205,14 @@ impl Shard {
                 }
             }
             if let Some(val) = get_shard_property(MANUAL_MAJOR_COMPACTION, props) {
-                if !val.is_empty() {
-                    pending_ops.manual_major_compaction = true;
+                match val.as_ref() {
+                    MANUAL_MAJOR_COMPACTION_ENABLE => {
+                        pending_ops.manual_major_compaction = true;
+                    }
+                    MANUAL_MAJOR_COMPACTION_COLUMNAR_ENABLE => {
+                        pending_ops.manual_major_compaction_columnar = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -256,6 +271,13 @@ impl Shard {
             lv_stats.add(&data.get_level_stats(cf, l), cf);
             false
         });
+
+        let mut columnar_estimated_size = 0;
+        for lvl in data.get_all_columnar_levels() {
+            columnar_estimated_size += data.get_columnar_level_stats(lvl).data_size;
+        }
+
+        store_u64(&self.estimated_columnar_size, columnar_estimated_size);
 
         store_u64(
             &self.estimated_size,
@@ -463,10 +485,18 @@ impl Shard {
             }
             MANUAL_MAJOR_COMPACTION => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.manual_major_compaction = true;
-                } else {
-                    pending_ops.manual_major_compaction = false;
+                match val {
+                    MANUAL_MAJOR_COMPACTION_ENABLE => {
+                        pending_ops.manual_major_compaction = true;
+                    }
+                    MANUAL_MAJOR_COMPACTION_COLUMNAR_ENABLE => {
+                        pending_ops.manual_major_compaction_columnar = true;
+                    }
+                    MANUAL_MAJOR_COMPACTION_DISABLE => {
+                        pending_ops.manual_major_compaction = false;
+                        pending_ops.manual_major_compaction_columnar = false;
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -582,6 +612,10 @@ impl Shard {
             *self.compaction_priority.write().unwrap() =
                 Some(CompactionPriority::Major { score: 2.0 });
             return;
+        } else if pending_ops.manual_major_compaction_columnar {
+            *self.compaction_priority.write().unwrap() =
+                Some(CompactionPriority::ColumnarMajor { score: 2.0 });
+            return;
         }
         if !data.blob_tbl_map.is_empty() {
             let blob_table_utilization = {
@@ -643,14 +677,46 @@ impl Shard {
                 }
             }
         }
+        // TODO: Calculate columnar file compaction priority in a different way.
+        for lvl in data.get_all_columnar_levels() {
+            let lvl_stats = data.get_columnar_level_stats(lvl);
+            let lvl_score = lvl_stats.data_size as f64
+                / ((self.opt.base_size as f64) * 10f64.powf((lvl as u32 - 1) as f64));
+            if score < lvl_score {
+                score = lvl_score;
+                level_with_highest_score = lvl as usize;
+                cf_with_highest_score = -1; // columnar files are not associated with a CF.
+            }
+        }
         let priority = if score > 1.0 {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 { score }
-            } else {
+            } else if !is_columnar_file(level_with_highest_score as u32) {
                 CompactionPriority::L1Plus {
                     cf: cf_with_highest_score,
                     level: level_with_highest_score,
                     score,
+                }
+            } else {
+                // Compact columnar files
+                if is_columnar_base(level_with_highest_score as u32) {
+                    info!(
+                        "{} columnar base file compaction, score: {}",
+                        self.tag(),
+                        score
+                    );
+                    CompactionPriority::ColumnarBase { score }
+                } else {
+                    info!(
+                        "{} columnar file compaction, level: {} score: {}",
+                        self.tag(),
+                        level_with_highest_score,
+                        score
+                    );
+                    CompactionPriority::Columnar {
+                        score,
+                        level: level_with_highest_score,
+                    }
                 }
             };
             Some(max_pri)
@@ -707,10 +773,7 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
-            *priority = Some(CompactionPriority::Major {
-                score: tombs_ratio,
-                columnar: false,
-            });
+            *priority = Some(CompactionPriority::Major { score: tombs_ratio });
             return true;
         }
 
@@ -1027,6 +1090,36 @@ impl ShardDataCore {
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
+        stats
+    }
+
+    pub(crate) fn get_all_columnar_levels(&self) -> Vec<usize> {
+        let mut levels = Vec::new();
+        for (l, _) in self.columnar_files.iter() {
+            levels.push(*l);
+        }
+        levels.sort();
+        levels.dedup();
+        levels
+    }
+
+    pub(crate) fn get_columnar_files_map(&self) -> HashMap<usize, Vec<ColumnarFile>> {
+        let mut columnar_files_map = HashMap::new();
+        for (l, file) in self.columnar_files.iter() {
+            let files = columnar_files_map.entry(*l).or_insert_with(Vec::new);
+            files.push(file.clone());
+        }
+        columnar_files_map
+    }
+
+    pub(crate) fn get_columnar_level_stats(&self, level: usize) -> LevelStatsLite {
+        let mut stats = LevelStatsLite::default();
+        for (l, file) in self.columnar_files.iter() {
+            if *l == level {
+                stats.data_size += file.size();
+                // TODO: add other stats
+            }
+        }
         stats
     }
 
