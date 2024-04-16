@@ -110,7 +110,7 @@ pub(crate) struct WorkerScalerCore {
     cluster_id: u64,
     in_k8s: bool,
     http_client: security::HttpClient,
-    pods_map: DashMap<String, RwLock<WorkerPod>>,
+    pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
     security_mgr: Arc<SecurityManager>,
 }
 
@@ -310,7 +310,8 @@ impl WorkerScaler {
             info!("load pod {} task {}", name, task_id);
             let worker_pod = WorkerPod::new(&task_id, &pod);
             info!("before insert workerpod");
-            self.pods_map.insert(task_id, RwLock::new(worker_pod));
+            self.pods_map
+                .insert(task_id, Arc::new(RwLock::new(worker_pod)));
             info!("after insert workerpod");
         }
         Ok(())
@@ -387,7 +388,7 @@ impl WorkerScaler {
                     info!("created sts {:?} with svc {:?}", sts_name, svc_name);
                     let mut worker_pod = WorkerPod::default();
                     worker_pod.name = new_worker_pod_name(task_id);
-                    e.insert(RwLock::new(worker_pod));
+                    e.insert(Arc::new(RwLock::new(worker_pod)));
                 }
             }
             info!("after get entry in create_worker");
@@ -397,7 +398,7 @@ impl WorkerScaler {
             .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
             .await?;
         info!("before get locked_worker_pod in create_worker");
-        let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap();
+        let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
         info!("after get locked_worker_pod in create_worker");
         let mut worker_pod = locked_worker_pod.write().await;
         if worker_pod.started_at == 0 {
@@ -574,13 +575,22 @@ impl WorkerScaler {
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
         for _ in 0..6 {
-            info!("{} before get_pod_task_states with addr {}", worker_pod_name, worker_addr);
+            info!(
+                "{} before get_pod_task_states with addr {}",
+                worker_pod_name, worker_addr
+            );
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
-                info!("{} after get_pod_task_states with addr {}", worker_pod_name, worker_addr);
+                info!(
+                    "{} after get_pod_task_states with addr {}",
+                    worker_pod_name, worker_addr
+                );
                 return tasks;
             }
-            info!("{} after get_pod_task_states with addr {}, tasks are none", worker_pod_name, worker_addr);
+            info!(
+                "{} after get_pod_task_states with addr {}, tasks are none",
+                worker_pod_name, worker_addr
+            );
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
         None
@@ -599,16 +609,16 @@ impl WorkerScaler {
         }
 
         info!("before get locked_worker_pod in maybe_clean_up");
-        let locked_worker_pod_opt = self.pods_map.get_mut(task_id);
-        info!("after get locked_worker_pod in maybe_clean_up");
-        if locked_worker_pod_opt.is_none() {
-            error!("{} pod is running, but task is not in pods_map", task_id);
-            return;
-        }
-        let locked_worker_pod = locked_worker_pod_opt.unwrap();
-        info!("before get worker_pod write lock {} in maybe_clean_up", task_id);
+        let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
+        info!(
+            "before get worker_pod write lock {} in maybe_clean_up",
+            task_id
+        );
         let mut worker_pod = locked_worker_pod.write().await;
-        info!("after get worker_pod write lock {} in maybe_clean_up", task_id);
+        info!(
+            "after get worker_pod write lock {} in maybe_clean_up",
+            task_id
+        );
         if worker_pod.started_at == 0 {
             worker_pod.init(task_id, &pod);
         }
@@ -631,10 +641,13 @@ impl WorkerScaler {
             return;
         }
         let worker_pod_name = worker_pod.name.clone();
+        // release lock
         drop(worker_pod);
-        info!("release worker_pod write lock {} in maybe_clean_up", task_id);
-        tokio::time::sleep(Duration::from_secs(100)).await;
-        
+        info!(
+            "release worker_pod write lock {} in maybe_clean_up",
+            task_id
+        );
+
         let tasks = self
             .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap())
             .await;
@@ -643,7 +656,10 @@ impl WorkerScaler {
         info!("before worker_pod write lock {} in maybe_clean_up", task_id);
         let mut worker_pod = locked_worker_pod.write().await;
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
-        info!("release worker_pod write lock {} in maybe_clean_up", task_id);
+        info!(
+            "release worker_pod write lock {} in maybe_clean_up",
+            task_id
+        );
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
