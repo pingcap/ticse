@@ -309,13 +309,17 @@ impl WorkerScaler {
             assert!(!task_id.is_empty());
             info!("load pod {} task {}", name, task_id);
             let worker_pod = WorkerPod::new(&task_id, &pod);
+            info!("before insert workerpod");
             self.pods_map.insert(task_id, RwLock::new(worker_pod));
+            info!("after insert workerpod");
         }
         Ok(())
     }
 
     async fn clean_up_finished_workers(&self) {
+        info!("before get task_ids");
         let task_ids: Vec<String> = self.pods_map.iter().map(|x| x.key().clone()).collect();
+        info!("after get task_ids");
         for task_id in task_ids {
             self.maybe_clean_up(&task_id).await;
         }
@@ -336,9 +340,11 @@ impl WorkerScaler {
             let name = pvc.name_any();
             let task_id = parse_task_id_by_pvc_name(&name, &self.pvc_template_name);
             assert!(!task_id.is_empty());
+            info!("before contains_key");
             if !self.pods_map.contains_key(&task_id) {
                 orphan_pvc_tasks.push(task_id);
             }
+            info!("after contains_key");
         }
         for task_id in orphan_pvc_tasks {
             info!("delete orphan pvc {}", task_id);
@@ -384,12 +390,15 @@ impl WorkerScaler {
                     e.insert(RwLock::new(worker_pod));
                 }
             }
+            info!("after get entry in create_worker");
         }
 
         let pod = self
             .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
             .await?;
+        info!("before get locked_worker_pod in create_worker");
         let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap();
+        info!("after get locked_worker_pod in create_worker");
         let mut worker_pod = locked_worker_pod.write().await;
         if worker_pod.started_at == 0 {
             worker_pod.init(task_id, &pod);
@@ -586,7 +595,9 @@ impl WorkerScaler {
             return;
         }
 
+        info!("before get locked_worker_pod in maybe_clean_up");
         let locked_worker_pod_opt = self.pods_map.get_mut(task_id);
+        info!("after get locked_worker_pod in maybe_clean_up");
         if locked_worker_pod_opt.is_none() {
             error!("{} pod is running, but task is not in pods_map", task_id);
             return;
@@ -604,7 +615,9 @@ impl WorkerScaler {
             self.delete_sts(task_id).await;
             self.delete_svc(task_id).await;
             self.delete_pvc(task_id).await;
+            info!("before remove task_id");
             self.pods_map.remove(task_id);
+            info!("after remove task_id");
             return;
         }
         let worker_addr = self.get_worker_addr(&worker_pod);
@@ -639,7 +652,9 @@ impl WorkerScaler {
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
             {
+                info!("before get locked_worker_pod in get_worker_addr_by_task_id");
                 let locked_worker_pod = self.pods_map.get(task_id)?;
+                info!("after get locked_worker_pod in get_worker_addr_by_task_id");
                 let worker_pod = locked_worker_pod.read().await;
                 if !worker_pod.svc_name.is_empty() {
                     return self.get_worker_addr(&worker_pod);
