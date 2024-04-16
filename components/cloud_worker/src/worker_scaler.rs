@@ -23,7 +23,7 @@ use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
 use tokio::sync::RwLock;
 
-const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 30;
+const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 60;
 const WORKER_MIN_STORAGE_GB: usize = 64;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
@@ -309,18 +309,14 @@ impl WorkerScaler {
             assert!(!task_id.is_empty());
             info!("load pod {} task {}", name, task_id);
             let worker_pod = WorkerPod::new(&task_id, &pod);
-            info!("before insert workerpod");
             self.pods_map
                 .insert(task_id, Arc::new(RwLock::new(worker_pod)));
-            info!("after insert workerpod");
         }
         Ok(())
     }
 
     async fn clean_up_finished_workers(&self) {
-        info!("before get task_ids");
         let task_ids: Vec<String> = self.pods_map.iter().map(|x| x.key().clone()).collect();
-        info!("after get task_ids");
         for task_id in task_ids {
             self.maybe_clean_up(&task_id).await;
         }
@@ -341,11 +337,9 @@ impl WorkerScaler {
             let name = pvc.name_any();
             let task_id = parse_task_id_by_pvc_name(&name, &self.pvc_template_name);
             assert!(!task_id.is_empty());
-            info!("before contains_key");
             if !self.pods_map.contains_key(&task_id) {
                 orphan_pvc_tasks.push(task_id);
             }
-            info!("after contains_key");
         }
         for task_id in orphan_pvc_tasks {
             info!("delete orphan pvc {}", task_id);
@@ -359,7 +353,6 @@ impl WorkerScaler {
         data_size_gb: usize,
     ) -> kube::Result<()> {
         {
-            info!("{} before load data work count", task_id);
             if self.pods_map.len() >= self.config.worker_count_limit {
                 return Err(kube::Error::Service(box_err!(
                     "worker count limit {} reached",
@@ -367,7 +360,6 @@ impl WorkerScaler {
                 )));
             }
 
-            info!("{} after load data work count", task_id);
             match self.pods_map.entry(task_id.to_string()) {
                 Entry::Occupied(_) => {
                     // don't return directly because the pod may be not ready.
@@ -391,15 +383,12 @@ impl WorkerScaler {
                     e.insert(Arc::new(RwLock::new(worker_pod)));
                 }
             }
-            info!("after get entry in create_worker");
         }
 
         let pod = self
             .wait_worker_pod_ready(task_id, Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT))
             .await?;
-        info!("before get locked_worker_pod in create_worker");
         let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
-        info!("after get locked_worker_pod in create_worker");
         let mut worker_pod = locked_worker_pod.write().await;
         if worker_pod.started_at == 0 {
             worker_pod.init(task_id, &pod);
@@ -575,20 +564,12 @@ impl WorkerScaler {
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
         for _ in 0..6 {
-            info!(
-                "{} before get_pod_task_states with addr {}",
-                worker_pod_name, worker_addr
-            );
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
-                info!(
-                    "{} after get_pod_task_states with addr {}",
-                    worker_pod_name, worker_addr
-                );
                 return tasks;
             }
             info!(
-                "{} after get_pod_task_states with addr {}, tasks are none",
+                "{} can't get tasks with addr {}",
                 worker_pod_name, worker_addr
             );
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -597,6 +578,7 @@ impl WorkerScaler {
     }
 
     async fn maybe_clean_up(&self, task_id: &str) {
+        info!("try to clean up {}", task_id);
         let pod_name = new_worker_pod_name(task_id);
         let pod = self.pod_api.get(&pod_name).await;
         if let Err(err) = pod {
@@ -608,17 +590,8 @@ impl WorkerScaler {
             return;
         }
 
-        info!("before get locked_worker_pod in maybe_clean_up");
         let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
-        info!(
-            "before get worker_pod write lock {} in maybe_clean_up",
-            task_id
-        );
         let mut worker_pod = locked_worker_pod.write().await;
-        info!(
-            "after get worker_pod write lock {} in maybe_clean_up",
-            task_id
-        );
         if worker_pod.started_at == 0 {
             worker_pod.init(task_id, &pod);
         }
@@ -630,9 +603,7 @@ impl WorkerScaler {
             self.delete_sts(task_id).await;
             self.delete_svc(task_id).await;
             self.delete_pvc(task_id).await;
-            info!("before remove task_id");
             self.pods_map.remove(task_id);
-            info!("after remove task_id");
             return;
         }
         let worker_addr = self.get_worker_addr(&worker_pod);
@@ -643,23 +614,14 @@ impl WorkerScaler {
         let worker_pod_name = worker_pod.name.clone();
         // release lock
         drop(worker_pod);
-        info!(
-            "release worker_pod write lock {} in maybe_clean_up",
-            task_id
-        );
 
         let tasks = self
             .get_pod_task_states_with_retry(&worker_pod_name, &worker_addr.unwrap())
             .await;
         let now_timestamp = chrono::Utc::now().timestamp();
 
-        info!("before worker_pod write lock {} in maybe_clean_up", task_id);
         let mut worker_pod = locked_worker_pod.write().await;
         worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
-        info!(
-            "release worker_pod write lock {} in maybe_clean_up",
-            task_id
-        );
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
@@ -678,9 +640,7 @@ impl WorkerScaler {
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
             {
-                info!("before get locked_worker_pod in get_worker_addr_by_task_id");
                 let locked_worker_pod = self.pods_map.get(task_id)?;
-                info!("after get locked_worker_pod in get_worker_addr_by_task_id");
                 let worker_pod = locked_worker_pod.read().await;
                 if !worker_pod.svc_name.is_empty() {
                     return self.get_worker_addr(&worker_pod);
@@ -690,7 +650,7 @@ impl WorkerScaler {
                 warn!("{} wait for load data worker timeout", task_id);
                 return None;
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
 
