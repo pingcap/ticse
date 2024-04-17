@@ -149,6 +149,9 @@ const MAX_BATCH_COUNT: usize = 1024;
 const MAX_BATCH_SIZE: usize = 1024 * 1024;
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 
+// The inbox count is 1 or 2 in most of the cases.
+const AUX_MIN_INBOX_COUNT: usize = 2;
+
 impl RaftWorker {
     pub(crate) fn new(
         ctx: StoreContext,
@@ -256,6 +259,12 @@ impl RaftWorker {
         if self.ctx.cfg.aux_worker_count == 0 {
             return;
         }
+        if inboxes.len() <= AUX_MIN_INBOX_COUNT {
+            // The aux worker is helpful only when the main raft worker is busy.
+            // When the inboxes.len() is small, redirect the task to aux worker doesn't
+            // have any benefit but increase the latency.
+            return;
+        }
         let mut aux_inboxes = vec![];
         let mut aux_msg_count = 0;
         let mut aux_worker_idx = 0;
@@ -263,7 +272,7 @@ impl RaftWorker {
         while let Some(inbox) = inboxes.pop() {
             aux_msg_count += inbox.msgs.len();
             aux_inboxes.push(inbox);
-            if aux_msg_count > target_aux_msg_count {
+            if aux_msg_count >= target_aux_msg_count {
                 self.aux_task_senders[aux_worker_idx]
                     .send(mem::take(&mut aux_inboxes))
                     .unwrap();
