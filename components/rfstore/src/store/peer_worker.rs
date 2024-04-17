@@ -275,6 +275,12 @@ impl RaftWorker {
                 }
             }
         }
+        if !aux_inboxes.is_empty() {
+            self.aux_task_senders[aux_worker_idx]
+                .send(mem::take(&mut aux_inboxes))
+                .unwrap();
+            self.sent_aux_task[aux_worker_idx] = true;
+        }
     }
 
     fn sync_aux_worker(&mut self) {
