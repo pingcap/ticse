@@ -33,6 +33,7 @@ jobs:
       - name: Install `rust` toolchain
         uses: actions-rs/toolchain@v1
         with:
+          toolchain: nightly-2023-12-28
           profile: minimal
       - name: Run integrations tests
         env:
