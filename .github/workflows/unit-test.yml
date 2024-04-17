@@ -33,7 +33,7 @@ jobs:
           TOKEN: ${{ secrets.GIT_ACTION_BOT }}
         run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
       - name: Install `rust` toolchain
-        uses: dtolnay/rust-toolchain@nightly-2022-11-15
+        uses: dtolnay/rust-toolchain@nightly
         with:
           profile: minimal
       - name: Run tests
