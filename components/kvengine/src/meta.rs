@@ -1,6 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::max, collections::HashMap, iter::Iterator};
+use std::{
+    cmp::max,
+    collections::{HashMap, HashSet},
+    iter::Iterator,
+};
 
 use api_version::{
     api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
@@ -8,11 +12,15 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
+use kvenginepb::TxnFileRef;
 use protobuf::Message;
 use slog_global::*;
 
 use super::*;
-use crate::table::{InnerKey, TableExt};
+use crate::{
+    table::{InnerKey, TableExt},
+    util::TxnFileRefPropertyHelper,
+};
 
 #[derive(Default, Clone)]
 pub struct ShardMeta {
@@ -31,6 +39,8 @@ pub struct ShardMeta {
     // max_ts is the max ts in all sst files.
     pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
+
+    pub(crate) txn_file_locks: HashSet<u64 /* txn start_ts */>,
 }
 
 impl ShardMeta {
@@ -45,6 +55,17 @@ impl ShardMeta {
         } else {
             unreachable!();
         };
+
+        let txn_file_locks = collect_snap_lock_txn_file_refs(snap)
+            .into_iter()
+            .filter_map(|txn_file_ref| {
+                txn_file_ref
+                    .get_user_meta()
+                    .is_empty()
+                    .then_some(txn_file_ref.start_ts)
+            })
+            .collect();
+
         let mut meta = Self {
             engine_id,
             id: cs.shard_id,
@@ -55,6 +76,7 @@ impl ShardMeta {
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
+            txn_file_locks,
             ..Default::default()
         };
         for l0 in snap.get_l0_creates() {
@@ -434,6 +456,7 @@ impl ShardMeta {
     fn apply_flush(&mut self, cs: &pb::ChangeSet) {
         let flush = cs.get_flush();
         self.apply_properties(flush.get_properties());
+        self.clear_finished_txn_file_refs(flush.get_version());
         if flush.has_l0_create() {
             let l0 = flush.get_l0_create();
             self.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
@@ -461,6 +484,7 @@ impl ShardMeta {
         let mut new_meta = Self::new(self.engine_id, cs);
         new_meta.range = self.range.clone();
         new_meta.properties = props;
+        new_meta.txn_file_locks = self.txn_file_locks.clone();
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
@@ -942,6 +966,63 @@ impl ShardMeta {
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+    }
+
+    pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
+        let tag = self.tag();
+
+        let mut prop =
+            TxnFileRefPropertyHelper::from_property(self.get_property(TXN_FILE_REF)).unwrap();
+        let (is_commit, is_rollback) = prop.merge_txn_file_ref(&tag, wb_ref);
+        self.set_property(TXN_FILE_REF, &prop.marshall());
+
+        if !is_commit && !is_rollback {
+            self.txn_file_locks.insert(wb_ref.start_ts);
+            debug!("{} ShardMeta merge txn file locks (insert by lock)", self.tag();
+                "wb_ref" => ?wb_ref,
+                "log_index" => log_index,
+                "merged" => ?self.txn_file_locks,
+            );
+        } else {
+            let existed = self.txn_file_locks.remove(&wb_ref.start_ts);
+            debug_assert!(
+                existed,
+                "{} unexpected txn not existed, wb_ref {:?}, log_index {}, current locks {:?}",
+                self.tag(),
+                wb_ref,
+                log_index,
+                self.txn_file_locks
+            );
+            debug!("{} ShardMeta merge txn file locks (remove by commit/rollback)", self.tag();
+                "wb_ref" => ?wb_ref,
+                "log_index" => log_index,
+                "merged" => ?self.txn_file_locks,
+            );
+        }
+
+        info!("{} ShardMeta merge txn file ref", tag;
+            "wb_ref" => ?wb_ref,
+            "prop" => ?prop,
+            "locks" => ?self.txn_file_locks,
+            "is_commit" => is_commit,
+            "is_rollback" => is_rollback);
+    }
+
+    pub(crate) fn clear_finished_txn_file_refs(&mut self, version: u64) {
+        if let Some(val) = self.get_property(TXN_FILE_REF) {
+            let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
+            prop.clear_finished(version);
+            self.set_property(TXN_FILE_REF, &prop.marshall());
+            info!("{} ShardMeta clear finished txn file ref", self.tag(); "version" => version, "prop" => ?prop);
+        }
+    }
+
+    pub fn has_txn_file_locks(&self) -> bool {
+        !self.txn_file_locks.is_empty()
+    }
+
+    pub fn txn_file_locks(&self) -> &HashSet<u64> {
+        &self.txn_file_locks
     }
 }
 
