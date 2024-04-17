@@ -359,28 +359,33 @@ impl WorkerScaler {
             )));
         }
 
+        let mut create_worker = false;
         match self.pods_map.entry(task_id.to_string()) {
             Entry::Occupied(_) => {
                 // don't return directly because the pod may be not ready.
             }
             Entry::Vacant(e) => {
-                let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
-                let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
-                let sts_name = new_worker_sts_name(task_id);
-                let svc_name = new_worker_svc_name(task_id);
-                self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
-                    .await?;
-                self.create_svc(
-                    svc_name.clone(),
-                    sts_name.clone(),
-                    self.config.worker_port as i32,
-                )
-                .await?;
-                info!("created sts {:?} with svc {:?}", sts_name, svc_name);
                 let mut worker_pod = WorkerPod::default();
                 worker_pod.name = new_worker_pod_name(task_id);
                 e.insert(Arc::new(RwLock::new(worker_pod)));
+                create_worker = true;
             }
+        }
+
+        if create_worker {
+            let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
+            let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
+            let sts_name = new_worker_sts_name(task_id);
+            let svc_name = new_worker_svc_name(task_id);
+            self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
+                .await?;
+            self.create_svc(
+                svc_name.clone(),
+                sts_name.clone(),
+                self.config.worker_port as i32,
+            )
+            .await?;
+            info!("created sts {:?} with svc {:?}", sts_name, svc_name);
         }
 
         let pod = self
