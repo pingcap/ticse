@@ -548,7 +548,7 @@ impl Applier {
                                 lock_txn_file,
                             );
                         });
-                    info!(
+                    debug!(
                         "{} apply txn file ref: primary lock {:?}",
                         self.tag(),
                         primary_lock
@@ -570,7 +570,7 @@ impl Applier {
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
-        info!("{} apply txn file ref", self.tag(); "wb.property(TXN_FILE_REF)" => ?txn_file_refs);
+        debug!("{} apply txn file ref", self.tag(); "wb.property(TXN_FILE_REF)" => ?txn_file_refs);
         wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
     }
 

@@ -487,7 +487,6 @@ impl TxnFileCommand {
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let mut reader = CloudReader::new(snap_access.clone(), true);
         if let Some(lock) = reader.load_lock(&primary_key).unwrap() {
-            info!("process_check_txn_status"; "lock" => ?lock);
             if lock.ts == self.txn_file_ref.start_ts.into() {
                 return self.process_check_txn_status_lock_exists(
                     lock,

@@ -1534,7 +1534,7 @@ impl<'a> PeerMsgHandler<'a> {
                     router.send_store(StoreMsg::GenerateEngineChangeSet(cs));
                 }
             } else {
-                info!("{} proposed meta change event", tag; "cs" => ?cs);
+                info!("{} proposed meta change event", tag);
             }
         }));
         self.propose_raft_command(req, cb, None);
