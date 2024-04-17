@@ -32,9 +32,9 @@ jobs:
           TOKEN: ${{ secrets.GIT_ACTION_BOT }}
         run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
       - name: Install `rust` toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: actions-rs/toolchain@v1
         with:
-          toolchain: nightly-2023-12-28
+          profile: minimal
       - name: Run random tests
         env:
           CARGO_INCREMENTAL: "0"
