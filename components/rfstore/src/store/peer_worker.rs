@@ -139,11 +139,9 @@ pub(crate) struct RaftWorker {
     tick_millis: u64,
     store_fsm: StoreFsm,
     batch_msg_count: usize,
-    process_inbox_duration: Duration,
     aux_task_senders: Vec<Sender<Vec<PeerInbox>>>,
     aux_res_receivers: Vec<Receiver<()>>,
     sent_aux_task: Vec<bool>,
-    enable_aux_duration: Duration,
     aux_handles: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -168,7 +166,6 @@ impl RaftWorker {
             apply_receivers.push(receiver);
         }
         let tick_millis = ctx.cfg.raft_base_tick_interval.as_millis();
-        let enable_aux_duration = ctx.cfg.enable_aux_worker_duration.0;
         (
             Self {
                 ctx,
@@ -181,11 +178,9 @@ impl RaftWorker {
                 tick_millis,
                 store_fsm,
                 batch_msg_count: 0,
-                process_inbox_duration: Duration::ZERO,
                 aux_task_senders: vec![],
                 aux_res_receivers: vec![],
                 sent_aux_task: vec![],
-                enable_aux_duration,
                 aux_handles: vec![],
             },
             apply_receivers,
@@ -235,15 +230,12 @@ impl RaftWorker {
                     Some(&mut inbox_peer_stats),
                 );
             });
-            self.process_inbox_duration = loop_start.saturating_elapsed();
-            if self.process_inbox_duration > Duration::from_millis(50) {
+            let process_inbox_duration = loop_start.saturating_elapsed();
+            if process_inbox_duration > Duration::from_millis(50) {
                 inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
                 warn!(
                     "store_id: {} raft worker batch loop takes too long, process_inbox_elapsed: {:?}, top_{} peers: {:?}",
-                    store_id,
-                    self.process_inbox_duration,
-                    PEER_INBOX_STATISTIC_COUNT,
-                    inbox_peer_stats
+                    store_id, process_inbox_duration, PEER_INBOX_STATISTIC_COUNT, inbox_peer_stats
                 );
             }
             inbox_peer_stats.fill(InboxPeerStat::default());
@@ -259,10 +251,6 @@ impl RaftWorker {
         if !self.ctx.raft_ctx.raft_wb.is_empty() {
             // The raft_wb is written by handling store messages, do not use aux worker to
             // avoid race.
-            return;
-        }
-        if self.process_inbox_duration < self.enable_aux_duration {
-            // If the raft worker is not busy, use aux worker introduces extra latency.
             return;
         }
         if self.ctx.cfg.aux_worker_count == 0 {
