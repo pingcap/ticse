@@ -33,7 +33,7 @@ const DEFAULT_SPAWN_RUNNING_TASKS: usize = 8;
 const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
-const DEFAULT_TEMPLATE_STS_NAME: &str = "load-data-worker";
+const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
 const DEFAULT_WORKER_COUNT_LIMIT: usize = 1024;
 const DEFAULT_WAIT_POD_READY_TIMEOUT: u64 = 60 * 5;
 
