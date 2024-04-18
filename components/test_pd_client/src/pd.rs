@@ -43,7 +43,7 @@ use pd_client::{
 use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
 use tikv_util::{
-    store::{check_key_in_region, find_peer, is_learner, new_peer, QueryStats},
+    store::{check_key_in_region, find_peer, is_learner, new_learner_peer, new_peer, QueryStats},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
     Either, HandyRwLock,
@@ -413,10 +413,6 @@ struct PdCluster {
 
     unsafe_recovery_store_reports: HashMap<u64, pdpb::StoreReport>,
     unsafe_recovery_plan: HashMap<u64, pdpb::RecoveryPlan>,
-
-    // To verify compatibility with PD without `get_all_keyspaces` feature.
-    // TODO: remove this after `get_all_keyspaces` is online.
-    enable_get_all_keyspaces: bool,
 }
 
 impl PdCluster {
@@ -424,6 +420,8 @@ impl PdCluster {
         let mut meta = metapb::Cluster::default();
         meta.set_id(cluster_id);
         meta.set_max_peer_count(3);
+        // To distinguish different test cases when running in parallel.
+        let base_id = AtomicUsize::new(1000 * cluster_id as usize);
 
         let mut cluster = PdCluster {
             meta,
@@ -434,7 +432,7 @@ impl PdCluster {
             region_approximate_keys: HashMap::default(),
             region_last_report_ts: HashMap::default(),
             region_last_report_term: HashMap::default(),
-            base_id: AtomicUsize::new(1000),
+            base_id,
             store_stats: HashMap::default(),
             store_hotspots: HashMap::default(),
             split_count: 0,
@@ -454,8 +452,6 @@ impl PdCluster {
             unsafe_recovery_store_reports: HashMap::default(),
             unsafe_recovery_plan: HashMap::default(),
             buckets: HashMap::default(),
-
-            enable_get_all_keyspaces: false,
         };
 
         // Initialize the gc safe point as 0.
@@ -728,7 +724,8 @@ impl PdCluster {
                         .iter()
                         .all(|x| x.get_store_id() != *store_id)
                     {
-                        let peer = Either::Left(new_peer(*store_id, self.alloc_id().unwrap()));
+                        let peer =
+                            Either::Left(new_learner_peer(*store_id, self.alloc_id().unwrap()));
                         let policy = SchedulePolicy::Repeat(1);
                         return Some(Operator::AddPeer { peer, policy });
                     }
@@ -745,7 +742,21 @@ impl PdCluster {
                 let policy = SchedulePolicy::Repeat(1);
                 return Some(Operator::RemovePeer { peer, policy });
             }
-            _ => {}
+            _ => {
+                if let Some(learner) = region
+                    .get_peers()
+                    .iter()
+                    .find(|p| p.get_role() == PeerRole::Learner)
+                {
+                    let policy = SchedulePolicy::Repeat(1);
+                    let mut voter = learner.clone();
+                    voter.role = PeerRole::Voter;
+                    return Some(Operator::AddPeer {
+                        peer: Either::Left(voter),
+                        policy,
+                    });
+                }
+            }
         }
 
         None
@@ -1479,27 +1490,18 @@ impl TestPdClient {
             });
         Box::pin(ok(region))
     }
-
-    #[allow(dead_code)]
-    fn enable_get_all_keyspaces(&self, enable: bool) {
-        self.cluster.wl().enable_get_all_keyspaces = enable;
-    }
-
-    fn check_get_all_keyspaces_enabled(&self) -> Result<()> {
-        if !self.cluster.rl().enable_get_all_keyspaces {
-            let err = grpcio::Error::RpcFailure(grpcio::RpcStatus::new(
-                grpcio::RpcStatusCode::UNIMPLEMENTED,
-            ));
-            Err(Error::from(err))
-        } else {
-            Ok(())
-        }
-    }
 }
 
 impl GetSecurityManager for TestPdClient {}
 
 impl PdClient for TestPdClient {
+    fn load_global_config_by_path(
+        &self,
+        _path: String,
+    ) -> PdFuture<std::collections::HashMap<String, Vec<u8>>> {
+        Box::pin(ok(std::collections::HashMap::default()))
+    }
+
     fn get_cluster_id(&self) -> Result<u64> {
         Ok(self.cluster_id)
     }
@@ -2044,18 +2046,12 @@ impl PdClient for TestPdClient {
         keyspace_id: u32,
         cfg: KeyspaceEncryptionConfig,
     ) -> Result<()> {
-        // `get_keyspace_encryption` depends on `get_all_keyspaces` feature of PD.
-        self.check_get_all_keyspaces_enabled()?;
-
         let mut guard = self.keyspace_encryption.write().unwrap();
         guard.insert(keyspace_id, cfg);
         Ok(())
     }
 
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
-        // `get_keyspace_encryption` depends on `get_all_keyspaces` feature of PD.
-        self.check_get_all_keyspaces_enabled()?;
-
         let guard = self.keyspace_encryption.read().unwrap();
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
     }
@@ -2105,12 +2101,13 @@ impl PdClientExt for TestPdClient {
         self.must_none_peer(region_id, peer);
     }
 
-    fn must_split_region(
+    fn must_split_region_opt(
         &self,
         mut region: metapb::Region,
         policy: pdpb::CheckPolicy,
         keys: Vec<Vec<u8>>,
-    ) {
+        timeout: Duration,
+    ) -> Result<()> {
         let expect_region_count = self.get_regions_number()
             + if policy == pdpb::CheckPolicy::Usekey {
                 keys.len()
@@ -2118,18 +2115,24 @@ impl PdClientExt for TestPdClient {
                 1
             };
         self.split_region(region.clone(), policy, keys.clone());
-        for i in 1..500 {
+        let start = Instant::now_coarse();
+        let mut i = 0;
+        while start.saturating_elapsed() < timeout {
             sleep_ms(10);
             if self.get_regions_number() == expect_region_count {
-                return;
+                return Ok(());
             }
+            i += 1;
             if i % 50 == 0 {
                 // Region epoch may have been changed. Refresh every 500ms.
                 region = block_on(self.must_get_region_by_id(region.get_id())).unwrap();
                 self.split_region(region.clone(), policy, keys.clone());
             }
         }
-        panic!("region {:?} is still not split.", region);
+        Err(Error::Other(box_err!(
+            "region {:?} is still not split.",
+            region
+        )))
     }
 
     fn split_region(

@@ -17,8 +17,6 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb as pb;
-use kvenginepb::TxnFileRefs;
-use protobuf::Message;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
@@ -34,7 +32,7 @@ use crate::{
         sstable::{L0Table, SsTable},
         InnerKey, TableExt, TxnFile,
     },
-    util::evenly_distribute,
+    util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
 
@@ -95,15 +93,12 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) parent_snap: RwLock<Option<pb::Snapshot>>,
-
     pub(crate) encryption_key: Option<EncryptionKey>,
 }
 
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
 // * `is_property_need_flush`
-// * `PROPERTIES_NEED_INITIAL_FLUSH`
 // * `is_property_change_set`
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
@@ -130,14 +125,9 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 /// mem-table would be applied lately than in `ShardMeta`.
 #[inline]
 pub fn is_property_need_flush(key: &str) -> bool {
-    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
+    let no_flush = matches!(key, DEL_PREFIXES_KEY | TRUNCATE_TS_KEY | TXN_FILE_REF);
+    !no_flush
 }
-
-/// Split/merge process would probably bring inconsistent between peers, and we
-/// utilize initial flush to fix the inconsistency.
-/// PROPERTIES_NEED_INITIAL_FLUSH are properties should be overwritten during
-/// initial flush by leader.
-pub const PROPERTIES_NEED_INITIAL_FLUSH: &[&str] = &[DEL_PREFIXES_KEY];
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -183,7 +173,6 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            parent_snap: RwLock::new(None),
             encryption_key,
         };
         {
@@ -233,8 +222,6 @@ impl Shard {
             store_bool(&shard.initial_flushed, true);
         } else {
             shard.parent_id = cs.get_parent().shard_id;
-            let mut guard = shard.parent_snap.write().unwrap();
-            *guard = Some(cs.get_parent().get_snapshot().clone());
         }
         shard.base_version.store(snap.base_version, Release);
         shard.meta_seq.store(cs.sequence, Release);
@@ -484,6 +471,10 @@ impl Shard {
         }
     }
 
+    pub fn del_property(&self, key: &str) {
+        self.properties.remove(key);
+    }
+
     pub(crate) fn load_mem_table_version(&self) -> u64 {
         self.get_base_version() + self.write_sequence.load(Acquire)
     }
@@ -496,6 +487,10 @@ impl Shard {
     pub fn get_txn_chunks(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_txn_chunks()
+    }
+
+    pub fn has_txn_file_locks(&self) -> bool {
+        !self.get_data().lock_txn_files.is_empty()
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
@@ -535,6 +530,10 @@ impl Shard {
             self.max_ts.load(Ordering::Relaxed),
             self.get_data().get_mem_table_max_ts(),
         )
+    }
+
+    pub fn get_sst_max_ts(&self) -> u64 {
+        self.sst_max_ts.load(Ordering::Relaxed)
     }
 
     pub fn get_estimated_kv_size(&self) -> u64 {
@@ -820,14 +819,10 @@ impl Shard {
 
     pub(crate) fn clear_finished_txn_file_refs(&self, version: u64) {
         if let Some(val) = self.get_property(TXN_FILE_REF) {
-            let mut txn_file_refs = TxnFileRefs::new();
-            txn_file_refs.merge_from_bytes(&val).unwrap();
-            info!("before clear refs {:?}", txn_file_refs);
-            let mut refs = txn_file_refs.take_txn_file_refs().into_vec();
-            refs.retain(|r| r.get_version() > version || !r.get_lock_val_prefix().is_empty());
-            txn_file_refs.set_txn_file_refs(refs.into());
-            let new_val = txn_file_refs.write_to_bytes().unwrap();
-            self.set_property(TXN_FILE_REF, &new_val);
+            let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
+            prop.clear_finished(version);
+            self.set_property(TXN_FILE_REF, &prop.marshall());
+            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop);
         }
     }
 }

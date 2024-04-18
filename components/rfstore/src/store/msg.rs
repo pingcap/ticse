@@ -76,10 +76,12 @@ pub(crate) enum ApplyMsg {
     Registration(MsgRegistration),
     PendingSplit(kvenginepb::ChangeSet),
     ApplyChangeSet(kvengine::ChangeSet),
-    PrepareChangeSet(kvenginepb::ChangeSet),
-    PendingPrepareMerge(kvenginepb::Snapshot, u64 /* commit index */),
+    PrepareChangeSet {
+        cs: kvenginepb::ChangeSet,
+        encryption_key: Option<EncryptionKey>,
+    },
+    PrepareMerge,
     PrepareCommitMerge {
-        parent_snap: kvenginepb::Snapshot,
         source: kvenginepb::ChangeSet,
         commit_index: u64,
     },

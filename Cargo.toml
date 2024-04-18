@@ -212,6 +212,9 @@ procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229
 [patch.'https://github.com/pingcap/kvproto']
 kvproto = { git = "https://github.com/tidbcloud/kvproto.git", branch = "release-7.5-serverless" }
 
+[patch.'https://github.com/tikv/client-rust']
+tikv-client = { git = "https://github.com/pingyu/client-rust.git", branch = "txn-file" }
+
 [workspace]
 # See https://github.com/rust-lang/rfcs/blob/master/text/2957-cargo-features2.md
 # Without resolver = 2, using `cargo build --features x` to build `cmd`
@@ -235,6 +238,7 @@ members = [
   "components/cloud/gcp",
   "components/cloud_encryption",
   "components/cloud_server",
+  "components/cloud_worker",
   "components/codec",
   "components/collections",
   "components/concurrency_manager",
@@ -312,10 +316,12 @@ cdc = { path = "components/cdc", default-features = false }
 cloud = { path = "components/cloud" }
 cloud_encryption = { path = "components/cloud_encryption" }
 cloud_server = { path = "components/cloud_server" }
+cloud_worker = { path = "components/cloud_worker" }
 codec = { path = "components/codec" }
 collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager" }
 coprocessor_plugin_api = { path = "components/coprocessor_plugin_api" }
+crc32c = "=0.6.4"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
 engine_panic = { path = "components/engine_panic" }

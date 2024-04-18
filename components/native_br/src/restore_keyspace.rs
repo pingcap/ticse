@@ -5,7 +5,7 @@ use std::{
     cmp,
     collections::{HashMap, HashSet},
     default::Default,
-    fmt, mem, ops,
+    fmt, mem,
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -14,6 +14,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use cloud_encryption::EncryptionKey;
 use cloud_server::{RestoreShardResponse, TikvServer};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::Request;
@@ -64,11 +65,12 @@ const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
 
 const REPLICAS: usize = 3; // Number of replicas for each region.
-const QUORUM_REPLICAS: usize = REPLICAS / 2 + 1; // Number of replicas to form a quorum.
 
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const WAL_CHUNK_INTEGRITY_CHECK_COUNT: usize = 3;
+
+const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -76,6 +78,7 @@ pub struct RestoredKeyspace {
     pub target_keyspace_id: u32,
     pub ts: u64,
     pub restore_bytes: u64,
+    pub tolerated_err: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -458,6 +461,7 @@ pub fn restore_keyspace(
         target_keyspace_id,
         ts: truncate_ts,
         restore_bytes,
+        tolerated_err: cluster.tolerated_err(),
     };
     Ok(restore_ret)
 }
@@ -515,7 +519,7 @@ pub struct BackupShard {
     pub need_flush: bool,
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
-    raft_state: BackupRaftState,
+    raft_state: RaftState,
 }
 
 impl fmt::Debug for BackupShard {
@@ -580,37 +584,6 @@ impl BackupShard {
     }
 }
 
-#[derive(Default, Clone, Debug, PartialEq)]
-struct BackupRaftState(pub RaftState);
-
-impl ops::Deref for BackupRaftState {
-    type Target = RaftState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl ops::DerefMut for BackupRaftState {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl BackupRaftState {
-    fn faster_than(&self, other: &Self) -> bool {
-        (
-            self.get_last_index(),
-            self.get_commit(),
-            self.get_last_preprocessed_index(),
-        ) > (
-            other.get_last_index(),
-            other.get_commit(),
-            other.get_last_preprocessed_index(),
-        )
-    }
-}
-
 #[derive(Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
@@ -653,6 +626,8 @@ pub struct BackupCluster {
     meta_applier: Option<Arc<MetaApplier>>,
 
     meta_sender: Option<mpsc::Sender<StoreMsg>>,
+
+    tolerated_err: usize,
     // new members need to check if need to clear in reset_keyspace.
 }
 
@@ -704,6 +679,7 @@ impl BackupCluster {
             shards_need_truncate: Default::default(),
             meta_applier: None,
             meta_sender: None,
+            tolerated_err: 0,
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -717,31 +693,92 @@ impl BackupCluster {
         };
         let fetch_wal_timeout = restore_conf.timeout_fetch_wal.0;
 
+        let is_error_can_tolerate = |err: &Error| -> bool {
+            if matches!(err, Error::RfengineHttpError(_)) {
+                true
+            } else if !restore_conf.strict_tolerate {
+                crate::metrics::NATIVE_BR_RESTORE_ERROR
+                    .with_label_values(&["setup_raft_engine"])
+                    .inc();
+                true
+            } else {
+                false
+            }
+        };
+        let mut raft_engines: HashMap<u64, RfEngine> = Default::default();
+        let mut cluster_tolerated_err = 0;
+        let mut recv_restore_rfenigne =
+            |result_rx: &mpsc::Receiver<Result<(u64, TikvConfig, RfEngine)>>| -> Result<()> {
+                // We can tolerate one store failure for lightweight restoration during fetch
+                // latest wal chunk from store.
+                match result_rx.recv().unwrap() {
+                    Err(err) if is_error_can_tolerate(&err) => {
+                        if tolerate_err == 0 {
+                            return Err(err);
+                        }
+                        warn!(
+                            "Keyspace {} setup raft engine failed, tolerate it: {:?}",
+                            cluster.tag(),
+                            err
+                        );
+                        tolerate_err -= 1;
+                        cluster_tolerated_err += 1;
+                    }
+                    Err(err) => return Err(err),
+                    Ok((store_id, store_config, rf_engine)) => {
+                        store_configs.insert(store_id, store_config);
+                        raft_engines.insert(store_id, rf_engine);
+                        tikv_util::info!(
+                            "Keyspace {} setup raft engine for store {} done",
+                            cluster.tag(),
+                            store_id
+                        );
+                    }
+                }
+                Ok(())
+            };
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_meta.stores.len());
+        let mut msg_count = 0;
+
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
             let store_config = cluster.generate_store_config(store_id);
-            store_configs.insert(store_id, store_config);
 
-            // We can tolerate one store failure for lightweight restoration during fetch
-            // latest wal chunk from store.
-            if let Err(err) = cluster.setup_raft_engine(
-                store_id,
-                cluster_meta,
-                store_configs.get(&store_id).unwrap(),
-                fetch_wal_timeout,
-            ) {
-                if tolerate_err == 0 {
-                    return Err(err);
-                }
-                warn!(
-                    "Keyspace {} setup raft engine for store {} failed, tolerate it: {:?}",
-                    cluster.tag(),
+            let tx = result_tx.clone();
+            let cluster_backup_meta = cluster_meta.clone();
+            let pd_client = cluster.pd_client.clone();
+            let s3fs = cluster.dfs.clone();
+            let keyspace_tag = cluster.tag().to_string();
+            std::thread::spawn(move || {
+                let res = BackupCluster::setup_raft_engine(
                     store_id,
-                    err
+                    &cluster_backup_meta,
+                    &store_config,
+                    pd_client,
+                    s3fs,
+                    keyspace_tag.clone(),
+                    fetch_wal_timeout,
                 );
-                tolerate_err -= 1;
+                if res.is_err() {
+                    warn!(
+                        "Keyspace {} setup raft engine for store {} failed",
+                        keyspace_tag, store_id
+                    );
+                }
+                let _ = tx.send(res.map(|rf_engine| (store_id, store_config, rf_engine)));
+            });
+
+            if msg_count < RESTORE_RFENGINE_CONCURRENCY {
+                msg_count += 1;
+            } else {
+                recv_restore_rfenigne(&result_rx)?;
             }
         }
+        for _ in 0..msg_count {
+            recv_restore_rfenigne(&result_rx)?;
+        }
+        cluster.raft_engines = raft_engines;
+        cluster.tolerated_err = cluster_tolerated_err;
         cluster.load_shards()?;
 
         if archiving {
@@ -761,18 +798,20 @@ impl BackupCluster {
     }
 
     fn setup_raft_engine(
-        &mut self,
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<S3Fs>,
+        tag: String,
         fetch_wal_timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<RfEngine> {
         let is_lightweight = cluster_backup.is_lightweight;
         let snap_epoch = if is_lightweight {
             Some(
                 rfengine::lightweight_restore(
-                    self.dfs.clone(),
-                    &self.dfs.get_prefix(),
+                    dfs.clone(),
+                    &dfs.get_prefix(),
                     cluster_backup,
                     store_id,
                     Path::new(&conf.raft_store.raftdb_path),
@@ -782,7 +821,7 @@ impl BackupCluster {
             )
         } else {
             rfengine::restore(
-                self.dfs.clone(),
+                dfs.clone(),
                 cluster_backup,
                 store_id,
                 Path::new(&conf.raft_store.raftdb_path),
@@ -799,8 +838,8 @@ impl BackupCluster {
             let mut replay_wal_retry = 0;
             loop {
                 match replay_wal_logs(
-                    self.pd_client.clone(),
-                    self.dfs.clone(),
+                    pd_client.clone(),
+                    dfs.clone(),
                     store_id,
                     cluster_backup,
                     &rf_engine,
@@ -821,8 +860,7 @@ impl BackupCluster {
                         }
                         warn!(
                             "{} wal chunk integrity check failed, retry replay wal chunks, retry {} times.",
-                            self.tag(),
-                            replay_wal_retry
+                            tag, replay_wal_retry
                         );
                         let sleep_secs = 2u64.pow(replay_wal_retry as u32);
                         std::thread::sleep(Duration::from_secs(sleep_secs));
@@ -834,8 +872,7 @@ impl BackupCluster {
                 }
             }
         }
-        self.raft_engines.insert(store_id, rf_engine);
-        Ok(())
+        Ok(rf_engine)
     }
 
     // Take all raw metas to release memory.
@@ -1056,7 +1093,7 @@ impl BackupCluster {
             need_flush: need_flush_mem_table || need_initial_flush,
             meta: ShardMeta::new(rf.get_engine_id(), &meta),
             raw_meta: Some(meta),
-            raft_state: BackupRaftState(raft_state),
+            raft_state,
         };
         debug!(
             "create_backup_shard: raft_last_index {:?}, {:?}",
@@ -1201,53 +1238,44 @@ impl BackupCluster {
         bool,                      // has_new_peer
     )> {
         let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / REPLICAS;
-        // leader_shards: shard_id -> BackupShard.
-        let mut leader_shards = HashMap::with_capacity(shards_cnt);
-        // peers_last_index: shard_id -> Vec<last_index>
-        let mut peers_last_indexes: HashMap<u64, Vec<u64>> = HashMap::with_capacity(shards_cnt);
+        // shard_peers: shard_id -> Vec<(store_id, BackupShard)>
+        let mut shard_peers: HashMap<u64, Vec<BackupShard>> = HashMap::with_capacity(shards_cnt);
 
-        for mut shard in all_shards.into_values().flatten() {
-            peers_last_indexes
-                .entry(shard.region_id)
-                .or_default()
-                .push(shard.raft_state.get_last_index());
-            leader_shards
-                .entry(shard.region_id)
-                .and_modify(|old: &mut BackupShard| {
-                    if shard.raft_state.faster_than(&old.raft_state) {
-                        std::mem::swap(old, &mut shard);
-                    }
-                })
-                .or_insert(shard);
+        for shard in all_shards.into_values().flatten() {
+            shard_peers.entry(shard.region_id).or_default().push(shard);
+        }
+        let mut leader_shards = HashMap::with_capacity(shard_peers.len());
+        for (&shard_id, peers) in shard_peers.iter_mut() {
+            // Since we enabled raft pre-vote, the correct leader must have the max term and
+            // then max last index.
+            peers.sort_by(|a, b| {
+                let term_last_a = (
+                    a.raft_state.get_hard_state().get_term(),
+                    a.raft_state.get_last_index(),
+                );
+                let term_last_b = (
+                    b.raft_state.get_hard_state().get_term(),
+                    b.raft_state.get_last_index(),
+                );
+                term_last_a.cmp(&term_last_b)
+            });
+            let mut leader = peers.pop().unwrap();
+            if leader.raft_state.get_commit() < leader.raft_state.get_last_index() {
+                // If we tolerate error, the actual leader maybe missing, it's possible that the
+                // most up-to-date follower's last_index is already committed.
+                // It's possible that the original cluster eventually not committed to
+                // the last index, and the last index contains commit primary key timestamp
+                // lower than backup ts. But the probability is very low and the
+                // data is still consistent.
+                let mut hard_state = leader.raft_state.get_hard_state();
+                hard_state.set_commit(leader.raft_state.get_last_index());
+                leader.raft_state.set_hard_state(&hard_state);
+            }
+            leader_shards.insert(shard_id, leader);
         }
 
         let mut has_new_peer = false;
         for shard in leader_shards.values_mut() {
-            let mut last_indexes = peers_last_indexes.remove(&shard.region_id).unwrap();
-
-            // There is chance that `raft_state.commit` is not up-to-date.
-            // We infer the real commit index by quorum of `last_index`.
-            let quorum_last_idx = get_quorum_last_index(last_indexes.as_mut_slice());
-            if quorum_last_idx > shard.raft_state.get_commit() {
-                // NOTE: we don't update the new `commit_index` to rf_engine here because:
-                // 1. If shard version is not changed after `preprocess_shard`, the new
-                // `commit_index` will be overwritten together with new
-                // `last_preprocessed_index`.
-                // 2. If shard version is changed after `preprocess_shard`, the new
-                // `commit_index` only affects recover of parent shard, and it's
-                // useless in this scenario.
-                info!(
-                    "Keyspace {} shard {} update commit_index by quorum: {} -> {}",
-                    self.tag(),
-                    shard.region_id,
-                    shard.raft_state.get_commit(),
-                    quorum_last_idx
-                );
-                let mut hs = shard.raft_state.get_hard_state();
-                hs.set_commit(quorum_last_idx);
-                shard.raft_state.set_hard_state(&hs);
-            }
-
             // Preprocess if needed.
             if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
                 info!(
@@ -1563,7 +1591,7 @@ impl BackupCluster {
             let engine_shard = kv_engine
                 .get_shard(shard_id)
                 .unwrap_or_else(|| panic!("shard not found: {}", shard_id));
-            kv_engine.flush_shard_for_restore(&engine_shard);
+            kv_engine.flush_shard_for_restore(&engine_shard)?;
         }
 
         self.check_flushed(timeout)?;
@@ -1881,6 +1909,7 @@ impl BackupCluster {
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
+        self.tolerated_err = 0;
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
         for store in &cluster_meta.stores {
@@ -1904,6 +1933,10 @@ impl BackupCluster {
             .meta
             .get_property(ENCRYPTION_KEY)
             .map(|x| x.to_vec())
+    }
+
+    fn tolerated_err(&self) -> usize {
+        self.tolerated_err
     }
 }
 
@@ -1993,7 +2026,7 @@ impl MetaApplier {
                     self.engine.meta_committed(&cs, false);
                     match self
                         .engine
-                        .prepare_change_set(cs, false, None)
+                        .prepare_change_set(cs, false, None, None)
                         .and_then(|cs| self.engine.apply_change_set(cs))
                     {
                         Ok(()) => debug!(
@@ -2225,12 +2258,6 @@ fn make_keyspace_tag(source_keyspace_id: u32, target_keyspace_id: u32) -> String
     format!("{}->{}", source_keyspace_id, target_keyspace_id)
 }
 
-fn get_quorum_last_index(last_indexes: &mut [u64]) -> u64 {
-    last_indexes.sort_by(|a, b| b.cmp(a)); // Reverse compare.
-    let quorum_size = cmp::min(last_indexes.len(), QUORUM_REPLICAS);
-    last_indexes[quorum_size - 1]
-}
-
 struct PeerPreprocessor {
     preprocessed_index: u64,
     region: metapb::Region,
@@ -2244,6 +2271,8 @@ struct PeerPreprocessor {
     pending_merge_state: Option<MergeState>,
     first_no_kv_idx: u64,
     last_no_kv_idx: u64,
+    learner_skip_idx: u64,
+    encryption_key: Option<EncryptionKey>,
 }
 
 impl PeerPreprocessor {
@@ -2272,10 +2301,12 @@ impl PeerPreprocessor {
             last_committed_split_idx: 0,
             pending_truncate: None,
             raft_hard_state: shard.raft_state.get_hard_state(),
-            raft_state: shard.raft_state.0,
+            raft_state: shard.raft_state,
             pending_merge_state: merge_state,
             first_no_kv_idx: 0, // truncated ?
             last_no_kv_idx: 0,  // truncated ?
+            learner_skip_idx: 0,
+            encryption_key: None,
         }
     }
 
@@ -2293,6 +2324,8 @@ impl PeerPreprocessor {
             pending_merge_state: &mut self.pending_merge_state,
             first_no_kv_idx: &mut self.first_no_kv_idx,
             last_no_kv_idx: &mut self.last_no_kv_idx,
+            learner_skip_idx: &mut self.learner_skip_idx,
+            encryption_key: &mut self.encryption_key,
         }
     }
 }
@@ -2523,31 +2556,6 @@ mod tests {
                 inner_key_off,
             );
             assert_eq!(aligned_regions, expected, "case: {}", case_idx);
-        }
-    }
-
-    #[test]
-    fn test_get_quorum_last_index() {
-        let cases = vec![
-            (vec![1], 1),
-            (vec![2, 1], 1),
-            (vec![1, 2], 1),
-            (vec![2, 2], 2),
-            (vec![1, 2, 3], 2),
-            (vec![3, 2, 1], 2),
-            (vec![3, 1, 3], 3),
-            (vec![3, 3, 3], 3),
-            (vec![4, 3, 3], 3),
-            (vec![4, 3, 4, 3], 4), // replicas = 3, quorum = 2
-        ];
-
-        for (i, (mut last_indexes, quorum_idx)) in cases.into_iter().enumerate() {
-            assert_eq!(
-                get_quorum_last_index(last_indexes.as_mut_slice()),
-                quorum_idx,
-                "#{}",
-                i
-            );
         }
     }
 }

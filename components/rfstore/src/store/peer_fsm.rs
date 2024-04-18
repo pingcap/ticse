@@ -35,7 +35,9 @@ use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
 use tikv_util::{
-    box_err, debug, error, info,
+    box_err,
+    codec::bytes::decode_bytes,
+    debug, error, info,
     store::{find_peer, is_learner, region_on_same_stores},
     time::duration_to_sec,
     trace, warn,
@@ -57,7 +59,8 @@ use crate::{
         PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
         PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
-    DiscardReason, Error, RaftStoreRouter, Result,
+    DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
+    SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
 };
 
 /// Limits the maximum number of regions returned by error.
@@ -190,9 +193,10 @@ impl<'a> PeerMsgHandler<'a> {
         PeerMsgHandler { fsm, ctx }
     }
 
-    pub fn handle_msgs(&mut self, msgs: &mut Vec<PeerMsg>) {
+    #[allow(clippy::vec_box)]
+    pub fn handle_msgs(&mut self, msgs: &mut Vec<Box<PeerMsg>>) {
         for m in msgs.drain(..) {
-            match m {
+            match *m {
                 PeerMsg::RaftMessage(msg) => {
                     let msg_type = msg.get_message().get_msg_type();
                     let from_store = msg.get_from_peer().get_store_id();
@@ -507,7 +511,10 @@ impl<'a> PeerMsgHandler<'a> {
 
         if msg.has_merge_target() {
             fail_point!("on_has_merge_target", |_| Ok(()));
-            self.on_stale_merge(msg.get_merge_target().get_id());
+            self.on_stale_merge(
+                msg.get_merge_target().get_id(),
+                msg.get_from_peer().get_id(),
+            );
             return Ok(());
         }
 
@@ -659,13 +666,7 @@ impl<'a> PeerMsgHandler<'a> {
                 true
             }
             cmp::Ordering::Greater => {
-                if self.fsm.peer.maybe_destroy() {
-                    self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
-                        region_id: self.region_id(),
-                    });
-                } else {
-                    self.ctx.raft_metrics.message_dropped.applying_snap.inc();
-                }
+                self.maybe_destroy();
                 true
             }
             cmp::Ordering::Equal => false,
@@ -693,24 +694,18 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "to_peer" => ?msg.get_to_peer(),
         );
-        if self.fsm.peer.maybe_destroy() {
-            // Destroy the apply fsm first, wait for the reply msg from apply fsm
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
-                region_id: self.region_id(),
-            });
-        } else {
-            self.ctx.raft_metrics.message_dropped.applying_snap.inc();
-        }
+        self.maybe_destroy();
     }
 
-    fn on_stale_merge(&mut self, target_region_id: u64) {
+    fn on_stale_merge(&mut self, target_region_id: u64, from_peer_id: u64) {
         if self.fsm.peer.pending_remove {
             return;
         }
         info!(
             "successful merge can't be continued, try to gc stale peer";
             "tag" => self.peer.tag(),
-            "peer_id" => self.fsm.peer_id(),
+            "from_peer_id" => from_peer_id,
+            "to_peer_id" => self.fsm.peer_id(),
             "target_region_id" => target_region_id,
             "merge_state" => ?self.fsm.peer.pending_merge_state,
         );
@@ -719,12 +714,7 @@ impl<'a> PeerMsgHandler<'a> {
         // index. If the merge succeed, all source peers are impossible in apply
         // snapshot state and must be initialized.
         // So `maybe_destroy` must succeed here.
-        if self.fsm.peer.maybe_destroy() {
-            // Destroy the apply fsm first, wait for the reply msg from apply fsm
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
-                region_id: self.region_id(),
-            });
-        }
+        self.maybe_destroy();
     }
 
     // Returns `Vec<(u64, bool)>` indicated (source_region_id, merge_to_this_peer)
@@ -812,7 +802,19 @@ impl<'a> PeerMsgHandler<'a> {
                 target_overbound,
                 source_require_empty,
                 target_require_empty,
+                inconsistent_encryption_key,
             } = check_result;
+
+            // If the two regions belongs to different keyspaces,
+            // `inconsistent_encryption_key` will always be false.
+            if inconsistent_encryption_key {
+                return Err(kvengine::Error::CheckMerge(format!(
+                    "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    IdVer::new(id, version),
+                    IdVer::new(target_id, target_version)
+                ))
+                .into());
+            }
 
             if source_overbound || target_overbound {
                 let parameter = TrimOverBoundParameter {
@@ -1286,6 +1288,15 @@ impl<'a> PeerMsgHandler<'a> {
                     self.fsm.peer.tag()
                 ));
             }
+            if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
+                error!(
+                    "split key decode error";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "err" => ?err,
+                );
+                return Err(box_err!("{} split key decode failed", self.fsm.peer.tag()));
+            }
         }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
@@ -1327,6 +1338,21 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.peer.get_store().initial_flushed() {
             return Err(Error::Transport(DiscardReason::Full));
         }
+
+        if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
+            if shard_meta.has_txn_file_locks() {
+                info!("prepare split: txn file locks exist, retry later";
+                    "tag" => self.peer.tag(),
+                    "txn_file_locks" => ?shard_meta.txn_file_locks(),
+                );
+                return Err(box_err!(
+                    "{} prepare split: {}, retry later",
+                    self.fsm.peer.tag(),
+                    SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG
+                ));
+            }
+        }
+
         Ok(())
     }
 
@@ -1410,13 +1436,9 @@ impl<'a> PeerMsgHandler<'a> {
             not_leader.set_region_id(self.region_id());
             let leader_id = self.peer.leader_id();
             if leader_id != 0 {
-                let leader_peer = self
-                    .region()
-                    .get_peers()
-                    .iter()
-                    .find(|p| p.id == leader_id)
-                    .unwrap();
-                not_leader.set_leader(leader_peer.clone());
+                if let Some(p) = self.region().get_peers().iter().find(|p| p.id == leader_id) {
+                    not_leader.set_leader(p.clone());
+                }
             }
             callback.invoke_with_response(resp);
             return;
@@ -1506,7 +1528,7 @@ impl<'a> PeerMsgHandler<'a> {
         let cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
-                warn!("{} failed to propose engine change set {:?}", tag, err_msg);
+                warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
                 if err_msg.contains("raft: proposal dropped") {
                     // Proposal may dropped due to leader transfer in progress.
                     router.send_store(StoreMsg::GenerateEngineChangeSet(cs));
@@ -1599,10 +1621,10 @@ impl<'a> PeerMsgHandler<'a> {
             let change_set = store.restored_snapshot.take().unwrap().0;
             let reg = MsgRegistration::new(&self.peer);
             self.ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
-            self.ctx
-                .apply_msgs
-                .msgs
-                .push(ApplyMsg::PrepareChangeSet(change_set));
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+                cs: change_set,
+                encryption_key: self.peer.encryption_key.clone(),
+            });
         }
     }
 
@@ -1984,6 +2006,21 @@ impl<'a> PeerMsgHandler<'a> {
             let state = self.fsm.peer.pending_merge_state.as_ref().unwrap();
             let expect_region = state.get_target();
 
+            if let Some(source_meta) = self.fsm.peer.get_store().shard_meta.as_ref() {
+                if source_meta.has_txn_file_locks() {
+                    let tag = self.peer.tag();
+                    info!("{} fail to schedule merge: source region has txn file locks", tag;
+                        "target" => ?expect_region,
+                        "txn_file_locks" => ?source_meta.txn_file_locks(),
+                    );
+                    return Err(box_err!(
+                        "{}: {}",
+                        tag,
+                        MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG
+                    ));
+                }
+            }
+
             if !self.validate_merge_peer(expect_region, store_meta)? {
                 // Wait till next round.
                 return Ok(());
@@ -2205,6 +2242,21 @@ impl<'a> PeerMsgHandler<'a> {
             if shard.check_need_gc_tombstones(safe_ts) {
                 kv.trigger_compact(shard.id_ver());
             }
+        }
+    }
+
+    fn maybe_destroy(&mut self) {
+        if self.fsm.peer.maybe_destroy(self.ctx) {
+            // Destroy the apply fsm first, wait for the reply msg from apply fsm
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::UnsafeDestroy {
+                region_id: self.region_id(),
+            });
+        } else {
+            self.ctx
+                .raft_metrics
+                .message_dropped
+                .region_tombstone_peer
+                .inc();
         }
     }
 }
