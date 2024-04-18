@@ -39,6 +39,10 @@ pub trait SchemaLoader: Send + Sync {
     fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema>;
     fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool;
     fn get_runtime(&self) -> Arc<tokio::runtime::Runtime>;
+    fn set_store_id(&self, _store_id: u64) {}
+    fn get_store_id(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq)]

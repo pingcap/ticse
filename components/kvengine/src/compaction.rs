@@ -399,6 +399,8 @@ pub struct MajorCompaction {
     columnar_tables: Vec<(usize, Vec<u64>)>,
     sst_config: TableBuilderOptions,
     bt_config: Option<BlobTableBuildOptions>,
+    columnar_config: Option<ColumnarTableBuildOptions>,
+    is_columnar_major: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -1296,6 +1298,8 @@ impl Engine {
             columnar_tables: vec![],
             sst_config,
             bt_config,
+            columnar_config: None,
+            is_columnar_major: false,
         };
         req.compaction_tp = CompactionType::Major(major_compaction);
         info!(
@@ -1324,7 +1328,7 @@ impl Engine {
             store_bool(&shard.compacting, false);
             return None;
         }
-        let mut req = self.new_compact_request_with_shard(shard, -1, 0);
+        let mut req = self.new_compact_request_with_shard(shard, -1, COLUMNAR_BASE_LEVEL as usize);
         let mut total_size = 0;
 
         let mut smallest = col_base_tables[0].smallest();
@@ -1338,12 +1342,10 @@ impl Engine {
                 biggest = col.biggest();
             }
             col_base_tbl_ids.push(col.id());
-            req.tops.push(col.id());
             total_size += col.size();
         }
 
         let mut col_tbl_ids = vec![];
-        req.multi_cf_bottoms.push(vec![]);
         for (lvl, tbl) in data.columnar_files.iter() {
             if *lvl == COLUMNAR_BASE_LEVEL as usize + 1 {
                 if tbl.biggest() < smallest || tbl.smallest() > biggest {
@@ -1359,7 +1361,6 @@ impl Engine {
                     continue;
                 }
                 col_tbl_ids.push(tbl.id());
-                req.multi_cf_bottoms[0].push(tbl.id());
                 total_size += tbl.size();
             }
         }
@@ -1547,9 +1548,6 @@ impl Engine {
         }
         let mut req = self.new_compact_request_with_shard(shard, -1, level);
         req.overlap = has_overlap;
-        req.tops = upper_level_table_ids.clone();
-        req.bottoms = lower_level_table_ids.clone();
-        req.level = level;
         let columnar_config = self.opts.columnar_table_build_options;
         let estimated_num_files =
             (upper_size + lower_size) as usize / columnar_config.max_columnar_table_size;
@@ -1620,6 +1618,7 @@ impl Engine {
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
         let sst_config = self.opts.table_builder_options;
+        let columnar_config = self.opts.columnar_table_build_options;
         let bt_config = self.get_blob_table_build_options_or_none(shard);
         let estimated_num_files = total_size as usize
             / std::cmp::min(
@@ -1639,11 +1638,13 @@ impl Engine {
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
             columnar_tables,
             sst_config,
+            columnar_config: Some(columnar_config),
             bt_config: None,
+            is_columnar_major: true,
         };
         req.compaction_tp = CompactionType::Major(major_compaction);
         info!(
-            "start major compact for {}, num_ids: {}, input_size: {}",
+            "start major compact for columnar {}, num_ids: {}, input_size: {}",
             shard.tag(),
             req.file_ids.len(),
             total_size,
@@ -2083,7 +2084,7 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             cs.set_compaction(columnar_compaction(ctx, col_compaction, &mut allocate_id)?);
         }
         CompactionType::Major(major_compaction) => {
-            if !major_compaction.columnar_tables.is_empty() {
+            if major_compaction.is_columnar_major {
                 cs.set_major_compaction(major_compact_columnar(
                     ctx,
                     major_compaction,
@@ -2960,7 +2961,7 @@ fn transform_for_columnar(
     safe_ts: u64,
     opts: dfs::Options,
     target_lvl: u32,
-    sst_config: &TableBuilderOptions,
+    columnar_config: &ColumnarTableBuildOptions,
     blob_tables: &HashMap<u64, BlobTable>, // read blob ref from blob tables
     allocate_id: &mut dyn FnMut() -> u64,
 ) -> Result<Vec<TableCreate>> {
@@ -3037,7 +3038,7 @@ fn transform_for_columnar(
             )));
         }
 
-        if columnar_builder.estimated_size() > sst_config.max_table_size {
+        if columnar_builder.estimated_size() > columnar_config.max_columnar_table_size {
             cnt += 1;
             persist_columnar(
                 cur_fid,
@@ -3319,6 +3320,7 @@ fn major_compact_v3(
     let fs = &ctx.dfs;
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let mut ret = pb::MajorCompaction::new();
+    ret.set_columnar(false);
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
     let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts)?;
@@ -3409,6 +3411,7 @@ fn major_compact_columnar(
     let fs = &ctx.dfs;
     let opts = dfs::Options::new(req.shard_id, req.shard_ver);
     let mut ret = pb::MajorCompaction::new();
+    ret.set_columnar(true);
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
     let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts)?;
@@ -3465,7 +3468,7 @@ fn major_compact_columnar(
         major_compaction.safe_ts,
         opts,
         COLUMNAR_BASE_LEVEL + 3, // TODO: Columnar compaction level
-        &major_compaction.sst_config,
+        &major_compaction.columnar_config.unwrap_or_default(),
         &blob_tables,
         allocate_id,
     )?;

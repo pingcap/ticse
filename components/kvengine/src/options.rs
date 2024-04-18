@@ -166,6 +166,9 @@ pub trait RecoverHandler: Clone + Send {
     // property. So the Engine has a chance to execute pre-split command.
     // If toState is nil, the implementation should recovers to the latest state.
     fn recover(&self, engine: &Engine, shard: &Arc<Shard>, info: &ShardMeta) -> Result<()>;
+    fn get_store_id(&self) -> u64 {
+        0
+    }
 }
 
 pub trait MetaIterator {

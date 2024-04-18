@@ -351,11 +351,22 @@ impl Shard {
 
     pub(crate) fn set_manual_major_compaction(&self, val: &[u8]) -> bool {
         let mut pending_ops = self.pending_ops.write().unwrap();
-        if !val.is_empty() {
-            pending_ops.manual_major_compaction = true;
-            return true;
+        match val {
+            MANUAL_MAJOR_COMPACTION_ENABLE => {
+                pending_ops.manual_major_compaction = true;
+                return true;
+            }
+            MANUAL_MAJOR_COMPACTION_COLUMNAR_ENABLE => {
+                pending_ops.manual_major_compaction_columnar = true;
+                return true;
+            }
+            MANUAL_MAJOR_COMPACTION_DISABLE => {
+                pending_ops.manual_major_compaction = false;
+                pending_ops.manual_major_compaction_columnar = false;
+                return true;
+            }
+            _ => {}
         }
-        pending_ops.manual_major_compaction = false;
         false
     }
 
@@ -607,12 +618,14 @@ impl Shard {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
         } else if pending_ops.manual_major_compaction {
+            info!("refresh_compaction_priority manual_major_compaction");
             // Set major compaction priority to 2.0 to make it less likely to be picked up
             // when there are other shards waiting to be compacted.
             *self.compaction_priority.write().unwrap() =
                 Some(CompactionPriority::Major { score: 2.0 });
             return;
         } else if pending_ops.manual_major_compaction_columnar {
+            info!("refresh_compaction_priority manual_major_compaction_columnar");
             *self.compaction_priority.write().unwrap() =
                 Some(CompactionPriority::ColumnarMajor { score: 2.0 });
             return;

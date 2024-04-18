@@ -401,6 +401,7 @@ impl EngineCore {
         let mut new_cfs = data.cfs.clone();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_blob_tbl_map = data.blob_tbl_map.as_ref().clone();
+        let mut new_columnars = data.columnar_files.iter().cloned().collect::<Vec<_>>();
         assert!(!is_blob_file(comp.level));
         if comp.level == 0 {
             new_l0s.retain(|x| {
@@ -415,7 +416,7 @@ impl EngineCore {
                 let new_l1 = self.new_level(shard, cs, &data, cf, &mut del_files, true);
                 new_cfs[cf].set_level(new_l1);
             }
-        } else {
+        } else if !is_columnar_file(comp.level) {
             let cf = comp.cf as usize;
             let new_top_level = self.new_level(shard, cs, &data, cf, &mut del_files, false);
             new_cfs[cf].set_level(new_top_level);
@@ -426,6 +427,64 @@ impl EngineCore {
             for create in comp.get_table_creates() {
                 del_files.remove(&create.id);
             }
+        } else if is_columnar_base(comp.level) {
+            // columnar base level compaction
+            new_columnars.retain(|x| {
+                // Retain other levels columnar files
+                if x.0 != comp.level as usize {
+                    return true;
+                }
+                let is_deleted = comp.get_top_deletes().contains(&x.1.id());
+                if is_deleted {
+                    del_files.insert(
+                        x.1.id(),
+                        shard.cover_full_table(x.1.smallest(), x.1.biggest()),
+                    );
+                }
+                !is_deleted
+            });
+        } else {
+            // columnar compaction
+            if is_move_down(comp) {
+                // Update the files in level to level + 1
+                new_columnars
+                    .iter_mut()
+                    .filter(|x| {
+                        x.0 == comp.level as usize && comp.get_top_deletes().contains(&x.1.id())
+                    })
+                    .for_each(|x| {
+                        if x.0 == comp.level as usize {
+                            x.0 += 1;
+                        }
+                    });
+            } else {
+                let level = comp.level as usize;
+                new_columnars.retain(|x| {
+                    // Retain other levels columnar files
+                    if x.0 != level && x.0 != level + 1 {
+                        return true;
+                    }
+                    let is_deleted = comp.get_top_deletes().contains(&x.1.id())
+                        || comp.get_bottom_deletes().contains(&x.1.id());
+                    if is_deleted {
+                        del_files.insert(
+                            x.1.id(),
+                            shard.cover_full_table(x.1.smallest(), x.1.biggest()),
+                        );
+                    }
+                    !is_deleted
+                });
+                // Add new columnar files
+                for table_create in comp.get_table_creates() {
+                    assert!(table_create.level as usize == level + 1);
+                    new_columnars.push((
+                        table_create.level as usize,
+                        cs.columnar_files.get(&table_create.id).unwrap().clone(),
+                    ));
+                }
+                // Sort columnar files by level and key
+                new_columnars.sort_by_key(|x| (x.0, x.1.smallest_key.clone()));
+            }
         }
         let new_data = ShardData::new(
             data.range.clone(),
@@ -434,7 +493,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
-            data.columnar_files.clone(),
+            Arc::new(new_columnars),
             data.lock_txn_files.clone(),
             data.limiter.clone(),
         );
@@ -475,56 +534,82 @@ impl EngineCore {
         let mut new_blob_tbl_map = data.blob_tbl_map.as_ref().clone();
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
-        new_l0s.retain(|x| {
-            let del = to_be_deleted.contains(&x.id());
-            if del {
-                del_file_is_subrange
-                    .insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
-            }
-            !del
-        });
-        new_blob_tbl_map.retain(|id, v| {
-            let del = to_be_deleted.contains(id);
-            if del {
+        let columnar_files = if comp.get_columnar() {
+            // Delete all old columnar files and add new columnar files
+            for (_, col) in data.columnar_files.iter() {
                 del_file_is_subrange.insert(
-                    *id,
-                    shard.cover_full_table(v.smallest_key(), v.biggest_key()),
+                    col.id(),
+                    shard.cover_full_table(col.smallest(), col.biggest()),
                 );
             }
-            !del
-        });
+            let new_columnar_files = comp
+                .get_sstable_change()
+                .get_table_creates()
+                .iter()
+                .map(|x| {
+                    let col = cs.columnar_files.get(&x.get_id()).unwrap().clone();
+                    (COLUMNAR_BASE_LEVEL as usize, col)
+                })
+                .collect();
+            Arc::new(new_columnar_files)
+        } else {
+            data.columnar_files.clone()
+        };
 
-        for new_blob_table in comp.get_new_blob_tables() {
-            new_blob_tbl_map.insert(
-                new_blob_table.get_id(),
-                cs.blob_tables
-                    .get(&new_blob_table.get_id())
-                    .unwrap()
-                    .clone(),
-            );
-        }
-        for cf in 0..NUM_CFS {
-            for level in 1..=CF_LEVELS[cf] {
-                let mut tables = new_cfs[cf].get_level(level).tables.as_ref().clone();
-                tables.retain(|x| {
-                    let del = to_be_deleted.contains(&x.id());
-                    if del {
-                        del_file_is_subrange
-                            .insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
-                    }
-                    !del
-                });
-                if level == CF_LEVELS[cf] {
-                    for new_sstable in comp.get_sstable_change().get_table_creates() {
-                        if new_sstable.get_cf() as usize == cf {
-                            assert_eq!(new_sstable.get_level() as usize, CF_LEVELS[cf]);
-                            tables.push(cs.ln_tables.get(&new_sstable.get_id()).unwrap().clone());
+        // For columnar major compaction, we just need to update columnar files.
+        if !comp.get_columnar() {
+            new_l0s.retain(|x| {
+                let del = to_be_deleted.contains(&x.id());
+                if del {
+                    del_file_is_subrange
+                        .insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
+                }
+                !del
+            });
+            new_blob_tbl_map.retain(|id, v| {
+                let del = to_be_deleted.contains(id);
+                if del {
+                    del_file_is_subrange.insert(
+                        *id,
+                        shard.cover_full_table(v.smallest_key(), v.biggest_key()),
+                    );
+                }
+                !del
+            });
+
+            for new_blob_table in comp.get_new_blob_tables() {
+                new_blob_tbl_map.insert(
+                    new_blob_table.get_id(),
+                    cs.blob_tables
+                        .get(&new_blob_table.get_id())
+                        .unwrap()
+                        .clone(),
+                );
+            }
+            for cf in 0..NUM_CFS {
+                for level in 1..=CF_LEVELS[cf] {
+                    let mut tables = new_cfs[cf].get_level(level).tables.as_ref().clone();
+                    tables.retain(|x| {
+                        let del = to_be_deleted.contains(&x.id());
+                        if del {
+                            del_file_is_subrange
+                                .insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
+                        }
+                        !del
+                    });
+                    if level == CF_LEVELS[cf] {
+                        for new_sstable in comp.get_sstable_change().get_table_creates() {
+                            if new_sstable.get_cf() as usize == cf {
+                                assert_eq!(new_sstable.get_level() as usize, CF_LEVELS[cf]);
+                                tables
+                                    .push(cs.ln_tables.get(&new_sstable.get_id()).unwrap().clone());
+                            }
                         }
                     }
+                    tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+                    let lh = LevelHandler::new(level, tables);
+                    new_cfs[cf].set_level(lh);
                 }
-                tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
-                let lh = LevelHandler::new(level, tables);
-                new_cfs[cf].set_level(lh);
             }
         }
 
@@ -535,7 +620,7 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
-            data.columnar_files.clone(),
+            columnar_files,
             data.lock_txn_files.clone(),
             data.limiter.clone(),
         );

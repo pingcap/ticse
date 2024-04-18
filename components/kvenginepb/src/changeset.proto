@@ -55,6 +55,7 @@ message MajorCompaction {
   repeated BlobCreate newBlobTables = 2;
   repeated uint64 oldBlobTables = 3;
   bool conflicted = 4;
+  bool columnar = 5;
 }
 
 message Flush {

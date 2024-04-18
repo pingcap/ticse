@@ -1,7 +1,18 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use api_version::ApiV2;
 use async_trait::async_trait;
+use bytes::Bytes;
+use grpcio::EnvBuilder;
+use http::Request;
+use hyper::Body;
 use kvengine::table::columnar::{
     builder::MIN_COLUMNAR_TABLE_ID,
     columnar::{
@@ -9,9 +20,13 @@ use kvengine::table::columnar::{
         COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID, VERSION_COL_ID,
     },
 };
+use kvproto::metapb::Store;
+use pd_client::{PdClient, RpcClient};
 use schema::schema::TableInfo;
+use security::SecurityManager;
 use tidb_query_datatype::FieldTypeTp;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
+use tikv_util::time::Instant;
 #[derive(Clone, Default)]
 pub struct ApiV2NoPrefixCodec {}
 
@@ -24,7 +39,10 @@ impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
 type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 #[derive(Clone)]
 pub struct SchemaLoader {
+    security_manager: Arc<SecurityManager>,
+    store_id: Arc<AtomicU64>,
     runtime: Arc<tokio::runtime::Runtime>,
+    pd_client: Arc<dyn PdClient>,
     client: TxnClient,
     schema_cache: dashmap::DashMap<(u32, i64), EngineSchema>,
     schema_version_cache: dashmap::DashMap<u32, i64>,
@@ -43,6 +61,15 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
         let res = self
             .runtime
             .block_on(schema::load_schema(kv_scanner, &keyspace_prefix));
+        let store = self.pd_client.get_store(self.get_store_id()).unwrap();
+        let uri = self
+            .security_manager
+            .build_uri(format!(
+                "{}/major-compact?major_compact=true&columnar=true&keyspace_id={}&table_id={}",
+                &store.status_address, keyspace_id, table_id
+            ))
+            .unwrap();
+        let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
         // TODO handle error;
         let db_infos = res.unwrap();
         info!(
@@ -72,10 +99,20 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                 if old.is_none() {
                     // This is a newly inserted schema, we need to trigger
                     // columnar major compact.
+                    // Just send request to localhost, the request will be ignore if it's not
+                    // leader.
                     info!(
                         "new schema for keyspace {} table {}, trigger columnar major compact",
                         keyspace_id, table_info.id
                     );
+                    if let Err(e) = self.runtime.block_on(send_request_to_store_with_retry(
+                        major_compact_req,
+                        &store,
+                        self.security_manager.clone(),
+                        Duration::from_secs(5),
+                    )) {
+                        error!("send major compact request to store failed, err: {:?}", e);
+                    }
                 }
             }
         }
@@ -101,7 +138,9 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
         } else {
             None
         };
-        info!("sync_schema cur_version {:?}", cur_version);
+        debug!("sync_schema cur_version {:?}", cur_version);
+        let store = self.pd_client.get_store(self.get_store_id()).unwrap();
+
         let (schema_version, table_infos) =
             schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_version).await?;
         if cur_version.is_none()
@@ -114,7 +153,7 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                 if table_info.id < MIN_COLUMNAR_TABLE_ID {
                     continue;
                 }
-                info!(
+                debug!(
                     "sync_schema for keyspace {}  table {} table_name {:?}",
                     keyspace_id, table_info.id, table_info.name
                 );
@@ -129,9 +168,38 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     continue;
                 }
 
+                let uri = self
+                .security_manager
+                .build_uri(format!(
+                    "{}/major-compact?major_compact=true&columnar=true&keyspace_id={}&table_id={}",
+                    &store.status_address, keyspace_id, table_info.id
+                ))
+                .unwrap();
+                let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
                 let schema = self.convert_schema(&table_info).unwrap();
-                self.schema_cache
+                let old = self
+                    .schema_cache
                     .insert((keyspace_id, table_info.id), schema);
+                if old.is_none() {
+                    // This is a newly inserted schema, we need to trigger
+                    // columnar major compact.
+                    // Just send request to localhost, the request will be ignore if it's not
+                    // leader.
+                    info!(
+                        "new schema for keyspace {} table {}, trigger columnar major compact",
+                        keyspace_id, table_info.id
+                    );
+                    if let Err(e) = send_request_to_store_with_retry(
+                        major_compact_req,
+                        &store,
+                        self.security_manager.clone(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        error!("send major compact request to store failed, err: {:?}", e);
+                    }
+                }
             }
         }
         Ok(schema_version)
@@ -169,6 +237,14 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
         }
 
         schemas
+    }
+
+    fn set_store_id(&self, store_id: u64) {
+        self.store_id.store(store_id, Ordering::Release);
+    }
+
+    fn get_store_id(&self) -> u64 {
+        self.store_id.load(Ordering::Acquire)
     }
 }
 
@@ -238,7 +314,7 @@ impl schema::KvGetter for SchemaLoader {
 const PRI_KEY_FLAG: u64 = 1 << 1;
 
 impl SchemaLoader {
-    pub fn new(pd_endpoints: Vec<String>) -> Self {
+    pub fn new(pd_endpoints: Vec<String>, security_manager: Arc<SecurityManager>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -247,16 +323,25 @@ impl SchemaLoader {
             .unwrap();
         let client = runtime
             .block_on(tikv_client::TransactionClient::new_with_codec(
-                pd_endpoints,
+                pd_endpoints.clone(),
                 tikv_client::Config::default(),
                 ApiV2NoPrefixCodec::default(),
             ))
             .unwrap();
+        let env = Arc::new(EnvBuilder::new().cq_count(1).build());
+        let pd_config = pd_client::Config::new(pd_endpoints);
+        let pd_client = Arc::new(
+            RpcClient::new(&pd_config, Some(env), security_manager.clone())
+                .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e)),
+        );
 
         info!("schema loader init success");
         Self {
+            security_manager,
             runtime: Arc::new(runtime),
             client,
+            pd_client,
+            store_id: Arc::new(AtomicU64::new(0)),
             schema_cache: dashmap::DashMap::new(),
             schema_version_cache: dashmap::DashMap::new(),
         }
@@ -313,4 +398,57 @@ impl SchemaLoader {
             columns,
         })
     }
+}
+
+async fn send_request_to_store(
+    req: Request<Body>,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+) -> Result<Bytes, String> {
+    let client = security_mgr
+        .http_client(hyper::Client::builder())
+        .map_err(|e| format!("http client initialize error: {}", e))?;
+    let uri_str = format!("{}", req.uri());
+    let resp = client.request(req).await;
+    if let Err(err) = resp {
+        error!(
+            "send request to store failed, store {:?}, err {:?}, uri {:?}",
+            store, err, uri_str
+        );
+        return Err(format!("{}", err));
+    }
+    let resp = resp.unwrap();
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        return Err(format!("{:?} {:?}: {:?}", store, status, body));
+    }
+    match hyper::body::to_bytes(resp.into_body()).await {
+        Ok(body) => Ok(body),
+        Err(e) => Err(format!("{:?} {:?}", store, e)),
+    }
+}
+
+async fn send_request_to_store_with_retry<F>(
+    build_req: F,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+    timeout: Duration,
+) -> Result<Bytes, String>
+where
+    F: Fn() -> Request<Body>,
+{
+    let mut last_err = None;
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < timeout {
+        let req = build_req();
+        match send_request_to_store(req, store, security_mgr.clone()).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap())
 }

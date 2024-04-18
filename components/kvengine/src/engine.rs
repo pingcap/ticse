@@ -827,7 +827,7 @@ impl EngineCore {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(len);
 
         for keyspace_id in keyspaces_need_sync {
-            info!("sync_schema for keyspace {}", keyspace_id);
+            debug!("sync_schema for keyspace {}", keyspace_id);
             let tx = result_tx.clone();
             let schema_loader_clone = self.schema_loader.clone().unwrap();
             runtime.spawn(async move {
@@ -840,7 +840,7 @@ impl EngineCore {
         for _ in 0..len {
             let (keyspace_id, result) = result_rx.recv().unwrap();
             if let Err(e) = result {
-                warn!("sync schema for keyspace {} failed: {}", keyspace_id, e);
+                debug!("sync schema for keyspace {} failed: {}", keyspace_id, e);
             } else {
                 info!("sync_schema for keyspace {} done", keyspace_id);
             }
@@ -854,7 +854,14 @@ impl EngineCore {
         }
         let mut last_shard_max_ts = HashMap::new();
         loop {
-            info!("sync_schemas loop check");
+            let engine_id = self.get_engine_id();
+            if engine_id == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            info!("sync_schemas loop check, engine_id: {}", engine_id);
+            self.schema_loader.as_ref().unwrap().set_store_id(engine_id);
             self.sync_schemas_once(&mut last_shard_max_ts);
 
             std::thread::sleep(Duration::from_secs(5));

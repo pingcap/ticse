@@ -1062,7 +1062,10 @@ impl TikvServer {
             opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
         }
         let master_key = dfs.get_runtime().block_on(conf.security.new_master_key());
-        let schema_loader = Arc::new(SchemaLoader::new(conf.pd.endpoints.clone()));
+        let schema_loader = Arc::new(SchemaLoader::new(
+            conf.pd.endpoints.clone(),
+            security_mgr.clone(),
+        ));
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,

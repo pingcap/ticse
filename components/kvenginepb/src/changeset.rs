@@ -1593,6 +1593,7 @@ pub struct MajorCompaction {
     pub new_blob_tables: ::protobuf::RepeatedField<BlobCreate>,
     pub old_blob_tables: ::std::vec::Vec<u64>,
     pub conflicted: bool,
+    pub columnar: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1706,6 +1707,21 @@ impl MajorCompaction {
     pub fn set_conflicted(&mut self, v: bool) {
         self.conflicted = v;
     }
+
+    // bool columnar = 5;
+
+
+    pub fn get_columnar(&self) -> bool {
+        self.columnar
+    }
+    pub fn clear_columnar(&mut self) {
+        self.columnar = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_columnar(&mut self, v: bool) {
+        self.columnar = v;
+    }
 }
 
 impl ::protobuf::Message for MajorCompaction {
@@ -1743,6 +1759,13 @@ impl ::protobuf::Message for MajorCompaction {
                     let tmp = is.read_bool()?;
                     self.conflicted = tmp;
                 },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.columnar = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -1769,6 +1792,9 @@ impl ::protobuf::Message for MajorCompaction {
         if self.conflicted != false {
             my_size += 2;
         }
+        if self.columnar != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1790,6 +1816,9 @@ impl ::protobuf::Message for MajorCompaction {
         };
         if self.conflicted != false {
             os.write_bool(4, self.conflicted)?;
+        }
+        if self.columnar != false {
+            os.write_bool(5, self.columnar)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1853,6 +1882,11 @@ impl ::protobuf::Message for MajorCompaction {
                     |m: &MajorCompaction| { &m.conflicted },
                     |m: &mut MajorCompaction| { &mut m.conflicted },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "columnar",
+                    |m: &MajorCompaction| { &m.columnar },
+                    |m: &mut MajorCompaction| { &mut m.columnar },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<MajorCompaction>(
                     "MajorCompaction",
                     fields,
@@ -1879,6 +1913,7 @@ impl ::protobuf::Clear for MajorCompaction {
         self.new_blob_tables.clear();
         self.old_blob_tables.clear();
         self.conflicted = false;
+        self.columnar = false;
         self.unknown_fields.clear();
     }
 }
@@ -1892,6 +1927,7 @@ impl ::protobuf::PbPrint for MajorCompaction {
         ::protobuf::PbPrint::fmt(&self.new_blob_tables, "new_blob_tables", buf);
         ::protobuf::PbPrint::fmt(&self.old_blob_tables, "old_blob_tables", buf);
         ::protobuf::PbPrint::fmt(&self.conflicted, "conflicted", buf);
+        ::protobuf::PbPrint::fmt(&self.columnar, "columnar", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1906,6 +1942,7 @@ impl ::std::fmt::Debug for MajorCompaction {
         ::protobuf::PbPrint::fmt(&self.new_blob_tables, "new_blob_tables", &mut s);
         ::protobuf::PbPrint::fmt(&self.old_blob_tables, "old_blob_tables", &mut s);
         ::protobuf::PbPrint::fmt(&self.conflicted, "conflicted", &mut s);
+        ::protobuf::PbPrint::fmt(&self.columnar, "columnar", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -5841,52 +5878,53 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     tableCreates\x18\x03\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x14\n\
     \ntopDeletes\x18\x04\x20\x03(\x04B\0\x12\x17\n\rbottomDeletes\x18\x05\
     \x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x06\x20\x01(\x08B\0\x12*\n\nb\
-    lobTables\x18\x07\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\0\"\xa1\x01\
+    lobTables\x18\x07\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0:\0\"\xb5\x01\
     \n\x0fMajorCompaction\x12.\n\rsstableChange\x18\x01\x20\x01(\x0b2\x15.en\
     ginepb.TableChangeB\0\x12-\n\rnewBlobTables\x18\x02\x20\x03(\x0b2\x14.en\
     ginepb.BlobCreateB\0\x12\x17\n\roldBlobTables\x18\x03\x20\x03(\x04B\0\
-    \x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0:\0\"\xdd\x01\n\x05Flush\
-    \x12&\n\x08l0Create\x18\x01\x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\
-    \n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\
-    \n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06max_ts\x18\x05\x20\
-    \x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\x0b2\x12.enginepb.L0Crea\
-    teB\0\x120\n\x0fcolumnar_create\x18\x07\x20\x01(\x0b2\x15.enginepb.Table\
-    CreateB\0:\0\"\xf6\x02\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\x01\
-    \x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\x12*\n\npr\
-    operties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0Crea\
-    tes\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreate\
-    s\x18\x06\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x15\n\x0bbaseVer\
-    sion\x18\x07\x20\x01(\x04B\0\x12\x17\n\rdata_sequence\x18\x08\x20\x01(\
-    \x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.BlobCreat\
-    eB\0\x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\x17\n\rinner_key_off\
-    \x18\x0b\x20\x01(\rB\0\x120\n\x0fcolumnarCreates\x18\x0c\x20\x03(\x0b2\
-    \x15.enginepb.TableCreateB\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\
-    \x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\
-    \x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\
-    \x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\
-    \x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"c\n\x0bTableCreate\x12\
-    \x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\
-    \rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\
-    \x04\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0:\0\"<\
-    \n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05l\
-    evel\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\
-    \n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.enginepb.Propert\
-    iesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\xd2\x01\n\x0bInges\
-    tFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\
-    \x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\
-    \0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\
-    \x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\
-    \x12\x10\n\x06max_ts\x18\x05\x20\x01(\x04B\0:\0\"C\n\nProperties\x12\x11\
-    \n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\
-    \tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTableChange\
-    \x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\
-    \0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreate\
-    B\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\
-    \x14.enginepb.TxnFileRefB\0:\0\"\x8f\x01\n\nTxnFileRef\x12\x12\n\x08star\
-    t_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\
-    \0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\
-    \x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\
-    \0\x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    \x12\x14\n\nconflicted\x18\x04\x20\x01(\x08B\0\x12\x12\n\x08columnar\x18\
+    \x05\x20\x01(\x08B\0:\0\"\xdd\x01\n\x05Flush\x12&\n\x08l0Create\x18\x01\
+    \x20\x01(\x0b2\x12.enginepb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\
+    \x01(\x0b2\x14.enginepb.PropertiesB\0\x12\x11\n\x07version\x18\x03\x20\
+    \x01(\x04B\0\x12\x10\n\x06max_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creat\
+    es\x18\x06\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x120\n\x0fcolumnar_cre\
+    ate\x18\x07\x20\x01(\x0b2\x15.enginepb.TableCreateB\0:\0\"\xf6\x02\n\x08\
+    Snapshot\x12\x15\n\x0bouter_start\x18\x01\x20\x01(\x0cB\0\x12\x13\n\tout\
+    er_end\x18\x02\x20\x01(\x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\
+    \x14.enginepb.PropertiesB\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.\
+    enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x06\x20\x03(\x0b2\x15.en\
+    ginepb.TableCreateB\0\x12\x15\n\x0bbaseVersion\x18\x07\x20\x01(\x04B\0\
+    \x12\x17\n\rdata_sequence\x18\x08\x20\x01(\x04B\0\x12+\n\x0bBlobCreates\
+    \x18\t\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\
+    \n\x20\x01(\x04B\0\x12\x17\n\rinner_key_off\x18\x0b\x20\x01(\rB\0\x120\n\
+    \x0fcolumnarCreates\x18\x0c\x20\x03(\x0b2\x15.enginepb.TableCreateB\0:\0\
+    \"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08s\
+    mallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\
+    \x0cB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\
+    \x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\
+    \x20\x01(\x0cB\0:\0\"c\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\
+    \x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\
+    \x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\
+    \x07biggest\x18\x05\x20\x01(\x0cB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02\
+    ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\
+    \x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\n\x05Split\x12)\n\tnewShards\
+    \x18\x01\x20\x03(\x0b2\x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\
+    \x03\x20\x03(\x0cB\0:\0\"\xd2\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\
+    \x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\
+    \x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\n\nproperties\x18\
+    \x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\
+    \x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\
+    \x05\x20\x01(\x04B\0:\0\"C\n\nProperties\x12\x11\n\x07shardID\x18\x01\
+    \x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06va\
+    lues\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTableChange\x12-\n\x0ctableDelet\
+    es\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCrea\
+    tes\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0:\0\">\n\x0bTxnFile\
+    Refs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\x14.enginepb.TxnFileRef\
+    B\0:\0\"\x8f\x01\n\nTxnFileRef\x12\x12\n\x08start_ts\x18\x01\x20\x01(\
+    \x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\0\x12\x11\n\x07versio\
+    n\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\x04\x20\x01(\x0cB\0\
+    \x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshard_v\
+    er\x18\x06\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
