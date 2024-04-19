@@ -2994,6 +2994,11 @@ fn transform_for_columnar(
             iter.next();
             continue;
         }
+        // The columnar should be removed after no tiflash replica in schema.
+        if columnar_builder.schemas.get(&table_id).is_none() {
+            iter.next();
+            continue;
+        }
         let user_meta = value.user_meta();
         if user_meta.len() == USER_META_SIZE {
             let um = UserMeta::from_slice(user_meta);

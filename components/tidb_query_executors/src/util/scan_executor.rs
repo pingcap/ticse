@@ -11,6 +11,7 @@ use tidb_query_common::{
     Result,
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
+use tikv_util::info;
 use tipb::{ColumnInfo, FieldType};
 
 use crate::{interface::*, util::columnar_scanner::ColumnarScanner};
@@ -181,8 +182,10 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         assert!(scan_rows > 0);
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
+                info!("columnar scan");
                 columnar_scanner.scan(scan_rows).await
             } else {
+                info!("normal scan");
                 let mut logical_columns = self.imp.build_column_vec(scan_rows);
                 let is_drained = self.fill_column_vec(scan_rows, &mut logical_columns).await;
                 (logical_columns, is_drained)

@@ -19,6 +19,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
     EvalType, FieldTypeAccessor,
 };
+use tikv_util::info;
 use tipb::{ColumnInfo, FieldType, TableScan};
 
 use super::util::scan_executor::*;
@@ -57,6 +58,11 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             &columns_info,
             storage.get_read_ts(),
         );
+        info!(
+            "columnar_scanner built success: {}",
+            columnar_scanner.is_some()
+        );
+
         let is_column_filled = vec![false; columns_info.len()];
         let mut is_key_only = true;
         let mut handle_indices = HandleIndicesVec::new();
@@ -104,6 +110,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
             primary_column_ids,
             is_column_filled,
         };
+        info!("BatchTableScanExecutor created");
         let wrapper = ScanExecutor::new(
             ScanExecutorOptions {
                 imp,

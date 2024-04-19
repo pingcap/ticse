@@ -25,6 +25,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
     EvalType, FieldTypeAccessor,
 };
+use tikv_util::info;
 use tipb::{ColumnInfo, FieldType, IndexScan};
 use DecodeHandleStrategy::*;
 
@@ -141,6 +142,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             physical_table_id_column_cnt,
             index_version: -1,
         };
+        info!("index scan executor created");
         let wrapper = ScanExecutor::new(
             ScanExecutorOptions {
                 imp,

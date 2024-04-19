@@ -1082,7 +1082,10 @@ impl SnapAccessCore {
         inner_upper_bound: InnerKey<'_>,
         schema: &Schema,
     ) -> bool {
-        for column in schema.columns.iter() {
+        for (idx, column) in schema.columns.iter().enumerate() {
+            if idx <= 2 {
+                continue;
+            }
             if !self
                 .data
                 .columnar_files

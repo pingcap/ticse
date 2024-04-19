@@ -60,7 +60,7 @@ pub struct ColumnarTableBuilder {
     builders: Vec<TableDataBuilder>,
     pub(crate) row_decoder: RowDecoder,
     schema_loader: Option<Arc<dyn SchemaLoader>>,
-    schemas: HashMap<i64, Schema>,
+    pub schemas: HashMap<i64, Schema>,
     pub table_first_handle: Option<i64>,
     pub smallest_key: Vec<u8>,
     pub biggest_key: Vec<u8>,

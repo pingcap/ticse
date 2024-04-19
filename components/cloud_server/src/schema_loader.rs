@@ -157,17 +157,6 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     "sync_schema for keyspace {}  table {} table_name {:?}",
                     keyspace_id, table_info.id, table_info.name
                 );
-                // Skip the table that has no tiflash replica.
-                if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
-                    if tiflash_replica.count == 0 {
-                        self.schema_cache.remove(&(keyspace_id, table_info.id));
-                        continue;
-                    }
-                } else {
-                    self.schema_cache.remove(&(keyspace_id, table_info.id));
-                    continue;
-                }
-
                 let uri = self
                 .security_manager
                 .build_uri(format!(
@@ -176,7 +165,42 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                 ))
                 .unwrap();
                 let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
+                let mut remove_columnar = false;
+                // Skip the table that has no tiflash replica.
+                if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
+                    if tiflash_replica.count == 0 {
+                        remove_columnar = self
+                            .schema_cache
+                            .remove(&(keyspace_id, table_info.id))
+                            .is_some();
+                    }
+                } else {
+                    remove_columnar = self
+                        .schema_cache
+                        .remove(&(keyspace_id, table_info.id))
+                        .is_some();
+                }
+
+                if remove_columnar {
+                    info!(
+                        "remove columnar files for keyspace {} table {}, trigger columnar major compact",
+                        keyspace_id, table_info.id
+                    );
+                    if let Err(e) = send_request_to_store_with_retry(
+                        major_compact_req,
+                        &store,
+                        self.security_manager.clone(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        error!("send major compact request to store failed, err: {:?}", e);
+                    }
+                    continue;
+                }
+
                 let schema = self.convert_schema(&table_info).unwrap();
+
                 let old = self
                     .schema_cache
                     .insert((keyspace_id, table_info.id), schema);

@@ -8,6 +8,7 @@ use tidb_query_datatype::{
     codec::{batch::LazyBatchColumnVec, data_type::VectorValue, table},
     EvalType, FieldTypeAccessor,
 };
+use tikv_util::info;
 use tipb::ColumnInfo;
 
 pub struct ColumnarScanner {
@@ -85,6 +86,11 @@ pub fn build_columnar_scanner(
     column_info: &[ColumnInfo],
     start_ts: u64,
 ) -> Option<ColumnarScanner> {
+    info!(
+        "build_columnar_scanner, snap: {} key_ranges len: {:?} ",
+        snap.is_some(),
+        key_ranges.len()
+    );
     let snap = snap?;
     if key_ranges.len() != 1 {
         return None;
