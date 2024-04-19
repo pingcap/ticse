@@ -271,7 +271,7 @@ impl RemoteDagDispatcher {
             )
             .await
             .unwrap_or_else(|_| Err(Error::DeadlineExceeded));
-            if let Err(err) = tx.send(res) {
+            if let Err(_err) = tx.send(res) {
                 warn!("{} send remote coprocessor response failed", tag);
             }
         });

@@ -263,14 +263,15 @@ async fn handle_remote_analysis(
     start_time = Instant::now();
     let snap = RegionSnapshot::from_snapshot(snap_access);
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let tag_clone = tag.clone();
     std::thread::spawn(move || {
         let result =
             tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
-        if let Err(err) = tx.send(result) {
+        if let Err(_err) = tx.send(result) {
             // Send failed only when `rx` is dropped, should happen only when the server is
             // shutting down. Don't print out the error as it contains the full
             // data of result.
-            warn!("{} failed to send analyze result");
+            warn!("{} failed to send analyze result", tag_clone);
         }
     });
     match rx.await.unwrap() {
