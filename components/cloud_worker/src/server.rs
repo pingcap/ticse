@@ -40,6 +40,7 @@ use tikv_util::{
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
     time::InstantExt,
+    warn,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -265,7 +266,12 @@ async fn handle_remote_analysis(
     std::thread::spawn(move || {
         let result =
             tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
-        tx.send(result).unwrap();
+        if let Err(err) = tx.send(result) {
+            // Send failed only when `rx` is dropped, should happen only when the server is
+            // shutting down. Don't print out the error as it contains the full
+            // data of result.
+            warn!("{} failed to send analyze result");
+        }
     });
     match rx.await.unwrap() {
         Ok(data) => {
