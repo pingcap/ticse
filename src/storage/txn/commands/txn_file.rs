@@ -672,7 +672,11 @@ impl CommandExt for TxnFileCommand {
     }
 
     fn write_bytes(&self) -> usize {
-        self.txn_file.size() * 64 * 1024 * 1024
+        if let Some(Command::Prewrite(_)) = self.inner_cmd {
+            self.txn_file.size()
+        } else {
+            0
+        }
     }
 
     fn gen_lock(&self) -> Lock {

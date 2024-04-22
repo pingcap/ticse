@@ -153,6 +153,7 @@ impl fmt::Debug for TxnFile {
             .field("id", &self.id)
             .field("txn_ctx", &self.txn_ctx)
             .field("size", &self.size)
+            .field("chunks", &self.chunk_ids())
             .finish()
     }
 }

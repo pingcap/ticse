@@ -341,7 +341,7 @@ impl Engine {
             debug!("{} merge lock txn files, push by lock", shard.tag(); "idx" => shard_lock_txn_files.len(), "txn_file" => ?txn_file, "size" => txn_file.size());
             shard_lock_txn_files.push(txn_file.clone());
         }
-        debug!("{} merge lock txn files", shard.tag(); "shard_lock_txn_files (merged)" => ?shard_lock_txn_files);
+        info!("{} merge lock txn files", shard.tag(); "shard_lock_txn_files (merged)" => ?shard_lock_txn_files);
     }
 
     fn update_write_batch_version(&self, wb: &mut WriteBatch, version: u64) {
