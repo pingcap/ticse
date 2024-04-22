@@ -672,7 +672,7 @@ impl CommandExt for TxnFileCommand {
     }
 
     fn write_bytes(&self) -> usize {
-        if let Some(Command::Prewrite(_)) = self.inner_cmd {
+        if let Some(box Command::Prewrite(_)) = self.inner_cmd {
             self.txn_file.size()
         } else {
             0
