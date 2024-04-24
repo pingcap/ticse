@@ -14,8 +14,7 @@ use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
 use futures_executor::block_on;
 use kvproto::{
-    coprocessor as coppb,
-    errorpb, kvrpcpb,
+    coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{ScanDetailV2, TimeDetail},
 };
 use overload_protector::{CopTaskStats, OverloadProtector};
@@ -365,7 +364,7 @@ impl<E: Engine> Endpoint<E> {
                         key: String::default(),
                         req_bytes: cop_req,
                         peer: req_ctx.peer.clone().unwrap_or_default(),
-                        max_handle_duration:self.max_handle_duration,
+                        max_handle_duration: self.max_handle_duration,
                         snap_bytes: Vec::new(),
                     };
                     (remote_analysis_req, RemoteRequest::default())
