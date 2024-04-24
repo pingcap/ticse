@@ -36,8 +36,15 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
-    pub static ref ENGINE_CACHE_MISS: IntCounter =
-        register_int_counter!("kv_engine_cache_miss", "kv engine cache miss",).unwrap();
+    pub static ref ENGINE_CACHE_MISS: IntCounterVec =
+        register_int_counter_vec!("kv_engine_cache_miss", "kv engine cache miss", &["type"])
+            .unwrap();
+    pub static ref ENGINE_CACHE_GET: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_cache_get",
+        "Total number of kv engine get from cache",
+        &["type"]
+    )
+    .unwrap();
     pub static ref ENGINE_LEVEL_WRITE_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_level_write_bytes",
         "Write bytes of kvengine of each level",

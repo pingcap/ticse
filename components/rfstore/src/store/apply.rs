@@ -1631,8 +1631,13 @@ impl Applier {
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let id = self.region_id();
-        std::thread::spawn(move || {
+        let worker_pool = txn_chunk_manager.worker_pool().clone();
+        let start = Instant::now();
+        worker_pool.spawn_blocking(move || {
             tikv_util::set_current_region(id);
+            PREPARE_TASK_WAIT_TIME_HISTOGRAM
+                .with_label_values(&["txn"])
+                .observe(duration_to_sec(start.saturating_elapsed()));
             for chunk_id in txn_file_ref.chunk_ids {
                 txn_chunk_manager.prepare(chunk_id).unwrap();
             }

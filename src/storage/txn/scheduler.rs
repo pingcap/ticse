@@ -477,6 +477,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             ),
             txn_file_worker_pool: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(config.scheduler_txn_file_worker_pool_size)
+                .max_blocking_threads(config.scheduler_txn_file_worker_pool_size)
                 .thread_name("txn-file-worker-pool")
                 .enable_all()
                 .build()
