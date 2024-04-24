@@ -58,6 +58,7 @@ pub struct RemoteRequest {
 pub async fn remote_request(
     remote_ctx: RemoteContext,
     remote_addr: String,
+    tag: String,
     req_body: Vec<u8>,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
@@ -94,7 +95,9 @@ pub async fn remote_request(
         )
         .await
         .unwrap_or_else(|_| Err(Error::DeadlineExceeded));
-        tx.send(res).unwrap();
+        if let Err(_err) = tx.send(res) {
+            warn!("{} send remote coprocessor response failed", tag);
+        }
     });
     rx.await.unwrap()
 }
@@ -105,7 +108,7 @@ pub async fn remote_handle_request(
     remote_ctx: RemoteContext,
     remote_req: RemoteRequest,
 ) -> Result<Response> {
-    info!("handle {} request, {}", req_type, tag);
+    info!("handle {} request, {}", req_type, tag.clone());
     let ctx = remote_ctx.clone();
     let remote_request_cache = remote_ctx.remote_request_cache.clone();
     let remote_req = remote_req.clone();
@@ -117,6 +120,7 @@ pub async fn remote_handle_request(
             remote_request(
                 ctx,
                 remote_ctx.remote_worker_url.clone(),
+                tag,
                 req_body,
                 Instant::now_coarse().add(REMOTE_REQUEST_TIMEOUT),
             )
@@ -351,11 +355,13 @@ impl RemoteDagDispatcher {
 
     async fn dispatch(&self, deadline: Instant) -> Result<Vec<u8>> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
+        let tag = self.tag.clone();
         let (_, req_body) =
             encode_remote_request_body(cop_req, &self.ranges, self.req.start_ts, &self.snap, false);
         remote_request(
             self.remote_ctx.clone(),
             self.worker_addr.clone(),
+            tag,
             req_body,
             deadline,
         )
