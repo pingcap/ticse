@@ -34,6 +34,7 @@ use kvproto::{
     tsopb::{FindGroupByKeyspaceIdRequest, KeyspaceGroup, TsoClient as TsoClientStub},
 };
 use log_wrappers::Value;
+use rand::Rng;
 use security::SecurityManager;
 use tikv_util::{
     box_err,
@@ -1197,8 +1198,8 @@ pub fn find_bucket_index<S: AsRef<[u8]>>(key: &[u8], bucket_keys: &[S]) -> Optio
 }
 
 /// Merge incoming bucket stats. If a range in new buckets overlaps with
-/// multiple ranges in current buckets, stats of the new range will be added to
-/// all stats of current ranges.
+/// multiple ranges in current buckets, stats of the new range will be divided
+/// into the overlapped ranges.
 pub fn merge_bucket_stats<C: AsRef<[u8]>, I: AsRef<[u8]>>(
     cur: &[C],
     cur_stats: &mut BucketStats,
@@ -1265,16 +1266,15 @@ pub fn merge_bucket_stats<C: AsRef<[u8]>, I: AsRef<[u8]>>(
         let end = &incoming[new_idx + 1];
         if let Some((start_idx, end_idx)) = find_overlay_ranges((start.as_ref(), end.as_ref()), cur)
         {
-            for cur_idx in start_idx..=end_idx {
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_bytes);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_bytes);
+            let cur_idx = rand::thread_rng().gen_range(start_idx..=end_idx);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_bytes);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_bytes);
 
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_qps);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_qps);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_qps);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_qps);
 
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_keys);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_keys);
-            }
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_keys);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_keys);
         }
     }
 }
