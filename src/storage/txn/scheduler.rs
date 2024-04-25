@@ -268,9 +268,6 @@ struct SchedulerInner<L: LockManager> {
     // high priority commands and system commands will be delivered to this pool
     high_priority_pool: SchedPool,
 
-    // txn file worker pool for preparing txn files.
-    txn_file_worker_pool: tokio::runtime::Runtime,
-
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
 
@@ -387,21 +384,19 @@ impl<L: LockManager> SchedulerInner<L> {
     ///
     /// Returns a deadline error if the deadline is exceeded. Returns the `Task`
     /// if all latches are acquired, returns `None` otherwise.
-    fn acquire_lock_on_wakeup(&self, cid: u64) -> Result<Option<Task>, StorageError> {
+    fn acquire_lock_on_wakeup(
+        &self,
+        cid: u64,
+    ) -> Result<Option<Task>, (u64 /* region_id */, StorageError)> {
         let mut task_slot = self.get_task_slot(cid);
         let tctx = task_slot.get_mut(&cid).unwrap();
-        // Check deadline early during acquiring latches to avoid expired requests
-        // blocking other requests.
-        if let Err(e) = tctx.task.as_ref().unwrap().cmd.deadline().check() {
-            // `acquire_lock_on_wakeup` is called when another command releases its locks
-            // and wakes up command `cid`. This command inserted its lock before
-            // and now the lock is at the front of the queue. The actual
-            // acquired count is one more than the `owned_count` recorded in the
-            // lock, so we increase one to make `release` work.
-            tctx.lock.owned_count += 1;
-            return Err(e.into());
-        }
         if self.latches.acquire(&mut tctx.lock, cid) {
+            // Check deadline early.
+            // TODO: implement a fast path to release without acquiring the latch.
+            if let Err(e) = tctx.task.as_ref().unwrap().cmd.deadline().check() {
+                info!("acquire_lock_on_wakeup: deadline exceeded"; "cid" => cid, "lock" => ?tctx.lock);
+                return Err((tctx.lock.region_id, e.into()));
+            }
             tctx.on_schedule();
             return Ok(tctx.task.take());
         }
@@ -475,13 +470,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 feature_gate.clone(),
                 "sched-high-pri-pool",
             ),
-            txn_file_worker_pool: tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(config.scheduler_txn_file_worker_pool_size)
-                .max_blocking_threads(config.scheduler_txn_file_worker_pool_size)
-                .thread_name("txn-file-worker-pool")
-                .enable_all()
-                .build()
-                .unwrap(),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -542,6 +530,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .inner
             .latches
             .release(&lock, cid, keep_latches_for_next_cmd);
+        info!("release latches"; "cid" => cid, "wakeup_list" => ?wakeup_list, "region" => lock.region_id);
         for wcid in wakeup_list {
             self.try_to_wake_up(wcid);
         }
@@ -659,7 +648,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 self.execute(task);
             }
             Ok(None) => {}
-            Err(err) => {
+            Err((region_id, err)) => {
                 // Spawn the finish task to the pool to avoid stack overflow
                 // when many queuing tasks fail successively.
                 let this = self.clone();
@@ -667,6 +656,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     .worker_pool
                     .pool
                     .spawn(async move {
+                        tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     })
                     .unwrap();
@@ -788,14 +778,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     where
         StorageError: From<ER>,
     {
-        debug!("write command finished with error"; "cid" => cid);
+        let err = StorageError::from(err);
+        info!("write command finished with error"; "cid" => cid, "err" => ?err);
         let tctx = self.inner.dequeue_task_context(cid);
 
         SCHED_STAGE_COUNTER_VEC.get(tctx.tag).error.inc();
 
-        let pr = ProcessResult::Failed {
-            err: StorageError::from(err),
-        };
+        let pr = ProcessResult::Failed { err };
         if let Some(cb) = tctx.cb {
             cb.execute(pr);
         }
@@ -1776,7 +1765,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     ) {
         let sched = self.clone();
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
-        self.inner.txn_file_worker_pool.spawn_blocking(move || {
+        let worker_pool = manager.worker_pool().clone();
+        worker_pool.spawn_blocking(move || {
             let region_id = cmd.ctx().get_region_id();
             tikv_util::set_current_region(region_id);
 
