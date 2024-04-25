@@ -1201,9 +1201,10 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
-    fn handle_report_region_buckets(&mut self, region_buckets: BucketStat) {
+    fn handle_report_region_buckets(&mut self, mut region_buckets: BucketStat) {
         let store_id = self.store_id;
         let region_id = region_buckets.meta.region_id;
+        region_buckets.prepare_report();
         self.merge_buckets(region_buckets);
         let report_buckets = self.region_buckets.get_mut(&region_id).unwrap();
         let last_report_ts = if report_buckets.last_report_ts.is_zero() {
