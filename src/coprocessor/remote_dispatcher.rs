@@ -356,8 +356,13 @@ impl RemoteDagDispatcher {
     async fn dispatch(&self, deadline: Instant) -> Result<Vec<u8>> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
         let tag = self.tag.clone();
-        let (_, req_body) =
-            encode_remote_request_body(cop_req, &self.ranges, self.req.start_ts, &self.snap, false);
+        let (_, req_body) = encode_remote_request_body(
+            &cop_req,
+            &self.ranges,
+            self.req.start_ts,
+            &self.snap,
+            false,
+        );
         remote_request(
             self.remote_ctx.clone(),
             self.worker_addr.clone(),
@@ -467,7 +472,7 @@ fn calc_min_blocks(start_ts: TimeStamp, config_min_blocks: usize) -> usize {
 }
 
 pub fn encode_remote_request_body(
-    cop_req: Vec<u8>,
+    cop_req: &[u8],
     ranges: &[(Bytes, Bytes)],
     start_ts: u64,
     snap: &SnapAccess,
@@ -475,25 +480,21 @@ pub fn encode_remote_request_body(
 ) -> (String, Vec<u8>) {
     let mem_data = snap.build_mem_data(ranges, start_ts);
     let (key, snap_data) = snap.marshal(ranges, true, cache_key);
-    let req_body = encode_remote_cop_request(cop_req, mem_data, snap_data);
+    let req_body = encode_remote_cop_request(cop_req, &mem_data, &snap_data);
     (key, req_body)
 }
 
-pub fn encode_remote_cop_request(
-    cop_req: Vec<u8>,
-    mem_data: Vec<u8>,
-    snap_data: Vec<u8>,
-) -> Vec<u8> {
+pub fn encode_remote_cop_request(cop_req: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
     let extra_len = 4 * 4;
     let mut req_body: Vec<u8> =
         Vec::with_capacity(extra_len + cop_req.len() + mem_data.len() + snap_data.len());
     req_body.put_u32_le(REMOTE_COP_FORMAT_V1);
     req_body.put_u32_le(cop_req.len() as u32);
-    req_body.extend_from_slice(&cop_req);
+    req_body.extend_from_slice(cop_req);
     req_body.put_u32_le(mem_data.len() as u32);
-    req_body.extend_from_slice(&mem_data);
+    req_body.extend_from_slice(mem_data);
     req_body.put_u32_le(snap_data.len() as u32);
-    req_body.extend_from_slice(&snap_data);
+    req_body.extend_from_slice(snap_data);
     req_body
 }
 
@@ -541,10 +542,22 @@ fn test_remote_cop_coded() {
     let cop_req = b"cop_req".to_vec();
     let mem_data = b"mem_data".to_vec();
     let snap_data = b"snap_data".to_vec();
-    let req_body = encode_remote_cop_request(cop_req, mem_data, snap_data);
+    let req_body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
     let (cop_req, mem_data, snap_data) = decode_remote_cop_request(&req_body).unwrap();
     assert_eq!(cop_req, "cop_req".as_bytes());
     assert_eq!(mem_data, "mem_data".as_bytes());
+    assert_eq!(snap_data, "snap_data".as_bytes());
+}
+
+#[test]
+fn test_remote_cop_coded_with_empty_mem() {
+    let cop_req = b"cop_req".to_vec();
+    let mem_data = b"".to_vec();
+    let snap_data = b"snap_data".to_vec();
+    let req_body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
+    let (cop_req, mem_data, snap_data) = decode_remote_cop_request(&req_body).unwrap();
+    assert_eq!(cop_req, "cop_req".as_bytes());
+    assert_eq!(mem_data, "".as_bytes());
     assert_eq!(snap_data, "snap_data".as_bytes());
 }
 

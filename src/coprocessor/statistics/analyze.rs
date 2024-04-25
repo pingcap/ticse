@@ -46,7 +46,7 @@ use crate::{
     coprocessor::{
         dag::TikvStorage,
         remote_dispatcher::{
-            encode_remote_request_body, remote_handle_request, RemoteContext, INCOMPLETE_MESSAGE,
+            encode_remote_cop_request, remote_handle_request, RemoteContext, INCOMPLETE_MESSAGE,
             REMOTE_REQUEST_TIMEOUT,
         },
         MEMTRACE_ANALYZE, *,
@@ -93,20 +93,18 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 );
                 kv_ranges.push(kv_range)
             }
+            let (key, snap_bytes) =
+                snap.get_kvengine_snap()
+                    .unwrap()
+                    .marshal(kv_ranges.as_slice(), false, true);
             if !ctx.remote_analyze_url.is_empty() {
-                let (key, snap_bytes) =
-                    snap.get_kvengine_snap()
-                        .unwrap()
-                        .marshal(kv_ranges.as_slice(), false, true);
                 remote_analysis_req.key = key;
                 remote_analysis_req.snap_bytes = snap_bytes;
             } else {
-                let (key, req_body) = encode_remote_request_body(
-                    remote_req.cop_req.clone(),
-                    kv_ranges.as_slice(),
-                    start_ts,
-                    snap.get_kvengine_snap().unwrap(),
-                    true,
+                let req_body = encode_remote_cop_request(
+                    &remote_req.cop_req,
+                    Vec::default().as_slice(),
+                    &snap_bytes,
                 );
                 remote_req.key = format!("analyze:{}", key);
                 remote_req.req_body = req_body;
