@@ -1197,8 +1197,8 @@ pub fn find_bucket_index<S: AsRef<[u8]>>(key: &[u8], bucket_keys: &[S]) -> Optio
 }
 
 /// Merge incoming bucket stats. If a range in new buckets overlaps with
-/// multiple ranges in current buckets, stats of the new range will be divided
-/// into the overlapped ranges.
+/// multiple ranges in current buckets, stats of the new range will be added to
+/// the first overlapped range.
 pub fn merge_bucket_stats<C: AsRef<[u8]>, I: AsRef<[u8]>>(
     cur: &[C],
     cur_stats: &mut BucketStats,
