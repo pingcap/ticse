@@ -1250,8 +1250,6 @@ impl PdRunner {
                 let current = &mut report_bucket.current_stat;
                 if current.meta < buckets.meta {
                     mem::swap(current, &mut buckets);
-                    report_bucket.last_report_stat = None;
-                    return;
                 }
                 merge_bucket_stats(
                     &current.meta.keys,
