@@ -206,10 +206,10 @@ impl Config {
 
         cfg.aux_worker_count = old.store_batch_system.pool_size.saturating_sub(1);
         if cfg.aux_worker_count == 0 {
-            let num_cpus = num_cpus::get();
-            if num_cpus >= 32 {
+            let num_cpus = tikv_util::sys::SysQuota::cpu_cores_quota();
+            if num_cpus >= 32.0 {
                 // automatically enable aux worker on large machines.
-                cfg.aux_worker_count = num_cpus / 16 - 1;
+                cfg.aux_worker_count = num_cpus as usize / 16 - 1;
                 info!(
                     "set aux worker count to {} for large machine",
                     cfg.aux_worker_count
