@@ -41,7 +41,7 @@ impl TxnChunkManager {
         info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
         let worker_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("txn-chunk-worker")
-            .worker_threads(worker_pool_size)
+            .worker_threads(1) // currently not used.
             .max_blocking_threads(worker_pool_size)
             .enable_all()
             .build()
