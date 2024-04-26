@@ -172,7 +172,7 @@ impl RegionTxnLatch {
         self.checked_txn_cmd_count = 0;
         let txn_file_latch = self.txn_file_latch.take().unwrap_or_else(|| {
             panic!(
-                "release txn lock: txn file latch not exist, region_id: {}, lock: {:?}, who: {}, self: {:?}",
+                "release_txn_lock: txn file latch not exist, region_id: {}, lock: {:?}, who: {}, self: {:?}",
                 lock.region_id, lock, who, self
             );
         });

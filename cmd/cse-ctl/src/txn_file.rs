@@ -14,12 +14,13 @@ pub struct ShowTxnChunkArgs {
     /// The path of the config file.
     #[clap(long, default_value = "")]
     pub config: PathBuf,
-    /// The id of the SST file.
+    /// The id of the txn chunk file.
     #[clap(long)]
     pub id: u64,
-    /// The path of local SST file.
+    /// The path of local txn chunk file.
     ///
-    /// If specified, the SST file will be get from the path instead of DFS.
+    /// If specified, the txn chunk file will be get from the path instead of
+    /// DFS.
     #[clap(long)]
     pub local: Option<PathBuf>,
     #[clap(long)]

@@ -1766,12 +1766,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched = self.clone();
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
         let worker_pool = manager.worker_pool().clone();
+        let mut start = Instant::now();
         worker_pool.spawn_blocking(move || {
             let region_id = cmd.ctx().get_region_id();
             tikv_util::set_current_region(region_id);
 
+            let wait_dur = start.saturating_elapsed();
+            start = Instant::now();
             let chunks_id = txn_file::command_chunks_to_load(&cmd);
-            let start = Instant::now();
             if let Err(err) = manager.prepare_txn_chunks(chunks_id) {
                 callback.execute(ProcessResult::Failed {
                     err: StorageErrorInner::Other(box_err!(err)).into(),
@@ -1788,7 +1790,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 "cid" => cid,
                 "chunks_id" => ?chunks_id,
                 "chunks_count" => chunks_id.len(),
-                "takes" => ?prepare_dur,
+                "wait_dur" => ?wait_dur,
+                "prepare_dur" => ?prepare_dur,
             );
 
             sched

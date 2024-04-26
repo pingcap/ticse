@@ -38,9 +38,10 @@ impl TxnChunkManager {
         cache: SegmentedCache<BlockCacheKey, Bytes>,
         worker_pool_size: usize,
     ) -> Self {
+        info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
         let worker_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("txn-chunk-worker")
-            .worker_threads(worker_pool_size)
+            .worker_threads(1) // currently not used.
             .max_blocking_threads(worker_pool_size)
             .enable_all()
             .build()
@@ -323,7 +324,7 @@ mod tests {
             .max_capacity(1024 * 1024u64)
             .build();
         let txn_chunk_manager =
-            TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs.clone(), cache.clone(), 1);
+            TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs.clone(), cache.clone(), 2);
         let runtime = dfs.get_runtime();
         for chunk_id in 1u64..=3 {
             let mut chunk_builder = TxnChunkBuilder::new(10);
@@ -345,7 +346,7 @@ mod tests {
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
         // After process restart, the remained txn chunks are all loaded.
-        let txn_chunk_manager = TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs, cache, 1);
+        let txn_chunk_manager = TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs, cache, 2);
         assert!(txn_chunk_manager.get(1).is_none());
         assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
     }

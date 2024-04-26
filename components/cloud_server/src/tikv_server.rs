@@ -1044,8 +1044,9 @@ impl TikvServer {
 
         kv_opts.txn_file_worker_pool_size =
             conf.kvengine.txn_file_worker_pool_size.unwrap_or_else(|| {
+                // 32GB -> 16, 16GB -> 8
                 let size = (total_mem >> 30) as usize / 2;
-                size.clamp(1, 64)
+                size.clamp(2, 64)
             });
 
         let opts = Arc::new(kv_opts);
