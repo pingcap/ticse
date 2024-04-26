@@ -1032,9 +1032,9 @@ impl Engine {
                 continue;
             }
             let l0_write_cf_tbl = l0_tbl.get_cf(WRITE_CF).as_ref().unwrap();
-            let overlap_below_l0 = shard_data.l0_tbls[i+1..].iter().any(|below_l0| {
+            let overlap_below_l0 = shard_data.l0_tbls[i + 1..].iter().any(|below_l0| {
                 if let Some(below_write_cf) = below_l0.get_cf(WRITE_CF) {
-                    return below_write_cf.is_overlap_with(l0_write_cf_tbl)
+                    return below_write_cf.is_overlap_with(l0_write_cf_tbl);
                 }
                 false
             });
@@ -1042,7 +1042,10 @@ impl Engine {
                 continue;
             }
             let l1 = shard_data.cfs[WRITE_CF].get_level(1);
-            if l0_write_cf_tbl.find_overlap(l1.tables.as_slice(), true).is_some() {
+            if l0_write_cf_tbl
+                .find_overlap(l1.tables.as_slice(), true)
+                .is_some()
+            {
                 continue;
             }
             let mut table_create = pb::TableCreate::default();
@@ -1060,7 +1063,12 @@ impl Engine {
         let comp = cs.mut_compaction();
         comp.set_cf(-1);
         comp.set_level(0);
-        comp.set_top_deletes(move_down_l0s.iter().map(|tbl_create| tbl_create.id).collect());
+        comp.set_top_deletes(
+            move_down_l0s
+                .iter()
+                .map(|tbl_create| tbl_create.id)
+                .collect(),
+        );
         comp.set_table_creates(move_down_l0s.into());
         Some(cs)
     }

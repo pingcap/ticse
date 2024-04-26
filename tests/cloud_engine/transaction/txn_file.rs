@@ -17,10 +17,18 @@ use kvproto::{
     },
 };
 use security::SecurityConfig;
-use test_cloud_server::{client, client::{
-    ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, RequestOptions,
-    TxnMutations, TxnWriteMethod,
-}, oss::prepare_dfs, try_wait, util::Mutation, ServerCluster, must_wait};
+use test_cloud_server::{
+    client,
+    client::{
+        ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, RequestOptions,
+        TxnMutations, TxnWriteMethod,
+    },
+    must_wait,
+    oss::prepare_dfs,
+    try_wait,
+    util::Mutation,
+    ServerCluster,
+};
 use test_pd_client::PdWrapper;
 use tikv_util::{info, time::Instant};
 
@@ -873,11 +881,17 @@ fn test_txn_file_move_down() {
             )
             .unwrap();
     }
-    must_wait(|| {
-        let kvengine = cluster.get_kvengine(first_node);
-        let stats = kvengine.get_all_shard_stats();
-        stats.iter().all(|s| s.l0_table_count == 0 && s.mem_table_size == 0)
-    }, 5, "wait for compaction");
+    must_wait(
+        || {
+            let kvengine = cluster.get_kvengine(first_node);
+            let stats = kvengine.get_all_shard_stats();
+            stats
+                .iter()
+                .all(|s| s.l0_table_count == 0 && s.mem_table_size == 0)
+        },
+        5,
+        "wait for compaction",
+    );
     client.verify_data_with_ref_store();
     cluster.stop();
     oss.shutdown();
