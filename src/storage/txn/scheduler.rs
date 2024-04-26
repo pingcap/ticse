@@ -530,7 +530,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .inner
             .latches
             .release(&lock, cid, keep_latches_for_next_cmd);
-        info!("release latches"; "cid" => cid, "wakeup_list" => ?wakeup_list, "region" => lock.region_id);
         for wcid in wakeup_list {
             self.try_to_wake_up(wcid);
         }
