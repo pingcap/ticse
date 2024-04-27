@@ -1,10 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, convert::TryInto, iter::Iterator as StdIterator, sync::Arc};
+use std::{collections::HashMap, iter::Iterator as StdIterator, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
+use tidb_query_datatype::codec::Datum;
 
+use super::columnar::COLUMN_TYPE_I64;
 use crate::table::{
     add_property,
     columnar::{
@@ -474,25 +476,39 @@ impl ColumnDataBuilder {
         self.pack.append_deleted();
     }
 
-    pub fn append_default(&mut self, default_value: Option<&[u8]>) {
+    pub fn append_default(&mut self, default_value: &Datum) {
         self.maybe_switch_pack();
-        if self.column_type == COLUMN_TYPE_BYTES {
-            if let Some(v) = default_value {
-                self.append_bytes(v);
-            } else {
-                self.append_null()
+        match self.column_type {
+            COLUMN_TYPE_BYTES => {
+                if default_value.is_null() {
+                    self.append_null();
+                } else {
+                    self.append_bytes(default_value.as_string().unwrap().unwrap().as_ref());
+                }
             }
-        } else {
-            // TODO: data type convert
-            if let Some(v) = default_value {
-                let value_int = match v.try_into() {
-                    Ok(v) => i64::from_le_bytes(v),
-                    Err(_) => 0,
-                };
-                self.append_int(value_int);
-            } else {
-                self.append_int(0);
+            COLUMN_TYPE_I64 => {
+                if default_value.is_null() {
+                    self.append_int(0);
+                } else {
+                    self.append_int(default_value.as_int().unwrap().unwrap() as i64);
+                }
             }
+            // COLUMN_TYPE_F32 => {
+            //     if default_value.is_null() {
+            //         self.append_int(0);
+            //     } else {
+            //         self.append_int(default_value.into_f64(&mut
+            // EvalContext::default()).unwrap());     }
+            // }
+            // COLUMN_TYPE_DECIMAL => {
+            //     if default_value.is_null() {
+            //         self.append_int(0);
+            //     } else {
+            //         self.append_int(default_value.as_f64(&mut EvalContext::default()).unwrap() as
+            // i64);     }
+            // }
+            // TODO: add other data types.
+            _ => {}
         }
     }
 

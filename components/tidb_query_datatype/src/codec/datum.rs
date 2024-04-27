@@ -68,6 +68,11 @@ pub enum Datum {
 
 impl Datum {
     #[inline]
+    pub fn is_null(&self) -> bool {
+        matches!(self, Datum::Null)
+    }
+
+    #[inline]
     pub fn as_int(&self) -> Result<Option<i64>> {
         match *self {
             Datum::Null => Ok(None),
@@ -100,6 +105,15 @@ impl Datum {
         match *self {
             Datum::Null => Ok(None),
             Datum::Bytes(ref b) => Ok(Some(Cow::Borrowed(b))),
+            _ => Err(box_err!("Can't eval_string from Datum")),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> Result<Option<&[u8]>> {
+        match *self {
+            Datum::Null => Ok(None),
+            Datum::Bytes(ref b) => Ok(Some(b.as_slice())),
             _ => Err(box_err!("Can't eval_string from Datum")),
         }
     }

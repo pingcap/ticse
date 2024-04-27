@@ -1,7 +1,6 @@
 use std::{
     cmp::{min, Ordering},
     collections::HashMap,
-    convert::TryInto,
     iter::Iterator as StdIterator,
     ops::Deref,
     sync::Arc,
@@ -9,6 +8,8 @@ use std::{
 
 use bstr::ByteSlice;
 use bytes::Buf;
+use schema::schema::ColumnInfo;
+use tidb_query_datatype::{codec::Datum, expr::EvalContext};
 
 use super::builder::PACK_TYPE_DELETED_BITMAP;
 use crate::{
@@ -36,12 +37,14 @@ pub const EXTRA_HANDLE_COL_ID: i32 = -1;
 pub const VERSION_COL_ID: i32 = -1024;
 pub const TAG_COL_ID: i32 = -1025;
 
+const COLUMNAR_EMPTY_VEC: &[u8] = &[];
+
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Schema {
     pub table_id: i64,
-    pub columns: Vec<(i32, ColumnType, Option<Vec<u8>> /* default value */)>,
+    pub columns: Vec<(i32, ColumnType, Option<ColumnInfo>)>,
 }
 
 #[derive(Clone)]
@@ -99,11 +102,20 @@ impl ColumnarFile {
                     .enumerate()
                     .map(|(i, (col_id, ..))| (*col_id, i))
                     .collect::<HashMap<i32, usize>>();
+                let read_cols_default = cols
+                    .iter()
+                    .filter(|(_, _, ci)| ci.is_some())
+                    .map(|(col_id, _, ci)| {
+                        let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+                        (*col_id, default_value)
+                    })
+                    .collect::<HashMap<i32, Datum>>();
                 return ColumnarFileReader {
                     columnar_file: self.clone(),
                     tbl_idx_off,
                     read_cols: cols,
                     read_cols_map,
+                    read_cols_default,
                     pack_idx: 0,
                     pack,
                     pack_valid: false,
@@ -147,11 +159,20 @@ impl ColumnarFile {
                 .enumerate()
                 .map(|(i, (col_id, ..))| (*col_id, i))
                 .collect::<HashMap<i32, usize>>();
+            let read_cols_default = cols
+                .iter()
+                .filter(|(_, _, ci)| ci.is_some())
+                .map(|(col_id, _, ci)| {
+                    let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+                    (*col_id, default_value)
+                })
+                .collect::<HashMap<i32, Datum>>();
             all_readers.push(ColumnarFileReader {
                 columnar_file: self.clone(),
                 tbl_idx_off,
                 read_cols: cols,
                 read_cols_map,
+                read_cols_default,
                 pack_idx: 0,
                 pack,
                 pack_valid: false,
@@ -293,8 +314,9 @@ pub struct ColumnIndex {
 pub struct ColumnarFileReader {
     pub(crate) columnar_file: ColumnarFile,
     pub(crate) tbl_idx_off: usize,
-    pub(crate) read_cols: Vec<(i32, u8, Option<Vec<u8>>)>,
+    pub(crate) read_cols: Vec<(i32, u8, Option<ColumnInfo>)>,
     pub(crate) read_cols_map: HashMap<i32, usize>, // column_id -> column offset in read_cols
+    pub(crate) read_cols_default: HashMap<i32, Datum>,
     pub(crate) pack_idx: usize,
     pub(crate) pack: Pack,
     pub(crate) pack_valid: bool,
@@ -341,18 +363,25 @@ impl ColumnarReader for ColumnarFileReader {
 
     fn get_bytes(&self, col_off: usize) -> &[u8] {
         let col_id = self.column_id(col_off);
+        let default_value = self.read_cols_default.get(&col_id).unwrap();
+
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
             .contains_key(&col_id)
         {
-            // TODO: default value maybe None.
-            return self.read_cols[col_off].2.as_ref().unwrap().as_slice();
+            // TODO: if default value is null and the column not exist in columnar file,
+            // fill with empty bytes.
+            if default_value.is_null() {
+                return COLUMNAR_EMPTY_VEC;
+            }
         }
         let column = &self.pack.columns[col_off];
         let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
         let col_start_offset = column_idx.col_start_offset as usize;
+        // The column is added by alter table after some fields written.
         if self.row_idx < col_start_offset {
-            return self.read_cols[col_off].2.as_ref().unwrap().as_slice();
+            let value = default_value.as_slice().unwrap().unwrap();
+            return value;
         }
         column.get_bytes(self.row_idx - col_start_offset)
     }
@@ -360,21 +389,23 @@ impl ColumnarReader for ColumnarFileReader {
     fn get_int(&self, col_off: usize) -> i64 {
         let column = &self.pack.columns[col_off];
         let col_id = self.column_id(col_off);
+        let ci = &self.read_cols[col_off].2;
+        assert!(ci.is_some());
+        let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
             .contains_key(&col_id)
         {
-            return if let Some(v) = self.read_cols[col_off].2.as_ref() {
-                match v.as_slice().try_into() {
-                    Ok(v) => i64::from_le_bytes(v),
-                    Err(_) => 0,
-                }
-            } else {
-                0
-            };
+            if default_value.is_null() {
+                return 0;
+            }
         }
         let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
         let col_start_offset = column_idx.col_start_offset as usize;
+        if self.row_idx < col_start_offset {
+            return default_value.into_i64(&mut EvalContext::default()).unwrap();
+        }
         column.get_int(self.row_idx - col_start_offset)
     }
 
@@ -389,9 +420,13 @@ impl ColumnarReader for ColumnarFileReader {
         }
         let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
         let col_start_offset = column_idx.col_start_offset as usize;
+        if self.row_idx < col_start_offset {
+            return true;
+        }
         column.is_null(self.row_idx - col_start_offset)
     }
 
+    // Used for delete mark column, it must be exists all the time.
     fn is_deleted(&self) -> bool {
         let column = &self.pack.columns[2];
         column.is_deleted(self.row_idx)

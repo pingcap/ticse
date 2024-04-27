@@ -3644,6 +3644,7 @@ dependencies = [
  "rusoto_credential",
  "rusoto_mock",
  "rusoto_s3",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -6468,6 +6469,7 @@ dependencies = [
  "api_version",
  "async-trait",
  "bytes",
+ "chrono",
  "serde",
  "serde_derive",
  "serde_ignored",
@@ -6475,6 +6477,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tidb_query_datatype",
  "tikv_util",
 ]
 

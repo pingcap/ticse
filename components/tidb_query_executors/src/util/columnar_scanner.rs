@@ -118,11 +118,9 @@ pub fn build_columnar_scanner(
                 COLUMN_TYPE_I64
             };
             output_offsets.push(schema.columns.len());
-            schema.columns.push((
-                col.get_column_id() as i32,
-                col_type,
-                Some(col.get_default_val().to_vec()),
-            ));
+            schema
+                .columns
+                .push((col.get_column_id() as i32, col_type, None));
         }
     }
     let union_iter =

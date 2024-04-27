@@ -2876,21 +2876,22 @@ fn compact_for_columnar(
             if iter.is_deleted() {
                 columnar_builder.current_builder.columns[2].append_deleted();
             }
-            for (offset, (col_id, col_type, default_val)) in schema.columns.iter().enumerate() {
+            for (offset, (col_id, col_type, ci)) in schema.columns.iter().enumerate() {
                 if offset <= 2 {
                     continue;
                 }
+                assert!(ci.is_some());
+                let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+
                 // If the row is deleted, we full fill with default column value.
                 if iter.is_deleted() {
-                    columnar_builder.current_builder.columns[offset]
-                        .append_default(default_val.as_deref());
+                    columnar_builder.current_builder.columns[offset].append_default(&default_value);
                     continue;
                 }
                 let old_offset = iter.column_offset(*col_id);
                 // If old_offset is none, it means the col_id not exists in old table.
                 if old_offset.is_none() {
-                    columnar_builder.current_builder.columns[offset]
-                        .append_default(default_val.as_deref());
+                    columnar_builder.current_builder.columns[offset].append_default(&default_value);
                     continue;
                 }
 

@@ -50,9 +50,7 @@ impl RowDecoder {
         let non_null_cnt = origin_value.read_u16_le().unwrap() as usize;
         let null_cnt = origin_value.read_u16_le().unwrap() as usize;
         let values = row_slice.values();
-        for (offset, (col_id, col_tp, default_value)) in
-            builder.schema.columns.iter().cloned().enumerate()
-        {
+        for (offset, (col_id, col_tp, ci)) in builder.schema.columns.iter().cloned().enumerate() {
             if offset <= 2 {
                 continue;
             }
@@ -80,9 +78,8 @@ impl RowDecoder {
                 if first_try {
                     return false;
                 }
-                //
-                builder.columns[offset]
-                    .append_default(default_value.as_ref().map(|v| v.as_slice()));
+                let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+                builder.columns[offset].append_default(&default_value);
                 return true;
             }
         }

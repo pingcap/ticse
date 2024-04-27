@@ -1,4 +1,18 @@
+use std::sync::Arc;
+
+use chrono;
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+use tidb_query_datatype::{
+    codec::{
+        mysql::{
+            charset::CHARSET_BIN, Decimal, Duration, Enum, Json, Set, Time, TimeType, VectorFloat32,
+        },
+        Datum,
+    },
+    expr::EvalContext,
+    FieldTypeFlag, FieldTypeTp,
+};
+use tikv_util::buffer_vec::BufferVec;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbInfo {
@@ -61,9 +75,9 @@ pub struct ColumnInfo {
     pub id: i64,
     pub name: CiStr,
     pub offset: i64,
-    pub origin_default: Option<String>,
+    pub origin_default: serde_json::Value,
     pub origin_default_bit: Option<String>, // base64 encoded string.
-    pub default: Option<String>,
+    pub default: serde_json::Value,
     pub default_bit: Option<String>, // base64 encoded string.
     // DefaultIsExpr is indicates the default value string is expr.
     pub default_is_expr: bool,
@@ -83,6 +97,283 @@ pub struct ColumnInfo {
     // fix bug in version 0. For compatibility with version 0, we add version field in column info
     // struct.
     pub version: u64,
+}
+
+impl ColumnInfo {
+    pub fn get_zero_value(&self) -> Datum {
+        let field_type_tp = FieldTypeTp::from_u8(self.field_type.tp as u8).unwrap();
+        let field_flag = self.field_type.flag;
+        match field_type_tp {
+            FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long
+            | FieldTypeTp::LongLong => {
+                if field_flag as u32 & FieldTypeFlag::UNSIGNED.bits()
+                    == FieldTypeFlag::UNSIGNED.bits()
+                {
+                    Datum::U64(0)
+                } else {
+                    Datum::I64(0)
+                }
+            }
+            FieldTypeTp::Year => Datum::I64(0),
+            FieldTypeTp::Float => Datum::F64(0.0),
+            FieldTypeTp::Double => Datum::F64(0.0),
+            FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
+                Datum::Time(Time(0))
+            }
+            FieldTypeTp::NewDecimal => Datum::Dec(Decimal::zero()),
+            FieldTypeTp::String => {
+                let flen = self.field_type.flen;
+                if flen > 0 && self.field_type.charset == CHARSET_BIN {
+                    Datum::Bytes(vec![0; flen as usize])
+                } else {
+                    Datum::Bytes(vec![])
+                }
+            }
+            FieldTypeTp::VarString | FieldTypeTp::VarChar | FieldTypeTp::TinyBlob => {
+                Datum::Bytes(vec![])
+            }
+            FieldTypeTp::Duration => Datum::Dur(Duration::zero()),
+            FieldTypeTp::Bit => {
+                // TODO: Bit support
+                Datum::Bytes(vec![])
+            }
+            FieldTypeTp::Set => Datum::Set(Set::new(Arc::new(BufferVec::new()), 0)),
+            FieldTypeTp::Enum => Datum::Enum(Enum::new(vec![], 0)),
+            FieldTypeTp::Json => Datum::Json(Json::none().unwrap()),
+            FieldTypeTp::TiDbVectorFloat32 => {
+                Datum::VectorFloat32(VectorFloat32::new(vec![]).unwrap())
+            }
+            _ => Datum::Bytes(vec![]),
+        }
+    }
+
+    pub fn get_default_value(&self, is_origin: bool) -> tidb_query_datatype::codec::Result<Datum> {
+        let field_type_tp = FieldTypeTp::from_u8(self.field_type.tp as u8).unwrap();
+        let field_flag = self.field_type.flag;
+        let default = if is_origin {
+            &self.origin_default
+        } else {
+            &self.default
+        };
+        if self.default.is_null() {
+            return Ok(self.get_zero_value());
+        }
+        let mut ctx = EvalContext::default();
+        Ok(match field_type_tp {
+            FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long
+            | FieldTypeTp::LongLong => {
+                if field_flag as u32 & FieldTypeFlag::UNSIGNED.bits()
+                    == FieldTypeFlag::UNSIGNED.bits()
+                {
+                    Datum::U64(default.as_u64().ok_or_else(|| {
+                        tidb_query_datatype::codec::Error::InvalidDataType(
+                            "Invalid unsigned integer".to_string(),
+                        )
+                    })?)
+                } else {
+                    Datum::I64(default.as_i64().ok_or_else(|| {
+                        tidb_query_datatype::codec::Error::InvalidDataType(
+                            "Invalid signed integer".to_string(),
+                        )
+                    })?)
+                }
+            }
+            FieldTypeTp::Year => Datum::I64(default.as_i64().ok_or_else(|| {
+                tidb_query_datatype::codec::Error::InvalidDataType("Invalid year".to_string())
+            })?),
+            FieldTypeTp::Float => Datum::F64(default.as_f64().ok_or_else(|| {
+                tidb_query_datatype::codec::Error::InvalidDataType("Invalid float".to_string())
+            })?),
+            FieldTypeTp::Double => Datum::F64(default.as_f64().ok_or_else(|| {
+                tidb_query_datatype::codec::Error::InvalidDataType("Invalid double".to_string())
+            })?),
+            FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
+                let x = default.as_str().unwrap().to_lowercase();
+                if x == "current_timestamp" || x == "current_data" {
+                    Datum::Time(
+                        Time::parse_datetime(
+                            &mut EvalContext::default(),
+                            chrono::Utc::now()
+                                .format("%Y-%m-%d %H:%M:%S")
+                                .to_string()
+                                .as_str(),
+                            self.field_type.decimal as i8,
+                            false,
+                        )
+                        .map_err(|_| {
+                            tidb_query_datatype::codec::Error::InvalidDataType(
+                                "Invalid datetime".to_string(),
+                            )
+                        })?,
+                    )
+                } else if x == "0000-00-00 00:00:00" {
+                    Datum::Time(
+                        Time::parse_from_i64(
+                            &mut ctx,
+                            0,
+                            TimeType::try_from(field_type_tp).unwrap(),
+                            self.field_type.decimal as i8,
+                        )
+                        .map_err(|_| {
+                            tidb_query_datatype::codec::Error::InvalidDataType(
+                                "Invalid datetime".to_string(),
+                            )
+                        })?,
+                    )
+                } else {
+                    Datum::Time(
+                        Time::parse(
+                            &mut ctx,
+                            default.as_str().unwrap(),
+                            TimeType::try_from(field_type_tp).unwrap(),
+                            self.field_type.decimal as i8,
+                            false,
+                        )
+                        .map_err(|_| {
+                            tidb_query_datatype::codec::Error::InvalidDataType(
+                                "Invalid datetime".to_string(),
+                            )
+                        })?,
+                    )
+                }
+            }
+
+            FieldTypeTp::NewDecimal => {
+                let default = default.as_f64().ok_or_else(|| {
+                    tidb_query_datatype::codec::Error::InvalidDataType(
+                        "Invalid decimal".to_string(),
+                    )
+                })?;
+                Datum::Dec(Decimal::from_f64(default).map_err(|_| {
+                    tidb_query_datatype::codec::Error::InvalidDataType(
+                        "Invalid decimal".to_string(),
+                    )
+                })?)
+            }
+            FieldTypeTp::String => Datum::Bytes(
+                default
+                    .as_str()
+                    .ok_or_else(|| {
+                        tidb_query_datatype::codec::Error::InvalidDataType(
+                            "Invalid string".to_string(),
+                        )
+                    })?
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            FieldTypeTp::VarString | FieldTypeTp::VarChar | FieldTypeTp::TinyBlob => Datum::Bytes(
+                default
+                    .as_str()
+                    .ok_or_else(|| {
+                        tidb_query_datatype::codec::Error::InvalidDataType(
+                            "Invalid string".to_string(),
+                        )
+                    })?
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            FieldTypeTp::Duration => Datum::Dur(
+                parse_duration(default.as_str().ok_or_else(|| {
+                    tidb_query_datatype::codec::Error::InvalidDataType(
+                        "Invalid duration".to_string(),
+                    )
+                })?)
+                .map_err(|_| {
+                    tidb_query_datatype::codec::Error::InvalidDataType(
+                        "Invalid duration".to_string(),
+                    )
+                })?,
+            ),
+            FieldTypeTp::Bit => {
+                // TODO: Add bit support
+                Datum::Bytes(vec![])
+            }
+            FieldTypeTp::Set => {
+                let default = self.default.as_array().ok_or_else(|| {
+                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid set".to_string())
+                })?;
+                let mut bv = BufferVec::new();
+                for item in default {
+                    bv.push(
+                        item.as_str()
+                            .ok_or_else(|| {
+                                tidb_query_datatype::codec::Error::InvalidDataType(
+                                    "Invalid set".to_string(),
+                                )
+                            })?
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                }
+                Datum::Set(Set::new(Arc::new(bv), 0))
+            }
+
+            FieldTypeTp::Enum => Datum::Enum(Enum::new(vec![], 0)),
+            FieldTypeTp::Json => Datum::Json(
+                Json::from_str_val(default.as_str().ok_or_else(|| {
+                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid json".to_string())
+                })?)
+                .map_err(|_| {
+                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid json".to_string())
+                })?,
+            ),
+            FieldTypeTp::TiDbVectorFloat32 => {
+                let default = self.default.as_array().ok_or_else(|| {
+                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid vector".to_string())
+                })?;
+                let mut vf = Vec::with_capacity(default.len());
+                for item in default {
+                    let v = item.as_f64().ok_or_else(|| {
+                        tidb_query_datatype::codec::Error::InvalidDataType(
+                            "Invalid vector".to_string(),
+                        )
+                    })?;
+                    vf.push(v as f32);
+                }
+                Datum::VectorFloat32(VectorFloat32::new(vf).unwrap())
+            }
+            _ => Datum::Bytes(vec![]),
+        })
+    }
+}
+
+fn parse_duration(input: &str) -> tidb_query_datatype::codec::Result<Duration> {
+    let parts: Vec<&str> = input.split(':').collect();
+    if parts.len() != 3 {
+        return Err(tidb_query_datatype::codec::Error::InvalidDataType(
+            "Invalid input: must be in the format HH:MM:SS".to_string(),
+        ));
+    }
+
+    let hours = parts[0].parse::<i64>().map_err(|_| {
+        tidb_query_datatype::codec::Error::InvalidDataType("Invalid hours".to_string())
+    })?;
+    let minutes = parts[1].parse::<u64>().map_err(|_| {
+        tidb_query_datatype::codec::Error::InvalidDataType("Invalid minutes".to_string())
+    })?;
+    let seconds = parts[2].parse::<u64>().map_err(|_| {
+        tidb_query_datatype::codec::Error::InvalidDataType("Invalid seconds".to_string())
+    })?;
+
+    if minutes >= 60 || seconds >= 60 {
+        return Err(tidb_query_datatype::codec::Error::InvalidDataType(
+            "Minutes and seconds must be less than 60".to_string(),
+        ));
+    }
+
+    let secs = if hours < 0 {
+        -hours * 3600 - minutes as i64 * 60 - seconds as i64
+    } else {
+        hours * 3600 + minutes as i64 * 60 + seconds as i64
+    };
+
+    Duration::from_secs(secs, 0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

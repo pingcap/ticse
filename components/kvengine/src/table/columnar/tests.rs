@@ -3,7 +3,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use bytes::{Buf, BufMut};
+    use bytes::BufMut;
     use tidb_query_datatype::codec::row::v2::CODEC_VERSION;
 
     use crate::table::{

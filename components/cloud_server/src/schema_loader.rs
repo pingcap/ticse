@@ -62,14 +62,6 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
             .runtime
             .block_on(schema::load_schema(kv_scanner, &keyspace_prefix));
         let store = self.pd_client.get_store(self.get_store_id()).unwrap();
-        let uri = self
-            .security_manager
-            .build_uri(format!(
-                "{}/major-compact?major_compact=true&columnar=true&keyspace_id={}&table_id={}",
-                &store.status_address, keyspace_id, table_id
-            ))
-            .unwrap();
-        let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
         // TODO handle error;
         let db_infos = res.unwrap();
         info!(
@@ -81,14 +73,46 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                 if table_info.id < MIN_COLUMNAR_TABLE_ID {
                     continue;
                 }
+                let uri = self
+                .security_manager
+                .build_uri(format!(
+                    "{}/major-compact?major_compact=true&columnar=true&keyspace_id={}&table_id={}",
+                    &store.status_address, keyspace_id, table_info.id
+                ))
+                .unwrap();
+                let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
+                let mut remove_columnar = false;
                 // Skip the table that has no tiflash replica.
                 if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
                     if tiflash_replica.count == 0 {
-                        self.schema_cache.remove(&(keyspace_id, table_info.id));
-                        continue;
+                        remove_columnar = self
+                            .schema_cache
+                            .remove(&(keyspace_id, table_info.id))
+                            .is_some();
                     }
                 } else {
-                    self.schema_cache.remove(&(keyspace_id, table_info.id));
+                    remove_columnar = self
+                        .schema_cache
+                        .remove(&(keyspace_id, table_info.id))
+                        .is_some();
+                }
+
+                if remove_columnar {
+                    info!(
+                        "remove columnar files for keyspace {} table {}, trigger columnar major compact",
+                        keyspace_id, table_info.id
+                    );
+                    if let Err(e) = self
+                        .get_runtime()
+                        .block_on(send_request_to_store_with_retry(
+                            major_compact_req,
+                            &store,
+                            self.security_manager.clone(),
+                            Duration::from_secs(5),
+                        ))
+                    {
+                        error!("send major compact request to store failed, err: {:?}", e);
+                    }
                     continue;
                 }
                 // If the table not exist in schema cache, insert it.
@@ -411,11 +435,7 @@ impl SchemaLoader {
                 FieldTypeTp::NewDecimal => COLUMN_TYPE_DECIMAL,
                 _ => COLUMN_TYPE_BYTES,
             };
-            columns.push((
-                col.id as i32,
-                col_tp,
-                col.origin_default.as_ref().map(|v| v.as_bytes().to_vec()),
-            ));
+            columns.push((col.id as i32, col_tp, Some(col.to_owned())));
         }
         Some(EngineSchema {
             table_id: tbl_info.id,
