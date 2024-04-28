@@ -26,6 +26,7 @@ use crate::{
         sstable::{Builder, NO_COMPRESSION},
         InnerKey, TableExt,
     },
+    util::TxnFileRefPropertyHelper,
     *,
 };
 
@@ -142,8 +143,11 @@ impl Engine {
         if let Some(props) = m.get_properties() {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
-            for (key, val) in props.keys.into_iter().zip(props.values.into_iter()) {
+            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
                 if is_property_need_flush(&key) {
+                    if key == TXN_FILE_REF {
+                        val = clear_finished_txn_files(&tag, val, flush_version);
+                    }
                     filtered_props.mut_keys().push(key);
                     filtered_props.mut_values().push(val);
                 }
@@ -622,6 +626,13 @@ pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> u64 {
         return initial_flush.base_version + initial_flush.data_sequence;
     }
     unreachable!("unexpected change set {:?}", cs);
+}
+
+pub(crate) fn clear_finished_txn_files(tag: &ShardTag, v: Vec<u8>, version: u64) -> Vec<u8> {
+    let mut prop = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(v))).unwrap();
+    prop.clear_finished(version);
+    info!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
+    prop.marshall()
 }
 
 pub(crate) struct FlushResult {
