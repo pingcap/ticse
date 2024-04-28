@@ -885,6 +885,7 @@ fn test_txn_file_move_down() {
                 MutateOptions {
                     commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
                     write_method: TxnWriteMethod::FileBased,
+                    ..Default::default()
                 },
             )
             .unwrap();

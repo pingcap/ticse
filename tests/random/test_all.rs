@@ -164,7 +164,7 @@ fn test_random_all() {
         handles.push(spawn_txn_file_write(
             idx,
             cluster.new_client_opt(ClusterClientOptions {
-                txn_file_max_chunk_size: Some(TXN_FILE_MAX_CHUNK_SIZE),
+                txn_file_max_chunk_size: Some(TXN_CHUNK_MAX_SIZE),
                 ..Default::default()
             }),
             runtime.block_on(cluster.new_keyspace_client()),

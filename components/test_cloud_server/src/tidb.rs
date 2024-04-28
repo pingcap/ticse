@@ -25,6 +25,8 @@ use tikv_util::{box_err, config::ReadableDuration, info, warn};
 
 use crate::try_wait_result_async;
 
+const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
 pub enum PdServerMode {
@@ -390,9 +392,11 @@ impl TidbServers {
             keyspace_name: keyspace_name_by_idx(idx),
             ..Default::default()
         };
-        if let Some(file_based_txn_min_size) = options.file_based_txn_min_size {
-            config.tikv_client.file_based_txn_min_size = file_based_txn_min_size;
-            config.tikv_client.file_based_txn_chunk_writer_addr = options.tikv_worker_addr;
+        if let Some(txn_file_min_mutation_size) = options.txn_file_min_mutation_size {
+            config.tikv_client.txn_chunk_writer_addr = options.tikv_worker_addr;
+            config.tikv_client.txn_chunk_writer_concurrency = TXN_CHUNK_WRITER_CONCURRENCY;
+            config.tikv_client.txn_chunk_max_size = options.txn_chunk_max_size;
+            config.tikv_client.txn_file_min_mutation_size = txn_file_min_mutation_size;
         }
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
@@ -539,8 +543,9 @@ impl TidbCluster {
 
 #[derive(Default)]
 pub struct StartTidbOptions {
-    pub file_based_txn_min_size: Option<u64>,
     pub tikv_worker_addr: String,
+    pub txn_chunk_max_size: u64,
+    pub txn_file_min_mutation_size: Option<u64>,
 }
 
 pub struct TidbClusterCore {
@@ -651,8 +656,10 @@ struct TidbConfig {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct TikvClientConfig {
-    file_based_txn_chunk_writer_addr: String,
-    file_based_txn_min_size: u64,
+    txn_chunk_writer_addr: String,
+    txn_chunk_writer_concurrency: u64,
+    txn_chunk_max_size: u64,
+    txn_file_min_mutation_size: u64,
 }
 
 const TIDB_HEALTH_PATH: &str = "health";

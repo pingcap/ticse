@@ -26,7 +26,7 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::*;
+use crate::{test_txn_file::TXN_CHUNK_MAX_SIZE, *};
 
 const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
@@ -106,8 +106,9 @@ fn test_random_with_tidb() {
         HashMap::from([(
             1,
             StartTidbOptions {
-                file_based_txn_min_size: Some(TXN_FILE_MIN_SIZE),
                 tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),
+                txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
+                txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE),
             },
         )]),
     ));
