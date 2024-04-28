@@ -877,43 +877,40 @@ impl LoadTaskWorker {
             for sst_meta in sst_metas.iter() {
                 data_size += sst_meta.uncompressed_size;
             }
-            let res = self.ingest(
+            self.ingest(
                 sst_metas,
                 check_point_store_guard
                     .check_point_ctx
                     .get_duplicated_entries(),
                 &mut check_point_store_guard,
-            );
+            )?;
 
-            if res.is_ok() {
-                let mut wru = 0.0;
-                if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
-                    let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
-                    // The calculation formula is a reference to the pd's ru consumption,
-                    // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
-                    //
-                    // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion +
-                    // write_cost_per_byte * data_size * replica_nums`
-                    //
-                    // In the formula, we use the default value of `avg_batch_proportion` and
-                    // `replica_nums`, which are 0.5 (same as the default value of
-                    // `avg_batch_proportion` in pd) and 3.0 respectively.
-                    wru = ru_config.write_base_cost
-                        + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
-                        + ru_config.write_cost_per_byte * data_size as f64 * REPLICA_NUMS;
+            let mut wru = 0.0;
+            if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
+                let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
+                // The calculation formula is a reference to the pd's ru consumption,
+                // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
+                //
+                // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion +
+                // write_cost_per_byte * data_size * replica_nums`
+                //
+                // In the formula, we use the default value of `avg_batch_proportion` and
+                // `replica_nums`, which are 0.5 (same as the default value of
+                // `avg_batch_proportion` in pd) and 3.0 respectively.
+                wru = ru_config.write_base_cost
+                    + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
+                    + ru_config.write_cost_per_byte * data_size as f64 * REPLICA_NUMS;
 
-                    LOAD_DATA_WRU_COST_COUNTER
-                        .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
-                        .inc_by(wru as u64);
+                LOAD_DATA_WRU_COST_COUNTER
+                    .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
+                    .inc_by(wru as u64);
 
-                    self.scheduler.set_keyspace_id(keyspace_id.clone());
-                }
-                info!(
-                    "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
-                    self.task_ctx.task_id, data_size, wru, keyspace_id
-                );
+                self.scheduler.set_keyspace_id(keyspace_id.clone());
             }
-            return res;
+            info!(
+                "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
+                self.task_ctx.task_id, data_size, wru, keyspace_id
+            );
         }
         Ok(())
     }
