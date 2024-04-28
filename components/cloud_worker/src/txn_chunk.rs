@@ -111,7 +111,7 @@ mod tests {
             buf.put_u32_le(val.len() as u32);
             buf.extend_from_slice(val.as_bytes());
         }
-        let check_sum = crc32c::crc32c(buf);
+        let check_sum = crc32fast::hash(buf);
         buf.put_u32_le(check_sum);
         let chunk_id = 155;
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());

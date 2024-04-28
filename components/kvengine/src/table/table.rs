@@ -104,14 +104,6 @@ impl ChecksumType {
             }
         }
     }
-
-    pub fn s3_header(&self) -> Option<&'static str> {
-        match self {
-            ChecksumType::None => None,
-            ChecksumType::Crc32c => Some("x-amz-checksum-crc32c"),
-            ChecksumType::Crc32 => Some("x-amz-checksum-crc32"),
-        }
-    }
 }
 
 impl From<u8> for ChecksumType {

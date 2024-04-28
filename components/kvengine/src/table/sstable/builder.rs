@@ -591,11 +591,7 @@ impl BlockBuilder {
             ZSTD_COMPRESSION => self.compress_zstd(),
             _ => panic!("unexpected compression type {}", self.compression_tp),
         }
-        let checksum = match checksum_tp {
-            ChecksumType::Crc32c => crc32c::crc32c(&self.buf[begin_off..]),
-            ChecksumType::Crc32 => crc32fast::hash(&self.buf[begin_off..]),
-            _ => 0,
-        };
+        let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
         self.block.reset()

@@ -1079,7 +1079,7 @@ impl TxnChunkBuilder {
             hash_index_offset,
             properties_offset,
             reserved: 0,
-            checksum_type: ChecksumType::Crc32.value(),
+            checksum_type: self.checksum_type.value(),
             format_version: TXN_FILE_FORMAT,
             magic: TXN_FILE_MAGIC,
         };
