@@ -482,14 +482,19 @@ impl ShardMeta {
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
-        let props = self.properties.clone();
+        let old_props = self.properties.clone();
         let mut new_meta = Self::new(self.engine_id, cs);
         new_meta.range = self.range.clone();
-        new_meta.properties = props;
+        new_meta.properties.complement_merge(old_props);
         new_meta.txn_file_locks = self.txn_file_locks.clone();
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
+        info!("{} meta.apply_initial_flush", self.tag();
+            "prop" => ?new_meta.properties,
+            "data_seq" => new_meta.data_sequence,
+            "max_ts" => new_meta.max_ts,
+            "txn_file_locks" => ?new_meta.txn_file_locks);
         *self = new_meta;
     }
 

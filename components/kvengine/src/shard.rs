@@ -832,7 +832,7 @@ impl Shard {
             let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
             prop.clear_finished(version);
             self.set_property(TXN_FILE_REF, &prop.marshall());
-            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop);
+            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
         }
     }
 }
@@ -1411,6 +1411,14 @@ impl Properties {
             self.set(key, val.as_slice());
         }
         self
+    }
+
+    pub fn complement_merge(&mut self, props: Self) {
+        for (k, v) in props.m.into_iter() {
+            if let dashmap::mapref::entry::Entry::Vacant(e) = self.m.entry(k) {
+                e.insert(v);
+            }
+        }
     }
 }
 
