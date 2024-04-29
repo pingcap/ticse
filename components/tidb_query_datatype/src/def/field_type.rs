@@ -332,6 +332,25 @@ pub trait FieldTypeAccessor {
                 .unwrap_or(false)
                 || self.is_varchar_like())
     }
+
+    #[inline]
+    fn is_timestamp_like(&self) -> bool {
+        self.tp() == FieldTypeTp::Timestamp
+            || self.tp() == FieldTypeTp::DateTime
+            || self.tp() == FieldTypeTp::Date
+            || self.tp() == FieldTypeTp::NewDate
+            || self.tp() == FieldTypeTp::Duration
+    }
+
+    #[inline]
+    fn is_new_decimal(&self) -> bool {
+        self.tp() == FieldTypeTp::NewDecimal
+    }
+
+    #[inline]
+    fn is_json(&self) -> bool {
+        self.tp() == FieldTypeTp::Json
+    }
 }
 
 impl FieldTypeAccessor for FieldType {

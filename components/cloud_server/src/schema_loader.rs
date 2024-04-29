@@ -16,8 +16,8 @@ use hyper::Body;
 use kvengine::table::columnar::{
     builder::MIN_COLUMNAR_TABLE_ID,
     columnar::{
-        Schema as EngineSchema, COLUMN_TYPE_BYTES, COLUMN_TYPE_DECIMAL, COLUMN_TYPE_F32,
-        COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID, VERSION_COL_ID,
+        Schema as EngineSchema, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID,
+        TAG_COL_ID, VERSION_COL_ID,
     },
 };
 use kvproto::metapb::Store;
@@ -424,15 +424,14 @@ impl SchemaLoader {
                 | FieldTypeTp::Short
                 | FieldTypeTp::Int24
                 | FieldTypeTp::Long
-                | FieldTypeTp::LongLong
+                | FieldTypeTp::LongLong => COLUMN_TYPE_I64,
+                FieldTypeTp::Float | FieldTypeTp::Double => COLUMN_TYPE_I64,
+                FieldTypeTp::Date
+                | FieldTypeTp::DateTime
+                | FieldTypeTp::Timestamp
                 | FieldTypeTp::Year
-                | FieldTypeTp::Double
-                | FieldTypeTp::Duration => COLUMN_TYPE_I64,
-                FieldTypeTp::Float => COLUMN_TYPE_F32,
-                FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
-                    COLUMN_TYPE_I64
-                }
-                FieldTypeTp::NewDecimal => COLUMN_TYPE_DECIMAL,
+                | FieldTypeTp::Duration => COLUMN_TYPE_BYTES,
+                FieldTypeTp::NewDecimal => COLUMN_TYPE_BYTES,
                 _ => COLUMN_TYPE_BYTES,
             };
             columns.push((col.id as i32, col_tp, Some(col.to_owned())));

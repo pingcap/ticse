@@ -1,15 +1,17 @@
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, KeyMode, KvFormat};
 use kvengine::table::columnar::columnar::{
-    Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, VERSION_COL_ID,
+    Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID,
+    VERSION_COL_ID,
 };
 use kvproto::coprocessor::KeyRange;
+use schema::schema::ColumnInfo;
 use tidb_query_common::Result;
 use tidb_query_datatype::{
     codec::{batch::LazyBatchColumnVec, data_type::VectorValue, table},
     EvalType, FieldTypeAccessor,
 };
 use tikv_util::info;
-use tipb::ColumnInfo;
+use tipb::ColumnInfo as ColumnInfoPB;
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -83,16 +85,22 @@ impl ColumnarScanner {
 pub fn build_columnar_scanner(
     snap: Option<&kvengine::SnapAccess>,
     key_ranges: &[KeyRange],
-    column_info: &[ColumnInfo],
+    column_info: &[ColumnInfoPB],
     start_ts: u64,
 ) -> Option<ColumnarScanner> {
     info!(
-        "build_columnar_scanner, snap: {} key_ranges len: {:?} ",
+        "build_columnar_scanner, snap: {} key_ranges len: {:?} column_info: {:?}",
         snap.is_some(),
-        key_ranges.len()
+        key_ranges.len(),
+        column_info
     );
     let snap = snap?;
     if key_ranges.len() != 1 {
+        warn!(
+            "build_columnar_scanner, key_ranges len is {}, key_ranges: {:?}",
+            key_ranges.len(),
+            key_ranges
+        );
         return None;
     }
     let key_range = &key_ranges[0];
@@ -107,20 +115,27 @@ pub fn build_columnar_scanner(
         .columns
         .push((EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None));
     schema.columns.push((VERSION_COL_ID, COLUMN_TYPE_I64, None));
+    schema.columns.push((TAG_COL_ID, COLUMN_TYPE_I64, None));
     let mut output_offsets = vec![];
     for col in column_info {
         if col.get_column_id() == EXTRA_HANDLE_COL_ID as i64 || col.get_pk_handle() {
             output_offsets.push(0);
         } else {
-            let col_type = if col.is_string_like() {
+            let col_type = if col.is_string_like()
+                || col.is_timestamp_like()
+                || col.is_new_decimal()
+                || col.is_json()
+            {
                 COLUMN_TYPE_BYTES
             } else {
                 COLUMN_TYPE_I64
             };
             output_offsets.push(schema.columns.len());
+            // Convert ColumnarInfo to TiDB ColumnarInfo
+            let tidb_column_info = ColumnInfo::from(col);
             schema
                 .columns
-                .push((col.get_column_id() as i32, col_type, None));
+                .push((col.get_column_id() as i32, col_type, Some(tidb_column_info)));
         }
     }
     let union_iter =

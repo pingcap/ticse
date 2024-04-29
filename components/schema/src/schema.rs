@@ -1,18 +1,15 @@
-use std::sync::Arc;
-
 use chrono;
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 use tidb_query_datatype::{
     codec::{
         mysql::{
-            charset::CHARSET_BIN, Decimal, Duration, Enum, Json, Set, Time, TimeType, VectorFloat32,
+            charset::CHARSET_BIN, Decimal, Duration, Enum, Json, Time, TimeType, VectorFloat32,
         },
-        Datum,
+        table, Datum,
     },
     expr::EvalContext,
     FieldTypeFlag, FieldTypeTp,
 };
-use tikv_util::buffer_vec::BufferVec;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbInfo {
@@ -27,7 +24,7 @@ pub struct DbInfo {
     pub state: SchemaState,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CiStr {
     #[serde(rename = "O")]
     pub o: String,
@@ -70,14 +67,14 @@ pub struct TiFlashReplica {
 }
 
 // ColumnInfo provides meta data describing of a table column.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ColumnInfo {
     pub id: i64,
     pub name: CiStr,
     pub offset: i64,
-    pub origin_default: serde_json::Value,
+    pub origin_default: Option<String>,
     pub origin_default_bit: Option<String>, // base64 encoded string.
-    pub default: serde_json::Value,
+    pub default: Option<String>,
     pub default_bit: Option<String>, // base64 encoded string.
     // DefaultIsExpr is indicates the default value string is expr.
     pub default_is_expr: bool,
@@ -136,12 +133,9 @@ impl ColumnInfo {
                 Datum::Bytes(vec![])
             }
             FieldTypeTp::Duration => Datum::Dur(Duration::zero()),
-            FieldTypeTp::Bit => {
-                // TODO: Bit support
-                Datum::Bytes(vec![])
-            }
-            FieldTypeTp::Set => Datum::Set(Set::new(Arc::new(BufferVec::new()), 0)),
-            FieldTypeTp::Enum => Datum::Enum(Enum::new(vec![], 0)),
+            // FieldTypeTp::Bit => Datum::Bytes(vec![]),
+            // FieldTypeTp::Set => Datum::Bytes(vec![]),
+            // FieldTypeTp::Enum => Datum::Enum(Enum::new(vec![], 0)),
             FieldTypeTp::Json => Datum::Json(Json::none().unwrap()),
             FieldTypeTp::TiDbVectorFloat32 => {
                 Datum::VectorFloat32(VectorFloat32::new(vec![]).unwrap())
@@ -158,9 +152,10 @@ impl ColumnInfo {
         } else {
             &self.default
         };
-        if self.default.is_null() {
-            return Ok(self.get_zero_value());
+        if self.default.is_none() {
+            return Ok(Datum::Null);
         }
+        let default = default.as_ref().unwrap();
         let mut ctx = EvalContext::default();
         Ok(match field_type_tp {
             FieldTypeTp::Tiny
@@ -171,30 +166,32 @@ impl ColumnInfo {
                 if field_flag as u32 & FieldTypeFlag::UNSIGNED.bits()
                     == FieldTypeFlag::UNSIGNED.bits()
                 {
-                    Datum::U64(default.as_u64().ok_or_else(|| {
+                    Datum::U64(default.parse::<u64>().map_err(|_| {
                         tidb_query_datatype::codec::Error::InvalidDataType(
                             "Invalid unsigned integer".to_string(),
                         )
                     })?)
                 } else {
-                    Datum::I64(default.as_i64().ok_or_else(|| {
+                    Datum::I64(default.parse::<i64>().map_err(|_| {
                         tidb_query_datatype::codec::Error::InvalidDataType(
                             "Invalid signed integer".to_string(),
                         )
                     })?)
                 }
             }
-            FieldTypeTp::Year => Datum::I64(default.as_i64().ok_or_else(|| {
-                tidb_query_datatype::codec::Error::InvalidDataType("Invalid year".to_string())
+            FieldTypeTp::Year => Datum::I64(default.parse::<i64>().map_err(|_| {
+                tidb_query_datatype::codec::Error::InvalidDataType(
+                    "Invalid signed integer".to_string(),
+                )
             })?),
-            FieldTypeTp::Float => Datum::F64(default.as_f64().ok_or_else(|| {
+            FieldTypeTp::Float => Datum::F64(default.parse::<f64>().map_err(|_| {
                 tidb_query_datatype::codec::Error::InvalidDataType("Invalid float".to_string())
             })?),
-            FieldTypeTp::Double => Datum::F64(default.as_f64().ok_or_else(|| {
+            FieldTypeTp::Double => Datum::F64(default.parse::<f64>().map_err(|_| {
                 tidb_query_datatype::codec::Error::InvalidDataType("Invalid double".to_string())
             })?),
             FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
-                let x = default.as_str().unwrap().to_lowercase();
+                let x = default.to_lowercase();
                 if x == "current_timestamp" || x == "current_data" {
                     Datum::Time(
                         Time::parse_datetime(
@@ -230,7 +227,7 @@ impl ColumnInfo {
                     Datum::Time(
                         Time::parse(
                             &mut ctx,
-                            default.as_str().unwrap(),
+                            default.as_str(),
                             TimeType::try_from(field_type_tp).unwrap(),
                             self.field_type.decimal as i8,
                             false,
@@ -245,7 +242,7 @@ impl ColumnInfo {
             }
 
             FieldTypeTp::NewDecimal => {
-                let default = default.as_f64().ok_or_else(|| {
+                let default = default.parse::<f64>().map_err(|_| {
                     tidb_query_datatype::codec::Error::InvalidDataType(
                         "Invalid decimal".to_string(),
                     )
@@ -256,88 +253,25 @@ impl ColumnInfo {
                     )
                 })?)
             }
-            FieldTypeTp::String => Datum::Bytes(
-                default
-                    .as_str()
-                    .ok_or_else(|| {
-                        tidb_query_datatype::codec::Error::InvalidDataType(
-                            "Invalid string".to_string(),
-                        )
-                    })?
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            FieldTypeTp::VarString | FieldTypeTp::VarChar | FieldTypeTp::TinyBlob => Datum::Bytes(
-                default
-                    .as_str()
-                    .ok_or_else(|| {
-                        tidb_query_datatype::codec::Error::InvalidDataType(
-                            "Invalid string".to_string(),
-                        )
-                    })?
-                    .as_bytes()
-                    .to_vec(),
-            ),
-            FieldTypeTp::Duration => Datum::Dur(
-                parse_duration(default.as_str().ok_or_else(|| {
+            FieldTypeTp::String => Datum::Bytes(default.as_bytes().to_vec()),
+            FieldTypeTp::VarString | FieldTypeTp::VarChar | FieldTypeTp::TinyBlob => {
+                Datum::Bytes(default.as_bytes().to_vec())
+            }
+            FieldTypeTp::Duration => {
+                Datum::Dur(parse_duration(default.as_str()).map_err(|_| {
                     tidb_query_datatype::codec::Error::InvalidDataType(
                         "Invalid duration".to_string(),
                     )
                 })?)
-                .map_err(|_| {
-                    tidb_query_datatype::codec::Error::InvalidDataType(
-                        "Invalid duration".to_string(),
-                    )
-                })?,
-            ),
-            FieldTypeTp::Bit => {
-                // TODO: Add bit support
-                Datum::Bytes(vec![])
             }
-            FieldTypeTp::Set => {
-                let default = self.default.as_array().ok_or_else(|| {
-                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid set".to_string())
-                })?;
-                let mut bv = BufferVec::new();
-                for item in default {
-                    bv.push(
-                        item.as_str()
-                            .ok_or_else(|| {
-                                tidb_query_datatype::codec::Error::InvalidDataType(
-                                    "Invalid set".to_string(),
-                                )
-                            })?
-                            .as_bytes()
-                            .to_vec(),
-                    );
-                }
-                Datum::Set(Set::new(Arc::new(bv), 0))
-            }
-
-            FieldTypeTp::Enum => Datum::Enum(Enum::new(vec![], 0)),
-            FieldTypeTp::Json => Datum::Json(
-                Json::from_str_val(default.as_str().ok_or_else(|| {
-                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid json".to_string())
-                })?)
-                .map_err(|_| {
-                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid json".to_string())
-                })?,
-            ),
-            FieldTypeTp::TiDbVectorFloat32 => {
-                let default = self.default.as_array().ok_or_else(|| {
-                    tidb_query_datatype::codec::Error::InvalidDataType("Invalid vector".to_string())
-                })?;
-                let mut vf = Vec::with_capacity(default.len());
-                for item in default {
-                    let v = item.as_f64().ok_or_else(|| {
-                        tidb_query_datatype::codec::Error::InvalidDataType(
-                            "Invalid vector".to_string(),
-                        )
-                    })?;
-                    vf.push(v as f32);
-                }
-                Datum::VectorFloat32(VectorFloat32::new(vf).unwrap())
-            }
+            FieldTypeTp::Bit => self.get_zero_value(),
+            // FieldTypeTp::Set => {
+            //     // The default value is string
+            //     Datum::Bytes(default.as_bytes().to_vec())
+            // }
+            // FieldTypeTp::Enum => Datum::Enum(Enum::new(vec![], 0)),
+            FieldTypeTp::Json => self.get_zero_value(),
+            FieldTypeTp::TiDbVectorFloat32 => self.get_zero_value(),
             _ => Datum::Bytes(vec![]),
         })
     }
@@ -376,6 +310,53 @@ fn parse_duration(input: &str) -> tidb_query_datatype::codec::Result<Duration> {
     Duration::from_secs(secs, 0)
 }
 
+fn datum_to_str_value(datum: &Datum) -> Option<String> {
+    match datum {
+        Datum::Null => None,
+        Datum::I64(i) => Some(i.to_string()),
+        Datum::U64(u) => Some(u.to_string()),
+        Datum::F64(f) => Some(f.to_string()),
+        Datum::Bytes(b) => Some(String::from_utf8_lossy(b).to_string()),
+        Datum::Dur(d) => Some(d.to_string()),
+        Datum::Dec(d) => Some(d.to_string()),
+        Datum::Time(t) => Some(t.to_string()),
+        Datum::Json(j) => Some(j.to_string()),
+        Datum::Enum(e) => Some(e.to_string()),
+        Datum::Set(s) => Some(s.to_string()),
+        // TODO: Add support for other types
+        _ => None,
+    }
+}
+
+impl From<&tipb::ColumnInfo> for ColumnInfo {
+    fn from(pb: &tipb::ColumnInfo) -> ColumnInfo {
+        let mut default_val_slice = pb.get_default_val();
+        let default_value = if default_val_slice.is_empty() {
+            Datum::Null
+        } else {
+            table::decode_col_value(&mut default_val_slice, &mut EvalContext::default(), &pb)
+                .unwrap()
+        };
+        let default_value_serde = datum_to_str_value(&default_value);
+
+        let field_type = FieldType {
+            tp: pb.get_tp() as i64,
+            flag: pb.get_flag() as u64,
+            flen: pb.get_column_len() as i64,
+            decimal: pb.get_decimal() as i64,
+            elems: Some(pb.get_elems().iter().cloned().collect::<Vec<String>>()),
+            array: Some(pb.get_elems().len() > 0),
+            ..Default::default()
+        };
+        ColumnInfo {
+            id: pb.get_column_id(),
+            field_type,
+            origin_default: default_value_serde,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexInfo {
     pub id: i64,
@@ -400,7 +381,7 @@ pub struct IndexColumn {
     pub length: isize,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct FieldType {
     pub tp: i64,
@@ -414,7 +395,7 @@ pub struct FieldType {
     pub array: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SchemaState(u8);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

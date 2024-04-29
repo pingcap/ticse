@@ -401,6 +401,7 @@ impl super::Shard {
         for (lvl, files) in columnar_files_map {
             let mut level_stats = LevelStats::default();
             level_stats.level = lvl;
+            level_stats.num_tables = files.len();
             for file in files {
                 level_stats.data_size += file.size();
             }

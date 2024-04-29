@@ -6479,6 +6479,7 @@ dependencies = [
  "slog-term",
  "tidb_query_datatype",
  "tikv_util",
+ "tipb",
 ]
 
 [[package]]
@@ -8080,6 +8081,7 @@ dependencies = [
  "log_wrappers",
  "match-template",
  "protobuf",
+ "schema",
  "slog",
  "slog-global",
  "smallvec",

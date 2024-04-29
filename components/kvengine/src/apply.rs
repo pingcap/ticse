@@ -548,7 +548,7 @@ impl EngineCore {
                 .iter()
                 .map(|x| {
                     let col = cs.columnar_files.get(&x.get_id()).unwrap().clone();
-                    (COLUMNAR_BASE_LEVEL as usize, col)
+                    (x.get_level() as usize, col)
                 })
                 .collect();
             Arc::new(new_columnar_files)

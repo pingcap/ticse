@@ -2,6 +2,7 @@ use bytes::Buf;
 use codec::prelude::*;
 use tidb_query_datatype::codec::row::v2::{decode_v2_u64, RowSlice};
 
+use super::columnar::COL_ID_OFFSET;
 use crate::table::columnar::{
     builder::TableDataBuilder,
     columnar::{RowBuf, Schema, COLUMN_TYPE_BYTES},
@@ -40,34 +41,60 @@ impl RowDecoder {
         value: &[u8],
         first_try: bool,
     ) -> bool {
-        builder.columns[0].append_int(handle);
-        builder.columns[1].append_int(version as i64);
-        // If the the row is not deleted, builder.column[2] is no need to append.
-        let mut origin_value = value;
+        if !first_try {
+            builder.columns[0].append_int(handle);
+            builder.columns[1].append_int(version as i64);
+            builder.columns[2].append_deleted(false);
+        }
+        let mut origin_value = &value[2..];
         let row_slice = RowSlice::from_bytes(value).unwrap();
         // Skip the first u16 values.
-        codec::buffer::BufferReader::advance(&mut origin_value, 2);
         let non_null_cnt = origin_value.read_u16_le().unwrap() as usize;
         let null_cnt = origin_value.read_u16_le().unwrap() as usize;
         let values = row_slice.values();
         for (offset, (col_id, col_tp, ci)) in builder.schema.columns.iter().cloned().enumerate() {
-            if offset <= 2 {
+            if offset < COL_ID_OFFSET {
                 continue;
             }
             if row_slice.search_in_null_ids(col_id as i64) {
-                builder.columns[offset].append_null();
+                if !first_try {
+                    builder.columns[offset].append_null();
+                }
                 continue;
             }
             if let Some((start, end)) = row_slice.search_in_non_null_ids(col_id as i64).unwrap() {
+                if first_try {
+                    continue;
+                }
+
                 let col_val = &values[start..end];
                 if col_tp == COLUMN_TYPE_BYTES {
                     builder.columns[offset].append_bytes(col_val);
                 } else {
-                    let col_val_u64 = decode_v2_u64(col_val).unwrap();
+                    let col_val_u64 = decode_v2_u64(col_val).unwrap_or_else(|e| {
+                        panic!("invalid u64 value in row: {:?}, error {:?}", col_val, e);
+                    });
                     builder.columns[offset].append_int(col_val_u64 as i64);
                 }
             } else {
-                warn!("missing column {} in row", col_id);
+                let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
+                // If the column is default null, the column may not be saved in the row. We can
+                // append null directly.
+                if default_value.is_null() {
+                    if !first_try {
+                        builder.columns[offset].append_null();
+                    }
+                    return true;
+                }
+                warn!(
+                    "missing column {} in row handle {}, non_null_cnt: {}, null_cnt: {}, schema cols: {}, first_try: {}",
+                    col_id,
+                    handle,
+                    non_null_cnt,
+                    null_cnt,
+                    builder.schema.columns.len(),
+                    first_try
+                );
                 // Missing column. The column exists in schema but not in row value.
                 // 1. The schema is stale and the column data is propagated with extra column
                 // which should be dropped. -> Update schema and retry.
@@ -78,7 +105,6 @@ impl RowDecoder {
                 if first_try {
                     return false;
                 }
-                let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
                 builder.columns[offset].append_default(&default_value);
                 return true;
             }
@@ -109,10 +135,11 @@ impl RowDecoder {
     ) {
         row_buf.append_int(handle);
         row_buf.append_int(version as i64);
+        row_buf.append_deleted(false);
         let row_slice = RowSlice::from_bytes(value).unwrap();
         let values = row_slice.values();
         for (offset, &(col_id, col_tp, _)) in schema.columns.iter().enumerate() {
-            if offset <= 1 {
+            if offset < COL_ID_OFFSET {
                 continue;
             }
             if row_slice.search_in_null_ids(col_id as i64) {

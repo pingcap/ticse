@@ -860,7 +860,6 @@ impl EngineCore {
                 continue;
             }
 
-            info!("sync_schemas loop check, engine_id: {}", engine_id);
             self.schema_loader.as_ref().unwrap().set_store_id(engine_id);
             self.sync_schemas_once(&mut last_shard_max_ts);
 

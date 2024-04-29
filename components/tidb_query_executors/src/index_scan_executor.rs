@@ -142,7 +142,7 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
             physical_table_id_column_cnt,
             index_version: -1,
         };
-        info!("index scan executor created");
+        info!("BatchIndexScanExecutor created");
         let wrapper = ScanExecutor::new(
             ScanExecutorOptions {
                 imp,

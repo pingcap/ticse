@@ -286,14 +286,12 @@ impl<E: Engine> Endpoint<E> {
 
         match req.get_tp() {
             REQ_TYPE_DAG => {
-                info!("handle DAG request"; "req" => ?req);
                 let mut dag = DagRequest::default();
                 box_try!(dag.merge_from(&mut input));
                 let mut table_scan = false;
                 let mut is_desc_scan = false;
                 if let Some(scan) = dag.get_executors().iter().next() {
                     table_scan = scan.get_tp() == ExecType::TypeTableScan;
-                    info!("handle DAG request with table scan: {}", table_scan);
                     if table_scan {
                         is_desc_scan = scan.get_tbl_scan().get_desc();
                     } else {
@@ -366,7 +364,6 @@ impl<E: Engine> Endpoint<E> {
                 });
             }
             REQ_TYPE_ANALYZE => {
-                info!("handle Analyze request"; "req" => ?req);
                 let mut analyze = AnalyzeReq::default();
                 box_try!(analyze.merge_from(&mut input));
                 if start_ts == 0 {
@@ -425,7 +422,6 @@ impl<E: Engine> Endpoint<E> {
                 });
             }
             REQ_TYPE_CHECKSUM => {
-                info!("handle checksum request"; "req" => ?req);
                 let mut checksum = ChecksumRequest::default();
                 box_try!(checksum.merge_from(&mut input));
                 let table_scan = checksum.get_scan_on() == ChecksumScanOn::Table;

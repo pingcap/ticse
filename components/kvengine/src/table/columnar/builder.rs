@@ -4,9 +4,9 @@ use std::{collections::HashMap, iter::Iterator as StdIterator, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
-use tidb_query_datatype::codec::Datum;
+use tidb_query_datatype::codec::{datum, Datum};
 
-use super::columnar::COLUMN_TYPE_I64;
+use super::columnar::{COLUMN_TYPE_BIT, COLUMN_TYPE_I64};
 use crate::table::{
     add_property,
     columnar::{
@@ -15,7 +15,6 @@ use crate::table::{
     },
     memtable,
     sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
-    InnerKey,
 };
 pub(crate) const PACK_ENTRIES: usize = 8192;
 
@@ -47,12 +46,21 @@ pub trait SchemaLoader: Send + Sync {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ColumnarTableBuildOptions {
     pub compression_type: u8,
     pub max_columnar_table_size: usize,
+}
+
+impl Default for ColumnarTableBuildOptions {
+    fn default() -> Self {
+        Self {
+            compression_type: NO_COMPRESSION,
+            max_columnar_table_size: 16 * 1024 * 1024,
+        }
+    }
 }
 
 pub struct ColumnarTableBuilder {
@@ -177,7 +185,7 @@ impl ColumnarTableBuilder {
             if value.is_deleted() {
                 self.current_builder.columns[0].append_int(handle);
                 self.current_builder.columns[1].append_int(value.version as i64);
-                self.current_builder.columns[2].append_deleted();
+                self.current_builder.columns[2].append_deleted(true);
                 for (offset, (_, col_tp, _)) in self
                     .current_builder
                     .schema
@@ -186,6 +194,7 @@ impl ColumnarTableBuilder {
                     .cloned()
                     .enumerate()
                 {
+                    // TODO: need check if the schema is updated.
                     if offset <= 2 {
                         continue;
                     }
@@ -198,13 +207,22 @@ impl ColumnarTableBuilder {
                         }
                     }
                 }
+                it.next();
+                continue;
             }
 
+            let val = value.get_value();
+            if val.is_empty() || (val.len() == 1 && val[0] == datum::NIL_FLAG) {
+                it.next();
+                continue;
+            }
+
+            // Try to decode row in dry-run mode to check if schema is outdated.
             let schema_ok = self.row_decoder.decode_row(
                 &mut self.current_builder,
                 handle,
                 value.version,
-                value.get_value(),
+                val,
                 true,
             );
             if !schema_ok {
@@ -215,14 +233,18 @@ impl ColumnarTableBuilder {
                     .get_schema(self.keyspace_id, table_id)
                     .map(|s| s.columns.iter().map(|c| c.0).collect::<Vec<_>>())
                     .unwrap_or_default();
-                self.refresh_schema(table_id);
-                assert!(self.row_decoder.decode_row(
+                if let Err(e) = self.refresh_schema(table_id) {
+                    warn!("build_from_mem_table, refresh schema failed"; "err" => ?e);
+                    it.next();
+                    continue;
+                }
+                self.row_decoder.decode_row(
                     &mut self.current_builder,
                     handle,
                     value.version,
-                    value.get_value(),
+                    val,
                     false,
-                ));
+                );
                 let new_col_ids = self
                     .schema_loader
                     .as_ref()
@@ -241,12 +263,14 @@ impl ColumnarTableBuilder {
                         }
                     }
                 }
-                let table_first_key = self
-                    .row_decoder
-                    .encode_row_key(table_id, self.table_first_handle.unwrap());
-                let inner_key = InnerKey::from_inner_buf(&table_first_key);
-                it.seek(inner_key);
-                continue;
+            } else {
+                self.row_decoder.decode_row(
+                    &mut self.current_builder,
+                    handle,
+                    value.version,
+                    val,
+                    false,
+                );
             }
             it.next();
         }
@@ -269,6 +293,8 @@ impl ColumnarTableBuilder {
             for (i, column) in self.current_builder.columns.iter_mut().enumerate() {
                 if column.column_type == COLUMN_TYPE_BYTES {
                     column.append_bytes(iter.get_bytes(i));
+                } else if column.column_type == COLUMN_TYPE_BIT {
+                    column.append_deleted(iter.is_deleted());
                 } else {
                     column.append_int(iter.get_int(i));
                 }
@@ -293,7 +319,7 @@ impl ColumnarTableBuilder {
         self.current_builder = TableDataBuilder::new(schema);
     }
 
-    fn refresh_schema(&mut self, table_id: i64) {
+    fn refresh_schema(&mut self, table_id: i64) -> Result<(), String> {
         info!(
             "refresh outdated schema";
             "keyspace" => self.keyspace_id,
@@ -302,16 +328,18 @@ impl ColumnarTableBuilder {
         self.schema_loader
             .as_ref()
             .unwrap()
-            .sync_schema(self.keyspace_id)
-            .unwrap();
+            .sync_schema(self.keyspace_id)?;
         let schema = self
             .schema_loader
             .as_ref()
             .unwrap()
             .get_schema(self.keyspace_id, table_id)
-            .unwrap();
+            .ok_or_else(|| format!("schema not found for table {}", table_id))?;
         self.current_builder.finish();
+        self.builders
+            .push(std::mem::take(&mut self.current_builder));
         self.current_builder = TableDataBuilder::new(schema);
+        Ok(())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -471,9 +499,9 @@ impl ColumnDataBuilder {
         self.pack.append_null();
     }
 
-    pub fn append_deleted(&mut self) {
+    pub fn append_deleted(&mut self, v: bool) {
         self.maybe_switch_pack();
-        self.pack.append_deleted();
+        self.pack.append_deleted(v);
     }
 
     pub fn append_default(&mut self, default_value: &Datum) {

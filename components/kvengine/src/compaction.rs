@@ -2874,14 +2874,16 @@ fn compact_for_columnar(
             columnar_builder.current_builder.columns[0].append_int(handle);
             columnar_builder.current_builder.columns[1].append_int(version);
             if iter.is_deleted() {
-                columnar_builder.current_builder.columns[2].append_deleted();
+                columnar_builder.current_builder.columns[2].append_deleted(true);
+            } else {
+                columnar_builder.current_builder.columns[2].append_deleted(false);
             }
             for (offset, (col_id, col_type, ci)) in schema.columns.iter().enumerate() {
                 if offset <= 2 {
                     continue;
                 }
                 assert!(ci.is_some());
-                let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+                let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
 
                 // If the row is deleted, we full fill with default column value.
                 if iter.is_deleted() {
@@ -2995,7 +2997,8 @@ fn transform_for_columnar(
             iter.next();
             continue;
         }
-        // The columnar should be removed after no tiflash replica in schema.
+        // The columnar of the table should be removed after no tiflash replica in
+        // schema.
         if columnar_builder.schemas.get(&table_id).is_none() {
             iter.next();
             continue;
@@ -3035,7 +3038,7 @@ fn transform_for_columnar(
             handle,
             value.version,
             value.get_value(),
-            true,
+            false,
         );
         if !schema_ok {
             return Err(CompactionNotRetryable(format!(

@@ -36,6 +36,7 @@ pub const COLUMN_TYPE_BIT: ColumnType = 4; // Deleted mark column.
 pub const EXTRA_HANDLE_COL_ID: i32 = -1;
 pub const VERSION_COL_ID: i32 = -1024;
 pub const TAG_COL_ID: i32 = -1025;
+pub const COL_ID_OFFSET: usize = 3;
 
 const COLUMNAR_EMPTY_VEC: &[u8] = &[];
 
@@ -106,7 +107,7 @@ impl ColumnarFile {
                     .iter()
                     .filter(|(_, _, ci)| ci.is_some())
                     .map(|(col_id, _, ci)| {
-                        let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+                        let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
                         (*col_id, default_value)
                     })
                     .collect::<HashMap<i32, Datum>>();
@@ -163,7 +164,7 @@ impl ColumnarFile {
                 .iter()
                 .filter(|(_, _, ci)| ci.is_some())
                 .map(|(col_id, _, ci)| {
-                    let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+                    let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
                     (*col_id, default_value)
                 })
                 .collect::<HashMap<i32, Datum>>();
@@ -252,7 +253,7 @@ impl ColumnarFileCore {
                 tbl_idx
                     .schema
                     .columns
-                    .push((col_idx.col_id, col_idx.col_type, None));
+                    .push((col_idx.col_id, col_idx.col_type, None)); // TODO: persist default value.
                 tbl_idx.column_indexes.insert(col_idx.col_id, col_idx);
             }
             tables.push(tbl_idx);
@@ -342,8 +343,15 @@ impl ColumnarReader for ColumnarFileReader {
             .pack_int_handles
             .binary_search(&handle)
             .unwrap_or_else(|e| e.saturating_sub(1));
+        if pack_idx >= self.num_packs {
+            panic!(
+                "seek handle {}, pack_int_handles {:?} invalid pack_idx {}, num_packs {}",
+                handle, table_idx.pack_int_handles, pack_idx, self.num_packs
+            );
+        }
         if !self.pack_valid || self.pack_idx != pack_idx {
             self.pack_idx = pack_idx;
+            info!("seek handle {}, pack_idx {}", handle, pack_idx);
             self.load_pack();
         }
         let handle_column = &self.pack.columns[0];
@@ -362,6 +370,10 @@ impl ColumnarReader for ColumnarFileReader {
     }
 
     fn get_bytes(&self, col_off: usize) -> &[u8] {
+        if col_off < COL_ID_OFFSET {
+            let column = &self.pack.columns[col_off];
+            return column.get_bytes(self.row_idx);
+        }
         let col_id = self.column_id(col_off);
         let default_value = self.read_cols_default.get(&col_id).unwrap();
 
@@ -387,11 +399,14 @@ impl ColumnarReader for ColumnarFileReader {
     }
 
     fn get_int(&self, col_off: usize) -> i64 {
-        let column = &self.pack.columns[col_off];
+        if col_off < COL_ID_OFFSET {
+            let column = &self.pack.columns[col_off];
+            return column.get_int(self.row_idx);
+        }
         let col_id = self.column_id(col_off);
         let ci = &self.read_cols[col_off].2;
         assert!(ci.is_some());
-        let default_value = ci.as_ref().unwrap().get_default_value(true).unwrap();
+        let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
 
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
@@ -401,6 +416,7 @@ impl ColumnarReader for ColumnarFileReader {
                 return 0;
             }
         }
+        let column = &self.pack.columns[col_off];
         let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
         let col_start_offset = column_idx.col_start_offset as usize;
         if self.row_idx < col_start_offset {
@@ -410,7 +426,10 @@ impl ColumnarReader for ColumnarFileReader {
     }
 
     fn is_null(&self, col_off: usize) -> bool {
-        let column = &self.pack.columns[col_off];
+        if col_off < COL_ID_OFFSET {
+            let column = &self.pack.columns[col_off];
+            return column.is_null(self.row_idx);
+        }
         let col_id = self.column_id(col_off);
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
@@ -418,6 +437,7 @@ impl ColumnarReader for ColumnarFileReader {
         {
             return true;
         }
+        let column = &self.pack.columns[col_off];
         let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
         let col_start_offset = column_idx.col_start_offset as usize;
         if self.row_idx < col_start_offset {
@@ -448,6 +468,7 @@ impl ColumnarReader for ColumnarFileReader {
 impl ColumnarFileReader {
     fn load_pack(&mut self) {
         let table_idx = &self.columnar_file.tables[self.tbl_idx_off];
+        info!("load_pack, column_indexes {:?}", table_idx.column_indexes);
         for (col_off, (column_id, ..)) in self.read_cols.iter().enumerate() {
             // Skip load column if it's not in the table.
             if !table_idx.column_indexes.contains_key(column_id) {
@@ -459,6 +480,7 @@ impl ColumnarFileReader {
             } else {
                 column_idx.end_offsets[self.pack_idx - 1]
             };
+            info!("load_pack, column_idx {:?}", column_idx);
             let pack_length = column_idx.end_offsets[self.pack_idx] - pack_begin_offset;
             self.compressed_buf.resize(pack_length as usize, 0);
             self.columnar_file
@@ -545,6 +567,13 @@ impl ColumnPack {
                 self.null_bitmap
                     .buf
                     .extend_from_slice(&self.data[bitmap_begin..bitmap_end]);
+            } else if pack_type == PACK_TYPE_DELETED_BITMAP {
+                let bitmap_begin = data_len + 1;
+                let bitmap_end = bitmap_begin + (self.count + 7) / 8;
+                self.deleted_bitmap.buf.truncate(0);
+                self.deleted_bitmap
+                    .buf
+                    .extend_from_slice(&self.data[bitmap_begin..bitmap_end]);
             }
         }
         self.data.truncate(data_len);
@@ -555,7 +584,11 @@ impl ColumnPack {
     }
 
     pub fn data_len(&self) -> usize {
-        self.data.len() + self.offsets.len() + self.null_bitmap.buf.len() + 4
+        self.data.len()
+            + self.offsets.len()
+            + self.null_bitmap.buf.len()
+            + self.deleted_bitmap.buf.len()
+            + 4
     }
 
     pub fn append_bytes(&mut self, val: &[u8]) {
@@ -576,8 +609,10 @@ impl ColumnPack {
         self.count += 1;
     }
 
-    pub fn append_deleted(&mut self) {
-        self.deleted_bitmap.append_on(self.count);
+    pub fn append_deleted(&mut self, v: bool) {
+        if v {
+            self.deleted_bitmap.append_on(self.count);
+        }
         self.count += 1;
     }
 
@@ -864,6 +899,12 @@ impl RowBuf {
 
     pub fn append_int(&mut self, val: i64) {
         self.data.extend_from_slice(&val.to_le_bytes());
+        self.offsets.push(self.data.len());
+        self.nulls.push(false);
+    }
+
+    pub fn append_deleted(&mut self, v: bool) {
+        self.data.push(if v { 1 } else { 0 });
         self.offsets.push(self.data.len());
         self.nulls.push(false);
     }

@@ -22,7 +22,7 @@ use crate::{
     table::{
         blobtable::blobtable::{BlobPrefetcher, BlobTable},
         columnar::{
-            columnar::{ColumnarFile, MemReader, Schema, UnionIterator},
+            columnar::{ColumnarFile, MemReader, Schema, UnionIterator, COL_ID_OFFSET},
             row_decoder::RowDecoder,
         },
         memtable::{CfTable, Hint, WriteBatch},
@@ -1083,7 +1083,7 @@ impl SnapAccessCore {
         schema: &Schema,
     ) -> bool {
         for (idx, column) in schema.columns.iter().enumerate() {
-            if idx <= 2 {
+            if idx < COL_ID_OFFSET {
                 continue;
             }
             if !self
