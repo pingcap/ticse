@@ -1828,7 +1828,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         }
                         Err(err) => {
                             SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
-                            info!("get snapshot failed"; "cid" => cid, "err" => ?err);
+                            info!("get snapshot failed"; "cid" => cid, "cmd" => ?cmd, "err" => ?err);
                             callback.execute(ProcessResult::Failed {
                                 err: StorageError::from(err),
                             });
