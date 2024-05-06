@@ -196,6 +196,9 @@ impl TxnFileCommand {
             txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
             txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
             txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+        } else {
+            txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
+            txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
         }
     }
 
