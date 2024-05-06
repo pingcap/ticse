@@ -1250,10 +1250,14 @@ fn test_txn_file() {
     build_txn_chunk(&engine, 250, 350, conflict_chunk_id);
     engine.txn_chunk_mgr.prepare(conflict_chunk_id).unwrap();
     let conflict_chunk = engine.txn_chunk_mgr.get(conflict_chunk_id).unwrap();
+    let lower_bound = InnerKey::from_inner_buf(b"");
+    let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
     let conflict_ctx = TxnCtx::new(
         vec![].into(),
         make_lock_prefix(conflict_start_ts).into(),
         conflict_start_ts,
+        lower_bound,
+        upper_bound,
     );
     let conflict_txn_file = TxnFile::new(
         TxnFileId::new(1, 1, conflict_start_ts),
@@ -1387,6 +1391,8 @@ fn make_txn_file_refs(
     if !user_meta.is_empty() {
         txn_file_ref.set_user_meta(user_meta);
     }
+    txn_file_ref.set_inner_lower_bound(vec![]);
+    txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
     let mut txn_file_refs = TxnFileRefs::new();
     txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
     txn_file_refs.write_to_bytes().unwrap()

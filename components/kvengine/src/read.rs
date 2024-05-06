@@ -641,6 +641,14 @@ impl SnapAccessCore {
         self.data.outer_end.chunk()
     }
 
+    pub fn get_inner_start(&self) -> InnerKey<'_> {
+        self.data.inner_start()
+    }
+
+    pub fn get_inner_end(&self) -> InnerKey<'_> {
+        self.data.inner_end()
+    }
+
     pub fn clone_end_key(&self) -> Bytes {
         self.data.outer_end.clone()
     }
