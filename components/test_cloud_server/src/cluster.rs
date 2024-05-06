@@ -827,9 +827,10 @@ pub fn put_mut(key: &str, val: &str) -> Mutation {
     mutation
 }
 
-pub fn must_wait<F>(mut f: F, seconds: usize, fail_msg: &str)
+pub fn must_wait<F, FnMsg>(mut f: F, seconds: usize, fail_msg: FnMsg)
 where
     F: FnMut() -> bool,
+    FnMsg: FnOnce() -> String,
 {
     let begin = Instant::now_coarse();
     let timeout = Duration::from_secs(seconds as u64);
@@ -839,7 +840,7 @@ where
         }
         sleep(Duration::from_millis(100))
     }
-    panic!("{}", fail_msg);
+    panic!("{}", fail_msg());
 }
 
 #[must_use]
@@ -1075,7 +1076,18 @@ impl RegionShardStats {
                 || stats.l0_table_count != first_stats.l0_table_count
                 || stats.ver != first_stats.ver
             {
-                return Err("inconsistent stats".into());
+                let err_msg = format!(
+                    "inconsistent stats, first: {}:{}:{}: {:?}, current: {}:{}:{}: {:?}",
+                    first_id,
+                    first_stats.id,
+                    first_stats.ver,
+                    first_stats,
+                    store_id,
+                    stats.id,
+                    stats.ver,
+                    stats
+                );
+                return Err(err_msg);
             }
         }
         Ok(())

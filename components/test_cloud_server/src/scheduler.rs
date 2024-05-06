@@ -117,14 +117,15 @@ impl Scheduler {
                 )
             },
             20,
-            format!(
-                "failed to add learner, region id {}, store id {}, peer id {}, region {:?}",
-                region_id,
-                store_id,
-                peer_id,
-                block_on(self.pd.get_region_by_id(region_id)).unwrap()
-            )
-            .as_str(),
+            || {
+                format!(
+                    "failed to add learner, region id {}, store id {}, peer id {}, region {:?}",
+                    region_id,
+                    store_id,
+                    peer_id,
+                    block_on(self.pd.get_region_by_id(region_id)).unwrap()
+                )
+            },
         );
         if peer_destroyed {
             return;
@@ -136,6 +137,7 @@ impl Scheduler {
         must_wait(
             || {
                 self.pd.add_peer(region_id, peer.clone());
+                info!("move_peer: add_peer: {}, peer {:?}", region_id, peer);
                 try_wait(
                     || {
                         let region = block_on(self.pd.get_region_by_id(region_id)).unwrap();
@@ -157,14 +159,15 @@ impl Scheduler {
                 )
             },
             10,
-            format!(
-                "failed to promote learner, region id {}, store id {}, peer id {}, region {:?}",
-                region_id,
-                store_id,
-                peer_id,
-                block_on(self.pd.get_region_by_id(region_id)).unwrap()
-            )
-            .as_str(),
+            || {
+                format!(
+                    "failed to promote learner, region id {}, store id {}, peer id {}, region {:?}",
+                    region_id,
+                    store_id,
+                    peer_id,
+                    block_on(self.pd.get_region_by_id(region_id)).unwrap()
+                )
+            },
         );
         if peer_destroyed {
             return;
@@ -188,7 +191,7 @@ impl Scheduler {
                     .unwrap_or(false)
             },
             10,
-            format!("failed to get target peer, region id {}", region_id).as_str(),
+            || format!("failed to get target peer, region id {}", region_id),
         );
 
         must_wait(
@@ -227,11 +230,12 @@ impl Scheduler {
                 )
             },
             15,
-            format!(
-                "failed to remove peer id {} region id {} leader id {}",
-                to_remove.id, region_id, old_leader.id
-            )
-            .as_str(),
+            || {
+                format!(
+                    "failed to remove peer id {} region id {} leader id {}",
+                    to_remove.id, region_id, old_leader.id
+                )
+            },
         );
     }
 
