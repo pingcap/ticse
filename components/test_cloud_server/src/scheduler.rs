@@ -116,7 +116,7 @@ impl Scheduler {
                     1,
                 )
             },
-            20,
+            30,
             || {
                 format!(
                     "failed to add learner, region id {}, store id {}, peer id {}, region {:?}",
@@ -136,11 +136,12 @@ impl Scheduler {
         peer.role = PeerRole::Voter;
         must_wait(
             || {
+                // let start = Instant::now();
                 self.pd.add_peer(region_id, peer.clone());
-                info!("move_peer: add_peer: {}, peer {:?}", region_id, peer);
-                try_wait(
+                let ok = try_wait(
                     || {
                         let region = block_on(self.pd.get_region_by_id(region_id)).unwrap();
+                        // info!("move_peer: {} region {:?}", region_id, region);
                         if region.is_none() {
                             warn!(
                                 "move_peer: region {} not exists, should be merged",
@@ -156,9 +157,12 @@ impl Scheduler {
                             .any(|peer| peer.id == peer_id && peer.role == PeerRole::Voter)
                     },
                     1,
-                )
+                );
+                // info!("move_peer: add_peer: {}, peer {:?}, takes {:?}, ok {}", region_id,
+                // peer, start.saturating_elapsed(), ok);
+                ok
             },
-            10,
+            30,
             || {
                 format!(
                     "failed to promote learner, region id {}, store id {}, peer id {}, region {:?}",
@@ -190,7 +194,7 @@ impl Scheduler {
                     })
                     .unwrap_or(false)
             },
-            10,
+            20,
             || format!("failed to get target peer, region id {}", region_id),
         );
 
@@ -229,7 +233,7 @@ impl Scheduler {
                     3,
                 )
             },
-            15,
+            30,
             || {
                 format!(
                     "failed to remove peer id {} region id {} leader id {}",

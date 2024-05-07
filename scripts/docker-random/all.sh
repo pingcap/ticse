@@ -71,6 +71,7 @@ export MEMORY
 declare -a RUN_ARGS
 RUN_ARGS=(
     "--path-with-suffix"
+    "--keep-tmp-on-error"
     "--log-path" "$WORKDIR/all-logs"
     "--tmp-path" "$WORKDIR/all-tmp"
 )
