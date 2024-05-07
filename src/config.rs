@@ -5900,7 +5900,7 @@ mod tests {
             [kvengine]
             per-keyspace-configs = [
                 {keyspace = 1, split-size-factor = 1.5},
-                {keyspace = 2, enable_blob = true},
+                {keyspace = 2, enable-blob = true},
             ]
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();

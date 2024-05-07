@@ -23,7 +23,7 @@ pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
 pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 
-#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct PerKeyspaceConfig {
@@ -35,6 +35,16 @@ pub struct PerKeyspaceConfig {
 
     /// enable blob table for the keyspace.
     pub enable_blob: bool,
+}
+
+impl Default for PerKeyspaceConfig {
+    fn default() -> Self {
+        Self {
+            keyspace: 0,
+            split_size_factor: 1.0,
+            enable_blob: false,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
