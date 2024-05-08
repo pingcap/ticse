@@ -352,16 +352,11 @@ impl SsTableCore {
     ) -> Result<Bytes> {
         match &self.cache {
             Some(cache) => {
-                crate::metrics::ENGINE_CACHE_GET
-                    .with_label_values(&["sst"])
-                    .inc_by(1);
                 let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
                 if fill_cache {
                     return cache
                         .try_get_with(cache_key, || {
-                            crate::metrics::ENGINE_CACHE_MISS
-                                .with_label_values(&["sst"])
-                                .inc_by(1);
+                            crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
                             self.read_block_from_file(addr, length, buf, decryption_buf)
                         })
                         .map_err(|err| err.as_ref().clone());
@@ -369,9 +364,7 @@ impl SsTableCore {
                 if let Some(block) = cache.get(&cache_key) {
                     return Ok(block);
                 }
-                crate::metrics::ENGINE_CACHE_MISS
-                    .with_label_values(&["sst"])
-                    .inc_by(1);
+                crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
                 self.read_block_from_file(addr, length, buf, decryption_buf)
             }
             None => self.read_block_from_file(addr, length, buf, decryption_buf),

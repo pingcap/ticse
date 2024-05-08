@@ -83,7 +83,8 @@ where
             threshold: slow_threshold,
             inner: drain,
         };
-        let filtered = GlobalLevelFilter::new(drain.filter(filter).fuse());
+        // let filtered = GlobalLevelFilter::new(drain.filter(filter).fuse());
+        let filtered = slog_envlogger::new(drain.filter(filter).fuse());
 
         (slog::Logger::root(filtered, slog_o!()), Some(guard))
     } else {
@@ -92,7 +93,8 @@ where
             threshold: slow_threshold,
             inner: drain,
         };
-        let filtered = GlobalLevelFilter::new(drain.filter(filter).fuse());
+        // let filtered = GlobalLevelFilter::new(drain.filter(filter).fuse());
+        let filtered = slog_envlogger::new(drain.filter(filter).fuse());
         (slog::Logger::root(filtered, slog_o!()), None)
     };
 

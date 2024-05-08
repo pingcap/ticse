@@ -168,6 +168,7 @@ fn init_log_for_test_with_opt(use_async: bool) -> Option<AsyncLoggerGuard> {
                 "raftdb_log_header",
             ],
         };
+        // let drainer = slog_envlogger::new(drainer);
 
         // Default disabled log targets for test.
         let disabled_targets = vec!["tokio_core".to_owned(), "tokio_reactor".to_owned()];

@@ -509,15 +509,10 @@ impl TxnChunkInner {
         let length = next_block_off - block_off;
         match &self.cache {
             Some(cache) => {
-                crate::metrics::ENGINE_CACHE_GET
-                    .with_label_values(&["txn"])
-                    .inc_by(1);
                 let cache_key = BlockCacheKey::new(self.file.id(), block_off as u32);
                 cache
                     .try_get_with(cache_key, || {
-                        crate::metrics::ENGINE_CACHE_MISS
-                            .with_label_values(&["txn"])
-                            .inc_by(1);
+                        crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
                         self.read_block_from_file(block_off as u64, length)
                     })
                     .map_err(|err| err.as_ref().clone())
