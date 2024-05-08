@@ -12,7 +12,7 @@ where
     <D as slog::Drain>::Err: std::fmt::Display,
 {
     // use async drainer and init std log.
-    logger::init_log(drainer, log_level, true, true, vec![], 100).unwrap_or_else(|e| {
+    logger::init_log(drainer, log_level, true, true, vec![], 100, false).unwrap_or_else(|e| {
         println!("failed to initialize log: {}", e);
     });
 }

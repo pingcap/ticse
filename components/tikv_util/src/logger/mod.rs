@@ -33,6 +33,44 @@ const TIMESTAMP_FORMAT: &str = "%Y/%m/%d %H:%M:%S%.3f %:z";
 
 static LOG_LEVEL: AtomicUsize = AtomicUsize::new(usize::max_value());
 
+enum LevelFilter<D: Drain> {
+    GlobalLevel(GlobalLevelFilter<D>),
+    EnvLevel(slog_envlogger::EnvLogger<D>),
+}
+
+impl<D: Drain> LevelFilter<D> {
+    fn new(drain: D, use_envlogger: bool) -> Self {
+        if use_envlogger {
+            LevelFilter::EnvLevel(slog_envlogger::new(drain))
+        } else {
+            LevelFilter::GlobalLevel(GlobalLevelFilter::new(drain))
+        }
+    }
+}
+
+impl<D: Drain> Drain for LevelFilter<D>
+where
+    D: Drain<Ok = ()>,
+    D::Ok: Default,
+{
+    type Ok = ();
+    type Err = D::Err;
+    #[inline]
+    fn log(&self, record: &Record<'_>, values: &OwnedKVList) -> Result<Self::Ok, Self::Err> {
+        match self {
+            LevelFilter::GlobalLevel(d) => d.log(record, values),
+            LevelFilter::EnvLevel(d) => d.log(record, values),
+        }
+    }
+    #[inline]
+    fn is_enabled(&self, level: Level) -> bool {
+        match self {
+            LevelFilter::GlobalLevel(d) => d.is_enabled(level),
+            LevelFilter::EnvLevel(d) => d.is_enabled(level),
+        }
+    }
+}
+
 pub fn init_log<D>(
     drain: D,
     level: Level,
@@ -40,6 +78,7 @@ pub fn init_log<D>(
     init_stdlog: bool,
     mut disabled_targets: Vec<String>,
     slow_threshold: u64,
+    use_envlogger: bool,
 ) -> Result<(), SetLoggerError>
 where
     D: Drain + Send + 'static,
@@ -83,9 +122,7 @@ where
             threshold: slow_threshold,
             inner: drain,
         };
-        // let filtered = GlobalLevelFilter::new(drain.filter(filter).fuse());
-        let filtered = slog_envlogger::new(drain.filter(filter).fuse());
-
+        let filtered = LevelFilter::new(drain.filter(filter).fuse(), use_envlogger);
         (slog::Logger::root(filtered, slog_o!()), Some(guard))
     } else {
         let drain = LogAndFuse(Mutex::new(drain));
@@ -93,8 +130,7 @@ where
             threshold: slow_threshold,
             inner: drain,
         };
-        // let filtered = GlobalLevelFilter::new(drain.filter(filter).fuse());
-        let filtered = slog_envlogger::new(drain.filter(filter).fuse());
+        let filtered = LevelFilter::new(drain.filter(filter).fuse(), use_envlogger);
         (slog::Logger::root(filtered, slog_o!()), None)
     };
 

@@ -26,4 +26,3 @@ slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global
 tempfile = "3.0"
 tikv_util = { workspace = true }
 time = "0.1"
-slog-envlogger = "2.2.0"

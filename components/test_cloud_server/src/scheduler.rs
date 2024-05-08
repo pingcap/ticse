@@ -138,7 +138,7 @@ impl Scheduler {
             || {
                 // let start = Instant::now();
                 self.pd.add_peer(region_id, peer.clone());
-                let ok = try_wait(
+                try_wait(
                     || {
                         let region = block_on(self.pd.get_region_by_id(region_id)).unwrap();
                         // info!("move_peer: {} region {:?}", region_id, region);
@@ -157,10 +157,7 @@ impl Scheduler {
                             .any(|peer| peer.id == peer_id && peer.role == PeerRole::Voter)
                     },
                     1,
-                );
-                // info!("move_peer: add_peer: {}, peer {:?}, takes {:?}, ok {}", region_id,
-                // peer, start.saturating_elapsed(), ok);
-                ok
+                )
             },
             30,
             || {
