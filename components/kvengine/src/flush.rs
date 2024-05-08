@@ -145,7 +145,7 @@ impl Engine {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
-                if is_property_need_flush(&key) {
+                if !is_property_no_flush(&key) {
                     if key == TXN_FILE_REF {
                         val = clear_finished_txn_files(&tag, val, flush_version);
                     }
@@ -210,7 +210,7 @@ impl Engine {
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
-                if is_property_need_flush(&key) {
+                if !is_property_no_initial_flush(&key) {
                     if key == TXN_FILE_REF {
                         val = clear_finished_txn_files(&tag, val, flush_version);
                     }
