@@ -14,6 +14,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use kvenginepb::IngestFiles;
 use protobuf::Message;
+use tikv_util::codec::bytes::encode_bytes;
 
 use crate::{
     table::{
@@ -827,7 +828,7 @@ impl SnapAccessCore {
     }
 
     // Used for TiFlash proxy to get split keys for parallel transform region data.
-    pub fn get_boundary_keys(&self) -> Vec<Vec<u8>> {
+    pub fn get_boundary_enc_keys(&self) -> Vec<Vec<u8>> {
         // To improve the performance, we sort all sst end keys and pick the
         // keys except last one. Just take WRITE_CF into consideration.
         let mut biggest_keys = Vec::new();
@@ -839,7 +840,7 @@ impl SnapAccessCore {
                 if is_out_of_bound(&outer_key) {
                     continue;
                 }
-                biggest_keys.push(outer_key);
+                biggest_keys.push(encode_bytes(&outer_key));
             }
         }
         let scf = self.data.get_cf(WRITE_CF);
@@ -849,7 +850,7 @@ impl SnapAccessCore {
                 if is_out_of_bound(&outer_key) {
                     continue;
                 }
-                biggest_keys.push(outer_key);
+                biggest_keys.push(encode_bytes(&outer_key));
             }
         }
         // Sort and remove the last one.

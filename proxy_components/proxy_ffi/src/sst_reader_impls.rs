@@ -1,9 +1,10 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{cell::RefCell, convert::TryInto, sync::Arc};
+use std::{cell::RefCell, sync::Arc};
 
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
+use kvengine::WRITE_CF;
 use protobuf::Message;
 
 use super::{
@@ -129,12 +130,16 @@ pub unsafe extern "C" fn ffi_sst_reader_format_kind(
 }
 
 pub unsafe extern "C" fn ffi_sst_reader_seek(
-    mut _reader: SSTReaderPtr,
-    _type_: ColumnFamilyType,
+    mut reader: SSTReaderPtr,
+    type_: ColumnFamilyType,
     _seek_type: EngineIteratorSeekType,
-    _key: BaseBuffView,
+    key: BaseBuffView,
 ) {
-    // do nothing
+    // Only support WRITE_CF
+    if type_ != ColumnFamilyType::Write {
+        return;
+    }
+    reader.as_mut().ffi_seek(key.to_slice())
 }
 
 pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: ColumnFamilyType) -> u64 {
@@ -144,7 +149,7 @@ pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: Column
                 return 0;
             }
             // Only support WRITE_CF
-            reader.as_mut().ffi_approx_size(1)
+            reader.as_mut().ffi_approx_size(WRITE_CF)
         }
         SSTFormatKind::KIND_TABLET => unreachable!(),
     }

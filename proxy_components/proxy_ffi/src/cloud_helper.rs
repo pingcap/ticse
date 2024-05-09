@@ -183,7 +183,7 @@ impl CloudSstReader {
         let outer_end = snap_access.get_end_key();
 
         info!(
-            "new sst reader cf: {} start: {:?} end: {:?}",
+            "create new sst reader, cf: {} start: {:?} end: {:?}",
             cf, outer_start, outer_end
         );
         let mut reader = Self {
@@ -211,24 +211,28 @@ impl CloudSstReader {
     }
 
     pub fn ffi_get_split_keys(&self, count: u64) -> Vec<Vec<u8>> {
+        let key_count = count - 1;
         // The boundary keys are sorted in ascending order.
-        let all_boundary_keys = self.snap_access.get_boundary_keys();
+        // NOTE: the keys are in encoded format.
+        let all_boundary_keys = self.snap_access.get_boundary_enc_keys();
         // If there has not enough boundary keys, TiFlash will handle data transform
         // sequentially. So just return empty.
-        if all_boundary_keys.len() < count as usize {
+        if all_boundary_keys.len() < key_count as usize {
             return vec![];
         }
 
-        let step = all_boundary_keys.len() / count as usize;
-        let split_keys = all_boundary_keys
+        let step = all_boundary_keys.len() / key_count as usize;
+        let mut split_keys = all_boundary_keys
             .into_iter()
             .step_by(step as usize)
             .collect::<Vec<_>>();
+        split_keys.truncate(key_count as usize);
         split_keys
     }
 
     pub fn ffi_approx_size(&self, cf: usize) -> u64 {
-        self.snap_access.get_cf_total_size(cf)
+        let total = self.snap_access.get_cf_total_size(cf);
+        total
     }
 
     fn sync_write_cf_iter(&mut self) {
@@ -287,6 +291,19 @@ impl CloudSstReader {
 
     pub fn ffi_next(&mut self) {
         self.iter.next();
+        self.sync_iter();
+    }
+
+    // ffi_seek only used for TiFlash transform data in concurrency.
+    // NOTE: key is in encoded format.
+    pub fn ffi_seek(&mut self, key: &[u8]) {
+        if key.len() == 0 {
+            self.iter.rewind();
+            self.sync_iter();
+            return;
+        }
+        let raw_key = Key::from_encoded_slice(key).into_raw().unwrap();
+        self.iter.seek(&raw_key);
         self.sync_iter();
     }
 }
