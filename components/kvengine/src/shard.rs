@@ -98,10 +98,8 @@ pub struct Shard {
 
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
-// * `is_property_no_flush`
-// * `is_property_no_initial_flush`
+// * `is_property_need_flush`
 // * `is_property_change_set`
-pub const TERM_KEY: &str = "term";
 pub const INGEST_ID_KEY: &str = "_ingest_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
@@ -117,8 +115,7 @@ pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const TXN_FILE_LOCKS: &str = "_txn_file_locks";
 
-/// To indicate whether the property should NOT be flush in mem-table
-/// flush/initial-flush process.
+/// To indicate whether the property should be flush in mem-table flush process.
 ///
 /// Most properties are applied to `Shard.properties` first. Then flush to
 /// `ShardMeta` and persist.
@@ -128,16 +125,9 @@ pub const TXN_FILE_LOCKS: &str = "_txn_file_locks";
 /// `ShardMeta` on `apply_flush`, it will cause inconsistency, as properties in
 /// mem-table would be applied lately than in `ShardMeta`.
 #[inline]
-pub fn is_property_no_flush(key: &str) -> bool {
-    matches!(
-        key,
-        DEL_PREFIXES_KEY | TRUNCATE_TS_KEY | TXN_FILE_LOCKS | ENCRYPTION_KEY
-    )
-}
-
-#[inline]
-pub fn is_property_no_initial_flush(key: &str) -> bool {
-    matches!(key, TERM_KEY) || is_property_no_flush(key)
+pub fn is_property_need_flush(key: &str) -> bool {
+    let no_flush = matches!(key, DEL_PREFIXES_KEY | TRUNCATE_TS_KEY | TXN_FILE_LOCKS);
+    !no_flush
 }
 
 impl Deref for Shard {
@@ -833,7 +823,7 @@ impl Shard {
             let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
             prop.clear_finished(version);
             self.set_property(TXN_FILE_REF, &prop.marshall());
-            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
+            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop);
         }
     }
 }
