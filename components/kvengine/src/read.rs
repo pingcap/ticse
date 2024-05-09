@@ -810,6 +810,54 @@ impl SnapAccessCore {
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
         self.encryption_key.clone()
     }
+
+    // Used for TiFlash proxy to get the total size of the shard.
+    pub fn get_cf_total_size(&self, cf: usize) -> u64 {
+        let mut total_size = 0;
+        for tbl in &self.data.mem_tbls {
+            total_size += tbl.get_cf(cf).size();
+        }
+        let shard_cf = self.data.get_cf(cf);
+        for lh in shard_cf.levels.iter() {
+            for tbl in lh.tables.iter() {
+                total_size += tbl.size();
+            }
+        }
+        total_size
+    }
+
+    // Used for TiFlash proxy to get split keys for parallel transform region data.
+    pub fn get_boundary_keys(&self) -> Vec<Vec<u8>> {
+        // To improve the performance, we sort all sst end keys and pick the
+        // keys except last one. Just take WRITE_CF into consideration.
+        let mut biggest_keys = Vec::new();
+        let key_prefix = self.data.prefix();
+        let is_out_of_bound = |key: &[u8]| key < self.get_start_key() || key >= self.get_end_key();
+        for l0 in &self.data.l0_tbls {
+            if let Some(tbl) = l0.get_cf(WRITE_CF) {
+                let outer_key = [key_prefix, &tbl.biggest()].concat();
+                if is_out_of_bound(&outer_key) {
+                    continue;
+                }
+                biggest_keys.push(outer_key);
+            }
+        }
+        let scf = self.data.get_cf(WRITE_CF);
+        for lh in scf.levels.iter() {
+            for tbl in lh.tables.iter() {
+                let outer_key = [key_prefix, &tbl.biggest()].concat();
+                if is_out_of_bound(&outer_key) {
+                    continue;
+                }
+                biggest_keys.push(outer_key);
+            }
+        }
+        // Sort and remove the last one.
+        biggest_keys.sort_unstable();
+        biggest_keys.pop();
+
+        biggest_keys
+    }
 }
 
 pub struct Iterator {

@@ -168,6 +168,7 @@ impl CloudHelper {
 }
 
 pub struct CloudSstReader {
+    snap_access: SnapAccess,
     iter: kvengine::read::Iterator,
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
@@ -186,6 +187,7 @@ impl CloudSstReader {
             cf, outer_start, outer_end
         );
         let mut reader = Self {
+            snap_access: snap_access.clone(),
             iter,
             key_buf: vec![],
             val_buf: vec![],
@@ -206,6 +208,27 @@ impl CloudSstReader {
 
     pub fn ffi_val(&self) -> BaseBuffView {
         self.val_buf.as_slice().into()
+    }
+
+    pub fn ffi_get_split_keys(&self, count: u64) -> Vec<Vec<u8>> {
+        // The boundary keys are sorted in ascending order.
+        let all_boundary_keys = self.snap_access.get_boundary_keys();
+        // If there has not enough boundary keys, TiFlash will handle data transform
+        // sequentially. So just return empty.
+        if all_boundary_keys.len() < count as usize {
+            return vec![];
+        }
+
+        let step = all_boundary_keys.len() / count as usize;
+        let split_keys = all_boundary_keys
+            .into_iter()
+            .step_by(step as usize)
+            .collect::<Vec<_>>();
+        split_keys
+    }
+
+    pub fn ffi_approx_size(&self, cf: usize) -> u64 {
+        self.snap_access.get_cf_total_size(cf)
     }
 
     fn sync_write_cf_iter(&mut self) {

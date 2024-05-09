@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, convert::TryInto, sync::Arc};
 
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
@@ -13,7 +13,10 @@ use super::{
     },
     CloudSstReader,
 };
-use crate::interfaces_ffi::{EngineIteratorSeekType, SSTFormatKind};
+use crate::{
+    build_from_vec_string,
+    interfaces_ffi::{EngineIteratorSeekType, SSTFormatKind},
+};
 
 #[allow(clippy::clone_on_copy)]
 impl Clone for SSTReaderInterfaces {
@@ -136,7 +139,13 @@ pub unsafe extern "C" fn ffi_sst_reader_seek(
 
 pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: ColumnFamilyType) -> u64 {
     match reader.kind {
-        SSTFormatKind::KIND_SST => 0,
+        SSTFormatKind::KIND_SST => {
+            if type_ != ColumnFamilyType::Write {
+                return 0;
+            }
+            // Only support WRITE_CF
+            reader.as_mut().ffi_approx_size(1)
+        }
         SSTFormatKind::KIND_TABLET => unreachable!(),
     }
 }
@@ -144,10 +153,13 @@ pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: Column
 // It will generate `splits_count-1` keys to make `splits_count` parts.
 pub unsafe extern "C" fn ffi_get_split_keys(
     mut reader: SSTReaderPtr,
-    _splits_count: u64,
+    splits_count: u64,
 ) -> RustStrWithViewVec {
     match reader.kind {
-        SSTFormatKind::KIND_SST => RustStrWithViewVec::default(),
+        SSTFormatKind::KIND_SST => {
+            let split_keys = reader.as_mut().ffi_get_split_keys(splits_count);
+            build_from_vec_string(split_keys)
+        }
         SSTFormatKind::KIND_TABLET => unreachable!(),
     }
 }
