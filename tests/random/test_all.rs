@@ -32,7 +32,7 @@ use crate::{test_drop_table::*, test_load_data::*, test_native_br::*, TikvConfig
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
 const BIG_REGION_SIZE_KEYSPACE_COUNT: usize = 2;
-const BIG_REGION_SIZE_FACTOR: f64 = 10.0;
+const BIG_REGION_SIZE_FACTOR_OPTIONS: &[f64] = &[2.0, 3.0, 4.0];
 const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
 const RESTORE_CONCURRENCY: usize = 2;
@@ -288,10 +288,14 @@ fn prepare_cluster(
         .into_iter()
         .map(|keyspace| kvengine::config::PerKeyspaceConfig {
             keyspace,
-            split_size_factor: BIG_REGION_SIZE_FACTOR,
+            split_size_factor: *BIG_REGION_SIZE_FACTOR_OPTIONS
+                .iter()
+                .choose(&mut rng)
+                .unwrap(),
             ..Default::default()
         })
         .collect::<Vec<_>>();
+    info!("prepare_cluster"; "per_keyspace_configs" => ?per_keyspace_configs);
 
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
