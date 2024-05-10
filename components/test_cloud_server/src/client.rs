@@ -222,7 +222,6 @@ pub enum CommitAction {
 pub struct MutateOptions {
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
-    pub ref_store: Option<Arc<Mutex<RefStore>>>,
 }
 
 impl Default for MutateOptions {
@@ -230,7 +229,6 @@ impl Default for MutateOptions {
         Self {
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
-            ref_store: None,
         }
     }
 }
@@ -280,7 +278,7 @@ impl ClusterClient {
             commit_ts,
         )
         .expect("kv_commit");
-        self.del_kv_in_ref_store(mutations.to_vec(), None);
+        self.del_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
     }
 
@@ -333,18 +331,13 @@ impl ClusterClient {
             }
         }
 
-        self.del_kv_in_ref_store(mutations, options.ref_store);
+        self.del_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
         Ok(())
     }
 
-    fn del_kv_in_ref_store(
-        &mut self,
-        mutations: Vec<Mutation>,
-        ref_store: Option<Arc<Mutex<RefStore>>>,
-    ) {
-        let ref_store = ref_store.as_ref().unwrap_or(&self.ref_store);
-        let mut ref_store = ref_store.lock().unwrap();
+    fn del_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
+        let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
             ref_store.del_kv(m.take_key());
         }
@@ -363,7 +356,7 @@ impl ClusterClient {
             put_time,
             &RequestOptions::default(),
         )?;
-        self.put_kv_in_ref_store(mutations.to_vec(), None);
+        self.put_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
         Ok(commit_ts)
     }
@@ -430,18 +423,13 @@ impl ClusterClient {
             put_time,
             &RequestOptions::default(),
         )?;
-        self.put_kv_in_ref_store(mutations, options.ref_store);
+        self.put_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
         Ok(())
     }
 
-    pub fn put_kv_in_ref_store(
-        &mut self,
-        mutations: Vec<Mutation>,
-        ref_store: Option<Arc<Mutex<RefStore>>>,
-    ) {
-        let ref_store = ref_store.as_ref().unwrap_or(&self.ref_store);
-        let mut ref_store = ref_store.lock().unwrap();
+    pub fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
+        let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
             ref_store.put_kv(m.take_key(), m.take_value());
         }
@@ -1770,6 +1758,10 @@ impl ClusterClient {
 
     pub fn ref_store(&self) -> Arc<Mutex<RefStore>> {
         self.ref_store.clone()
+    }
+
+    pub fn replace_ref_store(&mut self, ref_store: Arc<Mutex<RefStore>>) -> Arc<Mutex<RefStore>> {
+        std::mem::replace(&mut self.ref_store, ref_store)
     }
 
     pub fn ref_store_contains_key(&self, key: &[u8]) -> bool {

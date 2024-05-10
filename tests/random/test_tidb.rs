@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -72,7 +71,7 @@ const TXN_FILE_MIN_SIZE: u64 = 64;
 
 #[test]
 fn test_random_with_tidb() {
-    let _logger_guard = test_util::init_log_for_test_async();
+    let _logger_guard = test_util::init_log_for_test_with_opt(false, false);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -103,14 +102,11 @@ fn test_random_with_tidb() {
         INITIAL_KEYSPACE_COUNT as u16,
         TIDB_HEALTHY_TIMEOUT,
         TIDB_LOG_LEVEL,
-        HashMap::from([(
-            1,
-            StartTidbOptions {
-                tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),
-                txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
-                txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE),
-            },
-        )]),
+        StartTidbOptions {
+            tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),
+            txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
+            txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE),
+        },
     ));
     runtime.block_on(prepare_tpcc(
         tc.clone(),
@@ -452,7 +448,7 @@ async fn prepare_tpcc(
                 let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
                 let params = tc.tidb.conn_params(tidb_idx);
 
-                let mut tpc = Tpc::new(tag, tpc_bin.clone());
+                let mut tpc = Tpc::new(tag.clone(), tpc_bin.clone());
                 tpc.tpcc()
                     .host(&params.host)
                     .port(params.port)
@@ -463,12 +459,23 @@ async fn prepare_tpcc(
                     .max_procs(TPCC_MAX_PROCS);
 
                 let conn_string = params.conn_string("test");
-                let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", db);
                 let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
-                sqlx::query(&sql).execute(&pool).await.unwrap();
 
-                let sql = "SET GLOBAL tidb_txn_mode = 'optimistic'";
-                sqlx::query(sql).execute(&pool).await.unwrap();
+                let use_txn_file = || -> bool {
+                    let mut rng = rand::thread_rng();
+                    rng.gen_ratio(3, 4)
+                }();
+                info!("{} prepare_tpcc", tag; "use_txn_file" => use_txn_file);
+
+                let mut sqls = vec![format!("CREATE DATABASE IF NOT EXISTS `{}`", db)];
+                if use_txn_file {
+                    sqls.push("SET GLOBAL tidb_txn_mode = 'optimistic'".to_string());
+                    sqls.push("SET GLOBAL tidb_enable_txn_file = 'ON'".to_string());
+                }
+                for sql in sqls {
+                    info!("{} executing sql", tag; "sql" => &sql);
+                    sqlx::query(&sql).execute(&pool).await.unwrap();
+                }
 
                 tpc.prepare(TPCC_THREADS).await.unwrap();
                 tpc.check().await.unwrap();

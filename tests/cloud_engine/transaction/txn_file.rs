@@ -269,7 +269,6 @@ fn test_txn_file_basic_impl(
                 MutateOptions {
                     commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
                     write_method,
-                    ..Default::default()
                 },
             )
             .unwrap();
@@ -286,7 +285,6 @@ fn test_txn_file_basic_impl(
                 MutateOptions {
                     commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
                     write_method,
-                    ..Default::default()
                 },
             )
             .unwrap();
@@ -308,7 +306,6 @@ fn test_txn_file_basic_impl(
                 MutateOptions {
                     commit_action: CommitAction::NoCommit,
                     write_method,
-                    ..Default::default()
                 },
             )
             .unwrap();
@@ -378,7 +375,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -390,7 +386,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -415,7 +410,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -478,7 +472,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::NoCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -500,7 +493,6 @@ fn test_txn_file_split_merge() {
             MutateOptions {
                 commit_action: CommitAction::SyncCommit,
                 write_method: TxnWriteMethod::FileBased,
-                ..Default::default()
             },
         )
         .unwrap();
@@ -643,7 +635,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 
         let commit_ts1 = client.get_ts();
         client.kv_commit(txn_muts1, start_ts1, commit_ts1).unwrap();
-        client.put_kv_in_ref_store(muts1, None);
+        client.put_kv_in_ref_store(muts1);
         client.verify_data_with_ref_store();
     }
 
@@ -680,7 +672,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         expect_err_msg(&err, "WriteConflict");
 
         let _new_commit_ts0 = rt.block_on(txn0).unwrap();
-        client.put_kv_in_ref_store(muts0, None);
+        client.put_kv_in_ref_store(muts0);
         client.verify_data_with_ref_store();
 
         // Duplicated commit.
@@ -752,7 +744,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         let err = client.kv_rollback(txn_muts, start_ts).unwrap_err();
         expect_err_msg(&err, "Committed");
 
-        client.put_kv_in_ref_store(muts, None);
+        client.put_kv_in_ref_store(muts);
         client.verify_data_with_ref_store();
     }
 
@@ -834,7 +826,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
             )
             .unwrap();
 
-        client.put_kv_in_ref_store(muts, None);
+        client.put_kv_in_ref_store(muts);
         client.verify_data_with_ref_store();
     }
 
@@ -885,7 +877,6 @@ fn test_txn_file_move_down() {
                 MutateOptions {
                     commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::ZERO),
                     write_method: TxnWriteMethod::FileBased,
-                    ..Default::default()
                 },
             )
             .unwrap();

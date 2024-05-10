@@ -60,6 +60,7 @@ pub(crate) fn spawn_txn_file_write(
                 let ref_store = keyspace_manager
                     .ref_stores()
                     .get_keyspace_ref_store(keyspace_id);
+                client.replace_ref_store(ref_store);
                 if put_kv {
                     client
                         .try_put_kv(
@@ -71,7 +72,6 @@ pub(crate) fn spawn_txn_file_write(
                                     Duration::ZERO,
                                 ),
                                 write_method: TxnWriteMethod::FileBased,
-                                ref_store: Some(ref_store),
                             },
                         )
                         .unwrap();
@@ -85,7 +85,6 @@ pub(crate) fn spawn_txn_file_write(
                                     Duration::ZERO,
                                 ),
                                 write_method: TxnWriteMethod::FileBased,
-                                ref_store: Some(ref_store),
                             },
                         )
                         .unwrap();

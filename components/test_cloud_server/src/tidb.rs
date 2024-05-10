@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     fs, ops,
     path::{Path, PathBuf},
     process::{
@@ -541,7 +540,7 @@ impl TidbCluster {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct StartTidbOptions {
     pub tikv_worker_addr: String,
     pub txn_chunk_max_size: u64,
@@ -567,17 +566,13 @@ impl TidbClusterCore {
         count: u16,
         timeout: Duration,
         log_level: &str,
-        mut options: HashMap<u16, StartTidbOptions>,
+        options: StartTidbOptions,
     ) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
-            self.tidb.start(
-                idx,
-                &pd_endpoints,
-                log_level,
-                options.remove(&idx).unwrap_or_default(),
-            );
+            self.tidb
+                .start(idx, &pd_endpoints, log_level, options.clone());
         }
         self.tidb.must_all_healthy(timeout).await;
     }
