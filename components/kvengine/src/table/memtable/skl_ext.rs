@@ -120,7 +120,7 @@ impl SkipListExt {
                 return val;
             }
         }
-        let v = self.skl.get(key.deref(), version);
+        let v = self.skl.get_newer(key.deref(), version);
         if v.is_valid() && v.version > version {
             return encode_val_to_outer_val_owner(v, outer_owner);
         }
