@@ -119,6 +119,14 @@ struct SyncRegionByIdRequest {
     pub debug: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ColumnarStatusResponse {
+    pub columnar_regions: usize,
+    pub total_regions: usize,
+    pub percentage: f64,
+}
+
 pub struct StatusServer {
     thread_pool: Runtime,
     tx: Sender<()>,
@@ -924,6 +932,71 @@ impl StatusServer {
         ))
     }
 
+    // URI: /columnar/status?keyspace_id=xxx&table_id=xxx
+    // Note: return 404 when no match region is found.
+    async fn columnar_status(
+        req: Request<Body>,
+        rf: RfEngine,
+        kv: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
+        let not_found_resp = |msg: &str| make_response(StatusCode::NOT_FOUND, msg.to_owned());
+        let path = req.uri().path();
+        if path != "/columnar/status" {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "bad request URI".to_owned(),
+            ));
+        }
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let keyspace_id = query_pairs.get("keyspace_id");
+        let table_id = query_pairs.get("table_id");
+        if keyspace_id.is_none() || table_id.is_none() {
+            return Ok(bad_request_resp("keyspace_id or table_id not found"));
+        }
+        let keyspace_id = match u32::from_str(keyspace_id.unwrap()) {
+            Ok(keyspace_id) => keyspace_id,
+            Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+        };
+        let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let table_id = match u64::from_str(table_id.unwrap()) {
+            Ok(table_id) => table_id,
+            Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+        };
+        prefix.put_u8(b't');
+        prefix.encode_i64(table_id as i64).unwrap();
+        if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
+            let total_regions = regions.len();
+            let columnar_region_count = regions
+                .into_iter()
+                .filter_map(|(_, region_id, _)| {
+                    if let Some(shard) = kv.get_shard(region_id) {
+                        let shard_stats = shard.get_stats();
+                        if shard_stats.columnar_table_count > 0 {
+                            Some(())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .count();
+            let resp = ColumnarStatusResponse {
+                columnar_regions: columnar_region_count,
+                total_regions,
+                percentage: columnar_region_count as f64 * 100.0 / total_regions as f64,
+            };
+            Ok(Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_string(&resp).unwrap()))
+                .unwrap())
+        } else {
+            return Ok(not_found_resp("collect none region with prefix"));
+        }
+    }
+
     // URI: /major_compact?major_compact=xxx[&keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx][&columnar=true/false]
     // Note: return 404 when no match region is found.
@@ -1600,6 +1673,13 @@ impl StatusServer {
                                     Self::rfengine_wal_chunk(req, rfengine).await
                                 } else {
                                     Self::dump_rfengine_stats(req, rfengine).await
+                                }
+                            }
+                            (Method::GET, path) if path.starts_with("/columnar") => {
+                                if path.starts_with("/columnar/status") {
+                                    Self::columnar_status(req, rfengine, engine).await
+                                } else {
+                                    Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
                                 }
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {

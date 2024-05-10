@@ -27,6 +27,8 @@ use security::SecurityManager;
 use tidb_query_datatype::FieldTypeTp;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
 use tikv_util::time::Instant;
+
+use crate::status_server::ColumnarStatusResponse;
 #[derive(Clone, Default)]
 pub struct ApiV2NoPrefixCodec {}
 
@@ -181,6 +183,13 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     "sync_schema for keyspace {}  table {} table_name {:?}",
                     keyspace_id, table_info.id, table_info.name
                 );
+                let check_columnar_uri = self
+                    .security_manager
+                    .build_uri(format!(
+                        "{}/columnar/status?keyspace_id={}&table_id={}",
+                        &store.status_address, keyspace_id, table_info.id
+                    ))
+                    .unwrap();
                 let uri = self
                 .security_manager
                 .build_uri(format!(
@@ -188,6 +197,11 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     &store.status_address, keyspace_id, table_info.id
                 ))
                 .unwrap();
+                let check_columnar_req = || {
+                    Request::get(check_columnar_uri.clone())
+                        .body(Body::empty())
+                        .unwrap()
+                };
                 let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
                 let mut remove_columnar = false;
                 // Skip the table that has no tiflash replica.
@@ -223,15 +237,30 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     continue;
                 }
 
+                // Check if the compaction task in progress or finished.
+                if let Ok(columnar_status) = send_get_columnar_request_to_store(
+                    check_columnar_req(),
+                    &store,
+                    self.security_manager.clone(),
+                )
+                .await
+                {
+                    // All regions columnar are ready, skip trigger major compaction when startup.
+                    if columnar_status.columnar_regions == columnar_status.total_regions
+                        && columnar_status.total_regions > 0
+                    {
+                        continue;
+                    }
+                }
                 let schema = self.convert_schema(&table_info).unwrap();
 
-                let old = self
+                let exists = self
                     .schema_cache
-                    .insert((keyspace_id, table_info.id), schema);
-                if old.is_none() {
+                    .contains_key(&(keyspace_id, table_info.id));
+                if !exists {
                     // This is a newly inserted schema, we need to trigger
                     // columnar major compact.
-                    // Just send request to localhost, the request will be ignore if it's not
+                    // Just send request to localhost, the request will be ignored if it's not
                     // leader.
                     info!(
                         "new schema for keyspace {} table {}, trigger columnar major compact",
@@ -246,7 +275,11 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     .await
                     {
                         error!("send major compact request to store failed, err: {:?}", e);
+                        continue;
                     }
+                    // Only update schema cache when the major compact request is successful.
+                    self.schema_cache
+                        .insert((keyspace_id, table_info.id), schema);
                 }
             }
         }
@@ -443,7 +476,7 @@ impl SchemaLoader {
     }
 }
 
-async fn send_request_to_store(
+async fn send_compact_request_to_store(
     req: Request<Body>,
     store: &Store,
     security_mgr: Arc<SecurityManager>,
@@ -472,6 +505,35 @@ async fn send_request_to_store(
     }
 }
 
+async fn send_get_columnar_request_to_store(
+    req: Request<Body>,
+    store: &Store,
+    security_mgr: Arc<SecurityManager>,
+) -> Result<ColumnarStatusResponse, String> {
+    let client = security_mgr
+        .http_client(hyper::Client::builder())
+        .map_err(|e| format!("http client initialize error: {}", e))?;
+    let uri_str = format!("{}", req.uri());
+    let resp = client.request(req).await;
+    if let Err(err) = resp {
+        error!(
+            "send request to store failed, store {:?}, err {:?}, uri {:?}",
+            store, err, uri_str
+        );
+        return Err(format!("{}", err));
+    }
+    let resp = resp.unwrap();
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        return Err(format!("{:?} {:?}: {:?}", store, status, body));
+    }
+    match hyper::body::to_bytes(resp.into_body()).await {
+        Ok(body) => serde_json::from_slice(&body).map_err(|e| format!("{:?} {:?}", store, e)),
+        Err(e) => Err(format!("{:?} {:?}", store, e)),
+    }
+}
+
 async fn send_request_to_store_with_retry<F>(
     build_req: F,
     store: &Store,
@@ -485,11 +547,11 @@ where
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {
         let req = build_req();
-        match send_request_to_store(req, store, security_mgr.clone()).await {
+        match send_compact_request_to_store(req, store, security_mgr.clone()).await {
             Ok(resp) => return Ok(resp),
             Err(err) => {
                 last_err = Some(err);
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(1000)).await;
             }
         }
     }
