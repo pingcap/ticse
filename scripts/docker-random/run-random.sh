@@ -34,7 +34,7 @@ done
 
 export RUST_BACKTRACE=1
 export LOG_LEVEL=info
-export RUST_LOG="info,raft=debug,raft-rs=debug"
+export RUST_LOG="info,raft=debug"
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do

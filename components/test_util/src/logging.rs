@@ -97,7 +97,7 @@ impl Drop for CaseTraceLogger {
 
 // A help function to initial logger.
 pub fn init_log_for_test() {
-    let _ = init_log_for_test_with_opt(false, false);
+    let _ = init_log_for_test_with_opt(false);
 }
 
 /// AsyncLoggerGuard is used to collect remaining logs in the async logger on
@@ -124,7 +124,6 @@ impl Drop for AsyncLoggerGuard {
                 false, // It is initialized already.
                 vec![],
                 0,
-                false,
             );
         }
     }
@@ -134,14 +133,11 @@ impl Drop for AsyncLoggerGuard {
 // This is used for random test avoid performance issue.
 #[must_use]
 pub fn init_log_for_test_async() -> Option<AsyncLoggerGuard> {
-    init_log_for_test_with_opt(true, false)
+    init_log_for_test_with_opt(true)
 }
 
 #[must_use]
-pub fn init_log_for_test_with_opt(
-    use_async: bool,
-    use_envlogger: bool,
-) -> Option<AsyncLoggerGuard> {
+pub fn init_log_for_test_with_opt(use_async: bool) -> Option<AsyncLoggerGuard> {
     let mut guard = None;
     static START: Once = Once::new();
     START.call_once(|| {
@@ -190,7 +186,6 @@ pub fn init_log_for_test_with_opt(
             true, // init std log
             disabled_targets,
             100,
-            use_envlogger,
         )
         .unwrap();
 

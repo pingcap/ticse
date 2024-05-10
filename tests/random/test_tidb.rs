@@ -71,7 +71,7 @@ const TXN_FILE_MIN_SIZE: u64 = 64;
 
 #[test]
 fn test_random_with_tidb() {
-    let _logger_guard = test_util::init_log_for_test_with_opt(false, false);
+    let _logger_guard = test_util::init_log_for_test_with_opt(false);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)

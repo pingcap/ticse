@@ -10,6 +10,7 @@ if [[ -z $MAKEFILE_RUN ]]; then
 fi
 
 RELEASE=1
+ENV_LOGGER=0
 HELP=0
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -17,6 +18,10 @@ while [[ $# -gt 0 ]]; do
 		RELEASE=0
 		shift
 		;;
+  --env-logger)
+    ENV_LOGGER=1
+    shift
+    ;;
 	--help)
 		HELP=1
 		shift
@@ -31,9 +36,14 @@ done
 if [ "$HELP" -eq 1 ]; then
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
-	echo "  --help     Display this message"
-	echo "  --debug    Make test binary as debug target"
+	echo "  --help        Display this message"
+	echo "  --debug       Make test binary as debug target"
+	echo "  --env-logger  Enable env-logger"
 	exit 0
+fi
+
+if [ "$ENV_LOGGER" -eq 1 ]; then
+  TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES env-logger"
 fi
 
 declare -a BUILD_FLAG

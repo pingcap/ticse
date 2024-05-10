@@ -592,7 +592,6 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
                 false, // It is initialized already.
                 vec![],
                 0,
-                false,
             );
         }
 
@@ -733,7 +732,6 @@ mod tests {
                 true, // init std log
                 vec![],
                 0,
-                false,
             )
             .unwrap();
 
