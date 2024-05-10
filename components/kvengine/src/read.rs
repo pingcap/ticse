@@ -815,13 +815,14 @@ impl SnapAccessCore {
     // Used for TiFlash proxy to get the total size of the shard.
     pub fn get_cf_total_size(&self, cf: usize) -> u64 {
         let mut total_size = 0;
-        for tbl in &self.data.mem_tbls {
-            total_size += tbl.get_cf(cf).size();
+        for cf_tbl in &self.data.mem_tbls {
+            let tbl = cf_tbl.get_cf(cf);
+            total_size += tbl.size();
         }
         let shard_cf = self.data.get_cf(cf);
         for lh in shard_cf.levels.iter() {
             for tbl in lh.tables.iter() {
-                total_size += tbl.size();
+                total_size += tbl.kv_size;
             }
         }
         total_size
