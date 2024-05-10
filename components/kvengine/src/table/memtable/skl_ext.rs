@@ -115,13 +115,13 @@ impl SkipListExt {
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
         if let Some(txn_file) = self.txn_file.as_ref() {
             let (op, val) = txn_file.get_value(key, outer_owner);
-            if val.is_valid() && val.version > version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
+            if val.is_valid() && val.version >= version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
             {
                 return val;
             }
         }
         let v = self.skl.get_newer(key.deref(), version);
-        if v.is_valid() && v.version > version {
+        if v.is_valid() {
             return encode_val_to_outer_val_owner(v, outer_owner);
         }
         Value::new()
