@@ -16,7 +16,7 @@ use slog_global::*;
 use super::*;
 use crate::{
     table::{InnerKey, TableExt},
-    util::{TxnFileLocks, TxnFileRefPropertyHelper},
+    util::TxnFileLocks,
 };
 
 #[derive(Default, Clone)]
