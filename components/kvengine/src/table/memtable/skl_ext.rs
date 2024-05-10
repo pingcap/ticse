@@ -233,22 +233,15 @@ mod tests {
 
         // test get newer.
         let key = new_key(10);
+        let inner_key = InnerKey::from_inner_buf(key.as_bytes());
         let mut outer_key_owner = vec![];
-        let val = skl_ext.get_newer(
-            InnerKey::from_inner_buf(key.as_bytes()),
-            102,
-            &mut outer_key_owner,
-        );
+        let mut val = skl_ext.get_newer(inner_key, 102, &mut outer_key_owner);
         assert!(val.is_valid());
         assert_eq!(val.version, 103);
-
-        let key = new_key(10);
-        let mut outer_key_owner = vec![];
-        let val = skl_ext.get_newer(
-            InnerKey::from_inner_buf(key.as_bytes()),
-            103,
-            &mut outer_key_owner,
-        );
+        val = skl_ext.get_newer(inner_key, 103, &mut outer_key_owner);
+        assert!(val.is_valid());
+        assert_eq!(val.version, 103);
+        val = skl_ext.get_newer(inner_key, 104, &mut outer_key_owner);
         assert!(!val.is_valid());
 
         // test iterator.
