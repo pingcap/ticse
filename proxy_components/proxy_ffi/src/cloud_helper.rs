@@ -12,12 +12,18 @@ use kvengine::{dfs::Dfs, read::SnapAccess, table::is_deleted};
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use tikv_util::{
-    codec::{bytes::BytesEncoder, number::NumberEncoder},
+    codec::{
+        bytes::{encode_bytes, BytesEncoder},
+        number::NumberEncoder,
+    },
     info,
 };
 use txn_types::{Key, WriteType};
 
-use crate::{interfaces_ffi::BaseBuffView, RaftStoreProxyEngineTrait};
+use crate::{
+    interfaces_ffi::{BaseBuffView, EngineIteratorSeekType},
+    RaftStoreProxyEngineTrait,
+};
 
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
@@ -116,10 +122,10 @@ impl CloudHelper {
                 }
             });
 
-            let outter_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
-            let outter_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
-            snap.set_outer_start(outter_start);
-            snap.set_outer_end(outter_end);
+            let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+            let outer_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
+            snap.set_outer_start(outer_start);
+            snap.set_outer_end(outer_end);
             snap.set_inner_key_off(inner_key_off as u32);
             snap.set_l0_creates(ingest_files.get_l0_creates().into());
 
@@ -296,15 +302,27 @@ impl CloudSstReader {
 
     // ffi_seek only used for TiFlash transform data in concurrency.
     // NOTE: key is in encoded format.
-    pub fn ffi_seek(&mut self, key: &[u8]) {
-        if key.len() == 0 {
-            self.iter.rewind();
-            self.sync_iter();
-            return;
+    pub fn ffi_seek(&mut self, seek_type: EngineIteratorSeekType, key: &[u8]) {
+        match seek_type {
+            EngineIteratorSeekType::First => {
+                self.iter.rewind();
+            }
+            EngineIteratorSeekType::Last => {
+                let last = self.snap_access.get_end_key();
+                self.iter.seek(last);
+            }
+            EngineIteratorSeekType::Key => {
+                if key.len() == 0 {
+                    self.iter.rewind();
+                    self.sync_iter();
+                    return;
+                }
+                self.iter
+                    .seek(&Key::from_encoded_slice(key).into_raw().unwrap());
+            }
         }
-        let raw_key = Key::from_encoded_slice(key).into_raw().unwrap();
-        self.iter.seek(&raw_key);
         self.sync_iter();
+        return;
     }
 }
 

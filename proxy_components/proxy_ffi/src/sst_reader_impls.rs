@@ -132,14 +132,14 @@ pub unsafe extern "C" fn ffi_sst_reader_format_kind(
 pub unsafe extern "C" fn ffi_sst_reader_seek(
     mut reader: SSTReaderPtr,
     type_: ColumnFamilyType,
-    _seek_type: EngineIteratorSeekType,
+    seek_type: EngineIteratorSeekType,
     key: BaseBuffView,
 ) {
     // Only support WRITE_CF
     if type_ != ColumnFamilyType::Write {
         return;
     }
-    reader.as_mut().ffi_seek(key.to_slice())
+    reader.as_mut().ffi_seek(seek_type, key.to_slice());
 }
 
 pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: ColumnFamilyType) -> u64 {
