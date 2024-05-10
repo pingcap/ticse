@@ -500,8 +500,9 @@ impl Shard {
         data.get_txn_chunks()
     }
 
+    #[inline]
     pub fn has_txn_file_locks(&self) -> bool {
-        !self.get_data().lock_txn_files.is_empty()
+        self.get_data().has_txn_file_locks()
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
@@ -954,6 +955,11 @@ impl ShardDataCore {
         files
     }
 
+    #[inline]
+    pub(crate) fn has_txn_file_locks(&self) -> bool {
+        !self.lock_txn_files.is_empty()
+    }
+
     pub(crate) fn for_each_level<F>(&self, mut f: F)
     where
         F: FnMut(usize /* cf */, &LevelHandler) -> bool, // stopped
@@ -1386,6 +1392,10 @@ impl Properties {
         self.m.insert(key.to_string(), Bytes::copy_from_slice(val));
     }
 
+    pub fn set_bytes(&self, key: &str, val: Bytes) {
+        self.m.insert(key.to_string(), val);
+    }
+
     pub fn get(&self, key: &str) -> Option<Bytes> {
         let bin = self.m.get(key)?;
         Some(bin.value().clone())
@@ -1416,6 +1426,7 @@ impl Properties {
         self
     }
 
+    // Complement properties from `props` if it's currently not set in self.
     pub fn complement_merge(&mut self, props: Self) {
         for (k, v) in props.m.into_iter() {
             if let dashmap::mapref::entry::Entry::Vacant(e) = self.m.entry(k) {
