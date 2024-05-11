@@ -324,19 +324,14 @@ impl TxnChunk {
         lower_bound: Option<InnerKey<'_>>,
         upper_bound: Option<InnerKey<'_>>,
     ) -> Option<TxnChunkIterator> {
-        debug_assert!(lower_bound.map_or(true, |lb| lb > self.index.smallest()));
-        debug_assert!(upper_bound.map_or(true, |ub| ub <= self.index.biggest()));
-        if self.compare_key(key, lower_bound, upper_bound).is_ne() {
-            return None;
-        }
         let key_hash = farmhash::fingerprint64(key.as_ref());
         let hash_index = self.load_hash_index().unwrap();
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false, lower_bound, upper_bound);
             iter.locate_key(key_addr);
-            if iter.key() != key {
+            if iter.valid() && iter.key() != key {
                 // There may be hash conflict.
-                warn!("hash conflict");
+                warn!("hash conflict"; "key" => ?key);
                 iter.seek(key);
             }
             if iter.valid() && iter.key() == key {
@@ -995,8 +990,12 @@ impl TxnChunkIterator {
         }
     }
 
-    fn locate_key(&mut self, key_addr: KeyAddr) {
+    pub fn locate_key(&mut self, key_addr: KeyAddr) {
         self.block_pos = key_addr.block_idx as usize;
+        if self.block_pos < self.block_pos_start || self.block_pos >= self.block_pos_end {
+            self.block_iter.err = Some(Error::Eof);
+            return;
+        }
         if self.load_block() {
             self.block_iter.set_idx(key_addr.key_idx as i32);
         }
