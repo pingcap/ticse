@@ -323,6 +323,13 @@ impl TxnChunk {
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false);
             iter.locate_key(key_addr);
+            debug_assert!(
+                iter.valid(),
+                "txn chunk: {:?}, iter: {:?}, key: {:?}",
+                self,
+                iter,
+                key
+            );
             if iter.key() != key {
                 // There may be hash conflict.
                 warn!("hash conflict"; "key" => ?key, "file" => self.file.id());
