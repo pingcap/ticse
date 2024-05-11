@@ -2,20 +2,18 @@
 
 use std::{
     convert::TryInto,
-    sync::{Arc, RwLock},
+    sync::{atomic::AtomicUsize, Arc, RwLock},
 };
 
 use byteorder::{ByteOrder, LittleEndian};
 use cloud_encryption::MasterKey;
+use dashmap::DashMap;
 use engine_traits::CF_RAFT;
-use kvengine::{dfs::Dfs, read::SnapAccess, table::is_deleted};
+use kvengine::{dfs::Dfs, table::is_deleted, IdVer, SnapAccess};
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use tikv_util::{
-    codec::{
-        bytes::{encode_bytes, BytesEncoder},
-        number::NumberEncoder,
-    },
+    codec::{bytes::BytesEncoder, number::NumberEncoder},
     info,
 };
 use txn_types::{Key, WriteType};
@@ -31,11 +29,17 @@ const CF_LOCK_IDX: usize = 1;
 #[derive(Clone)]
 pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
+    snap_access_map: Arc<DashMap<IdVer, SnapAccess>>,
+    reader_counter_map: Arc<DashMap<IdVer, AtomicUsize>>,
 }
 
 impl CloudHelper {
     pub fn new(dfs: Arc<dyn Dfs>) -> Self {
-        Self { dfs }
+        Self {
+            dfs,
+            snap_access_map: Arc::new(DashMap::new()),
+            reader_counter_map: Arc::new(DashMap::new()),
+        }
     }
 }
 
@@ -46,15 +50,15 @@ impl CloudHelper {
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
         master_key: Option<MasterKey>,
     ) -> CloudSstReader {
-        let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_WRITE_IDX);
-        let runtime = self.dfs.get_runtime();
-        let snap_access = runtime.block_on(SnapAccess::from_change_set(
-            self.dfs.clone(),
-            cs_pb,
-            false,
-            &master_key.unwrap(),
-        ));
-        CloudSstReader::new(&snap_access, CF_WRITE_IDX)
+        let id_ver = IdVer::from_change_set(&cs_pb);
+        self.reader_counter_map
+            .entry(id_ver)
+            .or_insert(AtomicUsize::new(0))
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let snap_access =
+            Self::get_or_create_snap_access(&self, cs_pb, kv_engine, master_key, CF_WRITE_IDX);
+        CloudSstReader::new(snap_access, CF_WRITE_IDX, Arc::new(self.clone()))
     }
 
     pub fn make_lock_sst_reader(
@@ -63,15 +67,51 @@ impl CloudHelper {
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
         master_key: Option<MasterKey>,
     ) -> CloudSstReader {
-        let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_LOCK_IDX);
+        let id_ver = IdVer::from_change_set(&cs_pb);
+        self.reader_counter_map
+            .entry(id_ver)
+            .or_insert(AtomicUsize::new(0))
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let snap_access =
+            Self::get_or_create_snap_access(&self, cs_pb, kv_engine, master_key, CF_LOCK_IDX);
+        CloudSstReader::new(snap_access, CF_LOCK_IDX, Arc::new(self.clone()))
+    }
+
+    fn get_or_create_snap_access(
+        &self,
+        cs_pb: kvenginepb::ChangeSet,
+        kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
+        master_key: Option<MasterKey>,
+        cf: usize,
+    ) -> SnapAccess {
+        let id_ver = IdVer::from_change_set(&cs_pb);
+        let cs_pb = Self::transform_cs(cs_pb, kv_engine, cf);
         let runtime = self.dfs.get_runtime();
+        if let Some(snap) = self.snap_access_map.get(&id_ver) {
+            return snap.clone();
+        }
         let snap_access = runtime.block_on(SnapAccess::from_change_set(
             self.dfs.clone(),
-            cs_pb,
+            cs_pb.clone(),
             false,
             &master_key.unwrap(),
         ));
-        CloudSstReader::new(&snap_access, CF_LOCK_IDX)
+        self.snap_access_map.insert(id_ver, snap_access.clone());
+        snap_access
+    }
+
+    pub fn decr_reader_count(&self, id_ver: IdVer) {
+        if let Some(count) = self.reader_counter_map.get(&id_ver) {
+            let prev_count = count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            // NOTE: The count reference must be dropped before the following remove
+            // operation, or it will cause deadlock.
+            drop(count);
+            if prev_count == 1 {
+                self.reader_counter_map.remove(&id_ver);
+                self.snap_access_map.remove(&id_ver);
+            }
+        }
     }
 
     fn transform_cs(
@@ -179,10 +219,11 @@ pub struct CloudSstReader {
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
     cf: usize,
+    helper: Arc<CloudHelper>,
 }
 
 impl CloudSstReader {
-    pub fn new(snap_access: &SnapAccess, cf: usize) -> Self {
+    pub fn new(snap_access: SnapAccess, cf: usize, helper: Arc<CloudHelper>) -> Self {
         let all_versions = cf == 0;
         let iter = snap_access.new_iterator(cf, false, all_versions, None, false);
         let outer_start = snap_access.get_start_key();
@@ -198,6 +239,7 @@ impl CloudSstReader {
             key_buf: vec![],
             val_buf: vec![],
             cf,
+            helper,
         };
         reader.iter.seek(&outer_start);
         reader.sync_iter();
@@ -227,10 +269,14 @@ impl CloudSstReader {
             return vec![];
         }
 
-        let step = all_boundary_keys.len() / key_count as usize;
-        let mut split_keys = all_boundary_keys
-            .into_iter()
-            .step_by(step as usize)
+        let step = (all_boundary_keys.len() - 1) as f64 / key_count as f64;
+        let mut selected_idx = vec![];
+        for i in 0..key_count {
+            selected_idx.push(((i + 1) as f64 * step).round() as usize);
+        }
+        let mut split_keys = selected_idx
+            .iter()
+            .map(|idx| all_boundary_keys[*idx].clone())
             .collect::<Vec<_>>();
         split_keys.truncate(key_count as usize);
         split_keys
@@ -323,6 +369,13 @@ impl CloudSstReader {
         }
         self.sync_iter();
         return;
+    }
+}
+
+impl Drop for CloudSstReader {
+    fn drop(&mut self) {
+        let id_ver = self.snap_access.get_tag().id_ver;
+        self.helper.decr_reader_count(id_ver);
     }
 }
 
