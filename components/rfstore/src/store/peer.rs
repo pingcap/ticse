@@ -2146,7 +2146,7 @@ impl<'a> PreprocessRef<'a> {
         req: &RaftCmdRequest,
     ) {
         if self.shard_meta().has_txn_file_locks() {
-            // Error response is returned by `exec_admin_cmd`.
+            // Error response is returned by `exec_admin_cmd`, so do not return error here.
             warn!("{} preprocess_prepare_merge denied, shard has txn file locks", self.tag();
                 "txn_file_locks" => ?self.shard_meta().txn_file_locks());
             return;

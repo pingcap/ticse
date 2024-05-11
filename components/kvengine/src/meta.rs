@@ -9,7 +9,7 @@ use api_version::{
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRef;
-use log_wrappers::Value;
+use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use slog_global::*;
 
@@ -490,7 +490,7 @@ impl ShardMeta {
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
-        info!("{} meta.apply_initial_flush", self.tag();
+        info!("{} apply_initial_flush", self.tag();
             "prop" => ?new_meta.properties,
             "data_seq" => new_meta.data_sequence,
             "max_ts" => new_meta.max_ts,
@@ -986,7 +986,7 @@ impl ShardMeta {
             );
             inserted
         } else {
-            let existed = self.txn_file_locks.remove(&wb_ref.start_ts);
+            let existed = self.txn_file_locks.remove(wb_ref.start_ts);
             debug_assert!(
                 existed,
                 "{} unexpected txn not existed, wb_ref {:?}, log_index {}, current locks {:?}",
@@ -1006,7 +1006,7 @@ impl ShardMeta {
         info!("{} ShardMeta merge txn file ref", tag;
             "wb_ref" => ?wb_ref,
             "modified" => modified,
-            "prop" => &Value::value(self.get_property(TXN_FILE_LOCKS).unwrap_or_default().chunk()),
+            "prop" => &LogValue::value(self.get_property(TXN_FILE_LOCKS).unwrap_or_default().chunk()),
             "locks" => ?self.txn_file_locks);
         modified
     }

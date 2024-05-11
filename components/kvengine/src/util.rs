@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, ops};
+use std::collections::HashSet;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use log_wrappers::Value;
@@ -200,21 +200,7 @@ impl TxnFileRefPropertyHelper {
 
 #[derive(Debug, Default, Clone)]
 pub struct TxnFileLocks {
-    pub inner: HashSet<u64 /* txn start_ts */>,
-}
-
-impl ops::Deref for TxnFileLocks {
-    type Target = HashSet<u64>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl ops::DerefMut for TxnFileLocks {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
+    inner: HashSet<u64 /* txn start_ts */>,
 }
 
 impl TxnFileLocks {
@@ -232,6 +218,23 @@ impl TxnFileLocks {
             locks.insert(buf.get_u64());
         }
         Self { inner: locks }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    // Return whether modified, i.e., `start_ts` is newly inserted.
+    #[inline]
+    pub fn insert(&mut self, start_ts: u64) -> bool {
+        self.inner.insert(start_ts)
+    }
+
+    // Return whether modified, i.e., an existed `start_ts` is removed.
+    #[inline]
+    pub fn remove(&mut self, start_ts: u64) -> bool {
+        self.inner.remove(&start_ts)
     }
 }
 
