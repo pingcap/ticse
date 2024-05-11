@@ -1096,7 +1096,7 @@ impl Applier {
             self.region_id(),
             self.region.get_region_epoch().get_version(),
             ctx.exec_log_index,
-        );
+        )?;
         let mut region = self.region.clone();
         let epoch = region.mut_region_epoch();
         epoch.version += 1;
@@ -2199,7 +2199,7 @@ pub(crate) fn region_apply_conf_change(
 #[derive(Clone)]
 pub(crate) struct ApplyRouter {}
 
-pub const TERM_KEY: &str = "term";
+pub use kvengine::shard::TERM_KEY;
 
 pub(crate) struct ApplyContext {
     pub(crate) engine: kvengine::Engine,
