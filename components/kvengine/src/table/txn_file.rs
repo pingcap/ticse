@@ -91,15 +91,13 @@ impl TxnCtx {
     }
 
     /// version: when `None` is passed, it is extracted from `txn_file_ref`.
-    pub fn from_txn_file_ref(txn_file_ref: &kvenginepb::TxnFileRef, version: Option<u64>) -> Self {
-        let version = version.unwrap_or_else(|| {
-            if !txn_file_ref.user_meta.is_empty() {
-                let um = UserMeta::from_slice(&txn_file_ref.user_meta);
-                um.commit_ts
-            } else {
-                txn_file_ref.version
-            }
-        });
+    pub fn from_txn_file_ref(txn_file_ref: &kvenginepb::TxnFileRef) -> Self {
+        let version = if !txn_file_ref.user_meta.is_empty() {
+            let um = UserMeta::from_slice(&txn_file_ref.user_meta);
+            um.commit_ts
+        } else {
+            txn_file_ref.version
+        };
         Self {
             user_meta: txn_file_ref.user_meta.clone().into(),
             lock_val_prefix: txn_file_ref.lock_val_prefix.clone().into(),
@@ -677,7 +675,7 @@ impl TxnFileIterator {
         let chunk_iter = self.chunk_iter.as_ref().unwrap();
         if self.chunk_idx == 0 && chunk_iter.key() < self.file.lower_bound()
             || self.chunk_idx + 1 == self.file.chunks.len()
-            && chunk_iter.key() >= self.file.upper_bound()
+                && chunk_iter.key() >= self.file.upper_bound()
         {
             self.over_bounded = true;
         }
