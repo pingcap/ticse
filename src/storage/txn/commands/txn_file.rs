@@ -33,6 +33,8 @@ pub struct TxnFileCommand {
     pub txn_file_ref: TxnFileRef,
     modified: bool,
     pub lock_prefix: Option<txn_types::Lock>,
+    // `txn_file` represents the request data from command. Get existed locks from
+    // `SnapAccess::get_lock_txn_file()`.
     pub txn_file: TxnFile,
     pub inner_cmd: Option<Box<Command>>,
 }
@@ -175,7 +177,7 @@ impl TxnFileCommand {
         let txn_file_ref = Self::try_build_txn_file_ref(&cmd, snap)?;
         let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         let start_ts = txn_file_ref.start_ts;
-        let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref, Some(0));
+        let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
         for &chunk_id in &txn_file_ref.chunk_ids {
             let txn_chunk = txn_chunk_manager
                 .get(chunk_id)
