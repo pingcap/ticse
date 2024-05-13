@@ -273,13 +273,17 @@ impl CloudSstReader {
         let step = (all_boundary_keys.len() - 1) as f64 / key_count as f64;
         let mut selected_idx = vec![];
         for i in 0..key_count {
-            selected_idx.push(((i + 1) as f64 * step).round() as usize);
+            let mut idx = ((i + 1) as f64 * step).round() as usize;
+            // Check if the idx is over bound.
+            if idx >= all_boundary_keys.len() {
+                idx = all_boundary_keys.len() - 1;
+            }
+            selected_idx.push(idx);
         }
-        let mut split_keys = selected_idx
+        let split_keys = selected_idx
             .iter()
             .map(|idx| all_boundary_keys[*idx].clone())
             .collect::<Vec<_>>();
-        split_keys.truncate(key_count as usize);
         split_keys
     }
 
