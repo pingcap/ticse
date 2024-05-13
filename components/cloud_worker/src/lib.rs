@@ -42,7 +42,7 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
-    cop_limiter::CopLimiter,
+    cop_limiter::{CopLimiter, CopLimiterConfig},
     load_data::{LoadDataManager, MAX_IN_MEM_SIZE},
     native_br::{NativeBrConfig, NativeBrManager},
     worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV},
@@ -176,7 +176,7 @@ fn start_server(
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
 
-    let cop_limiter = CopLimiter::new(config.mem_high_ratio, config.wait_mem_max_duration.0);
+    let cop_limiter = CopLimiter::new(config.cop_limiter.clone());
 
     let ctx = Arc::new(server::Context {
         compression_lvl,
@@ -447,8 +447,7 @@ pub struct Config {
     pub report_wru: bool,
     pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
-    pub mem_high_ratio: f64,
-    pub wait_mem_max_duration: ReadableDuration,
+    pub cop_limiter: CopLimiterConfig,
 }
 
 impl Default for Config {
@@ -473,8 +472,7 @@ impl Default for Config {
             report_wru: false,
             enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32c,
-            mem_high_ratio: 0.8,
-            wait_mem_max_duration: ReadableDuration::secs(5),
+            cop_limiter: CopLimiterConfig::default(),
         }
     }
 }
@@ -505,5 +503,10 @@ impl Config {
             max_retry: self.native_br.restore_max_retry,
             ..Default::default()
         }
+    }
+
+    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.cop_limiter.validate()?;
+        Ok(())
     }
 }
