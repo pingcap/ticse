@@ -29,8 +29,8 @@ const CF_LOCK_IDX: usize = 1;
 #[derive(Clone)]
 pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
-    snap_access_map: Arc<DashMap<IdVer, SnapAccess>>,
-    reader_counter_map: Arc<DashMap<IdVer, AtomicUsize>>,
+    snap_access_map: Arc<DashMap<(IdVer, usize /* cf */), SnapAccess>>,
+    reader_counter_map: Arc<DashMap<(IdVer, usize /* cf */), AtomicUsize>>,
 }
 
 impl CloudHelper {
@@ -52,7 +52,7 @@ impl CloudHelper {
     ) -> CloudSstReader {
         let id_ver = IdVer::from_change_set(&cs_pb);
         self.reader_counter_map
-            .entry(id_ver)
+            .entry((id_ver, CF_WRITE_IDX))
             .or_insert(AtomicUsize::new(0))
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -69,7 +69,7 @@ impl CloudHelper {
     ) -> CloudSstReader {
         let id_ver = IdVer::from_change_set(&cs_pb);
         self.reader_counter_map
-            .entry(id_ver)
+            .entry((id_ver, CF_LOCK_IDX))
             .or_insert(AtomicUsize::new(0))
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -88,7 +88,7 @@ impl CloudHelper {
         let id_ver = IdVer::from_change_set(&cs_pb);
         let cs_pb = Self::transform_cs(cs_pb, kv_engine, cf);
         let runtime = self.dfs.get_runtime();
-        if let Some(snap) = self.snap_access_map.get(&id_ver) {
+        if let Some(snap) = self.snap_access_map.get(&(id_ver, cf)) {
             return snap.clone();
         }
         let snap_access = runtime.block_on(SnapAccess::from_change_set(
@@ -97,19 +97,20 @@ impl CloudHelper {
             false,
             &master_key.unwrap(),
         ));
-        self.snap_access_map.insert(id_ver, snap_access.clone());
+        self.snap_access_map
+            .insert((id_ver, cf), snap_access.clone());
         snap_access
     }
 
-    pub fn decr_reader_count(&self, id_ver: IdVer) {
-        if let Some(count) = self.reader_counter_map.get(&id_ver) {
+    pub fn decr_reader_count(&self, id_ver: IdVer, cf: usize) {
+        if let Some(count) = self.reader_counter_map.get(&(id_ver, cf)) {
             let prev_count = count.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             // NOTE: The count reference must be dropped before the following remove
             // operation, or it will cause deadlock.
             drop(count);
             if prev_count == 1 {
-                self.reader_counter_map.remove(&id_ver);
-                self.snap_access_map.remove(&id_ver);
+                self.reader_counter_map.remove(&(id_ver, cf));
+                self.snap_access_map.remove(&(id_ver, cf));
             }
         }
     }
@@ -375,7 +376,7 @@ impl CloudSstReader {
 impl Drop for CloudSstReader {
     fn drop(&mut self) {
         let id_ver = self.snap_access.get_tag().id_ver;
-        self.helper.decr_reader_count(id_ver);
+        self.helper.decr_reader_count(id_ver, self.cf);
     }
 }
 
