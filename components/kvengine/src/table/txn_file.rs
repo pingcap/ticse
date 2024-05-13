@@ -90,7 +90,6 @@ impl TxnCtx {
         }
     }
 
-    /// version: when `None` is passed, it is extracted from `txn_file_ref`.
     pub fn from_txn_file_ref(txn_file_ref: &kvenginepb::TxnFileRef) -> Self {
         let version = if !txn_file_ref.user_meta.is_empty() {
             let um = UserMeta::from_slice(&txn_file_ref.user_meta);
@@ -310,10 +309,11 @@ impl TxnChunk {
             iter.locate_key(key_addr);
             debug_assert!(
                 iter.valid(),
-                "txn chunk: {:?}, iter: {:?}, key: {:?}",
+                "txn chunk: {:?}, iter: {:?}, key: {:?}, addr: {:?}",
                 self,
                 iter,
-                key
+                key,
+                key_addr,
             );
             if iter.key() != key {
                 // There may be hash conflict.
@@ -1353,7 +1353,7 @@ pub struct HashIndexBuilder {
     key_hashes: Vec<(u64, KeyAddr)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct KeyAddr {
     pub block_idx: u16,
     pub key_idx: u16,
