@@ -17,7 +17,7 @@ use tikv_util::{
         bytes::{encode_bytes, BytesEncoder},
         number::NumberEncoder,
     },
-    debug, info,
+    info,
 };
 use txn_types::{Key, WriteType};
 
@@ -92,18 +92,14 @@ impl CloudHelper {
         };
     }
 
-    pub fn on_drop_reader(&self, shard: &Arc<Shard>) {
-        let id_ver = shard.id_ver();
-        let seq = shard.get_meta_sequence();
-        debug!(
-            "on_drop_reader, id_ver: {:?}, seq: {}, ref count: {}",
-            id_ver,
-            seq,
-            Arc::strong_count(shard)
-        );
+    pub fn on_drop_reader(&self, id_ver: IdVer, seq: u64) {
         // All other references of readers are dropped, remove it from map.
-        if Arc::strong_count(shard) == 2 {
-            self.shard_map.remove(&(id_ver, seq));
+        if let dashmap::mapref::entry::Entry::Occupied(entry) = self.shard_map.entry((id_ver, seq))
+        {
+            if Arc::strong_count(entry.get()) == 1 {
+                info!("on_drop_reader, remove shard {:?} from map", id_ver);
+                entry.remove();
+            }
         }
     }
 
@@ -327,7 +323,12 @@ impl CloudSstReader {
 
 impl Drop for CloudSstReader {
     fn drop(&mut self) {
-        self.helper.on_drop_reader(&self.shard);
+        let id_ver = self.shard.id_ver();
+        let seq = self.shard.get_meta_sequence();
+        // We cannot move self.shard out of self. Assign a empty shard to release the
+        // real one.
+        std::mem::take(&mut self.shard);
+        self.helper.on_drop_reader(id_ver, seq);
     }
 }
 
