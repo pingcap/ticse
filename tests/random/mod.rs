@@ -555,7 +555,8 @@ async fn create_new_keyspace(
 
     let new_keyspace = keyspace_manager.new_keyspace_id(delta);
     must_split_region_for_keyspace(pd_client, new_keyspace, enable_encryption).await;
-    // `create_single_keyspace` do not shuffle keyspaces. Then we will have a few big keyspaces.
+    // `create_single_keyspace` do not shuffle keyspaces. Then we will have a few
+    // big keyspaces.
     let lock = keyspace_manager
         .create_single_keyspace(
             new_keyspace,
@@ -581,9 +582,7 @@ async fn must_split_region_for_keyspace(
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
     if enable_encryption {
-        let cfg = KeyspaceEncryptionConfig {
-            enabled: true,
-        };
+        let cfg = KeyspaceEncryptionConfig { enabled: true };
         pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     }
     let split_keys = keys
