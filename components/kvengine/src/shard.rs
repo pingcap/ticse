@@ -111,35 +111,6 @@ impl Deref for Shard {
     }
 }
 
-impl Default for Shard {
-    fn default() -> Self {
-        Self {
-            engine_id: 0,
-            id: 0,
-            ver: 0,
-            range: ShardRange::default(),
-            parent_id: 0,
-            pending_ops: RwLock::new(ShardPendingOperations::new(0)),
-            data: RwLock::new(ShardData::new_empty(ShardRange::default())),
-            opt: Arc::new(Options::default()),
-            active: Default::default(),
-            properties: Properties::new(),
-            compacting: Default::default(),
-            initial_flushed: Default::default(),
-            base_version: Default::default(),
-            estimated_size: Default::default(),
-            estimated_entries: Default::default(),
-            max_ts: Default::default(),
-            estimated_kv_size: Default::default(),
-            meta_seq: Default::default(),
-            write_sequence: Default::default(),
-            compaction_priority: RwLock::new(None),
-            parent_snap: RwLock::new(None),
-            encryption_key: None,
-        }
-    }
-}
-
 impl Shard {
     pub fn new(
         engine_id: u64,

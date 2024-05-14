@@ -174,7 +174,8 @@ impl CloudHelper {
 }
 
 pub struct CloudSstReader {
-    shard: Arc<Shard>,
+    // Use Option to allow drop shard in drop.
+    shard: Option<Arc<Shard>>,
     iter: kvengine::read::Iterator,
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
@@ -195,7 +196,7 @@ impl CloudSstReader {
             cf, outer_start, outer_end
         );
         let mut reader = Self {
-            shard,
+            shard: Some(shard),
             iter,
             key_buf: vec![],
             val_buf: vec![],
@@ -222,6 +223,8 @@ impl CloudSstReader {
     pub fn ffi_get_split_keys(&self, count: u64) -> Vec<Vec<u8>> {
         let mut split_keys = self
             .shard
+            .as_ref()
+            .unwrap()
             .get_evenly_split_keys(count as usize)
             .unwrap_or_default()
             .into_iter()
@@ -232,7 +235,7 @@ impl CloudSstReader {
     }
 
     pub fn ffi_approx_size(&self, cf: usize) -> u64 {
-        let total = self.shard.get_cf_total_size(cf);
+        let total = self.shard.as_ref().unwrap().get_cf_total_size(cf);
         total
     }
 
@@ -303,7 +306,7 @@ impl CloudSstReader {
                 self.iter.rewind();
             }
             EngineIteratorSeekType::Last => {
-                let last = self.shard.range.outer_end.to_vec();
+                let last = self.shard.as_ref().unwrap().range.outer_end.to_vec();
                 self.iter.seek(&last);
             }
             EngineIteratorSeekType::Key => {
@@ -323,11 +326,11 @@ impl CloudSstReader {
 
 impl Drop for CloudSstReader {
     fn drop(&mut self) {
-        let id_ver = self.shard.id_ver();
-        let seq = self.shard.get_meta_sequence();
+        let id_ver = self.shard.as_ref().unwrap().id_ver();
+        let seq = self.shard.as_ref().unwrap().get_meta_sequence();
         // We cannot move self.shard out of self. Assign a empty shard to release the
         // real one.
-        std::mem::take(&mut self.shard);
+        self.shard = None;
         self.helper.on_drop_reader(id_ver, seq);
     }
 }
