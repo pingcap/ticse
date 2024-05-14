@@ -2,7 +2,6 @@
 
 use core::panic;
 use std::{
-    collections::HashMap,
     fmt::{Debug, Formatter},
     marker::PhantomData,
     ops::Deref,
@@ -14,13 +13,11 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use kvenginepb::IngestFiles;
 use protobuf::Message;
-use tikv_util::codec::bytes::encode_bytes;
 
 use crate::{
     table::{
-        blobtable::blobtable::{BlobPrefetcher, BlobTable},
-        memtable::{CfTable, Hint, WriteBatch},
-        sstable::{InMemFile, L0Table, SsTable},
+        blobtable::blobtable::BlobPrefetcher,
+        memtable::{Hint, WriteBatch},
         table, InnerKey,
     },
     *,
@@ -187,98 +184,7 @@ impl SnapAccessCore {
         ignore_lock: bool,
         master_key: &MasterKey,
     ) -> Self {
-        let mut cs = ChangeSet::new(change_set);
-        let mut ids = HashMap::new();
-        let mem_tbls = vec![CfTable::new()];
-        // FIXME: Iterate over all memtables
-        if let Some(wb) = wb {
-            let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
-            mem_tbl.put_batch(wb, None, WRITE_CF);
-            // Insert a dummy record, that should be ignored, so that we
-            // don't have to fiddle too much with the code below.
-            ids.insert(0, 0);
-        }
-        let encryption_key = if cs.has_snapshot() {
-            let snap = cs.get_snapshot();
-            for l0 in snap.get_l0_creates() {
-                ids.insert(l0.id, 0);
-            }
-            for ln in snap.get_table_creates() {
-                ids.insert(ln.id, ln.level);
-            }
-            for blob in snap.get_blob_creates() {
-                ids.insert(blob.id, BLOB_LEVEL);
-            }
-            get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
-        } else {
-            None
-        };
-        let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
-        let runtime = dfs.get_runtime();
-        let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
-        let mut msg_count = 0;
-        for (&id, &level) in &ids {
-            let tx = result_tx.clone();
-            if id == 0 {
-                tx.send(Ok((0, 0, None))).unwrap();
-            } else {
-                let fs = dfs.clone();
-                let tx = result_tx.clone();
-                runtime.spawn(async move {
-                    let res = fs.read_file(id, opts).await;
-                    tx.send(res.map(|data| (id, level, Some(data))))
-                        .map_err(|_| "send file data failed")
-                        .unwrap();
-                });
-            }
-            msg_count += 1;
-        }
-        let mut errors = vec![];
-        for _ in 0..msg_count {
-            match result_rx.recv().await.unwrap() {
-                Ok((id, _, None)) => {
-                    assert_eq!(id, 0);
-                }
-                Ok((id, level, Some(data))) => {
-                    assert!(id != 0);
-                    let file = InMemFile::new(id, data);
-                    if is_blob_file(level) {
-                        let blob_table = BlobTable::new(Arc::new(file)).unwrap();
-                        cs.blob_tables.insert(id, blob_table);
-                    } else if level == 0 {
-                        let l0_table =
-                            L0Table::new(Arc::new(file), None, ignore_lock, encryption_key.clone())
-                                .unwrap();
-                        cs.l0_tables.insert(id, l0_table);
-                    } else {
-                        let ln_table =
-                            SsTable::new(Arc::new(file), None, level == 1, encryption_key.clone())
-                                .unwrap();
-                        cs.ln_tables.insert(id, ln_table);
-                    }
-                }
-                Err(err) => {
-                    error!("prefetch failed {:?}", &err);
-                    errors.push(err);
-                }
-            }
-        }
-        if !errors.is_empty() {
-            panic!("errors is not empty: {:?}", errors);
-        }
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
-        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs, false);
-        let data = ShardData::new(
-            shard.range.clone(),
-            mem_tbls,
-            l0s,
-            Arc::new(blob_tbls),
-            scfs,
-            HashMap::new(),
-        );
-        shard.id = cs.shard_id;
-        shard.set_data(data);
+        let shard = Shard::from_change_set(dfs, change_set, wb, ignore_lock, master_key).await;
         Self::new(&shard)
     }
 
@@ -546,6 +452,10 @@ impl SnapAccessCore {
         self.tag.id_ver.ver
     }
 
+    pub fn get_meta_seq(&self) -> u64 {
+        self.meta_seq
+    }
+
     pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
         let key_hash = farmhash::fingerprint64(key.deref());
         for tbl in &self.data.mem_tbls[1..] {
@@ -810,55 +720,6 @@ impl SnapAccessCore {
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
         self.encryption_key.clone()
-    }
-
-    // Used for TiFlash proxy to get the total size of the shard.
-    pub fn get_cf_total_size(&self, cf: usize) -> u64 {
-        let mut total_size = 0;
-        for cf_tbl in &self.data.mem_tbls {
-            let tbl = cf_tbl.get_cf(cf);
-            total_size += tbl.size();
-        }
-        let shard_cf = self.data.get_cf(cf);
-        for lh in shard_cf.levels.iter() {
-            for tbl in lh.tables.iter() {
-                total_size += tbl.kv_size;
-            }
-        }
-        total_size
-    }
-
-    // Used for TiFlash proxy to get split keys for parallel transform region data.
-    pub fn get_boundary_enc_keys(&self) -> Vec<Vec<u8>> {
-        // To improve the performance, we sort all sst end keys and pick the
-        // keys except last one. Just take WRITE_CF into consideration.
-        let mut biggest_keys = Vec::new();
-        let key_prefix = self.data.prefix();
-        let is_out_of_bound = |key: &[u8]| key < self.get_start_key() || key >= self.get_end_key();
-        for l0 in &self.data.l0_tbls {
-            if let Some(tbl) = l0.get_cf(WRITE_CF) {
-                let outer_key = [key_prefix, &tbl.biggest()].concat();
-                if is_out_of_bound(&outer_key) {
-                    continue;
-                }
-                biggest_keys.push(encode_bytes(&outer_key));
-            }
-        }
-        let scf = self.data.get_cf(WRITE_CF);
-        for lh in scf.levels.iter() {
-            for tbl in lh.tables.iter() {
-                let outer_key = [key_prefix, &tbl.biggest()].concat();
-                if is_out_of_bound(&outer_key) {
-                    continue;
-                }
-                biggest_keys.push(encode_bytes(&outer_key));
-            }
-        }
-        // Sort and remove the last one.
-        biggest_keys.sort_unstable();
-        biggest_keys.pop();
-
-        biggest_keys
     }
 }
 
