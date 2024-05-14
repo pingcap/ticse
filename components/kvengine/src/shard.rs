@@ -811,8 +811,8 @@ impl Shard {
 
         info!("{} add parent data", self.tag();
             "mem-tables" => ?mem_tbl_vers,
-            "lock_txn_files" => ?lock_txn_files,
-            "properties" => ?self.properties);
+            "lock_txn_files" => ?lock_txn_files.iter().map(|x| x.start_ts()).collect::<Vec<_>>(),
+            "properties" => ?self.properties.multi_get(PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY));
         let new_data = ShardData::new(
             shard_data.range.clone(),
             mem_tbls,
@@ -1424,6 +1424,14 @@ impl Properties {
     pub fn get(&self, key: &str) -> Option<Bytes> {
         let bin = self.m.get(key)?;
         Some(bin.value().clone())
+    }
+
+    pub fn multi_get(&self, keys: &[&str]) -> Vec<(String, Bytes)> {
+        self.m
+            .iter()
+            .filter(|x| keys.contains(&x.key().as_str()))
+            .map(|x| (x.key().clone(), x.value().clone()))
+            .collect()
     }
 
     pub fn remove(&self, key: &str) {
