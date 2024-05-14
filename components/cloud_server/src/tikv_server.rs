@@ -395,6 +395,9 @@ impl TikvServer {
 
         tikv_util::set_panic_hook(config.abort_on_panic, &config.storage.data_dir);
 
+        // Init memory related settings.
+        config.memory.init();
+
         info!(
             "using config";
             "config" => serde_json::to_string(&config).unwrap(),
@@ -684,9 +687,9 @@ impl TikvServer {
             self.security_mgr.clone(),
         );
         copr.set_remote_url(
-            self.config.dfs.remote_analyzer_addr.clone(),
+            self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
-            self.config.kvengine.remote_coprocessor_min_blocks,
+            self.config.kvengine.remote_coprocessor_min_blocks_size,
         );
         // Create server
         let server = Server::new(
@@ -893,7 +896,6 @@ impl TikvServer {
                 self.cfg_controller.take().unwrap(),
                 Arc::new(self.config.security.clone()),
                 self.router.clone(),
-                self.store_path.clone(),
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
             ) {
@@ -988,11 +990,9 @@ impl TikvServer {
     )> {
         let kv_engine_path = PathBuf::from(&conf.storage.data_dir).join(Path::new("db"));
         let mut kv_opts = kvengine::Options::default();
+        let total_mem = SysQuota::memory_limit_in_bytes();
         let capacity = match conf.storage.block_cache.capacity {
-            None => {
-                let total_mem = SysQuota::memory_limit_in_bytes();
-                ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize
-            }
+            None => ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize,
             Some(c) => c.0 as usize,
         };
         kv_opts.local_dir = kv_engine_path;
@@ -1023,6 +1023,7 @@ impl TikvServer {
                 )
             });
         kv_opts.table_builder_options.flush_split_l0 = conf.kvengine.flush_split_l0;
+        kv_opts.blob_table_build_options = conf.kvengine.blob_table_build_options;
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
         kv_opts.enable_inner_key_offset = conf.enable_inner_key_offset;
         kv_opts.max_del_range_delay = conf.kvengine.max_del_range_delay.into();
@@ -1040,6 +1041,13 @@ impl TikvServer {
             conf.storage.flow_control.max_region_speed_limit.0;
         kv_opts.flow_control.min_region_speed_limit =
             conf.storage.flow_control.min_region_speed_limit.0;
+
+        kv_opts.txn_file_worker_pool_size =
+            conf.kvengine.txn_file_worker_pool_size.unwrap_or_else(|| {
+                // 32GB -> 16, 16GB -> 8
+                let size = (total_mem >> 30) as usize / 2;
+                size.clamp(2, 64)
+            });
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));

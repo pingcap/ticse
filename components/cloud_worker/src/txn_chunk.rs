@@ -5,7 +5,10 @@ use std::sync::Arc;
 use bytes::Buf;
 use http::{header, Request, Response, StatusCode};
 use hyper::Body;
-use kvengine::{dfs::Dfs, table::txn_file::TxnChunkBuilder};
+use kvengine::{
+    dfs::Dfs,
+    table::{txn_file::TxnChunkBuilder, ChecksumType},
+};
 
 use crate::{
     common::{get_body, make_response},
@@ -49,7 +52,7 @@ pub(crate) async fn create_txn_chunk(
     let data_len = body.len() - 4;
     let checksum = (&body[data_len..]).get_u32_le();
     let mut body_buf = &body[..data_len];
-    if crc32c::crc32c(body_buf) != checksum {
+    if ChecksumType::Crc32.checksum(body_buf) != checksum {
         return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
     }
     let mut txn_chunk_builder = TxnChunkBuilder::new(4096);
@@ -89,8 +92,10 @@ mod tests {
     use http::Method;
     use kvengine::{
         dfs::{Dfs, InMemFs},
-        table::{sstable::InMemFile, TxnChunk, TxnCtx, TxnFile, TxnFileId, TxnFileIterator},
-        Iterator, UserMeta,
+        table::{
+            sstable::InMemFile, InnerKey, TxnChunk, TxnCtx, TxnFile, TxnFileId, TxnFileIterator,
+        },
+        Iterator, UserMeta, GLOBAL_SHARD_END_KEY,
     };
 
     use crate::txn_chunk::{create_txn_chunk, CreateTxnChunkResp};
@@ -108,7 +113,7 @@ mod tests {
             buf.put_u32_le(val.len() as u32);
             buf.extend_from_slice(val.as_bytes());
         }
-        let check_sum = crc32c::crc32c(buf);
+        let check_sum = crc32fast::hash(buf);
         buf.put_u32_le(check_sum);
         let chunk_id = 155;
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
@@ -135,7 +140,9 @@ mod tests {
         assert!(!chunk_data.is_empty());
         let txn_chunk = TxnChunk::new(Arc::new(InMemFile::new(155, chunk_data)), None).unwrap();
         let user_meta = UserMeta::new(1, 2).to_array().to_vec();
-        let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2);
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
         let txn_file = TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
         let mut iter = TxnFileIterator::new(txn_file, false);
         iter.rewind();

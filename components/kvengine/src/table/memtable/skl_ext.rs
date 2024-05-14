@@ -92,7 +92,7 @@ impl SkipListExt {
         outer_owner: &mut Vec<u8>,
     ) -> Value {
         if let Some(v) = self.try_get_from_txn_file(key, version, outer_owner) {
-            return encode_val_to_outer_val_owner(v, outer_owner);
+            return v;
         }
         let v = self.skl.get_with_hint(key.deref(), version, h);
         if v.is_valid() {
@@ -103,7 +103,7 @@ impl SkipListExt {
 
     pub fn get(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
         if let Some(v) = self.try_get_from_txn_file(key, version, outer_owner) {
-            return encode_val_to_outer_val_owner(v, outer_owner);
+            return v;
         }
         let v = self.skl.get(key.deref(), version);
         if v.is_valid() {
@@ -115,13 +115,13 @@ impl SkipListExt {
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
         if let Some(txn_file) = self.txn_file.as_ref() {
             let (op, val) = txn_file.get_value(key, outer_owner);
-            if val.is_valid() && val.version > version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
+            if val.is_valid() && val.version >= version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
             {
                 return val;
             }
         }
-        let v = self.skl.get(key.deref(), version);
-        if v.is_valid() && v.version > version {
+        let v = self.skl.get_newer(key.deref(), version);
+        if v.is_valid() {
             return encode_val_to_outer_val_owner(v, outer_owner);
         }
         Value::new()
@@ -153,7 +153,7 @@ mod tests {
             txn_file::{TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT},
             InnerKey,
         },
-        UserMeta, WRITE_CF,
+        UserMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
     };
 
     fn new_key(i: i32) -> String {
@@ -202,7 +202,15 @@ mod tests {
         let txn_file_chunk_file = Arc::new(InMemFile::new(1, txn_file_chunk_data));
         let txn_file_chunk = TxnChunk::new(txn_file_chunk_file, None).unwrap();
         let user_meta = UserMeta::new(102, 103).to_array().to_vec();
-        let txn_ctx = TxnCtx::new(user_meta.into(), Bytes::new(), 103);
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_ctx = TxnCtx::new(
+            user_meta.into(),
+            Bytes::new(),
+            103,
+            lower_bound,
+            upper_bound,
+        );
         let txn_file_id = TxnFileId::new(1, 1, 102);
         let txn_file = TxnFile::new(txn_file_id, vec![txn_file_chunk], txn_ctx).unwrap();
         let skl_ext = SkipListExt::new(skl).add_txn_file(txn_file);
@@ -233,22 +241,15 @@ mod tests {
 
         // test get newer.
         let key = new_key(10);
+        let inner_key = InnerKey::from_inner_buf(key.as_bytes());
         let mut outer_key_owner = vec![];
-        let val = skl_ext.get_newer(
-            InnerKey::from_inner_buf(key.as_bytes()),
-            102,
-            &mut outer_key_owner,
-        );
+        let mut val = skl_ext.get_newer(inner_key, 102, &mut outer_key_owner);
         assert!(val.is_valid());
         assert_eq!(val.version, 103);
-
-        let key = new_key(10);
-        let mut outer_key_owner = vec![];
-        let val = skl_ext.get_newer(
-            InnerKey::from_inner_buf(key.as_bytes()),
-            103,
-            &mut outer_key_owner,
-        );
+        val = skl_ext.get_newer(inner_key, 103, &mut outer_key_owner);
+        assert!(val.is_valid());
+        assert_eq!(val.version, 103);
+        val = skl_ext.get_newer(inner_key, 104, &mut outer_key_owner);
         assert!(!val.is_valid());
 
         // test iterator.

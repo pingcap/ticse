@@ -3,18 +3,20 @@
 use std::{cmp::Ordering, iter::Iterator as StdIterator, mem, ops::Deref};
 
 use api_version::ApiV2;
-use bytes::Bytes;
 use kvengine::{
     table::txn_file::{TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_INSERT},
+    txn_chunk_manager::TxnChunkManager,
     Iterator, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
 };
 use kvenginepb::TxnFileRef;
-use kvproto::kvrpcpb::{Context, WriteConflictReason};
+use kvproto::kvrpcpb::WriteConflictReason;
+use protobuf::Message;
 use tikv_kv::{Snapshot, WriteData};
 use txn_types::{Key, LockType, TimeStamp, WriteType};
 
 use crate::storage::{
     lock_manager::LockManager,
+    mvcc,
     mvcc::{CloudReader, ErrorInner, TxnCommitRecord},
     txn::{
         commands::{
@@ -22,7 +24,7 @@ use crate::storage::{
             ResolveLockLite, ResolveLockReadPhase, ResponsePolicy, Rollback, TxnHeartBeat,
             WriteCommand, WriteContext, WriteResult,
         },
-        Command, Lock,
+        Command, Error, Lock, Result,
     },
     types, ProcessResult, TxnStatus,
 };
@@ -31,6 +33,8 @@ pub struct TxnFileCommand {
     pub txn_file_ref: TxnFileRef,
     modified: bool,
     pub lock_prefix: Option<txn_types::Lock>,
+    // `txn_file` represents the request data from command. Get existed locks from
+    // `SnapAccess::get_lock_txn_file()`.
     pub txn_file: TxnFile,
     pub inner_cmd: Option<Box<Command>>,
 }
@@ -45,8 +49,8 @@ impl TxnFileCommand {
             Some(txn_types::Lock::parse(&txn_file_ref.lock_val_prefix).unwrap())
         };
         info!(
-            "new txn file command {:?}, lock {:?}",
-            txn_file_ref, lock_prefix
+            "new txn file command {:?}, txn_file_ref {:?}, lock {:?}",
+            inner_cmd, txn_file_ref, lock_prefix
         );
         Command::TxnFile(TxnFileCommand {
             inner_cmd: Some(Box::new(inner_cmd)),
@@ -57,7 +61,7 @@ impl TxnFileCommand {
         })
     }
 
-    fn build_prewrite_txn_file_ref(req: &Prewrite) -> TxnFileRef {
+    fn build_prewrite_txn_file_ref(req: &Prewrite, snap: &SnapAccess) -> TxnFileRef {
         let mut lock = txn_types::Lock::new(
             LockType::Put,
             req.primary.clone(),
@@ -75,75 +79,61 @@ impl TxnFileCommand {
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.start_ts.into_inner());
         txn_file_ref.set_chunk_ids(req.txn_file_chunks.clone());
+        txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
+        txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
         txn_file_ref
     }
 
-    fn build_commit_txn_file_ref(req: &Commit, engine: &kvengine::Engine) -> TxnFileRef {
+    fn build_commit_txn_file_ref(req: &Commit, snap: &SnapAccess) -> TxnFileRef {
         let mut txn_file_ref = TxnFileRef::new();
         let user_meta = UserMeta::new(req.lock_ts.into_inner(), req.commit_ts.into_inner());
         txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(user_meta.start_ts);
-        let chunk_ids = Self::get_region_txn_file_chunks(engine, req.get_ctx(), user_meta.start_ts);
-        txn_file_ref.set_chunk_ids(chunk_ids);
+        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
         txn_file_ref
     }
 
-    fn build_rollback_txn_file_ref(req: &Rollback, engine: &kvengine::Engine) -> TxnFileRef {
+    fn build_rollback_txn_file_ref(req: &Rollback, snap: &SnapAccess) -> TxnFileRef {
         let mut txn_file_ref = TxnFileRef::new();
         let user_meta = UserMeta::new(req.start_ts.into_inner(), 0);
         txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(user_meta.start_ts);
-        let chunk_ids = Self::get_region_txn_file_chunks(engine, req.get_ctx(), user_meta.start_ts);
-        txn_file_ref.set_chunk_ids(chunk_ids);
+        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
         txn_file_ref
     }
 
-    fn build_txn_heartbeat_txn_file_ref(
-        req: &TxnHeartBeat,
-        engine: &kvengine::Engine,
-    ) -> TxnFileRef {
+    fn build_txn_heartbeat_txn_file_ref(req: &TxnHeartBeat, snap: &SnapAccess) -> TxnFileRef {
         let mut txn_file_ref = TxnFileRef::new();
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.start_ts.into_inner());
-        // lock_prefix will be set on process_write.
-        let chunk_ids =
-            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.start_ts.into_inner());
-        txn_file_ref.set_chunk_ids(chunk_ids);
+        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
         txn_file_ref
     }
 
-    fn build_check_txn_status_txn_file_ref(
-        req: &CheckTxnStatus,
-        engine: &kvengine::Engine,
-    ) -> TxnFileRef {
+    fn build_check_txn_status_txn_file_ref(req: &CheckTxnStatus, snap: &SnapAccess) -> TxnFileRef {
         let mut txn_file_ref = TxnFileRef::new();
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.ts().into_inner());
-        // lock_prefix will be set on process_write.
-        let chunk_ids =
-            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.ts().into_inner());
-        txn_file_ref.set_chunk_ids(chunk_ids);
+        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
         txn_file_ref
     }
 
     fn build_resolve_lock_lite_txn_file_ref(
         req: &ResolveLockLite,
-        engine: &kvengine::Engine,
+        snap: &SnapAccess,
     ) -> TxnFileRef {
         let mut txn_file_ref = TxnFileRef::new();
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.ts().into_inner());
         let user_meta = UserMeta::new(req.start_ts.into_inner(), req.commit_ts.into_inner());
         txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-        let chunk_ids =
-            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.ts().into_inner());
-        txn_file_ref.set_chunk_ids(chunk_ids);
+        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
         txn_file_ref
     }
 
-    fn build_resolve_lock_txn_file_ref(req: &ResolveLock, engine: &kvengine::Engine) -> TxnFileRef {
+    fn build_resolve_lock_txn_file_ref(req: &ResolveLock, snap: &SnapAccess) -> TxnFileRef {
         // If there are multiple txn file transactions to resolve, we resolve them one
         // by one until txn_file_status map is empty.
         let (txn_id, commit_ts) = req.txn_file_status.iter().next().unwrap();
@@ -152,106 +142,66 @@ impl TxnFileCommand {
         txn_file_ref.set_start_ts(req.ts().into_inner());
         let user_meta = UserMeta::new(txn_id.into_inner(), commit_ts.into_inner());
         txn_file_ref.set_user_meta(user_meta.to_array().to_vec());
-        let chunk_ids =
-            Self::get_region_txn_file_chunks(engine, req.get_ctx(), req.ts().into_inner());
-        txn_file_ref.set_chunk_ids(chunk_ids);
+        Self::build_txn_file_ref_from_region(snap, txn_file_ref.start_ts, &mut txn_file_ref);
         txn_file_ref
     }
 
-    fn try_build_txn_file_ref(cmd: &Command, engine: &kvengine::Engine) -> Option<TxnFileRef> {
-        match cmd {
+    fn try_build_txn_file_ref(cmd: &Command, snap: &SnapAccess) -> Result<TxnFileRef> {
+        debug_assert!(cmd.can_build_txn_file());
+        Ok(match cmd {
             Command::Prewrite(req) => {
-                if !req.txn_file_chunks.is_empty() {
-                    return Some(Self::build_prewrite_txn_file_ref(req));
+                if !req.mutations.is_empty() {
+                    return Err(box_err!(
+                        "invalid txn file prewrite with mutations {:?}",
+                        cmd
+                    ));
                 }
-                assert!(!req.mutations.is_empty());
+                Self::build_prewrite_txn_file_ref(req, snap)
             }
-            Command::Commit(req) => {
-                if req.is_txn_file {
-                    return Some(Self::build_commit_txn_file_ref(req, engine));
-                }
-            }
-            Command::Rollback(req) => {
-                if req.is_txn_file {
-                    return Some(Self::build_rollback_txn_file_ref(req, engine));
-                }
-            }
-            Command::TxnHeartBeat(req) => {
-                if req.is_txn_file {
-                    return Some(Self::build_txn_heartbeat_txn_file_ref(req, engine));
-                }
-            }
-            Command::CheckTxnStatus(req) => {
-                if req.is_txn_file {
-                    return Some(Self::build_check_txn_status_txn_file_ref(req, engine));
-                }
-            }
-            Command::ResolveLockLite(req) => {
-                if req.is_txn_file {
-                    return Some(Self::build_resolve_lock_lite_txn_file_ref(req, engine));
-                }
-            }
-            Command::ResolveLock(req) => {
-                if !req.txn_file_status.is_empty() {
-                    return Some(Self::build_resolve_lock_txn_file_ref(req, engine));
-                }
-            }
-            Command::AcquirePessimisticLock(_) => {}
-            Command::AcquirePessimisticLockResumed(_) => {}
-            Command::PrewritePessimistic(_) => {}
-            Command::PessimisticRollback(_) => {}
-            Command::Cleanup(_) => {}
-            Command::CheckSecondaryLocks(_) => {}
-            Command::ResolveLockReadPhase(_) => {}
-            Command::Pause(_) => {}
-            Command::MvccByKey(_) => {}
-            Command::MvccByStartTs(_) => {}
-            Command::RawCompareAndSwap(_) => {}
-            Command::RawAtomicStore(_) => {}
-            Command::FlashbackToVersionReadPhase(_) => {}
-            Command::FlashbackToVersion(_) => {}
-            Command::TxnFile(_) => {}
-        }
-        None
+            Command::Commit(req) => Self::build_commit_txn_file_ref(req, snap),
+            Command::Rollback(req) => Self::build_rollback_txn_file_ref(req, snap),
+            Command::TxnHeartBeat(req) => Self::build_txn_heartbeat_txn_file_ref(req, snap),
+            Command::CheckTxnStatus(req) => Self::build_check_txn_status_txn_file_ref(req, snap),
+            Command::ResolveLockLite(req) => Self::build_resolve_lock_lite_txn_file_ref(req, snap),
+            Command::ResolveLock(req) => Self::build_resolve_lock_txn_file_ref(req, snap),
+            _ => unreachable!("unexpected command {:?}", cmd),
+        })
     }
 
-    pub(crate) fn try_from(cmd: Command, engine: &kvengine::Engine) -> (Command, Vec<u64>) {
-        if let Some(txn_file_ref) = Self::try_build_txn_file_ref(&cmd, engine) {
-            let txn_chunk_manager = engine.get_txn_chunk_manager();
-            if !txn_chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids()) {
-                return (cmd, txn_file_ref.get_chunk_ids().to_vec());
-            }
-            let mut txn_chunks = vec![];
-            let start_ts = txn_file_ref.start_ts;
-            let user_meta = Bytes::copy_from_slice(&txn_file_ref.user_meta);
-            let lock_val_prefix = Bytes::copy_from_slice(&txn_file_ref.lock_val_prefix);
-            let txn_ctx = TxnCtx::new(user_meta, lock_val_prefix, 0);
-            for &chunk_id in &txn_file_ref.chunk_ids {
-                txn_chunk_manager.prepare(chunk_id).unwrap();
-                let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
-                txn_chunks.push(txn_chunk);
-            }
-            let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
-            let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
-            return (Self::new(cmd, txn_file_ref, txn_file), vec![]);
+    pub(crate) fn try_from<S: Snapshot>(
+        cmd: Command,
+        snapshot: S,
+        txn_chunk_manager: TxnChunkManager,
+    ) -> Result<Command> {
+        let snap = snapshot.get_kvengine_snap().unwrap();
+        let txn_file_ref = Self::try_build_txn_file_ref(&cmd, snap)?;
+        let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
+        let start_ts = txn_file_ref.start_ts;
+        let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
+        for &chunk_id in &txn_file_ref.chunk_ids {
+            let txn_chunk = txn_chunk_manager
+                .get(chunk_id)
+                .ok_or_else(|| -> Error { box_err!("txn chunk not prepared: {}", chunk_id) })?;
+            txn_chunks.push(txn_chunk);
         }
-        (cmd, vec![])
+        let txn_file_id = TxnFileId::new(cmd.ctx().region_id, txn_file_ref.shard_ver, start_ts);
+        let txn_file = TxnFile::new(txn_file_id, txn_chunks, txn_ctx).unwrap();
+        Ok(Self::new(cmd, txn_file_ref, txn_file))
     }
 
-    // if the txn file chunks not found, it's ok that we
-    fn get_region_txn_file_chunks(
-        engine: &kvengine::Engine,
-        ctx: &Context,
+    fn build_txn_file_ref_from_region(
+        snap: &SnapAccess,
         start_ts: u64,
-    ) -> Vec<u64> {
-        let region_id = ctx.get_region_id();
-        let snap = engine.get_snap_access(region_id);
-        if snap.is_none() {
-            return vec![];
+        txn_file_ref: &mut TxnFileRef,
+    ) {
+        if let Some(txn_file) = snap.get_lock_txn_file(start_ts) {
+            txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
+            txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
+            txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+        } else {
+            txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
+            txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
         }
-        snap.unwrap()
-            .get_lock_txn_file(start_ts)
-            .map_or(vec![], |x| x.chunk_ids())
     }
 
     fn get_conflict_lock(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, txn_types::Lock)> {
@@ -392,25 +342,76 @@ impl TxnFileCommand {
         Ok(None)
     }
 
+    // Return Ok(None) when all keys are out of region, and the status of txn is
+    // unknown.
+    fn check_txn_commit_record_by_keys(
+        &self,
+        keys: &[Key],
+        start_ts: TimeStamp,
+        commit_ts: TimeStamp,
+        snap_access: &SnapAccess,
+    ) -> crate::storage::mvcc::Result<Option<TimeStamp>> {
+        let mut reader = CloudReader::new(snap_access.clone(), true);
+        for key in keys {
+            let raw_key = key.to_raw()?;
+            if snap_access.get_start_key() <= raw_key.as_slice()
+                && raw_key.as_slice() < snap_access.get_end_key()
+            {
+                return match reader.get_txn_commit_record(key, start_ts)?.info() {
+                    Some((_, WriteType::Rollback)) | None => {
+                        // None: related Rollback has been collapsed.
+                        // Rollback: rollback by concurrent transaction.
+                        info!(
+                            "txn conflict (lock not found)";
+                            "key" => %key,
+                            "start_ts" => start_ts,
+                            "commit_ts" => commit_ts,
+                        );
+                        Err(ErrorInner::TxnLockNotFound {
+                            start_ts,
+                            commit_ts,
+                            key: raw_key,
+                        }
+                        .into())
+                    }
+                    // Committed by concurrent transaction.
+                    Some((commit_ts, WriteType::Put))
+                    | Some((commit_ts, WriteType::Delete))
+                    | Some((commit_ts, WriteType::Lock)) => Ok(Some(commit_ts)),
+                };
+            }
+        }
+        Ok(None)
+    }
+
     fn process_commit(
         &mut self,
         snap_access: &SnapAccess,
         commit_ts: TimeStamp,
+        keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
-            if conflict_lock.ts != self.ts() {
-                return Err(ErrorInner::TxnLockNotFound {
-                    start_ts: self.ts(),
+        let start_ts = self.ts();
+        if commit_ts <= start_ts {
+            return Err(box_err!(
+                "Invalid transaction tso with start_ts:{start_ts}, commit_ts:{commit_ts}"
+            ));
+        }
+        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
+            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
+            debug_assert_eq!(lock.ts, self.ts());
+            if commit_ts < lock.min_commit_ts {
+                info!(
+                    "trying to commit with smaller commit_ts than min_commit_ts";
+                    "lock" => ?lock,
+                    "start_ts" => start_ts,
+                    "commit_ts" => commit_ts,
+                    "min_commit_ts" => lock.min_commit_ts,
+                );
+                return Err(ErrorInner::CommitTsExpired {
+                    start_ts,
                     commit_ts,
-                    key,
-                }
-                .into());
-            }
-            if conflict_lock.is_pessimistic_lock() {
-                return Err(ErrorInner::LockTypeNotMatch {
-                    start_ts: self.ts(),
-                    key,
-                    pessimistic: true,
+                    key: lock.primary.clone(),
+                    min_commit_ts: lock.min_commit_ts,
                 }
                 .into());
             }
@@ -418,14 +419,15 @@ impl TxnFileCommand {
             return Ok(ProcessResult::TxnStatus {
                 txn_status: TxnStatus::committed(commit_ts),
             });
-        }
-        if let Some(commit_ts) = self.check_txn_commit_record(snap_access)? {
-            return Ok(ProcessResult::TxnStatus {
-                txn_status: TxnStatus::committed(commit_ts),
-            });
-        }
-        if let Some((_, user_meta)) = self.get_conflict_write(snap_access) {
-            if user_meta.start_ts == self.txn_file_ref.start_ts {
+        } else if let Some(keys) = keys.as_ref() {
+            if let Some(_new_commit_ts) = self.check_txn_commit_record_by_keys(
+                keys.as_slice(),
+                start_ts,
+                commit_ts,
+                snap_access,
+            )? {
+                // Normal txn return the commit_ts in request other than the committed record.
+                // We keep the same here.
                 return Ok(ProcessResult::TxnStatus {
                     txn_status: TxnStatus::committed(commit_ts),
                 });
@@ -442,20 +444,44 @@ impl TxnFileCommand {
     fn process_rollback(
         &mut self,
         snap_access: &SnapAccess,
+        keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if snap_access
-            .get_lock_txn_file(self.txn_file_ref.start_ts)
-            .is_none()
-        {
-            return Err(ErrorInner::TxnLockNotFound {
-                start_ts: self.txn_file_ref.start_ts.into(),
+        let start_ts = self.ts();
+        if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
+            // TODO: remove this check when it's stable enough.
+            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
+            debug_assert_eq!(lock.ts, start_ts);
+
+            self.modified = true;
+            Ok(ProcessResult::Res)
+        } else if let Some(keys) = keys {
+            let mut cloud_reader = CloudReader::new(snap_access.clone(), true);
+            for key in keys {
+                match self.process_check_txn_status_missing_lock(&mut cloud_reader, key.clone())? {
+                    TxnStatus::RolledBack | TxnStatus::LockNotExist => {}
+                    TxnStatus::Committed { commit_ts } => {
+                        return Err(ErrorInner::Committed {
+                            start_ts: self.ts(),
+                            commit_ts,
+                            key: key.into_raw()?,
+                        }
+                        .into());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            // Note: normal txn will proceed to write the rollback record when lock not
+            // exist. But we can not do so here because when lock file not
+            // exist, we don't know all the keys.
+            Ok(ProcessResult::Res)
+        } else {
+            Err(ErrorInner::TxnLockNotFound {
+                start_ts,
                 commit_ts: Default::default(),
                 key: vec![],
             }
-            .into());
+            .into())
         }
-        self.modified = true;
-        Ok(ProcessResult::Res)
     }
 
     fn process_check_txn_status(
@@ -475,7 +501,8 @@ impl TxnFileCommand {
                 );
             }
         }
-        self.process_check_txn_status_missing_lock(&mut reader, primary_key)
+        let txn_status = self.process_check_txn_status_missing_lock(&mut reader, primary_key)?;
+        Ok(ProcessResult::TxnStatus { txn_status })
     }
 
     fn process_check_txn_status_lock_exists(
@@ -505,10 +532,11 @@ impl TxnFileCommand {
 
                 if lock.min_commit_ts < current_ts {
                     lock.min_commit_ts = current_ts;
-                    lock.short_value = None;
-                    self.txn_file_ref.set_lock_val_prefix(lock.to_bytes());
-                    self.modified = true;
                 }
+
+                lock.short_value = None;
+                self.txn_file_ref.set_lock_val_prefix(lock.to_bytes());
+                self.modified = true;
             }
 
             // As long as the primary lock's min_commit_ts > caller_start_ts, locks belong
@@ -529,7 +557,7 @@ impl TxnFileCommand {
         &mut self,
         reader: &mut CloudReader,
         primary_key: Key,
-    ) -> crate::storage::mvcc::Result<ProcessResult> {
+    ) -> crate::storage::mvcc::Result<TxnStatus> {
         let txn_status =
             match reader.get_txn_commit_record(&primary_key, self.txn_file_ref.start_ts.into())? {
                 TxnCommitRecord::SingleRecord { commit_ts, write } => {
@@ -542,7 +570,7 @@ impl TxnFileCommand {
                 TxnCommitRecord::None { .. } => TxnStatus::LockNotExist,
                 _ => unreachable!(),
             };
-        Ok(ProcessResult::TxnStatus { txn_status })
+        Ok(txn_status)
     }
 
     fn process_txn_heartbeat(
@@ -583,12 +611,23 @@ impl TxnFileCommand {
         &mut self,
         snap_access: &SnapAccess,
         commit_ts: TimeStamp,
+        resolve_keys: Option<Vec<Key>>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
-        if commit_ts.is_zero() {
-            return self.process_rollback(snap_access);
+        let res = if commit_ts.is_zero() {
+            self.process_rollback(snap_access, resolve_keys)
+        } else {
+            self.process_commit(snap_access, commit_ts, resolve_keys)
+        };
+        match res {
+            Ok(_) => Ok(ProcessResult::Res),
+            Err(err @ mvcc::Error(box ErrorInner::TxnLockNotFound { .. })) => {
+                // If the lock is not found, it means the transaction is already committed or
+                // rollbacked by others. We can safely ignore it.
+                info!("process_resolve_txn_lock: txn lock not found"; "err" => ?err, "start_ts" => self.ts());
+                Ok(ProcessResult::Res)
+            }
+            Err(err) => Err(err),
         }
-        self.process_commit(snap_access, commit_ts)?;
-        Ok(ProcessResult::Res)
     }
 
     fn process_resolve_lock(
@@ -597,7 +636,7 @@ impl TxnFileCommand {
         mut resolve_lock: ResolveLock,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let um = UserMeta::from_slice(self.txn_file_ref.get_user_meta());
-        self.process_resolve_txn_lock(snap_access, um.commit_ts.into())?;
+        self.process_resolve_txn_lock(snap_access, um.commit_ts.into(), None)?;
         resolve_lock.txn_file_status.remove(&self.ts());
         if resolve_lock.txn_file_status.is_empty() && resolve_lock.txn_status.is_empty() {
             // All locks are resolved.
@@ -639,7 +678,11 @@ impl CommandExt for TxnFileCommand {
     }
 
     fn write_bytes(&self) -> usize {
-        self.txn_file.size() * 64 * 1024 * 1024
+        let mut bytes = self.txn_file_ref.compute_size() as usize;
+        if let Command::Prewrite(_) = self.inner_cmd.as_ref().unwrap().as_ref() {
+            bytes += self.txn_file.size();
+        }
+        bytes
     }
 
     fn gen_lock(&self) -> Lock {
@@ -665,10 +708,14 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let cmd = mem::take(&mut self.inner_cmd).unwrap();
         let ctx = cmd.ctx().clone();
+        info!("txn file process write"; "cmd" => ?cmd, "txn_file_ref" => ?self.txn_file_ref, "ctx" => ?ctx, "snap" => ?snap);
+
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap)?,
-            Command::Commit(commit) => self.process_commit(snap, commit.commit_ts)?,
-            Command::Rollback(_) => self.process_rollback(snap)?,
+            Command::Commit(commit) => {
+                self.process_commit(snap, commit.commit_ts, Some(commit.keys))?
+            }
+            Command::Rollback(rollback) => self.process_rollback(snap, Some(rollback.keys))?,
             Command::TxnHeartBeat(txn_heartbeat) => {
                 let primary_key = txn_heartbeat.primary_key.to_raw().unwrap();
                 self.process_txn_heartbeat(snap, primary_key, txn_heartbeat.advise_ttl)?
@@ -681,7 +728,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
             )?,
             Command::ResolveLock(resolve) => self.process_resolve_lock(snap, resolve)?,
             Command::ResolveLockLite(resolve) => {
-                self.process_resolve_txn_lock(snap, resolve.commit_ts)?
+                self.process_resolve_txn_lock(snap, resolve.commit_ts, Some(resolve.resolve_keys))?
             }
             _ => {
                 return Err(box_err!("unsupported txn file command"));
@@ -722,5 +769,13 @@ impl std::fmt::Display for TxnFileCommand {
 impl std::fmt::Debug for TxnFileCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self)
+    }
+}
+
+pub(crate) fn command_chunks_to_load(cmd: &Command) -> &[u64] {
+    if let Command::Prewrite(req) = cmd {
+        &req.txn_file_chunks
+    } else {
+        &[]
     }
 }

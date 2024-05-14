@@ -79,8 +79,8 @@ use crate::{
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
             commands::{
-                self, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks, ResponsePolicy,
-                WriteContext, WriteResult, WriteResultLockInfo,
+                self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
+                ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -384,21 +384,19 @@ impl<L: LockManager> SchedulerInner<L> {
     ///
     /// Returns a deadline error if the deadline is exceeded. Returns the `Task`
     /// if all latches are acquired, returns `None` otherwise.
-    fn acquire_lock_on_wakeup(&self, cid: u64) -> Result<Option<Task>, StorageError> {
+    fn acquire_lock_on_wakeup(
+        &self,
+        cid: u64,
+    ) -> Result<Option<Task>, (u64 /* region_id */, StorageError)> {
         let mut task_slot = self.get_task_slot(cid);
         let tctx = task_slot.get_mut(&cid).unwrap();
-        // Check deadline early during acquiring latches to avoid expired requests
-        // blocking other requests.
-        if let Err(e) = tctx.task.as_ref().unwrap().cmd.deadline().check() {
-            // `acquire_lock_on_wakeup` is called when another command releases its locks
-            // and wakes up command `cid`. This command inserted its lock before
-            // and now the lock is at the front of the queue. The actual
-            // acquired count is one more than the `owned_count` recorded in the
-            // lock, so we increase one to make `release` work.
-            tctx.lock.owned_count += 1;
-            return Err(e.into());
-        }
         if self.latches.acquire(&mut tctx.lock, cid) {
+            // Check deadline early.
+            // TODO: implement a fast path to release without acquiring the latch.
+            if let Err(e) = tctx.task.as_ref().unwrap().cmd.deadline().check() {
+                info!("acquire_lock_on_wakeup: deadline exceeded"; "cid" => cid, "lock" => ?tctx.lock);
+                return Err((tctx.lock.region_id, e.into()));
+            }
             tctx.on_schedule();
             return Ok(tctx.task.take());
         }
@@ -555,30 +553,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .get(priority_tag)
             .inc();
 
-        let (cmd, load_chunks) = if let Some(engine) = self.inner.engine.as_ref() {
-            TxnFileCommand::try_from(cmd, engine)
-        } else {
-            (cmd, vec![])
-        };
-        if !load_chunks.is_empty() {
-            let cloned_sched = self.clone();
-            let engine = self.inner.engine.as_ref().unwrap().clone();
-            std::thread::spawn(move || {
-                let manager = engine.get_txn_chunk_manager();
-                for chunk_id in load_chunks {
-                    if let Err(err) = manager.prepare(chunk_id) {
-                        callback.execute(ProcessResult::Failed {
-                            err: StorageErrorInner::Other(box_err!(err)).into(),
-                        });
-                        return;
-                    }
-                }
-                cloned_sched.schedule_command(Some(cid), cmd, callback, prepared_latches);
-            });
+        let region_id = cmd.ctx().get_region_id();
+        tikv_util::set_current_region(region_id);
+        if cmd.can_build_txn_file() {
+            self.build_and_schedule_txn_file_cmd(tag, cid, cmd, callback, prepared_latches);
             return;
         }
         let ts = cmd.ts().into_inner();
-        let region_id = cmd.ctx().get_region_id();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner
@@ -666,7 +647,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 self.execute(task);
             }
             Ok(None) => {}
-            Err(err) => {
+            Err((region_id, err)) => {
                 // Spawn the finish task to the pool to avoid stack overflow
                 // when many queuing tasks fail successively.
                 let this = self.clone();
@@ -674,6 +655,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     .worker_pool
                     .pool
                     .spawn(async move {
+                        tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     })
                     .unwrap();
@@ -1769,6 +1751,93 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 .lock_wait_queues
                 .push_lock_wait(entry, Default::default());
         }
+    }
+
+    // Build commands with `can_build_txn_file() == true` to TxnFileCommand, and
+    // re-schedule it.
+    fn build_and_schedule_txn_file_cmd(
+        &self,
+        tag: CommandKind,
+        cid: u64,
+        cmd: Command,
+        callback: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+    ) {
+        let sched = self.clone();
+        let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
+        let worker_pool = manager.worker_pool().clone();
+        let mut start = Instant::now();
+        worker_pool.spawn_blocking(move || {
+            let region_id = cmd.ctx().get_region_id();
+            tikv_util::set_current_region(region_id);
+
+            let wait_dur = start.saturating_elapsed();
+            start = Instant::now();
+            let chunks_id = txn_file::command_chunks_to_load(&cmd);
+            if let Err(err) = manager.prepare_txn_chunks(chunks_id) {
+                callback.execute(ProcessResult::Failed {
+                    err: StorageErrorInner::Other(box_err!(err)).into(),
+                });
+                return;
+            }
+            let prepare_dur = start.saturating_elapsed();
+            SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
+                .get(tag)
+                .prepare
+                .observe(prepare_dur.as_secs_f64());
+            info!("build_and_schedule_txn_file_cmd: prepare txn file chunks";
+                "region_id" => region_id,
+                "cid" => cid,
+                "chunks_id" => ?chunks_id,
+                "chunks_count" => chunks_id.len(),
+                "wait_dur" => ?wait_dur,
+                "prepare_dur" => ?prepare_dur,
+            );
+
+            sched
+                .clone()
+                .get_sched_pool(cmd.priority())
+                .pool
+                .spawn(async move {
+                    let snap_ctx = SnapContext {
+                        pb_ctx: cmd.ctx(),
+                        ..Default::default()
+                    };
+                    match unsafe {
+                        with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx))
+                    }
+                    .await
+                    {
+                        Ok(snapshot) => {
+                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                            let txn_file_cmd =
+                                match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                                    Ok(txn_file_cmd) => txn_file_cmd,
+                                    Err(err) => {
+                                        callback.execute(ProcessResult::Failed {
+                                            err: StorageError::from(err),
+                                        });
+                                        return;
+                                    }
+                                };
+                            sched.schedule_command(
+                                Some(cid),
+                                txn_file_cmd,
+                                callback,
+                                prepared_latches,
+                            );
+                        }
+                        Err(err) => {
+                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+                            info!("get snapshot failed"; "cid" => cid, "err" => ?err);
+                            callback.execute(ProcessResult::Failed {
+                                err: StorageError::from(err),
+                            });
+                        }
+                    }
+                })
+                .unwrap();
+        });
     }
 }
 

@@ -701,6 +701,7 @@ impl ServerCluster {
             let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
             let tikv_worker_conf = cloud_worker::Config {
                 addr: Self::tikv_worker_addr(idx),
+                cop_addr: "".to_string(),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
                 security: tikv_config.security.clone(),
                 dfs: tikv_config.dfs.clone(),
@@ -762,6 +763,7 @@ pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> Tik
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
+    config.raft_store.store_batch_system.pool_size = 2;
     config.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     config.rocksdb.writecf.block_size = ReadableSize::kb(4);
     config.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
@@ -822,9 +824,10 @@ pub fn put_mut(key: &str, val: &str) -> Mutation {
     mutation
 }
 
-pub fn must_wait<F>(mut f: F, seconds: usize, fail_msg: &str)
+pub fn must_wait<F, FnMsg>(mut f: F, seconds: usize, fail_msg: FnMsg)
 where
     F: FnMut() -> bool,
+    FnMsg: FnOnce() -> String,
 {
     let begin = Instant::now_coarse();
     let timeout = Duration::from_secs(seconds as u64);
@@ -834,7 +837,7 @@ where
         }
         sleep(Duration::from_millis(100))
     }
-    panic!("{}", fail_msg);
+    panic!("{}", fail_msg());
 }
 
 #[must_use]
@@ -887,27 +890,23 @@ where
     Err(last_err.unwrap())
 }
 
-/// A extended version of `try_wait` which can save and return an extra value
-/// from `f`.
-pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> (std::result::Result<(), E>, T)
+pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> std::result::Result<T, E>
 where
-    F: FnMut() -> (std::result::Result<(), E>, T),
+    F: FnMut() -> std::result::Result<T, E>,
 {
     let begin = Instant::now_coarse();
     let timeout = Duration::from_secs(seconds as u64);
     let mut last_err = None;
-    let mut last_val = None;
     while begin.saturating_elapsed() < timeout {
         match f() {
-            (Ok(()), val) => return (Ok(()), val),
-            (Err(err), val) => {
+            Ok(t) => return Ok(t),
+            Err(err) => {
                 last_err = Some(err);
-                last_val = Some(val);
                 sleep(Duration::from_millis(100));
             }
         }
     }
-    (Err(last_err.unwrap()), last_val.unwrap())
+    Err(last_err.unwrap())
 }
 
 #[derive(Default, Debug)]
@@ -1074,7 +1073,18 @@ impl RegionShardStats {
                 || stats.l0_table_count != first_stats.l0_table_count
                 || stats.ver != first_stats.ver
             {
-                return Err("inconsistent stats".into());
+                let err_msg = format!(
+                    "inconsistent stats, first: {}:{}:{}: {:?}, current: {}:{}:{}: {:?}",
+                    first_id,
+                    first_stats.id,
+                    first_stats.ver,
+                    first_stats,
+                    store_id,
+                    stats.id,
+                    stats.ver,
+                    stats
+                );
+                return Err(err_msg);
             }
         }
         Ok(())

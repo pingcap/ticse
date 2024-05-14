@@ -20,8 +20,9 @@ use hyper::{
     Body,
 };
 use kvengine::{
+    dfs,
     dfs::{CacheFs, S3Fs},
-    table::sstable::BlockCacheKey,
+    table::{sstable::BlockCacheKey, ChecksumType},
     SnapAccess,
 };
 use pd_client::PdClient;
@@ -44,10 +45,12 @@ use tikv_util::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
+    cop_limiter::CopLimiter,
     load_data::{self, LoadDataManager},
     metrics::{
-        REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM, REMOTE_COPR_DAG_REQ_COUNTER,
-        REMOTE_COPR_DAG_RESP_SIZE, REMOTE_COPR_REQ_HANDLE_HISTOGRAM,
+        REMOTE_ANALYZE_REQ_COUNTER, REMOTE_ANALYZE_RESP_SIZE, REMOTE_CHECKSUM_REQ_COUNTER,
+        REMOTE_CHECKSUM_RESP_SIZE, REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM,
+        REMOTE_COPR_DAG_REQ_COUNTER, REMOTE_COPR_DAG_RESP_SIZE, REMOTE_COPR_REQ_HANDLE_HISTOGRAM,
         REMOTE_COPR_SNAPSHOT_HISTOGRAM,
     },
     native_br::{self, NativeBrManager},
@@ -56,6 +59,7 @@ use crate::{
 
 pub(crate) struct Context {
     pub compression_lvl: i32,
+    pub checksum_type: ChecksumType,
     pub s3fs: Arc<S3Fs>,
     pub cache_fs: Arc<CacheFs>,
     pub load_manager: Arc<LoadDataManager>,
@@ -64,6 +68,7 @@ pub(crate) struct Context {
     pub master_key: MasterKey,
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: Option<moka::sync::SegmentedCache<BlockCacheKey, Bytes>>,
+    pub cop_limiter: CopLimiter,
 }
 
 #[macro_export]
@@ -110,6 +115,7 @@ where
                                 ctx.s3fs.clone(),
                                 req,
                                 ctx.compression_lvl,
+                                ctx.checksum_type,
                                 allocator,
                                 ctx.master_key.clone(),
                             )
@@ -121,7 +127,6 @@ where
                             }
                             resp
                         }
-                        "/analyze" => handle_remote_analysis(ctx, req).await,
                         "/coprocessor" => handle_remote_coprocessor(ctx, req).await,
                         "/load_data" => {
                             load_data::handle_load_data(ctx.load_manager.clone(), req).await
@@ -165,10 +170,26 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
+    let cop_ctx = cop_req.get_context();
+    let keyspace_id = cop_ctx.keyspace_id;
+    let timeout = Duration::from_millis(cop_ctx.get_max_execution_duration_ms());
+    if !ctx
+        .cop_limiter
+        .wait_for_high_mem_usage(keyspace_id, timeout)
+        .await
+    {
+        let body = hyper::Body::from("memory pressure is too high");
+        return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+    }
     let req_type = cop_req.get_tp();
+    let dfs: Arc<dyn dfs::Dfs> = match req_type {
+        REQ_TYPE_DAG => ctx.cache_fs.clone(),
+        _ => ctx.s3fs.clone(),
+    };
+
     let ob_start = Instant::now();
     let snap_access_res = SnapAccess::construct_snapshot(
-        ctx.cache_fs.clone(),
+        dfs,
         mem_data,
         snap_data,
         &ctx.master_key,
@@ -181,8 +202,15 @@ async fn handle_remote_coprocessor(
     }
     REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(ob_start.saturating_elapsed().as_secs_f64());
     let snap_access = snap_access_res.unwrap();
+    let req_type_str = match req_type {
+        REQ_TYPE_DAG => "dag".to_string(),
+        REQ_TYPE_ANALYZE => "analyze".to_string(),
+        REQ_TYPE_CHECKSUM => "checksum".to_string(),
+        _ => "".to_string(),
+    };
     let tag = format!(
-        "ks{}:{}:{}",
+        "{} ks{}:{}:{}",
+        req_type_str,
         snap_access.get_keyspace_id(),
         snap_access.get_id(),
         snap_access.get_version()
@@ -215,78 +243,23 @@ async fn handle_remote_coprocessor(
             REMOTE_COPR_DAG_REQ_COUNTER.inc();
             REMOTE_COPR_DAG_RESP_SIZE.inc_by(response.data.len() as u64);
         }
-        // TODO: add metrics for other request types
-        REQ_TYPE_ANALYZE => {}
-        REQ_TYPE_CHECKSUM => {}
+        REQ_TYPE_ANALYZE => {
+            REMOTE_ANALYZE_REQ_COUNTER.inc();
+            REMOTE_ANALYZE_RESP_SIZE.inc_by(response.data.len() as u64);
+        }
+        REQ_TYPE_CHECKSUM => {
+            REMOTE_CHECKSUM_REQ_COUNTER.inc();
+            REMOTE_CHECKSUM_RESP_SIZE.inc_by(response.data.len() as u64);
+        }
         _ => {}
     }
-
+    ctx.cop_limiter
+        .add_sample(keyspace_id, response.data.len() as u64, Instant::now());
     let response_data = response.write_to_bytes().unwrap();
     Ok(hyper::Response::builder()
         .status(200)
         .body(response_data.into())
         .unwrap())
-}
-
-async fn handle_remote_analysis(
-    ctx: Arc<Context>,
-    req: hyper::Request<hyper::Body>,
-) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let mut start_time = Instant::now();
-    let req_body = hyper::body::to_bytes(req.into_body()).await?;
-    let result = serde_json::from_slice(req_body.chunk());
-    if result.is_err() {
-        let err_str = result.unwrap_err().to_string();
-        return Ok(hyper::Response::builder()
-            .status(400)
-            .body(err_str.into())
-            .unwrap());
-    }
-    let remote_req: tikv::coprocessor::RemoteAnalysisRequest = result.unwrap();
-    let tag = format!("[:{}]", remote_req.key);
-    let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&remote_req.snap_bytes).unwrap();
-    let snap_access = SnapAccess::from_change_set(
-        ctx.s3fs.clone(),
-        change_set,
-        true,
-        &ctx.master_key,
-        ctx.block_cache.clone(),
-    )
-    .await;
-    info!(
-        "start analyzing for {}, prepare snap time {:?}",
-        tag,
-        start_time.saturating_elapsed()
-    );
-    start_time = Instant::now();
-    let snap = RegionSnapshot::from_snapshot(snap_access);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let result =
-            tikv::coprocessor::parse_request_and_remote_analyze::<RegionSnapshot>(remote_req, snap);
-        tx.send(result).unwrap();
-    });
-    match rx.await.unwrap() {
-        Ok(data) => {
-            info!(
-                "finish analyzing for {}, takes {:?}, data size {}",
-                tag,
-                start_time.saturating_elapsed(),
-                data.len(),
-            );
-            Ok(hyper::Response::builder()
-                .status(200)
-                .body(data.into())
-                .unwrap())
-        }
-        Err(err) => {
-            let err_str = format!("{:?}", err);
-            error!("failed to analyze for {}, error {}", tag, err_str);
-            let body = hyper::Body::from(err_str);
-            Ok(hyper::Response::builder().status(500).body(body).unwrap())
-        }
-    }
 }
 
 async fn handle_get_metrics(req: Request<Body>) -> hyper::Result<Response<Body>> {

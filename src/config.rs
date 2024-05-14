@@ -722,7 +722,7 @@ impl Default for WriteCfConfig {
         };
 
         WriteCfConfig {
-            block_size: ReadableSize::kb(64),
+            block_size: ReadableSize::kb(32),
             block_cache_size: memory_limit_for_cf(false, CF_WRITE, total_mem),
             disable_block_cache: false,
             cache_index_and_filter_blocks: true,
@@ -2793,6 +2793,72 @@ impl ConfigManager for LogConfigManager {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
+pub struct MemoryConfig {
+    // Whether enable the heap profiling which may have a bit performance overhead about 2% for the
+    // default sample rate.
+    pub enable_heap_profiling: bool,
+
+    // Average interval between allocation samples, as measured in bytes of allocation activity.
+    // Increasing the sampling interval decreases profile fidelity, but also decreases the
+    // computational overhead.
+    // The default sample interval is 512 KB. It only accepts power of two, otherwise it will be
+    // rounded up to the next power of two.
+    pub profiling_sample_per_bytes: ReadableSize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enable_heap_profiling: true,
+            profiling_sample_per_bytes: ReadableSize::kb(512),
+        }
+    }
+}
+
+impl MemoryConfig {
+    pub fn init(&self) {
+        if self.enable_heap_profiling {
+            if let Err(e) = tikv_alloc::activate_prof() {
+                error!("failed to enable heap profiling"; "err" => ?e);
+                return;
+            }
+            if let Err(e) = tikv_alloc::set_prof_sample(self.profiling_sample_per_bytes.0) {
+                error!("failed to set heap profiling sample"; "err" => ?e);
+                return;
+            }
+            info!(
+                "heap profiling is enabled";
+                "sample_per_bytes" => ?self.profiling_sample_per_bytes,
+            );
+        } else {
+            info!("heap profiling is not enabled");
+        }
+    }
+}
+
+pub struct MemoryConfigManager;
+
+impl ConfigManager for MemoryConfigManager {
+    fn dispatch(&mut self, changes: ConfigChange) -> CfgResult<()> {
+        if let Some(ConfigValue::Bool(enable)) = changes.get("enable_heap_profiling") {
+            if *enable {
+                tikv_alloc::activate_prof()?;
+            } else {
+                tikv_alloc::deactivate_prof()?;
+            }
+        }
+
+        if let Some(ConfigValue::Size(sample_rate)) = changes.get("profiling_sample_per_bytes") {
+            tikv_alloc::set_prof_sample(*sample_rate)?;
+        }
+        info!("update memory config"; "config" => ?changes);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct QuotaConfig {
     pub foreground_cpu_time: usize,
     pub foreground_write_bandwidth: ReadableSize,
@@ -2891,6 +2957,9 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub log: LogConfig,
+
+    #[online_config(submodule)]
+    pub memory: MemoryConfig,
 
     #[online_config(submodule)]
     pub quota: QuotaConfig,
@@ -2997,6 +3066,7 @@ impl Default for TikvConfig {
             black_list_path: "".to_owned(),
             enable_inner_key_offset: false,
             log: LogConfig::default(),
+            memory: MemoryConfig::default(),
             quota: QuotaConfig::default(),
             readpool: ReadPoolConfig::default(),
             server: ServerConfig::default(),
@@ -3156,6 +3226,7 @@ impl TikvConfig {
         self.resource_metering.validate()?;
         self.quota.validate()?;
         self.causal_ts.validate()?;
+        self.kvengine.validate()?;
 
         if self.storage.flow_control.enable {
             self.rocksdb.defaultcf.disable_write_stall = true;
@@ -3944,6 +4015,7 @@ pub enum Module {
     BackupStream,
     Quota,
     Log,
+    Memory,
     Unknown(String),
 }
 
@@ -3973,6 +4045,7 @@ impl From<&str> for Module {
             "overload" => Module::Overload,
             "quota" => Module::Quota,
             "log" => Module::Log,
+            "memory" => Module::Memory,
             n => Module::Unknown(n.to_owned()),
         }
     }
@@ -4102,7 +4175,6 @@ mod tests {
     use futures::executor::block_on;
     use grpcio::ResourceQuota;
     use itertools::Itertools;
-    use kvengine::table::blobtable::builder::BlobTableBuildOptions;
     use kvproto::kvrpcpb::CommandPri;
     use raftstore::coprocessor::region_info_accessor::MockRegionInfoProvider;
     use slog::Level;
@@ -5827,30 +5899,20 @@ mod tests {
         let content = r#"
             [kvengine]
             per-keyspace-configs = [
-                {keyspace = 1},
-                {keyspace = 2, blob-table-build-options = {min-blob-size = 20}},
+                {keyspace = 1, split-size-factor = 1.5},
+                {keyspace = 2, enable-blob = true},
             ]
         "#;
         let mut cfg: TikvConfig = toml::from_str(content).unwrap();
         cfg.validate().unwrap();
         let per_keyspace_configs = cfg.kvengine.get_per_keyspace_configs();
         assert_eq!(per_keyspace_configs.len(), 2);
-        let default_bt_build_options = BlobTableBuildOptions::default();
-        assert_eq!(
-            per_keyspace_configs[&1].blob_table_build_options,
-            default_bt_build_options
-        );
-        assert_eq!(
-            per_keyspace_configs[&2]
-                .blob_table_build_options
-                .min_blob_size,
-            20
-        );
-        assert_eq!(
-            per_keyspace_configs[&2]
-                .blob_table_build_options
-                .max_blob_table_size,
-            default_bt_build_options.max_blob_table_size
-        );
+        assert_eq!(per_keyspace_configs[&1].keyspace, 1);
+        assert_eq!(per_keyspace_configs[&1].split_size_factor, 1.5);
+        assert!(!per_keyspace_configs[&1].enable_blob);
+
+        assert_eq!(per_keyspace_configs[&2].keyspace, 2);
+        assert_eq!(per_keyspace_configs[&2].split_size_factor, 1.0);
+        assert!(per_keyspace_configs[&2].enable_blob);
     }
 }

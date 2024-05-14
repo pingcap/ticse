@@ -183,8 +183,6 @@ impl EngineCore {
                 cs.sequence
             );
             return Ok(());
-        } else {
-            store_u64(&shard.meta_seq, cs.sequence);
         }
         if cs.has_flush() {
             self.apply_flush(&shard, &cs);
@@ -220,6 +218,9 @@ impl EngineCore {
         // Note that the shard may have been destroyed (e.g. by merge, in rfstore
         // thread) at this point.
         if let Some(shard) = self.get_shard(cs.shard_id) {
+            // Since shard maybe replaced, we update the meta_seq here to avoid the
+            // the case that the old shard's meta_sequence mismatch the old shard data.
+            store_u64(&shard.meta_seq, cs.sequence);
             self.refresh_shard_states(&shard);
         }
 
@@ -270,7 +271,6 @@ impl EngineCore {
                 old_data.limiter.clone(),
             );
             shard.set_data(new_data);
-            shard.clear_finished_txn_file_refs(flush.version);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
         } else {
             // If there is no L0Create, it means the mem-table is empty during flush.
@@ -295,6 +295,7 @@ impl EngineCore {
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
             }
         }
+        shard.clear_finished_txn_file_refs(flush.version);
     }
 
     fn apply_initial_flush(&self, shard: &Shard, cs: &ChangeSet) {
@@ -364,9 +365,10 @@ impl EngineCore {
         let mut new_blob_tbl_map = data.blob_tbl_map.as_ref().clone();
         assert!(!is_blob_file(comp.level));
         if comp.level == 0 {
+            let is_move_down = is_move_down(comp);
             new_l0s.retain(|x| {
                 let is_deleted = comp.get_top_deletes().contains(&x.id());
-                if is_deleted {
+                if is_deleted && !is_move_down {
                     del_files.insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
                 }
                 !is_deleted
@@ -679,8 +681,17 @@ impl EngineCore {
             for new_tbl_create in comp.get_table_creates() {
                 if new_tbl_create.cf as usize == cf {
                     let new_tbl = if is_move_down(comp) {
-                        let old_top_level = old_scf.get_level(level - 1);
-                        old_top_level.get_table_by_id(new_tbl_create.id).unwrap()
+                        if comp.level == 0 {
+                            let old_l0 = data
+                                .l0_tbls
+                                .iter()
+                                .find(|l0| l0.id() == new_tbl_create.id)
+                                .unwrap();
+                            old_l0.get_cf(WRITE_CF).clone().unwrap()
+                        } else {
+                            let old_top_level = old_scf.get_level(level - 1);
+                            old_top_level.get_table_by_id(new_tbl_create.id).unwrap()
+                        }
                     } else {
                         cs.ln_tables.get(&new_tbl_create.get_id()).unwrap().clone()
                     };

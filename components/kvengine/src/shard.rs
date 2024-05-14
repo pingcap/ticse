@@ -17,8 +17,6 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb as pb;
-use kvenginepb::TxnFileRefs;
-use protobuf::Message;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
@@ -34,7 +32,7 @@ use crate::{
         sstable::{L0Table, SsTable},
         InnerKey, TableExt, TxnFile,
     },
-    util::evenly_distribute,
+    util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
 
@@ -100,35 +98,45 @@ pub struct Shard {
 
 // Note: when add new property, consider whether to add it to following process:
 // * `PropertiesHelper`
+// * `is_property_need_initial_flush`
 // * `is_property_need_flush`
 // * `is_property_change_set`
+
+// Following properties are maintained by Shard, and should be flushed to
+// `ShardMeta` for persistence.
+pub const TERM_KEY: &str = "term";
 pub const INGEST_ID_KEY: &str = "_ingest_id";
+pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
+pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
+pub const TXN_FILE_REF: &str = "_txn_file_ref";
+
+// Following properties are maintained by ShardMeta, and should be skipped
+// during flush.
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
+pub const TXN_FILE_LOCKS: &str = "_txn_file_locks";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 
-pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
+// Note: TERM_KEY should not be flushed during initial flush, to keep
+// `ShardMeta.data_sequence` consistent with `TERM_KEY`.
+#[inline]
+pub fn is_property_need_initial_flush(key: &str) -> bool {
+    matches!(
+        key,
+        INGEST_ID_KEY | TRIM_OVER_BOUND | MANUAL_MAJOR_COMPACTION | TXN_FILE_REF
+    )
+}
+
+#[inline]
+pub fn is_property_need_flush(key: &str) -> bool {
+    matches!(key, TERM_KEY) || is_property_need_initial_flush(key)
+}
+
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 
-pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
-pub const TXN_FILE_REF: &str = "_txn_file_ref";
-
-/// To indicate whether the property should be flush in mem-table flush process.
-///
-/// Most properties are applied to `Shard.properties` first. Then flush to
-/// `ShardMeta` and persist.
-///
-/// But some other properties are set in `ShardMeta` first, then set or recover
-/// to `Shard`. If `flush` operation get properties from mem-table and set to
-/// `ShardMeta` on `apply_flush`, it will cause inconsistency, as properties in
-/// mem-table would be applied lately than in `ShardMeta`.
-#[inline]
-pub fn is_property_need_flush(key: &str) -> bool {
-    !(key == DEL_PREFIXES_KEY || key == TRUNCATE_TS_KEY)
-}
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -490,6 +498,11 @@ impl Shard {
         data.get_txn_chunks()
     }
 
+    #[inline]
+    pub fn has_txn_file_locks(&self) -> bool {
+        self.get_data().has_txn_file_locks()
+    }
+
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
@@ -816,14 +829,10 @@ impl Shard {
 
     pub(crate) fn clear_finished_txn_file_refs(&self, version: u64) {
         if let Some(val) = self.get_property(TXN_FILE_REF) {
-            let mut txn_file_refs = TxnFileRefs::new();
-            txn_file_refs.merge_from_bytes(&val).unwrap();
-            info!("before clear refs {:?}", txn_file_refs);
-            let mut refs = txn_file_refs.take_txn_file_refs().into_vec();
-            refs.retain(|r| r.get_version() > version || !r.get_lock_val_prefix().is_empty());
-            txn_file_refs.set_txn_file_refs(refs.into());
-            let new_val = txn_file_refs.write_to_bytes().unwrap();
-            self.set_property(TXN_FILE_REF, &new_val);
+            let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
+            prop.clear_finished(version);
+            self.set_property(TXN_FILE_REF, &prop.marshall());
+            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
         }
     }
 }
@@ -942,6 +951,11 @@ impl ShardDataCore {
         }
         files.sort_unstable();
         files
+    }
+
+    #[inline]
+    pub(crate) fn has_txn_file_locks(&self) -> bool {
+        !self.lock_txn_files.is_empty()
     }
 
     pub(crate) fn for_each_level<F>(&self, mut f: F)
@@ -1307,8 +1321,12 @@ impl LevelHandler {
         first.smallest() < start || last.biggest() >= end
     }
 
-    pub(crate) fn range_blocks(&self, ranges: &[(Bytes, Bytes)], inner_key_off: usize) -> usize {
-        let mut num_blocks = 0;
+    pub(crate) fn range_blocks_size(
+        &self,
+        ranges: &[(Bytes, Bytes)],
+        inner_key_off: usize,
+    ) -> usize {
+        let mut blocks_size = 0;
         let mut prev_table_id = 0;
         let mut prev_block_right = 0;
         for ran in ranges {
@@ -1321,16 +1339,17 @@ impl LevelHandler {
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
             let first_idx = first_table.load_index();
+            let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
             let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
                 first_idx.seek_block_bigger_or_equal(end_key.as_ref())
             } else {
                 first_idx.num_blocks()
             };
-            num_blocks += first_block_right - first_block_left;
+            blocks_size += (first_block_right - first_block_left) * first_avg_block_size;
             if first_table.id() == prev_table_id && first_block_left < prev_block_right {
                 // do not count duplicated block.
-                num_blocks -= 1;
+                blocks_size -= first_avg_block_size;
             }
             if overlap_tables.len() == 1 {
                 prev_table_id = first_table.id();
@@ -1340,17 +1359,18 @@ impl LevelHandler {
             if overlap_tables.len() > 2 {
                 let middle_tables = &overlap_tables[1..overlap_tables.len() - 1];
                 for middle_table in middle_tables {
-                    num_blocks += middle_table.load_index().num_blocks();
+                    blocks_size += middle_table.kv_size as usize;
                 }
             }
             let last_table = overlap_tables.last().unwrap();
             let last_idx = last_table.load_index();
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
-            num_blocks += last_block_right;
+            let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
+            blocks_size += last_block_right * last_avg_block_size;
             prev_table_id = last_table.id();
             prev_block_right = last_block_right;
         }
-        num_blocks
+        blocks_size
     }
 }
 
@@ -1368,6 +1388,10 @@ impl Properties {
 
     pub fn set(&self, key: &str, val: &[u8]) {
         self.m.insert(key.to_string(), Bytes::copy_from_slice(val));
+    }
+
+    pub fn set_bytes(&self, key: &str, val: Bytes) {
+        self.m.insert(key.to_string(), val);
     }
 
     pub fn get(&self, key: &str) -> Option<Bytes> {
@@ -1398,6 +1422,15 @@ impl Properties {
             self.set(key, val.as_slice());
         }
         self
+    }
+
+    // Complement properties from `props` if it's currently not set in self.
+    pub fn complement_merge(&mut self, props: Self) {
+        for (k, v) in props.m.into_iter() {
+            if let dashmap::mapref::entry::Entry::Vacant(e) = self.m.entry(k) {
+                e.insert(v);
+            }
+        }
     }
 }
 
@@ -1856,6 +1889,7 @@ impl fmt::Debug for ShardRange {
                 &log_wrappers::hex_encode_upper(&self.outer_end),
             )
             .field("inner_key_off", &self.inner_key_off)
+            .field("keyspace_id", &self.keyspace_id)
             .finish()
     }
 }
@@ -2188,5 +2222,26 @@ mod tests {
         assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_properties() {
+        let cases: Vec<(
+            &'static str, // property_key
+            bool,         // need_initial_flush
+            bool,         // need_flush
+        )> = vec![
+            (TERM_KEY, false, true),
+            (TXN_FILE_REF, true, true),
+            (TXN_FILE_LOCKS, false, false),
+        ];
+
+        for (property_key, need_initial_flush, need_flush) in cases {
+            assert_eq!(
+                is_property_need_initial_flush(property_key),
+                need_initial_flush
+            );
+            assert_eq!(is_property_need_flush(property_key), need_flush);
+        }
     }
 }

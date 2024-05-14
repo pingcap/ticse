@@ -29,6 +29,7 @@ use kvproto::{
         ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
     },
 };
+use log_wrappers::Value;
 use pd_client::{new_bucket_write_stats, BucketStat};
 use prometheus::local::LocalHistogram;
 use protobuf::{Message, RepeatedField};
@@ -427,7 +428,9 @@ impl Applier {
         // Maybe snap is stale, try to get snap access again.
         snap = kv.get_snap_access(region_id).unwrap();
         self.snap = Some(snap.clone());
-        let item = snap.get(mvcc::LOCK_CF, key, u64::MAX);
+        // If the lock is txn file, the commit will be executed in exec_txn_file_ref.
+        // So we don't need to read the txn files here.
+        let item = snap.get_non_txn_file_lock(key);
         if item.value_len() > 0 {
             return item.get_value().to_vec();
         }
@@ -502,7 +505,7 @@ impl Applier {
         wb: &mut kvengine::WriteBatch,
         txn_file_ref: TxnFileRef,
     ) {
-        info!("apply txn file ref {:?}", txn_file_ref);
+        info!("{} apply txn file ref {:?}", self.tag(), txn_file_ref);
         if !txn_file_ref.user_meta.is_empty() {
             let txn_file_um = UserMeta::from_slice(&txn_file_ref.user_meta);
             let snap = engine
@@ -512,7 +515,7 @@ impl Applier {
             let start_ts = txn_file_ref.start_ts;
             let lock_txn_file_opt = snap.get_lock_txn_file(start_ts);
             if lock_txn_file_opt.is_none() {
-                error!("{} txn file not found, maybe duplicated", self.tag());
+                error!("{} lock txn file not found, maybe duplicated", self.tag());
                 // TODO: verify it is duplicated
                 return;
             }
@@ -535,7 +538,18 @@ impl Applier {
                     );
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
-                    let primary_lock = txn_types::Lock::parse(item.get_value()).unwrap();
+                    let primary_lock =
+                        txn_types::Lock::parse(item.get_value()).unwrap_or_else(|err| {
+                            panic!(
+                                "{} apply txn file ref: parse lock error: {:?}, value {}, primary_key {}, start_ts {}, lock_txn_file {:?}",
+                                self.tag(),
+                                err,
+                                &Value::value(item.get_value()),
+                                &Value::key(primary_key),
+                                start_ts,
+                                lock_txn_file,
+                            );
+                        });
                     if primary_lock.lock_type == LockType::Lock {
                         let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
                         let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
@@ -1082,7 +1096,7 @@ impl Applier {
             self.region_id(),
             self.region.get_region_epoch().get_version(),
             ctx.exec_log_index,
-        );
+        )?;
         let mut region = self.region.clone();
         let epoch = region.mut_region_epoch();
         epoch.version += 1;
@@ -1483,8 +1497,9 @@ impl Applier {
         if !self.is_leader() {
             return;
         }
+        let tag = self.tag();
         let mem_state = self.mut_mem_table_state(&ctx.engine);
-        if mem_state.need_switch(now) {
+        if mem_state.need_switch(&tag, now) {
             let mut custom_builder = CustomBuilder::new();
             custom_builder.set_switch_mem_table(mem_state.mem_table_size);
             let mut req = self.new_raft_cmd_request();
@@ -1605,15 +1620,25 @@ impl Applier {
         txn_file_ref: TxnFileRef,
         entry_index: u64,
     ) {
+        let tag = self.tag();
         self.paused_apply_queue
-            .pause(entry_index, &format!("{} txn file", self.tag()));
+            .pause(entry_index, &format!("{} txn file", tag));
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let id = self.region_id();
-        std::thread::spawn(move || {
+        let worker_pool = txn_chunk_manager.worker_pool().clone();
+        let start = Instant::now();
+        worker_pool.spawn_blocking(move || {
             tikv_util::set_current_region(id);
-            for chunk_id in txn_file_ref.chunk_ids {
-                txn_chunk_manager.prepare(chunk_id).unwrap();
+            PREPARE_TASK_WAIT_TIME_HISTOGRAM
+                .with_label_values(&["txn"])
+                .observe(duration_to_sec(start.saturating_elapsed()));
+            if let Err(err) = txn_chunk_manager.prepare_txn_chunks(&txn_file_ref.chunk_ids) {
+                // We can't handle the error here, just panic.
+                panic!(
+                    "{} failed to prepare txn chunks, err {:?}, txn_file_ref {:?}, entry_index {}",
+                    tag, err, txn_file_ref, entry_index
+                );
             }
             router.send(id, PeerMsg::PrepareTxnFileResult(entry_index));
         });
@@ -1804,7 +1829,7 @@ impl MemTableState {
         }
     }
 
-    fn need_switch(&self, now: Instant) -> bool {
+    fn need_switch(&self, tag: &PeerTag, now: Instant) -> bool {
         if self.mem_table_size == 0 {
             return false;
         }
@@ -1813,7 +1838,7 @@ impl MemTableState {
                 return false;
             }
             // The proposal maybe failed for some reason, propose again.
-            warn!("propose switch mem-table expired, propose again");
+            warn!("{} propose switch mem-table expired, propose again", tag);
         }
         // Avoid too many mem-tables flush at the same time.
         let jitter_seconds = self.mem_table_size % MAX_JITTER_SECONDS;
@@ -2174,7 +2199,7 @@ pub(crate) fn region_apply_conf_change(
 #[derive(Clone)]
 pub(crate) struct ApplyRouter {}
 
-pub const TERM_KEY: &str = "term";
+pub use kvengine::shard::TERM_KEY;
 
 pub(crate) struct ApplyContext {
     pub(crate) engine: kvengine::Engine,
@@ -2209,7 +2234,7 @@ impl ApplyContext {
                 bucket_stat: applier.buckets.take().map(Box::new),
             };
             let region_id = applier.region.get_id();
-            let msg = PeerMsg::ApplyResult(apply_res);
+            let msg = Box::new(PeerMsg::ApplyResult(apply_res));
             if let Err(err) = router.peer_sender.send((region_id, msg)) {
                 warn!("send apply result error {:?}", err);
             }
@@ -2446,7 +2471,7 @@ mod tests {
                 .map(|secs| Instant::now() + Duration::from_secs(secs));
             let check_time = Instant::now() + Duration::from_secs(case.check_time);
             assert_eq!(
-                states.need_switch(check_time),
+                states.need_switch(&PeerTag::default(), check_time),
                 case.check_result,
                 "{:?}",
                 case

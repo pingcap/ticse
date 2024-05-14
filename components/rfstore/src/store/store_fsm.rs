@@ -72,7 +72,7 @@ pub struct RaftBatchSystem {
     workers: Option<Workers>,
 
     // Change to none after spawn.
-    peer_receiver: Option<Receiver<(u64, PeerMsg)>>,
+    peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
 }
@@ -1262,7 +1262,6 @@ impl<'a> StoreMsgHandler<'a> {
                 );
             }
         }
-        peer_fsm.peer.reset_buckets();
 
         let mut new_peers = vec![];
         for new_region in regions {
@@ -1777,6 +1776,14 @@ impl<'a> StoreMsgHandler<'a> {
             &mut peer_fsm.peer,
             RegionChangeReason::PrepareMerge,
         );
+        if is_leader {
+            peer_fsm.peer.heartbeat_pd(self.ctx);
+            info!(
+                "notify pd with prepare merge";
+                "tag" => peer_fsm.peer.tag(),
+                "peer_id" => peer_fsm.peer_id(),
+            );
+        }
     }
 
     fn on_check_merge(&mut self, region_id: u64) {
@@ -1818,7 +1825,6 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
             );
         }
-        peer_fsm.peer.reset_buckets();
         drop(peer_fsm);
         let source_id = source.get_id();
         if let Some(source_peer) = self.ctx.try_get_peer(source_id) {

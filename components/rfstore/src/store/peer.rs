@@ -489,10 +489,9 @@ pub(crate) struct Peer {
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
 
-    /// Record the region size at the time of last buckets splitting. If the
-    /// diff between current region size and this exceeds a threshold,
-    /// buckets will be refreshed.
-    pub(crate) last_bucket_split_region_size: u64,
+    /// Record the shard meta sequence at the time of last buckets splitting. If
+    /// the meta sequence changed, buckets will be refreshed.
+    pub(crate) last_bucket_update_meta_sequence: u64,
 
     pub(crate) buckets: Option<BucketStat>,
     pub(crate) bucket_version: u64,
@@ -599,7 +598,7 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
-            last_bucket_split_region_size: 0,
+            last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
             pending_merge_state: None,
@@ -1307,11 +1306,6 @@ impl Peer {
         }
     }
 
-    pub(crate) fn reset_buckets(&mut self) {
-        self.buckets = None;
-        self.last_bucket_split_region_size = 0;
-    }
-
     fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
@@ -1374,7 +1368,6 @@ impl Peer {
                 .snapshot_not_ready_peers
                 .borrow_mut()
                 .clear();
-            self.reset_buckets();
         }
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
     }
@@ -1407,21 +1400,22 @@ impl Peer {
         None
     }
 
-    fn update_buckets(&mut self, ctx: &RaftContext) {
+    pub fn update_buckets(&mut self, ctx: &RaftContext) {
         if !ctx.cfg.enable_region_bucket {
             return;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
-            let estimated_size = shard.get_estimated_size();
-            let bucket_size = ctx.cfg.region_bucket_size.0;
-            let size_diff = estimated_size.abs_diff(self.last_bucket_split_region_size);
-            if size_diff < bucket_size && self.buckets.is_some() {
+            // Update the buckets whenever the shard meta sequence change, so the bucket
+            // keys would be more accurate than size diff.
+            let meta_sequence = shard.get_meta_sequence();
+            if meta_sequence == self.last_bucket_update_meta_sequence {
                 debug!("{} update_buckets:skip", self.tag();
-                    "size_diff" => size_diff,
-                    "estimated_size" => estimated_size,
-                    "last_bucket_split_region_size" => self.last_bucket_split_region_size);
+                    "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
                 return;
             }
+            self.last_bucket_update_meta_sequence = meta_sequence;
+            let bucket_size = ctx.cfg.region_bucket_size.0;
+            let estimated_size = shard.get_estimated_size();
             let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
             if let Some(keys) = shard.get_evenly_split_keys(expected_bucket_count as usize) {
@@ -1438,14 +1432,26 @@ impl Peer {
                 bucket_keys.dedup();
             }
             bucket_keys.push(self.region().get_end_key().to_vec());
+            if let Some(old_buckets) = self.buckets.as_ref() {
+                if old_buckets.meta.keys == bucket_keys {
+                    // Skip update if the keys are same.
+                    info!("{} skip update buckets for same keys", self.tag());
+                    return;
+                }
+            }
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
             bucket_meta.version = self.bucket_version;
             bucket_meta.incr_version(self.term());
+            info!(
+                "{} update buckets version {}, keys {}",
+                self.tag(),
+                bucket_meta.version,
+                bucket_meta.keys.len()
+            );
             let stats = new_bucket_write_stats(&bucket_meta);
             let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
             self.bucket_version = bucket_stat.meta.version;
             self.buckets = Some(bucket_stat);
-            self.last_bucket_split_region_size = estimated_size;
             if let Some(mut reader) = ctx.global.readers.get_mut(&self.region_id) {
                 reader.update(ReadProgress::RegionBuckets(
                     self.buckets.as_ref().unwrap().meta.clone(),
@@ -1798,7 +1804,9 @@ impl<'a> PreprocessRef<'a> {
                 }
                 let admin = cmd.get_admin_request();
                 if admin.has_splits() {
-                    self.preprocess_pending_splits(ctx, entry, &cmd);
+                    if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd) {
+                        preprocess_err = Some(e);
+                    }
                 } else if admin.has_prepare_merge() {
                     self.preprocess_prepare_merge(ctx, entry, &cmd);
                 } else if admin.has_rollback_merge() {
@@ -1857,8 +1865,16 @@ impl<'a> PreprocessRef<'a> {
         let opt_parent_id = self.parent_id();
         let shard_meta = self.shard_meta();
         let mut rejected = false;
+        let mut err: Option<Error> = None;
         if shard_meta.ver != cs.get_shard_ver() {
             rejected = true;
+            err = Some(Error::EpochNotMatch(
+                format!(
+                    "preprocess change set: current version of region {} is {}",
+                    region_id, shard_meta.ver
+                ),
+                vec![self.region.clone()],
+            ));
             warn!(
                 "shard meta not match";
                 "region" => tag,
@@ -1898,6 +1914,9 @@ impl<'a> PreprocessRef<'a> {
             kv.meta_committed(&cs, rejected);
         }
         if rejected {
+            if let Some(err) = err {
+                return Err(err);
+            }
             return Ok(());
         }
         if cs.has_restore_shard() {
@@ -1989,11 +2008,19 @@ impl<'a> PreprocessRef<'a> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
         req: &RaftCmdRequest,
-    ) {
+    ) -> Result<()> {
         let tag = self.tag();
         if let Err(err) = check_region_epoch(req, self.get_preprocessed_region(), false) {
             warn!("{} preprocess pending split failed {:?}", tag, err);
-            return;
+            return Err(err);
+        }
+        if self.shard_meta().has_txn_file_locks() {
+            warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
+                "txn_file_locks" => ?self.shard_meta().txn_file_locks(),
+            );
+            return Err(Error::Other(
+                SPLIT_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG.into(),
+            ));
         }
         let regions = split_gen_new_region_metas(
             self.store_id(),
@@ -2065,6 +2092,7 @@ impl<'a> PreprocessRef<'a> {
             ctx.raft
                 .add_dependent(self.region_id(), new_region.get_id());
         }
+        Ok(())
     }
 
     pub(crate) fn update_meta_on_version_change(
@@ -2117,6 +2145,13 @@ impl<'a> PreprocessRef<'a> {
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
+        if self.shard_meta().has_txn_file_locks() {
+            // Error response is returned by `exec_admin_cmd`, so do not return error here.
+            warn!("{} preprocess_prepare_merge denied, shard has txn file locks", self.tag();
+                "txn_file_locks" => ?self.shard_meta().txn_file_locks());
+            return;
+        }
+
         let prepare_merge = req.get_admin_request().get_prepare_merge();
         let mut region = self.get_preprocessed_region().clone();
         let region_version = region.get_region_epoch().get_version() + 1;
@@ -2270,6 +2305,34 @@ impl<'a> PreprocessRef<'a> {
     ) -> Result<()> {
         let custom_data = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let txn_file_ref = custom_data.get_txn_file_ref()?;
+
+        let shard_meta = self.shard_meta();
+        if shard_meta.ver != txn_file_ref.shard_ver {
+            warn!(
+                "{} preprocess txn file ref: shard meta version not match", self.tag();
+                "shard_meta.ver" => shard_meta.ver,
+                "req.shard_ver" => txn_file_ref.shard_ver,
+                "log_index" => entry.index,
+            );
+            return Err(Error::EpochNotMatch(
+                "preprocess txn file ref: version not match".to_owned(),
+                vec![self.region.clone()],
+            ));
+        }
+
+        let peer_id = self.peer_id();
+        let region_id = self.region_id();
+
+        let shard_meta = self.mut_shard_meta();
+        if shard_meta.merge_txn_file_ref(&txn_file_ref, entry.index) {
+            ctx.raft_wb.set_state(
+                peer_id,
+                region_id,
+                KV_ENGINE_META_KEY,
+                &shard_meta.marshal(),
+            );
+        }
+
         if ctx.kv.is_none() {
             // kv is none in restore, we don't need to load txn file.
             return Ok(());

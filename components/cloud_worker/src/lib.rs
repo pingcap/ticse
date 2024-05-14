@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;
+mod cop_limiter;
 mod error;
 mod load_data;
 mod metrics;
@@ -22,6 +23,7 @@ use ::load_data::task::ResourceGroupConfig;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
+    table::ChecksumType,
     BLOCK_CACHE_KEY_SIZE,
 };
 use kvproto::metapb::Store;
@@ -33,13 +35,14 @@ use slog_global::{error, info};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     quota_limiter::QuotaLimiter,
-    sys::SysQuota,
+    sys::{record_global_memory_usage, SysQuota},
     time::Instant,
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
+    cop_limiter::{CopLimiter, CopLimiterConfig},
     load_data::{LoadDataManager, MAX_IN_MEM_SIZE},
     native_br::{NativeBrConfig, NativeBrManager},
     worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV},
@@ -110,6 +113,7 @@ fn start_server(
         .zstd_compression_level
         .parse()
         .expect("Unable to parse zstd compression level");
+    let checksum_type = config.checksum_type;
 
     let incoming = {
         let _enter = thread_pool.enter();
@@ -156,6 +160,7 @@ fn start_server(
         s3fs.clone(),
         thread_pool.clone(),
         MAX_IN_MEM_SIZE,
+        checksum_type,
         master_key.clone(),
         worker_scaler_opt,
         config.worker_scaler.clone(),
@@ -163,7 +168,7 @@ fn start_server(
         rg_config,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
-        thread_pool,
+        thread_pool.clone(),
         pd.clone(),
         s3fs.clone(),
         Some(config.data_dir.clone()),
@@ -171,8 +176,11 @@ fn start_server(
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
 
+    let cop_limiter = CopLimiter::new(config.cop_limiter.clone());
+
     let ctx = Arc::new(server::Context {
         compression_lvl,
+        checksum_type,
         s3fs: s3fs.clone(),
         cache_fs,
         pd: pd.clone(),
@@ -181,6 +189,7 @@ fn start_server(
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         block_cache,
+        cop_limiter,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -220,6 +229,13 @@ fn start_server(
         server.start();
         info!("remote cop server started");
     }
+
+    thread_pool.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            record_global_memory_usage();
+        }
+    });
 
     server
 }
@@ -431,6 +447,8 @@ pub struct Config {
     pub worker_scaler: WorkerScalerConfig,
     pub report_wru: bool,
     pub enable_load_data_check_point: bool,
+    pub checksum_type: ChecksumType,
+    pub cop_limiter: CopLimiterConfig,
 }
 
 impl Default for Config {
@@ -454,6 +472,8 @@ impl Default for Config {
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
             enable_load_data_check_point: false,
+            checksum_type: ChecksumType::Crc32c,
+            cop_limiter: CopLimiterConfig::default(),
         }
     }
 }
@@ -484,5 +504,10 @@ impl Config {
             max_retry: self.native_br.restore_max_retry,
             ..Default::default()
         }
+    }
+
+    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.cop_limiter.validate()?;
+        Ok(())
     }
 }

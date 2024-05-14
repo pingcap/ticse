@@ -109,11 +109,16 @@ impl Engine {
         let (compact_tx, compact_rx) = mpsc::unbounded();
         let (free_tx, free_rx) = mpsc::unbounded();
         let compression_lvl = opts.table_builder_options.compression_lvl;
+        let checksum_type = config.checksum_type;
         let allow_fallback_local = opts.allow_fallback_local;
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
-        let txn_chunk_mgr =
-            TxnChunkManager::new(opts.local_dir.join("txn"), fs.clone(), cache.clone());
+        let txn_chunk_mgr = TxnChunkManager::new(
+            opts.local_dir.join("txn"),
+            fs.clone(),
+            cache.clone(),
+            opts.txn_file_worker_pool_size,
+        );
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
@@ -128,6 +133,7 @@ impl Engine {
                 fs.clone(),
                 opts.remote_compactor_addr.clone(),
                 compression_lvl,
+                checksum_type,
                 allow_fallback_local,
                 id_allocator.clone(),
                 master_key.clone(),
@@ -516,17 +522,26 @@ impl EngineCore {
         let data_sequence = shard.get_meta_sequence();
         let base_version = shard.get_base_version();
         let mut max_ts = shard.get_sst_max_ts();
+        let mut properties: Option<kvenginepb::Properties> = None;
         for mem_tbl in &data.mem_tbls.as_slice()[1..] {
             debug!(
                 "trigger initial flush check mem table version {}, size {}",
                 mem_tbl.get_version(),
                 mem_tbl.size(),
             );
-            if mem_tbl.get_version() <= base_version + data_sequence
-                && mem_tbl.has_data_in_range(shard.inner_start(), shard.inner_end())
-            {
-                max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
-                mem_tbls.push(mem_tbl.clone());
+            if mem_tbl.get_version() <= base_version + data_sequence {
+                if properties.is_none() {
+                    // To persist properties of first mem-table.
+                    properties = Some(mem_tbl.get_properties().unwrap_or_default());
+                    info!("{} trigger_initial_flush with properties", shard.tag();
+                        "props" => ?properties,
+                        "data_seq" => data_sequence,
+                        "base_ver" => base_version);
+                }
+                if mem_tbl.has_data_in_range(shard.inner_start(), shard.inner_end()) {
+                    max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
+                    mem_tbls.push(mem_tbl.clone());
+                }
             }
         }
         self.send_flush_msg(FlushMsg::Task(Box::new(FlushTask::new_initial(
@@ -537,6 +552,7 @@ impl EngineCore {
                 data_sequence,
                 shard_data: data,
                 max_ts,
+                properties,
             },
         ))));
         Ok(())
@@ -565,11 +581,13 @@ impl EngineCore {
         let block_size = self.opts.table_builder_options.block_size;
         let max_table_size = self.opts.table_builder_options.max_table_size;
         let zstd_compression_lvl = self.opts.table_builder_options.compression_lvl;
+        let checksum_type = self.comp_client.checksum_type;
         let mut builder = table::sstable::Builder::new(
             0,
             block_size,
             ZSTD_COMPRESSION,
             zstd_compression_lvl,
+            checksum_type,
             shard.encryption_key.clone(),
         );
         let mut fids = vec![];
@@ -784,6 +802,10 @@ impl EngineCore {
 
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
         self.txn_chunk_mgr.clone()
+    }
+
+    pub fn get_keyspace_config(&self, keyspace_id: u32) -> Option<&PerKeyspaceConfig> {
+        self.per_keyspace_configs.get(&keyspace_id)
     }
 }
 

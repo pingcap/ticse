@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRef;
@@ -461,11 +461,27 @@ impl SnapAccessCore {
             version,
             &mut item.path,
             item.owned_val.as_mut().unwrap(),
+            false,
         );
         if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
+        item
+    }
+
+    pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
+        let inner_key = InnerKey::from_outer_key(key, self.data.inner_key_off);
+        let mut item = Item::new();
+        item.owned_val = Some(vec![]);
+        item.val = self.get_value(
+            LOCK_CF,
+            inner_key,
+            u64::MAX,
+            &mut item.path,
+            item.owned_val.as_mut().unwrap(),
+            true,
+        );
         item
     }
 
@@ -476,8 +492,9 @@ impl SnapAccessCore {
         version: u64,
         path: &mut AccessPath,
         out_val_owner: &mut Vec<u8>,
+        ignore_txn_file: bool,
     ) -> table::Value {
-        if cf == LOCK_CF {
+        if cf == LOCK_CF && !ignore_txn_file {
             for txn_file in &self.data.lock_txn_files {
                 let (_, val) = txn_file.get_value(inner_key, out_val_owner);
                 if val.is_valid() {
@@ -622,6 +639,14 @@ impl SnapAccessCore {
 
     pub fn get_end_key(&self) -> &[u8] {
         self.data.outer_end.chunk()
+    }
+
+    pub fn get_inner_start(&self) -> InnerKey<'_> {
+        self.data.inner_start()
+    }
+
+    pub fn get_inner_end(&self) -> InnerKey<'_> {
+        self.data.inner_end()
     }
 
     pub fn clone_end_key(&self) -> Bytes {
@@ -802,6 +827,33 @@ impl SnapAccessCore {
         (key, cs.write_to_bytes().unwrap())
     }
 
+    pub fn build_mem_data(&self, ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+        let mut mem_iterator = self.new_memtable_iterator(0, false, false, Some(start_ts));
+        let mut rows = vec![];
+        for (range_start, range_end) in ranges {
+            mem_iterator.seek(range_start.chunk());
+            while mem_iterator.valid() {
+                let key = mem_iterator.key();
+                if key >= range_end.chunk() {
+                    break;
+                }
+                rows.push(table::Row {
+                    key: key.to_vec(),
+                    user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
+                    value: mem_iterator.val().to_vec(),
+                });
+                mem_iterator.next();
+            }
+        }
+        let mem_size = bincode::serialized_size(&rows)
+            .map_err(|e| Error::Other(e))
+            .unwrap();
+        let mut mem_data = Vec::with_capacity(mem_size as usize + 4);
+        mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
+        bincode::serialize_into(&mut mem_data, &rows).unwrap();
+        mem_data
+    }
+
     pub fn get_all_files(&self) -> Vec<u64> {
         self.data.get_all_files()
     }
@@ -888,15 +940,15 @@ impl SnapAccessCore {
         self.encryption_key.clone()
     }
 
-    pub fn estimated_range_blocks(&self, ranges: &[(Bytes, Bytes)]) -> usize {
+    pub fn estimated_range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
         // ignore L0 tables, only estimate L1+ for simplicity and performance.
         let inner_key_off = self.data.inner_key_off;
-        let mut num_blocks = 0;
+        let mut blocks_size = 0;
         let write_cf = &self.data.cfs[0];
         for lvl in &write_cf.levels {
-            num_blocks += lvl.range_blocks(ranges, inner_key_off);
+            blocks_size += lvl.range_blocks_size(ranges, inner_key_off);
         }
-        num_blocks
+        blocks_size
     }
 
     pub fn get_keyspace_id(&self) -> u32 {
@@ -922,6 +974,9 @@ impl SnapAccessCore {
     }
 
     pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
+        if txn_file.is_empty() {
+            return None;
+        }
         let mut lock_iter = self.new_table_iterator(LOCK_CF, false, true);
         self.seek_txn_file(&mut lock_iter, txn_file);
         let mut upper_bound_buf = vec![];
@@ -950,6 +1005,9 @@ impl SnapAccessCore {
     }
 
     pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
+        if txn_file.is_empty() {
+            return None;
+        }
         let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
         self.seek_txn_file(&mut write_iter, txn_file);
         let mut upper_bound_buf = vec![];
@@ -1222,7 +1280,7 @@ mod tests {
     use crate::table::sstable::build_test_table_with_kvs;
 
     #[test]
-    fn test_estimated_range_blocks() {
+    fn test_estimated_range_blocks_size() {
         let mut cs_pb = kvenginepb::ChangeSet::default();
         let mut cs = ChangeSet::new(cs_pb.clone());
         let snap = cs_pb.mut_snapshot();
@@ -1283,8 +1341,8 @@ mod tests {
                 Bytes::from(format!("key{:05x}", end)),
             )
         };
-        let total_num_blocks = snap.estimated_range_blocks(&[build_range_fn(0, 10000)]);
-        assert_eq!(total_num_blocks, 312);
+        let total_blocks_size = snap.estimated_range_blocks_size(&[build_range_fn(0, 10000)]);
+        assert_eq!(total_blocks_size, 1103598);
 
         // verify that many small ranges are properly deduplicated, num blocks never
         // exceed total.
@@ -1293,34 +1351,34 @@ mod tests {
             let small_range = build_range_fn(i, i + 5);
             many_small_ranges.push(small_range);
         }
-        let many_small_ranges_num_blocks = snap.estimated_range_blocks(&many_small_ranges);
-        assert_eq!(many_small_ranges_num_blocks, total_num_blocks);
+        let many_small_ranges_blocks_size = snap.estimated_range_blocks_size(&many_small_ranges);
+        assert_eq!(many_small_ranges_blocks_size + 2, total_blocks_size);
 
-        let half_num_blocks = snap.estimated_range_blocks(&[build_range_fn(5000, 10000)]);
-        assert_eq!(half_num_blocks, 155);
+        let half_num_blocks = snap.estimated_range_blocks_size(&[build_range_fn(5000, 10000)]);
+        assert_eq!(half_num_blocks, 548238);
 
         for i in (100..10000).step_by(100) {
-            let num_blocks = snap.estimated_range_blocks(&[build_range_fn(i, i + 1)]);
-            // some range on level 1 doesn't overlap any table, so blocks nay be 2
-            assert!(num_blocks == 3 || num_blocks == 2);
+            let blocks_size = snap.estimated_range_blocks_size(&[build_range_fn(i, i + 1)]);
+            // some range on level 1 doesn't overlap any table, so blocks_size may vary.
+            assert!(blocks_size == 10543 || blocks_size == 6983);
         }
 
-        let num_blocks = snap.estimated_range_blocks(&[
+        let blocks_size = snap.estimated_range_blocks_size(&[
             build_range_fn(1, 2),
             build_range_fn(2, 3),
             build_range_fn(3, 4),
             build_range_fn(4, 5),
         ]);
         // each level only access one block.
-        assert_eq!(num_blocks, 3);
+        assert_eq!(blocks_size, 10543);
 
-        let num_blocks = snap.estimated_range_blocks(&[
+        let blocks_size = snap.estimated_range_blocks_size(&[
             build_range_fn(1, 2),
             build_range_fn(2000, 2001),
             build_range_fn(3000, 3001),
             build_range_fn(4000, 4001),
         ]);
         // each range on each level access one block.
-        assert_eq!(num_blocks, 12);
+        assert_eq!(blocks_size, 42172);
     }
 }

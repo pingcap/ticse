@@ -27,7 +27,7 @@ use crate::{
 // higher level ttl is longer than lower level.
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
 const FILTER_TTL_LEVELS: [u64; 4] = [60 * 2, 60, 30, 15];
-const SMALL_VALUE_SIZE: usize = 128;
+const SMALL_VALUE_SIZE: u64 = 96;
 
 #[derive(Clone)]
 pub struct SsTable {
@@ -87,7 +87,7 @@ impl SsTable {
     ) -> table::Value {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
-        let small_value = self.footer.data_len() < self.entries as usize * SMALL_VALUE_SIZE;
+        let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
         if self.filter_size() > 0 && !skip_filter {
             let filter = self
@@ -714,7 +714,7 @@ impl BlockCacheKey {
     }
 }
 
-fn validate_checksum(data: &[u8], checksum_type: u8) -> Result<()> {
+fn validate_checksum(data: &[u8], checksum_type: ChecksumType) -> Result<()> {
     if data.len() < 4 {
         return Err(table::Error::InvalidChecksum(String::from(
             "data is too short",
@@ -722,14 +722,12 @@ fn validate_checksum(data: &[u8], checksum_type: u8) -> Result<()> {
     }
     let checksum = LittleEndian::read_u32(data);
     let content = &data[4..];
-    if checksum_type == CRC32C {
-        let got_checksum = crc32c::crc32c(content);
-        if checksum != got_checksum {
-            return Err(table::Error::InvalidChecksum(format!(
-                "checksum mismatch expect {} got {}",
-                checksum, got_checksum
-            )));
-        }
+    let got_checksum = checksum_type.checksum(content);
+    if checksum != got_checksum {
+        return Err(table::Error::InvalidChecksum(format!(
+            "{:?} checksum mismatch expect {} got {}",
+            checksum_type, checksum, got_checksum
+        )));
     }
     Ok(())
 }
@@ -741,7 +739,7 @@ fn validate_checksum_with_fix(
     file: Arc<dyn File>,
     encryption_key: Option<&EncryptionKey>,
 ) -> Result<()> {
-    match validate_checksum(data, checksum_type) {
+    match validate_checksum(data, checksum_type.into()) {
         Ok(()) => Ok(()),
         Err(err) => {
             if let Some(file_path) = file.path() {
@@ -835,7 +833,14 @@ pub(crate) fn build_test_table_with_kvs(kvs: &Vec<(String, String)>, load_filter
 
 #[cfg(test)]
 pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
-    Builder::new(sst_fid, 4096, NO_COMPRESSION, 0, None)
+    Builder::new(
+        sst_fid,
+        4096,
+        NO_COMPRESSION,
+        0,
+        ChecksumType::default(),
+        None,
+    )
 }
 
 #[cfg(test)]

@@ -321,6 +321,7 @@ codec = { path = "components/codec" }
 collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager" }
 coprocessor_plugin_api = { path = "components/coprocessor_plugin_api" }
+crc32c = "=0.6.4"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
 engine_panic = { path = "components/engine_panic" }
@@ -454,3 +455,10 @@ incremental = false
 debug-assertions = false
 overflow-checks = false
 rpath = false
+
+# Ref: https://proptest-rs.github.io/proptest/proptest/tips-and-best-practices.html#setting-opt-level
+[profile.test.package.proptest]
+opt-level = 3
+
+[profile.test.package.rand_chacha]
+opt-level = 3

@@ -1,6 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use core::slice::SlicePattern;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -33,7 +32,12 @@ use kvproto::{
     metapb::Peer,
     tikvpb::TikvClient,
 };
-use pd_client::{check_regions_boundary, PdClient};
+use log_wrappers::Value;
+use pd_client::{
+    check_regions_boundary,
+    util::{compare_region_end_key, RegionLike},
+    PdClient,
+};
 use protobuf::ProtobufEnum;
 use rfstore::store::RegionIdVer;
 use test_pd_client;
@@ -41,10 +45,16 @@ use tikv::storage::mvcc::TimeStamp;
 use tikv_client::{
     proto::kvrpcpb::Mutation as KvMutation, CheckLevel, IntoOwnedRange, TransactionOptions,
 };
-use tikv_util::{box_err, codec::bytes::encode_bytes, debug, error, info, time::Instant, warn};
+use tikv_util::{
+    box_err,
+    codec::bytes::{decode_bytes, encode_bytes},
+    debug, error, info,
+    time::Instant,
+    warn,
+};
 
 use crate::{
-    must_wait, try_wait,
+    must_wait, try_wait, try_wait_result,
     txn::{
         lock_resolver::{LockResolver, ResolveLocksOptions},
         txn_file::{TxnFileChunk, TxnFileHelper},
@@ -417,7 +427,7 @@ impl ClusterClient {
         Ok(())
     }
 
-    fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
+    pub fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
         let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
             ref_store.put_kv(m.take_key(), m.take_value());
@@ -519,7 +529,7 @@ impl ClusterClient {
             let mut resp = result.unwrap();
             if resp.has_region_error() {
                 let region_err = resp.take_region_error();
-                if self.handle_retryable_error(region_id, &region_err) {
+                if self.handle_retryable_error(&tag, &region_err) {
                     errors.push((tag, Error::RegionError(region_err)));
                     continue;
                 }
@@ -653,7 +663,7 @@ impl ClusterClient {
             let mut commit_resp = result.unwrap();
             if commit_resp.has_region_error() {
                 let region_err = commit_resp.take_region_error();
-                if self.handle_retryable_error(region_id, &region_err) {
+                if self.handle_retryable_error(&tag, &region_err) {
                     errors.push((tag, Error::RegionError(region_err)));
                     continue;
                 }
@@ -724,7 +734,7 @@ impl ClusterClient {
             let mut rollback_resp = result.unwrap();
             if rollback_resp.has_region_error() {
                 let region_err = rollback_resp.take_region_error();
-                if self.handle_retryable_error(region_id, &region_err) {
+                if self.handle_retryable_error(&tag, &region_err) {
                     errors.push((tag, Error::RegionError(region_err)));
                     continue;
                 }
@@ -799,7 +809,7 @@ impl ClusterClient {
                     region_err
                 ));
                 warn!("{:?}", last_err);
-                if self.handle_retryable_error(region_id, region_err) {
+                if self.handle_retryable_error(&tag, region_err) {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
@@ -869,7 +879,7 @@ impl ClusterClient {
                     region_err
                 ));
                 warn!("{:?}", last_err);
-                if self.handle_retryable_error(region.id, &region_err) {
+                if self.handle_retryable_error(&tag, &region_err) {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
@@ -959,44 +969,74 @@ impl ClusterClient {
         region
     }
 
-    pub fn scan_regions(
-        &mut self,
-        start_key: &[u8],
-        end_key: &[u8],
-        limit: usize,
-    ) -> Result<Vec<RawRegion>> {
-        let mut regions = vec![];
-        let mut start = encode_bytes(start_key);
-        let end = encode_bytes(end_key);
-        while limit == 0 || regions.len() < limit {
-            let batch_size = if limit == 0 {
-                SCAN_REGIONS_MAX_BATCH_SIZE
-            } else {
-                (limit - regions.len()).min(SCAN_REGIONS_MAX_BATCH_SIZE)
-            };
-            let batch = block_on(self.pd_client.scan_regions(
-                start.clone(),
-                end.clone(),
-                batch_size,
-            ))?;
-            if batch.is_empty() {
-                break;
+    // Note: `scan_regions` do not use region cache.
+    pub fn scan_regions(&mut self, raw_start: &[u8], raw_end: &[u8]) -> Result<Vec<RawRegion>> {
+        if !raw_end.is_empty() && raw_start >= raw_end {
+            return Ok(vec![]);
+        }
+
+        let mut raw_regions: Vec<RawRegion> = vec![];
+        let mut encoded_start = encode_bytes(raw_start);
+        let encoded_end = encode_bytes(raw_end);
+        loop {
+            let batch = try_wait_result(
+                || -> Result<Vec<kvproto::pdpb::Region>> {
+                    let batch = block_on(self.pd_client.scan_regions(
+                        encoded_start.clone(),
+                        encoded_end.clone(),
+                        SCAN_REGIONS_MAX_BATCH_SIZE,
+                    ))?;
+                    debug!(
+                        "scan_regions: {:?}, start {}, end {}",
+                        batch,
+                        &Value::key(&encoded_start),
+                        &Value::key(&encoded_end)
+                    );
+                    let last = batch
+                        .last()
+                        .ok_or_else(|| Error::Other(box_err!("empty batch")))?;
+                    check_regions_boundary(&encoded_start, last.end_key(), true, &batch)?;
+                    Ok(batch)
+                },
+                10,
+            )?;
+
+            // Handle overlapping with previous batch.
+            if !raw_regions.is_empty() {
+                let raw_first_key = decode_bytes(&mut batch.first().unwrap().start_key(), false)
+                    .map_err(|err| (err, batch.first()))
+                    .expect("decode_bytes");
+                if raw_regions.last().unwrap().end_key() != raw_first_key {
+                    let idx = raw_regions
+                        .iter()
+                        .rev()
+                        .position(|r| r.start_key() <= raw_first_key.as_slice())
+                        .unwrap();
+                    encoded_start = encode_bytes(raw_regions[idx].start_key());
+                    raw_regions.truncate(idx);
+                    continue;
+                }
             }
-            let return_size = batch.len();
-            start = batch.last().unwrap().get_region().end_key.clone();
+
+            encoded_start = batch.last().unwrap().end_key().to_vec();
             for mut region in batch {
                 let mut raw_region: RawRegion = region.take_region().into();
                 raw_region.update_leader(region.get_leader());
                 self.update_cache_by_id(raw_region.id, Some(raw_region.clone()));
-                regions.push(raw_region);
+                raw_regions.push(raw_region);
             }
-            if start.is_empty() || return_size < batch_size {
+            if compare_region_end_key(&encoded_start, &encoded_end).is_ge() {
                 break;
             }
         }
 
-        check_regions_boundary(start_key, end_key, false, &regions)?;
-        Ok(regions)
+        check_regions_boundary(raw_start, raw_end, false, &raw_regions).unwrap_or_else(|err| {
+            panic!(
+                "check_regions_boundary, err {:?}, regions {:?}",
+                err, raw_regions
+            )
+        });
+        Ok(raw_regions)
     }
 
     pub fn clear_region_cache(&mut self) {
@@ -1056,7 +1096,8 @@ impl ClusterClient {
             .collect()
     }
 
-    fn handle_retryable_error(&mut self, region_id: u64, region_err: &errorpb::Error) -> bool {
+    fn handle_retryable_error(&mut self, tag: &ShardTag, region_err: &errorpb::Error) -> bool {
+        let region_id = tag.id_ver.id;
         if region_err.has_not_leader() {
             let region = self.regions.get_mut(&region_id).unwrap();
             if region_err.get_not_leader().has_leader() {
@@ -1069,6 +1110,24 @@ impl ClusterClient {
             sleep(Duration::from_millis(100));
             self.update_cache_by_id(region_id, None);
             return true;
+        }
+        if region_err.has_epoch_not_match() {
+            // Handle the scene that PD has newer region version than current TiKV leader by
+            // invalidate cache & retry later.
+            if let Some(region) = region_err
+                .get_epoch_not_match()
+                .get_current_regions()
+                .iter()
+                .find(|r| r.id == region_id)
+            {
+                if region.get_region_epoch().get_version() < tag.id_ver.ver {
+                    warn!("{} tikv has older region version", tag; "current_region" => ?region, "region_err" => ?region_err);
+                    sleep(Duration::from_millis(100));
+                    self.update_cache_by_id(region_id, None);
+                    return true;
+                }
+            }
+            return false;
         }
         if region_err.has_proposal_in_merging_mode() {
             sleep(Duration::from_millis(100));
@@ -1287,6 +1346,7 @@ impl ClusterClient {
         while start.saturating_elapsed() < timeout {
             let region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx(region_id).unwrap();
+            let tag = Self::tag_from_ctx(&ctx);
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             let mut split_req = SplitRegionRequest::default();
             split_req.set_context(ctx);
@@ -1294,7 +1354,7 @@ impl ClusterClient {
             let mut resp = client.split_region(&split_req)?;
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
-                if self.handle_retryable_error(region_id, region_err) {
+                if self.handle_retryable_error(&tag, region_err) {
                     sleep(Duration::from_millis(100));
                     continue;
                 }
@@ -1314,6 +1374,20 @@ impl ClusterClient {
             return Ok(());
         }
         Err(box_err!("failed to split key {:?}", key))
+    }
+
+    pub fn try_split_by_pd(&self, key: &[u8], timeout_secs: usize) -> Result<()> {
+        let encoded_key = encode_bytes(key);
+        let region = self.pd_client.get_region(&encoded_key)?;
+        if region.start_key == encoded_key || region.end_key == encoded_key {
+            return Ok(());
+        }
+        Ok(self.pd_client.must_split_region_opt(
+            region,
+            kvproto::pdpb::CheckPolicy::Usekey,
+            vec![encoded_key],
+            Duration::from_secs(timeout_secs as u64),
+        )?)
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
@@ -1341,7 +1415,7 @@ impl ClusterClient {
                 region.get_end_key() == keys.get(1).unwrap()
             },
             20,
-            "split_keyspace",
+            || "split_keyspace".to_string(),
         );
     }
 
@@ -1497,6 +1571,7 @@ impl ClusterClient {
             }
 
             let ctx = ctx.unwrap();
+            let tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let client = self.get_kv_client(store_id);
 
@@ -1526,7 +1601,7 @@ impl ClusterClient {
 
                 store_id_errors.push((store_id, format!("{:?}", region_err)));
 
-                if self.handle_retryable_error(region_id, region_err) {
+                if self.handle_retryable_error(&tag, region_err) {
                     continue;
                 }
 
@@ -1581,7 +1656,7 @@ impl ClusterClient {
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 store_id_errors.push((store_id, format!("{:?}", region_err)));
-                if self.handle_retryable_error(region_id, region_err) {
+                if self.handle_retryable_error(&tag, region_err) {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
@@ -2170,18 +2245,11 @@ impl TxnMutations {
                     PrimaryFilter::Secondaries => Cow::from(chunks),
                 };
 
-                let start_key = chunks.first().unwrap().outer_smallest.as_slice();
-                let biggest = chunks.last().unwrap().outer_biggest.as_slice();
-                let mut end_key = Vec::with_capacity(biggest.len());
-                end_key.extend_from_slice(biggest);
-                end_key.push(0);
-
-                let regions = client.scan_regions(start_key, &end_key, 0)?;
-                let region_muts = TxnFileHelper::group_txn_chunks_by_regions(&chunks, regions)
+                let region_muts = Self::group_txn_chunks_by_regions(&chunks, client)
                     .into_iter()
                     .map(|(r, chunks)| {
                         (
-                            r,
+                            r.id_ver(),
                             TxnMutations::Chunks {
                                 chunks,
                                 helper: helper.clone(),
@@ -2195,6 +2263,39 @@ impl TxnMutations {
                 }
             }
         })
+    }
+
+    fn group_txn_chunks_by_regions(
+        chunks: &[TxnFileChunk],
+        client: &mut ClusterClient,
+    ) -> Vec<(RawRegion, Vec<TxnFileChunk>)> {
+        let mut region_chunks = HashMap::new();
+        for chunk in chunks {
+            let regions = Self::get_txn_chunks_regions(chunk, client);
+            for region in regions {
+                region_chunks
+                    .entry(region.id_ver())
+                    .or_insert_with(|| (region, vec![]))
+                    .1
+                    .push(chunk.clone());
+            }
+        }
+        let mut region_chunks = region_chunks.into_values().collect::<Vec<_>>();
+        region_chunks.sort_by(|a, b| a.0.start_key().cmp(b.0.start_key()));
+        info!("group_txn_chunks_by_regions"; "region_chunks" => ?region_chunks);
+        region_chunks
+    }
+
+    fn get_txn_chunks_regions(chunk: &TxnFileChunk, client: &mut ClusterClient) -> Vec<RawRegion> {
+        let mut regions = vec![];
+        let mut start_key = chunk.outer_smallest.to_vec();
+        while start_key <= chunk.outer_biggest {
+            let region = client.get_region_by_key(&start_key);
+            start_key.clear();
+            start_key.extend_from_slice(region.end_key());
+            regions.push(region);
+        }
+        regions
     }
 
     pub fn set_prewrite_req(&self, req: &mut PrewriteRequest) {

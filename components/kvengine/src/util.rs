@@ -1,8 +1,13 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bytes::{Buf, Bytes};
+use std::collections::HashSet;
 
-use crate::{DeletePrefixes, ShardMeta, DEL_PREFIXES_KEY};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use log_wrappers::Value;
+use protobuf::Message;
+use tikv_util::{box_err, codec::number::U64_SIZE};
+
+use crate::{DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -122,6 +127,114 @@ impl PropertiesHelper {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
         }
+    }
+}
+
+#[derive(Debug)]
+pub struct TxnFileRefPropertyHelper {
+    txn_file_refs: kvenginepb::TxnFileRefs,
+}
+
+impl TxnFileRefPropertyHelper {
+    pub fn from_property(data: Option<Bytes>) -> crate::Result<Self> {
+        let mut txn_file_refs = kvenginepb::TxnFileRefs::new();
+        if let Some(data) = data {
+            txn_file_refs
+                .merge_from_bytes(&data)
+                .map_err(|err| -> crate::Error {
+                    box_err!(
+                        "failed to unmarshal TxnFileRefs: {:?}, data: {}",
+                        err,
+                        &Value::value(&data)
+                    )
+                })?;
+        }
+        Ok(Self { txn_file_refs })
+    }
+
+    pub fn marshall(&self) -> Vec<u8> {
+        self.txn_file_refs.write_to_bytes().unwrap()
+    }
+
+    pub fn merge_txn_file_ref(
+        &mut self,
+        tag: &ShardTag,
+        wb_ref: &kvenginepb::TxnFileRef,
+    ) -> (bool /* is_commit */, bool /* is_rollback */) {
+        let (is_commit, is_rollback) = if wb_ref.get_user_meta().is_empty() {
+            (false, false)
+        } else {
+            let user_meta = UserMeta::from_slice(&wb_ref.user_meta);
+            let is_rollback = user_meta.is_rollback();
+            (!is_rollback, is_rollback)
+        };
+
+        let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
+        if let Some(idx) = refs.iter().position(|x| x.start_ts == wb_ref.start_ts) {
+            if is_rollback {
+                refs.remove(idx);
+            } else {
+                refs[idx] = wb_ref.clone();
+            }
+        } else {
+            debug_assert!(
+                !is_commit && !is_rollback,
+                "{} merge txn file ref: lock not found: wb_ref: {:?}, current: {:?}",
+                tag,
+                wb_ref,
+                self.txn_file_refs
+            );
+            refs.push(wb_ref.clone());
+        }
+        self.txn_file_refs.set_txn_file_refs(refs.into());
+
+        (is_commit, is_rollback)
+    }
+
+    pub fn clear_finished(&mut self, version: u64) {
+        let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
+        refs.retain(|r| r.get_version() > version || !r.get_lock_val_prefix().is_empty());
+        self.txn_file_refs.set_txn_file_refs(refs.into());
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct TxnFileLocks {
+    inner: HashSet<u64 /* txn start_ts */>,
+}
+
+impl TxnFileLocks {
+    pub fn marshall(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(self.inner.len() * U64_SIZE);
+        for &ts in &self.inner {
+            buf.put_u64(ts);
+        }
+        buf.freeze()
+    }
+
+    pub fn unmarshall(mut buf: Bytes) -> Self {
+        let mut locks = HashSet::with_capacity(buf.len() / U64_SIZE);
+        while buf.has_remaining() {
+            locks.insert(buf.get_u64());
+        }
+        Self { inner: locks }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    // Return whether modified, i.e., `start_ts` is newly inserted.
+    #[inline]
+    pub fn insert(&mut self, start_ts: u64) -> bool {
+        self.inner.insert(start_ts)
+    }
+
+    // Return whether modified, i.e., an existed `start_ts` is removed.
+    #[inline]
+    pub fn remove(&mut self, start_ts: u64) -> bool {
+        self.inner.remove(&start_ts)
     }
 }
 

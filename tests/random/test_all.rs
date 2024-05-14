@@ -8,12 +8,15 @@ use std::{
 use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::{
+    dfs::{DFSConfig, S3Fs},
+    table::ChecksumType,
+};
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
-use rand::Rng;
+use rand::{seq::IteratorRandom, Rng};
 use security::SecurityConfig;
 use test_cloud_server::{oss::prepare_dfs, tidb::TidbCluster, try_wait_result, ServerCluster};
 use test_pd_client::{PdClientExt, PdWrapper};
@@ -28,6 +31,8 @@ use txn_types::Key;
 use crate::{test_drop_table::*, test_load_data::*, test_native_br::*, TikvConfig, *};
 
 const INITIAL_KEYSPACE_COUNT: usize = 10;
+const BIG_REGION_SIZE_KEYSPACE_COUNT: usize = 2;
+const BIG_REGION_SIZE_FACTOR_OPTIONS: &[f64] = &[2.0, 3.0, 4.0];
 const INITIAL_TABLE_COUNT: usize = 3;
 const NODES_COUNT: usize = 4;
 const RESTORE_CONCURRENCY: usize = 2;
@@ -86,6 +91,7 @@ fn test_random_all() {
             coarse_split_size: region_size * 4,
             enable_check_point: false,
             rg_config: None,
+            checksum_type: ChecksumType::Crc32c,
         }
     };
 
@@ -275,6 +281,22 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
+
+    let big_region_size_keyspaces = (0..initial_keyspace_count as u32)
+        .choose_multiple(&mut rng, BIG_REGION_SIZE_KEYSPACE_COUNT);
+    let per_keyspace_configs = big_region_size_keyspaces
+        .into_iter()
+        .map(|keyspace| kvengine::config::PerKeyspaceConfig {
+            keyspace,
+            split_size_factor: *BIG_REGION_SIZE_FACTOR_OPTIONS
+                .iter()
+                .choose(&mut rng)
+                .unwrap(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    info!("prepare_cluster"; "per_keyspace_configs" => ?per_keyspace_configs);
+
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
         conf.coprocessor.region_split_size = ReadableSize::kb(256);
@@ -296,6 +318,7 @@ fn prepare_cluster(
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
+        conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
         conf.storage.flow_control.enable = true;
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
@@ -391,19 +414,17 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
-    let (res, data_stats) = try_wait_result(
+    let data_stats = try_wait_result(
         || {
             let stats = cluster.get_data_stats();
-            (stats.check_data(), stats)
+            match stats.check_data() {
+                Ok(()) => Ok(stats),
+                Err(err) => Err((err, stats)),
+            }
         },
         20,
-    );
-    assert!(
-        res.is_ok(),
-        "check_data failed: {:?}, stats: {:?}",
-        res,
-        data_stats
-    );
+    )
+    .expect("check_data failed");
     cluster.wait_region_version_match();
     data_stats
         .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
