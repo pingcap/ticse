@@ -827,16 +827,12 @@ impl Peer {
         self.get_pending_snapshot().is_some()
     }
 
+    #[inline]
     pub fn dependents_is_empty_or_only_self(&self, ctx: &RaftContext) -> bool {
-        let mut empty_or_only_self = true;
         ctx.global
             .engines
             .raft
-            .with_dependents(self.region_id, |dependents| {
-                empty_or_only_self = dependents.is_empty()
-                    || (dependents.len() == 1 && dependents.contains(&self.region_id))
-            });
-        empty_or_only_self
+            .dependents_is_empty_or_only_self(self.region_id)
     }
 
     #[inline]

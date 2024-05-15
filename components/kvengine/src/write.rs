@@ -250,6 +250,7 @@ impl Engine {
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let size = mem_tbl.size();
+        info!("{} write", shard.tag(); "size" => size, "seq" => wb.sequence, "ver" => version);
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version);
             if let Err(err) = self.trigger_flush(&shard) {
