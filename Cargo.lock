@@ -4738,6 +4738,7 @@ dependencies = [
  "bytes",
  "cloud_encryption",
  "collections",
+ "dashmap 5.1.0",
  "encryption",
  "engine_rocks",
  "engine_test",

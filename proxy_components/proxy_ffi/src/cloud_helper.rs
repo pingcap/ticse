@@ -7,17 +7,24 @@ use std::{
 
 use byteorder::{ByteOrder, LittleEndian};
 use cloud_encryption::MasterKey;
+use dashmap::DashMap;
 use engine_traits::CF_RAFT;
-use kvengine::{dfs::Dfs, read::SnapAccess, table::is_deleted};
+use kvengine::{dfs::Dfs, table::is_deleted, IdVer, Shard, SnapAccess};
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use tikv_util::{
-    codec::{bytes::BytesEncoder, number::NumberEncoder},
+    codec::{
+        bytes::{encode_bytes, BytesEncoder},
+        number::NumberEncoder,
+    },
     info,
 };
 use txn_types::{Key, WriteType};
 
-use crate::{interfaces_ffi::BaseBuffView, RaftStoreProxyEngineTrait};
+use crate::{
+    interfaces_ffi::{BaseBuffView, EngineIteratorSeekType},
+    RaftStoreProxyEngineTrait,
+};
 
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
@@ -25,11 +32,15 @@ const CF_LOCK_IDX: usize = 1;
 #[derive(Clone)]
 pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
+    shard_map: Arc<DashMap<(IdVer, u64), Arc<Shard>>>,
 }
 
 impl CloudHelper {
     pub fn new(dfs: Arc<dyn Dfs>) -> Self {
-        Self { dfs }
+        Self {
+            dfs,
+            shard_map: Arc::new(DashMap::new()),
+        }
     }
 }
 
@@ -40,15 +51,8 @@ impl CloudHelper {
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
         master_key: Option<MasterKey>,
     ) -> CloudSstReader {
-        let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_WRITE_IDX);
-        let runtime = self.dfs.get_runtime();
-        let snap_access = runtime.block_on(SnapAccess::from_change_set(
-            self.dfs.clone(),
-            cs_pb,
-            false,
-            &master_key.unwrap(),
-        ));
-        CloudSstReader::new(&snap_access, CF_WRITE_IDX)
+        let shard = Self::get_shard(&self, cs_pb, kv_engine, master_key);
+        CloudSstReader::new(shard, CF_WRITE_IDX, Arc::new(self.clone()))
     }
 
     pub fn make_lock_sst_reader(
@@ -57,21 +61,51 @@ impl CloudHelper {
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
         master_key: Option<MasterKey>,
     ) -> CloudSstReader {
-        let cs_pb = Self::transform_cs(cs_pb, kv_engine, CF_LOCK_IDX);
+        let shard = Self::get_shard(&self, cs_pb, kv_engine, master_key);
+        CloudSstReader::new(shard, CF_LOCK_IDX, Arc::new(self.clone()))
+    }
+
+    fn get_shard(
+        &self,
+        cs_pb: kvenginepb::ChangeSet,
+        kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
+        master_key: Option<MasterKey>,
+    ) -> Arc<Shard> {
+        let id_ver = IdVer::from_change_set(&cs_pb);
+        let meta_seq = cs_pb.sequence;
+        let cs_pb = Self::transform_cs(cs_pb, kv_engine);
         let runtime = self.dfs.get_runtime();
-        let snap_access = runtime.block_on(SnapAccess::from_change_set(
-            self.dfs.clone(),
-            cs_pb,
-            false,
-            &master_key.unwrap(),
-        ));
-        CloudSstReader::new(&snap_access, CF_LOCK_IDX)
+
+        if let Some(shard) = self.shard_map.get(&(id_ver, meta_seq)) {
+            return shard.clone();
+        } else {
+            let shard = runtime.block_on(Shard::from_change_set(
+                self.dfs.clone(),
+                cs_pb,
+                None,
+                false,
+                &master_key.unwrap(),
+            ));
+            let arc_shard = Arc::new(shard);
+            self.shard_map.insert((id_ver, meta_seq), arc_shard.clone());
+            return arc_shard;
+        };
+    }
+
+    pub fn on_drop_reader(&self, id_ver: IdVer, seq: u64) {
+        // All other references of readers are dropped, remove it from map.
+        if let dashmap::mapref::entry::Entry::Occupied(entry) = self.shard_map.entry((id_ver, seq))
+        {
+            if Arc::strong_count(entry.get()) == 1 {
+                info!("on_drop_reader, remove shard {:?} from map", id_ver);
+                entry.remove();
+            }
+        }
     }
 
     fn transform_cs(
         cs_pb: kvenginepb::ChangeSet,
         kv_engine: &RwLock<Option<Box<dyn RaftStoreProxyEngineTrait + Sync + Send>>>,
-        cf: usize,
     ) -> kvenginepb::ChangeSet {
         if cs_pb.has_ingest_files() {
             let ingest_files = cs_pb.get_ingest_files();
@@ -116,51 +150,23 @@ impl CloudHelper {
                 }
             });
 
-            let outter_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
-            let outter_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
-            snap.set_outer_start(outter_start);
-            snap.set_outer_end(outter_end);
+            let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+            let outer_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
+            snap.set_outer_start(outer_start);
+            snap.set_outer_end(outer_end);
             snap.set_inner_key_off(inner_key_off as u32);
             snap.set_l0_creates(ingest_files.get_l0_creates().into());
 
-            // Filter tables in cf, avoid useless table downloads
-            snap.set_table_creates(
-                ingest_files
-                    .get_table_creates()
-                    .iter()
-                    .filter(|tc| tc.get_cf() == cf as i32)
-                    .cloned()
-                    .collect(),
-            );
-
-            // Blob only used in write cf
-            if cf == CF_WRITE_IDX {
-                snap.set_blob_creates(ingest_files.get_blob_creates().into());
-            }
-
+            snap.set_table_creates(ingest_files.get_table_creates().into());
             snap.set_properties(ingest_files.get_properties().clone());
             cs.set_snapshot(snap);
             cs
         } else {
             assert!(cs_pb.has_snapshot());
-
             let mut cs = cs_pb.clone();
             let mut snap = cs.take_snapshot();
             let table_creates = snap.take_table_creates();
-
-            // Filter tables in cf, avoid useless table downloads
-            snap.set_table_creates(
-                table_creates
-                    .iter()
-                    .filter(|tc| tc.get_cf() == cf as i32)
-                    .cloned()
-                    .collect(),
-            );
-
-            // Blob only used in write cf, remove from snapshot if cf is lock
-            if cf == CF_LOCK_IDX {
-                _ = snap.take_blob_creates();
-            }
+            snap.set_table_creates(table_creates);
             cs.set_snapshot(snap);
             cs
         }
@@ -168,28 +174,34 @@ impl CloudHelper {
 }
 
 pub struct CloudSstReader {
+    // Use Option to allow drop shard in drop.
+    shard: Option<Arc<Shard>>,
     iter: kvengine::read::Iterator,
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,
     cf: usize,
+    helper: Arc<CloudHelper>,
 }
 
 impl CloudSstReader {
-    pub fn new(snap_access: &SnapAccess, cf: usize) -> Self {
+    pub fn new(shard: Arc<Shard>, cf: usize, helper: Arc<CloudHelper>) -> Self {
         let all_versions = cf == 0;
+        let snap_access = SnapAccess::new(&shard);
         let iter = snap_access.new_iterator(cf, false, all_versions, None, false);
         let outer_start = snap_access.get_start_key();
         let outer_end = snap_access.get_end_key();
 
         info!(
-            "new sst reader cf: {} start: {:?} end: {:?}",
+            "create new sst reader, cf: {} start: {:?} end: {:?}",
             cf, outer_start, outer_end
         );
         let mut reader = Self {
+            shard: Some(shard),
             iter,
             key_buf: vec![],
             val_buf: vec![],
             cf,
+            helper,
         };
         reader.iter.seek(&outer_start);
         reader.sync_iter();
@@ -206,6 +218,25 @@ impl CloudSstReader {
 
     pub fn ffi_val(&self) -> BaseBuffView {
         self.val_buf.as_slice().into()
+    }
+
+    pub fn ffi_get_split_keys(&self, count: u64) -> Vec<Vec<u8>> {
+        let mut split_keys = self
+            .shard
+            .as_ref()
+            .unwrap()
+            .get_evenly_split_keys(count as usize)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|k| encode_bytes(&k))
+            .collect::<Vec<Vec<u8>>>();
+        split_keys.sort_unstable();
+        split_keys
+    }
+
+    pub fn ffi_approx_size(&self, cf: usize) -> u64 {
+        let total = self.shard.as_ref().unwrap().get_cf_total_size(cf);
+        total
     }
 
     fn sync_write_cf_iter(&mut self) {
@@ -265,6 +296,42 @@ impl CloudSstReader {
     pub fn ffi_next(&mut self) {
         self.iter.next();
         self.sync_iter();
+    }
+
+    // ffi_seek only used for TiFlash transform data in concurrency.
+    // NOTE: key is in encoded format.
+    pub fn ffi_seek(&mut self, seek_type: EngineIteratorSeekType, key: &[u8]) {
+        match seek_type {
+            EngineIteratorSeekType::First => {
+                self.iter.rewind();
+            }
+            EngineIteratorSeekType::Last => {
+                let last = self.shard.as_ref().unwrap().range.outer_end.to_vec();
+                self.iter.seek(&last);
+            }
+            EngineIteratorSeekType::Key => {
+                if key.len() == 0 {
+                    self.iter.rewind();
+                    self.sync_iter();
+                    return;
+                }
+                self.iter
+                    .seek(&Key::from_encoded_slice(key).into_raw().unwrap());
+            }
+        }
+        self.sync_iter();
+        return;
+    }
+}
+
+impl Drop for CloudSstReader {
+    fn drop(&mut self) {
+        let id_ver = self.shard.as_ref().unwrap().id_ver();
+        let seq = self.shard.as_ref().unwrap().get_meta_sequence();
+        // We cannot move self.shard out of self. Assign a empty shard to release the
+        // real one.
+        self.shard = None;
+        self.helper.on_drop_reader(id_ver, seq);
     }
 }
 
