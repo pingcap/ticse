@@ -153,6 +153,7 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                             &store,
                         )
                         .await?;
+                    continue;
                 }
 
                 let schema = self.convert_schema(&table_info).unwrap();
@@ -234,6 +235,16 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
         for db_info in db_infos {
             for table_info in db_info.tables {
                 if table_info.id < MIN_COLUMNAR_TABLE_ID {
+                    continue;
+                }
+                let has_tiflash_replica =
+                    if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
+                        tiflash_replica.count > 0
+                    } else {
+                        false
+                    };
+                // Skip the table if it has no tiflash replica.
+                if !has_tiflash_replica {
                     continue;
                 }
                 if let Some(schema) = self.convert_schema(&table_info) {
