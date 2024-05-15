@@ -73,16 +73,6 @@ mod tests {
 
     #[async_trait]
     impl SchemaLoader for TestSchemaLoader {
-        fn load_schema(&self, _keyspace_id: u32, table_id: i64, _refresh: bool) -> Option<Schema> {
-            let mut schema = Schema::default();
-            schema.table_id = table_id;
-            schema.columns.push((-1, COLUMN_TYPE_I64, None));
-            schema.columns.push((-1024, COLUMN_TYPE_I64, None));
-            schema.columns.push((1, COLUMN_TYPE_I64, None));
-            schema.columns.push((2, COLUMN_TYPE_BYTES, None));
-            Some(schema)
-        }
-
         // TODO:
         async fn sync_schema_async(&self, keyspace_id: u32) -> Result<i64, String> {
             Ok(0)
@@ -96,8 +86,8 @@ mod tests {
             false
         }
 
-        fn get_newest_schemas(&self, keyspace_id: u32) -> Vec<Schema> {
-            vec![]
+        fn get_newest_schemas(&self, keyspace_id: u32) -> Result<Vec<Schema>, String> {
+            Ok(vec![])
         }
 
         fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema> {
@@ -117,7 +107,8 @@ mod tests {
     fn it_works() {
         ::test_util::init_log_for_test();
         let schema_loader = TestSchemaLoader {};
-        let schema = schema_loader.load_schema(1, 100, false).unwrap();
+        schema_loader.sync_schema(1).unwrap();
+        let schema = schema_loader.get_schema(1, 100).unwrap();
         let table_101 = build_columnar_table(1, schema.table_id, 5, 16, 101);
         let table_101_reader = Box::new(table_101.new_reader(schema.table_id, None));
         let table_100 = build_columnar_table(2, schema.table_id, 1, 11, 100);

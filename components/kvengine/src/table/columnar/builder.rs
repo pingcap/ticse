@@ -32,10 +32,9 @@ pub const MAX_COLUMNAR_TABLE_ID: i64 = i32::MAX as i64;
 
 #[async_trait]
 pub trait SchemaLoader: Send + Sync {
-    fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Option<Schema>;
     async fn sync_schema_async(&self, keyspace_id: u32) -> Result<i64, String>;
     fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String>;
-    fn get_newest_schemas(&self, keyspace_id: u32) -> Vec<Schema>;
+    fn get_newest_schemas(&self, keyspace_id: u32) -> Result<Vec<Schema>, String>;
     fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool;
     fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema>;
     fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool;
@@ -305,10 +304,16 @@ impl ColumnarTableBuilder {
 
     pub fn change_table(&mut self, table_id: i64, schema: Option<Schema>) {
         let schema = schema.unwrap_or_else(|| {
+            info!("change_table, schema is none, sync schema");
             self.schema_loader
                 .as_ref()
                 .unwrap()
-                .load_schema(self.keyspace_id, table_id, false)
+                .sync_schema(self.keyspace_id)
+                .unwrap();
+            self.schema_loader
+                .as_ref()
+                .unwrap()
+                .get_schema(self.keyspace_id, table_id)
                 .unwrap()
         });
         if self.current_builder.schema.table_id != 0 {

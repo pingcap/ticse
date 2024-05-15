@@ -468,7 +468,6 @@ impl ColumnarReader for ColumnarFileReader {
 impl ColumnarFileReader {
     fn load_pack(&mut self) {
         let table_idx = &self.columnar_file.tables[self.tbl_idx_off];
-        info!("load_pack, column_indexes {:?}", table_idx.column_indexes);
         for (col_off, (column_id, ..)) in self.read_cols.iter().enumerate() {
             // Skip load column if it's not in the table.
             if !table_idx.column_indexes.contains_key(column_id) {
@@ -480,7 +479,6 @@ impl ColumnarFileReader {
             } else {
                 column_idx.end_offsets[self.pack_idx - 1]
             };
-            info!("load_pack, column_idx {:?}", column_idx);
             let pack_length = column_idx.end_offsets[self.pack_idx] - pack_begin_offset;
             self.compressed_buf.resize(pack_length as usize, 0);
             self.columnar_file

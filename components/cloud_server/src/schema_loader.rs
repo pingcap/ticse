@@ -39,6 +39,7 @@ impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
 }
 
 type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
+
 #[derive(Clone)]
 pub struct SchemaLoader {
     security_manager: Arc<SecurityManager>,
@@ -48,106 +49,13 @@ pub struct SchemaLoader {
     client: TxnClient,
     schema_cache: dashmap::DashMap<(u32, i64), EngineSchema>,
     schema_version_cache: dashmap::DashMap<u32, i64>,
+    // Because major compact are asynchronous, we need record the major compact in progress and
+    // check the columnar replica.
+    inflight_major_compact: dashmap::DashMap<(u32, i64), Instant>,
 }
 
 #[async_trait]
 impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
-    fn load_schema(&self, keyspace_id: u32, table_id: i64, refresh: bool) -> Option<EngineSchema> {
-        if !refresh {
-            if let Some(r) = self.schema_cache.get(&(keyspace_id, table_id)) {
-                return Some(r.value().clone());
-            }
-        }
-        let kv_scanner = Arc::new(self.clone());
-        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        let res = self
-            .runtime
-            .block_on(schema::load_schema(kv_scanner, &keyspace_prefix));
-        let store = self.pd_client.get_store(self.get_store_id()).unwrap();
-        // TODO handle error;
-        let db_infos = res.unwrap();
-        info!(
-            "full load schema for keyspace {} for table {}",
-            keyspace_id, table_id
-        );
-        for db_info in db_infos {
-            for table_info in db_info.tables {
-                if table_info.id < MIN_COLUMNAR_TABLE_ID {
-                    continue;
-                }
-                let uri = self
-                .security_manager
-                .build_uri(format!(
-                    "{}/major-compact?major_compact=true&columnar=true&keyspace_id={}&table_id={}",
-                    &store.status_address, keyspace_id, table_info.id
-                ))
-                .unwrap();
-                let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
-                let mut remove_columnar = false;
-                // Skip the table that has no tiflash replica.
-                if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
-                    if tiflash_replica.count == 0 {
-                        remove_columnar = self
-                            .schema_cache
-                            .remove(&(keyspace_id, table_info.id))
-                            .is_some();
-                    }
-                } else {
-                    remove_columnar = self
-                        .schema_cache
-                        .remove(&(keyspace_id, table_info.id))
-                        .is_some();
-                }
-
-                if remove_columnar {
-                    info!(
-                        "remove columnar files for keyspace {} table {}, trigger columnar major compact",
-                        keyspace_id, table_info.id
-                    );
-                    if let Err(e) = self
-                        .get_runtime()
-                        .block_on(send_request_to_store_with_retry(
-                            major_compact_req,
-                            &store,
-                            self.security_manager.clone(),
-                            Duration::from_secs(5),
-                        ))
-                    {
-                        error!("send major compact request to store failed, err: {:?}", e);
-                    }
-                    continue;
-                }
-                // If the table not exist in schema cache, insert it.
-                let schema = self.convert_schema(&table_info).unwrap();
-                let old = self
-                    .schema_cache
-                    .insert((keyspace_id, table_info.id), schema);
-                if old.is_none() {
-                    // This is a newly inserted schema, we need to trigger
-                    // columnar major compact.
-                    // Just send request to localhost, the request will be ignore if it's not
-                    // leader.
-                    info!(
-                        "new schema for keyspace {} table {}, trigger columnar major compact",
-                        keyspace_id, table_info.id
-                    );
-                    if let Err(e) = self.runtime.block_on(send_request_to_store_with_retry(
-                        major_compact_req,
-                        &store,
-                        self.security_manager.clone(),
-                        Duration::from_secs(5),
-                    )) {
-                        error!("send major compact request to store failed, err: {:?}", e);
-                    }
-                }
-            }
-        }
-        match self.schema_cache.get(&(keyspace_id, table_id)) {
-            Some(s) => Some(s.clone()),
-            None => None,
-        }
-    }
-
     fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
         let rt = self.get_runtime();
         rt.block_on(self.sync_schema_async(keyspace_id))
@@ -164,22 +72,26 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
         } else {
             None
         };
-        debug!("sync_schema cur_version {:?}", cur_version);
-        let store = self.pd_client.get_store(self.get_store_id()).unwrap();
+        info!(
+            "sync_schema keyspace_id {} cur_version {:?}",
+            keyspace_id, cur_version
+        );
+        let store = self
+            .pd_client
+            .get_store(self.get_store_id())
+            .map_err(|e| e.to_string())?;
 
         let (schema_version, table_infos) =
             schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_version).await?;
         if cur_version.is_none()
             || (cur_version.is_some() && cur_version.unwrap() != schema_version)
         {
-            self.schema_version_cache
-                .insert(keyspace_id, schema_version);
-
+            let mut sync_all_finished = true;
             for table_info in table_infos {
                 if table_info.id < MIN_COLUMNAR_TABLE_ID {
                     continue;
                 }
-                debug!(
+                info!(
                     "sync_schema for keyspace {}  table {} table_name {:?}",
                     keyspace_id, table_info.id, table_info.name
                 );
@@ -202,88 +114,91 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                         .body(Body::empty())
                         .unwrap()
                 };
-                let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
-                let mut remove_columnar = false;
-                // Skip the table that has no tiflash replica.
-                if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
-                    if tiflash_replica.count == 0 {
-                        remove_columnar = self
-                            .schema_cache
-                            .remove(&(keyspace_id, table_info.id))
-                            .is_some();
-                    }
-                } else {
-                    remove_columnar = self
-                        .schema_cache
-                        .remove(&(keyspace_id, table_info.id))
-                        .is_some();
-                }
-
-                if remove_columnar {
-                    info!(
-                        "remove columnar files for keyspace {} table {}, trigger columnar major compact",
-                        keyspace_id, table_info.id
-                    );
-                    if let Err(e) = send_request_to_store_with_retry(
-                        major_compact_req,
-                        &store,
-                        self.security_manager.clone(),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    {
-                        error!("send major compact request to store failed, err: {:?}", e);
-                    }
-                    continue;
-                }
-
                 // Check if the compaction task in progress or finished.
-                if let Ok(columnar_status) = send_get_columnar_request_to_store(
+                let columnar_status = send_get_columnar_request_to_store(
                     check_columnar_req(),
                     &store,
                     self.security_manager.clone(),
                 )
-                .await
-                {
-                    // All regions columnar are ready, skip trigger major compaction when startup.
-                    if columnar_status.columnar_regions == columnar_status.total_regions
-                        && columnar_status.total_regions > 0
-                    {
-                        continue;
-                    }
-                }
-                let schema = self.convert_schema(&table_info).unwrap();
+                .await?;
 
-                let exists = self
+                let major_compact_req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
+                let has_tiflash_replica =
+                    if let Some(tiflash_replica) = table_info.tiflash_replica.as_ref() {
+                        tiflash_replica.count > 0
+                    } else {
+                        false
+                    };
+
+                let has_columnar_in_cache = self
                     .schema_cache
                     .contains_key(&(keyspace_id, table_info.id));
-                if !exists {
-                    // This is a newly inserted schema, we need to trigger
-                    // columnar major compact.
-                    // Just send request to localhost, the request will be ignored if it's not
-                    // leader.
+
+                // 1. If the table has no tiflash replica and has no columnar in cache, skip.
+                if !has_tiflash_replica && !has_columnar_in_cache {
+                    // The table has no tiflash replica, skip.
+                    continue;
+                }
+
+                // 2. If the table has no tiflash replica and has columnar in cache, sync remove
+                // columnar.
+                if !has_tiflash_replica && has_columnar_in_cache {
+                    // Sync remove columnar.
+                    sync_all_finished = self
+                        .sync_remove(
+                            keyspace_id,
+                            table_info.id,
+                            &columnar_status,
+                            &major_compact_req,
+                            &store,
+                        )
+                        .await?;
+                }
+
+                let schema = self.convert_schema(&table_info).unwrap();
+
+                // 3. If the table has tiflash replica and columnar replica in all regions,
+                // skip.
+                if columnar_status.columnar_regions == columnar_status.total_regions
+                    && columnar_status.total_regions > 0
+                {
                     info!(
-                        "new schema for keyspace {} table {}, trigger columnar major compact",
+                        "columnar regions are ready for keyspace {} table {}, rebuild schema cache.",
                         keyspace_id, table_info.id
                     );
-                    if let Err(e) = send_request_to_store_with_retry(
-                        major_compact_req,
-                        &store,
-                        self.security_manager.clone(),
-                        Duration::from_secs(5),
-                    )
-                    .await
-                    {
-                        error!("send major compact request to store failed, err: {:?}", e);
-                        continue;
-                    }
-                    // Only update schema cache when the major compact request is successful.
+                    // Rebuild the cache if the schema is not in cache.
                     self.schema_cache
                         .insert((keyspace_id, table_info.id), schema);
+                    continue;
                 }
+
+                // 4. If the table has tiflash replica and has no columnar in cache, sync add
+                // columnar.
+                sync_all_finished = self
+                    .sync_add(
+                        keyspace_id,
+                        table_info.id,
+                        &columnar_status,
+                        &major_compact_req,
+                        &store,
+                        schema,
+                    )
+                    .await?;
+            }
+
+            // If all sync tasks are finished, update the schema version cache. Or it will
+            // retry in next loop.
+            if sync_all_finished {
+                info!(
+                    "sync schema for keyspace {} complete, update schema_version to {}.",
+                    keyspace_id, schema_version
+                );
+                self.schema_version_cache
+                    .insert(keyspace_id, schema_version);
+                return Ok(schema_version);
             }
         }
-        Ok(schema_version)
+        Ok(cur_version.unwrap_or(0))
     }
 
     fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool {
@@ -308,16 +223,25 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
         self.runtime.clone()
     }
 
-    fn get_newest_schemas(&self, keyspace_id: u32) -> Vec<EngineSchema> {
-        let _ = self.sync_schema(keyspace_id);
+    fn get_newest_schemas(&self, keyspace_id: u32) -> Result<Vec<EngineSchema>, String> {
+        let kv_scanner = Arc::new(self.clone());
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let res = self
+            .runtime
+            .block_on(schema::load_schema(kv_scanner, &keyspace_prefix));
+        let db_infos = res?;
         let mut schemas = vec![];
-        for entry in self.schema_cache.iter() {
-            if entry.key().0 == keyspace_id {
-                schemas.push(entry.value().clone());
+        for db_info in db_infos {
+            for table_info in db_info.tables {
+                if table_info.id < MIN_COLUMNAR_TABLE_ID {
+                    continue;
+                }
+                if let Some(schema) = self.convert_schema(&table_info) {
+                    schemas.push(schema);
+                }
             }
         }
-
-        schemas
+        Ok(schemas)
     }
 
     fn set_store_id(&self, store_id: u64) {
@@ -332,9 +256,7 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
 #[async_trait]
 impl schema::KvScanner for SchemaLoader {
     async fn scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-        info!("before get current ts");
         let start_ts = self.client.current_timestamp().await.unwrap();
-        info!("scan start ts {:?}", start_ts);
         let mut snapshot = self
             .client
             .snapshot(start_ts, TransactionOptions::new_pessimistic());
@@ -343,14 +265,12 @@ impl schema::KvScanner for SchemaLoader {
             .scan(scan_range, u32::MAX)
             .await
             .map_err(|e| e.to_string())?;
-        info!("snap scan");
         let mut pairs = vec![];
         for kv_pair in kv_pairs {
             let key = kv_pair.key().clone();
             let val = kv_pair.into_value();
             pairs.push((key.into(), val));
         }
-        info!("pairs len {}", pairs.len());
         Ok(pairs)
     }
 }
@@ -425,6 +345,7 @@ impl SchemaLoader {
             store_id: Arc::new(AtomicU64::new(0)),
             schema_cache: dashmap::DashMap::new(),
             schema_version_cache: dashmap::DashMap::new(),
+            inflight_major_compact: dashmap::DashMap::new(),
         }
     }
 
@@ -473,6 +394,127 @@ impl SchemaLoader {
             table_id: tbl_info.id,
             columns,
         })
+    }
+
+    async fn sync_remove(
+        &self,
+        keyspace_id: u32,
+        table_id: i64,
+        columnar_status: &ColumnarStatusResponse,
+        major_compact_req: &impl Fn() -> Request<Body>,
+        store: &Store,
+    ) -> Result<bool, String> {
+        match self.inflight_major_compact.entry((keyspace_id, table_id)) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                if entry.get().saturating_elapsed() < Duration::from_secs(60) {
+                    // The major compact task is in progress, check status.
+                    if columnar_status.columnar_regions == 0 {
+                        // The columnar files are removed, remove the inflight task.
+                        entry.remove();
+                        // Remove schema cache
+                        self.schema_cache.remove(&(keyspace_id, table_id));
+                        info!(
+                            "remove columnar files for keyspace {} table {}, complete.",
+                            keyspace_id, table_id
+                        );
+                        return Ok(true);
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                // The major compact task is in progress, but timeout.
+                // Remove the inflight task and trigger major compact again.
+                entry.remove();
+                return Ok(false);
+            }
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                info!(
+                    "remove columnar files for keyspace {} table {}, trigger columnar major compact",
+                    keyspace_id, table_id
+                );
+                if let Err(e) = send_request_to_store_with_retry(
+                    major_compact_req,
+                    store,
+                    self.security_manager.clone(),
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    error!("send major compact request to store failed, err: {:?}", e);
+                    return Ok(false);
+                }
+                // Record the inflight compaction task.
+                entry.insert(Instant::now_coarse());
+                return Ok(false);
+            }
+        }
+    }
+
+    async fn sync_add(
+        &self,
+        keyspace_id: u32,
+        table_id: i64,
+        columnar_status: &ColumnarStatusResponse,
+        major_compact_req: &impl Fn() -> Request<Body>,
+        store: &Store,
+        schema: EngineSchema,
+    ) -> Result<bool, String> {
+        let exists = self.schema_cache.contains_key(&(keyspace_id, table_id));
+        // This is a newly inserted schema, we need to trigger
+        // columnar major compact.
+        // Just send request to localhost, the request will be ignored if it's not
+        // leader.
+        if !exists {
+            match self.inflight_major_compact.entry((keyspace_id, table_id)) {
+                dashmap::mapref::entry::Entry::Occupied(entry) => {
+                    if entry.get().saturating_elapsed() < Duration::from_secs(60) {
+                        // The major compact task is in progress, check status.
+                        if columnar_status.columnar_regions == columnar_status.total_regions {
+                            // The columnar files are ready, remove the inflight task.
+                            entry.remove();
+                            // Insert schema cache
+                            self.schema_cache.insert((keyspace_id, table_id), schema);
+                            info!(
+                                "new schema for keyspace {} table {}, complete.",
+                                keyspace_id, table_id
+                            );
+                            return Ok(true);
+                        } else {
+                            info!(
+                                "waiting for columnar regions for keyspace {} table {} ready.",
+                                keyspace_id, table_id
+                            );
+                            return Ok(false);
+                        }
+                    }
+                    // The major compact task is in progress, but timeout.
+                    // Remove the inflight task and trigger major compact again.
+                    entry.remove();
+                    return Ok(false);
+                }
+                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                    info!(
+                        "new schema for keyspace {} table {}, trigger columnar major compact",
+                        keyspace_id, table_id
+                    );
+                    if let Err(e) = send_request_to_store_with_retry(
+                        major_compact_req,
+                        &store,
+                        self.security_manager.clone(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        error!("send major compact request to store failed, err: {:?}", e);
+                        return Ok(false);
+                    }
+                    // Record the inflight compaction task.
+                    entry.insert(Instant::now_coarse());
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
     }
 }
 

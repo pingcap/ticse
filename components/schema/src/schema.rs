@@ -2,9 +2,7 @@ use chrono;
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 use tidb_query_datatype::{
     codec::{
-        mysql::{
-            charset::CHARSET_BIN, Decimal, Duration, Enum, Json, Time, TimeType, VectorFloat32,
-        },
+        mysql::{charset::CHARSET_BIN, Decimal, Duration, Json, Time, TimeType, VectorFloat32},
         table, Datum,
     },
     expr::EvalContext,

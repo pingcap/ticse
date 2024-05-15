@@ -112,13 +112,13 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
             prefix.put_u8(b't');
             prefix.encode_i64(table_id as i64).unwrap();
         }
-        collect_prefix_regions(&rf, &prefix).unwrap()
+        collect_prefix_regions(&rf, &prefix, None).unwrap()
     } else if let Some(table_id) = args.table {
         let mut prefix = vec![b't'];
         prefix.encode_i64(table_id as i64).unwrap();
-        collect_prefix_regions(&rf, &prefix).unwrap()
+        collect_prefix_regions(&rf, &prefix, None).unwrap()
     } else if args.all {
-        collect_prefix_regions(&rf, &[]).unwrap()
+        collect_prefix_regions(&rf, &[], None).unwrap()
     } else {
         panic!("no filter specified");
     };

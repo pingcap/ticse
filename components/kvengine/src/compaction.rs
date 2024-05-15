@@ -1587,6 +1587,20 @@ impl Engine {
             ))));
         }
         let mut req = self.new_compact_request_with_shard(shard, -1, 0);
+        // Serialize schemas to compact request.
+        match schema_loader.get_newest_schemas(shard.keyspace_id) {
+            Ok(schemas) => req.keyspace_schemas = schemas,
+            Err(e) => {
+                error!(
+                    "failed to get schemas for keyspace {}: {}",
+                    shard.keyspace_id, e
+                );
+                return Some(Err(CompactionNotRetryable(format!(
+                    "trigger_major_compaction: schema fetch failed, keyspace {}",
+                    shard.keyspace_id
+                ))));
+            }
+        }
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         let data = shard.get_data();
@@ -1649,9 +1663,6 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        // Serialize schemas to compact request.
-        let schemas = schema_loader.get_newest_schemas(shard.keyspace_id);
-        req.keyspace_schemas = schemas;
 
         Some(self.comp_client.compact(req))
     }

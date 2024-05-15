@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
@@ -23,7 +24,7 @@ use rfengine::{
     self, raft_state_key, region_state_key, KV_ENGINE_META_KEY, RAFT_TRUNCATED_STATE_KEY,
     REGION_META_KEY_PREFIX,
 };
-use tikv_util::{box_err, debug, info};
+use tikv_util::{box_err, codec::number::NumberEncoder, debug, info};
 
 use crate::{
     errors::*,
@@ -794,9 +795,24 @@ pub fn load_peer_raft_state(
 pub fn collect_prefix_regions(
     raft: &rfengine::RfEngine,
     prefix: &[u8],
+    exclude_index_region: Option<(u32 /* keyspace id */, i64 /* table id */)>,
 ) -> Option<Vec<(u64, u64, u64)>> {
     let region_peers = raft.get_region_peer_map();
     let mut prefix_peers = vec![];
+
+    let (index_prefix, index_end) = if let Some((keyspace_id, table_id)) = exclude_index_region {
+        let mut index_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        index_prefix.put_u8(b't');
+        index_prefix.encode_i64(table_id as i64).unwrap();
+        index_prefix.put_u8(b'_');
+        let mut index_end = index_prefix.clone();
+        index_end.put_u8(b'r');
+        index_prefix.put_u8(b'i');
+        (Some(index_prefix), Some(index_end))
+    } else {
+        (None, None)
+    };
+
     for (region_id, peer_id) in region_peers {
         if region_id == 0 {
             continue;
@@ -808,6 +824,14 @@ pub fn collect_prefix_regions(
         let snap = engine_meta.get_snapshot();
         let start = snap.get_outer_start();
         if start.starts_with(prefix) {
+            if exclude_index_region.is_some() {
+                let end = snap.get_outer_end();
+                if end.starts_with(&index_prefix.as_ref().unwrap())
+                    || end == index_end.as_ref().unwrap()
+                {
+                    continue;
+                }
+            }
             prefix_peers.push((peer_id, region_id, engine_meta.shard_ver));
         }
     }

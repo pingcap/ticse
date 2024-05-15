@@ -814,7 +814,7 @@ impl StatusServer {
                 prefix.put_u8(b't');
                 prefix.encode_i64(table_id as i64).unwrap();
             }
-            if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
+            if let Some(regions) = collect_prefix_regions(&rf, &prefix, None) {
                 regions
             } else {
                 return Ok(bad_request_resp("collect none region with prefix"));
@@ -966,8 +966,13 @@ impl StatusServer {
         };
         prefix.put_u8(b't');
         prefix.encode_i64(table_id as i64).unwrap();
-        if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
+        if let Some(regions) =
+            collect_prefix_regions(&rf, &prefix, Some((keyspace_id, table_id as i64)))
+        {
             let total_regions = regions.len();
+            if regions.len() == 0 {
+                return Ok(not_found_resp("collect none region with prefix"));
+            }
             let columnar_region_count = regions
                 .into_iter()
                 .filter_map(|(_, region_id, _)| {
@@ -1056,6 +1061,7 @@ impl StatusServer {
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
             let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            let mut exclude_index_region = None;
             if let Some(table_id) = table_id {
                 let table_id = match u64::from_str(table_id) {
                     Ok(table_id) => table_id,
@@ -1063,8 +1069,12 @@ impl StatusServer {
                 };
                 prefix.put_u8(b't');
                 prefix.encode_i64(table_id as i64).unwrap();
+                // Filter row key regions for columnar compaction.
+                if columnar {
+                    exclude_index_region = Some((keyspace_id, table_id as i64));
+                }
             }
-            if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
+            if let Some(regions) = collect_prefix_regions(&rf, &prefix, exclude_index_region) {
                 regions
                     .into_iter()
                     .map(|(_, region_id, _)| region_id)
