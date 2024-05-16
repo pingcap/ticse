@@ -592,6 +592,11 @@ impl ColumnDataBuilder {
         let mut idx_size = 4 + 1 + 4 + 4 + 4; // col_id + col_type + total_count + col_offset + col_start_offset
         let mut data_size = 0;
         self.finish_pack();
+        info!(
+            "finish column data pack, total {} packs in col {}",
+            self.compressed_packs.len(),
+            self.column_id
+        );
         for pack in &self.compressed_packs {
             data_size += pack.len();
             idx_size += 4;

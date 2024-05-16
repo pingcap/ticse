@@ -1086,7 +1086,7 @@ impl SnapAccessCore {
             if idx < COL_ID_OFFSET {
                 continue;
             }
-            if !self
+            if self
                 .data
                 .columnar_files
                 .iter()

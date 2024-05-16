@@ -111,6 +111,10 @@ impl ColumnarFile {
                         (*col_id, default_value)
                     })
                     .collect::<HashMap<i32, Datum>>();
+                info!(
+                    "new columnar reader, table_id: {}, num_packs: {}",
+                    table_id, num_packs
+                );
                 return ColumnarFileReader {
                     columnar_file: self.clone(),
                     tbl_idx_off,

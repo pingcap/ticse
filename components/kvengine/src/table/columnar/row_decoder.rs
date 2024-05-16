@@ -84,7 +84,7 @@ impl RowDecoder {
                     if !first_try {
                         builder.columns[offset].append_null();
                     }
-                    return true;
+                    continue;
                 }
                 warn!(
                     "missing column {} in row handle {}, non_null_cnt: {}, null_cnt: {}, schema cols: {}, first_try: {}",
@@ -106,7 +106,7 @@ impl RowDecoder {
                     return false;
                 }
                 builder.columns[offset].append_default(&default_value);
-                return true;
+                continue;
             }
         }
         // Unknown column. The column exists in row value but not in schema.
