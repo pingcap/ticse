@@ -1940,7 +1940,7 @@ impl<'a> PreprocessRef<'a> {
         );
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
-                ctx.delay_remove_dependent(parent_id, self.region_id());
+                ctx.add_remove_dependent(parent_id, self.region_id());
             }
         }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
@@ -3997,9 +3997,9 @@ impl<'a> PreprocessContext<'a> {
     }
 
     // Region(dependent_id) depends on Region(parent_id).
-    // Remove dependent will be delayed after preprocess is persisted.
+    // Remove dependent will be done after preprocess is persisted.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1540.
-    pub fn delay_remove_dependent(&mut self, parent_id: u64, dependent_id: u64) {
+    pub fn add_remove_dependent(&mut self, parent_id: u64, dependent_id: u64) {
         self.remove_dependents.push((parent_id, dependent_id));
     }
 }
