@@ -1,8 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
+use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
+use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
 use tikv_util::codec::number::NumberEncoder;
@@ -193,6 +194,40 @@ impl TxnFile {
 
     pub fn biggest(&self) -> InnerKey<'_> {
         self.chunks.last().unwrap().index.biggest()
+    }
+
+    pub fn merge_chunks(&self, other: &Self) -> Result<Self> {
+        let merge_iter = self.chunks.clone().into_iter().merge_join_by(
+            other.chunks.clone().into_iter(),
+            |m, n| {
+                if m.id() == n.id() {
+                    cmp::Ordering::Equal
+                } else {
+                    m.get_index().smallest().cmp(&n.get_index().smallest())
+                }
+            },
+        );
+        let merged_chunks: Vec<TxnChunk> = merge_iter
+            .into_iter()
+            .map(|x| match x {
+                itertools::EitherOrBoth::Both(x, _) => x,
+                itertools::EitherOrBoth::Left(x) => x,
+                itertools::EitherOrBoth::Right(x) => x,
+            })
+            .collect();
+        let new_txn_file = Self::new(self.id, merged_chunks, self.txn_ctx.clone())?;
+        new_txn_file.validate()?;
+        Ok(new_txn_file)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for chunks in self.chunks.windows(2) {
+            if chunks[0].index.biggest() >= chunks[1].index.smallest() {
+                error!("txn chunks overlap"; "txn_file" => ?self, "chunk0" => ?chunks[0], "chunk1" => ?chunks[1]);
+                return Err(Error::Other("txn chunks overlap".to_string()));
+            }
+        }
+        Ok(())
     }
 }
 
