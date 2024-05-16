@@ -115,7 +115,8 @@ impl WriteBatch {
 
 impl Engine {
     // `force`: Should be set to `true` during split/merge, to help initial flush
-    // get the properties need to be flush. See https://github.com/tidbcloud/cloud-storage-engine/issues/1553.
+    // get the properties need to be flush.
+    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1553.
     pub fn switch_mem_table(&self, shard: &Shard, version: u64, force: bool) {
         let data = shard.get_data();
         let mem_table = data.get_writable_mem_table();
@@ -141,10 +142,11 @@ impl Engine {
         shard.set_data(new_data);
         let props = shard.properties.to_pb(shard.id);
         info!(
-            "shard {} switch mem-table version {}, size {}, properties {:?}",
+            "shard {} switch mem-table version {}, size {}, force {}, properties {:?}",
             shard.tag(),
             version,
             mem_table.size(),
+            force,
             props,
         );
         mem_table.set_properties(props);

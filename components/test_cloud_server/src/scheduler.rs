@@ -136,12 +136,10 @@ impl Scheduler {
         peer.role = PeerRole::Voter;
         must_wait(
             || {
-                // let start = Instant::now();
                 self.pd.add_peer(region_id, peer.clone());
                 try_wait(
                     || {
                         let region = block_on(self.pd.get_region_by_id(region_id)).unwrap();
-                        // info!("move_peer: {} region {:?}", region_id, region);
                         if region.is_none() {
                             warn!(
                                 "move_peer: region {} not exists, should be merged",

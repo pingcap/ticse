@@ -94,8 +94,8 @@ if [ "$TESTNAME" = "with_tidb" ]; then
 	if [ "$REBUILD_IMAGE" -eq 1 ]; then
 		BUILD_TIDB_IMAGE_ARGS+=" --pull --no-cache"
 	fi
-#	docker build $BUILD_TIDB_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - <Dockerfile.tidb
-  docker build ctx $BUILD_TIDB_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" -f Dockerfile.tidb
+	docker build $BUILD_TIDB_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" - <Dockerfile.tidb
+  # docker build ctx $BUILD_TIDB_IMAGE_ARGS -t random-tidb --build-arg VERSION="$TIDB_VERSION" -f Dockerfile.tidb
 	IMAGE="random-tidb"
 elif [ "$MEMORY_PROFILE" -eq 1 ]; then
 	# Parse profile dumps in an environment different with container for random test would fail to translate the addresses to symbols.
