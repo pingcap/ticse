@@ -356,8 +356,8 @@ pub fn remove_dependent(
     parent_id: u64,
     dependent_id: u64,
 ) {
-    rfengine.remove_dependent(parent_id, dependent_id);
-    if rfengine.dependents_is_empty_or_only_self(parent_id) {
+    let dependent_len = rfengine.remove_dependent(parent_id, dependent_id);
+    if dependent_len == 0 {
         router.send_store(StoreMsg::DependentsEmpty(parent_id));
     }
 }

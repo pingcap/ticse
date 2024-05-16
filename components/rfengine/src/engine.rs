@@ -470,15 +470,6 @@ impl RfEngineCore {
             .map_or(false, |hs| !hs.read().unwrap().is_empty())
     }
 
-    pub fn dependents_is_empty_or_only_self(&self, region_id: u64) -> bool {
-        let mut empty_or_only_self = true;
-        self.with_dependents(region_id, |dependents| {
-            empty_or_only_self =
-                dependents.is_empty() || (dependents.len() == 1 && dependents.contains(&region_id))
-        });
-        empty_or_only_self
-    }
-
     /// Dumps the state of the engine.
     pub fn get_engine_stats(&self) -> EngineStats {
         let mut total_mem_size = 0;
