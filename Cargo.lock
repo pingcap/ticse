@@ -8273,6 +8273,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.3.0"
+source = "git+https://github.com/yongman/client-rust.git?branch=fix-region-cache#ff5d1264e0f7276879e3ef1d08e9e51cb147cf61"
 dependencies = [
  "async-recursion",
  "async-trait",
