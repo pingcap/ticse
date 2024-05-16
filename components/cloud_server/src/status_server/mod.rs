@@ -48,7 +48,10 @@ use rfengine::{
 };
 use rfstore::{
     store::{
-        peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
+        peer_storage::{
+            collect_prefix_regions, collect_table_row_regions, load_raft_engine_meta,
+            load_region_state,
+        },
         state::RaftState,
         Callback, CasualMessage, StoreMsg, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
     },
@@ -814,7 +817,7 @@ impl StatusServer {
                 prefix.put_u8(b't');
                 prefix.encode_i64(table_id as i64).unwrap();
             }
-            if let Some(regions) = collect_prefix_regions(&rf, &prefix, None) {
+            if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
                 regions
             } else {
                 return Ok(bad_request_resp("collect none region with prefix"));
@@ -966,9 +969,7 @@ impl StatusServer {
         };
         prefix.put_u8(b't');
         prefix.encode_i64(table_id as i64).unwrap();
-        if let Some(regions) =
-            collect_prefix_regions(&rf, &prefix, Some((keyspace_id, table_id as i64)))
-        {
+        if let Some(regions) = collect_table_row_regions(&rf, keyspace_id, table_id as i64) {
             let total_regions = regions.len();
             if regions.len() == 0 {
                 return Ok(not_found_resp("collect none region with prefix"));
@@ -1061,20 +1062,27 @@ impl StatusServer {
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
             let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-            let mut exclude_index_region = None;
-            if let Some(table_id) = table_id {
-                let table_id = match u64::from_str(table_id) {
+            let collect_regions = if columnar {
+                if table_id.is_none() {
+                    return Ok(bad_request_resp("columnar major compact need table_id"));
+                }
+                let table_id = match u64::from_str(table_id.unwrap()) {
                     Ok(table_id) => table_id,
                     Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
                 };
-                prefix.put_u8(b't');
-                prefix.encode_i64(table_id as i64).unwrap();
-                // Filter row key regions for columnar compaction.
-                if columnar {
-                    exclude_index_region = Some((keyspace_id, table_id as i64));
+                collect_table_row_regions(&rf, keyspace_id, table_id as i64)
+            } else {
+                if let Some(table_id) = table_id {
+                    let table_id = match u64::from_str(table_id) {
+                        Ok(table_id) => table_id,
+                        Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+                    };
+                    prefix.put_u8(b't');
+                    prefix.encode_i64(table_id as i64).unwrap();
                 }
-            }
-            if let Some(regions) = collect_prefix_regions(&rf, &prefix, exclude_index_region) {
+                collect_prefix_regions(&rf, &prefix)
+            };
+            if let Some(regions) = collect_regions {
                 regions
                     .into_iter()
                     .map(|(_, region_id, _)| region_id)

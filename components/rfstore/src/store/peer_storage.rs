@@ -795,23 +795,9 @@ pub fn load_peer_raft_state(
 pub fn collect_prefix_regions(
     raft: &rfengine::RfEngine,
     prefix: &[u8],
-    exclude_index_region: Option<(u32 /* keyspace id */, i64 /* table id */)>,
 ) -> Option<Vec<(u64, u64, u64)>> {
     let region_peers = raft.get_region_peer_map();
     let mut prefix_peers = vec![];
-
-    let (index_prefix, index_end) = if let Some((keyspace_id, table_id)) = exclude_index_region {
-        let mut index_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        index_prefix.put_u8(b't');
-        index_prefix.encode_i64(table_id as i64).unwrap();
-        index_prefix.put_u8(b'_');
-        let mut index_end = index_prefix.clone();
-        index_end.put_u8(b'r');
-        index_prefix.put_u8(b'i');
-        (Some(index_prefix), Some(index_end))
-    } else {
-        (None, None)
-    };
 
     for (region_id, peer_id) in region_peers {
         if region_id == 0 {
@@ -824,14 +810,48 @@ pub fn collect_prefix_regions(
         let snap = engine_meta.get_snapshot();
         let start = snap.get_outer_start();
         if start.starts_with(prefix) {
-            if exclude_index_region.is_some() {
-                let end = snap.get_outer_end();
-                if end.starts_with(&index_prefix.as_ref().unwrap())
-                    || end == index_end.as_ref().unwrap()
-                {
-                    continue;
-                }
-            }
+            prefix_peers.push((peer_id, region_id, engine_meta.shard_ver));
+        }
+    }
+    Some(prefix_peers)
+}
+
+pub fn collect_table_row_regions(
+    raft: &rfengine::RfEngine,
+    keyspace_id: u32,
+    table_id: i64,
+) -> Option<Vec<(u64, u64, u64)>> {
+    let region_peers = raft.get_region_peer_map();
+    let mut prefix_peers = vec![];
+
+    let mut row_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    row_prefix.put_u8(b't');
+    row_prefix.encode_i64(table_id as i64).unwrap();
+    row_prefix.put_u8(b'_');
+    let mut index_prefix = row_prefix.clone();
+    row_prefix.put_u8(b'r');
+    index_prefix.put_u8(b'i');
+
+    let is_in_range = |key: &[u8], start: &[u8], end: &[u8]| key >= start && key < end;
+
+    for (region_id, peer_id) in region_peers {
+        if region_id == 0 {
+            continue;
+        }
+        let engine_meta = match load_raft_engine_meta(raft, peer_id) {
+            Some(cs) => cs,
+            None => continue,
+        };
+        let snap = engine_meta.get_snapshot();
+        let start = snap.get_outer_start();
+        let end = snap.get_outer_end();
+        let row_in_range = is_in_range(&row_prefix, start, end);
+        let index_in_range = is_in_range(&index_prefix, start, end);
+        // This is a index region, skip it.
+        if !row_in_range && index_in_range {
+            continue;
+        }
+        if row_in_range {
             prefix_peers.push((peer_id, region_id, engine_meta.shard_ver));
         }
     }

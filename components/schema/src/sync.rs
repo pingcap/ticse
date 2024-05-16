@@ -32,7 +32,7 @@ pub async fn sync_schema(
     let schema_version_data = kv_getter.get(&schema_version_key(keyspace_id)).await?;
     // This is a empty keyspace.
     if schema_version_data.is_none() {
-        return Err(format!("keyspace {} schema version not found", keyspace_id));
+        return Ok((0, vec![]));
     }
     let schema_version = String::from_utf8(schema_version_data.unwrap())
         .unwrap()

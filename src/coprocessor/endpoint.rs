@@ -269,14 +269,14 @@ impl<E: Engine> Endpoint<E> {
         };
 
         // Check schema synced.
-        let keyspace_id = if context.get_keyspace_id() == 0 {
-            None
-        } else {
-            Some(context.get_keyspace_id())
-        };
-        if let Err(e) = self.check_and_sync_schema_version(keyspace_id, req.schema_ver) {
-            error!("check and sync schema version failed"; "err" => ?e);
-        }
+        // let keyspace_id = if context.get_keyspace_id() == 0 {
+        //     None
+        // } else {
+        //     Some(context.get_keyspace_id())
+        // };
+        // if let Err(e) = self.check_and_sync_schema_version(keyspace_id,
+        // req.schema_ver) {     error!("check and sync schema version failed";
+        // "err" => ?e); }
 
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);

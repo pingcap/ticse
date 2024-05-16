@@ -840,7 +840,7 @@ impl EngineCore {
         for _ in 0..len {
             let (keyspace_id, result) = result_rx.recv().unwrap();
             if let Err(e) = result {
-                debug!("sync schema for keyspace {} failed: {}", keyspace_id, e);
+                info!("sync schema for keyspace {} failed: {}", keyspace_id, e);
             } else {
                 info!("sync_schema for keyspace {} done", keyspace_id);
             }
