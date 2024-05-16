@@ -177,8 +177,8 @@ impl Engine {
         Ok(())
     }
 
-    // `force_switch_mem_table` must be set `true` only when the shard need initial
-    // flush, i.e. during split/prepare-merge/commit-merge.
+    // `force_switch_mem_table` must be set `true` when & only when the shard need
+    // initial flush, i.e. during split/prepare-merge/commit-merge.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1557.
     pub(crate) fn prepare_update_shard_version(
         &self,
