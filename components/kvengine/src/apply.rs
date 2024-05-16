@@ -305,12 +305,8 @@ impl EngineCore {
 
         // `lock_txn_files` is ignored because it does not depend on initial flush to
         // keep consistency between peers, as only target region has txn file locks.
-        let (l0s, blob_tbl_map, scfs, ignored_lock_txn_files) =
+        let (l0s, blob_tbl_map, scfs, _lock_txn_files) =
             create_snapshot_tables(initial_flush, cs, self.opts.for_restore);
-        if !ignored_lock_txn_files.is_empty() {
-            info!("{} apply_initial_flush", shard.tag();
-                "ignored lock txn files" => ?ignored_lock_txn_files);
-        }
         let mut max_flushed_mem_tbl_version = 0;
         mem_tbls.retain(|x| {
             let version = x.get_version();
@@ -335,10 +331,8 @@ impl EngineCore {
             data.limiter.clone(),
         );
         info!("{} apply_initial_flush", shard.tag();
-            "initial_flush" => ?initial_flush,
-            "data_seq" => initial_flush.data_sequence,
-            "base_ver" => initial_flush.base_version,
-            "lock txn files" => ?new_data.lock_txn_files);
+            "seq" => cs.sequence,
+            "lock_txn_files" => ?new_data.lock_txn_files);
         shard.set_data(new_data);
         shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
 
