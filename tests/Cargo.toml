@@ -55,9 +55,21 @@ harness = false
 path = "benches/deadlock_detector/mod.rs"
 
 [[bench]]
+<<<<<<< HEAD
 name = "storage_class"
 harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
+=======
+name = "memory"
+harness = false
+path = "benches/memory/mod.rs"
+
+[features]
+default = ["failpoints", "testexport", "test-engine-kv-rocksdb", "test-engine-raft-raft-engine"]
+failpoints = ["fail/failpoints", "tikv/failpoints", "pd_client/failpoints"]
+testexport = ["raftstore/testexport", "tikv/testexport", "pd_client/testexport"]
+profiling = ["profiler/profiling"]
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
 
 [features]
 default = ["failpoints", "testexport", "cloud-aws", "cloud-gcp", "cloud-azure"]

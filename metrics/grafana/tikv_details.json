@@ -43693,6 +43693,184 @@
             "alignLevel": 0
           }
         },
+<<<<<<< HEAD
+=======
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Total bytes of memory used by coprocessor requests",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 1,
+          "fillGradient": 1,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 28
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 308,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum((\n    tikv_coprocessor_memory_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    \n)) by (instance, type) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}}-{{type}}",
+              "metric": "",
+              "query": "sum((\n    tikv_coprocessor_memory_quota\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    \n)) by (instance, type) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Memory Quota",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "bytes",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Coprocessor Overview",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 309,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -43725,7 +43903,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 317,
+=======
+          "id": 310,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -43991,7 +44173,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 319,
+=======
+          "id": 311,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -44166,7 +44352,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 321,
+=======
+          "id": 312,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -44314,7 +44504,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 322,
+=======
+          "id": 313,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -44515,7 +44709,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 323,
+=======
+          "id": 314,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -44595,6 +44793,7 @@
               "target": ""
             },
             {
+<<<<<<< HEAD
               "datasource": "${DS_TEST-CLUSTER}",
               "expr": "histogram_quantile(0.99,(\n    sum(rate(\n    tikv_scheduler_latch_wait_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",type=\"$command\"}\n    [$__rate_interval]\n)) by (le, $additional_groupby) \n    \n    \n))  ",
               "format": "time_series",
@@ -44609,6 +44808,95 @@
               "step": 10,
               "target": ""
             },
+=======
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The total number of DAG executors",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 1,
+          "fillGradient": 1,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 14
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 315,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             {
               "datasource": "${DS_TEST-CLUSTER}",
               "expr": "(sum(rate(\n    tikv_scheduler_latch_wait_duration_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",type=\"$command\"}\n    [$__rate_interval]\n)) by ($additional_groupby)  / sum(rate(\n    tikv_scheduler_latch_wait_duration_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",type=\"$command\"}\n    [$__rate_interval]\n)) by ($additional_groupby) )",
@@ -44716,7 +45004,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 324,
+=======
+          "id": 316,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -44917,7 +45209,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 325,
+=======
+          "id": 317,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -45118,7 +45414,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 326,
+=======
+          "id": 318,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -45251,7 +45551,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 327,
+=======
+          "id": 319,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -45353,6 +45657,113 @@
           }
         },
         {
+<<<<<<< HEAD
+=======
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The time consumed on checking memory locks for coprocessor requests",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 35
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 320,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_coprocessor_mem_lock_check_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_coprocessor_mem_lock_check_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Memory lock checking duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "s",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "aliasColors": {},
           "bars": false,
           "cacheTimeout": null,
@@ -45384,7 +45795,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 328,
+=======
+          "id": 321,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -45484,7 +45899,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Coprocessor Detail",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 322,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -45517,7 +45978,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 329,
+=======
+          "id": 323,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -45650,7 +46115,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 330,
+=======
+          "id": 324,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -45856,9 +46325,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 331,
+=======
+          "id": 325,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -46005,7 +46478,11 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
+<<<<<<< HEAD
           "id": 333,
+=======
+          "id": 326,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -46103,7 +46580,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 334,
+=======
+          "id": 327,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -46304,7 +46785,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 335,
+=======
+          "id": 328,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -46437,7 +46922,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 336,
+=======
+          "id": 329,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -46537,7 +47026,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Unified Read Pool",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 330,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -46570,7 +47105,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 337,
+=======
+          "id": 331,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -46836,7 +47375,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 339,
+=======
+          "id": 332,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47037,7 +47580,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 340,
+=======
+          "id": 333,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47170,7 +47717,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 341,
+=======
+          "id": 334,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47303,7 +47854,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 342,
+=======
+          "id": 335,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47478,7 +48033,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 344,
+=======
+          "id": 336,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47573,6 +48132,7 @@
               "target": ""
             },
             {
+<<<<<<< HEAD
               "datasource": "${DS_TEST-CLUSTER}",
               "expr": "(sum(rate(\n    tikv_coprocessor_request_handle_seconds_sum\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (req, $additional_groupby)  / sum(rate(\n    tikv_coprocessor_request_handle_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (req, $additional_groupby) )",
               "format": "time_series",
@@ -47587,6 +48147,95 @@
               "step": 10,
               "target": ""
             },
+=======
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "keys / second",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 1,
+          "fillGradient": 1,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 21
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 337,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             {
               "datasource": "${DS_TEST-CLUSTER}",
               "expr": "sum(rate(\n    tikv_coprocessor_request_handle_seconds_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (req, $additional_groupby) ",
@@ -47679,7 +48328,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 345,
+=======
+          "id": 338,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47880,7 +48533,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 346,
+=======
+          "id": 339,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -47958,6 +48615,63 @@
               "refId": "",
               "step": 10,
               "target": ""
+<<<<<<< HEAD
+=======
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "GC lifetime",
+          "transformations": [],
+          "transparent": false,
+          "type": "stat"
+        },
+        {
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The interval of TiDB GC",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "custom": {},
+              "decimals": null,
+              "mappings": null,
+              "noValue": "none",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": ""
+              },
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 6,
+            "x": 6,
+            "y": 28
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 340,
+          "interval": null,
+          "links": [],
+          "maxDataPoints": 100,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
@@ -48081,7 +48795,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 347,
+=======
+          "id": 341,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48282,7 +49000,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 348,
+=======
+          "id": 342,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48415,7 +49137,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 349,
+=======
+          "id": 343,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48515,7 +49241,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "GC",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 344,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -48548,7 +49320,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 350,
+=======
+          "id": 345,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48681,7 +49457,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 351,
+=======
+          "id": 346,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48814,7 +49594,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 352,
+=======
+          "id": 347,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -48947,7 +49731,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 353,
+=======
+          "id": 348,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49185,7 +49973,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 355,
+=======
+          "id": 349,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49428,7 +50220,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 357,
+=======
+          "id": 350,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49576,7 +50372,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 358,
+=======
+          "id": 351,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49709,7 +50509,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 359,
+=======
+          "id": 352,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49857,7 +50661,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 360,
+=======
+          "id": 353,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -49990,7 +50798,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 361,
+=======
+          "id": 354,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50123,7 +50935,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 362,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 355,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50298,7 +51116,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 364,
+=======
+          "id": 356,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50644,7 +51466,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Pessimistic Locking",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 357,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -50677,7 +51545,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 366,
+=======
+          "id": 358,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50810,7 +51682,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 367,
+=======
+          "id": 359,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -50943,7 +51819,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 368,
+=======
+          "id": 360,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51076,7 +51956,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 369,
+=======
+          "id": 361,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51176,7 +52060,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Task",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 362,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -51209,7 +52139,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 370,
+=======
+          "id": 363,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51342,7 +52276,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 371,
+=======
+          "id": 364,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51625,7 +52563,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 374,
+=======
+          "id": 365,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -51878,7 +52820,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 375,
+=======
+          "id": 366,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52011,7 +52957,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 376,
+=======
+          "id": 367,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52185,7 +53135,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 378,
+=======
+          "id": 368,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52317,7 +53271,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 379,
+=======
+          "id": 369,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52434,7 +53392,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "PD",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 370,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -52467,7 +53471,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 380,
+=======
+          "id": 371,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52600,7 +53608,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 381,
+=======
+          "id": 372,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52801,7 +53813,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 382,
+=======
+          "id": 373,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -52949,6 +53965,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 383,
           "interval": null,
           "isNew": true,
@@ -53151,6 +54168,9 @@
           "height": null,
           "hideTimeOverride": false,
           "id": 384,
+=======
+          "id": 374,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53283,7 +54303,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 385,
+=======
+          "id": 375,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53416,7 +54440,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 386,
+=======
+          "id": 376,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53516,7 +54544,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Slow Trend Statistics",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 377,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -53549,7 +54623,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 387,
+=======
+          "id": 378,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53682,7 +54760,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 388,
+=======
+          "id": 379,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -53820,9 +54902,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 389,
+=======
+          "id": 380,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -53920,7 +55006,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 390,
+=======
+          "id": 381,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54163,7 +55253,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 392,
+=======
+          "id": 382,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54296,7 +55390,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 393,
+=======
+          "id": 383,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54429,7 +55527,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 394,
+=======
+          "id": 384,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54562,7 +55664,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 395,
+=======
+          "id": 385,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54698,7 +55804,11 @@
       },
       "height": null,
       "hideTimeOverride": false,
+<<<<<<< HEAD
       "id": 396,
+=======
+      "id": 386,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -54737,7 +55847,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 397,
+=======
+          "id": 387,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -54870,7 +55984,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 398,
+=======
+          "id": 388,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55003,7 +56121,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 399,
+=======
+          "id": 389,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55060,6 +56182,97 @@
               "target": ""
             },
             {
+<<<<<<< HEAD
+=======
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The gap between resolved ts (the maximum candidate of safe-ts) and current time.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 1,
+          "fillGradient": 1,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 7
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 390,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
               "datasource": "${DS_TEST-CLUSTER}",
               "expr": "sum((\n    tikv_pd_pending_heartbeat_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance) ",
               "format": "time_series",
@@ -55151,7 +56364,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 400,
+=======
+          "id": 391,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55284,7 +56501,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 401,
+=======
+          "id": 392,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55417,7 +56638,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 402,
+=======
+          "id": 393,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55550,7 +56775,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 403,
+=======
+          "id": 394,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55725,7 +56954,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 405,
+=======
+          "id": 395,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -55873,7 +57106,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 406,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 396,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56048,7 +57287,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 408,
+=======
+          "id": 397,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56181,7 +57424,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 409,
+=======
+          "id": 398,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56314,7 +57561,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 410,
+=======
+          "id": 399,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56462,7 +57713,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 411,
+=======
+          "id": 400,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56594,6 +57849,113 @@
           }
         },
         {
+<<<<<<< HEAD
+=======
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The backoff duration before starting initial scan",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 42
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 401,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_resolved_ts_initial_scan_backoff_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_resolved_ts_initial_scan_backoff_duration_seconds_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Initial scan backoff duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "s",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "aliasColors": {},
           "bars": false,
           "cacheTimeout": null,
@@ -56625,7 +57987,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 412,
+=======
+          "id": 402,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56758,7 +58124,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 413,
+=======
+          "id": 403,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -56858,7 +58228,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Resolved TS",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 404,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -56891,7 +58307,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 414,
+=======
+          "id": 405,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57054,7 +58474,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 415,
+=======
+          "id": 406,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57376,7 +58800,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 418,
+=======
+          "id": 407,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57508,7 +58936,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 419,
+=======
+          "id": 408,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57657,7 +59089,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 420,
+=======
+          "id": 409,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57789,7 +59225,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 421,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 410,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -57938,7 +59380,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 422,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 411,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58070,7 +59518,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 423,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 412,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58220,7 +59674,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 424,
+=======
+          "id": 413,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58353,7 +59811,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 425,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 414,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58429,7 +59893,79 @@
             "show": true,
             "values": []
           },
+<<<<<<< HEAD
           "yaxes": [
+=======
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "bytes",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": null,
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 28
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 415,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             {
               "decimals": null,
               "format": "none",
@@ -58486,7 +60022,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 426,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 416,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58619,7 +60161,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 427,
+=======
+          "id": 417,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58752,7 +60298,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 428,
+=======
+          "id": 418,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -58885,7 +60435,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 429,
+=======
+          "id": 419,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59025,7 +60579,11 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
+<<<<<<< HEAD
           "id": 430,
+=======
+          "id": 420,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -59123,7 +60681,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 431,
+=======
+          "id": 421,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59223,7 +60785,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Point In Time Restore",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 422,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -59256,7 +60864,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 432,
+=======
+          "id": 423,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59404,7 +61016,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 433,
+=======
+          "id": 424,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59552,7 +61168,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 434,
+=======
+          "id": 425,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59692,7 +61312,11 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
+<<<<<<< HEAD
           "id": 435,
+=======
+          "id": 426,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -59730,6 +61354,102 @@
             "msResolution": true,
             "shared": true,
             "show": true,
+<<<<<<< HEAD
+=======
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "bytes",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": null,
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 8,
+            "y": 7
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 427,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_backup_range_size_bytes_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",cf=\"default\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_backup_range_size_bytes_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",cf=\"default\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Backup Default CF SST Size",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             "showHistogram": true,
             "sort": 0,
             "value_type": "individual"
@@ -59790,7 +61510,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 436,
+=======
+          "id": 428,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -59923,7 +61647,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 437,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 429,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60097,7 +61827,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 439,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 430,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60229,7 +61965,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 440,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 431,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60379,7 +62121,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 441,
+=======
+          "id": 432,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60542,7 +62288,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 442,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 433,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60690,7 +62442,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 443,
+=======
+          "id": 434,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60823,7 +62579,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 444,
+=======
+          "id": 435,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -60961,9 +62721,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 445,
+=======
+          "id": 436,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -61066,9 +62830,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 446,
+=======
+          "id": 437,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -61171,9 +62939,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 447,
+=======
+          "id": 438,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -61271,7 +63043,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 448,
+=======
+          "id": 439,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61719,7 +63495,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 452,
+=======
+          "id": 440,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61852,7 +63632,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 453,
+=======
+          "id": 441,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61985,7 +63769,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 454,
+=======
+          "id": 442,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62125,7 +63913,11 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
+<<<<<<< HEAD
           "id": 455,
+=======
+          "id": 443,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -62223,7 +64015,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 456,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 444,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62397,7 +64195,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 458,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 445,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62529,7 +64333,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 459,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 446,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62679,7 +64489,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 460,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 447,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62952,7 +64768,11 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
+<<<<<<< HEAD
           "id": 462,
+=======
+          "id": 448,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -63057,7 +64877,11 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
+<<<<<<< HEAD
           "id": 463,
+=======
+          "id": 449,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -63155,7 +64979,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 464,
+=======
+          "id": 450,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63308,9 +65136,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 465,
+=======
+          "id": 451,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -63413,9 +65245,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 466,
+=======
+          "id": 452,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -63518,9 +65354,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 467,
+=======
+          "id": 453,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -63618,7 +65458,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 468,
+=======
+          "id": 454,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63748,7 +65592,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Backup & Import",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 455,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "cacheTimeout": null,
           "cards": {
@@ -63786,9 +65676,13 @@
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "hideZeroBuckets": true,
           "highlightCards": true,
           "id": 469,
+=======
+          "id": 456,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "legend": {
             "show": false
@@ -63886,7 +65780,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 470,
+=======
+          "id": 457,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63964,6 +65862,63 @@
               "refId": "",
               "step": 10,
               "target": ""
+<<<<<<< HEAD
+=======
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Task Status",
+          "transformations": [],
+          "transparent": false,
+          "type": "stat"
+        },
+        {
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": null,
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "custom": {},
+              "decimals": null,
+              "mappings": null,
+              "noValue": "none",
+              "thresholds": {
+                "mode": "absolute",
+                "steps": ""
+              },
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 6,
+            "x": 12,
+            "y": 0
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 458,
+          "interval": null,
+          "links": [],
+          "maxDataPoints": 100,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {
+            "colorMode": "value",
+            "graphMode": "none",
+            "justifyMode": "auto",
+            "orientation": "auto",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
@@ -64087,7 +66042,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 471,
+=======
+          "id": 459,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70037,7 +71996,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 521,
+=======
+          "id": 460,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70170,7 +72133,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 522,
+=======
+          "id": 461,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70303,7 +72270,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 523,
+=======
+          "id": 462,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70436,7 +72407,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 524,
+=======
+          "id": 463,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70569,7 +72544,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 525,
+=======
+          "id": 464,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70912,7 +72891,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 528,
+=======
+          "id": 465,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71045,7 +73028,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 529,
+=======
+          "id": 466,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71178,7 +73165,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 530,
+=======
+          "id": 467,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71311,7 +73302,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 531,
+=======
+          "id": 468,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71444,7 +73439,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 532,
+=======
+          "id": 469,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71577,7 +73576,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 533,
+=======
+          "id": 470,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71752,7 +73755,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 535,
+=======
+          "id": 471,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71900,7 +73907,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 536,
+=======
+          "id": 472,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72005,6 +74016,335 @@
           "aliasColors": {},
           "bars": false,
           "cacheTimeout": null,
+<<<<<<< HEAD
+=======
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The duration of flushing a batch of file.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 6,
+            "x": 0,
+            "y": 42
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 473,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_log_backup_flush_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",stage=~\"save_files\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_log_backup_flush_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",stage=~\"save_files\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Flush Duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "s",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The duration of scanning the initial data from local DB and transform them into apply events.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 6,
+            "x": 6,
+            "y": 42
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 474,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_log_backup_initial_scan_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_log_backup_initial_scan_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Initial scanning duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "s",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The duration of converting a raft request into a apply event.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 6,
+            "x": 12,
+            "y": 42
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 475,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_log_backup_event_handle_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",stage=~\"to_stream_event\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_log_backup_event_handle_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",stage=~\"to_stream_event\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Convert Raft Event duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "s",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "datasource": "${DS_TEST-CLUSTER}",
           "description": null,
           "editable": true,
@@ -72017,6 +74357,7 @@
               }
             }
           },
+<<<<<<< HEAD
           "fill": 1,
           "fillGradient": 1,
           "grid": {
@@ -72024,6 +74365,111 @@
             "threshold1Color": "rgba(216, 200, 27, 0.27)",
             "threshold2": null,
             "threshold2Color": "rgba(234, 112, 112, 0.22)"
+=======
+          "gridPos": {
+            "h": 7,
+            "w": 6,
+            "x": 18,
+            "y": 42
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 476,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    tikv_log_backup_event_handle_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",stage=~\"get_router_lock\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(rate(\n    tikv_log_backup_event_handle_duration_sec_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\",stage=~\"get_router_lock\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Wait for Lock Duration",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "s",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The number of KV-modify of each raft command observed.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           },
           "gridPos": {
             "h": 7,
@@ -72033,7 +74479,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 537,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 477,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72166,7 +74618,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 538,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 478,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72341,7 +74799,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 540,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 479,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72474,7 +74938,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 541,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 480,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72607,7 +75077,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 542,
+=======
+          "id": 481,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72740,7 +75214,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 543,
+=======
+          "id": 482,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72873,7 +75351,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 544,
+=======
+          "id": 483,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73139,7 +75621,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 546,
+=======
+          "id": 484,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73447,7 +75933,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 549,
+=======
+          "id": 485,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73580,7 +76070,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 550,
+=======
+          "id": 486,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73728,7 +76222,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 551,
+=======
+          "id": 487,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73861,7 +76359,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 552,
+=======
+          "id": 488,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73994,7 +76496,13 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 553,
+=======
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 489,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74070,7 +76578,79 @@
             "show": true,
             "values": []
           },
+<<<<<<< HEAD
           "yaxes": [
+=======
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "none",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": null,
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 77
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 490,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             {
               "decimals": null,
               "format": "ops",
@@ -74127,7 +76707,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 554,
+=======
+          "id": 491,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74260,7 +76844,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 555,
+=======
+          "id": 492,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74393,7 +76981,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 556,
+=======
+          "id": 493,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74526,7 +77118,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 557,
+=======
+          "id": 494,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74659,7 +77255,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 558,
+=======
+          "id": 495,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74807,7 +77407,11 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 559,
+=======
+          "id": 496,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74922,7 +77526,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Backup Log",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 497,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -75133,7 +77783,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 561,
+=======
+<<<<<<< HEAD
+          "id": 560,
+=======
+          "id": 498,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75414,7 +78072,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 563,
+=======
+<<<<<<< HEAD
+          "id": 562,
+=======
+          "id": 499,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75562,7 +78228,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 564,
+=======
+<<<<<<< HEAD
+          "id": 563,
+=======
+          "id": 500,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75695,7 +78369,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 565,
+=======
+<<<<<<< HEAD
+          "id": 564,
+=======
+          "id": 501,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75795,7 +78477,53 @@
             "align": false,
             "alignLevel": 0
           }
+<<<<<<< HEAD
         },
+=======
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "Threads",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 502,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         {
           "aliasColors": {},
           "bars": false,
@@ -75828,7 +78556,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 566,
+=======
+<<<<<<< HEAD
+          "id": 565,
+=======
+          "id": 503,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75961,7 +78697,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 567,
+=======
+<<<<<<< HEAD
+          "id": 566,
+=======
+          "id": 504,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76257,7 +79001,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 569,
+=======
+<<<<<<< HEAD
+          "id": 568,
+=======
+          "id": 505,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76405,7 +79157,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 570,
+=======
+<<<<<<< HEAD
+          "id": 569,
+=======
+          "id": 506,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76553,7 +79313,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 571,
+=======
+<<<<<<< HEAD
+          "id": 570,
+=======
+          "id": 507,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76686,7 +79454,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 572,
+=======
+<<<<<<< HEAD
+          "id": 571,
+=======
+          "id": 508,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76822,7 +79598,15 @@
       },
       "height": null,
       "hideTimeOverride": false,
+<<<<<<< HEAD
       "id": 573,
+=======
+<<<<<<< HEAD
+      "id": 572,
+=======
+      "id": 509,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -76861,7 +79645,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 574,
+=======
+<<<<<<< HEAD
+          "id": 573,
+=======
+          "id": 510,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77062,7 +79854,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 575,
+=======
+<<<<<<< HEAD
+          "id": 574,
+=======
+          "id": 511,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77198,7 +79998,15 @@
       },
       "height": null,
       "hideTimeOverride": false,
+<<<<<<< HEAD
       "id": 576,
+=======
+<<<<<<< HEAD
+      "id": 575,
+=======
+      "id": 512,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -77237,7 +80045,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 577,
+=======
+<<<<<<< HEAD
+          "id": 576,
+=======
+          "id": 513,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77370,7 +80186,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 578,
+=======
+<<<<<<< HEAD
+          "id": 577,
+=======
+          "id": 514,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77503,7 +80327,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 579,
+=======
+<<<<<<< HEAD
+          "id": 578,
+=======
+          "id": 515,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77636,7 +80468,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 580,
+=======
+<<<<<<< HEAD
+          "id": 579,
+=======
+          "id": 516,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77769,7 +80609,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 581,
+=======
+<<<<<<< HEAD
+          "id": 580,
+=======
+          "id": 517,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77917,7 +80765,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 582,
+=======
+<<<<<<< HEAD
+          "id": 581,
+=======
+          "id": 518,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78121,7 +80977,15 @@
       },
       "height": null,
       "hideTimeOverride": false,
+<<<<<<< HEAD
       "id": 583,
+=======
+<<<<<<< HEAD
+      "id": 582,
+=======
+      "id": 519,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -78160,7 +81024,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 584,
+=======
+<<<<<<< HEAD
+          "id": 583,
+=======
+          "id": 520,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78293,7 +81165,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 585,
+=======
+<<<<<<< HEAD
+          "id": 584,
+=======
+          "id": 521,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78426,7 +81306,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 586,
+=======
+<<<<<<< HEAD
+          "id": 585,
+=======
+          "id": 522,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78559,7 +81447,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 587,
+=======
+<<<<<<< HEAD
+          "id": 586,
+=======
+          "id": 523,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78692,7 +81588,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 588,
+=======
+<<<<<<< HEAD
+          "id": 587,
+=======
+          "id": 524,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78889,7 +81793,15 @@
           },
           "height": null,
           "hideTimeOverride": false,
+<<<<<<< HEAD
           "id": 589,
+=======
+<<<<<<< HEAD
+          "id": 588,
+=======
+          "id": 525,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+>>>>>>> 55055eda9 (coprocessor: limit concurrent requests by memory quota (#16662))
           "interval": null,
           "links": [],
           "maxDataPoints": 100,

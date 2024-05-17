@@ -33,10 +33,17 @@ use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
+<<<<<<< HEAD
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::{
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
+=======
+use pdpb::QueryStats;
+use tikv_util::{
+    memory::HeapSize,
+    time::{Instant, UnixSecs},
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
 };
 use txn_types::TimeStamp;
 
@@ -188,6 +195,12 @@ impl BucketMeta {
             }
         }
         overlap_count
+    }
+}
+
+impl HeapSize for BucketMeta {
+    fn approximate_heap_size(&self) -> usize {
+        self.keys.approximate_heap_size() + self.sizes.approximate_heap_size()
     }
 }
 

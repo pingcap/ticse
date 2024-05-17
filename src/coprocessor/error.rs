@@ -2,6 +2,7 @@
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use thiserror::Error;
+use tikv_util::memory::MemoryQuotaExceeded;
 
 use crate::{
     storage,
@@ -26,6 +27,7 @@ pub enum Error {
     #[error("Coprocessor task canceled due to exceeding max pending tasks")]
     MaxPendingTasksExceeded,
 
+<<<<<<< HEAD
     #[error("Overload protection due to {0}")]
     OverloadProtection(String),
 
@@ -40,6 +42,10 @@ pub enum Error {
 
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
+=======
+    #[error("Coprocessor task canceled due to exceeding memory quota")]
+    MemoryQuotaExceeded,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
 
     #[error("{0}")]
     Other(String),
@@ -135,6 +141,12 @@ impl From<tidb_query_datatype::codec::Error> for Error {
     }
 }
 
+impl From<MemoryQuotaExceeded> for Error {
+    fn from(_: MemoryQuotaExceeded) -> Self {
+        Error::MemoryQuotaExceeded
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl ErrorCodeExt for Error {
@@ -144,6 +156,7 @@ impl ErrorCodeExt for Error {
             Error::Locked(_) => error_code::coprocessor::LOCKED,
             Error::DeadlineExceeded => error_code::coprocessor::DEADLINE_EXCEEDED,
             Error::MaxPendingTasksExceeded => error_code::coprocessor::MAX_PENDING_TASKS_EXCEEDED,
+<<<<<<< HEAD
             Error::OverloadProtection(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
             Error::RemoteNetwork(_) => error_code::coprocessor::REMOTE_NETWORK,
             Error::RemoteServiceUnavailable(_) => {
@@ -151,6 +164,9 @@ impl ErrorCodeExt for Error {
             }
             Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
             Error::CpuThrottled(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
+=======
+            Error::MemoryQuotaExceeded => error_code::coprocessor::MEMORY_QUOTA_EXCEEDED,
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             Error::Other(_) => error_code::UNKNOWN,
         }
     }

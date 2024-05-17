@@ -6,9 +6,13 @@ define_error_codes!(
     LOCKED => ("Locked", "", ""),
     DEADLINE_EXCEEDED => ("DeadlineExceeded", "", ""),
     MAX_PENDING_TASKS_EXCEEDED => ("MaxPendingTasksExceeded", "", ""),
+<<<<<<< HEAD
     OVERLOAD_PROTECTION => ("OverloadProtection", "", ""),
     REMOTE_NETWORK => ("RemoteNetwork", "", ""),
     REMOTE_SERVICE_UNAVAILABLE => ("RemoteServiceUnavailable", "", ""),
+=======
+    MEMORY_QUOTA_EXCEEDED => ("MemoryQuotaExceeded", "", ""),
+>>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
 
     INVALID_DATA_TYPE => ("InvalidDataType", "", ""),
     ENCODING => ("Encoding", "", ""),
