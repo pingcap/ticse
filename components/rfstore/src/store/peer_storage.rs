@@ -215,6 +215,7 @@ impl raft::Storage for PeerStorage {
 
         let mut snap = eraftpb::Snapshot::default();
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
+        debug!("{} snapshot {:?}", self.tag(), change_set);
         let snap_data = encode_snap_data(self.region(), &change_set);
         snap.set_data(snap_data);
         let mut snap_meta = eraftpb::SnapshotMetadata::default();
@@ -504,6 +505,13 @@ impl PeerStorage {
         self.apply_state.applied_index = last_index;
         self.apply_state.applied_index_term = last_term;
         let shard_meta = ShardMeta::new(self.store_id, &change_set);
+        debug!(
+            "{} restore_snapshot, cs {:?}, meta.seq {}, data_seq {}",
+            self.tag(),
+            change_set,
+            shard_meta.seq,
+            shard_meta.data_sequence,
+        );
         write_engine_meta(&mut ctx.raft_wb, self.peer_id, &shard_meta);
         self.truncate_raft_log(&mut ctx.raft_wb, last_index, last_term);
         self.shard_meta = Some(shard_meta);

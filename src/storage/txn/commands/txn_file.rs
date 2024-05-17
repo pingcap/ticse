@@ -290,7 +290,8 @@ impl TxnFileCommand {
 
             let merged_chunks = TxnFile::merge_chunks(&self.txn_file, &existed);
             let mut txn_ctx = self.txn_file.txn_ctx().clone();
-            // Use existed `lock_val_prefix` as it would be updated, e.g, by check_txn_status.
+            // Use existed `lock_val_prefix` as it would be updated, e.g, by
+            // check_txn_status.
             txn_ctx.set_lock_val_prefix(existed.lock_val_prefix());
             let new_txn_file = TxnFile::new(self.txn_file.id(), merged_chunks, txn_ctx)?;
             new_txn_file.validate()?;
