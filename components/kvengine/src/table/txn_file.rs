@@ -118,6 +118,10 @@ impl TxnCtx {
     pub fn upper_bound(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(&self.upper_bound_buf)
     }
+
+    pub fn set_lock_val_prefix(&mut self, lock_val_prefix: Bytes) {
+        self.lock_val_prefix = lock_val_prefix;
+    }
 }
 
 #[derive(Clone)]
@@ -180,6 +184,10 @@ impl TxnFile {
         self.txn_ctx.lock_val_prefix.chunk()
     }
 
+    pub fn lock_val_prefix(&self) -> Bytes {
+        self.txn_ctx.lock_val_prefix.clone()
+    }
+
     pub fn get_inserts(&self) -> u32 {
         self.chunks.iter().map(|chunk| chunk.inserts).sum()
     }
@@ -196,28 +204,26 @@ impl TxnFile {
         self.chunks.last().unwrap().index.biggest()
     }
 
-    pub fn merge_chunks(&self, other: &Self) -> Result<Self> {
-        let merge_iter = self.chunks.clone().into_iter().merge_join_by(
-            other.chunks.clone().into_iter(),
-            |m, n| {
-                if m.id() == n.id() {
-                    cmp::Ordering::Equal
-                } else {
-                    m.get_index().smallest().cmp(&n.get_index().smallest())
-                }
-            },
-        );
-        let merged_chunks: Vec<TxnChunk> = merge_iter
+    pub fn merge_chunks(lhs: &Self, rhs: &Self) -> Vec<TxnChunk> {
+        let merge_iter =
+            lhs.chunks
+                .clone()
+                .into_iter()
+                .merge_join_by(rhs.chunks.clone().into_iter(), |m, n| {
+                    if m.id() == n.id() {
+                        cmp::Ordering::Equal
+                    } else {
+                        m.get_index().smallest().cmp(&n.get_index().smallest())
+                    }
+                });
+        merge_iter
             .into_iter()
             .map(|x| match x {
                 itertools::EitherOrBoth::Both(x, _) => x,
                 itertools::EitherOrBoth::Left(x) => x,
                 itertools::EitherOrBoth::Right(x) => x,
             })
-            .collect();
-        let new_txn_file = Self::new(self.id, merged_chunks, self.txn_ctx.clone())?;
-        new_txn_file.validate()?;
-        Ok(new_txn_file)
+            .collect()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -270,6 +276,10 @@ impl TxnFileInner {
 
     pub fn version(&self) -> u64 {
         self.txn_ctx.version
+    }
+
+    pub fn txn_ctx(&self) -> &TxnCtx {
+        &self.txn_ctx
     }
 
     pub fn shard_ver(&self) -> u64 {
