@@ -1138,6 +1138,14 @@ impl UnionIterator {
         }
     }
 
+    pub fn is_deleted(&self) -> bool {
+        if self.file_is_smaller {
+            self.file_iter.is_deleted()
+        } else {
+            false
+        }
+    }
+
     pub fn is_null(&self, column_off: usize) -> bool {
         if self.file_is_smaller {
             self.file_iter.is_null(column_off)

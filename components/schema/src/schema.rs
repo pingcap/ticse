@@ -349,7 +349,7 @@ impl From<&tipb::ColumnInfo> for ColumnInfo {
         ColumnInfo {
             id: pb.get_column_id(),
             field_type,
-            origin_default: default_value_serde,
+            default: default_value_serde,
             ..Default::default()
         }
     }

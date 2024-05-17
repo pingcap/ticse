@@ -7,7 +7,11 @@ use kvproto::coprocessor::KeyRange;
 use schema::schema::ColumnInfo;
 use tidb_query_common::Result;
 use tidb_query_datatype::{
-    codec::{batch::LazyBatchColumnVec, data_type::VectorValue, table},
+    codec::{
+        batch::{LazyBatchColumn, LazyBatchColumnVec},
+        data_type::VectorValue,
+        table,
+    },
     EvalType, FieldTypeAccessor,
 };
 use tipb::ColumnInfo as ColumnInfoPB;
@@ -41,33 +45,44 @@ impl ColumnarScanner {
     }
 
     pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
-        let mut vec_vals = Vec::with_capacity(self.output_offsets.len());
+        let mut column_vec: Vec<LazyBatchColumn> = Vec::with_capacity(self.output_offsets.len());
         for &offset in &self.output_offsets {
-            let &(_, col_tp, _) = &self.schema.columns[offset];
-            let vec_val = if col_tp == COLUMN_TYPE_I64 {
-                VectorValue::with_capacity(scan_rows, EvalType::Int)
+            let vec_val = if self.schema.columns[offset].1 == COLUMN_TYPE_I64 {
+                LazyBatchColumn::decoded_with_capacity_and_tp(scan_rows, EvalType::Int)
             } else {
-                VectorValue::with_capacity(scan_rows, EvalType::Bytes)
+                LazyBatchColumn::decoded_with_capacity_and_tp(scan_rows, EvalType::Bytes)
             };
-            vec_vals.push(vec_val);
+            column_vec.push(vec_val);
         }
+
         let mut row_count = 0;
         let mut last_handle = i64::MIN;
         while self.iter.valid() && row_count < scan_rows {
             let handle = self.iter.get_int(0);
             let version = self.iter.get_int(1) as u64;
-            if handle == last_handle || version > self.start_ts {
+            let deleted = self.iter.is_deleted();
+            if handle == last_handle || version > self.start_ts || deleted {
                 self.iter.next();
                 continue;
             }
             for (i, &offset) in self.output_offsets.iter().enumerate() {
                 let &(_, col_tp, _) = &self.schema.columns[offset];
+                if self.iter.is_null(offset) {
+                    if col_tp == COLUMN_TYPE_I64 {
+                        column_vec[i].mut_decoded().push_int(None);
+                    } else {
+                        column_vec[i].mut_decoded().push_bytes(None);
+                    }
+                    continue;
+                }
                 if col_tp == COLUMN_TYPE_I64 {
-                    vec_vals[i].push_int(Some(self.iter.get_int(offset)));
+                    column_vec[i]
+                        .mut_decoded()
+                        .push_int(Some(self.iter.get_int(offset)));
                 } else {
-                    match vec_vals[i] {
+                    match column_vec[i].mut_decoded() {
                         VectorValue::Bytes(ref mut vec) => {
-                            vec.push_data_ref(self.iter.get_bytes(offset));
+                            vec.push_data_ref(self.iter.get_bytes(offset))
                         }
                         _ => unreachable!(),
                     }
@@ -77,7 +92,7 @@ impl ColumnarScanner {
             last_handle = handle;
             self.iter.next();
         }
-        (LazyBatchColumnVec::from(vec_vals), Ok(!self.iter.valid()))
+        (LazyBatchColumnVec::from(column_vec), Ok(!self.iter.valid()))
     }
 }
 
