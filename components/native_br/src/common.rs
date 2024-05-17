@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
@@ -13,16 +13,18 @@ use kvproto::{metapb, metapb::Store};
 use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
-    assemble_wal_chunks, parse_wal_chunk_key, verify_wal_chunks_integrity, wal_chunk_file_prefix,
-    wal_chunk_file_suffix, RfEngine,
+    assemble_wal_chunks, find_latest_snapshot, parse_epoch_from_snapshot_key, parse_wal_chunk_key,
+    snapshot_store_meta_key, verify_wal_chunks_integrity, wal_chunk_file_prefix,
+    wal_chunk_file_suffix, RfEngine, MAX_EPOCH_BACKWARD,
 };
-use rfenginepb::ClusterBackupMeta;
+use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::error;
 use tikv_util::{box_err, codec::bytes::decode_bytes, info, time::Instant};
 
 use crate::{
+    archive::StoreWalRlog,
     backup::IncrementalBackupFile,
     error::{Error, Result},
 };
@@ -327,6 +329,7 @@ pub fn replay_wal_logs(
     snap_epoch: u32,
     full_restore: bool,
     fetch_wal_timeout: Duration,
+    chunks_data: Option<Vec<(u32, Vec<Bytes>)>>,
 ) -> Result<()> {
     let store_meta = cluster_backup
         .get_stores()
@@ -335,6 +338,37 @@ pub fn replay_wal_logs(
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
     let backup_offset = store_meta.get_offset();
+    let chunks_data = if let Some(chunks_data) = chunks_data {
+        chunks_data
+    } else {
+        collect_wal_chunks(dfs.clone(), store_id, snap_epoch, backup_epoch)?
+    };
+
+    // Replay epoch wal chunk files in order.
+    for (epoch_id, chunks) in chunks_data.into_iter() {
+        replay_wal_chunks(
+            pd_client.clone(),
+            dfs.clone(),
+            store_id,
+            chunks,
+            rf,
+            epoch_id,
+            backup_epoch,
+            backup_offset,
+            full_restore,
+            fetch_wal_timeout,
+        )?;
+    }
+
+    Ok(())
+}
+
+pub fn collect_wal_chunks(
+    dfs: Arc<S3Fs>,
+    store_id: u64,
+    snap_epoch: u32,
+    backup_epoch: u32,
+) -> Result<Vec<(u32, Vec<Bytes>)>> {
     let mut wal_chunks = vec![];
     let dfs_prefix = format!("{}/", dfs.get_prefix());
     for replay_epoch in snap_epoch + 1..=backup_epoch {
@@ -379,25 +413,9 @@ pub fn replay_wal_logs(
     }
 
     // Download the wal chunk files concurrently.
-    let chunks_data = collect_all_chunk_files(dfs.clone(), wal_chunks)?;
+    let chunks_data = collect_all_chunk_files(dfs, wal_chunks)?;
 
-    // Replay epoch wal chunk files in order.
-    for (epoch_id, chunks) in chunks_data.into_iter() {
-        replay_wal_chunks(
-            pd_client.clone(),
-            dfs.clone(),
-            store_id,
-            chunks,
-            rf,
-            epoch_id,
-            backup_epoch,
-            backup_offset,
-            full_restore,
-            fetch_wal_timeout,
-        )?;
-    }
-
-    Ok(())
+    Ok(chunks_data)
 }
 
 // Collect wal chunk files concurrently and return the chunks data with order.
@@ -528,6 +546,158 @@ fn replay_wal_chunks(
     rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, full_restore)?;
 
     Ok(())
+}
+
+pub fn collect_snapshot_meta_rlog_files(
+    dfs: Arc<S3Fs>,
+    prefix: &str,
+    cluster_backup: &ClusterBackupMeta,
+    store_id: u64,
+) -> Result<(u32, Option<(Bytes, Bytes)>)> {
+    let store_meta = cluster_backup
+        .get_stores()
+        .iter()
+        .find(|x| x.store_id == store_id)
+        .ok_or(rfengine::Error::Other(format!(
+            "store {} not found",
+            store_id
+        )))?;
+    let epoch_id = store_meta.get_epoch();
+
+    info!(
+        "try to find snapshot before backup epoch {} for store {} ",
+        epoch_id, store_id,
+    );
+    let snap_key = find_latest_snapshot(dfs.clone(), prefix, store_meta)?;
+    let snap_epoch = parse_epoch_from_snapshot_key(snap_key.as_deref());
+    if snap_epoch.is_none() {
+        // If no snapshot available and the epoch_id > MAX_EPOCH_BACKWARD, it means
+        // data incomplete.
+        if epoch_id > MAX_EPOCH_BACKWARD {
+            let msg = format!(
+                "no snapshot available from epoch {} for store {}",
+                epoch_id - MAX_EPOCH_BACKWARD,
+                store_id
+            );
+            tikv_util::error!("{}", msg);
+            return Err(Error::BackupError(msg));
+        }
+        info!(
+            "no snapshot available from epoch 1 for store {}, create empty snap file",
+            store_id
+        );
+        return Ok((0, Some((Bytes::default(), Bytes::default()))));
+    }
+    let snap_epoch = snap_epoch.unwrap();
+    info!(
+        "fetch last snapshot {} snap epoch {} before backup epoch {} for store {}",
+        snap_key.as_deref().unwrap(),
+        snap_epoch,
+        epoch_id,
+        store_id
+    );
+    let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
+    let full_key = format!("{}/{}", dfs.get_prefix(), store_meta_key);
+    let meta_data = dfs
+        .get_runtime()
+        .block_on(dfs.get_object(
+            full_key,
+            store_meta_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .map_err(|e| {
+            tikv_util::error!(
+                "failed to collect snapshot meta {} for store {}, err {}",
+                store_meta_key,
+                store_id,
+                e.to_string()
+            );
+            Error::DfsError(e)
+        })?;
+    let mut store_backup_meta = StoreBackupMeta::default();
+    store_backup_meta
+        .merge_from_bytes(meta_data.chunk())
+        .unwrap();
+    assert_eq!(snap_epoch, store_backup_meta.get_manifest().epoch_id);
+
+    info!(
+        "collect snapshot rlog {:?} for store {}",
+        snap_key.as_deref().unwrap(),
+        store_id,
+    );
+    let raft_file_key = snap_key.unwrap();
+    let full_key = format!("{}/{}", dfs.get_prefix(), raft_file_key);
+    let rlog_data = dfs
+        .get_runtime()
+        .block_on(dfs.get_object(full_key, raft_file_key.clone(), GetObjectOptions::default()))
+        .map_err(|e| {
+            tikv_util::error!(
+                "failed to collect snapshot rlog {} for store {}, err {}",
+                raft_file_key,
+                store_id,
+                e.to_string()
+            );
+            Error::DfsError(e)
+        })?;
+    Ok((snap_epoch, Some((meta_data, rlog_data))))
+}
+
+pub fn collect_cluster_backup_wal_rlog_files(
+    s3fs: Arc<S3Fs>,
+    backup_name: String,
+    cluster_backup: &ClusterBackupMeta,
+) -> Result<HashMap<u64, StoreWalRlog>> {
+    if !cluster_backup.is_lightweight {
+        return Err(Error::BackupError(
+            "only support lightweight backups".to_string(),
+        ));
+    }
+    let start_time = Instant::now_coarse();
+
+    let mut cluster_wal_rlog_files: HashMap<u64, StoreWalRlog> = HashMap::new();
+    for store in cluster_backup.get_stores() {
+        let store_id = store.get_store_id();
+
+        // collect snap files.
+        let (snap_epoch, snap_meta, snap_rlog) = collect_snapshot_meta_rlog_files(
+            s3fs.clone(),
+            &s3fs.get_prefix(),
+            cluster_backup,
+            store_id,
+        )
+        .map(|(snap_epoch, snapshot)| {
+            let (snap_meta, snap_rlog) = snapshot.unwrap_or_default();
+            (snap_epoch, snap_meta, snap_rlog)
+        })?;
+
+        // collect wal chunks files
+        let store_meta = cluster_backup
+            .get_stores()
+            .iter()
+            .find(|x| x.store_id == store_id)
+            .expect("store not found");
+        let backup_epoch = store_meta.get_epoch();
+        let wals = collect_wal_chunks(s3fs.clone(), store_id, snap_epoch, backup_epoch)?;
+
+        info!(
+            "backup {} store id {} snap epoch {} wal epochs {}",
+            backup_name,
+            store_id,
+            snap_epoch,
+            wals.len()
+        );
+        let store_wal_rlog_files =
+            StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
+        cluster_wal_rlog_files.insert(store_id, store_wal_rlog_files);
+    }
+
+    info!(
+        "backup {} stores {} collect wal rlog files takes {:?}",
+        backup_name,
+        cluster_wal_rlog_files.len(),
+        start_time.saturating_elapsed()
+    );
+    Ok(cluster_wal_rlog_files)
 }
 
 /// Return full path of incremental backups in S3.

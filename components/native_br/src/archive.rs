@@ -20,7 +20,9 @@ use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
     backup::{backup_file_full_path, IncrementalBackupFile},
-    common::{create_pd_client, INCREMENTAL_BACKUP_FOLDER_FORMAT},
+    common::{
+        collect_cluster_backup_wal_rlog_files, create_pd_client, INCREMENTAL_BACKUP_FOLDER_FORMAT,
+    },
     error::{Error, Result},
     restore::RestoreConfig,
     restore_keyspace::BackupCluster,
@@ -38,6 +40,7 @@ pub const OBJECT_ADDR_SIZE: usize = 20;
 const ARCHIVE_MAGIC_NUMBER: u32 = 0x923d4deb;
 
 pub const ARCHIVE_INDEX_FORMAT_V1: u32 = 1;
+pub const ARCHIVE_INDEX_FORMAT_V2: u32 = 2;
 
 // Object address format:
 //
@@ -49,7 +52,7 @@ pub const ARCHIVE_INDEX_FORMAT_V1: u32 = 1;
 // |           length: u64           |
 // +---------------------------------+
 //
-// Archive index format:
+// Archive index format v1:
 //
 // +---------------------------------+
 // |        magic number: u32        |
@@ -67,6 +70,98 @@ pub const ARCHIVE_INDEX_FORMAT_V1: u32 = 1;
 // |             ...                 |
 // +---------------------------------+
 // |            file id n            |
+// +---------------------------------+
+// |       sst object address 1      |
+// +---------------------------------+
+// |       sst object address 2      |
+// +---------------------------------+
+// |             ...                 |
+// +---------------------------------+
+// |       sst object address n      |
+// +---------------------------------+
+//
+// Wal meta format:
+//
+// +---------------------------------+
+// |          epoch id: u32          |
+// +---------------------------------+
+// |      num of wal chunks: u32     |
+// +---------------------------------+
+// |    wal chunk object address 1   |
+// +---------------------------------+
+// |    wal chunk object address 2   |
+// +---------------------------------+
+// |               ...               |
+// +---------------------------------+
+// |    wal chunk object address n   |
+// +---------------------------------+
+//
+// Store backup meta format:
+//
+// +---------------------------------+
+// |          store id: u64          |
+// +---------------------------------+
+// |     snapshot epoch id: u32      |
+// +---------------------------------+
+// |  snapshot meta object address   |
+// +---------------------------------+
+// |  snapshot rlog object address   |
+// +---------------------------------+
+// |      num of wal metas: u32      |
+// +---------------------------------+
+// |      wal meta length 1: u32     |
+// +---------------------------------+
+// |      wal meta length 2: u32     |
+// +---------------------------------+
+// |               ...               |
+// +---------------------------------+
+// |      wal meta length n: u32     |
+// +---------------------------------+
+// |            wal meta 1           |
+// +---------------------------------+
+// |            wal meta 2           |
+// +---------------------------------+
+// |               ...               |
+// +---------------------------------+
+// |            wal meta n           |
+// +---------------------------------+
+//
+// Archive index format v2:
+//
+// +---------------------------------+
+// |        magic number: u32        |
+// +---------------------------------+
+// |          version: u32           |
+// +---------------------------------+
+// |   cluster meta object address   |
+// +---------------------------------+
+// |        num of stores: u32       |
+// +---------------------------------+
+// |    store meta length 1: u32     |
+// +---------------------------------+
+// |    store meta length 2: u32     |
+// +---------------------------------+
+// |               ...               |
+// +---------------------------------+
+// |    store meta length n: u32     |
+// +---------------------------------+
+// |          store meta 1           |
+// +---------------------------------+
+// |          store meta 2           |
+// +---------------------------------+
+// |               ...               |
+// +---------------------------------+
+// |          store meta n           |
+// +---------------------------------+
+// |      num of file ids: u32       |
+// +---------------------------------+
+// |          file id 1: u64         |
+// +---------------------------------+
+// |          file id 2: u64         |
+// +---------------------------------+
+// |             ...                 |
+// +---------------------------------+
+// |          file id n: u64         |
 // +---------------------------------+
 // |       sst object address 1      |
 // +---------------------------------+
@@ -181,6 +276,33 @@ impl ArchiveBackup {
             date,
             meta_data,
             files,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct StoreWalRlog {
+    pub store_id: u64,
+    pub snap_epoch: u32,
+    pub snap_meta: Bytes,
+    pub snap_rlog: Bytes,
+    pub wals: Vec<(u32, Vec<Bytes>)>,
+}
+
+impl StoreWalRlog {
+    pub fn new(
+        store_id: u64,
+        snap_epoch: u32,
+        snap_meta: Bytes,
+        snap_rlog: Bytes,
+        wals: Vec<(u32, Vec<Bytes>)>,
+    ) -> Self {
+        Self {
+            store_id,
+            snap_epoch,
+            snap_meta,
+            snap_rlog,
+            wals,
         }
     }
 }
@@ -349,7 +471,11 @@ fn get_cluster_backup_files(
             cluster_id, cluster_backup.cluster_id,
         )));
     }
-    let start_time = Instant::now();
+    let start_time = Instant::now_coarse();
+
+    let _cluster_wal_rlog_files =
+        collect_cluster_backup_wal_rlog_files(s3fs.clone(), backup_name.clone(), &cluster_backup)?;
+
     let restore_conf = RestoreConfig {
         security: security_conf,
         ..Default::default()
@@ -364,6 +490,7 @@ fn get_cluster_backup_files(
         0,
         cluster_backup.backup_ts,
         true,
+        None,
         None,
     )?;
     let all_files = HashSet::from_iter(cluster.get_all_shard_files().drain(..));
@@ -628,6 +755,123 @@ impl ObjectAddress {
             package_id,
             offset,
             length,
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct WalMeta {
+    pub epoch_id: u32,
+    pub wal_chunk_addresses: Vec<ObjectAddress>,
+}
+
+impl WalMeta {
+    pub fn new(epoch_id: u32, wal_chunk_addresses: Vec<ObjectAddress>) -> Self {
+        Self {
+            epoch_id,
+            wal_chunk_addresses,
+        }
+    }
+
+    pub fn marshal(&self, buf: &mut Vec<u8>) {
+        buf.put_u32_le(self.epoch_id);
+        let num_wal_chunks = self.wal_chunk_addresses.len();
+        buf.put_u32_le(num_wal_chunks as u32);
+        for i in 0..num_wal_chunks {
+            self.wal_chunk_addresses[i].marshal(buf);
+        }
+    }
+
+    pub fn unmarshal(mut buf: &[u8]) -> Self {
+        let epoch_id = buf.get_u32_le();
+        let num_wal_chunks = buf.get_u32_le();
+        let mut wal_chunk_addresses = Vec::new();
+        for _i in 0..num_wal_chunks {
+            wal_chunk_addresses.push(ObjectAddress::unmarshal(buf));
+            buf.advance(OBJECT_ADDR_SIZE);
+        }
+        Self {
+            epoch_id,
+            wal_chunk_addresses,
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct StoreMeta {
+    pub store_id: u64,
+    pub snapshot_epoch_id: u32,
+    pub snapshot_meta_address: ObjectAddress,
+    pub snapshot_rlog_address: ObjectAddress,
+    pub wal_metas: Vec<WalMeta>,
+}
+
+impl StoreMeta {
+    pub fn new(
+        store_id: u64,
+        snapshot_epoch_id: u32,
+        snapshot_meta_address: ObjectAddress,
+        snapshot_rlog_address: ObjectAddress,
+        wal_metas: Vec<WalMeta>,
+    ) -> Self {
+        Self {
+            store_id,
+            snapshot_epoch_id,
+            snapshot_meta_address,
+            snapshot_rlog_address,
+            wal_metas,
+        }
+    }
+
+    pub fn marshal(&self, buf: &mut Vec<u8>) {
+        buf.put_u64_le(self.store_id);
+        buf.put_u32_le(self.snapshot_epoch_id);
+        self.snapshot_meta_address.marshal(buf);
+        self.snapshot_rlog_address.marshal(buf);
+        let num_wal_metas = self.wal_metas.len();
+        buf.put_u32_le(num_wal_metas as u32);
+        let length_start_off = buf.len();
+        unsafe {
+            buf.advance_mut(4 * num_wal_metas);
+        }
+        let mut offset = buf.len();
+        let mut lengths = Vec::with_capacity(num_wal_metas);
+        for i in 0..num_wal_metas {
+            self.wal_metas[i].marshal(buf);
+            lengths.push(buf.len() - offset);
+            offset = buf.len();
+        }
+        let (_, mut length_buf) = buf.split_at_mut(length_start_off);
+        for i in 0..num_wal_metas {
+            length_buf.put_u32_le(lengths[i] as u32);
+        }
+    }
+
+    pub fn unmarshal(mut buf: &[u8]) -> Self {
+        let store_id = buf.get_u64_le();
+        let snapshot_epoch_id = buf.get_u32_le();
+        let snapshot_meta_address = ObjectAddress::unmarshal(buf);
+        buf.advance(OBJECT_ADDR_SIZE);
+        let snapshot_rlog_address = ObjectAddress::unmarshal(buf);
+        buf.advance(OBJECT_ADDR_SIZE);
+        let num_wal_metas = buf.get_u32_le() as usize;
+        let mut lengths = Vec::with_capacity(num_wal_metas);
+        for _i in 0..num_wal_metas {
+            lengths.push(buf.get_u32_le() as usize);
+        }
+        let mut wal_metas = Vec::with_capacity(num_wal_metas);
+        for i in 0..num_wal_metas {
+            let wal_meta = WalMeta::unmarshal(buf);
+            wal_metas.push(wal_meta);
+            buf.advance(lengths[i]);
+        }
+
+        Self {
+            store_id,
+            snapshot_epoch_id,
+            snapshot_meta_address,
+            snapshot_rlog_address,
+            wal_metas,
         }
     }
 }
@@ -904,6 +1148,14 @@ impl ArchiveReader {
         }
         return Err(Error::ArchiveError(format!(
             "failed to find archive meta file on {}",
+            self.start_date
+        )));
+    }
+
+    pub fn read_cluster_wal_rlog_files(&self) -> Result<HashMap<u64, StoreWalRlog>> {
+        // TODO：return cluster wal and rlog files from archive package.
+        return Err(Error::ArchiveError(format!(
+            "failed to read cluster wal and rlog files on {}",
             self.start_date
         )));
     }

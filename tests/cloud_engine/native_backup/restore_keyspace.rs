@@ -100,14 +100,14 @@ fn test_restore_keyspace_regression() {
 
 #[test]
 fn test_restore_keyspace_with_archive() {
-    // Test archiving without `inner_key_off`and lightweight backup.
+    // Test archiving without `inner_key_off`.
     test_restore_keyspace_opt(TestRestoreKeyspaceOptions {
         enable_inner_key_off: false,
-        lightweight: false,
+        lightweight: true,
         archiving: true,
         ..Default::default()
     });
-    // Test archiving with `inner_key_off` and lightweight backup.
+    // Test archiving with `inner_key_off`.
     test_restore_keyspace_opt(TestRestoreKeyspaceOptions {
         enable_inner_key_off: true,
         lightweight: true,

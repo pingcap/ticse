@@ -257,6 +257,7 @@ fn setup_raft_engine(
                 store_id,
                 Path::new(&conf.raft_store.raftdb_path),
                 None,
+                None,
             )
             .map_err(|x| Error::RfEngine(x))?,
         )
@@ -286,6 +287,7 @@ fn setup_raft_engine(
             snap_epoch.unwrap(),
             true,
             Duration::from_secs(1), // NOTE: Retry is unnecessary for full restoration.
+            None,
         )?;
     }
     setup_raft_engine_new_store_id(&rf_engine, cluster_backup, store_id, alloc_id);

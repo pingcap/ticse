@@ -664,6 +664,14 @@ fn restore_all_raft_logs(
         .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
         .unwrap();
     let (_, rlog_data) = raft_file.first().unwrap();
+    restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data);
+}
+
+fn restore_all_raft_logs_with_snap_rlog_file(
+    store_meta: &StoreBackupMeta,
+    dir: &Path,
+    rlog_data: &Bytes,
+) {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
     let size = rlog_data.len();
     debug_assert!(size as u64 > store_meta.raft_meta_start_off);
@@ -789,6 +797,7 @@ pub fn lightweight_restore(
     store_id: u64,
     dir: &Path,
     keyspace: Option<u32>,
+    snapshot: Option<(u32, Bytes, Bytes)>,
 ) -> Result<u32> {
     let store_meta = cluster_backup
         .get_stores()
@@ -798,11 +807,25 @@ pub fn lightweight_restore(
     let epoch_id = store_meta.get_epoch();
     init_wal_files(dir, None).unwrap();
 
+    let (snapshot_epoch, snapshot_meta, snapshot_rlog) =
+        if let Some((snapshot_epoch, meta_data, rlog_data)) = snapshot {
+            (Some(snapshot_epoch), Some(meta_data), Some(rlog_data))
+        } else {
+            (None, None, None)
+        };
+
     info!("try to find snapshot before backup epoch {}", epoch_id);
-    let snap_key = find_latest_snapshot(object_storage.clone(), prefix, store_meta)?;
+    let (snap_key, snap_epoch) = if let Some(snap_epoch) = snapshot_epoch {
+        let snap_key = store_raft_log_file_key(store_id, snap_epoch);
+        (Some(snap_key), Some(snap_epoch))
+    } else {
+        let snap_key = find_latest_snapshot(object_storage.clone(), prefix, store_meta)?;
+        let snap_epoch = parse_epoch_from_snapshot_key(snap_key.as_deref());
+        (snap_key, snap_epoch)
+    };
 
     // Fetch store backup meta from object storage.
-    let snap_store_meta = match parse_epoch_from_snapshot_key(snap_key.as_deref()) {
+    let snap_store_meta = match snap_epoch {
         Some(snap_epoch) => {
             info!(
                 "fetch last snapshot {} snap epoch {} before backup epoch {}",
@@ -810,14 +833,21 @@ pub fn lightweight_restore(
                 snap_epoch,
                 epoch_id
             );
-            let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
-            let store_backup_meta = object_storage
-                .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
-                .map(|data| {
-                    let mut meta = StoreBackupMeta::default();
-                    meta.merge_from_bytes(data[0].1.chunk()).unwrap();
-                    meta
-                })?;
+            let mut store_backup_meta = StoreBackupMeta::default();
+            if let Some(meta_data) = snapshot_meta {
+                store_backup_meta
+                    .merge_from_bytes(meta_data.chunk())
+                    .unwrap();
+            } else {
+                let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
+                object_storage
+                    .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
+                    .map(|data| {
+                        store_backup_meta
+                            .merge_from_bytes(data[0].1.chunk())
+                            .unwrap();
+                    })?;
+            };
 
             assert_eq!(snap_epoch, store_backup_meta.get_manifest().epoch_id);
             store_backup_meta
@@ -859,7 +889,19 @@ pub fn lightweight_restore(
                     "lightweight restore all raft log files from snapshot {:?}",
                     snap_key
                 );
-                restore_all_raft_logs(&object_storage, &snap_store_meta, dir, snap_key);
+                if let Some(rlog_data) = snapshot_rlog {
+                    restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, &rlog_data);
+                } else {
+                    let store_id = snap_store_meta.store_id;
+                    let raft_file_key = snap_key.unwrap_or_else(|| {
+                        store_raft_log_file_key(store_id, snap_store_meta.get_manifest().epoch_id)
+                    });
+                    let raft_file = object_storage
+                        .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
+                        .unwrap();
+                    let (_, rlog_data) = raft_file.first().unwrap();
+                    restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, rlog_data);
+                }
             }
         };
     }

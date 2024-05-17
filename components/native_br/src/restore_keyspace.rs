@@ -44,7 +44,7 @@ use tokio::runtime::Runtime;
 use crate::{
     archive::{
         get_cluster_backup_file_and_meta, get_incremental_backup_with_name, get_not_found_files,
-        ArchiveReader,
+        ArchiveReader, StoreWalRlog,
     },
     common::{
         load_peer_raft_state, load_rf_engine_meta, now, replay_wal_logs, retain_sst_files,
@@ -277,6 +277,7 @@ pub fn restore_keyspace(
         truncate_ts,
         false,
         archive_reader,
+        None,
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -649,6 +650,7 @@ impl BackupCluster {
         truncate_ts: u64,
         archiving: bool,
         archive_reader: Option<ArchiveReader>,
+        cluster_wal_rlog_files: Option<HashMap<u64, StoreWalRlog>>,
     ) -> Result<BackupCluster> {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
@@ -739,6 +741,14 @@ impl BackupCluster {
             };
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_meta.stores.len());
         let mut msg_count = 0;
+        let mut cluster_wal_rlog_files = cluster_wal_rlog_files.unwrap_or_default();
+
+        // TODO: Enable the following code after the implementation reads wal rlog files
+        // from the archive package.
+        //
+        // if let Some(archive_reader) =
+        // &cluster.archive_reader {     cluster_wal_rlog_files =
+        // archive_reader.read_cluster_wal_rlog_files()?; }
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
@@ -749,16 +759,33 @@ impl BackupCluster {
             let pd_client = cluster.pd_client.clone();
             let s3fs = cluster.dfs.clone();
             let keyspace_tag = cluster.tag().to_string();
+            let wal_rlog_files = if cluster_backup_meta.is_lightweight {
+                cluster_wal_rlog_files.remove(&store_id)
+            } else {
+                None
+            };
             std::thread::spawn(move || {
-                let res = BackupCluster::setup_raft_engine(
-                    store_id,
-                    &cluster_backup_meta,
-                    &store_config,
-                    pd_client,
-                    s3fs,
-                    keyspace_tag.clone(),
-                    fetch_wal_timeout,
-                );
+                let res = if let Some(wal_rlog_files) = wal_rlog_files {
+                    BackupCluster::setup_lightweight_raft_engine_with_files(
+                        store_id,
+                        &cluster_backup_meta,
+                        &store_config,
+                        pd_client,
+                        s3fs,
+                        fetch_wal_timeout,
+                        wal_rlog_files,
+                    )
+                } else {
+                    BackupCluster::setup_raft_engine(
+                        store_id,
+                        &cluster_backup_meta,
+                        &store_config,
+                        pd_client,
+                        s3fs,
+                        keyspace_tag.clone(),
+                        fetch_wal_timeout,
+                    )
+                };
                 if res.is_err() {
                     warn!(
                         "Keyspace {} setup raft engine for store {} failed",
@@ -816,6 +843,7 @@ impl BackupCluster {
                     store_id,
                     Path::new(&conf.raft_store.raftdb_path),
                     None,
+                    None,
                 )
                 .map_err(|x| Error::RfEngine(x))?,
             )
@@ -846,6 +874,7 @@ impl BackupCluster {
                     snap_epoch.unwrap(),
                     false,
                     fetch_wal_timeout,
+                    None,
                 ) {
                     Ok(_) => {
                         break;
@@ -873,6 +902,46 @@ impl BackupCluster {
             }
         }
         Ok(rf_engine)
+    }
+
+    fn setup_lightweight_raft_engine_with_files(
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TikvConfig,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<S3Fs>,
+        fetch_wal_timeout: Duration,
+        wal_rlog_files: StoreWalRlog,
+    ) -> Result<RfEngine> {
+        let snap_epoch = rfengine::lightweight_restore(
+            dfs.clone(),
+            &dfs.get_prefix(),
+            cluster_backup,
+            store_id,
+            Path::new(&conf.raft_store.raftdb_path),
+            None,
+            Some((
+                wal_rlog_files.snap_epoch,
+                wal_rlog_files.snap_meta,
+                wal_rlog_files.snap_rlog,
+            )),
+        )
+        .map_err(|x| Error::RfEngine(x))?;
+
+        let rf_engine = TikvServer::init_raft_engine(conf)?;
+
+        replay_wal_logs(
+            pd_client,
+            dfs,
+            store_id,
+            cluster_backup,
+            &rf_engine,
+            snap_epoch,
+            true,
+            fetch_wal_timeout,
+            Some(wal_rlog_files.wals),
+        )
+        .map(|_| rf_engine)
     }
 
     // Take all raw metas to release memory.
