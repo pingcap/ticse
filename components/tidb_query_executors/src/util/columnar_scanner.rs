@@ -4,15 +4,17 @@ use kvengine::table::columnar::columnar::{
     VERSION_COL_ID,
 };
 use kvproto::coprocessor::KeyRange;
-use schema::schema::ColumnInfo;
+use schema::schema::{ColumnInfo, FieldType};
 use tidb_query_common::Result;
 use tidb_query_datatype::{
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
         data_type::VectorValue,
+        mysql::{Duration, Time, TimeType},
         table,
     },
-    EvalType, FieldTypeAccessor,
+    expr::EvalContext,
+    EvalType, FieldTypeAccessor, FieldTypeTp,
 };
 use tipb::ColumnInfo as ColumnInfoPB;
 
@@ -66,19 +68,25 @@ impl ColumnarScanner {
                 continue;
             }
             for (i, &offset) in self.output_offsets.iter().enumerate() {
-                let &(_, col_tp, _) = &self.schema.columns[offset];
+                let (_, col_tp, ci) = &self.schema.columns[offset];
                 if self.iter.is_null(offset) {
-                    if col_tp == COLUMN_TYPE_I64 {
+                    if *col_tp == COLUMN_TYPE_I64 {
                         column_vec[i].mut_decoded().push_int(None);
                     } else {
                         column_vec[i].mut_decoded().push_bytes(None);
                     }
                     continue;
                 }
-                if col_tp == COLUMN_TYPE_I64 {
-                    column_vec[i]
-                        .mut_decoded()
-                        .push_int(Some(self.iter.get_int(offset)));
+                if *col_tp == COLUMN_TYPE_I64 {
+                    if ci.is_some() {
+                        let val =
+                            unflatten(self.iter.get_int(offset), &ci.as_ref().unwrap().field_type);
+                        column_vec[i].mut_decoded().push_int(Some(val));
+                    } else {
+                        column_vec[i]
+                            .mut_decoded()
+                            .push_int(Some(self.iter.get_int(offset)));
+                    }
                 } else {
                     match column_vec[i].mut_decoded() {
                         VectorValue::Bytes(ref mut vec) => {
@@ -93,6 +101,41 @@ impl ColumnarScanner {
             self.iter.next();
         }
         (LazyBatchColumnVec::from(column_vec), Ok(!self.iter.valid()))
+    }
+}
+
+fn unflatten(val: i64, field_tp: &FieldType) -> i64 {
+    let fsp = field_tp.decimal as i8;
+
+    match FieldTypeTp::from_u8(field_tp.tp as u8).unwrap() {
+        FieldTypeTp::Date => {
+            let t =
+                Time::from_packed_u64(&mut EvalContext::default(), val as u64, TimeType::Date, fsp)
+                    .unwrap();
+            t.0 as i64
+        }
+        FieldTypeTp::DateTime => {
+            let t = Time::from_packed_u64(
+                &mut EvalContext::default(),
+                val as u64,
+                TimeType::DateTime,
+                fsp,
+            )
+            .unwrap();
+            t.0 as i64
+        }
+        FieldTypeTp::Timestamp => {
+            let t = Time::from_packed_u64(
+                &mut EvalContext::default(),
+                val as u64,
+                TimeType::Timestamp,
+                fsp,
+            )
+            .unwrap();
+            t.0 as i64
+        }
+        FieldTypeTp::Duration => Duration::from_nanos(val, fsp).unwrap().to_nanos(),
+        _ => val,
     }
 }
 
@@ -129,11 +172,7 @@ pub fn build_columnar_scanner(
         if col.get_column_id() == EXTRA_HANDLE_COL_ID as i64 || col.get_pk_handle() {
             output_offsets.push(0);
         } else {
-            let col_type = if col.is_string_like()
-                || col.is_timestamp_like()
-                || col.is_new_decimal()
-                || col.is_json()
-            {
+            let col_type = if col.is_string_like() || col.is_new_decimal() || col.is_json() {
                 COLUMN_TYPE_BYTES
             } else {
                 COLUMN_TYPE_I64

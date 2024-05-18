@@ -395,7 +395,7 @@ impl SchemaLoader {
                 | FieldTypeTp::DateTime
                 | FieldTypeTp::Timestamp
                 | FieldTypeTp::Year
-                | FieldTypeTp::Duration => COLUMN_TYPE_BYTES,
+                | FieldTypeTp::Duration => COLUMN_TYPE_I64,
                 FieldTypeTp::NewDecimal => COLUMN_TYPE_BYTES,
                 _ => COLUMN_TYPE_BYTES,
             };
