@@ -981,7 +981,7 @@ impl ShardMeta {
 
         if log_index > 0 {
             if self.seq >= log_index {
-                info!("{} skip merge txn file ref", tag;
+                info!("{} skip stale merge txn file ref", tag;
                     "seq" => self.seq,
                     "log_index" => log_index,
                     "wb_ref" => ?wb_ref);
