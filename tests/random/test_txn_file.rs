@@ -22,6 +22,7 @@ pub(crate) fn spawn_txn_file_write(
 ) -> std::thread::JoinHandle<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
+        .max_blocking_threads(1)
         .enable_all()
         .build()
         .unwrap();

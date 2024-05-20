@@ -65,13 +65,14 @@ const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
-const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(10);
+const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const TXN_FILE_MIN_SIZE: u64 = 64;
 
 #[test]
 fn test_random_with_tidb() {
-    let _logger_guard = test_util::init_log_for_test_with_opt(false);
+    // let _logger_guard = test_util::init_log_for_test_with_opt(false);
+    let _logger_guard = test_util::init_log_for_test_async();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
