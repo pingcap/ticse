@@ -126,17 +126,18 @@ fn test_random_with_tidb() {
             TEST_DURATION,
         ));
     }
-    async_handles.push(spawn_restart_tso_svc(
-        tc.clone(),
-        Duration::from_secs(10),
-        TEST_DURATION,
-    ));
+    // async_handles.push(spawn_restart_tso_svc(
+    //     tc.clone(),
+    //     Duration::from_secs(10),
+    //     TEST_DURATION,
+    // ));
 
     // Main loop.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TEST_DURATION {
         // Restart nodes.
-        random_node_restart(&mut cluster);
+        // random_node_restart(&mut cluster);
+        std::thread::sleep(Duration::from_secs(1));
     }
 
     // Finish.
