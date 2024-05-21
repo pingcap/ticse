@@ -432,6 +432,7 @@ impl TableDataBuilder {
 
     fn finish(&mut self) -> usize {
         let mut size = 8; // table id
+        size += 4; // keyspace_id
         size += 4; // pack_handles_length
         size += 8 * self.pack_handles.len();
         size += 8; // max_handle
