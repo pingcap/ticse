@@ -165,18 +165,6 @@ fn test_random_all() {
             TIMEOUT,
         ));
     }
-    for i in 0..TXN_FILE_WRITE_CONCURRENCY {
-        handles.push(spawn_txn_file_write(
-            WRITE_CONCURRENCY,
-            i,
-            cluster.new_client_opt(ClusterClientOptions {
-                txn_file_max_chunk_size: Some(TXN_CHUNK_MAX_SIZE),
-                ..Default::default()
-            }),
-            keyspace_manager.clone(),
-            TIMEOUT,
-        ));
-    }
 
     let mut async_handles = vec![
         spawn_backup(
@@ -202,10 +190,24 @@ fn test_random_all() {
             TIMEOUT,
         ));
     }
+
+    // Write workloads:
     for idx in 0..WRITE_CONCURRENCY {
         async_handles.push(spawn_keyspace_write(
             idx,
             runtime.block_on(cluster.new_keyspace_client()),
+            TIMEOUT,
+        ));
+    }
+    for i in 0..TXN_FILE_WRITE_CONCURRENCY {
+        handles.push(spawn_txn_file_write(
+            WRITE_CONCURRENCY,
+            i,
+            cluster.new_client_opt(ClusterClientOptions {
+                txn_file_max_chunk_size: Some(TXN_CHUNK_MAX_SIZE),
+                ..Default::default()
+            }),
+            keyspace_manager.clone(),
             TIMEOUT,
         ));
     }

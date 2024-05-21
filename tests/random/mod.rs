@@ -71,7 +71,7 @@ lazy_static::lazy_static! {
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
 pub const WRITE_CONCURRENCY: usize = 4;
-pub const TXN_FILE_WRITE_CONCURRENCY: usize = 1;
+pub const TXN_FILE_WRITE_CONCURRENCY: usize = 2;
 
 const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(20);
