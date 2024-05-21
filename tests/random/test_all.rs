@@ -167,14 +167,14 @@ fn test_random_all() {
         ));
     }
     for i in 0..TXN_FILE_WRITE_CONCURRENCY {
-        let idx = WRITE_CONCURRENCY + i;
         handles.push(spawn_txn_file_write(
-            idx,
+            WRITE_CONCURRENCY,
+            i,
             cluster.new_client_opt(ClusterClientOptions {
                 txn_file_max_chunk_size: Some(TXN_CHUNK_MAX_SIZE),
                 ..Default::default()
             }),
-            runtime.block_on(cluster.new_keyspace_client()),
+            keyspace_manager.clone(),
             TIMEOUT,
         ));
     }
