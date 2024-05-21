@@ -444,6 +444,7 @@ impl TableDataBuilder {
 
     fn write_to(&self, buf: &mut Vec<u8>) -> Vec<u8> {
         let mut table_idx = vec![];
+        table_idx.put_u32_le(self.schema.keyspace_id);
         table_idx.put_i64_le(self.schema.table_id);
         table_idx.put_u32_le(self.pack_handles.len() as u32 * 8 + 8);
         for handle in &self.pack_handles {

@@ -156,7 +156,7 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                     continue;
                 }
 
-                let schema = self.convert_schema(&table_info).unwrap();
+                let schema = self.convert_schema(&table_info, keyspace_id).unwrap();
 
                 // 3. If the table has tiflash replica and columnar replica in all regions,
                 // skip.
@@ -247,7 +247,7 @@ impl kvengine::table::columnar::builder::SchemaLoader for SchemaLoader {
                 if !has_tiflash_replica {
                     continue;
                 }
-                if let Some(schema) = self.convert_schema(&table_info) {
+                if let Some(schema) = self.convert_schema(&table_info, keyspace_id) {
                     schemas.push(schema);
                 }
             }
@@ -360,7 +360,7 @@ impl SchemaLoader {
         }
     }
 
-    fn convert_schema(&self, tbl_info: &TableInfo) -> Option<EngineSchema> {
+    fn convert_schema(&self, tbl_info: &TableInfo, keyspace_id: u32) -> Option<EngineSchema> {
         if tbl_info.is_common_handle || tbl_info.cols.is_none() {
             return None;
         }
@@ -402,6 +402,7 @@ impl SchemaLoader {
             columns.push((col.id as i32, col_tp, Some(col.to_owned())));
         }
         Some(EngineSchema {
+            keyspace_id,
             table_id: tbl_info.id,
             columns,
         })

@@ -9,11 +9,12 @@ use crate::table::columnar::{
 };
 
 #[derive(Default)]
-pub(crate) struct RowDecoder {}
+pub struct RowDecoder {}
 
 impl RowDecoder {
     pub(crate) fn parse_row_key(&self, key: &[u8]) -> Option<(i64, i64)> {
-        if key.len() != 19 {
+        // key may be has 0 appended, so the len may be 20
+        if key.len() != 19 && key.len() != 20 {
             return None;
         }
         if key[0] != 't' as u8 || key[9] != '_' as u8 || key[10] != 'r' as u8 {
@@ -24,7 +25,7 @@ impl RowDecoder {
         Some((table_id, handle))
     }
 
-    pub(crate) fn encode_row_key(&self, table_id: i64, handle: i64) -> Vec<u8> {
+    pub fn encode_row_key(&self, table_id: i64, handle: i64) -> Vec<u8> {
         let mut key_buf = vec![];
         key_buf.push('t' as u8);
         key_buf.extend_from_slice(&encode_i64_to_comparable_u64(table_id).to_be_bytes());

@@ -44,6 +44,7 @@ const COLUMNAR_EMPTY_VEC: &[u8] = &[];
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Schema {
+    pub keyspace_id: u32,
     pub table_id: i64,
     pub columns: Vec<(i32, ColumnType, Option<ColumnInfo>)>,
 }
@@ -232,6 +233,7 @@ impl ColumnarFileCore {
             let mut table_idx_data_buf = &idx_data_buf[..table_idx_length];
             idx_data_buf = &idx_data_buf[table_idx_length..];
             let mut tbl_idx = TableIndex::default();
+            tbl_idx.schema.keyspace_id = table_idx_data_buf.get_u32_le();
             tbl_idx.schema.table_id = table_idx_data_buf.get_i64_le();
             let pack_handles_len = table_idx_data_buf.get_u32_le() as usize;
             let mut pack_handles_buf = &table_idx_data_buf[..pack_handles_len];

@@ -1,11 +1,14 @@
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, KeyMode, KvFormat};
-use kvengine::table::columnar::columnar::{
-    Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID,
-    VERSION_COL_ID,
+use kvengine::table::columnar::{
+    columnar::{
+        Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID,
+        VERSION_COL_ID,
+    },
+    row_decoder::RowDecoder,
 };
 use kvproto::coprocessor::KeyRange;
 use schema::schema::{ColumnInfo, FieldType};
-use tidb_query_common::Result;
+use tidb_query_common::{storage::IntervalRange, Result};
 use tidb_query_datatype::{
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
@@ -16,6 +19,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
     EvalType, FieldTypeAccessor, FieldTypeTp,
 };
+use tikv_util::info;
 use tipb::ColumnInfo as ColumnInfoPB;
 
 pub struct ColumnarScanner {
@@ -24,6 +28,11 @@ pub struct ColumnarScanner {
     iter: UnionIterator,
     output_offsets: Vec<usize>,
     start_ts: u64,
+    working_range_begin_handle: i64,
+    working_range_end_handle: i64,
+    pub is_scanned_range_aware: bool,
+    // TODO: support backward scan
+    _scan_backward_in_range: bool,
 }
 
 impl ColumnarScanner {
@@ -32,6 +41,7 @@ impl ColumnarScanner {
         mut iter: UnionIterator,
         output_offsets: Vec<usize>,
         start_ts: u64,
+        is_scanned_range_aware: bool,
     ) -> Self {
         if let Some(lower_handle) = iter.lower_handle {
             iter.seek(lower_handle);
@@ -43,6 +53,10 @@ impl ColumnarScanner {
             iter,
             output_offsets,
             start_ts,
+            working_range_begin_handle: i64::MIN,
+            working_range_end_handle: i64::MIN,
+            is_scanned_range_aware,
+            _scan_backward_in_range: false,
         }
     }
 
@@ -66,6 +80,9 @@ impl ColumnarScanner {
             if handle == last_handle || version > self.start_ts || deleted {
                 self.iter.next();
                 continue;
+            }
+            if self.working_range_begin_handle == i64::MIN {
+                self.working_range_begin_handle = handle;
             }
             for (i, &offset) in self.output_offsets.iter().enumerate() {
                 let (_, col_tp, ci) = &self.schema.columns[offset];
@@ -100,7 +117,22 @@ impl ColumnarScanner {
             last_handle = handle;
             self.iter.next();
         }
+        // Update scanned keys end.
+        self.working_range_end_handle = last_handle + 1;
         (LazyBatchColumnVec::from(column_vec), Ok(!self.iter.valid()))
+    }
+
+    pub fn take_scanned_range(&mut self) -> IntervalRange {
+        let mut range = IntervalRange::default();
+        let row_decoder = RowDecoder {};
+        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(self.schema.keyspace_id);
+        let start =
+            row_decoder.encode_row_key(self.schema.table_id, self.working_range_begin_handle);
+        let end = row_decoder.encode_row_key(self.schema.table_id, self.working_range_end_handle);
+        range.lower_inclusive = [keyspace_prefix.as_slice(), start.as_slice()].concat();
+        range.upper_exclusive = [keyspace_prefix.as_slice(), end.as_slice()].concat();
+        info!("take_scanned_range {:?}", range);
+        range
     }
 }
 
@@ -158,9 +190,11 @@ pub fn build_columnar_scanner(
     if api_version::ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
         return None;
     }
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
 
     let table_id = table::decode_table_id(&key_range.start[KEYSPACE_PREFIX_LEN..]).unwrap();
     let mut schema = Schema::default();
+    schema.keyspace_id = keyspace_id;
     schema.table_id = table_id;
     schema
         .columns
@@ -187,10 +221,15 @@ pub fn build_columnar_scanner(
     }
     let union_iter =
         snap.new_columnar_iterator(key_range.get_start(), key_range.get_end(), &schema)?;
+    info!(
+        "build_columnar_scanner, key_ranges: {:?}, column_info: {:?}, start_ts: {}",
+        key_ranges, column_info, start_ts
+    );
     Some(ColumnarScanner::new(
         schema,
         union_iter,
         output_offsets,
         start_ts,
+        true,
     ))
 }
