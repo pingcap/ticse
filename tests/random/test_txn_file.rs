@@ -4,20 +4,21 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use rand::Rng;
 use test_cloud_server::{
-    client::{ClusterClient, CommitAction, MutateOptions, TxnWriteMethod},
+    client::{ClusterClient, CommitAction, MutateOptions, RequestOptions, TxnWriteMethod},
     keyspace,
-    keyspace::ClusterKeyspaceClient,
+    keyspace::KeyspaceManager,
 };
-use tikv_util::{info, time::Instant};
+use tikv_util::{debug, info, time::Instant};
 
 use crate::{generate_random_string, i_to_key, TXN_FILE_WRITE_COUNTER};
 
 pub(crate) const TXN_CHUNK_MAX_SIZE: usize = 1024;
 
 pub(crate) fn spawn_txn_file_write(
-    idx: usize,
+    begin_idx: usize,
+    thread_idx: usize,
     mut client: ClusterClient,
-    mut ks_client: ClusterKeyspaceClient,
+    keyspace_manager: KeyspaceManager,
     timeout: Duration,
 ) -> std::thread::JoinHandle<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -29,19 +30,23 @@ pub(crate) fn spawn_txn_file_write(
     std::thread::spawn(move || {
         let _enter = rt.enter(); // For tikv worker client.
 
-        // Make sure each write thread don't conflict with others.
-        let begin = idx * 2000;
-        let end = begin + 2000 - 10;
+        // Key generation (take begin_idx=4 as example):
+        // First, randomly pick i from [8000..8190), take i=8100 as example.
+        // Then:
+        // * Keys (idx=0): <keyspace>t<table>_rxkey[0000810000, 0000810100, ...,
+        //   0000810900]
+        // * Keys (idx=1): <keyspace>t<table>_rxkey[0000810001, 0000810101, ...,
+        //   0000810901]
+        let begin = begin_idx * 2000;
+        let end = begin + 50 - 10;
 
         let mut rng = rand::thread_rng();
-        let keyspace_manager = ks_client.keyspace_manager().clone();
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
             let keyspace_id = keyspace_manager.get_zipf_random_keyspace(&mut rng);
             {
                 let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
-                // TODO: use shared lock and remove verification it is stable enough.
-                let _guard = rt.block_on(lock.mutex_lock());
+                let _guard = rt.block_on(lock.shared_lock());
 
                 let table_id =
                     match keyspace_manager.get_random_available_table(keyspace_id, &mut rng) {
@@ -54,14 +59,19 @@ pub(crate) fn spawn_txn_file_write(
                 let ver = client.get_ts().into_inner();
                 info!(
                     "[{}] thread txn file write on keyspace {}, ver {}",
-                    idx, keyspace_id, ver
+                    thread_idx, keyspace_id, ver
                 );
 
-                let gen_key = |i| keyspace::make_key(keyspace_id, table_id, &i_to_key(i));
+                let gen_key = |i| {
+                    let mut user_key = i_to_key(i);
+                    user_key.extend_from_slice(format!("{:02}", thread_idx).as_bytes());
+                    keyspace::make_key(keyspace_id, table_id, &user_key)
+                };
                 let ref_store = keyspace_manager
                     .ref_stores()
                     .get_keyspace_ref_store(keyspace_id);
-                client.replace_ref_store(ref_store);
+                client.replace_ref_store(ref_store.clone());
+                let put_time = Instant::now();
                 if put_kv {
                     client
                         .try_put_kv(
@@ -91,16 +101,32 @@ pub(crate) fn spawn_txn_file_write(
                         .unwrap();
                 };
 
-                rt.block_on(ks_client.verify_keyspace_and_skip_destroyed_ranges(keyspace_id))
-                    .unwrap_or_else(|err| {
-                        panic!(
-                            "verify_keyspace_with_ref_store (after txn-file-write): {:?}",
-                            err
-                        )
-                    });
+                debug!(
+                    "[{}] txn file write keys {:?}",
+                    thread_idx,
+                    (i..(i + 10))
+                        .map(|j| tikv_util::escape(&gen_key(j)))
+                        .collect::<Vec<_>>()
+                );
+
+                let req_opts = RequestOptions::default();
+                let ref_store = ref_store.lock().unwrap().clone();
+                for j in i..(i + 10) {
+                    let key = gen_key(j);
+                    let empty: Option<Vec<u8>> = None;
+                    let expect_val = ref_store.get(&key).unwrap_or(&empty);
+                    client
+                        .verify_key_value(&key, expect_val.as_ref(), put_time, &req_opts)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "[{}] verify_key_value failed (after txn-file-write): {:?}",
+                                thread_idx, err
+                            );
+                        });
+                }
             }
             TXN_FILE_WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
         }
-        info!("txn file write thread {} exit", idx);
+        info!("txn file write thread {} exit", thread_idx);
     })
 }
