@@ -11,7 +11,6 @@ use tidb_query_common::{
     Result,
 };
 use tidb_query_datatype::{codec::batch::LazyBatchColumnVec, expr::EvalContext};
-use tikv_util::info;
 use tipb::{ColumnInfo, FieldType};
 
 use crate::{interface::*, util::columnar_scanner::ColumnarScanner};
@@ -182,7 +181,6 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         assert!(scan_rows > 0);
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
-                info!("columnar scan");
                 columnar_scanner.scan(scan_rows).await
             } else {
                 let mut logical_columns = self.imp.build_column_vec(scan_rows);
@@ -232,7 +230,13 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
 
     #[inline]
     fn take_scanned_range(&mut self) -> IntervalRange {
-        if self.columnar_scanner.is_some() {
+        if self.columnar_scanner.is_some()
+            && self
+                .columnar_scanner
+                .as_ref()
+                .unwrap()
+                .is_scanned_range_aware
+        {
             return self.columnar_scanner.as_mut().unwrap().take_scanned_range();
         }
         // TODO: check if there is a better way to reuse this method impl.

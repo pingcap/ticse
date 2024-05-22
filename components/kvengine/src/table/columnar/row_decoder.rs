@@ -13,8 +13,7 @@ pub struct RowDecoder {}
 
 impl RowDecoder {
     pub(crate) fn parse_row_key(&self, key: &[u8]) -> Option<(i64, i64)> {
-        // key may be has 0 appended, so the len may be 20
-        if key.len() != 19 && key.len() != 20 {
+        if key.len() != 19 {
             return None;
         }
         if key[0] != 't' as u8 || key[9] != '_' as u8 || key[10] != 'r' as u8 {
@@ -115,8 +114,13 @@ impl RowDecoder {
         // Update schema and retry.
         // 2. The schema is updated but the row value is propagated with additional
         // column. -> Ignore the column.
-        if non_null_cnt + null_cnt > builder.schema.columns.len() - 2 {
-            warn!("unknown column in row");
+        if non_null_cnt + null_cnt > builder.schema.columns.len() - COL_ID_OFFSET {
+            warn!(
+                "unknown column in row, non_null_cnt: {} null_cnt: {} schema cols: {}",
+                non_null_cnt,
+                null_cnt,
+                builder.schema.columns.len()
+            );
             if first_try {
                 return false;
             }
@@ -139,7 +143,7 @@ impl RowDecoder {
         row_buf.append_deleted(false);
         let row_slice = RowSlice::from_bytes(value).unwrap();
         let values = row_slice.values();
-        for (offset, &(col_id, col_tp, _)) in schema.columns.iter().enumerate() {
+        for (offset, (col_id, col_tp, ci)) in schema.columns.iter().cloned().enumerate() {
             if offset < COL_ID_OFFSET {
                 continue;
             }
@@ -156,8 +160,12 @@ impl RowDecoder {
                     row_buf.append_int(col_val_u64 as i64);
                 }
             } else {
-                warn!("missing column {} in row", col_id);
-                // TODO: handle missing column.
+                let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
+                // If the column is default null, the column may not be saved in the row. We can
+                // append null directly.
+                if default_value.is_null() {
+                    row_buf.append_null();
+                }
             }
         }
     }

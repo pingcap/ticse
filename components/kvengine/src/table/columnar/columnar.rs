@@ -434,7 +434,7 @@ impl ColumnarReader for ColumnarFileReader {
     fn is_null(&self, col_off: usize) -> bool {
         if col_off < COL_ID_OFFSET {
             let column = &self.pack.columns[col_off];
-            return column.is_null(self.row_idx);
+            assert!(!column.is_null(self.row_idx));
         }
         let col_id = self.column_id(col_off);
         if !self.columnar_file.tables[self.tbl_idx_off]
@@ -562,23 +562,34 @@ impl ColumnPack {
         } else {
             self.count * self.fixed_size
         };
-        if data_len < end_off {
-            let pack_type = self.data[data_len];
+        let mut bitmap_idx = data_len;
+        // Load null bitmap
+        if bitmap_idx < end_off {
+            let pack_type = self.data[bitmap_idx];
             if pack_type == PACK_TYPE_NULL_BITMAP {
-                let bitmap_begin = data_len + 1;
+                let bitmap_begin = bitmap_idx + 1;
                 let bitmap_end = bitmap_begin + (self.count + 7) / 8;
                 self.null_bitmap.buf.truncate(0);
                 self.null_bitmap
                     .buf
                     .extend_from_slice(&self.data[bitmap_begin..bitmap_end]);
-            } else if pack_type == PACK_TYPE_DELETED_BITMAP {
-                let bitmap_begin = data_len + 1;
+                bitmap_idx = bitmap_end;
+            }
+        } else {
+            self.null_bitmap.buf.truncate(0);
+        }
+        // Load deleted bitmap
+        if bitmap_idx < end_off {
+            if self.data[bitmap_idx] == PACK_TYPE_DELETED_BITMAP {
+                let bitmap_begin = bitmap_idx + 1;
                 let bitmap_end = bitmap_begin + (self.count + 7) / 8;
                 self.deleted_bitmap.buf.truncate(0);
                 self.deleted_bitmap
                     .buf
                     .extend_from_slice(&self.data[bitmap_begin..bitmap_end]);
             }
+        } else {
+            self.deleted_bitmap.buf.truncate(0);
         }
         self.data.truncate(data_len);
     }
@@ -665,14 +676,26 @@ impl ColumnPack {
         } else {
             column_pack.count * column_pack.fixed_size
         };
-        if data_len < end_off {
-            let pack_type = data[data_len];
+        let mut bitmap_idx = data_len;
+        // Load null bitmap
+        if bitmap_idx < end_off {
+            let pack_type = data[bitmap_idx];
             if pack_type == PACK_TYPE_NULL_BITMAP {
-                let bitmap_begin = data_len + 1;
+                let bitmap_begin = bitmap_idx + 1;
                 let bitmap_end = bitmap_begin + (column_pack.count + 7) / 8;
                 column_pack.null_bitmap = Bitmap::from_buf(data[bitmap_begin..bitmap_end].to_vec());
-            } else if pack_type == PACK_TYPE_DELETED_BITMAP {
-                let bitmap_begin = data_len + 1;
+                info!(
+                    "load column pack from_bytes, null_bitmap len: {}, count: {}",
+                    bitmap_end - bitmap_begin,
+                    column_pack.count
+                );
+                bitmap_idx = bitmap_end;
+            }
+        }
+        // Load deleted bitmap
+        if bitmap_idx < end_off {
+            if data[bitmap_idx] == PACK_TYPE_DELETED_BITMAP {
+                let bitmap_begin = bitmap_idx + 1;
                 let bitmap_end = bitmap_begin + (column_pack.count + 7) / 8;
                 column_pack.deleted_bitmap =
                     Bitmap::from_buf(data[bitmap_begin..bitmap_end].to_vec());
@@ -695,6 +718,7 @@ impl ColumnPack {
         self.data.truncate(0);
         self.offsets.truncate(0);
         self.null_bitmap.buf.truncate(0);
+        self.deleted_bitmap.buf.truncate(0);
         self.count = 0;
     }
 

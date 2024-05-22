@@ -523,32 +523,17 @@ impl ColumnDataBuilder {
             }
             COLUMN_TYPE_I64 => {
                 if default_value.is_null() {
-                    self.append_int(0);
+                    self.append_null();
                 } else {
                     self.append_int(default_value.as_int().unwrap().unwrap() as i64);
                 }
             }
-            // COLUMN_TYPE_F32 => {
-            //     if default_value.is_null() {
-            //         self.append_int(0);
-            //     } else {
-            //         self.append_int(default_value.into_f64(&mut
-            // EvalContext::default()).unwrap());     }
-            // }
-            // COLUMN_TYPE_DECIMAL => {
-            //     if default_value.is_null() {
-            //         self.append_int(0);
-            //     } else {
-            //         self.append_int(default_value.as_f64(&mut EvalContext::default()).unwrap() as
-            // i64);     }
-            // }
-            // TODO: add other data types.
             _ => {}
         }
     }
 
     fn maybe_switch_pack(&mut self) {
-        if self.pack.count() % PACK_ENTRIES == 0 {
+        if self.pack.count() > 0 && self.pack.count() % PACK_ENTRIES == 0 {
             self.finish_pack();
         }
     }
@@ -594,11 +579,6 @@ impl ColumnDataBuilder {
         let mut idx_size = 4 + 1 + 4 + 4 + 4; // col_id + col_type + total_count + col_offset + col_start_offset
         let mut data_size = 0;
         self.finish_pack();
-        info!(
-            "finish column data pack, total {} packs in col {}",
-            self.compressed_packs.len(),
-            self.column_id
-        );
         for pack in &self.compressed_packs {
             data_size += pack.len();
             idx_size += 4;
