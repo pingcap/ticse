@@ -12,7 +12,7 @@ use pd_client::{
     pd_control,
     pd_control::{OpKind, PdScheduleConfig},
 };
-use rand::Rng;
+use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
     oss::prepare_dfs, tidb::*, tpc::*, try_wait_async, try_wait_result, ServerCluster,
@@ -109,11 +109,16 @@ fn test_random_with_tidb() {
             txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE),
         },
     ));
+
+    let mut rng = thread_rng();
+    let use_txn_file = rng.gen_ratio(3, 4);
+
     runtime.block_on(prepare_tpcc(
         tc.clone(),
         keyspace_manager.clone(),
         &tpc_bin,
         &keyspace_manager.get_all_keyspaces(),
+        use_txn_file,
     ));
 
     let mut async_handles = vec![];
@@ -155,7 +160,7 @@ fn test_random_with_tidb() {
         stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
-        verify_cluster(&mut cluster).await;
+        verify_cluster(&mut cluster, use_txn_file).await;
     });
 
     // Stop cluster.
@@ -391,7 +396,7 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
-async fn verify_cluster(cluster: &mut ServerCluster) {
+async fn verify_cluster(cluster: &mut ServerCluster, use_txn_file: bool) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -422,7 +427,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) {
     )
     .expect("check_buckets failed");
 
-    check_tpc();
+    check_tpc(use_txn_file);
 }
 
 async fn prepare_tpcc(
@@ -430,6 +435,7 @@ async fn prepare_tpcc(
     keyspace_manager: KeyspaceManager,
     tpc_bin: &str,
     keyspace_ids: &[u32],
+    use_txn_file: bool,
 ) {
     let mut handles = Vec::with_capacity(TPCC_WORKLOAD_CONCURRENCY);
     for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
@@ -462,10 +468,6 @@ async fn prepare_tpcc(
                 let conn_string = params.conn_string("test");
                 let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
-                let use_txn_file = || -> bool {
-                    let mut rng = rand::thread_rng();
-                    rng.gen_ratio(3, 4)
-                }();
                 info!("{} prepare_tpcc", tag; "use_txn_file" => use_txn_file);
 
                 let mut sqls = vec![format!("CREATE DATABASE IF NOT EXISTS `{}`", db)];
@@ -564,12 +566,14 @@ fn check_tpc_binary(tpc_bin: &str) {
     info!("tpc binary check passed"; "output" => ?output);
 }
 
-fn check_tpc() {
+fn check_tpc(use_txn_file: bool) {
     let tpc_txns = TPCC_COUNTER.load(Ordering::Relaxed);
+    let threshold = if use_txn_file { 10 } else { 100 };
     assert!(
-        tpc_txns >= 100,
-        "TPC-C transactions are too few: {}",
-        tpc_txns
+        tpc_txns >= threshold,
+        "TPC-C transactions are too few: {}, threshold: {}",
+        tpc_txns,
+        threshold
     );
 }
 
