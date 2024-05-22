@@ -8624,7 +8624,6 @@ dependencies = [
  "protobuf",
  "rand 0.8.5",
  "regex",
- "ryu",
  "safemem",
  "serde",
  "serde_json",
