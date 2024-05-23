@@ -512,7 +512,7 @@ fn test_restore_keyspace_impl(
         .unwrap();
         step!("restore (pitr on restored data) done");
 
-        let (verify_res, _) = client
+        let verify_res = client
             .verify_data_with_given_ref_store(
                 &ref_store_pitr,
                 Some((&keyspace_start, &keyspace_end)),
@@ -521,7 +521,7 @@ fn test_restore_keyspace_impl(
             .unwrap();
         step!(
             "verify (pitr on restored data) done, kv count: {}",
-            verify_res
+            verify_res.0
         );
     }
 
