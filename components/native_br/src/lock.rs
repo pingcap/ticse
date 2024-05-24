@@ -132,6 +132,7 @@ impl LockResolver {
         let normal_locks_cnt = self.resolve_shard_normal_locks(shard_id).await?;
 
         // Confirm all locks have been resolved.
+        // Note: get a new SnapAccess for scan locks.
         let shard = self.en.get_shard(shard_id).unwrap();
         let snap = shard.new_snap_access();
         let mut reader = CloudReader::new(snap, false);
