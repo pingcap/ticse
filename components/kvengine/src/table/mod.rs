@@ -7,6 +7,7 @@ pub mod sstable;
 pub mod table;
 mod tests;
 pub mod txn_file;
+pub mod columnar;
 
 pub use merge_iterator::*;
 pub use table::*;
