@@ -741,6 +741,43 @@ impl EngineCore {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
     }
 
+    // For unit test only.
+    #[cfg(test)]
+    pub fn trigger_columnar_compact_for_test(&self, id_ver: IdVer, compact_tp: u8) {
+        let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).unwrap();
+        match compact_tp {
+            0 => {
+                // Memtable flush to COLUMNAR_BASE_LEVEL.
+                self.trigger_flush(&shard).unwrap();
+            }
+            1 => {
+                // Columnar base compaction.
+                // COLUMNAR_BASE_LEVEL -> COLUMNAR_BASE_LEVEL + 1
+                *shard.compaction_priority.write().unwrap() =
+                    Some(CompactionPriority::ColumnarBase { score: 2.0 });
+                self.trigger_compact(id_ver);
+            }
+            2 => {
+                // Columnar compaction.
+                // COLUMNAR_BASE_LEVEL + 1 -> COLUMNAR_BASE_LEVEL + 2
+                *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::Columnar {
+                    score: 2.0,
+                    level: COLUMNAR_BASE_LEVEL as usize + 1,
+                });
+                self.trigger_compact(id_ver);
+            }
+            3 => {
+                // Columnar major compaction.
+                *shard.compaction_priority.write().unwrap() =
+                    Some(CompactionPriority::ColumnarMajor { score: 2.0 });
+                self.trigger_compact(id_ver);
+            }
+            _ => {
+                unimplemented!("compact type {} not supported", compact_tp);
+            }
+        }
+    }
+
     pub fn get_cache_size(&self) -> u64 {
         self.cache.weighted_size()
     }

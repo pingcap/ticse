@@ -5,8 +5,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use dyn_clone::DynClone;
 
 use self::config::{
-    DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
-    DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
+    DEFAULT_COMPACTION_COLUMNAR_BASE_FILE_COUNT, DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB,
+    DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC,
+    DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use crate::{
     config::{
@@ -74,6 +75,8 @@ pub struct Options {
 
     pub read_columnar: bool,
 
+    pub columnar_base_files_limit: u64,
+
     pub flow_control: FlowControlOptions,
 }
 
@@ -103,6 +106,7 @@ impl Default for Options {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             read_columnar: false,
+            columnar_base_files_limit: DEFAULT_COMPACTION_COLUMNAR_BASE_FILE_COUNT,
             flow_control: Default::default(),
         }
     }

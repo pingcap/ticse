@@ -690,15 +690,37 @@ impl Shard {
                 }
             }
         }
-        // TODO: Calculate columnar file compaction priority in a different way.
-        for lvl in data.get_all_columnar_levels() {
-            let lvl_stats = data.get_columnar_level_stats(lvl);
-            let lvl_score = lvl_stats.data_size as f64
-                / ((self.opt.base_size as f64) * 10f64.powf((lvl as u32 - 1) as f64));
-            if score < lvl_score {
-                score = lvl_score;
-                level_with_highest_score = lvl as usize;
-                cf_with_highest_score = -1; // columnar files are not associated with a CF.
+        // For columnar files, we have the following strategy to calculate compaction
+        // priority:
+        // - Columnar base level(L10): if there are too many files or have large single
+        //   file, compact it. For the large single file we can move down it to L1
+        //   directly in the compaction.
+        // - L11: files are overlapped, if L11 data size is too large, compact all L10
+        //   and L11 files to L12.
+        // - L12: files a not overlapped.
+        let columnar_levels = data.get_all_columnar_levels();
+        if columnar_levels.len() > 0 {
+            for &lvl in &columnar_levels[..columnar_levels.len() - 1] {
+                let lvl_stats = data.get_columnar_level_stats(lvl);
+                if is_columnar_base(lvl as u32) {
+                    let lvl_file_count = data.get_columnar_base_file_count();
+                    let size_score = lvl_stats.data_size as f64 / self.opt.base_size as f64;
+                    let num_tbl_score = lvl_file_count as f64 / 4.0;
+                    let lvl_score = size_score * 0.6 + num_tbl_score * 0.4;
+                    if score < lvl_score {
+                        score = lvl_score;
+                        level_with_highest_score = lvl as usize;
+                        cf_with_highest_score = -1;
+                    }
+                } else {
+                    let lvl_score = lvl_stats.data_size as f64
+                        / ((self.opt.base_size as f64) * 10f64.powf((lvl as u32 - 1) as f64));
+                    if score < lvl_score {
+                        score = lvl_score;
+                        level_with_highest_score = lvl as usize;
+                        cf_with_highest_score = -1; // columnar files are not associated with a CF.
+                    }
+                }
             }
         }
         let priority = if score > 1.0 {
@@ -1111,7 +1133,7 @@ impl ShardDataCore {
         for (l, _) in self.columnar_files.iter() {
             levels.push(*l);
         }
-        levels.sort();
+        levels.sort_unstable();
         levels.dedup();
         levels
     }
@@ -1134,6 +1156,13 @@ impl ShardDataCore {
             }
         }
         stats
+    }
+
+    pub(crate) fn get_columnar_base_file_count(&self) -> u64 {
+        self.columnar_files
+            .iter()
+            .filter(|(lvl, _)| *lvl == COLUMNAR_BASE_LEVEL as usize)
+            .count() as u64
     }
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {

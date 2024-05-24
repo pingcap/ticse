@@ -1089,6 +1089,10 @@ impl UnionIterator {
         }
     }
 
+    pub fn current_handle(&self) -> i64 {
+        self.current_handle
+    }
+
     pub fn rewind(&mut self) {
         self.mem_iter.rewind();
         self.mem_valid = self.mem_iter.valid();

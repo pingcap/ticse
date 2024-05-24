@@ -57,7 +57,7 @@ impl Default for ColumnarTableBuildOptions {
     fn default() -> Self {
         Self {
             compression_type: NO_COMPRESSION,
-            max_columnar_table_size: 16 * 1024 * 1024,
+            max_columnar_table_size: 32 * 1024 * 1024,
         }
     }
 }

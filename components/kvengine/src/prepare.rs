@@ -24,16 +24,24 @@ pub const BLOB_LEVEL: u32 = 1 << 31;
 pub const COLUMNAR_BASE_LEVEL: u32 = 10;
 pub const LOAD_FILE_CONCURRENCY: usize = 8;
 
+#[inline]
 pub fn is_blob_file(flags: u32) -> bool {
     flags == BLOB_LEVEL
 }
 
+#[inline]
 pub fn is_columnar_file(level: u32) -> bool {
     level >= COLUMNAR_BASE_LEVEL && level < COLUMNAR_BASE_LEVEL + 10
 }
 
+#[inline]
 pub fn is_columnar_base(level: u32) -> bool {
     level == COLUMNAR_BASE_LEVEL
+}
+
+#[inline]
+pub fn is_columnar_overlapped_lvl(level: u32) -> bool {
+    level == COLUMNAR_BASE_LEVEL || level == COLUMNAR_BASE_LEVEL + 1
 }
 
 impl EngineCore {

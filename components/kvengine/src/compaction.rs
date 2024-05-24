@@ -55,6 +55,8 @@ use crate::{
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 
+const COLUMNAR_COMPACTION_MOVE_DOWN_FILE_SIZE: u64 = 16 * 1024 * 1024;
+
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Default, Eq, PartialEq, Hash, Clone)]
@@ -438,7 +440,6 @@ pub struct ColumnarCompaction {
     safe_ts: u64,
     upper_level: Vec<u64>,
     lower_level: Vec<u64>,
-    keep_latest_obsolete_tombstone: bool,
     columnar_config: ColumnarTableBuildOptions,
 }
 
@@ -562,7 +563,7 @@ impl Engine {
                 self.trigger_columnar_base_compaction(&shard)
             }
             Some(CompactionPriority::Columnar { level, .. }) => {
-                self.trigger_columnar_compaction(&shard, level, id_ver)
+                self.trigger_columnar_compaction(&shard, level)
             }
             Some(CompactionPriority::ColumnarMajor { score: _score }) => self
                 .trigger_columnar_major_compaction(
@@ -1311,6 +1312,9 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
+    // Trigger columnar base compaction
+    // Compact all L10 & L11 files to L11, if file size in L0 is over threshold,
+    // move down to L1 directly.
     pub(crate) fn trigger_columnar_base_compaction(
         &self,
         shard: &Shard,
@@ -1333,7 +1337,7 @@ impl Engine {
 
         let mut smallest = col_base_tables[0].smallest();
         let mut biggest = col_base_tables[0].biggest();
-        let mut col_base_tbl_ids = vec![];
+        let mut col_base_tbl_ids = Vec::with_capacity(col_base_tables.len());
         for col in col_base_tables {
             if smallest > col.smallest() {
                 smallest = col.smallest();
@@ -1384,11 +1388,12 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
+    // Trigger columnar compaction
+    // Compact all L11 files to L12 if the file size in L11 is over threshold.
     fn trigger_columnar_compaction(
         &self,
         shard: &Shard,
         level: usize,
-        id_ver: IdVer,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -1399,169 +1404,67 @@ impl Engine {
                     acc.entry(*k).or_insert_with(Vec::new).push(v.clone());
                     acc
                 });
-        let mut upper_level = columnar_files
-            .get(&(level - 1))
+        let upper_level = columnar_files
+            .get(&(level))
             .cloned()
             .unwrap_or_else(|| vec![]);
-        let mut lower_level = columnar_files.get(&level).cloned().unwrap_or(vec![]);
+        let mut lower_level = columnar_files.get(&(level + 1)).cloned().unwrap_or(vec![]);
         if upper_level.len() == 0 {
             store_bool(&shard.compacting, false);
             return None;
         }
 
-        // Make sure the tables are sorted.
-        upper_level.sort_by_key(|f| f.smallest_key.clone());
+        // Make sure the lower level tables are sorted.
         lower_level.sort_by_key(|f| f.smallest_key.clone());
 
-        let upper_level_candidates =
-            if upper_level.first().unwrap().smallest() < shard.inner_start() {
-                vec![upper_level.first().unwrap().clone()]
-            } else if upper_level.last().unwrap().biggest() >= shard.inner_end() {
-                vec![upper_level.last().unwrap().clone()]
-            } else {
-                upper_level.clone()
-            };
+        let mut total_size = 0;
 
-        let sum_tbl_size = |tbls: &[ColumnarFile]| tbls.iter().map(|f| f.size()).sum();
+        let mut smallest = upper_level[0].smallest();
+        let mut biggest = upper_level[0].biggest();
+        let mut upper_level_tbl_ids = Vec::with_capacity(upper_level.len());
+        for col in upper_level.iter() {
+            if smallest > col.smallest() {
+                smallest = col.smallest();
+            }
+            if biggest < col.biggest() {
+                biggest = col.biggest();
+            }
+            upper_level_tbl_ids.push(col.id());
+            total_size += col.size();
+        }
 
-        let calc_ratio = |upper_size: u64, lower_size: u64| {
-            if lower_size == 0 {
-                return upper_size as f64;
+        let mut lower_level_tbl_ids = Vec::with_capacity(lower_level.len());
+        for tbl in lower_level.iter() {
+            if tbl.biggest() < smallest || tbl.smallest() > biggest {
+                info!(
+                    "{} skip columnar table {} for compaction, level {}, tbl smallest {:?}, tbl biggest {:?}, base smallest {:?}, base biggest {:?}",
+                    tag,
+                    tbl.id(),
+                    level,
+                    tbl.smallest(),
+                    tbl.biggest(),
+                    smallest,
+                    biggest,
+                );
+                continue;
             }
-            upper_size as f64 / lower_size as f64
-        };
-        // First pick one table has max topSize/bottomSize ratio.
-        let mut candidate_ratio = 0f64;
-        let mut upper_left_idx = 0;
-        let mut upper_right_idx = 0;
-        let mut upper_size = 0;
-        let mut lower_left_idx = 0;
-        let mut lower_right_idx = 0;
-        let mut lower_size = 0;
-        for (i, tbl) in upper_level_candidates.iter().enumerate() {
-            let (left, right) = get_tables_in_range(&lower_level, tbl.smallest(), tbl.biggest());
-            let new_lower_size: u64 = sum_tbl_size(&lower_level[left..right]);
-            let ratio = calc_ratio(tbl.size(), new_lower_size);
-            if candidate_ratio < ratio {
-                candidate_ratio = ratio;
-                upper_left_idx = i;
-                upper_right_idx = i + 1;
-                upper_size = tbl.size();
-                lower_left_idx = left;
-                lower_right_idx = right;
-                lower_size = new_lower_size;
-            }
+            lower_level_tbl_ids.push(tbl.id());
+            total_size += tbl.size();
         }
-        if upper_left_idx == upper_right_idx {
-            store_bool(&shard.compacting, false);
-            return None;
-        }
-        // Expand to left to include more tops as long as the ratio doesn't decrease and
-        // the total size do not exceed maxCompactionExpandSize.
-        let cur_upper_left_idx = upper_left_idx;
-        for i in (0..cur_upper_left_idx).rev() {
-            let t = &upper_level_candidates[i];
-            let (left, right) = get_tables_in_range(&lower_level, t.smallest(), t.biggest());
-            if right < lower_left_idx {
-                // A bottom table is skipped, we can compact in another run.
-                break;
-            }
-            let new_upper_size = t.size() + upper_size;
-            let new_lower_size = sum_tbl_size(&lower_level[left..lower_left_idx]) + lower_size;
-            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > candidate_ratio {
-                upper_left_idx -= 1;
-                lower_left_idx = left;
-                upper_size = new_upper_size;
-                lower_size = new_lower_size;
-            } else {
-                break;
-            }
-        }
-        // Expand to right to include more tops as long as the ratio doesn't decrease
-        // and the total size do not exceeds maxCompactionExpandSize.
-        let cur_upper_right_idx = upper_right_idx;
-        for i in cur_upper_right_idx..upper_level_candidates.len() {
-            let t = &upper_level_candidates[i];
-            let (left, right) = get_tables_in_range(&lower_level, t.smallest(), t.biggest());
-            if left > lower_right_idx {
-                // A bottom table is skipped, we can compact in another run.
-                break;
-            }
-            let new_upper_size = t.size() + upper_size;
-            let new_lower_size = sum_tbl_size(&lower_level[lower_right_idx..right]) + lower_size;
-            let new_ratio = calc_ratio(new_upper_size, new_lower_size);
-            if new_ratio > candidate_ratio
-                && (new_upper_size + new_lower_size) < MAX_COMPACTION_EXPAND_SIZE
-            {
-                upper_right_idx += 1;
-                lower_right_idx = right;
-                upper_size = new_upper_size;
-                lower_size = new_lower_size;
-            } else {
-                break;
-            }
-        }
-        let upper_level_table_ids: Vec<_> = upper_level_candidates[upper_left_idx..upper_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
-        let lower_level_table_ids: Vec<_> = lower_level[lower_left_idx..lower_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
-        if lower_level_table_ids.is_empty() {
-            info!("move down columnar L{} for {}", level, tag);
-            // Move down directly, no need to compaction.
-            let mut comp = pb::Compaction::new();
-            comp.set_level(level as u32);
-            comp.set_top_deletes(upper_level_table_ids);
-            let tbl_creates = upper_level_candidates[upper_left_idx..upper_right_idx]
-                .iter()
-                .map(|top_tbl| {
-                    let mut tbl_create = pb::TableCreate::new();
-                    tbl_create.set_id(top_tbl.id());
-                    tbl_create.set_level(level as u32 + 1);
-                    tbl_create.set_smallest(top_tbl.smallest().to_vec());
-                    tbl_create.set_biggest(top_tbl.biggest().to_vec());
-                    tbl_create
-                })
-                .collect::<Vec<_>>();
-            comp.set_table_creates(tbl_creates.into());
-            let mut cs = new_change_set(id_ver.id, id_ver.ver);
-            cs.set_compaction(comp);
-            return Some(Ok(cs));
-        }
-        let mut has_overlap = false;
-        let mut kr = KeyRange::default();
-        // The range for overlapping check should include both upper level and lower
-        // level.
-        kr.update(&upper_level_candidates[upper_left_idx..upper_right_idx]);
-        kr.update(&lower_level[lower_left_idx..lower_right_idx]);
-        for lvl_idx in (level + 1)..columnar_files.len() {
-            let empty_tbls = vec![];
-            let tbls = columnar_files.get(&lvl_idx).unwrap_or_else(|| &empty_tbls);
-            let (left, right) = get_tables_in_range(tbls, kr.left_key(), kr.right_key());
-            if left < right {
-                has_overlap = true;
-            }
-        }
+
         let mut req = self.new_compact_request_with_shard(shard, -1, level);
-        req.overlap = has_overlap;
         let columnar_config = self.opts.columnar_table_build_options;
-        let estimated_num_files =
-            (upper_size + lower_size) as usize / columnar_config.max_columnar_table_size;
+        let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(
             &mut req,
-            upper_level_table_ids.len() + lower_level_table_ids.len(),
+            upper_level_tbl_ids.len() + lower_level_tbl_ids.len(),
             estimated_num_files,
         );
         let col_compaction = ColumnarCompaction {
             level,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
-            keep_latest_obsolete_tombstone: has_overlap,
-            upper_level: upper_level_table_ids,
-            lower_level: lower_level_table_ids,
+            upper_level: upper_level_tbl_ids,
+            lower_level: lower_level_tbl_ids,
             columnar_config,
         };
         req.compaction_tp = CompactionType::Columnar(col_compaction);
@@ -1570,7 +1473,7 @@ impl Engine {
             level,
             tag,
             req.file_ids.len(),
-            upper_size + lower_size,
+            total_size,
         );
         Some(self.comp_client.compact(req))
     }
@@ -3204,6 +3107,30 @@ fn columnar_base_compaction(
     comp.set_top_deletes(columnar_tops.clone());
     let top_columnar_tables = files_to_columnar_tables(top_columnar_files);
 
+    // Move down for large columnar tables.
+    let need_move_down_files = top_columnar_tables
+        .iter()
+        .filter_map(|tbl| {
+            if tbl.size() > COLUMNAR_COMPACTION_MOVE_DOWN_FILE_SIZE {
+                Some((tbl.id(), tbl.smallest(), tbl.biggest()))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let move_down_table_creates = need_move_down_files
+        .iter()
+        .map(|(id, smallest, biggest)| {
+            let mut table_create = TableCreate::default();
+            table_create.set_id(*id);
+            table_create.set_cf(0);
+            table_create.set_level(COLUMNAR_BASE_LEVEL + 1);
+            table_create.set_smallest(smallest.to_vec());
+            table_create.set_biggest(biggest.to_vec());
+            table_create
+        })
+        .collect::<Vec<_>>();
+
     let bottom_columnar_files = load_table_files(
         &columnar_base_compaction.columnar_tables,
         fs.clone(),
@@ -3214,10 +3141,24 @@ fn columnar_base_compaction(
     comp.set_bottom_deletes(columnar_base_compaction.columnar_tables.clone());
     let bottom_columnar_tables = files_to_columnar_tables(bottom_columnar_files);
 
-    let all_columnar_tables = [top_columnar_tables, bottom_columnar_tables].concat();
+    let move_down_file_id_set = need_move_down_files
+        .iter()
+        .map(|(id, ..)| *id)
+        .collect::<HashSet<_>>();
+    let all_columnar_tables_except_move_down = [top_columnar_tables, bottom_columnar_tables]
+        .concat()
+        .iter()
+        .filter_map(|tbl| {
+            if !move_down_file_id_set.contains(&tbl.id()) {
+                Some(tbl.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
     let columnar_creates = compact_for_columnar(
         ctx,
-        &all_columnar_tables,
+        &all_columnar_tables_except_move_down,
         columnar_base_compaction.safe_ts,
         opts,
         COLUMNAR_BASE_LEVEL + 1,
@@ -3225,7 +3166,7 @@ fn columnar_base_compaction(
         true,
         allocate_id,
     )?;
-    comp.set_table_creates(columnar_creates.into());
+    comp.set_table_creates([columnar_creates, move_down_table_creates].concat().into());
 
     Ok(comp)
 }
@@ -3271,7 +3212,7 @@ fn columnar_compaction(
         opts,
         level as u32 + 1,
         &columnar_compaction.columnar_config,
-        columnar_compaction.keep_latest_obsolete_tombstone,
+        false,
         allocate_id,
     )?;
     comp.set_table_creates(columnar_creates.into());

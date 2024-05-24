@@ -13,6 +13,8 @@ pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.2;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 
+pub(crate) const DEFAULT_COMPACTION_COLUMNAR_BASE_FILE_COUNT: u64 = 20;
+
 /// The maximum size of a memtable is limited to 128MB. Otherwise it's possible
 /// to use up arena blocks and lead to panic.
 /// See `kvengine::table::memtable::arena::block_cap`.
