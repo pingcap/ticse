@@ -130,6 +130,21 @@ impl LockResolver {
         // resolving normal locks.
         let txn_file_locks_cnt = self.resolve_shard_txn_file_locks(shard_id).await?;
         let normal_locks_cnt = self.resolve_shard_normal_locks(shard_id).await?;
+
+        // Confirm all locks have been resolved.
+        let shard = self.en.get_shard(shard_id).unwrap();
+        let snap = shard.new_snap_access();
+        let mut reader = CloudReader::new(snap, false);
+        let start = Key::from_raw(&shard.outer_start);
+        let end = Key::from_raw(&shard.outer_end);
+        let (kv_pairs, _) = reader.scan_locks(Some(&start), Some(&end), |_| true, 10)?;
+        assert!(
+            kv_pairs.is_empty(),
+            "{} has more locks to resolve: {:?}",
+            self.tag,
+            kv_pairs
+        );
+
         Ok((normal_locks_cnt, txn_file_locks_cnt))
     }
 
@@ -193,11 +208,6 @@ impl LockResolver {
         if !mvcc_txn.is_empty() {
             self.apply(&shard, Some(mvcc_txn), None)?;
         }
-
-        // Confirm all locks have been resolved.
-        let start = Key::from_raw(&shard.outer_start);
-        let (kv_pairs, _) = reader.scan_locks(Some(&start), Some(&end), |_| true, 1)?;
-        assert_eq!(kv_pairs.len(), 0, "{} has more locks to resolve", self.tag);
 
         Ok(locks_cnt)
     }

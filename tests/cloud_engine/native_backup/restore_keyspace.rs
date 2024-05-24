@@ -888,38 +888,38 @@ fn test_restore_keyspace_with_resolve_locks(async_commit: bool) {
     );
 
     // Import data by txn file
-    for i in [125, 150, 220] {
-        // Split region to make secondary keys.
-        client.split(&i_to_key(i));
-    }
-    let options = if async_commit {
-        MutateOptions {
-            // Txn file does not support async commit.
-            commit_action: CommitAction::AsyncCommit(Duration::MAX),
-            write_method: TxnWriteMethod::Normal,
+    // Note that txn file does not support async commit.
+    {
+        for i in [125, 150, 220] {
+            // Split region to make secondary keys.
+            client.split(&i_to_key(i));
         }
-    } else {
-        MutateOptions {
-            commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-            write_method: TxnWriteMethod::FileBased,
+        let options = if async_commit {
+            MutateOptions {
+                commit_action: CommitAction::AsyncCommit(Duration::MAX),
+                write_method: TxnWriteMethod::Normal,
+            }
+        } else {
+            MutateOptions {
+                commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+                write_method: TxnWriteMethod::FileBased,
+            }
+        };
+        client.try_del_kv(100..200, &i_to_key, options).unwrap();
+        if !async_commit {
+            // Test rollback of txn file locks.
+            client
+                .try_put_kv(
+                    200..300,
+                    &i_to_key,
+                    i_to_val(IMPORT_DATA_LEN),
+                    MutateOptions {
+                        commit_action: CommitAction::NoCommit,
+                        write_method: TxnWriteMethod::FileBased,
+                    },
+                )
+                .unwrap();
         }
-    };
-    client
-        .try_del_kv(100..200, &i_to_key, options.clone())
-        .unwrap();
-    if !async_commit {
-        // Test rollback of txn file locks.
-        client
-            .try_put_kv(
-                200..300,
-                &i_to_key,
-                i_to_val(IMPORT_DATA_LEN),
-                MutateOptions {
-                    commit_action: CommitAction::NoCommit,
-                    write_method: TxnWriteMethod::FileBased,
-                },
-            )
-            .unwrap();
     }
 
     let origin_ref_store = client.dump_ref_store();
