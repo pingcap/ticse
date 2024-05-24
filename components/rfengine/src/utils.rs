@@ -84,7 +84,7 @@ pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64
     ))
 }
 
-pub fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
+pub(crate) fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
     format!("{:016x}/r{:016x}.rlog", store_id, epoch)
 }
 
@@ -102,7 +102,7 @@ pub fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
     )
 }
 
-pub(crate) fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
+pub fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
     format!(
         "store_backup/{:016x}/snapshots/r{:08x}.rlog",
         store_id, epoch

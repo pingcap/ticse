@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, fmt::Formatter, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};
@@ -24,7 +24,6 @@ use slog_global::error;
 use tikv_util::{box_err, codec::bytes::decode_bytes, info, time::Instant};
 
 use crate::{
-    archive::StoreWalRlog,
     backup::IncrementalBackupFile,
     error::{Error, Result},
 };
@@ -642,62 +641,76 @@ pub fn collect_snapshot_meta_rlog_files(
     Ok((snap_epoch, Some((meta_data, rlog_data))))
 }
 
-pub fn collect_cluster_backup_wal_rlog_files(
-    s3fs: Arc<S3Fs>,
-    backup_name: String,
-    cluster_backup: &ClusterBackupMeta,
-) -> Result<HashMap<u64, StoreWalRlog>> {
-    if !cluster_backup.is_lightweight {
-        return Err(Error::BackupError(
-            "only support lightweight backups".to_string(),
-        ));
-    }
-    let start_time = Instant::now_coarse();
+#[derive(Default, Clone)]
+pub struct StoreWalRlog {
+    pub store_id: u64,
+    pub snap_epoch: u32,
+    pub snap_meta: Bytes,
+    pub snap_rlog: Bytes,
+    pub wals: Vec<(u32, Vec<Bytes>)>,
+}
 
-    let mut cluster_wal_rlog_files: HashMap<u64, StoreWalRlog> = HashMap::new();
-    for store in cluster_backup.get_stores() {
-        let store_id = store.get_store_id();
-
-        // collect snap files.
-        let (snap_epoch, snap_meta, snap_rlog) = collect_snapshot_meta_rlog_files(
-            s3fs.clone(),
-            &s3fs.get_prefix(),
-            cluster_backup,
-            store_id,
+impl fmt::Display for StoreWalRlog {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "store {} wal rlog files, snap epoch {}, meta {}, rlog {}, wals {}",
+            self.store_id,
+            self.snap_epoch,
+            self.snap_meta.len(),
+            self.snap_rlog.len(),
+            self.wals.len()
         )
-        .map(|(snap_epoch, snapshot)| {
-            let (snap_meta, snap_rlog) = snapshot.unwrap_or_default();
-            (snap_epoch, snap_meta, snap_rlog)
-        })?;
+    }
+}
 
-        // collect wal chunks files
-        let store_meta = cluster_backup
-            .get_stores()
-            .iter()
-            .find(|x| x.store_id == store_id)
-            .expect("store not found");
-        let backup_epoch = store_meta.get_epoch();
-        let wals = collect_wal_chunks(s3fs.clone(), store_id, snap_epoch, backup_epoch)?;
-
-        info!(
-            "backup {} store id {} snap epoch {} wal epochs {}",
-            backup_name,
+impl StoreWalRlog {
+    pub fn new(
+        store_id: u64,
+        snap_epoch: u32,
+        snap_meta: Bytes,
+        snap_rlog: Bytes,
+        wals: Vec<(u32, Vec<Bytes>)>,
+    ) -> Self {
+        Self {
             store_id,
             snap_epoch,
-            wals.len()
-        );
-        let store_wal_rlog_files =
-            StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
-        cluster_wal_rlog_files.insert(store_id, store_wal_rlog_files);
+            snap_meta,
+            snap_rlog,
+            wals,
+        }
     }
+}
 
-    info!(
-        "backup {} stores {} collect wal rlog files takes {:?}",
-        backup_name,
-        cluster_wal_rlog_files.len(),
-        start_time.saturating_elapsed()
-    );
-    Ok(cluster_wal_rlog_files)
+pub fn collect_store_wal_rlog_files(
+    s3fs: Arc<S3Fs>,
+    cluster_backup: &ClusterBackupMeta,
+    store_id: u64,
+) -> Result<StoreWalRlog> {
+    // collect snap files.
+    let (snap_epoch, snap_meta, snap_rlog) = collect_snapshot_meta_rlog_files(
+        s3fs.clone(),
+        &s3fs.get_prefix(),
+        cluster_backup,
+        store_id,
+    )
+    .map(|(snap_epoch, snapshot)| {
+        let (snap_meta, snap_rlog) = snapshot.unwrap_or_default();
+        (snap_epoch, snap_meta, snap_rlog)
+    })?;
+
+    // collect wal chunks files
+    let store_meta = cluster_backup
+        .get_stores()
+        .iter()
+        .find(|x| x.store_id == store_id)
+        .expect("store not found");
+    let backup_epoch = store_meta.get_epoch();
+    let wals = collect_wal_chunks(s3fs, store_id, snap_epoch, backup_epoch)?;
+
+    let store_wal_rlog_files = StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
+    info!("collect {}", store_wal_rlog_files);
+    Ok(store_wal_rlog_files)
 }
 
 /// Return full path of incremental backups in S3.

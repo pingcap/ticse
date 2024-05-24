@@ -809,14 +809,18 @@ pub fn lightweight_restore(
 
     let (snapshot_epoch, snapshot_meta, snapshot_rlog) =
         if let Some((snapshot_epoch, meta_data, rlog_data)) = snapshot {
-            (Some(snapshot_epoch), Some(meta_data), Some(rlog_data))
+            if snapshot_epoch > 0 {
+                (Some(snapshot_epoch), Some(meta_data), Some(rlog_data))
+            } else {
+                (None, None, None)
+            }
         } else {
             (None, None, None)
         };
 
     info!("try to find snapshot before backup epoch {}", epoch_id);
     let (snap_key, snap_epoch) = if let Some(snap_epoch) = snapshot_epoch {
-        let snap_key = store_raft_log_file_key(store_id, snap_epoch);
+        let snap_key = snapshot_rlog_key(store_id, snap_epoch);
         (Some(snap_key), Some(snap_epoch))
     } else {
         let snap_key = find_latest_snapshot(object_storage.clone(), prefix, store_meta)?;
@@ -894,7 +898,7 @@ pub fn lightweight_restore(
                 } else {
                     let store_id = snap_store_meta.store_id;
                     let raft_file_key = snap_key.unwrap_or_else(|| {
-                        store_raft_log_file_key(store_id, snap_store_meta.get_manifest().epoch_id)
+                        snapshot_rlog_key(store_id, snap_store_meta.get_manifest().epoch_id)
                     });
                     let raft_file = object_storage
                         .get_objects(vec![(raft_file_key, GetObjectOptions::default())])

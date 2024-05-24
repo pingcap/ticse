@@ -44,11 +44,11 @@ use tokio::runtime::Runtime;
 use crate::{
     archive::{
         get_cluster_backup_file_and_meta, get_incremental_backup_with_name, get_not_found_files,
-        ArchiveReader, StoreWalRlog,
+        ArchiveReader,
     },
     common::{
         load_peer_raft_state, load_rf_engine_meta, now, replay_wal_logs, retain_sst_files,
-        send_request_to_store, RawRegion, RegionMetaGetter, StorePeer,
+        send_request_to_store, RawRegion, RegionMetaGetter, StorePeer, StoreWalRlog,
     },
     error::{
         Error,
@@ -70,7 +70,7 @@ const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const WAL_CHUNK_INTEGRITY_CHECK_COUNT: usize = 3;
 
-const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
+pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoredKeyspace {
@@ -277,7 +277,6 @@ pub fn restore_keyspace(
         truncate_ts,
         false,
         archive_reader,
-        None,
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -650,7 +649,6 @@ impl BackupCluster {
         truncate_ts: u64,
         archiving: bool,
         archive_reader: Option<ArchiveReader>,
-        cluster_wal_rlog_files: Option<HashMap<u64, StoreWalRlog>>,
     ) -> Result<BackupCluster> {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
@@ -741,14 +739,6 @@ impl BackupCluster {
             };
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_meta.stores.len());
         let mut msg_count = 0;
-        let mut cluster_wal_rlog_files = cluster_wal_rlog_files.unwrap_or_default();
-
-        // TODO: Enable the following code after the implementation reads wal rlog files
-        // from the archive package.
-        //
-        // if let Some(archive_reader) =
-        // &cluster.archive_reader {     cluster_wal_rlog_files =
-        // archive_reader.read_cluster_wal_rlog_files()?; }
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
@@ -759,11 +749,20 @@ impl BackupCluster {
             let pd_client = cluster.pd_client.clone();
             let s3fs = cluster.dfs.clone();
             let keyspace_tag = cluster.tag().to_string();
-            let wal_rlog_files = if cluster_backup_meta.is_lightweight {
-                cluster_wal_rlog_files.remove(&store_id)
-            } else {
-                None
-            };
+            let wal_rlog_files = None;
+            // TODO: Enable the following code after the implementation reads wal rlog files
+            // from the archive package.
+            // let wal_rlog_files = if cluster_backup_meta.is_lightweight {
+            //     if let Some(archive_reader) = &cluster.archive_reader {
+            //         let store_wal_rlog_files =
+            //             archive_reader.read_store_wal_rlog_files(store_id)?;
+            //         Some(store_wal_rlog_files)
+            //     } else {
+            //         None
+            //     }
+            // } else {
+            //     None
+            // };
             std::thread::spawn(move || {
                 let res = if let Some(wal_rlog_files) = wal_rlog_files {
                     BackupCluster::setup_lightweight_raft_engine_with_files(
