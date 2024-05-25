@@ -1719,7 +1719,7 @@ fn flush_to_local_file(
         if order == Ordering::Equal {
             return a.row_id.cmp(&b.row_id);
         }
-        return order;
+        order
     });
 
     let file = fs::OpenOptions::new()
