@@ -512,7 +512,7 @@ fn test_restore_keyspace_impl(
         .unwrap();
         step!("restore (pitr on restored data) done");
 
-        let (verify_res, _) = client
+        let verify_res = client
             .verify_data_with_given_ref_store(
                 &ref_store_pitr,
                 Some((&keyspace_start, &keyspace_end)),
@@ -521,7 +521,7 @@ fn test_restore_keyspace_impl(
             .unwrap();
         step!(
             "verify (pitr on restored data) done, kv count: {}",
-            verify_res
+            verify_res.0
         );
     }
 
@@ -852,8 +852,8 @@ fn test_restore_keyspace_with_resolve_locks(async_commit: bool) {
     client.split(&get_keyspace_prefix(KEYSPACE_ID));
     client.split(&get_keyspace_prefix(KEYSPACE_ID + 1));
 
-    let i_to_key = gen_keyspace_key(KEYSPACE_ID);
     // Import data
+    let i_to_key = gen_keyspace_key(KEYSPACE_ID);
     client.put_kv(0..200, &i_to_key, i_to_val(BASIC_DATA_LEN));
     // Delete data without committing secondary keys, to simulate the case that if
     // we don't resolve locks during restoration, the secondary keys will be rolled
@@ -888,31 +888,40 @@ fn test_restore_keyspace_with_resolve_locks(async_commit: bool) {
     );
 
     // Import data by txn file
-    for i in [125, 150, 220] {
-        // Split region to make secondary keys.
-        client.split(&i_to_key(i));
-    }
-    client
-        .try_del_kv(
-            100..200,
-            &i_to_key,
+    // Note that txn file does not support async commit.
+    {
+        for i in [125, 150, 220] {
+            // Split region to make secondary batches of txn chunks.
+            client.split(&i_to_key(i));
+        }
+        let options = if async_commit {
+            MutateOptions {
+                commit_action: CommitAction::AsyncCommit(Duration::MAX),
+                write_method: TxnWriteMethod::Normal,
+            }
+        } else {
             MutateOptions {
                 commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
                 write_method: TxnWriteMethod::FileBased,
-            },
-        )
-        .unwrap();
-    client
-        .try_put_kv(
-            200..300,
-            &i_to_key,
-            i_to_val(IMPORT_DATA_LEN),
-            MutateOptions {
-                commit_action: CommitAction::NoCommit,
-                write_method: TxnWriteMethod::FileBased,
-            },
-        )
-        .unwrap();
+            }
+        };
+        client.try_del_kv(100..200, &i_to_key, options).unwrap();
+
+        // Test rollback of txn file locks.
+        if !async_commit {
+            client
+                .try_put_kv(
+                    200..300,
+                    &i_to_key,
+                    i_to_val(IMPORT_DATA_LEN),
+                    MutateOptions {
+                        commit_action: CommitAction::NoCommit,
+                        write_method: TxnWriteMethod::FileBased,
+                    },
+                )
+                .unwrap();
+        }
+    }
 
     let origin_ref_store = client.dump_ref_store();
 
