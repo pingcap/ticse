@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::{max, min},
+    cmp::{max, min, Ordering},
     collections::HashMap,
     fs,
     io::Write,
@@ -226,6 +226,8 @@ pub struct TaskContext {
     pub inner_key_off: Option<usize>,
     pub key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
+    // TODO(zeminzhou): remove new_client field when the old client is deprecated.
+    pub new_client: bool,
 }
 
 #[derive(Clone)]
@@ -675,6 +677,13 @@ impl LoadTaskWorker {
             offset += 4;
             let val = chunk_data.slice(offset..offset + val_len as usize);
             offset += val_len as usize;
+            let mut row_id = Bytes::default();
+            if self.task_ctx.new_client {
+                let row_id_len = (&chunk_data[offset..]).get_u16_le();
+                offset += 2;
+                row_id = chunk_data.slice(offset..offset + row_id_len as usize);
+                offset += row_id_len as usize;
+            }
 
             let key_prefix = key.slice(..inner_key_off);
             if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
@@ -689,7 +698,7 @@ impl LoadTaskWorker {
             }
 
             let inner_key = key.slice(inner_key_off..);
-            self.kv_pairs.push(KvPair::new(inner_key, val));
+            self.kv_pairs.push(KvPair::new(inner_key, val, row_id));
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
 
@@ -1705,7 +1714,13 @@ fn flush_to_local_file(
     path: PathBuf,
     in_mem_size: usize,
 ) -> Result<KvPairsReader> {
-    kv_pairs.sort_by(|a, b| a.key.cmp(&b.key));
+    kv_pairs.sort_by(|a, b| {
+        let order = a.key.cmp(&b.key);
+        if order == Ordering::Equal {
+            return a.row_id.cmp(&b.row_id);
+        }
+        return order;
+    });
 
     let file = fs::OpenOptions::new()
         .create(true)
@@ -1733,6 +1748,8 @@ fn flush_to_local_file(
         buf.extend_from_slice(pair.key.chunk());
         buf.put_u32_le(pair.val.len() as u32);
         buf.extend_from_slice(pair.val.chunk());
+        buf.put_u16_le(pair.row_id.len() as u16);
+        buf.extend_from_slice(pair.row_id.chunk());
         if buf.len() >= 128 * 1024 {
             writer.write_all(&buf)?;
             buf.clear();

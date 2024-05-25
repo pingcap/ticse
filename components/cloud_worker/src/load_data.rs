@@ -213,6 +213,7 @@ pub(crate) async fn handle_load_data(
                     inner_key_off: None,
                     key_prefix: vec![],
                     encryption_key: None,
+                    new_client: false,
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
@@ -383,6 +384,7 @@ impl LoadDataManager {
             inner_key_off: None,
             key_prefix: vec![],
             encryption_key: None,
+            new_client: check_point_ctx.new_client,
         };
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),
