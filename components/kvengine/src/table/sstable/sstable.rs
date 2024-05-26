@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    fmt,
     iter::Iterator as StdIterator,
     ops::Deref,
     path::{Path, PathBuf},
@@ -32,6 +33,12 @@ const SMALL_VALUE_SIZE: u64 = 96;
 #[derive(Clone)]
 pub struct SsTable {
     core: Arc<SsTableCore>,
+}
+
+impl fmt::Debug for SsTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.id())
+    }
 }
 
 impl Deref for SsTable {

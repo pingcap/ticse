@@ -1,5 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::fmt;
+
 use crate::{
     table::{
         search,
@@ -18,6 +20,18 @@ pub(crate) struct ConcatIterator {
     level: LevelHandler,
     reversed: bool,
     fill_cache: bool,
+}
+
+impl fmt::Debug for ConcatIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcatIterator")
+            .field("idx", &self.idx)
+            .field("iter", &self.iter)
+            .field("level", &self.level)
+            .field("reversed", &self.reversed)
+            .field("fill_cache", &self.fill_cache)
+            .finish()
+    }
 }
 
 #[allow(dead_code)]

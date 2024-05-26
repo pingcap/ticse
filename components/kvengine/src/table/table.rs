@@ -22,7 +22,7 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
-pub trait Iterator: Send {
+pub trait Iterator: Send + Debug {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
     fn next(&mut self);
@@ -364,6 +364,7 @@ impl Value {
     }
 }
 
+#[derive(Debug)]
 pub struct EmptyIterator;
 
 impl Iterator for EmptyIterator {
@@ -445,7 +446,7 @@ where
     i
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct LocalAddr {
     pub start: usize,
     pub end: usize,

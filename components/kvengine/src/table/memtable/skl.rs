@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering::*,
+    fmt,
     iter::Iterator as StdIterator,
     ops::Deref,
     sync::{
@@ -751,6 +752,19 @@ pub struct SkIterator {
     val_list: Vec<ArenaAddr>,
     val_list_idx: usize,
     reversed: bool,
+}
+
+impl fmt::Debug for SkIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SkIterator")
+            .field("n", &self.n)
+            .field("uk", &self.uk)
+            .field("v", &self.v)
+            .field("val_list", &self.val_list)
+            .field("val_list_idx", &self.val_list_idx)
+            .field("reversed", &self.reversed)
+            .finish()
+    }
 }
 
 unsafe impl Send for SkIterator {}

@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt::Display,
+    fmt::{Debug, Display},
     mem, ptr, slice,
     sync::{
         atomic::{AtomicPtr, AtomicU32, Ordering},
@@ -42,12 +42,18 @@ const FLAG_VALUE_NODE: u8 = 1;
 
 /// ArenaAddr is a u64 value encoded as:
 /// | block_idx (8B, 63 - 56) | block_off (24B, 55 - 32) | size (32B, 31 - 0) |
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArenaAddr(pub u64);
 
 impl Display for ArenaAddr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(format!("{}_{}_{}", self.block_idx(), self.block_off(), self.size()).as_str())
+    }
+}
+
+impl Debug for ArenaAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self)
     }
 }
 

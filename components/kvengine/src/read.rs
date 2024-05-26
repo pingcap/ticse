@@ -1034,6 +1034,13 @@ impl SnapAccessCore {
                 .is_valid()
             {
                 let write_iter_val = write_iter.value();
+                assert!(
+                    !write_iter_val.user_meta().is_empty(),
+                    "write_iter_val: {:?}, write_iter: {:?}, txn_file: {:?}",
+                    write_iter_val,
+                    write_iter,
+                    txn_file
+                );
                 let um = UserMeta::from_slice(write_iter_val.user_meta());
                 if um.commit_ts > txn_file.start_ts() {
                     // Return outer key.

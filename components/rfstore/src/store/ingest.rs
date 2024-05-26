@@ -1,6 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use collections::HashMap;
 use engine_traits::{IterOptions, Iterator as TraitIterator, RefIterable, CF_DEFAULT, CF_WRITE};
@@ -125,6 +125,16 @@ struct EntriesIterator {
     entries: Vec<Entry>,
     idx: usize,
     inner_key_offset: usize,
+}
+
+impl fmt::Debug for EntriesIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntriesIterator")
+            .field("entries_len", &self.entries.len())
+            .field("idx", &self.idx)
+            .field("inner_key_offset", &self.inner_key_offset)
+            .finish()
+    }
 }
 
 impl EntriesIterator {
