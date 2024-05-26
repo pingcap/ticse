@@ -1205,7 +1205,7 @@ impl ShardCf {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct LevelHandler {
     pub(crate) tables: Arc<Vec<SsTable>>,
     pub(crate) level: usize,

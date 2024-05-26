@@ -586,6 +586,16 @@ pub struct SkipOpTxnFileIterator {
     skip_check_not_exist: bool,
 }
 
+impl fmt::Debug for SkipOpTxnFileIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SkipOpTxnFileIterator")
+            .field("inner", &self.inner)
+            .field("skip_lock", &self.skip_lock)
+            .field("skip_check_not_exist", &self.skip_check_not_exist)
+            .finish()
+    }
+}
+
 impl SkipOpTxnFileIterator {
     pub fn new(
         txn_file_iter: TxnFileIterator,
