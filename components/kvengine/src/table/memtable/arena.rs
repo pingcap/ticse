@@ -230,7 +230,7 @@ impl ArenaSegment {
     fn grow(&self, min_size: u32) {
         let timer = Instant::now();
         let block_idx = self.block_idx.load(Ordering::Acquire) as usize;
-        if block_idx >= BLOCK_IDX_MAX {
+        if block_idx > BLOCK_IDX_MAX {
             self.panic_with_debug_info("grow failed: block idx exhausted");
         }
 
@@ -313,7 +313,7 @@ impl Drop for ArenaSegment {
 /// switch memtable during applying a write batch. Besides, change timing of
 /// switching memtable is not backward compatible.
 fn block_cap(idx: usize) -> u32 {
-    if idx >= BLOCK_IDX_MAX {
+    if idx >= BLOCK_IDX_MAX - 1 {
         16 * 1024 * 1024 // block_off is encoded as 24 bytes, so the max value is 16M.
     } else if idx >= MAX_NUM_BLOCKS * 3 / 4 {
         2 * 1024 * 1024
