@@ -227,7 +227,7 @@ pub struct TaskContext {
     pub key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     // TODO(zeminzhou): remove new_client field when the old client is deprecated.
-    pub new_client: bool,
+    pub new_client: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -678,7 +678,7 @@ impl LoadTaskWorker {
             let val = chunk_data.slice(offset..offset + val_len as usize);
             offset += val_len as usize;
             let mut row_id = Bytes::default();
-            if self.task_ctx.new_client {
+            if self.task_ctx.new_client.is_some() && self.task_ctx.new_client.unwrap() {
                 let row_id_len = (&chunk_data[offset..]).get_u16_le();
                 offset += 2;
                 row_id = chunk_data.slice(offset..offset + row_id_len as usize);
@@ -979,7 +979,7 @@ impl LoadTaskWorker {
                 - self.reader_errs.len()
                 - self.unhandled_readers.len();
             info!(
-                "{} still needs to receive {} readers, file_idx:{},self.readers.len():{},self.reader_errs.len():{},self.unhandled_readers.len():{}",
+                "{} still needs to receive {} readers, file_idx: {}, readers count: {}, reader_errs count: {}, unhandled_readers count: {}",
                 self.task_ctx.task_id,
                 recv_count,
                 self.file_idx,
@@ -1377,7 +1377,7 @@ impl LoadTaskWorker {
                 success_ranges.covered(&region.get_region().start_key, &region.get_region().end_key)
             });
         }
-        info!("scanned and filtered regions {:?}", regions);
+        info!("{} scanned and filtered regions {:?}", self.task_ctx.task_id, regions);
 
         let mut errors = vec![];
         let mut handle_ingest_res = |res: Result<metapb::Region>| match res {
@@ -1403,13 +1403,14 @@ impl LoadTaskWorker {
                 return Err(Error::Canceled);
             }
             let pd_cli = self.ctx.pd.clone();
+            let task_id = self.task_ctx.task_id.clone();
             let tx = tx.clone();
             self.ctx.runtime.spawn(async move {
                 let region = pd_region.take_region();
                 let leader = pd_region.take_leader();
                 info!(
-                    "ingest_group_to_range: region: {:?}, leader: {:?}, cs: {:?}",
-                    region, leader, cs
+                    "{} ingest_group_to_range: region: {:?}, leader: {:?}, cs: {:?}",
+                    task_id, region, leader, cs
                 );
                 let res = ingest_files_to_leader(pd_cli, cs, &region, leader).await;
                 let _ = tx.send(res.map(|_| region));
