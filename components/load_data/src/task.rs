@@ -1377,7 +1377,10 @@ impl LoadTaskWorker {
                 success_ranges.covered(&region.get_region().start_key, &region.get_region().end_key)
             });
         }
-        info!("{} scanned and filtered regions {:?}", self.task_ctx.task_id, regions);
+        info!(
+            "{} scanned and filtered regions {:?}",
+            self.task_ctx.task_id, regions
+        );
 
         let mut errors = vec![];
         let mut handle_ingest_res = |res: Result<metapb::Region>| match res {
