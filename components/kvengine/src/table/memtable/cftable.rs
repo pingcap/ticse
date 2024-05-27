@@ -71,8 +71,8 @@ impl CfTable {
                 tbls,
                 arena,
                 ver,
-                props,
                 force_switch,
+                props,
             }),
         }
     }
