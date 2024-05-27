@@ -5,14 +5,13 @@ use std::{
     iter::Iterator as StdIterator,
     ops::Deref,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
 
 use super::{Arena, SkipList};
 use crate::{
-    is_property_need_initial_flush,
     table::{memtable::skl_ext::SkipListExt, InnerKey, TxnFile},
     EXTRA_CF, NUM_CFS, WRITE_CF,
 };
@@ -44,18 +43,17 @@ impl CfTable {
     }
 
     pub fn new_split(&self) -> Self {
-        if self.is_empty() {
-            return Self::new();
-        }
         let tbls = self.core.tbls.clone();
         let arena = self.core.arena.clone();
         let ver = AtomicU64::new(self.ver.load(Ordering::Acquire));
+        let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
         Self {
             core: Arc::new(CfTableCore {
                 tbls,
                 arena,
                 ver,
+                force_switch,
                 props,
             }),
         }
@@ -66,6 +64,7 @@ impl CfTable {
         tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_file(txn_file);
         let arena = self.core.arena.clone();
         let ver = AtomicU64::new(self.ver.load(Ordering::Acquire));
+        let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
         Self {
             core: Arc::new(CfTableCore {
@@ -73,6 +72,7 @@ impl CfTable {
                 arena,
                 ver,
                 props,
+                force_switch,
             }),
         }
     }
@@ -82,6 +82,7 @@ pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
     arena: Arc<Arena>,
     ver: AtomicU64,
+    force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
 }
 
@@ -102,6 +103,7 @@ impl CfTableCore {
             ],
             arena,
             ver: AtomicU64::new(0),
+            force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
         }
     }
@@ -135,20 +137,16 @@ impl CfTableCore {
         self.props.lock().unwrap().clone()
     }
 
-    pub fn has_property_need_initial_flush(&self) -> bool {
-        // Should also be true for properties with empty value.
-        // Otherwise, initial flush will get properties from wrong mem table.
-        // TODO: clean up empty property.
-        self.props.lock().unwrap().as_ref().map_or(false, |props| {
-            props
-                .get_keys()
-                .iter()
-                .any(|key| is_property_need_initial_flush(key))
-        })
-    }
-
     pub fn get_version(&self) -> u64 {
         self.ver.load(Ordering::Acquire)
+    }
+
+    pub fn set_force_switch(&self) {
+        self.force_switch.store(true, Ordering::Release);
+    }
+
+    pub fn is_force_switch(&self) -> bool {
+        self.force_switch.load(Ordering::Acquire)
     }
 
     pub fn has_data_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
