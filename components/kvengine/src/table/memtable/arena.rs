@@ -420,7 +420,7 @@ mod tests {
     fn test_arena_blocks_exhausted() {
         let arena = Arena::new();
         // block 0 is created on `new()` with 0 capacity.
-        for i in 1..=252 {
+        for i in 1..=224 {
             if i & 0x1 == 0 {
                 arena.values.alloc(1);
             } else {
@@ -436,6 +436,6 @@ mod tests {
         });
         assert!(result.is_err());
         let max_total_size = arena.values.total_size.load(Ordering::Acquire);
-        assert_eq!(max_total_size - total_size, MAX_VAL_SIZE * 5);
+        assert_eq!(max_total_size - total_size, MAX_VAL_SIZE * 60);
     }
 }
