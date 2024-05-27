@@ -3,4 +3,4 @@
 pub mod builder;
 pub mod columnar;
 pub mod row_decoder;
-mod tests;
+pub mod tests;

@@ -21,6 +21,7 @@ use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
+use table::columnar::builder::NO_COMPRESSION;
 use tikv_util::mpsc;
 
 use self::{
@@ -649,6 +650,11 @@ impl Engine {
         level: usize,
         exported_encryption_key: Vec<u8>,
     ) -> CompactionRequest {
+        let compression_tp = if level < COLUMNAR_BASE_LEVEL as usize {
+            self.opts.table_builder_options.compression_tps[level]
+        } else {
+            NO_COMPRESSION
+        };
         CompactionRequest {
             engine_id,
             shard_id,
@@ -670,7 +676,7 @@ impl Engine {
             safe_ts: self.get_keyspace_gc_safepoint_v2(range.keyspace_id),
             block_size: self.opts.table_builder_options.block_size,
             max_table_size: self.opts.table_builder_options.max_table_size,
-            compression_tp: self.opts.table_builder_options.compression_tps[level],
+            compression_tp,
             overlap: level == 0,
             tops: vec![],
             bottoms: vec![],
@@ -1328,11 +1334,30 @@ impl Engine {
             .map(|(_, columnar_file)| columnar_file)
             .collect::<Vec<_>>();
         if col_base_tables.is_empty() {
-            info!("{} zero columnar base tables", tag);
+            info!("{} no columnar base level tables", tag);
             store_bool(&shard.compacting, false);
             return None;
         }
         let mut req = self.new_compact_request_with_shard(shard, -1, COLUMNAR_BASE_LEVEL as usize);
+        if self.schema_loader.is_none()
+            || self
+                .schema_loader
+                .as_ref()
+                .unwrap()
+                .get_newest_schemas(shard.keyspace_id)
+                .is_err()
+        {
+            info!("{:?} schema not ready, skip columnar base compaction", tag);
+            store_bool(&shard.compacting, false);
+            return None;
+        }
+
+        req.keyspace_schemas = self
+            .schema_loader
+            .as_ref()
+            .unwrap()
+            .get_newest_schemas(shard.keyspace_id)
+            .unwrap();
         let mut total_size = 0;
 
         let mut smallest = col_base_tables[0].smallest();
@@ -1384,7 +1409,7 @@ impl Engine {
             columnar_config: ColumnarTableBuildOptions::default(), // TODO: add columnar config.
         };
         req.compaction_tp = CompactionType::ColumnarBase(col_base_compaction);
-        info!("start compact L0 for {}", tag);
+        info!("start columnar compact L0 for {}", tag);
         Some(self.comp_client.compact(req))
     }
 
@@ -1453,6 +1478,24 @@ impl Engine {
         }
 
         let mut req = self.new_compact_request_with_shard(shard, -1, level);
+        if self.schema_loader.is_none()
+            || self
+                .schema_loader
+                .as_ref()
+                .unwrap()
+                .get_newest_schemas(shard.keyspace_id)
+                .is_err()
+        {
+            info!("{:?} schema not ready, skip columnar base compaction", tag);
+            store_bool(&shard.compacting, false);
+            return None;
+        }
+        req.keyspace_schemas = self
+            .schema_loader
+            .as_ref()
+            .unwrap()
+            .get_newest_schemas(shard.keyspace_id)
+            .unwrap();
         let columnar_config = self.opts.columnar_table_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(
@@ -1483,6 +1526,7 @@ impl Engine {
         shard: &Shard,
         schema_loader: Arc<dyn SchemaLoader>,
     ) -> Option<Result<pb::ChangeSet>> {
+        info!("trigger_major_compaction for {}", shard.tag());
         if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
             return Some(Err(CompactionNotRetryable(format!(
                 "trigger_major_compaction: compaction_request_version must >= {}",
@@ -2901,6 +2945,10 @@ fn transform_for_columnar(
     while iter.valid() && iter.key() < end {
         let key = iter.key();
         let mut value = iter.value();
+        if value.is_deleted() {
+            iter.next();
+            continue;
+        }
         let row_key = columnar_builder.row_decoder.parse_row_key(key.as_ref());
         if row_key.is_none() {
             iter.next();

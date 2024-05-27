@@ -369,6 +369,12 @@ impl ColumnarReader for ColumnarFileReader {
         if self.row_idx >= self.pack.columns[0].count {
             self.next_pack();
         }
+        while self.is_deleted() {
+            self.row_idx += 1;
+            if self.row_idx >= self.pack.columns[0].count {
+                self.next_pack();
+            }
+        }
     }
 
     fn valid(&self) -> bool {

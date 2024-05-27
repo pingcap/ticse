@@ -713,8 +713,18 @@ impl Shard {
                         cf_with_highest_score = -1;
                     }
                 } else {
-                    let lvl_score = lvl_stats.data_size as f64
-                        / ((self.opt.base_size as f64) * 10f64.powf((lvl as u32 - 1) as f64));
+                    let bottom_lvl_stats = data.get_columnar_level_stats(lvl + 1);
+                    let top_lvl_stats = data.get_columnar_level_stats(lvl - 1);
+                    let lvl_score = if lvl_stats.data_size + top_lvl_stats.data_size
+                        > self.opt.base_size
+                        && bottom_lvl_stats.data_size as f64
+                            / (lvl_stats.data_size + top_lvl_stats.data_size) as f64
+                            > 10.0
+                    {
+                        2.0
+                    } else {
+                        0.0
+                    };
                     if score < lvl_score {
                         score = lvl_score;
                         level_with_highest_score = lvl as usize;

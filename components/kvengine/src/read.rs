@@ -214,6 +214,27 @@ impl SnapAccessCore {
         }
     }
 
+    #[cfg(test)]
+    pub fn new_with_external_columnar_opt(shard: &Shard, read_columnar: bool) -> Self {
+        let base_version = shard.get_base_version();
+        let meta_seq = shard.get_meta_sequence();
+        let write_sequence = shard.get_write_sequence();
+        let data = shard.get_data();
+        Self {
+            tag: shard.tag(),
+            write_sequence,
+            meta_seq,
+            _base_version: base_version,
+            managed_ts: 0,
+            data,
+            get_hint: Mutex::new(Hint::new()),
+            blob_table_prefetch_size: shard.opt.blob_prefetch_size,
+            deleting_prefixes: shard.get_del_prefixes(),
+            encryption_key: shard.encryption_key.clone(),
+            read_columnar,
+        }
+    }
+
     pub async fn from_change_set(
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,

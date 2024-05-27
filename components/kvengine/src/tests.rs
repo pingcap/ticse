@@ -7,7 +7,10 @@ use std::{
     ops::Deref,
     path::Path,
     rc::Rc,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     thread,
     time::Duration,
     vec,
@@ -18,15 +21,26 @@ use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
+use limiter::WriteRateLimiter;
 use protobuf::Message;
+use rand::Rng;
 use security::SecurityManager;
+use table::columnar::{builder::ColumnarTableBuilder, columnar::ColumnarFile};
 use tempfile::TempDir;
+use tidb_query_datatype::codec::row::v2::RowSlice;
 use tikv_util::{mpsc, time::Instant};
 
+use self::table::columnar::{
+    builder::SchemaLoader,
+    columnar::Schema,
+    row_decoder::RowDecoder,
+    tests::tests::{encode_row, TestSchemaLoader},
+};
 use crate::{
     dfs::InMemFs,
     limiter::{RegionLimiter, StoreLimiter},
     table::{
+        columnar::{columnar::COL_ID_OFFSET, tests::tests::encode_i64_to_comparable_u64},
         memtable::CfTable,
         sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
         InnerKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, BIT_DELETE, OP_PUT,
@@ -70,12 +84,19 @@ impl Drop for TestEngine {
 }
 
 fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    new_test_engine_opt(false, DEF_BLOCK_SIZE)
+    new_test_engine_opt(false, DEF_BLOCK_SIZE, None)
+}
+
+fn new_test_engine_for_columnar(
+    schema_loader: Arc<dyn SchemaLoader>,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    new_test_engine_opt(true, DEF_BLOCK_SIZE, Some(schema_loader))
 }
 
 fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
+    schema_loader: Option<Arc<dyn SchemaLoader>>,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(enable_inner_key_off, block_size);
@@ -97,7 +118,7 @@ fn new_test_engine_opt(
         store_limiter,
         None,
         MasterKey::new(&[1u8; 32]),
-        None,
+        schema_loader,
         Arc::new(SecurityManager::default()),
     )
     .unwrap();
@@ -710,7 +731,7 @@ fn test_level_overlapping_tables() {
 }
 
 fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, None);
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
@@ -796,7 +817,7 @@ fn test_get_suggest_split_key() {
 }
 
 fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096, None);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
@@ -919,7 +940,7 @@ fn test_get_evenly_split_keys() {
 }
 
 fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096, None);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
@@ -1280,6 +1301,532 @@ fn test_l0table_ignore_lock() {
 }
 
 #[test]
+fn test_columnar_flush() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+
+    let wb = load_data_for_columnar(1, shard_id, &schema, 0, 600, 100, 0.5);
+    write_data(wb, &apply_tx);
+    let shard = engine.get_shard(5).unwrap();
+    let id_ver = shard.id_ver();
+    info!(
+        "before flush mem_tbls count: {:?}",
+        shard.get_data().mem_tbls.len()
+    );
+    // Trigger flush with columnar.
+    trigger_columnar_compact_for_test(&engine, id_ver, 0);
+    // Wait flush done.
+    let ok = try_wait(
+        || {
+            shard.get_data().mem_tbls.len() == 1
+                && shard.get_data().mem_tbls[0].is_empty()
+                && !shard.get_data().columnar_files.is_empty()
+        },
+        5,
+    );
+    info!("mem_tbls count: {:?}", shard.get_data().mem_tbls.len());
+    assert!(ok, "flush failed");
+    // Verify data in row with columnar.
+    let ok = verify_row_data_with_columnar(1, &shard, &schema);
+    assert!(ok);
+}
+
+#[test]
+fn test_columnar_base_compaction() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let l1_table_1 = new_columnar_table(&engine, 1, 1, 100, 0, 600, 100, &schema);
+    let l1_table_2 = new_columnar_table(&engine, 2, 1, 100, 300, 900, 200, &schema);
+
+    let l0_table_1 = new_columnar_table(&engine, 3, 1, 100, 0, 600, 300, &schema);
+    let l0_table_2 = new_columnar_table(&engine, 4, 1, 100, 300, 900, 400, &schema);
+
+    let shard_data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::new()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        Arc::new(vec![
+            (COLUMNAR_BASE_LEVEL as usize, l0_table_1),
+            (COLUMNAR_BASE_LEVEL as usize, l0_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_2),
+        ]),
+        vec![],
+        WriteRateLimiter::dummy(),
+    );
+    shard.set_data(shard_data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    let snap_with_columnar = SnapAccess {
+        core: Arc::new(SnapAccessCore::new_with_external_columnar_opt(&shard, true)),
+    };
+    let mut iter_before_comp: table::columnar::columnar::UnionIterator = snap_with_columnar
+        .new_columnar_iterator(&keyspace_prefix(1), &keyspace_prefix(2), &schema)
+        .unwrap();
+
+    let id_ver = shard.id_ver();
+    trigger_columnar_compact_for_test(&engine, id_ver, 1);
+
+    let ok = try_wait(
+        || {
+            shard
+                .get_data()
+                .columnar_files
+                .iter()
+                .filter(|(lvl, _)| lvl == &(COLUMNAR_BASE_LEVEL as usize))
+                .count()
+                == 0
+        },
+        5,
+    );
+    info!(
+        "columnar files count after compaction: {}, files: {:?}",
+        shard.get_data().columnar_files.len(),
+        shard
+            .get_data()
+            .columnar_files
+            .iter()
+            .map(|(lvl, tbl)| (lvl, tbl.id()))
+            .collect::<Vec<_>>()
+    );
+    assert!(ok, "columnar base compaction failed");
+
+    // Verify data.
+    let snap_with_columnar = SnapAccess {
+        core: Arc::new(SnapAccessCore::new_with_external_columnar_opt(&shard, true)),
+    };
+    let mut iter_after_comp = snap_with_columnar
+        .new_columnar_iterator(&keyspace_prefix(1), &keyspace_prefix(2), &schema)
+        .unwrap();
+    iter_before_comp.rewind();
+    iter_after_comp.rewind();
+    while iter_before_comp.valid() && iter_after_comp.valid() {
+        assert_eq!(
+            iter_before_comp.current_handle(),
+            iter_after_comp.current_handle()
+        );
+        assert_eq!(
+            iter_before_comp.get_bytes(COL_ID_OFFSET),
+            iter_after_comp.get_bytes(COL_ID_OFFSET)
+        );
+        iter_before_comp.next();
+        iter_after_comp.next();
+    }
+    assert!(
+        !iter_before_comp.valid() && !iter_after_comp.valid(),
+        "data inconsistent after compaction"
+    );
+}
+
+#[test]
+fn test_columnar_compaction() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let l1_table_1 = new_columnar_table(&engine, 1, 1, 100, 100, 900, 300, &schema);
+    let l1_table_2 = new_columnar_table(&engine, 2, 1, 100, 0, 800, 400, &schema);
+    let l1_table_3 = new_columnar_table(&engine, 3, 1, 100, 1200, 1500, 400, &schema);
+
+    let l2_table_1 = new_columnar_table(&engine, 4, 1, 100, 0, 300, 100, &schema);
+    let l2_table_2 = new_columnar_table(&engine, 5, 1, 100, 300, 900, 100, &schema);
+    let l2_table_3 = new_columnar_table(&engine, 6, 1, 100, 900, 1200, 100, &schema);
+
+    let shard_data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::new()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        Arc::new(vec![
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_3),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_3),
+        ]),
+        vec![],
+        WriteRateLimiter::dummy(),
+    );
+    shard.set_data(shard_data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    let snap_with_columnar = SnapAccess {
+        core: Arc::new(SnapAccessCore::new_with_external_columnar_opt(&shard, true)),
+    };
+    let mut iter_before_comp = snap_with_columnar
+        .new_columnar_iterator(&keyspace_prefix(1), &keyspace_prefix(2), &schema)
+        .unwrap();
+
+    let id_ver = shard.id_ver();
+    trigger_columnar_compact_for_test(&engine, id_ver, 2);
+
+    let ok = try_wait(
+        || {
+            shard
+                .get_data()
+                .columnar_files
+                .iter()
+                .filter(|(lvl, _)| lvl == &(COLUMNAR_BASE_LEVEL as usize + 1))
+                .count()
+                == 0
+        },
+        5,
+    );
+    info!(
+        "columnar files count after compaction: {}, files: {:?}",
+        shard.get_data().columnar_files.len(),
+        shard
+            .get_data()
+            .columnar_files
+            .iter()
+            .map(|(lvl, tbl)| (lvl, tbl.id()))
+            .collect::<Vec<_>>()
+    );
+    assert!(ok, "columnar base compaction failed");
+
+    // Verify data.
+    let snap_with_columnar = SnapAccess {
+        core: Arc::new(SnapAccessCore::new_with_external_columnar_opt(&shard, true)),
+    };
+    let mut iter_after_comp = snap_with_columnar
+        .new_columnar_iterator(&keyspace_prefix(1), &keyspace_prefix(2), &schema)
+        .unwrap();
+    iter_before_comp.rewind();
+    iter_after_comp.rewind();
+    while iter_after_comp.valid() && iter_after_comp.valid() {
+        assert_eq!(
+            iter_before_comp.current_handle(),
+            iter_after_comp.current_handle()
+        );
+        assert_eq!(
+            iter_before_comp.get_bytes(COL_ID_OFFSET),
+            iter_after_comp.get_bytes(COL_ID_OFFSET)
+        );
+        iter_before_comp.next();
+        iter_after_comp.next();
+    }
+    assert!(!iter_before_comp.valid() && !iter_after_comp.valid());
+}
+
+#[test]
+fn test_columnar_major_compaction() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+    let shard = engine.get_shard(shard_id).unwrap();
+
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    write_cf_builder.add_table(
+        new_table_with_schema(&engine, 1, 50, 150, 102, false, &schema),
+        2,
+    );
+    write_cf_builder.add_table(
+        new_table_with_schema(&engine, 2, 70, 300, 103, false, &schema),
+        2,
+    );
+    write_cf_builder.add_table(
+        new_table_with_schema(&engine, 3, 50, 150, 104, false, &schema),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table_with_schema(&engine, 4, 70, 300, 105, false, &schema),
+        1,
+    );
+    write_cf_builder.add_table(
+        new_table_with_schema(&engine, 5, 50, 100, 106, true, &schema),
+        1,
+    );
+
+    let shard_data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::new()),
+        [
+            write_cf_builder.build(),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        Arc::new(vec![]),
+        vec![],
+        WriteRateLimiter::dummy(),
+    );
+    shard.set_data(shard_data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let id_ver = shard.id_ver();
+    trigger_columnar_compact_for_test(&engine, id_ver, 3);
+
+    let ok = try_wait(|| shard.get_data().columnar_files.len() > 0, 5);
+    info!(
+        "columnar files count after compaction: {}, files: {:?}",
+        shard.get_data().columnar_files.len(),
+        shard
+            .get_data()
+            .columnar_files
+            .iter()
+            .map(|(lvl, tbl)| (lvl, tbl.id()))
+            .collect::<Vec<_>>()
+    );
+    assert!(ok, "columnar major compaction failed");
+
+    // Verify data.
+    assert!(verify_row_data_with_columnar(1, &shard, &schema));
+}
+
+fn trigger_columnar_compact_for_test(engine: &Engine, id_ver: IdVer, compact_tp: u8) {
+    let shard = engine.get_shard_with_ver(id_ver.id, id_ver.ver).unwrap();
+    match compact_tp {
+        0 => {
+            // Memtable flush to COLUMNAR_BASE_LEVEL.
+            engine.trigger_flush(&shard).unwrap();
+        }
+        1 => {
+            // Columnar base compaction.
+            // COLUMNAR_BASE_LEVEL -> COLUMNAR_BASE_LEVEL + 1
+            *shard.compaction_priority.write().unwrap() =
+                Some(CompactionPriority::ColumnarBase { score: 2.0 });
+            engine.trigger_compact(id_ver);
+            info!("trigger columnar base compaction {}", shard.tag());
+        }
+        2 => {
+            // Columnar compaction.
+            // COLUMNAR_BASE_LEVEL + 1 -> COLUMNAR_BASE_LEVEL + 2
+            *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::Columnar {
+                score: 2.0,
+                level: COLUMNAR_BASE_LEVEL as usize + 1,
+            });
+            engine.trigger_compact(id_ver);
+        }
+        3 => {
+            // Columnar major compaction.
+            *shard.compaction_priority.write().unwrap() =
+                Some(CompactionPriority::ColumnarMajor { score: 2.0 });
+            engine.trigger_compact(id_ver);
+        }
+        _ => {
+            unimplemented!("compact type {} not supported", compact_tp);
+        }
+    }
+}
+fn prepare_table_region(engine: &TestEngine, apply_tx: &mpsc::Sender<ApplyTask>) {
+    // Split keyspace 1
+    let keyspace_1_prefix = keyspace_prefix(1);
+    let mut table_100_prefix = keyspace_1_prefix.clone();
+    table_100_prefix.extend_from_slice(&vec![b't']);
+    table_100_prefix.extend_from_slice(encode_i64_to_comparable_u64(100).to_be_bytes().as_slice());
+    let mut table_101_prefix = keyspace_1_prefix.clone();
+    table_101_prefix.extend_from_slice(&vec![b't']);
+    table_101_prefix.extend_from_slice(encode_i64_to_comparable_u64(101).to_be_bytes().as_slice());
+    let split_keys = vec![keyspace_prefix(1), keyspace_prefix(2)];
+    let mut splitter = Splitter::new(1, 1, split_keys, apply_tx.clone());
+    let handle = thread::spawn(move || {
+        splitter.run();
+    });
+    assert!(try_wait(|| engine.shards.len() == 3, 2));
+    let split_keys = vec![table_100_prefix, table_101_prefix];
+    let shard = engine.get_shard(3).unwrap();
+    let mut table_splitter = Splitter::new(3, shard.ver, split_keys, apply_tx.clone());
+    let table_splitter_handle = thread::spawn(move || {
+        table_splitter.run();
+    });
+    let ok = try_wait(|| engine.shards.len() == 5, 2);
+    assert!(ok, "split failed");
+
+    handle.join().unwrap();
+    table_splitter_handle.join().unwrap();
+}
+
+fn load_data_for_columnar(
+    keyspace_id: u32,
+    region_id: u64,
+    schema: &Schema,
+    start_handle: i64,
+    end_handle: i64,
+    version: u64,
+    null_percentage: f64,
+) -> WriteBatch {
+    let mut wb = WriteBatch::new(region_id, 4);
+    let keyspace_prefix = keyspace_prefix(keyspace_id);
+    for handle in start_handle..end_handle {
+        let is_null = random_bool(null_percentage);
+        let mut columns = vec![];
+        for col in &schema.columns[3..] {
+            columns.push((col.0, is_null, random_vec()));
+        }
+        let (key, val) = encode_row(schema.table_id, handle, columns);
+        let outer_key = [keyspace_prefix.as_slice(), &key].concat();
+        wb.put(WRITE_CF, &outer_key, &val, 0, &[], version);
+    }
+    wb
+}
+
+fn new_columnar_table(
+    engine: &Engine,
+    file_id: u64,
+    keyspace_id: u32,
+    table_id: i64,
+    start_handle: i64,
+    end_handle: i64,
+    version: u64,
+    schema: &Schema,
+) -> ColumnarFile {
+    let fs = engine.fs.clone();
+
+    let mut builder = ColumnarTableBuilder::new_for_compaction(keyspace_id, file_id, &vec![]);
+    builder.change_table(table_id, Some(schema.clone()));
+    for handle in start_handle..end_handle {
+        builder.update_handle(handle);
+        builder.current_builder.columns[0].append_int(handle);
+        builder.current_builder.columns[1].append_int(version as i64);
+        builder.current_builder.columns[2].append_deleted(false);
+        builder.current_builder.columns[3].append_bytes(random_vec().as_slice());
+    }
+    let data = builder.finish();
+
+    let opts = dfs::Options::new(1, 1);
+    let runtime = fs.get_runtime();
+    runtime
+        .block_on(fs.create(file_id, data.clone(), opts))
+        .unwrap();
+    let file = InMemFile::new(file_id, data);
+    ColumnarFile::new(Arc::new(file))
+}
+
+fn new_table_with_schema(
+    engine: &Engine,
+    file_id: u64,
+    start_handle: i64,
+    end_handle: i64,
+    version: u64,
+    del: bool,
+    schema: &Schema,
+) -> SsTable {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+    let fs = engine.fs.clone();
+
+    let mut builder =
+        table::sstable::builder::Builder::new(file_id, block_size, comp_tp, comp_lvl, None);
+    for handle in start_handle..end_handle {
+        let mut columns = vec![];
+        for col in &schema.columns[COL_ID_OFFSET..] {
+            columns.push((col.0, false, random_vec()));
+        }
+        let (key, val) = encode_row(schema.table_id, handle, columns);
+        let value = if del {
+            table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
+        } else {
+            table::Value::new_with_meta_version(0, version, 0, &val)
+        };
+        builder.add(InnerKey::from_inner_buf(&key), &value, None);
+    }
+
+    let mut data_buf = Vec::new();
+    builder.finish(0, &mut data_buf);
+    let data = Bytes::from(data_buf);
+    let opts = dfs::Options::new(1, 1);
+    let runtime = fs.get_runtime();
+    runtime
+        .block_on(fs.create(file_id, data.clone(), opts))
+        .unwrap();
+    let file = InMemFile::new(file_id, data);
+    SsTable::new(Arc::new(file), None, true, None).unwrap()
+}
+
+fn random_bool(probability: f64) -> bool {
+    let mut rng = rand::thread_rng();
+    rng.gen_bool(probability)
+}
+
+fn random_vec() -> Vec<u8> {
+    let mut rng = rand::thread_rng();
+    let size = rng.gen_range(5..20);
+    let mut vec = Vec::with_capacity(size);
+    for _ in 0..size {
+        vec.push(rng.gen());
+    }
+    vec
+}
+
+fn keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
+    let mut prefix = keyspace_id.to_be_bytes().to_vec();
+    prefix[0] = b'x';
+    prefix
+}
+
+fn verify_row_data_with_columnar(keyspace_id: u32, shard: &Arc<Shard>, schema: &Schema) -> bool {
+    let snap = SnapAccess::new(shard);
+
+    let snap_with_columnar = SnapAccess {
+        core: Arc::new(SnapAccessCore::new_with_external_columnar_opt(shard, true)),
+    };
+    let mut row_iter = snap.new_iterator(WRITE_CF, false, true, Some(u64::MAX), false);
+    let mut columnar_iter = snap_with_columnar
+        .new_columnar_iterator(
+            &keyspace_prefix(keyspace_id),
+            &keyspace_prefix(keyspace_id + 1),
+            schema,
+        )
+        .unwrap();
+    let lower_bound = keyspace_prefix(keyspace_id);
+    row_iter.seek(&lower_bound);
+    columnar_iter.seek(0);
+    let row_decoder = RowDecoder {};
+    while row_iter.valid() && columnar_iter.valid() {
+        if let Some((_, handle)) = row_decoder.parse_row_key(&row_iter.key()[4..]) {
+            assert_eq!(handle, columnar_iter.current_handle());
+            let row_slice = RowSlice::from_bytes(row_iter.val()).unwrap();
+            if let Some((start, end)) = row_slice.search_in_non_null_ids(1 as i64).unwrap() {
+                let col_val = &row_slice.values()[start..end];
+                assert_eq!(col_val, columnar_iter.get_bytes(COL_ID_OFFSET));
+            } else {
+                assert!(columnar_iter.get_bytes(COL_ID_OFFSET).is_empty());
+            }
+        }
+        row_iter.next();
+        columnar_iter.next();
+    }
+    !row_iter.valid() && !columnar_iter.valid()
+}
+
+#[test]
 fn test_txn_file() {
     ::test_util::init_log_for_test();
     let (engine, tx) = new_test_engine();
@@ -1512,7 +2059,7 @@ struct TestMetaChangeListener {
 
 impl MetaChangeListener for TestMetaChangeListener {
     fn on_change_set(&self, cs: pb::ChangeSet) {
-        info!("on meta change listener");
+        info!("on meta change listener, cs {:?}", cs);
         self.sender.send(cs).unwrap();
     }
 }
@@ -1698,26 +2245,33 @@ struct Splitter {
     apply_sender: mpsc::Sender<ApplyTask>,
     keys: Vec<Vec<u8>>,
     shard_ver: u64,
-    new_id: u64,
+    shard_id: u64,
+    next_id: u64,
 }
 
 #[allow(dead_code)]
 impl Splitter {
-    fn new(keys: Vec<Vec<u8>>, apply_sender: mpsc::Sender<ApplyTask>) -> Self {
+    fn new(
+        shard_id: u64,
+        shard_ver: u64,
+        keys: Vec<Vec<u8>>,
+        apply_sender: mpsc::Sender<ApplyTask>,
+    ) -> Self {
         Self {
             keys,
             apply_sender,
-            shard_ver: 1,
-            new_id: 1,
+            shard_ver,
+            shard_id,
+            next_id: shard_id,
         }
     }
 
     fn run(&mut self) {
         let keys = self.keys.clone();
         for key in keys {
-            thread::sleep(Duration::from_millis(200));
-            self.new_id += 1;
-            self.split(key.clone(), vec![self.new_id, 1]);
+            // thread::sleep(Duration::from_millis(200));
+            self.next_id += 1;
+            self.split(key.clone(), vec![self.next_id, self.shard_id]);
         }
     }
 
@@ -1735,7 +2289,7 @@ impl Splitter {
 
     fn split(&mut self, key: Vec<u8>, new_ids: Vec<u64>) {
         let mut cs = pb::ChangeSet::new();
-        cs.set_shard_id(1);
+        cs.set_shard_id(self.shard_id);
         cs.set_shard_ver(self.shard_ver);
         let mut finish_split = pb::Split::new();
         finish_split.set_keys(protobuf::RepeatedField::from_vec(vec![key.clone()]));
@@ -1749,9 +2303,8 @@ impl Splitter {
         cs.set_split(finish_split);
         self.send_task(cs);
         info!(
-            "splitter sent split task to applier, ids {:?} key {}",
-            new_ids,
-            String::from_utf8_lossy(key.as_slice())
+            "splitter sent split task to applier, ids {:?} key {:?}",
+            new_ids, key
         );
         self.shard_ver += 1;
     }

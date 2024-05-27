@@ -538,7 +538,19 @@ impl EngineCore {
                 max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
                 mem_tbls.push(mem_tbl.clone());
             }
+            info!(
+                "flush mem_tbl, mem_tbl version: {}, base_version: {}, data_sequence: {}, max_ts: {}, has_data_in_range: {}, inner_start: {:?}, inner_end: {:?}, shard range: {:?}",
+                mem_tbl.get_version(),
+                base_version,
+                data_sequence,
+                max_ts,
+                mem_tbl.has_data_in_range(shard.inner_start(), shard.inner_end()),
+                shard.inner_start(),
+                shard.inner_end(),
+                shard.range,
+            );
         }
+        info!("before send_flush_msg, mem_tbl count: {}", mem_tbls.len());
         self.send_flush_msg(FlushMsg::Task(Box::new(FlushTask::new_initial(
             shard,
             InitialFlush {
@@ -739,43 +751,6 @@ impl EngineCore {
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
-    }
-
-    // For unit test only.
-    #[cfg(test)]
-    pub fn trigger_columnar_compact_for_test(&self, id_ver: IdVer, compact_tp: u8) {
-        let shard = self.get_shard_with_ver(id_ver.id, id_ver.ver).unwrap();
-        match compact_tp {
-            0 => {
-                // Memtable flush to COLUMNAR_BASE_LEVEL.
-                self.trigger_flush(&shard).unwrap();
-            }
-            1 => {
-                // Columnar base compaction.
-                // COLUMNAR_BASE_LEVEL -> COLUMNAR_BASE_LEVEL + 1
-                *shard.compaction_priority.write().unwrap() =
-                    Some(CompactionPriority::ColumnarBase { score: 2.0 });
-                self.trigger_compact(id_ver);
-            }
-            2 => {
-                // Columnar compaction.
-                // COLUMNAR_BASE_LEVEL + 1 -> COLUMNAR_BASE_LEVEL + 2
-                *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::Columnar {
-                    score: 2.0,
-                    level: COLUMNAR_BASE_LEVEL as usize + 1,
-                });
-                self.trigger_compact(id_ver);
-            }
-            3 => {
-                // Columnar major compaction.
-                *shard.compaction_priority.write().unwrap() =
-                    Some(CompactionPriority::ColumnarMajor { score: 2.0 });
-                self.trigger_compact(id_ver);
-            }
-            _ => {
-                unimplemented!("compact type {} not supported", compact_tp);
-            }
-        }
     }
 
     pub fn get_cache_size(&self) -> u64 {

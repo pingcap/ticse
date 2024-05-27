@@ -431,6 +431,7 @@ impl Engine {
         m: &CfTable,
         task: &FlushTask,
     ) -> Option<(TableCreate, Bytes)> {
+        info!("build_l0_columnar"; "task" => ?task.range);
         let keyspace_id = try_parse_txn_keyspace_id(&task.range.outer_start)?;
         let schema_loader = self.schema_loader.clone()?;
         let mut file_ids = self.id_allocator.alloc_id(1).unwrap();

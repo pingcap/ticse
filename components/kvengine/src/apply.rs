@@ -431,10 +431,11 @@ impl EngineCore {
             // columnar base level compaction
             new_columnars.retain(|x| {
                 // Retain other levels columnar files
-                if x.0 != comp.level as usize {
+                if x.0 != comp.level as usize && x.0 != comp.level as usize + 1 {
                     return true;
                 }
-                let is_deleted = comp.get_top_deletes().contains(&x.1.id());
+                let is_deleted = comp.get_top_deletes().contains(&x.1.id())
+                    || comp.get_bottom_deletes().contains(&x.1.id());
                 if is_deleted {
                     del_files.insert(
                         x.1.id(),
@@ -443,48 +444,44 @@ impl EngineCore {
                 }
                 !is_deleted
             });
+            // Add new columnar files
+            for table_create in comp.get_table_creates() {
+                assert!(table_create.level as usize == comp.level as usize + 1);
+                new_columnars.push((
+                    table_create.level as usize,
+                    cs.columnar_files.get(&table_create.id).unwrap().clone(),
+                ));
+            }
+            // Sort columnar files by level and key
+            new_columnars.sort_by_key(|x| (x.0, x.1.smallest_key.clone()));
         } else {
             // columnar compaction
-            if is_move_down(comp) {
-                // Update the files in level to level + 1
-                new_columnars
-                    .iter_mut()
-                    .filter(|x| {
-                        x.0 == comp.level as usize && comp.get_top_deletes().contains(&x.1.id())
-                    })
-                    .for_each(|x| {
-                        if x.0 == comp.level as usize {
-                            x.0 += 1;
-                        }
-                    });
-            } else {
-                let level = comp.level as usize;
-                new_columnars.retain(|x| {
-                    // Retain other levels columnar files
-                    if x.0 != level && x.0 != level + 1 {
-                        return true;
-                    }
-                    let is_deleted = comp.get_top_deletes().contains(&x.1.id())
-                        || comp.get_bottom_deletes().contains(&x.1.id());
-                    if is_deleted {
-                        del_files.insert(
-                            x.1.id(),
-                            shard.cover_full_table(x.1.smallest(), x.1.biggest()),
-                        );
-                    }
-                    !is_deleted
-                });
-                // Add new columnar files
-                for table_create in comp.get_table_creates() {
-                    assert!(table_create.level as usize == level + 1);
-                    new_columnars.push((
-                        table_create.level as usize,
-                        cs.columnar_files.get(&table_create.id).unwrap().clone(),
-                    ));
+            let level = comp.level as usize;
+            new_columnars.retain(|x| {
+                // Retain other levels columnar files
+                if x.0 != level && x.0 != level + 1 {
+                    return true;
                 }
-                // Sort columnar files by level and key
-                new_columnars.sort_by_key(|x| (x.0, x.1.smallest_key.clone()));
+                let is_deleted = comp.get_top_deletes().contains(&x.1.id())
+                    || comp.get_bottom_deletes().contains(&x.1.id());
+                if is_deleted {
+                    del_files.insert(
+                        x.1.id(),
+                        shard.cover_full_table(x.1.smallest(), x.1.biggest()),
+                    );
+                }
+                !is_deleted
+            });
+            // Add new columnar files
+            for table_create in comp.get_table_creates() {
+                assert!(table_create.level as usize == level + 1);
+                new_columnars.push((
+                    table_create.level as usize,
+                    cs.columnar_files.get(&table_create.id).unwrap().clone(),
+                ));
             }
+            // Sort columnar files by level and key
+            new_columnars.sort_by_key(|x| (x.0, x.1.smallest_key.clone()));
         }
         let new_data = ShardData::new(
             data.range.clone(),

@@ -1,14 +1,11 @@
 #[cfg(test)]
-mod tests {
-    use std::{
-        collections::{btree_set::Union, hash_map::Entry},
-        sync::Arc,
-    };
+pub mod tests {
+    use std::{collections::hash_map::Entry, sync::Arc};
 
     use async_trait::async_trait;
     use bytes::BufMut;
     use collections::HashMap;
-    use rand::{random, Rng};
+    use rand::Rng;
     use schema::schema::ColumnInfo;
     use tidb_query_datatype::codec::row::v2::CODEC_VERSION;
 
@@ -16,9 +13,8 @@ mod tests {
         columnar::{
             builder::{ColumnarTableBuilder, SchemaLoader},
             columnar::{
-                ColumnType, ColumnarFile, MemReader, Schema, UnionIterator, COLUMN_TYPE_BIT,
-                COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, COL_ID_OFFSET, EXTRA_HANDLE_COL_ID, TAG_COL_ID,
-                VERSION_COL_ID,
+                ColumnType, ColumnarFile, MemReader, Schema, UnionIterator, COLUMN_TYPE_BYTES,
+                COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID, VERSION_COL_ID,
             },
             row_decoder::RowDecoder,
         },
@@ -37,7 +33,7 @@ mod tests {
         (u ^ (1 << 63)) as i64
     }
 
-    fn encode_row(
+    pub fn encode_row(
         table_id: i64,
         handle: i64,
         columns: Vec<(i32, bool, Vec<u8>)>,
@@ -77,27 +73,38 @@ mod tests {
         (key, val)
     }
 
-    struct TestSchemaLoader {
+    pub struct TestSchemaLoader {
         schemas: HashMap<(u32, i64), Schema>,
+        schema_version: HashMap<u32, i64>,
     }
 
     #[async_trait]
     impl SchemaLoader for TestSchemaLoader {
         // TODO:
         async fn sync_schema_async(&self, keyspace_id: u32) -> Result<i64, String> {
-            Ok(0)
+            self.schema_version
+                .get(&keyspace_id)
+                .cloned()
+                .ok_or("schema version not found".to_string())
         }
 
         fn sync_schema(&self, keyspace_id: u32) -> Result<i64, String> {
-            Ok(0)
+            self.schema_version
+                .get(&keyspace_id)
+                .cloned()
+                .ok_or("schema version not found".to_string())
         }
 
         fn schema_exists(&self, keyspace_id: u32, table_id: i64) -> bool {
             self.schemas.contains_key(&(keyspace_id, table_id))
         }
 
-        fn get_newest_schemas(&self, keyspace_id: u32) -> Result<Vec<Schema>, String> {
-            Ok(vec![])
+        fn get_newest_schemas(&self, _keyspace_id: u32) -> Result<Vec<Schema>, String> {
+            Ok(self
+                .schemas
+                .iter()
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<Schema>>())
         }
 
         fn get_schema(&self, keyspace_id: u32, table_id: i64) -> Option<Schema> {
@@ -105,7 +112,11 @@ mod tests {
         }
 
         fn schema_version_synced(&self, keyspace_id: u32, schema_ver: i64) -> bool {
-            false
+            self.schema_version
+                .get(&keyspace_id)
+                .cloned()
+                .unwrap_or_default()
+                == schema_ver
         }
 
         fn get_runtime(&self) -> Arc<tokio::runtime::Runtime> {
@@ -114,12 +125,23 @@ mod tests {
     }
 
     impl TestSchemaLoader {
-        fn new() -> Self {
+        pub fn new() -> Self {
             TestSchemaLoader {
                 schemas: HashMap::default(),
+                schema_version: HashMap::default(),
             }
         }
-        fn add_column(
+        pub fn new_with_keyspace_present() -> Self {
+            let mut schema_loader = TestSchemaLoader::new();
+            schema_loader.schema_version.insert(0, 1);
+            schema_loader.schema_version.insert(1, 1);
+            schema_loader.add_column(1, 100, EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None);
+            schema_loader.add_column(1, 100, VERSION_COL_ID, COLUMN_TYPE_I64, None);
+            schema_loader.add_column(1, 100, TAG_COL_ID, COLUMN_TYPE_I64, None);
+            schema_loader.add_column(1, 100, 1, COLUMN_TYPE_BYTES, None);
+            schema_loader
+        }
+        pub fn add_column(
             &mut self,
             keyspace_id: u32,
             table_id: i64,
@@ -150,11 +172,7 @@ mod tests {
     #[test]
     fn test_concentrate_null_column() {
         ::test_util::init_log_for_test();
-        let mut schema_loader = TestSchemaLoader::new();
-        schema_loader.add_column(1, 100, EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None);
-        schema_loader.add_column(1, 100, VERSION_COL_ID, COLUMN_TYPE_I64, None);
-        schema_loader.add_column(1, 100, TAG_COL_ID, COLUMN_TYPE_I64, None);
-        schema_loader.add_column(1, 100, 1, COLUMN_TYPE_BYTES, None);
+        let schema_loader = TestSchemaLoader::new_with_keyspace_present();
         let schema_loader = Arc::new(schema_loader);
         let schema = schema_loader.get_schema(1, 100).unwrap();
         let table_100 = build_columnar_table_with_null_concentrate(
