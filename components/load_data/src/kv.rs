@@ -229,11 +229,15 @@ impl MergeIterator {
             }
             let val_str = hex::encode(&val[val_base_len..]);
             if let Some(entry) = self.duplicated_entries.last_mut() {
-                if self.last_dup_entry_key.as_slice() == key
-                    && self.last_dup_entry_row_id.as_slice() != row_id
-                {
-                    self.duplicated_entries_size += val.len();
-                    entry.values.push(val_str);
+                // For old load data client, the row_id is empty. So we only need
+                // to compare row_id when it's not empty.
+                //
+                // TODO(zeminzhou): remove this check after all clients are updated.
+                if self.last_dup_entry_key.as_slice() == key {
+                    if !row_id.is_empty() && self.last_dup_entry_row_id.as_slice() != row_id {
+                        self.duplicated_entries_size += val.len();
+                        entry.values.push(val_str);
+                    }
                     return Ok(true);
                 }
             }
