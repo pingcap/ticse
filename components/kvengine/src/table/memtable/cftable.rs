@@ -12,6 +12,7 @@ use std::{
 
 use super::{Arena, SkipList};
 use crate::{
+    is_property_need_initial_flush,
     table::{memtable::skl_ext::SkipListExt, InnerKey, TxnFile},
     EXTRA_CF, NUM_CFS, WRITE_CF,
 };
@@ -132,6 +133,18 @@ impl CfTableCore {
 
     pub fn get_properties(&self) -> Option<kvenginepb::Properties> {
         self.props.lock().unwrap().clone()
+    }
+
+    pub fn has_property_need_initial_flush(&self) -> bool {
+        // Should also be true for properties with empty value.
+        // Otherwise, initial flush will get properties from wrong mem table.
+        // TODO: clean up empty property.
+        self.props.lock().unwrap().as_ref().map_or(false, |props| {
+            props
+                .get_keys()
+                .iter()
+                .any(|key| is_property_need_initial_flush(key))
+        })
     }
 
     pub fn get_version(&self) -> u64 {
