@@ -80,8 +80,8 @@ impl KvPairsReader {
             .unwrap();
         let mut row_id_len_buf = [0u8; 2];
         self.buf_reader.read_exact(&mut row_id_len_buf[..]).unwrap();
-        let key_len = u16::from_le_bytes(row_id_len_buf);
-        self.row_id_buf.resize(key_len as usize, 0);
+        let row_id_len = u16::from_le_bytes(row_id_len_buf);
+        self.row_id_buf.resize(row_id_len as usize, 0);
         self.buf_reader
             .read_exact(&mut self.row_id_buf[..])
             .unwrap();
@@ -219,7 +219,11 @@ impl MergeIterator {
         let row_id = self.heap[0].row_id_buf.as_slice();
         let val_base_len = self.heap[0].val_base_len;
         if key == self.prev_key.as_slice() {
-            if row_id == self.prev_row_id.as_slice() {
+            // For old load data client, the row_id is empty. So we only need
+            // to compare row_id when it's not empty.
+            //
+            // TODO(zeminzhou): remove this check after all clients are updated.
+            if !row_id.is_empty() && row_id == self.prev_row_id.as_slice() {
                 return Ok(true);
             }
             if self.duplicated_entries_size > MAX_DUP_SIZE {
