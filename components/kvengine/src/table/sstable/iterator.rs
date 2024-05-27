@@ -4,6 +4,7 @@ use std::{fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
+use log_wrappers::Value as LogValue;
 
 use super::SsTable;
 use crate::table::{
@@ -36,7 +37,6 @@ pub struct BlockIterator {
 impl fmt::Debug for BlockIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockIterator")
-            // .field("b", &self.b)
             .field("idx", &self.idx)
             .field("err", &self.err)
             .field("diff_key_addr", &self.diff_key_addr)
@@ -45,7 +45,6 @@ impl fmt::Debug for BlockIterator {
             .field("ver", &self.ver)
             .field("old_ver", &self.old_ver)
             .field("val_addr", &self.val_addr)
-            // .field("entry_offs", &self.entry_offs)
             .field("common_prefix_addr", &self.common_prefix_addr)
             .field("entries_data_addr", &self.entries_data_addr)
             .finish()
@@ -219,8 +218,6 @@ impl fmt::Debug for TableIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableIterator")
             .field("t", &self.t)
-            // .field("idx", &self.idx)
-            // .field("old_idx", &self.old_idx)
             .field("b_pos", &self.b_pos)
             .field("bi", &self.bi)
             .field("old_b_pos", &self.old_b_pos)
@@ -228,10 +225,8 @@ impl fmt::Debug for TableIterator {
             .field("reversed", &self.reversed)
             .field("fill_cache", &self.fill_cache)
             .field("err", &self.err)
-            .field("key_buf", &self.key_buf)
+            .field("key_buf", &LogValue::key(&self.key_buf))
             .field("iter_state", &self.iter_state)
-            // .field("block_buf", &self.block_buf)
-            // .field("decryption_buf", &self.decryption_buf)
             .finish()
     }
 }
