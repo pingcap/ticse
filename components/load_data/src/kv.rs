@@ -180,7 +180,11 @@ impl MergeIterator {
     }
 
     fn less(&mut self, a: usize, b: usize) -> bool {
-        (self.heap[a].key(), self.heap[a].row_id()) < (self.heap[b].key(), self.heap[b].row_id())
+        match self.heap[a].key().cmp(self.heap[b].key()) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Equal => self.heap[a].row_id() < self.heap[b].row_id(),
+            std::cmp::Ordering::Greater => false,
+        }
     }
 
     pub fn key(&self) -> &[u8] {
@@ -242,12 +246,16 @@ impl MergeIterator {
             }
             let val_str = hex::encode(&val[val_base_len..]);
             if let Some(entry) = self.duplicated_entries.last_mut() {
-                // For old load data client, the row_id is empty. So we only need
-                // to compare row_id when it's not empty.
+                // For old client, the row_id always is empty, and no repeated keys in
+                // KvPairsReader. So we don't need to compare row_id.
+                //
+                // For new client, the row_id is not empty, and there may be repeated keys in
+                // KvPairsReader. So we need to compare row_id to avoid adding the repeated
+                // values.
                 //
                 // TODO(zeminzhou): remove this check after all clients are updated.
                 if self.last_dup_entry_key.as_slice() == key {
-                    if !row_id.is_empty() && self.last_dup_entry_row_id.as_slice() != row_id {
+                    if row_id.is_empty() || self.last_dup_entry_row_id.as_slice() != row_id {
                         self.duplicated_entries_size += val.len();
                         entry.values.push(val_str);
                     }
