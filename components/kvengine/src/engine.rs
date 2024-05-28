@@ -399,6 +399,7 @@ impl EngineCore {
             cs.unloaded_tables,
             lock_txn_files,
             RegionLimiter::new((&shard.opt.flow_control).into()),
+            1,
         );
         shard.set_data(data);
         shard

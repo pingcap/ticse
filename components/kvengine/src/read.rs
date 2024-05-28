@@ -326,6 +326,7 @@ impl SnapAccessCore {
             HashMap::new(),
             lock_txn_files,
             RegionLimiter::new((&shard.opt.flow_control).into()), // Note: limiter is disabled here
+            1,
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -1353,6 +1354,7 @@ mod tests {
             HashMap::new(),
             lock_txn_files,
             RegionLimiter::dummy(),
+            1,
         );
         shard.set_data(data);
         let snap = shard.new_snap_access();

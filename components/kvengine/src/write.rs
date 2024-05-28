@@ -140,6 +140,7 @@ impl Engine {
             data.unloaded_tbls.clone(),
             data.lock_txn_files.clone(),
             data.limiter.clone(),
+            data.update_counter + 1,
         );
         new_data.refresh_for_limiter(&shard.tag());
         shard.set_data(new_data);
@@ -257,7 +258,7 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
-        let size = mem_tbl.size();
+        let size = shard.get_data().get_writable_mem_table().size();
         info!("{} write", shard.tag(); "size" => size, "seq" => wb.sequence, "ver" => version);
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false);
@@ -310,6 +311,7 @@ impl Engine {
             old_data.unloaded_tbls.clone(),
             lock_txn_files,
             old_data.limiter.clone(),
+            old_data.update_counter + 1,
         );
         shard.set_data(data);
         is_commit
