@@ -145,7 +145,7 @@ impl Engine {
                 old_data.unloaded_tbls.clone(),
                 vec![],
                 RegionLimiter::new_from(&old_data.limiter),
-                new_shard.get_data().update_counter + 1,
+                INITIAL_UPDATE_COUNTER,
             );
             new_shard.set_data(new_data);
         }
@@ -467,7 +467,7 @@ impl Engine {
             old_shard.opt.clone(),
             &self.master_key,
         );
-        new_shard.set_data(old_shard.get_data());
+        new_shard.set_data_opt(old_shard.get_data(), false);
         new_shard.set_active(old_shard.is_active());
         store_u64(&new_shard.base_version, old_shard.get_base_version());
         store_u64(&new_shard.meta_seq, sequence);
