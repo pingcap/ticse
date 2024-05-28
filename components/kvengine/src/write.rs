@@ -284,7 +284,12 @@ impl Engine {
         let (is_commit, is_rollback) = Self::merge_txn_file_ref(shard, txn_file_ref);
 
         // lock txn files will be merged into ShardData.
-        Self::merge_lock_txn_files(&mut lock_txn_files, &txn_file, is_commit || is_rollback);
+        Self::merge_lock_txn_files(
+            shard,
+            &mut lock_txn_files,
+            &txn_file,
+            is_commit || is_rollback,
+        );
 
         // commit txn files will be added to the writable mem-table.
         let mut mem_tbls = old_data.mem_tbls.clone();
@@ -321,6 +326,7 @@ impl Engine {
     }
 
     fn merge_lock_txn_files(
+        shard: &Shard,
         shard_lock_txn_files: &mut Vec<TxnFile>,
         txn_file: &TxnFile,
         is_commit_or_rollback: bool,
@@ -338,6 +344,7 @@ impl Engine {
             debug_assert!(!is_commit_or_rollback);
             shard_lock_txn_files.push(txn_file.clone());
         }
+        info!("{} merge lock txn files", shard.tag(); "shard_lock_txn_files (merged)" => ?shard_lock_txn_files);
     }
 
     fn update_write_batch_version(&self, wb: &mut WriteBatch, version: u64) {
