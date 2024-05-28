@@ -144,6 +144,8 @@ pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
+pub const INITIAL_UPDATE_COUNTER: u64 = 1;
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -751,17 +753,23 @@ impl Shard {
     }
 
     pub(crate) fn set_data(&self, data: ShardData) {
+        self.set_data_opt(data, true);
+    }
+
+    pub(crate) fn set_data_opt(&self, data: ShardData, check_update_counter: bool) {
         let mut guard = self.data.write().unwrap();
-        debug_assert_eq!(
-            guard.update_counter + 1,
-            data.update_counter,
-            "{} set_data: update counter mismatch: old: {:?}, new: {:?}",
-            self.tag(),
-            guard,
-            data
-        );
-        if guard.update_counter + 1 != data.update_counter {
-            warn!("{} set_data: update counter mismatch", self.tag(); "old" => ?guard, "new" => ?data);
+        if check_update_counter {
+            debug_assert_eq!(
+                guard.update_counter + 1,
+                data.update_counter,
+                "{} set_data: update counter mismatch: old: {:?}, new: {:?}",
+                self.tag(),
+                guard,
+                data
+            );
+            if guard.update_counter + 1 != data.update_counter {
+                warn!("{} set_data: update counter mismatch", self.tag(); "old" => ?guard, "new" => ?data);
+            }
         }
         *guard = data
     }
