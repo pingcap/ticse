@@ -145,6 +145,7 @@ impl Engine {
                 old_data.unloaded_tbls.clone(),
                 vec![],
                 RegionLimiter::new_from(&old_data.limiter),
+                new_shard.get_data().update_counter + 1,
             );
             new_shard.set_data(new_data);
         }
@@ -416,6 +417,7 @@ impl Engine {
                 unloaded_tbls,
                 lock_txn_files,
                 old_data.limiter.clone(),
+                old_data.update_counter + 1,
             )
         } else {
             info!(
@@ -435,6 +437,7 @@ impl Engine {
                 old_data.unloaded_tbls.clone(),
                 old_data.lock_txn_files.clone(),
                 old_data.limiter.clone(),
+                old_data.update_counter + 1,
             )
         };
         new_shard.set_data(data);
