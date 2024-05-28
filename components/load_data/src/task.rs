@@ -684,12 +684,6 @@ impl LoadTaskWorker {
                 row_id = chunk_data.slice(offset..offset + row_id_len as usize);
                 offset += row_id_len as usize;
             }
-            assert!(
-                !row_id.is_empty(),
-                "row_id should not be empty for {:?}",
-                key
-            );
-
             let key_prefix = key.slice(..inner_key_off);
             if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
                 let err_msg = format!(
@@ -1758,11 +1752,6 @@ fn flush_to_local_file(
         buf.put_u32_le(pair.val.len() as u32);
         buf.extend_from_slice(pair.val.chunk());
         buf.put_u16_le(pair.row_id.len() as u16);
-        assert!(
-            !pair.row_id.is_empty(),
-            "row_id should not be empty for {:?}",
-            pair.key
-        );
         buf.extend_from_slice(pair.row_id.chunk());
         if buf.len() >= 128 * 1024 {
             writer.write_all(&buf)?;
