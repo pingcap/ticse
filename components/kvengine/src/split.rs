@@ -145,7 +145,7 @@ impl Engine {
                 old_data.unloaded_tbls.clone(),
                 vec![],
                 RegionLimiter::new_from(&old_data.limiter),
-                INITIAL_UPDATE_COUNTER,
+                NEW_DATA_UPDATE_COUNTER,
             );
             new_shard.set_data(new_data);
         }

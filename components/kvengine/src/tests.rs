@@ -50,8 +50,8 @@ const DEF_BLOCK_SIZE: usize = 4 << 10;
 const DEF_MIN_BLOB_SIZE: u32 = 64;
 
 // The shard get from TestEngine has been ingest once, so the update counter
-// starts from INITIAL_UPDATE_COUNTER + 1.
-const TEST_ENGINE_INITIAL_UPDATE_COUNTER: u64 = INITIAL_UPDATE_COUNTER + 1;
+// starts from NEW_DATA_UPDATE_COUNTER + 1.
+const TEST_ENGINE_NEW_DATA_UPDATE_COUNTER: u64 = NEW_DATA_UPDATE_COUNTER + 1;
 
 /// Wrap `Engine` to make sure that it will be closed after the test, and not
 /// interfere with other tests.
@@ -615,7 +615,7 @@ fn test_lost_tombstone_issue() {
         HashMap::new(),
         vec![],
         RegionLimiter::dummy(),
-        TEST_ENGINE_INITIAL_UPDATE_COUNTER,
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
     );
     shard.set_data(data);
     let pri = CompactionPriority::L1Plus {
@@ -672,7 +672,7 @@ fn test_read_iterator_all_versions() {
         HashMap::new(),
         vec![],
         RegionLimiter::dummy(),
-        TEST_ENGINE_INITIAL_UPDATE_COUNTER,
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
     );
     shard.set_data(data);
 
@@ -746,7 +746,7 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
         HashMap::new(),
         vec![],
         RegionLimiter::dummy(),
-        TEST_ENGINE_INITIAL_UPDATE_COUNTER,
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
     );
 
     let cf0 = data.get_cf(0);
@@ -903,7 +903,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
             HashMap::new(),
             vec![],
             RegionLimiter::dummy(),
-            INITIAL_UPDATE_COUNTER,
+            TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
         );
         shard.set_data_opt(data, false);
 
@@ -1089,7 +1089,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             HashMap::new(),
             vec![],
             RegionLimiter::dummy(),
-            INITIAL_UPDATE_COUNTER,
+            TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
         );
         shard.set_data_opt(data, false);
 
@@ -1153,7 +1153,7 @@ fn test_refresh_stats() {
         HashMap::new(),
         vec![],
         RegionLimiter::dummy(),
-        TEST_ENGINE_INITIAL_UPDATE_COUNTER,
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
     );
     shard.set_data(data);
     shard.refresh_states();

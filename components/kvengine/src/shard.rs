@@ -144,7 +144,8 @@ pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
-pub const INITIAL_UPDATE_COUNTER: u64 = 1;
+pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
+pub(crate) const NEW_DATA_UPDATE_COUNTER: u64 = 1;
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -925,7 +926,7 @@ impl ShardData {
             HashMap::new(),
             vec![],
             limiter,
-            0,
+            INITIAL_UPDATE_COUNTER,
         )
     }
 
