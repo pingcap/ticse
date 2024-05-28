@@ -9,6 +9,7 @@ use bytes::Bytes;
 use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use serde_derive::{Deserialize, Serialize};
+use tikv_util::info;
 
 use crate::error::Error;
 
@@ -57,6 +58,10 @@ impl KvPairsReader {
         &self.key_buf
     }
 
+    fn row_id(&self) -> &[u8] {
+        &self.row_id_buf
+    }
+
     fn valid(&self) -> bool {
         self.idx <= self.count
     }
@@ -85,6 +90,11 @@ impl KvPairsReader {
         self.buf_reader
             .read_exact(&mut self.row_id_buf[..])
             .unwrap();
+        assert!(
+            !self.row_id_buf.is_empty(),
+            "row_id should not be empty for {:?}",
+            self.key_buf,
+        );
     }
 }
 
@@ -142,6 +152,7 @@ impl MergeIterator {
         it.init_heap();
         it.prev_key = it.key().to_vec();
         it.prev_val = it.value().to_vec();
+        it.prev_row_id = it.row_id().to_vec();
         it
     }
 
@@ -175,7 +186,7 @@ impl MergeIterator {
     }
 
     fn less(&mut self, a: usize, b: usize) -> bool {
-        self.heap[a].key() < self.heap[b].key()
+        (self.heap[a].key(), self.heap[a].row_id()) < (self.heap[b].key(), self.heap[b].row_id())
     }
 
     pub fn key(&self) -> &[u8] {
@@ -184,6 +195,10 @@ impl MergeIterator {
 
     pub fn value(&self) -> &[u8] {
         &self.heap[0].val_buf
+    }
+
+    pub fn row_id(&self) -> &[u8] {
+        self.heap[0].row_id()
     }
 
     pub fn valid(&self) -> bool {
@@ -216,16 +231,37 @@ impl MergeIterator {
         self.down(0);
         let key = self.heap[0].key();
         let val = self.heap[0].val_buf.as_slice();
-        let row_id = self.heap[0].row_id_buf.as_slice();
+        let row_id = self.heap[0].row_id();
         let val_base_len = self.heap[0].val_base_len;
+        assert!(
+            !row_id.is_empty(),
+            "row_id should not be empty for key {:?}",
+            key
+        );
+        if !self.prev_key.is_empty() {
+            assert!(
+                !self.prev_row_id.is_empty(),
+                "prev_row_id should not be empty for key {:?}",
+                self.prev_key
+            );
+        }
         if key == self.prev_key.as_slice() {
             // For old load data client, the row_id is empty. So we only need
             // to compare row_id when it's not empty.
             //
             // TODO(zeminzhou): remove this check after all clients are updated.
+            let prev_key = self.prev_key.as_slice();
+            let prev_row_id = self.prev_row_id.as_slice();
             if !row_id.is_empty() && row_id == self.prev_row_id.as_slice() {
                 return Ok(true);
             }
+            info!(
+                "found duplicate key, key: {}, row_id: {}, prev_key: {}, prev_row_id: {}",
+                hex::encode(key),
+                hex::encode(row_id),
+                hex::encode(prev_key),
+                hex::encode(prev_row_id)
+            );
             if self.duplicated_entries_size > MAX_DUP_SIZE {
                 return Err(Error::TooManyDuplicatedKeys(
                     self.duplicated_entries.len().to_string(),
@@ -263,6 +299,11 @@ impl MergeIterator {
         self.prev_val.extend_from_slice(val);
         self.prev_row_id.truncate(0);
         self.prev_row_id.extend_from_slice(row_id);
+        assert!(
+            !self.prev_row_id.is_empty(),
+            "prev_row_id should not be empty for key {:?}",
+            self.prev_key
+        );
         Ok(false)
     }
 }

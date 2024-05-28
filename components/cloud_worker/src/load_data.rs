@@ -214,7 +214,7 @@ pub(crate) async fn handle_load_data(
                     inner_key_off: None,
                     key_prefix: vec![],
                     encryption_key: None,
-                    new_client: Some(new_client),
+                    new_client,
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);

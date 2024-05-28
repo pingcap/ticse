@@ -227,7 +227,7 @@ pub struct TaskContext {
     pub key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     // TODO(zeminzhou): remove new_client field when the old client is deprecated.
-    pub new_client: Option<bool>,
+    pub new_client: bool,
 }
 
 #[derive(Clone)]
@@ -678,12 +678,17 @@ impl LoadTaskWorker {
             let val = chunk_data.slice(offset..offset + val_len as usize);
             offset += val_len as usize;
             let mut row_id = Bytes::default();
-            if self.task_ctx.new_client.is_some() && self.task_ctx.new_client.unwrap() {
+            if self.task_ctx.new_client {
                 let row_id_len = (&chunk_data[offset..]).get_u16_le();
                 offset += 2;
                 row_id = chunk_data.slice(offset..offset + row_id_len as usize);
                 offset += row_id_len as usize;
             }
+            assert!(
+                !row_id.is_empty(),
+                "row_id should not be empty for {:?}",
+                key
+            );
 
             let key_prefix = key.slice(..inner_key_off);
             if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
@@ -1753,6 +1758,11 @@ fn flush_to_local_file(
         buf.put_u32_le(pair.val.len() as u32);
         buf.extend_from_slice(pair.val.chunk());
         buf.put_u16_le(pair.row_id.len() as u16);
+        assert!(
+            !pair.row_id.is_empty(),
+            "row_id should not be empty for {:?}",
+            pair.key
+        );
         buf.extend_from_slice(pair.row_id.chunk());
         if buf.len() >= 128 * 1024 {
             writer.write_all(&buf)?;
