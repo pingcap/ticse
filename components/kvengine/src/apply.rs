@@ -831,7 +831,7 @@ impl EngineCore {
             snap_data.unloaded_tbls.clone(),
             vec![],
             old_data.limiter.clone(),
-            INITIAL_UPDATE_COUNTER,
+            NEW_DATA_UPDATE_COUNTER,
         );
         new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());
