@@ -742,7 +742,4 @@ mod tests {
     fn test_check_point_default() {
         let _ = LocalFileCheckPointStorage::binary_to_check_point("{}");
     }
-
-    #[test]
-    fn test_parser_str_to_checkpoint() {}
 }
