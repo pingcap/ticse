@@ -750,20 +750,17 @@ impl BackupCluster {
             let pd_client = cluster.pd_client.clone();
             let s3fs = cluster.dfs.clone();
             let keyspace_tag = cluster.tag().to_string();
-            let wal_rlog_files = None;
-            // TODO: Enable the following code after the implementation reads wal rlog files
-            // from the archive package.
-            // let wal_rlog_files = if cluster_backup_meta.is_lightweight {
-            //     if let Some(archive_reader) = &cluster.archive_reader {
-            //         let store_wal_rlog_files =
-            //             archive_reader.read_store_wal_rlog_files(store_id)?;
-            //         Some(store_wal_rlog_files)
-            //     } else {
-            //         None
-            //     }
-            // } else {
-            //     None
-            // };
+            let wal_rlog_files = if cluster_backup_meta.is_lightweight {
+                if let Some(archive_reader) = &cluster.archive_reader {
+                    let store_wal_rlog_files =
+                        archive_reader.read_store_wal_rlog_files(store_id)?;
+                    Some(store_wal_rlog_files)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             std::thread::spawn(move || {
                 let res = if let Some(wal_rlog_files) = wal_rlog_files {
                     BackupCluster::setup_lightweight_raft_engine_with_files(
@@ -784,6 +781,7 @@ impl BackupCluster {
                         s3fs,
                         keyspace_tag.clone(),
                         fetch_wal_timeout,
+                        archiving,
                     )
                 };
                 if res.is_err() {
@@ -832,6 +830,7 @@ impl BackupCluster {
         dfs: Arc<S3Fs>,
         tag: String,
         fetch_wal_timeout: Duration,
+        archiving: bool,
     ) -> Result<RfEngine> {
         let is_lightweight = cluster_backup.is_lightweight;
         let snap_epoch = if is_lightweight {
@@ -872,7 +871,7 @@ impl BackupCluster {
                     cluster_backup,
                     &rf_engine,
                     snap_epoch.unwrap(),
-                    false,
+                    archiving,
                     fetch_wal_timeout,
                     None,
                 ) {

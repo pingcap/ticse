@@ -700,6 +700,61 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
         });
 }
 
+pub fn get_archived_wals(
+    s3fs: &S3Fs,
+    date: String,
+    store_meta: &StoreMeta,
+) -> Result<Vec<(u32, Vec<Bytes>)>> {
+    let mut wals = Vec::with_capacity(store_meta.wal_metas.len());
+    let mut handles = vec![];
+    let runtime = s3fs.get_runtime();
+    for wal_meta in &store_meta.wal_metas {
+        let epoch = wal_meta.epoch_id;
+        for wal_chunk_address in &wal_meta.wal_chunk_addresses {
+            let key = format!(
+                "{:08x}/{:08x}/{:016x}",
+                epoch, wal_chunk_address.package_id, wal_chunk_address.offset
+            );
+            let wal_chunk_archive_addr = ArchiveAddress::new(date.clone(), *wal_chunk_address);
+            let fs = s3fs.clone();
+            handles.push(runtime.spawn(async move {
+                get_archived_object(&fs, wal_chunk_archive_addr)
+                    .await
+                    .map(|data| (key, epoch, data))
+            }));
+        }
+    }
+    let mut wal_chunks = vec![];
+    let mut errs = vec![];
+    for res in runtime.block_on(futures::future::join_all(handles)) {
+        match res.unwrap() {
+            Ok((key, epoch, data)) => {
+                wal_chunks.push((key, epoch, data));
+            }
+            Err(err) => {
+                errs.push(err);
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(Error::ArchiveError(format!("{:?}", errs)));
+    }
+    wal_chunks.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut last_wal = (0, vec![]);
+    for (_, epoch, data) in wal_chunks.into_iter() {
+        if epoch == last_wal.0 {
+            last_wal.1.push(data);
+            continue;
+        }
+        if !last_wal.1.is_empty() {
+            wals.push(last_wal)
+        }
+        last_wal = (epoch, vec![data]);
+    }
+    wals.push(last_wal);
+    Ok(wals)
+}
+
 pub fn get_not_found_files(s3fs: &S3Fs, file_ids: Vec<u64>) -> Result<Vec<u64>> {
     let (result_tx, result_rx) = tikv_util::mpsc::bounded(file_ids.len());
     let mut not_found_files = Vec::default();
@@ -1077,7 +1132,7 @@ impl ArchiveWriter {
             max_size,
             concurrency,
             package_id,
-            index: ArchiveIndex::new(ARCHIVE_INDEX_FORMAT_V1, meta_address),
+            index: ArchiveIndex::new(ARCHIVE_INDEX_FORMAT_V2, meta_address),
             buf,
             s3fs,
             date,
@@ -1317,20 +1372,7 @@ impl ArchiveReader {
             .s3fs
             .get_runtime()
             .block_on(get_archived_object(&self.s3fs, rlog_archive_addr))?;
-        let mut wals = Vec::with_capacity(store_meta.wal_metas.len());
-        for wal_meta in &store_meta.wal_metas {
-            let mut wal_chunks = Vec::with_capacity(wal_meta.wal_chunk_addresses.len());
-            for wal_chunk_address in &wal_meta.wal_chunk_addresses {
-                let wal_chunk_archive_addr =
-                    ArchiveAddress::new(self.start_date.clone(), *wal_chunk_address);
-                let wal_chunk = self
-                    .s3fs
-                    .get_runtime()
-                    .block_on(get_archived_object(&self.s3fs, wal_chunk_archive_addr))?;
-                wal_chunks.push(wal_chunk);
-            }
-            wals.push((wal_meta.epoch_id, wal_chunks));
-        }
+        let wals = get_archived_wals(&self.s3fs, self.start_date.clone(), &store_meta)?;
         let store_wal_rlog = StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
         info!("read {} done", store_wal_rlog);
         Ok(store_wal_rlog)
@@ -1530,6 +1572,27 @@ mod tests {
         let backup_date = chrono::Utc::now().date_naive();
         let format_date = archive_format_date(&backup_date);
         let mut writer = ArchiveWriter::new(1024, 16, s3fs.clone(), format_date.clone(), meta_data);
+
+        let get_snap_epoch = |i: u64| (i + 10) as u32;
+        let get_wal_epoch = |i: u64| (i + 11) as u32;
+        for i in 0..NUM_STORES {
+            let store_id = i;
+            let snap_epoch = get_snap_epoch(store_id);
+            let mut store_backup_meta = StoreBackupMeta::default();
+            store_backup_meta.set_store_id(store_id);
+            store_backup_meta.set_epoch(snap_epoch);
+            let snap_meta = Bytes::from(store_backup_meta.write_to_bytes().unwrap());
+            let snap_rlog = Bytes::from(format!("store:{}", store_id));
+            let wal_epoch = get_wal_epoch(store_id);
+            let wals = vec![(
+                wal_epoch,
+                vec![Bytes::from(format!("wal_epoch:{}", wal_epoch))],
+            )];
+            let store_wal_rlog_files =
+                StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
+            writer.append_store_wal_rlog_files(store_wal_rlog_files)
+        }
+
         let mut file_ids = Vec::with_capacity(NUM_FILE_IDS as usize);
         for file_id in 0..NUM_FILE_IDS {
             file_ids.push(file_id)
@@ -1546,6 +1609,8 @@ mod tests {
         });
         let (archive_index, data) = get_archive_index(&s3fs, format_date.clone()).unwrap();
         assert!(!data.is_empty());
+        assert_eq!(archive_index.version, ARCHIVE_INDEX_FORMAT_V2);
+        assert_eq!(archive_index.store_metas.len(), NUM_STORES as usize);
         assert_eq!(archive_index.sst_file_ids.len(), NUM_FILE_IDS as usize);
         {
             let meta_address = archive_index.meta_address;
@@ -1561,6 +1626,18 @@ mod tests {
             for i in 0..NUM_STORES {
                 assert_eq!(cluster_backup.stores[i as usize].store_id, i);
             }
+        }
+
+        for store_meta in &archive_index.store_metas {
+            assert_eq!(
+                store_meta.snapshot_epoch_id,
+                get_snap_epoch(store_meta.store_id)
+            );
+            assert_eq!(store_meta.wal_metas.len(), 1);
+            assert_eq!(
+                store_meta.wal_metas[0].epoch_id,
+                get_wal_epoch(store_meta.store_id)
+            );
         }
 
         for i in 0..NUM_FILE_IDS as usize {
@@ -1605,6 +1682,10 @@ mod tests {
         let first_date = chrono::Utc::now().date_naive() - chrono::Duration::days(NUM_DATES as i64);
         let get_date = |j: u64| first_date + chrono::Duration::days(j as i64);
         let get_num_stores = |j: u64| j + 8;
+        let get_snap_epoch = |j: u64| (j + 10) as u32;
+        let get_snap_rlog = |j: u64| Bytes::from(b"r".repeat(j as usize + 10).to_vec());
+        let get_wal_epoch = |j: u64| (j + 11) as u32;
+        let get_wal_chunk = |j: u64| Bytes::from(b"r".repeat(j as usize + 11).to_vec());
         let get_num_file_ids = |j: u64| j + 3;
         let get_file_id = |j: u64, i: u64| j * 1000 + i + 200;
         let get_sst_data =
@@ -1633,6 +1714,21 @@ mod tests {
             let format_date = archive_format_date(&backup_date);
             let mut writer =
                 ArchiveWriter::new(512, 16, s3fs.clone(), format_date.clone(), meta_data);
+
+            for i in 0..num_stores {
+                let store_id = i;
+                let snap_epoch = get_snap_epoch(store_id);
+                let mut store_backup_meta = StoreBackupMeta::default();
+                store_backup_meta.set_store_id(store_id);
+                let snap_meta = Bytes::from(store_backup_meta.write_to_bytes().unwrap());
+                let snap_rlog = get_snap_rlog(store_id);
+                let wal_epoch = get_wal_epoch(store_id);
+                let wals = vec![(wal_epoch, vec![get_wal_chunk(store_id)])];
+                let store_wal_rlog_files =
+                    StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
+                writer.append_store_wal_rlog_files(store_wal_rlog_files)
+            }
+
             let mut file_ids = Vec::with_capacity(num_file_ids as usize);
             for i in 0..num_file_ids {
                 let file_id = get_file_id(j, i);
@@ -1643,13 +1739,30 @@ mod tests {
         }
         let start_date = get_date(0);
         let reader = ArchiveReader::new(s3fs, &start_date).unwrap();
+        let num_stores = get_num_stores(0);
         {
             let cluster_backup_meta = reader.read_meta_file().unwrap();
             assert_eq!(cluster_backup_meta.cluster_id, CLUSTER_ID);
-            let num_stores = get_num_stores(0);
             assert_eq!(cluster_backup_meta.stores.len(), num_stores as usize);
             for i in 0..num_stores {
                 assert_eq!(cluster_backup_meta.stores[i as usize].store_id, i);
+            }
+        }
+        {
+            assert_eq!(reader.store_metas.len(), num_stores as usize);
+            for i in 0..num_stores {
+                let store_id = i;
+                let store_wal_rlog = reader.read_store_wal_rlog_files(store_id).unwrap();
+                assert_eq!(store_wal_rlog.snap_epoch, get_snap_epoch(store_id));
+                let mut store_backup_meta = StoreBackupMeta::default();
+                store_backup_meta
+                    .merge_from_bytes(store_wal_rlog.snap_meta.chunk())
+                    .unwrap();
+                assert_eq!(store_backup_meta.store_id, store_id);
+                assert_eq!(store_wal_rlog.snap_rlog, get_snap_rlog(store_id));
+                assert_eq!(store_wal_rlog.wals.len(), 1);
+                assert_eq!(store_wal_rlog.wals[0].0, get_wal_epoch(store_id));
+                assert_eq!(store_wal_rlog.wals[0].1[0], get_wal_chunk(store_id));
             }
         }
         for j in 0..NUM_DATES {

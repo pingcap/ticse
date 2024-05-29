@@ -452,7 +452,7 @@ fn collect_all_chunk_files(
         let (epoch_id, ..) = parse_wal_chunk_key(Some(&key)).unwrap();
 
         info!(
-            "wal chunk file {} epoch {} size {}",
+            "collect wal chunk file {} epoch {} size {}",
             key,
             epoch_id,
             value.len()

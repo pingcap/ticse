@@ -606,6 +606,11 @@ impl RfEngineCore {
         Ok(buf.len() - old_len)
     }
 
+    // Upload latest wal chunk to object storage
+    pub fn upload_wal_chunk(&self) {
+        self.task_sender.send(Task::Upload).unwrap();
+    }
+
     pub fn dump_wal_chunk(
         &self,
         epoch_id: u32,
