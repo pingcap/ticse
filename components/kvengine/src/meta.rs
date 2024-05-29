@@ -307,12 +307,6 @@ impl ShardMeta {
     }
 
     pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
-        debug_assert!(
-            cs.sequence > 0,
-            "{}: cs.sequence == 0, cs: {:?}",
-            self.tag(),
-            cs
-        );
         if cs.sequence > 0 && self.seq >= cs.sequence {
             info!(
                 "{} skip duplicated change {:?}, meta_seq {}",
