@@ -316,10 +316,13 @@ impl Engine {
                 old_shard.range,
             );
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
-            old_shard.set_data(ShardData::new_empty(
-                old_shard.range.clone(),
-                old_shard.get_data().limiter.clone(),
-            ));
+            old_shard.set_data_opt(
+                ShardData::new_empty(
+                    old_shard.range.clone(),
+                    old_shard.get_data().limiter.clone(),
+                ),
+                false,
+            );
         }
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
