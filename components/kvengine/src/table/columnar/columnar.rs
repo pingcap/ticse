@@ -1131,6 +1131,8 @@ impl UnionIterator {
         } else {
             if self.file_valid {
                 self.current_handle = self.file_iter.get_int(0);
+            } else if self.mem_valid {
+                self.current_handle = self.mem_iter.get_int(0);
             }
             self.file_valid
         }

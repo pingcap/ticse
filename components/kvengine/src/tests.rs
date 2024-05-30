@@ -1612,6 +1612,50 @@ fn test_columnar_major_compaction() {
     assert!(verify_row_data_with_columnar(1, &shard, &schema));
 }
 
+#[test]
+fn test_columnar_union_iterate() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+
+    {
+        let wb = load_data_for_columnar(1, shard_id, &schema, 0, 600, 100, 0.0);
+        write_data(wb, &apply_tx);
+    }
+    let shard = engine.get_shard(5).unwrap();
+    let id_ver = shard.id_ver();
+    // Trigger flush with columnar.
+    trigger_columnar_compact_for_test(&engine, id_ver, 0);
+    // Wait flush done.
+    let ok = try_wait(
+        || {
+            shard.get_data().mem_tbls.len() == 1
+                && shard.get_data().mem_tbls[0].is_empty()
+                && !shard.get_data().columnar_files.is_empty()
+        },
+        5,
+    );
+    info!("mem_tbls count: {:?}", shard.get_data().mem_tbls.len());
+    assert!(ok, "flush failed");
+    // Write more data to mem_tbls.
+    {
+        let wb = load_data_for_columnar(1, shard_id, &schema, 300, 900, 200, 0.0);
+        write_data(wb, &apply_tx);
+    }
+    // Delete some data.
+    {
+        let wb = del_data_for_columnar(1, shard_id, schema.table_id, 100, 200, 300);
+        write_data(wb, &apply_tx);
+    }
+    // Verify data in row with columnar.
+    let ok = verify_row_data_with_columnar(1, &shard, &schema);
+    assert!(ok);
+}
+
 fn trigger_columnar_compact_for_test(engine: &Engine, id_ver: IdVer, compact_tp: u8) {
     let shard = engine.get_shard_with_ver(id_ver.id, id_ver.ver).unwrap();
     match compact_tp {
@@ -1695,6 +1739,25 @@ fn load_data_for_columnar(
         let (key, val) = encode_row(schema.table_id, handle, columns);
         let outer_key = [keyspace_prefix.as_slice(), &key].concat();
         wb.put(WRITE_CF, &outer_key, &val, 0, &[], version);
+    }
+    wb
+}
+
+fn del_data_for_columnar(
+    keyspace_id: u32,
+    region_id: u64,
+    table_id: i64,
+    start_handle: i64,
+    end_handle: i64,
+    version: u64,
+) -> WriteBatch {
+    let mut wb = WriteBatch::new(region_id, 4);
+    let keyspace_prefix = keyspace_prefix(keyspace_id);
+    let decoder = RowDecoder {};
+    for handle in start_handle..end_handle {
+        let key = decoder.encode_row_key(table_id, handle);
+        let outer_key = [keyspace_prefix.as_slice(), &key].concat();
+        wb.put(WRITE_CF, &outer_key, &[], 0, &[], version);
     }
     wb
 }
@@ -1815,6 +1878,12 @@ fn verify_row_data_with_columnar(keyspace_id: u32, shard: &Arc<Shard>, schema: &
     while row_iter.valid() && columnar_iter.valid() {
         if let Some((_, handle)) = row_decoder.parse_row_key(&row_iter.key()[4..]) {
             assert_eq!(handle, columnar_iter.current_handle());
+            if row_iter.val().is_empty() {
+                assert!(columnar_iter.is_user_deleted());
+                row_iter.next();
+                columnar_iter.next();
+                continue;
+            }
             let row_slice = RowSlice::from_bytes(row_iter.val()).unwrap();
             if let Some((start, end)) = row_slice.search_in_non_null_ids(1 as i64).unwrap() {
                 let col_val = &row_slice.values()[start..end];
