@@ -1780,12 +1780,7 @@ impl<'a> PreprocessRef<'a> {
         ctx: &mut PreprocessContext<'_>,
         entry: &Entry,
     ) -> Option<Error> {
-        debug_assert!(
-            entry.index > 0,
-            "{} entry.index == 0, entry: {:?}",
-            self.tag(),
-            entry
-        );
+        debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
         let mut preprocess_err = None;
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
             return None;
@@ -2024,7 +2019,7 @@ impl<'a> PreprocessRef<'a> {
             return Err(err);
         }
         let shard_meta = self.shard_meta();
-        if entry.index > 0 && shard_meta.seq >= entry.index {
+        if shard_meta.seq >= entry.index {
             // Duplicated split should happen only in restore snapshot. In this scene, the
             // split must be denied by txn file locks. So skip preprocess &
             // apply.
@@ -2168,7 +2163,7 @@ impl<'a> PreprocessRef<'a> {
     ) {
         let tag = self.tag();
         let shard_meta = self.shard_meta();
-        if entry.index > 0 && shard_meta.seq >= entry.index {
+        if shard_meta.seq >= entry.index {
             // Duplicated prepare merge should happen only in restore snapshot. In this
             // scene, the prepare merge must be denied by txn file locks. So
             // skip preprocess & apply.
