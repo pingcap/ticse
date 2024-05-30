@@ -161,9 +161,9 @@ impl Engine {
         });
         let version = shard.get_base_version() + wb.sequence;
         self.update_write_batch_version(wb, version);
-        let data = shard.get_data();
+        let mut data = shard.get_data();
         let snap = shard.new_snap_access();
-        let mem_tbl = data.get_writable_mem_table();
+        let mut mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
             mem_tbl
                 .get_cf(cf)
@@ -246,6 +246,9 @@ impl Engine {
                         wb.set_switch_mem_table();
                     }
                     need_refresh_shard_states = true;
+
+                    data = shard.get_data();
+                    mem_tbl = data.get_writable_mem_table();
                 }
                 _ => {
                     shard.properties.set(k.as_str(), v.chunk());
@@ -256,7 +259,7 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
-        let size = shard.get_data().get_writable_mem_table().size();
+        let size = mem_tbl.size();
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false);
             if let Err(err) = self.trigger_flush(&shard) {
