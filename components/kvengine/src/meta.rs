@@ -189,7 +189,7 @@ impl ShardMeta {
     }
 
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
-        // TODO: remove this assert.
+        // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
         self.seq = cs.sequence;
         if cs.has_initial_flush() {
@@ -307,7 +307,7 @@ impl ShardMeta {
     }
 
     pub fn is_duplicated_change_set(&self, cs: &mut pb::ChangeSet) -> bool {
-        // TODO: remove this assert.
+        // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
         if self.seq >= cs.sequence {
             info!(
