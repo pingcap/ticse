@@ -3,24 +3,16 @@
 #
 # It contains all the tools necessary to reproduce official production builds of TiKV
 
-# We need to use CentOS 7 because many of our users choose this as their deploy machine.
-# Since the glibc it uses (2.17) is from 2012 (https://sourceware.org/glibc/wiki/Glibc%20Timeline)
-# it is our lowest common denominator in terms of distro support.
-
 # Some commands in this script are structured in order to reduce the number of layers Docker
 # generates. Unfortunately Docker is limited to only 125 layers:
 # https://github.com/moby/moby/blob/a9507c6f76627fdc092edc542d5a7ef4a6df5eec/layer/layer.go#L50-L53
 
-# We require epel packages, so enable the fedora EPEL repo then install dependencies.
-# Install the system dependencies
-# Attempt to clean and rebuild the cache to avoid 404s
-
-# To avoid rebuilds we first install all Cargo dependencies
-
-
 # The prepare image avoid ruining the cache of the builder
-FROM centos:7.9.2009 as prepare
+FROM amazonlinux:2023.4.20240416.0 as prepare
 WORKDIR /tikv
+
+RUN yum install -y findutils && \
+    yum clean all
 
 # This step will always ruin the cache
 # There isn't a way with docker to wildcard COPY and preserve the directory structure
@@ -33,21 +25,13 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
   ; done
 
 
-FROM centos:7.9.2009 as builder
+FROM amazonlinux:2023.4.20240416.0 as builder
 
-RUN yum install -y epel-release && \
-    yum clean all && \
-    yum makecache
-
-RUN yum install -y centos-release-scl && \
-    yum install -y \
-      devtoolset-8 \
-      perl cmake3 perl-IPC-Cmd && \
+RUN yum install -y \
+      perl cmake git && \
+    yum groupinstall -y "Development Tools" && \
     yum clean all
 
-# CentOS gives cmake 3 a weird binary name, so we link it to something more normal
-# This is required by many build scripts, including ours.
-RUN ln -s /usr/bin/cmake3 /usr/bin/cmake
 ENV LIBRARY_PATH /usr/local/lib:$LIBRARY_PATH
 ENV LD_LIBRARY_PATH /usr/local/lib:$LD_LIBRARY_PATH
 
@@ -96,14 +80,13 @@ ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 # Use --mount=type=cache for the dependencies. Ref: https://github.com/moby/buildkit/blob/v0.10/frontend/dockerfile/docs/syntax.md#run---mounttypecache
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
-    --mount=type=cache,target=/tikv/target,sharing=locked \
-    source /opt/rh/devtoolset-8/enable && make release \
+    make release \
     && cp /tikv/target/release/tikv-server /tikv-server \
     && cp /tikv/target/release/cse-ctl /cse-ctl \
     && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
-FROM amazonlinux:2022.0.20220504.1
+FROM amazonlinux:2023.4.20240416.0
 COPY --from=builder /tikv-server /tikv-server
 COPY --from=builder /cse-ctl /cse-ctl
 COPY --from=builder /tikv-worker /tikv-worker
