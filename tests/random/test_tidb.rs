@@ -25,7 +25,7 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::{test_txn_file::TXN_CHUNK_MAX_SIZE, *};
+use crate::{test_jepsen::*, test_txn_file::TXN_CHUNK_MAX_SIZE, *};
 
 const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
@@ -37,6 +37,8 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 // Test on only one keyspace to simulate a heavy tenant. Scenes of multiple
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
+const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
+
 const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
 
@@ -58,16 +60,20 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const TIDB_LOG_LEVEL: &str = "info";
 
+const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
+const TPC_USE_TXN_FILE_RATIO: f64 = 0.8;
+
+const JEPSEN_BANK_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_BANK_WORKLOAD";
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
-const TXN_FILE_MIN_SIZE: u64 = 64;
+pub(crate) const TXN_FILE_MIN_SIZE: u64 = 64;
 
 #[test]
 fn test_random_with_tidb() {
@@ -110,28 +116,61 @@ fn test_random_with_tidb() {
         },
     ));
 
+    let tpc_switch_on = std::env::var(TPC_WORKLOAD_SWITCH_ENV_KEY)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1)
+        > 0;
+    let jepsen_bank_switch_on = std::env::var(JEPSEN_BANK_WORKLOAD_SWITCH_ENV_KEY)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1)
+        > 0;
+
     let mut rng = thread_rng();
-    let use_txn_file = rng.gen_ratio(3, 4);
+    let tpc_use_txn_file = rng.gen_bool(TPC_USE_TXN_FILE_RATIO);
 
-    runtime.block_on(prepare_tpcc(
-        tc.clone(),
-        keyspace_manager.clone(),
-        &tpc_bin,
-        &keyspace_manager.get_all_keyspaces(),
-        use_txn_file,
-    ));
-
-    let mut async_handles = vec![];
-    for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
-        async_handles.push(spawn_tpcc(
+    let mut prepare_tasks = vec![];
+    if tpc_switch_on {
+        let all_keyspaces = keyspace_manager.get_all_keyspaces();
+        prepare_tasks.push(runtime.spawn(prepare_tpcc(
             tc.clone(),
             keyspace_manager.clone(),
-            &tpc_bin,
-            tpc_idx,
-            TPCC_RUN_DURATION,
-            TEST_DURATION,
-        ));
+            tpc_bin.clone(),
+            all_keyspaces,
+            tpc_use_txn_file,
+        )));
     }
+    if jepsen_bank_switch_on {
+        prepare_tasks.push(runtime.spawn(prepare_jepsen_bank(
+            tc.clone(),
+            keyspace_manager.clone(),
+            JEPSEN_WORKLOAD_KEYSPACE,
+        )));
+    }
+    runtime.block_on(futures::future::join_all(prepare_tasks));
+
+    let mut async_handles = vec![];
+    if tpc_switch_on {
+        for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+            async_handles.push(spawn_tpcc(
+                tc.clone(),
+                keyspace_manager.clone(),
+                &tpc_bin,
+                tpc_idx,
+                TPCC_RUN_DURATION,
+                TEST_DURATION,
+            ));
+        }
+    }
+    if jepsen_bank_switch_on {
+        async_handles.push(runtime.spawn(run_jepsen_bank(
+            tc.clone(),
+            keyspace_manager,
+            JEPSEN_WORKLOAD_KEYSPACE,
+            TEST_DURATION,
+        )));
+    }
+
+    assert!(!async_handles.is_empty(), "no workload to run");
     async_handles.push(spawn_restart_tso_svc(
         tc.clone(),
         Duration::from_secs(10),
@@ -160,7 +199,7 @@ fn test_random_with_tidb() {
         stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
-        verify_cluster(&mut cluster, use_txn_file).await;
+        verify_cluster(&mut cluster, tpc_use_txn_file).await;
     });
 
     // Stop cluster.
@@ -182,9 +221,10 @@ fn test_random_with_tidb() {
     let total_manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
     let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
     let total_tpcc_txns = TPCC_COUNTER.load(Ordering::SeqCst);
+    let total_jepsen_bank = JEPSEN_BANK_TXN_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {}",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -200,6 +240,7 @@ fn test_random_with_tidb() {
         total_manual_major_compact,
         total_gc_resolved_locks,
         total_tpcc_txns,
+        total_jepsen_bank,
     );
 
     tc.pd.stop_all();
@@ -396,7 +437,7 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
-async fn verify_cluster(cluster: &mut ServerCluster, use_txn_file: bool) {
+async fn verify_cluster(cluster: &mut ServerCluster, tpc_use_txn_file: bool) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -427,21 +468,21 @@ async fn verify_cluster(cluster: &mut ServerCluster, use_txn_file: bool) {
     )
     .expect("check_buckets failed");
 
-    check_tpc(use_txn_file);
+    check_tpc(tpc_use_txn_file);
 }
 
 async fn prepare_tpcc(
     tc: TidbCluster,
     keyspace_manager: KeyspaceManager,
-    tpc_bin: &str,
-    keyspace_ids: &[u32],
+    tpc_bin: String,
+    keyspace_ids: Vec<u32>,
     use_txn_file: bool,
 ) {
     let mut handles = Vec::with_capacity(TPCC_WORKLOAD_CONCURRENCY);
     for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
         let tc = tc.clone();
         let keyspace_manager = keyspace_manager.clone();
-        let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
+        let tpc_bin = PathBuf::from_str(&tpc_bin).unwrap();
         let keyspace_ids = keyspace_ids.to_vec();
         let task = async move {
             let db = db_name_by_tpc_idx(tpc_idx);

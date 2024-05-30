@@ -297,7 +297,7 @@ fn test_random_all() {
     );
 }
 
-fn prepare_cluster(
+pub(crate) fn prepare_cluster(
     dfs_config: &DFSConfig,
     security_conf: &SecurityConfig,
     nodes_count: usize,
