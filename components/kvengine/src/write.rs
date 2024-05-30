@@ -257,7 +257,7 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
-        let size = shard.get_data().get_writable_mem_table().size();
+        let size = mem_tbl.size();
         info!("{} write", shard.tag(); "size" => size, "seq" => wb.sequence, "ver" => version);
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false);
@@ -296,7 +296,6 @@ impl Engine {
         // commit txn files will be added to the writable mem-table.
         let mut mem_tbls = old_data.mem_tbls.clone();
         if is_commit {
-            debug!("{} write txn file ref, add to mem-table", shard.tag(); "txn_file" => ?txn_file);
             mem_tbls[0] = old_data
                 .get_writable_mem_table()
                 .add_write_cf_txn_files(txn_file);
@@ -340,15 +339,12 @@ impl Engine {
             .position(|x| x.start_ts() == txn_file.start_ts())
         {
             if is_commit_or_rollback {
-                let old_ref = shard_lock_txn_files.remove(idx);
-                debug!("{} merge lock txn files, remove by commit/rollback", shard.tag(); "idx" => idx, "old_ref" => ?old_ref, "txn_file" => ?txn_file, "size" => txn_file.size());
+                shard_lock_txn_files.remove(idx);
             } else {
-                let old_ref = std::mem::replace(&mut shard_lock_txn_files[idx], txn_file.clone());
-                debug!("{} merge lock txn files, replace by lock", shard.tag(); "idx" => idx, "old_ref" => ?old_ref, "txn_file" => ?txn_file, "size" => txn_file.size());
+                shard_lock_txn_files[idx] = txn_file.clone()
             }
         } else {
             debug_assert!(!is_commit_or_rollback);
-            debug!("{} merge lock txn files, push by lock", shard.tag(); "idx" => shard_lock_txn_files.len(), "txn_file" => ?txn_file, "size" => txn_file.size());
             shard_lock_txn_files.push(txn_file.clone());
         }
         info!("{} merge lock txn files", shard.tag(); "shard_lock_txn_files (merged)" => ?shard_lock_txn_files);

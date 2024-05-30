@@ -553,11 +553,6 @@ impl Applier {
                                 lock_txn_file,
                             );
                         });
-                    debug!(
-                        "{} apply txn file ref: primary lock {:?}",
-                        self.tag(),
-                        primary_lock
-                    );
                     if primary_lock.lock_type == LockType::Lock {
                         let op_lock_key = encode_extra_txn_status_key(primary_key, start_ts);
                         let user_meta = UserMeta::new(start_ts, txn_file_um.commit_ts).to_array();
@@ -575,7 +570,6 @@ impl Applier {
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
-        debug!("{} apply txn file ref", self.tag(); "wb.property(TXN_FILE_REF)" => ?txn_file_refs);
         wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
     }
 

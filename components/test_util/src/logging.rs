@@ -97,7 +97,7 @@ impl Drop for CaseTraceLogger {
 
 // A help function to initial logger.
 pub fn init_log_for_test() {
-    let _ = init_log_for_test_with_opt(false);
+    init_log_for_test_with_opt(false);
 }
 
 /// AsyncLoggerGuard is used to collect remaining logs in the async logger on
@@ -136,8 +136,7 @@ pub fn init_log_for_test_async() -> Option<AsyncLoggerGuard> {
     init_log_for_test_with_opt(true)
 }
 
-#[must_use]
-pub fn init_log_for_test_with_opt(use_async: bool) -> Option<AsyncLoggerGuard> {
+fn init_log_for_test_with_opt(use_async: bool) -> Option<AsyncLoggerGuard> {
     let mut guard = None;
     static START: Once = Once::new();
     START.call_once(|| {
