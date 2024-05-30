@@ -13,8 +13,9 @@ pub mod tests {
         columnar::{
             builder::{ColumnarTableBuilder, SchemaLoader},
             columnar::{
-                ColumnType, ColumnarFile, MemReader, Schema, UnionIterator, COLUMN_TYPE_BYTES,
-                COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID, VERSION_COL_ID,
+                ColumnType, ColumnarFile, MemReader, Schema, UnionIterator, COLUMN_TYPE_BYTE,
+                COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID,
+                VERSION_COL_ID,
             },
             row_decoder::RowDecoder,
         },
@@ -137,7 +138,7 @@ pub mod tests {
             schema_loader.schema_version.insert(1, 1);
             schema_loader.add_column(1, 100, EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None);
             schema_loader.add_column(1, 100, VERSION_COL_ID, COLUMN_TYPE_I64, None);
-            schema_loader.add_column(1, 100, TAG_COL_ID, COLUMN_TYPE_I64, None);
+            schema_loader.add_column(1, 100, TAG_COL_ID, COLUMN_TYPE_BYTE, None);
             schema_loader.add_column(1, 100, 1, COLUMN_TYPE_BYTES, None);
             schema_loader
         }

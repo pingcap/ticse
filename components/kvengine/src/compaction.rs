@@ -21,7 +21,10 @@ use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
-use table::columnar::builder::NO_COMPRESSION;
+use table::columnar::{
+    builder::NO_COMPRESSION,
+    columnar::{COLUMN_DEL_FLAG, COLUMN_NORMAL_FLAG, COLUMN_TOMBSTONE_FLAG, COL_ID_OFFSET},
+};
 use tikv_util::mpsc;
 
 use self::{
@@ -2779,8 +2782,6 @@ fn compact_for_columnar(
         .map(|s| (s.table_id, s.clone()))
         .collect::<HashMap<i64, Schema>>();
     let mut all_readers_map = HashMap::new();
-    // TODO: if there are columnar exist, we can assure that only one table in
-    // columnar file?
     for tbl in columnar_tables {
         for reader in tbl.new_all_readers(Some(&schema_map)) {
             let table_id = reader.table_id();
@@ -2831,21 +2832,23 @@ fn compact_for_columnar(
             }
             columnar_builder.current_builder.columns[0].append_int(handle);
             columnar_builder.current_builder.columns[1].append_int(version);
-            if iter.is_deleted() {
-                columnar_builder.current_builder.columns[2].append_deleted(true);
-            } else {
-                columnar_builder.current_builder.columns[2].append_deleted(false);
+            let mut flag = COLUMN_NORMAL_FLAG;
+            if iter.is_deleted() || (version as u64 <= safe_ts && iter.is_user_deleted()) {
+                flag = COLUMN_TOMBSTONE_FLAG;
+            } else if iter.is_user_deleted() {
+                flag = COLUMN_DEL_FLAG;
             }
+            columnar_builder.current_builder.columns[2].append_deleted(flag);
             for (offset, (col_id, col_type, ci)) in schema.columns.iter().enumerate() {
-                if offset <= 2 {
+                if offset < COL_ID_OFFSET {
                     continue;
                 }
                 assert!(ci.is_some());
                 let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
 
-                // If the row is deleted, we full fill with default column value.
-                if iter.is_deleted() {
-                    columnar_builder.current_builder.columns[offset].append_default(&default_value);
+                // If the row is deleted, we can full fill with null.
+                if iter.is_deleted() || iter.is_user_deleted() {
+                    columnar_builder.current_builder.columns[offset].append_null();
                     continue;
                 }
                 let old_offset = iter.column_offset(*col_id);
@@ -2919,7 +2922,7 @@ fn compact_for_columnar(
 fn transform_for_columnar(
     ctx: &CompactionCtx,
     iter: &mut Box<dyn Iterator>,
-    safe_ts: u64,
+    _safe_ts: u64,
     opts: dfs::Options,
     target_lvl: u32,
     columnar_config: &ColumnarTableBuildOptions,
@@ -2946,6 +2949,7 @@ fn transform_for_columnar(
         let key = iter.key();
         let mut value = iter.value();
         if value.is_deleted() {
+            // Ignore all older versions of the tombstone key.
             iter.next();
             continue;
         }
@@ -2965,13 +2969,21 @@ fn transform_for_columnar(
             iter.next();
             continue;
         }
-        let user_meta = value.user_meta();
-        if user_meta.len() == USER_META_SIZE {
-            let um = UserMeta::from_slice(user_meta);
-            if um.commit_ts < safe_ts && value.is_value_empty() {
-                iter.next_all_version();
-                continue;
+        // The key is deleted by user.
+        // We don't take safe_ts into consideration here. Old version will be cleaned in
+        // GC.
+        if value.is_empty() {
+            columnar_builder.current_builder.columns[0].append_int(handle);
+            columnar_builder.current_builder.columns[1].append_int(value.version as i64);
+            columnar_builder.current_builder.columns[2].append_deleted(COLUMN_DEL_FLAG);
+            for offset in 0..columnar_builder.current_builder.columns.len() {
+                if offset < COL_ID_OFFSET {
+                    continue;
+                }
+                columnar_builder.current_builder.columns[offset].append_null();
             }
+            iter.next_all_version();
+            continue;
         }
         if value.is_blob_ref() {
             let blob_ref = value.get_blob_ref();

@@ -11,7 +11,6 @@ use bytes::Buf;
 use schema::schema::ColumnInfo;
 use tidb_query_datatype::{codec::Datum, expr::EvalContext};
 
-use super::builder::PACK_TYPE_DELETED_BITMAP;
 use crate::{
     table::{
         columnar::{
@@ -31,7 +30,11 @@ pub const COLUMN_TYPE_I64: ColumnType = 0;
 pub const COLUMN_TYPE_F32: ColumnType = 1;
 pub const COLUMN_TYPE_BYTES: ColumnType = 2;
 pub const COLUMN_TYPE_DECIMAL: ColumnType = 3;
-pub const COLUMN_TYPE_BIT: ColumnType = 4; // Deleted mark column.
+pub const COLUMN_TYPE_BYTE: ColumnType = 4; // Deleted/Tombstone mark column.
+
+pub const COLUMN_NORMAL_FLAG: u8 = 0;
+pub const COLUMN_DEL_FLAG: u8 = 1;
+pub const COLUMN_TOMBSTONE_FLAG: u8 = 2;
 
 pub const EXTRA_HANDLE_COL_ID: i32 = -1;
 pub const VERSION_COL_ID: i32 = -1024;
@@ -464,6 +467,11 @@ impl ColumnarReader for ColumnarFileReader {
         column.is_deleted(self.row_idx)
     }
 
+    fn is_user_deleted(&self) -> bool {
+        let column = &self.pack.columns[2];
+        column.is_user_deleted(self.row_idx)
+    }
+
     fn column_id(&self, column_off: usize) -> i32 {
         self.read_cols[column_off].0
     }
@@ -530,7 +538,6 @@ pub struct ColumnPack {
     data: Vec<u8>,
     offsets: Vec<u8>,
     null_bitmap: Bitmap,
-    deleted_bitmap: Bitmap,
 }
 
 impl ColumnPack {
@@ -544,9 +551,7 @@ impl ColumnPack {
         let mut column_pack = Self::default();
         column_pack.fixed_size = Self::get_fix_size(col_type);
 
-        // For bit column, no needed to reserve data.
-        if column_pack.fixed_size == 1 {
-        } else if column_pack.fixed_size > 1 {
+        if column_pack.fixed_size > 0 {
             column_pack.data.reserve(num_rows * column_pack.fixed_size);
         } else {
             column_pack.data.reserve(num_rows * 8);
@@ -568,7 +573,7 @@ impl ColumnPack {
         } else {
             self.count * self.fixed_size
         };
-        let mut bitmap_idx = data_len;
+        let bitmap_idx = data_len;
         // Load null bitmap
         if bitmap_idx < end_off {
             let pack_type = self.data[bitmap_idx];
@@ -579,24 +584,11 @@ impl ColumnPack {
                 self.null_bitmap
                     .buf
                     .extend_from_slice(&self.data[bitmap_begin..bitmap_end]);
-                bitmap_idx = bitmap_end;
             }
         } else {
             self.null_bitmap.buf.truncate(0);
         }
-        // Load deleted bitmap
-        if bitmap_idx < end_off {
-            if self.data[bitmap_idx] == PACK_TYPE_DELETED_BITMAP {
-                let bitmap_begin = bitmap_idx + 1;
-                let bitmap_end = bitmap_begin + (self.count + 7) / 8;
-                self.deleted_bitmap.buf.truncate(0);
-                self.deleted_bitmap
-                    .buf
-                    .extend_from_slice(&self.data[bitmap_begin..bitmap_end]);
-            }
-        } else {
-            self.deleted_bitmap.buf.truncate(0);
-        }
+
         self.data.truncate(data_len);
     }
 
@@ -605,11 +597,7 @@ impl ColumnPack {
     }
 
     pub fn data_len(&self) -> usize {
-        self.data.len()
-            + self.offsets.len()
-            + self.null_bitmap.buf.len()
-            + self.deleted_bitmap.buf.len()
-            + 4
+        self.data.len() + self.offsets.len() + self.null_bitmap.buf.len() + 4
     }
 
     pub fn append_bytes(&mut self, val: &[u8]) {
@@ -630,16 +618,13 @@ impl ColumnPack {
         self.count += 1;
     }
 
-    pub fn append_deleted(&mut self, v: bool) {
-        if v {
-            self.deleted_bitmap.append_on(self.count);
-        }
+    pub fn append_deleted(&mut self, v: u8) {
+        self.data.push(v);
         self.count += 1;
     }
 
     fn append_default(&mut self) {
-        if self.fixed_size == 1 {
-        } else if self.fixed_size > 1 {
+        if self.fixed_size > 0 {
             self.data.resize(self.data.len() + self.fixed_size, 0);
         } else {
             self.offsets
@@ -652,11 +637,6 @@ impl ColumnPack {
             self.null_bitmap.finish(self.count);
             self.data.push(PACK_TYPE_NULL_BITMAP);
             self.data.extend_from_slice(&self.null_bitmap.buf);
-        }
-        if !self.deleted_bitmap.is_empty() {
-            self.deleted_bitmap.finish(self.count);
-            self.data.push(PACK_TYPE_DELETED_BITMAP);
-            self.data.extend_from_slice(&self.deleted_bitmap.buf);
         }
         if !self.offsets.is_empty() {
             self.data.extend_from_slice(&self.offsets);
@@ -682,7 +662,7 @@ impl ColumnPack {
         } else {
             column_pack.count * column_pack.fixed_size
         };
-        let mut bitmap_idx = data_len;
+        let bitmap_idx = data_len;
         // Load null bitmap
         if bitmap_idx < end_off {
             let pack_type = data[bitmap_idx];
@@ -690,21 +670,6 @@ impl ColumnPack {
                 let bitmap_begin = bitmap_idx + 1;
                 let bitmap_end = bitmap_begin + (column_pack.count + 7) / 8;
                 column_pack.null_bitmap = Bitmap::from_buf(data[bitmap_begin..bitmap_end].to_vec());
-                info!(
-                    "load column pack from_bytes, null_bitmap len: {}, count: {}",
-                    bitmap_end - bitmap_begin,
-                    column_pack.count
-                );
-                bitmap_idx = bitmap_end;
-            }
-        }
-        // Load deleted bitmap
-        if bitmap_idx < end_off {
-            if data[bitmap_idx] == PACK_TYPE_DELETED_BITMAP {
-                let bitmap_begin = bitmap_idx + 1;
-                let bitmap_end = bitmap_begin + (column_pack.count + 7) / 8;
-                column_pack.deleted_bitmap =
-                    Bitmap::from_buf(data[bitmap_begin..bitmap_end].to_vec());
             }
         }
         data.truncate(data_len);
@@ -715,7 +680,7 @@ impl ColumnPack {
     fn get_fix_size(col_tp: u8) -> usize {
         match col_tp {
             COLUMN_TYPE_I64 => 8,
-            COLUMN_TYPE_BIT => 1,
+            COLUMN_TYPE_BYTE => 1,
             _ => 0,
         }
     }
@@ -724,7 +689,6 @@ impl ColumnPack {
         self.data.truncate(0);
         self.offsets.truncate(0);
         self.null_bitmap.buf.truncate(0);
-        self.deleted_bitmap.buf.truncate(0);
         self.count = 0;
     }
 
@@ -746,10 +710,13 @@ impl ColumnPack {
     }
 
     pub fn is_deleted(&self, idx: usize) -> bool {
-        if self.deleted_bitmap.is_empty() {
-            return false;
-        }
-        self.deleted_bitmap.get(idx)
+        assert_eq!(self.fixed_size, 1);
+        self.data[idx] == COLUMN_TOMBSTONE_FLAG
+    }
+
+    pub fn is_user_deleted(&self, idx: usize) -> bool {
+        assert_eq!(self.fixed_size, 1);
+        self.data[idx] == COLUMN_DEL_FLAG
     }
 
     pub fn get_int(&self, idx: usize) -> i64 {
@@ -789,11 +756,13 @@ pub trait ColumnarReader {
     fn get_int(&self, column_off: usize) -> i64;
     fn is_null(&self, column_off: usize) -> bool;
     fn is_deleted(&self) -> bool;
+    fn is_user_deleted(&self) -> bool;
     fn column_id(&self, _column_off: usize) -> i32;
     fn table_id(&self) -> i64;
     fn column_offset(&self, column_id: i32) -> Option<usize>;
 }
 
+#[allow(dead_code)]
 pub struct MergeIterator<R: ColumnarReader> {
     pub(crate) schema: Schema,
     heap: Vec<Box<R>>,
@@ -903,6 +872,10 @@ impl<R: ColumnarReader> MergeIterator<R> {
         self.heap[0].is_deleted()
     }
 
+    pub fn is_user_deleted(&self) -> bool {
+        self.heap[0].is_user_deleted()
+    }
+
     pub fn column_id(&self, column_off: usize) -> i32 {
         self.heap[0].column_id(column_off)
     }
@@ -937,8 +910,8 @@ impl RowBuf {
         self.nulls.push(false);
     }
 
-    pub fn append_deleted(&mut self, v: bool) {
-        self.data.push(if v { 1 } else { 0 });
+    pub fn append_deleted(&mut self, v: u8) {
+        self.data.push(v);
         self.offsets.push(self.data.len());
         self.nulls.push(false);
     }
@@ -954,11 +927,26 @@ impl RowBuf {
     }
 
     pub fn get_int(&self, col_off: usize) -> i64 {
-        (&self.data[col_off * 8..]).get_i64_le()
+        let start_off = if col_off == 0 {
+            0
+        } else {
+            self.offsets[col_off - 1]
+        };
+        (&self.data[start_off..]).get_i64_le()
     }
 
     pub fn is_null(&self, col_off: usize) -> bool {
         self.nulls[col_off]
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        let start_off = self.offsets[COL_ID_OFFSET - 1] - 1;
+        self.data[start_off] == COLUMN_TOMBSTONE_FLAG
+    }
+
+    pub fn is_user_deleted(&self) -> bool {
+        let start_off = self.offsets[COL_ID_OFFSET - 1] - 1;
+        self.data[start_off] == COLUMN_DEL_FLAG
     }
 
     fn reset(&mut self) {
@@ -998,14 +986,29 @@ impl MemReader {
                 return;
             }
             let val = self.skl.value();
+            let value = val.get_value();
+            if value.is_empty() {
+                self.row_buf.append_int(handle);
+                self.row_buf.append_int(val.version as i64);
+                self.row_buf.append_deleted(COLUMN_DEL_FLAG);
+                for offset in 0..self.schema.columns.iter().len() {
+                    if offset < COL_ID_OFFSET {
+                        continue;
+                    }
+                    self.row_buf.append_null();
+                }
+                return;
+            }
             self.decoder.decode_row_to_row_buf(
                 &self.schema,
                 &mut self.row_buf,
                 handle,
+                COLUMN_NORMAL_FLAG,
                 val.version,
-                val.get_value(),
+                value,
             );
         }
+        return;
     }
 }
 
@@ -1046,7 +1049,11 @@ impl ColumnarReader for MemReader {
     }
 
     fn is_deleted(&self) -> bool {
-        false
+        self.row_buf.is_deleted()
+    }
+
+    fn is_user_deleted(&self) -> bool {
+        self.row_buf.is_user_deleted()
     }
 
     fn column_id(&self, _column_off: usize) -> i32 {
@@ -1178,7 +1185,15 @@ impl UnionIterator {
         if self.file_is_smaller {
             self.file_iter.is_deleted()
         } else {
-            false
+            self.mem_iter.is_deleted()
+        }
+    }
+
+    pub fn is_user_deleted(&self) -> bool {
+        if self.file_is_smaller {
+            self.file_iter.is_user_deleted()
+        } else {
+            self.mem_iter.is_user_deleted()
         }
     }
 

@@ -2,7 +2,7 @@ use bytes::Buf;
 use codec::prelude::*;
 use tidb_query_datatype::codec::row::v2::{decode_v2_u64, RowSlice};
 
-use super::columnar::COL_ID_OFFSET;
+use super::columnar::{COLUMN_NORMAL_FLAG, COL_ID_OFFSET};
 use crate::table::columnar::{
     builder::TableDataBuilder,
     columnar::{RowBuf, Schema, COLUMN_TYPE_BYTES},
@@ -44,7 +44,7 @@ impl RowDecoder {
         if !first_try {
             builder.columns[0].append_int(handle);
             builder.columns[1].append_int(version as i64);
-            builder.columns[2].append_deleted(false);
+            builder.columns[2].append_deleted(COLUMN_NORMAL_FLAG);
         }
         let mut origin_value = &value[2..];
         let row_slice = RowSlice::from_bytes(value).unwrap();
@@ -86,15 +86,7 @@ impl RowDecoder {
                     }
                     continue;
                 }
-                warn!(
-                    "missing column {} in row handle {}, non_null_cnt: {}, null_cnt: {}, schema cols: {}, first_try: {}",
-                    col_id,
-                    handle,
-                    non_null_cnt,
-                    null_cnt,
-                    builder.schema.columns.len(),
-                    first_try
-                );
+
                 // Missing column. The column exists in schema but not in row value.
                 // 1. The schema is stale and the column data is propagated with extra column
                 // which should be dropped. -> Update schema and retry.
@@ -135,16 +127,21 @@ impl RowDecoder {
         schema: &Schema,
         row_buf: &mut RowBuf,
         handle: i64,
+        deleted: u8,
         version: u64,
         value: &[u8],
     ) {
         row_buf.append_int(handle);
         row_buf.append_int(version as i64);
-        row_buf.append_deleted(false);
+        row_buf.append_deleted(deleted);
         let row_slice = RowSlice::from_bytes(value).unwrap();
         let values = row_slice.values();
         for (offset, (col_id, col_tp, ci)) in schema.columns.iter().cloned().enumerate() {
             if offset < COL_ID_OFFSET {
+                continue;
+            }
+            if deleted != COLUMN_NORMAL_FLAG {
+                row_buf.append_null();
                 continue;
             }
             if row_slice.search_in_null_ids(col_id as i64) {
@@ -165,6 +162,12 @@ impl RowDecoder {
                 // append null directly.
                 if default_value.is_null() {
                     row_buf.append_null();
+                } else {
+                    if col_tp == COLUMN_TYPE_BYTES {
+                        row_buf.append_bytes(default_value.as_string().unwrap().unwrap().as_ref());
+                    } else {
+                        row_buf.append_int(default_value.as_int().unwrap().unwrap() as i64);
+                    }
                 }
             }
         }

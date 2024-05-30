@@ -4,13 +4,13 @@ use std::{collections::HashMap, iter::Iterator as StdIterator, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
-use tidb_query_datatype::codec::{datum, Datum};
+use tidb_query_datatype::codec::Datum;
 
-use super::columnar::{COLUMN_TYPE_BIT, COLUMN_TYPE_I64};
+use super::columnar::{COLUMN_DEL_FLAG, COLUMN_TOMBSTONE_FLAG, COLUMN_TYPE_I64, COL_ID_OFFSET};
 use crate::table::{
     add_property,
     columnar::{
-        columnar::{ColumnPack, ColumnarFileReader, MergeIterator, Schema, COLUMN_TYPE_BYTES},
+        columnar::{ColumnPack, Schema, COLUMN_TYPE_BYTES},
         row_decoder::RowDecoder,
     },
     memtable,
@@ -19,7 +19,6 @@ use crate::table::{
 pub(crate) const PACK_ENTRIES: usize = 8192;
 
 pub(crate) const PACK_TYPE_NULL_BITMAP: u8 = 1;
-pub(crate) const PACK_TYPE_DELETED_BITMAP: u8 = 2;
 
 pub(crate) const COLUMNAR_MAGIC_NUMBER: u32 = 3586448031;
 
@@ -181,10 +180,15 @@ impl ColumnarTableBuilder {
             self.update_handle(handle);
 
             // Tombstone key, set deleted flag.
-            if value.is_deleted() {
+            if value.is_deleted() || value.get_value().is_empty() {
                 self.current_builder.columns[0].append_int(handle);
                 self.current_builder.columns[1].append_int(value.version as i64);
-                self.current_builder.columns[2].append_deleted(true);
+                let flag = if value.is_deleted() {
+                    COLUMN_TOMBSTONE_FLAG
+                } else {
+                    COLUMN_DEL_FLAG
+                };
+                self.current_builder.columns[2].append_deleted(flag);
                 for (offset, (_, col_tp, _)) in self
                     .current_builder
                     .schema
@@ -194,7 +198,7 @@ impl ColumnarTableBuilder {
                     .enumerate()
                 {
                     // TODO: need check if the schema is updated.
-                    if offset <= 2 {
+                    if offset < COL_ID_OFFSET {
                         continue;
                     }
                     match col_tp {
@@ -211,11 +215,6 @@ impl ColumnarTableBuilder {
             }
 
             let val = value.get_value();
-            if val.is_empty() || (val.len() == 1 && val[0] == datum::NIL_FLAG) {
-                it.next();
-                continue;
-            }
-
             // Try to decode row in dry-run mode to check if schema is outdated.
             let schema_ok = self.row_decoder.decode_row(
                 &mut self.current_builder,
@@ -279,26 +278,6 @@ impl ColumnarTableBuilder {
         self.current_builder.max_handle = handle;
         if self.current_builder.columns[0].pack.count() % PACK_ENTRIES == 0 {
             self.current_builder.pack_handles.push(handle);
-        }
-    }
-
-    pub fn build_from_merge_iterator(&mut self, iter: &mut MergeIterator<ColumnarFileReader>) {
-        iter.rewind();
-        while iter.valid() {
-            if self.current_builder.schema.table_id != iter.schema.table_id {
-                self.change_table(iter.schema.table_id, Some(iter.schema.clone()));
-            }
-            self.update_handle(iter.get_int(0));
-            for (i, column) in self.current_builder.columns.iter_mut().enumerate() {
-                if column.column_type == COLUMN_TYPE_BYTES {
-                    column.append_bytes(iter.get_bytes(i));
-                } else if column.column_type == COLUMN_TYPE_BIT {
-                    column.append_deleted(iter.is_deleted());
-                } else {
-                    column.append_int(iter.get_int(i));
-                }
-            }
-            iter.next();
         }
     }
 
@@ -506,7 +485,7 @@ impl ColumnDataBuilder {
         self.pack.append_null();
     }
 
-    pub fn append_deleted(&mut self, v: bool) {
+    pub fn append_deleted(&mut self, v: u8) {
         self.maybe_switch_pack();
         self.pack.append_deleted(v);
     }

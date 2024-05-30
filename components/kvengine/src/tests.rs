@@ -25,7 +25,10 @@ use limiter::WriteRateLimiter;
 use protobuf::Message;
 use rand::Rng;
 use security::SecurityManager;
-use table::columnar::{builder::ColumnarTableBuilder, columnar::ColumnarFile};
+use table::columnar::{
+    builder::ColumnarTableBuilder,
+    columnar::{ColumnarFile, COLUMN_NORMAL_FLAG},
+};
 use tempfile::TempDir;
 use tidb_query_datatype::codec::row::v2::RowSlice;
 use tikv_util::{mpsc, time::Instant};
@@ -1714,7 +1717,7 @@ fn new_columnar_table(
         builder.update_handle(handle);
         builder.current_builder.columns[0].append_int(handle);
         builder.current_builder.columns[1].append_int(version as i64);
-        builder.current_builder.columns[2].append_deleted(false);
+        builder.current_builder.columns[2].append_deleted(COLUMN_NORMAL_FLAG);
         builder.current_builder.columns[3].append_bytes(random_vec().as_slice());
     }
     let data = builder.finish();

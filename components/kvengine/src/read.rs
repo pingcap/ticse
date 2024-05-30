@@ -1059,7 +1059,8 @@ impl SnapAccessCore {
         let inner_upper_bound =
             InnerKey::from_outer_end_key(outer_upper_bound_exclude, self.data.inner_key_off);
         // Need to check if there is missing column to read in tbl_idx.schema.
-        // In this case, we should try to update schema first.
+        // In this case, if there is no data in columnar files, fallback to row-based
+        // engine.
         if self.access_missing_columns(inner_lower_bound, inner_upper_bound, schema) {
             return None;
         }
@@ -1070,7 +1071,9 @@ impl SnapAccessCore {
             }
             columnar_files.push(Box::new(file.new_reader(schema.table_id, Some(schema))));
         }
+        // If there is no data in columnar files, fallback to row-based engine.
         if columnar_files.is_empty() {
+            info!("{} columnar files empty", self.get_tag());
             return None;
         }
         info!(
@@ -1119,7 +1122,7 @@ impl SnapAccessCore {
                 continue;
             }
             warn!(
-                "missing column in shard {:?}, schema {:?}, missing columns id {}",
+                "{} missing column in shard, schema {:?}, missing columns id {}",
                 self.get_tag(),
                 schema,
                 column.0,

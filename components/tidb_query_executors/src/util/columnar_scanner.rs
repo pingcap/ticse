@@ -1,8 +1,8 @@
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, KeyMode, KvFormat};
 use kvengine::table::columnar::{
     columnar::{
-        Schema, UnionIterator, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64, EXTRA_HANDLE_COL_ID, TAG_COL_ID,
-        VERSION_COL_ID,
+        Schema, UnionIterator, COLUMN_TYPE_BYTE, COLUMN_TYPE_BYTES, COLUMN_TYPE_I64,
+        EXTRA_HANDLE_COL_ID, TAG_COL_ID, VERSION_COL_ID,
     },
     row_decoder::RowDecoder,
 };
@@ -77,7 +77,8 @@ impl ColumnarScanner {
             let handle = self.iter.get_int(0);
             let version = self.iter.get_int(1) as u64;
             let deleted = self.iter.is_deleted();
-            if handle == last_handle || version > self.start_ts || deleted {
+            let user_deleted = self.iter.is_user_deleted();
+            if handle == last_handle || version > self.start_ts || deleted || user_deleted {
                 self.iter.next();
                 continue;
             }
@@ -190,9 +191,27 @@ pub fn build_columnar_scanner(
     if api_version::ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
         return None;
     }
-    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
+    let keyspace_id = match api_version::ApiV2::get_u32_keyspace_id_by_key(&key_range.start) {
+        Some(id) => id,
+        None => {
+            warn!(
+                "build_columnar_scanner, get keyspace id from key range {:?} failed",
+                key_range
+            );
+            return None;
+        }
+    };
 
-    let table_id = table::decode_table_id(&key_range.start[KEYSPACE_PREFIX_LEN..]).unwrap();
+    let table_id = match table::decode_table_id(&key_range.start[KEYSPACE_PREFIX_LEN..]) {
+        Ok(id) => id,
+        Err(e) => {
+            warn!(
+                "build_columnar_scanner, get table id from key range {:?} failed, err: {:?}",
+                key_range, e
+            );
+            return None;
+        }
+    };
     let mut schema = Schema::default();
     schema.keyspace_id = keyspace_id;
     schema.table_id = table_id;
@@ -200,7 +219,7 @@ pub fn build_columnar_scanner(
         .columns
         .push((EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None));
     schema.columns.push((VERSION_COL_ID, COLUMN_TYPE_I64, None));
-    schema.columns.push((TAG_COL_ID, COLUMN_TYPE_I64, None));
+    schema.columns.push((TAG_COL_ID, COLUMN_TYPE_BYTE, None));
     let mut output_offsets = vec![];
     for col in column_info {
         if col.get_column_id() == EXTRA_HANDLE_COL_ID as i64 || col.get_pk_handle() {
