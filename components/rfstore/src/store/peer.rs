@@ -2018,7 +2018,7 @@ impl<'a> PreprocessRef<'a> {
             return Err(err);
         }
         let shard_meta = self.shard_meta();
-        if entry.index > 0 && shard_meta.seq >= entry.index {
+        if shard_meta.seq >= entry.index {
             // Duplicated split should happen only in restore snapshot. In this scene, the
             // split must be denied by txn file locks. So skip preprocess & apply.
             info!(
@@ -2161,7 +2161,7 @@ impl<'a> PreprocessRef<'a> {
     ) {
         let tag = self.tag();
         let shard_meta = self.shard_meta();
-        if entry.index > 0 && shard_meta.seq >= entry.index {
+        if shard_meta.seq >= entry.index {
             // Duplicated prepare merge should happen only in restore snapshot. In this
             // scene, the prepare merge must be denied by txn file locks. So skip preprocess
             // & apply.
