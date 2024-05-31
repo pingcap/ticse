@@ -17,7 +17,7 @@ use bytes::Bytes;
 use http::{Method, Request};
 use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
-use rustls::server::AllowAnyAuthenticatedClient;
+use rustls::server::{AllowAnyAnonymousOrAuthenticatedClient, AllowAnyAuthenticatedClient};
 use rustls_pemfile::Item;
 use tikv_util::{box_err, debug, Either};
 
@@ -50,7 +50,7 @@ impl SecurityManager {
 
         let tls_config = rustls::ServerConfig::builder()
             .with_safe_defaults()
-            .with_client_cert_verifier(AllowAnyAuthenticatedClient::new(ca).boxed())
+            .with_client_cert_verifier(AllowAnyAnonymousOrAuthenticatedClient::new(ca).boxed())
             .with_single_cert(cert, key)?;
         let acceptor = TlsAcceptor::builder()
             .with_tls_config(tls_config)
