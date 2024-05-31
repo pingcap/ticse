@@ -8,6 +8,7 @@ use std::{
 
 use bstr::ByteSlice;
 use bytes::Buf;
+use codec::number::NumberDecoder;
 use schema::schema::ColumnInfo;
 use tidb_query_datatype::{codec::Datum, expr::EvalContext};
 
@@ -18,7 +19,7 @@ use crate::{
             row_decoder::RowDecoder,
         },
         parse_prop_data,
-        sstable::{File, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
+        sstable::{File, PROP_KEY_BIGGEST, PROP_KEY_MAX_TS, PROP_KEY_SMALLEST},
         InnerKey, TableExt,
     },
     Iterator,
@@ -199,7 +200,7 @@ pub struct ColumnarFileCore {
     pub smallest_key: Vec<u8>,
     pub biggest_key: Vec<u8>,
     pub tables: Vec<TableIndex>,
-    // TODO: add max_ts
+    pub max_ts: u64,
 }
 
 impl ColumnarFileCore {
@@ -220,13 +221,16 @@ impl ColumnarFileCore {
         let mut props_data_buf = &idx_props_data[idx_length as usize..];
         let mut start_key = vec![];
         let mut end_key = vec![];
+        let mut max_ts = 0u64;
         while !props_data_buf.is_empty() {
-            let (key, val, remain) = parse_prop_data(props_data_buf);
+            let (key, mut val, remain) = parse_prop_data(props_data_buf);
             props_data_buf = remain;
             if key == PROP_KEY_SMALLEST.as_bytes() {
                 start_key = val.to_vec();
             } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 end_key = val.to_vec();
+            } else if key == PROP_KEY_MAX_TS.as_bytes() {
+                max_ts = val.read_u64_le().unwrap();
             }
         }
         let mut idx_data_buf = &idx_props_data[..idx_length as usize];
@@ -272,6 +276,7 @@ impl ColumnarFileCore {
             smallest_key: start_key,
             biggest_key: end_key,
             tables,
+            max_ts,
         }
     }
 

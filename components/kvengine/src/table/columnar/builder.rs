@@ -14,7 +14,7 @@ use crate::table::{
         row_decoder::RowDecoder,
     },
     memtable,
-    sstable::{PROP_KEY_BIGGEST, PROP_KEY_SMALLEST},
+    sstable::{PROP_KEY_BIGGEST, PROP_KEY_MAX_TS, PROP_KEY_SMALLEST},
 };
 pub(crate) const PACK_ENTRIES: usize = 8192;
 
@@ -72,6 +72,7 @@ pub struct ColumnarTableBuilder {
     pub table_first_handle: Option<i64>,
     pub smallest_key: Vec<u8>,
     pub biggest_key: Vec<u8>,
+    pub max_ts: u64,
 }
 
 impl ColumnarTableBuilder {
@@ -87,6 +88,7 @@ impl ColumnarTableBuilder {
             table_first_handle: None,
             smallest_key: vec![],
             biggest_key: vec![],
+            max_ts: 0,
         }
     }
 
@@ -106,6 +108,7 @@ impl ColumnarTableBuilder {
             table_first_handle: None,
             smallest_key: vec![],
             biggest_key: vec![],
+            max_ts: 0,
         }
     }
 
@@ -178,6 +181,7 @@ impl ColumnarTableBuilder {
                 self.change_table(table_id, schema);
             }
             self.update_handle(handle);
+            self.update_max_ts(value.version);
 
             // Tombstone key, set deleted flag.
             if value.is_deleted() || value.get_value().is_empty() {
@@ -281,6 +285,12 @@ impl ColumnarTableBuilder {
         }
     }
 
+    pub fn update_max_ts(&mut self, version: u64) {
+        if version > self.max_ts {
+            self.max_ts = version;
+        }
+    }
+
     pub fn change_table(&mut self, table_id: i64, schema: Option<Schema>) {
         let schema = schema.unwrap_or_else(|| {
             info!("change_table, schema is none, sync schema");
@@ -338,6 +348,7 @@ impl ColumnarTableBuilder {
         self.smallest_key.clear();
         self.biggest_key.clear();
         self.file_id = file_id;
+        self.max_ts = 0;
     }
 
     pub fn finish(&mut self) -> Bytes {
@@ -364,6 +375,11 @@ impl ColumnarTableBuilder {
             .encode_row_key(biggest_table, biggest_handle);
         add_property(&mut property_buf, PROP_KEY_BIGGEST.as_bytes(), &biggest_key);
         self.biggest_key = biggest_key;
+        add_property(
+            &mut property_buf,
+            PROP_KEY_MAX_TS.as_bytes(),
+            &self.max_ts.to_le_bytes(),
+        );
         let mut size = 12; // magic_number + index_length + property_length;
         size += property_buf.len();
         for builder in &mut self.builders {

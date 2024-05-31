@@ -1778,6 +1778,7 @@ fn new_columnar_table(
     builder.change_table(table_id, Some(schema.clone()));
     for handle in start_handle..end_handle {
         builder.update_handle(handle);
+        builder.update_max_ts(version as u64);
         builder.current_builder.columns[0].append_int(handle);
         builder.current_builder.columns[1].append_int(version as i64);
         builder.current_builder.columns[2].append_deleted(COLUMN_NORMAL_FLAG);

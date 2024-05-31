@@ -827,7 +827,11 @@ impl Engine {
             false
         });
 
-        // TODO: Add max_ts support to columnar file.
+        for (lvl, tbl) in data.columnar_files.iter() {
+            if truncate_ts.inner() < tbl.max_ts {
+                overlaps.push((tbl.id(), *lvl as u32, WRITE_CF as i32));
+            }
+        }
 
         info!(
             "start truncate ts for {}, truncate_ts: {:?}, overlaps: {}",
@@ -2220,6 +2224,7 @@ fn compact_destroy_range(
                 reader.rewind();
                 while reader.valid() {
                     let handle = reader.get_int(0);
+                    let version = reader.get_int(1);
                     let key = row_decoder.encode_row_key(table_id, handle);
                     if del_prefixes.cover_prefix(InnerKey::from_inner_buf(&key)) {
                         reader.next();
@@ -2227,6 +2232,7 @@ fn compact_destroy_range(
                     }
 
                     builder.update_handle(handle);
+                    builder.update_max_ts(version as u64);
                     for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
                         let col_off = col_off as usize;
                         if reader.is_null(col_off) {
@@ -2406,7 +2412,9 @@ fn compact_truncate_ts(
                         continue;
                     }
                     let handle = reader.get_int(0);
+                    let version = reader.get_int(1);
                     builder.update_handle(handle);
+                    builder.update_max_ts(version as u64);
                     for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
                         let col_off = col_off as usize;
                         if reader.is_null(col_off) {
@@ -2593,7 +2601,9 @@ fn compact_trim_over_bound(
                     if handle >= upper_handle {
                         break;
                     }
+                    let version = reader.get_int(1);
                     builder.update_handle(handle);
+                    builder.update_max_ts(version as u64);
                     for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
                         let col_off = col_off as usize;
                         if reader.is_null(col_off) {
@@ -3061,7 +3071,9 @@ fn compact_for_columnar(
                 columnar_builder.table_first_handle = Some(handle);
                 columnar_builder.change_table(table_id, columnar_builder.get_schema(table_id));
             }
+            let version = iter.get_int(1);
             columnar_builder.update_handle(handle);
+            columnar_builder.update_max_ts(version as u64);
 
             let version = iter.get_int(1);
             if version as u64 <= safe_ts {
@@ -3248,6 +3260,7 @@ fn transform_for_columnar(
             columnar_builder.change_table(table_id, columnar_builder.get_schema(table_id));
         }
         columnar_builder.update_handle(handle);
+        columnar_builder.update_max_ts(value.version);
         let schema_ok = columnar_builder.row_decoder.decode_row(
             &mut columnar_builder.current_builder,
             handle,
