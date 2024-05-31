@@ -711,9 +711,10 @@ pub fn get_archived_wals(
     for wal_meta in &store_meta.wal_metas {
         let epoch = wal_meta.epoch_id;
         for wal_chunk_address in &wal_meta.wal_chunk_addresses {
-            let key = format!(
-                "{:08x}/{:08x}/{:016x}",
-                epoch, wal_chunk_address.package_id, wal_chunk_address.offset
+            let key = (
+                epoch,
+                wal_chunk_address.package_id,
+                wal_chunk_address.offset,
             );
             let wal_chunk_archive_addr = ArchiveAddress::new(date.clone(), *wal_chunk_address);
             let fs = s3fs.clone();
@@ -739,7 +740,7 @@ pub fn get_archived_wals(
     if !errs.is_empty() {
         return Err(Error::ArchiveError(format!("{:?}", errs)));
     }
-    wal_chunks.sort_by(|a, b| a.0.cmp(&b.0));
+    wal_chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut last_wal = (0, vec![]);
     for (_, epoch, data) in wal_chunks.into_iter() {
         if epoch == last_wal.0 {
@@ -751,7 +752,9 @@ pub fn get_archived_wals(
         }
         last_wal = (epoch, vec![data]);
     }
-    wals.push(last_wal);
+    if !last_wal.1.is_empty() {
+        wals.push(last_wal)
+    }
     Ok(wals)
 }
 
@@ -849,7 +852,7 @@ impl WalMeta {
     pub fn unmarshal(mut buf: &[u8]) -> Self {
         let epoch_id = buf.get_u32_le();
         let num_wal_chunks = buf.get_u32_le();
-        let mut wal_chunk_addresses = Vec::new();
+        let mut wal_chunk_addresses = Vec::with_capacity(num_wal_chunks as usize);
         for _i in 0..num_wal_chunks {
             wal_chunk_addresses.push(ObjectAddress::unmarshal(buf));
             buf.advance(OBJECT_ADDR_SIZE);
@@ -1313,6 +1316,10 @@ impl ArchiveReader {
         })
     }
 
+    pub fn get_start_date(&self) -> String {
+        self.start_date.clone()
+    }
+
     pub fn get_meta_archive_addr(&self) -> Option<ArchiveAddress> {
         self.meta_archive_address.clone()
     }
@@ -1340,40 +1347,36 @@ impl ArchiveReader {
         )));
     }
 
-    pub fn get_store_wal_rlog_meta(&self, store_id: u64) -> Option<StoreMeta> {
+    pub fn get_store_wal_rlog_meta(&self, store_id: u64) -> Result<StoreMeta> {
         self.store_metas
             .iter()
             .find(|x| x.store_id == store_id)
             .cloned()
+            .ok_or(Error::ArchiveError(format!(
+                "failed to find archive store {} wal rlog files on {}, store_metas {}",
+                store_id,
+                self.start_date,
+                self.store_metas.len()
+            )))
     }
 
-    pub fn read_store_wal_rlog_files(&self, store_id: u64) -> Result<StoreWalRlog> {
-        let store_meta = match self.get_store_wal_rlog_meta(store_id) {
-            Some(store_meta) => store_meta,
-            None => {
-                return Err(Error::ArchiveError(format!(
-                    "failed to find archive store {} wal rlog files on {}, store_metas {}",
-                    store_id,
-                    self.start_date,
-                    self.store_metas.len()
-                )));
-            }
-        };
+    pub fn read_store_wal_rlog_files(
+        s3fs: &S3Fs,
+        date: String,
+        store_meta: StoreMeta,
+    ) -> Result<StoreWalRlog> {
         let snap_epoch = store_meta.snapshot_epoch_id;
-        let meta_archive_addr =
-            ArchiveAddress::new(self.start_date.clone(), store_meta.snapshot_meta_address);
-        let snap_meta = self
-            .s3fs
+        let meta_archive_addr = ArchiveAddress::new(date.clone(), store_meta.snapshot_meta_address);
+        let snap_meta = s3fs
             .get_runtime()
-            .block_on(get_archived_object(&self.s3fs, meta_archive_addr))?;
-        let rlog_archive_addr =
-            ArchiveAddress::new(self.start_date.clone(), store_meta.snapshot_rlog_address);
-        let snap_rlog = self
-            .s3fs
+            .block_on(get_archived_object(s3fs, meta_archive_addr))?;
+        let rlog_archive_addr = ArchiveAddress::new(date.clone(), store_meta.snapshot_rlog_address);
+        let snap_rlog = s3fs
             .get_runtime()
-            .block_on(get_archived_object(&self.s3fs, rlog_archive_addr))?;
-        let wals = get_archived_wals(&self.s3fs, self.start_date.clone(), &store_meta)?;
-        let store_wal_rlog = StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
+            .block_on(get_archived_object(s3fs, rlog_archive_addr))?;
+        let wals = get_archived_wals(s3fs, date, &store_meta)?;
+        let store_wal_rlog =
+            StoreWalRlog::new(store_meta.store_id, snap_epoch, snap_meta, snap_rlog, wals);
         info!("read {} done", store_wal_rlog);
         Ok(store_wal_rlog)
     }
@@ -1752,7 +1755,13 @@ mod tests {
             assert_eq!(reader.store_metas.len(), num_stores as usize);
             for i in 0..num_stores {
                 let store_id = i;
-                let store_wal_rlog = reader.read_store_wal_rlog_files(store_id).unwrap();
+                let store_meta = reader.get_store_wal_rlog_meta(store_id).unwrap();
+                let store_wal_rlog = ArchiveReader::read_store_wal_rlog_files(
+                    &reader.s3fs,
+                    reader.get_start_date(),
+                    store_meta,
+                )
+                .unwrap();
                 assert_eq!(store_wal_rlog.snap_epoch, get_snap_epoch(store_id));
                 let mut store_backup_meta = StoreBackupMeta::default();
                 store_backup_meta

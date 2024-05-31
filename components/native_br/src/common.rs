@@ -20,7 +20,7 @@ use rfengine::{
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
-use slog_global::error;
+use slog_global::{error, warn};
 use tikv_util::{box_err, codec::bytes::decode_bytes, info, time::Instant};
 
 use crate::{
@@ -325,10 +325,9 @@ pub fn replay_wal_logs(
     store_id: u64,
     cluster_backup: &ClusterBackupMeta,
     rf: &RfEngine,
-    snap_epoch: u32,
     full_restore: bool,
     fetch_wal_timeout: Duration,
-    chunks_data: Option<Vec<(u32, Vec<Bytes>)>>,
+    chunks_data: Vec<(u32, Vec<Bytes>)>,
 ) -> Result<()> {
     let store_meta = cluster_backup
         .get_stores()
@@ -337,11 +336,6 @@ pub fn replay_wal_logs(
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
     let backup_offset = store_meta.get_offset();
-    let chunks_data = if let Some(chunks_data) = chunks_data {
-        chunks_data
-    } else {
-        collect_wal_chunks(dfs.clone(), store_id, snap_epoch, backup_epoch)?
-    };
 
     // Replay epoch wal chunk files in order.
     for (epoch_id, chunks) in chunks_data.into_iter() {
@@ -360,6 +354,43 @@ pub fn replay_wal_logs(
     }
 
     Ok(())
+}
+
+pub fn collect_wal_chunks_with_retry(
+    dfs: Arc<S3Fs>,
+    store_id: u64,
+    snap_epoch: u32,
+    backup_epoch: u32,
+) -> Result<Vec<(u32, Vec<Bytes>)>> {
+    // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
+    // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
+    let mut replay_wal_retry = 0;
+    loop {
+        match collect_wal_chunks(dfs.clone(), store_id, snap_epoch, backup_epoch) {
+            Ok(wals) => {
+                return Ok(wals);
+            }
+            Err(Error::WalChunkIntegrityError(msg)) => {
+                // If the dfs_worker upload the wal chunk is slow, there may be some wal
+                // chunks are not uploaded to s3 in previous epoch. So we need to retry
+                // replay wal chunks when meet wal chunks integrity error.
+                replay_wal_retry += 1;
+                if replay_wal_retry > crate::restore_keyspace::WAL_CHUNK_INTEGRITY_CHECK_COUNT {
+                    return Err(Error::WalChunkIntegrityError(msg));
+                }
+                warn!(
+                    "wal chunk integrity check failed, retry replay wal chunks, retry {} times.",
+                    replay_wal_retry
+                );
+                let sleep_secs = 2u64.pow(replay_wal_retry as u32);
+                std::thread::sleep(Duration::from_secs(sleep_secs));
+                continue;
+            }
+            Err(e) => {
+                return Err(e);
+            }
+        }
+    }
 }
 
 pub fn collect_wal_chunks(
@@ -552,7 +583,9 @@ pub fn collect_snapshot_meta_rlog_files(
     prefix: &str,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
-) -> Result<(u32, Option<(Bytes, Bytes)>)> {
+) -> Result<(u32, Bytes, Bytes)> {
+    // returns snap_epoch, snap_meta_data, snap_rlog_data
+
     let store_meta = cluster_backup
         .get_stores()
         .iter()
@@ -585,7 +618,7 @@ pub fn collect_snapshot_meta_rlog_files(
             "no snapshot available from epoch 1 for store {}, create empty snap file",
             store_id
         );
-        return Ok((0, Some((Bytes::default(), Bytes::default()))));
+        return Ok((0, Bytes::default(), Bytes::default()));
     }
     let snap_epoch = snap_epoch.unwrap();
     info!(
@@ -638,7 +671,7 @@ pub fn collect_snapshot_meta_rlog_files(
             );
             Error::DfsError(e)
         })?;
-    Ok((snap_epoch, Some((meta_data, rlog_data))))
+    Ok((snap_epoch, meta_data, rlog_data))
 }
 
 #[derive(Default, Clone)]
@@ -693,11 +726,7 @@ pub fn collect_store_wal_rlog_files(
         &s3fs.get_prefix(),
         cluster_backup,
         store_id,
-    )
-    .map(|(snap_epoch, snapshot)| {
-        let (snap_meta, snap_rlog) = snapshot.unwrap_or_default();
-        (snap_epoch, snap_meta, snap_rlog)
-    })?;
+    )?;
 
     // collect wal chunks files
     let store_meta = cluster_backup
@@ -706,7 +735,7 @@ pub fn collect_store_wal_rlog_files(
         .find(|x| x.store_id == store_id)
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
-    let wals = collect_wal_chunks(s3fs, store_id, snap_epoch, backup_epoch)?;
+    let wals = collect_wal_chunks_with_retry(s3fs, store_id, snap_epoch, backup_epoch)?;
 
     let store_wal_rlog_files = StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);
     info!("collect {}", store_wal_rlog_files);

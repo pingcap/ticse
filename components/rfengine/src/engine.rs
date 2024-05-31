@@ -799,123 +799,18 @@ pub fn find_latest_snapshot(
 // `cluster_backup.backup_ts` and replay all WAL chunk files from snapshot epoch
 // to epoch of the backup.
 pub fn lightweight_restore(
-    object_storage: Arc<dyn ObjectStorage>,
-    prefix: &str,
-    cluster_backup: &ClusterBackupMeta,
-    store_id: u64,
     dir: &Path,
-    keyspace: Option<u32>,
-    snapshot: Option<(u32, Bytes, Bytes)>,
+    snap_epoch: u32,
+    snap_meta: Bytes,
+    snap_rlog: Bytes,
 ) -> Result<u32> {
-    let store_meta = cluster_backup
-        .get_stores()
-        .iter()
-        .find(|x| x.store_id == store_id)
-        .ok_or(Error::Other(format!("store {} not found", store_id)))?;
-    let epoch_id = store_meta.get_epoch();
     init_wal_files(dir, None).unwrap();
 
-    let (snapshot_epoch, snapshot_meta, snapshot_rlog) =
-        if let Some((snapshot_epoch, meta_data, rlog_data)) = snapshot {
-            if snapshot_epoch > 0 {
-                (Some(snapshot_epoch), Some(meta_data), Some(rlog_data))
-            } else {
-                (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
-
-    info!("try to find snapshot before backup epoch {}", epoch_id);
-    let (snap_key, snap_epoch) = if let Some(snap_epoch) = snapshot_epoch {
-        let snap_key = snapshot_rlog_key(store_id, snap_epoch);
-        (Some(snap_key), Some(snap_epoch))
-    } else {
-        let snap_key = find_latest_snapshot(object_storage.clone(), prefix, store_meta)?;
-        let snap_epoch = parse_epoch_from_snapshot_key(snap_key.as_deref());
-        (snap_key, snap_epoch)
-    };
-
-    // Fetch store backup meta from object storage.
-    let snap_store_meta = match snap_epoch {
-        Some(snap_epoch) => {
-            info!(
-                "fetch last snapshot {} snap epoch {} before backup epoch {}",
-                snap_key.as_deref().unwrap(),
-                snap_epoch,
-                epoch_id
-            );
-            let mut store_backup_meta = StoreBackupMeta::default();
-            if let Some(meta_data) = snapshot_meta {
-                store_backup_meta
-                    .merge_from_bytes(meta_data.chunk())
-                    .unwrap();
-            } else {
-                let store_meta_key = snapshot_store_meta_key(store_id, snap_epoch);
-                object_storage
-                    .get_objects(vec![(store_meta_key, GetObjectOptions::default())])
-                    .map(|data| {
-                        store_backup_meta
-                            .merge_from_bytes(data[0].1.chunk())
-                            .unwrap();
-                    })?;
-            };
-
-            assert_eq!(snap_epoch, store_backup_meta.get_manifest().epoch_id);
-            store_backup_meta
-        }
-        None => {
-            // If no snapshot available and the epoch_id > MAX_EPOCH_BACKWARD, it means
-            // data incomplete.
-            if epoch_id > MAX_EPOCH_BACKWARD {
-                let msg = format!(
-                    "no snapshot available from epoch {}",
-                    epoch_id - MAX_EPOCH_BACKWARD
-                );
-                error!("{}", msg);
-                return Err(Error::Other(msg));
-            }
-            info!("no snapshot available from epoch 1, create empty manifest file");
-            StoreBackupMeta::default()
-        }
-    };
-
-    // If no snapshot found, no need to restore raft log files.
-    if snap_key.is_some() {
-        match keyspace {
-            Some(keyspace_id) => {
-                info!(
-                    "lightweight restore keyspace {} raft log files from snapshot {:?}",
-                    keyspace_id, snap_key
-                );
-                restore_keyspace_raft_logs(
-                    &object_storage,
-                    &snap_store_meta,
-                    dir,
-                    keyspace_id,
-                    snap_key,
-                );
-            }
-            None => {
-                info!(
-                    "lightweight restore all raft log files from snapshot {:?}",
-                    snap_key
-                );
-                if let Some(rlog_data) = snapshot_rlog {
-                    restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, &rlog_data);
-                } else {
-                    let store_id = snap_store_meta.store_id;
-                    let raft_file_key = snap_key.unwrap_or_else(|| {
-                        snapshot_rlog_key(store_id, snap_store_meta.get_manifest().epoch_id)
-                    });
-                    let raft_file = object_storage
-                        .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
-                        .unwrap();
-                    let (_, rlog_data) = raft_file.first().unwrap();
-                    restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, rlog_data);
-                }
-            }
-        };
+    let mut snap_store_meta = StoreBackupMeta::default();
+    if snap_epoch > 0 {
+        snap_store_meta.merge_from_bytes(snap_meta.chunk()).unwrap();
+        assert_eq!(snap_epoch, snap_store_meta.get_manifest().epoch_id);
+        restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, &snap_rlog);
     }
 
     info!("manifest file path: {:?}", manifest_path(dir));
