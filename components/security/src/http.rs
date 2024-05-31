@@ -54,7 +54,7 @@ impl SecurityManager {
             .with_single_cert(cert, key)?;
         let acceptor = TlsAcceptor::builder()
             .with_tls_config(tls_config)
-            .with_all_versions_alpn()
+            .with_alpn_protocols(vec![b"http/1.1".to_vec(), b"h2".to_vec()])
             .with_incoming(incoming);
 
         Ok(acceptor)
@@ -83,8 +83,8 @@ impl SecurityManager {
 }
 
 fn error<E>(err: E) -> io::Error
-where
-    E: Into<Box<dyn Error + Send + Sync>>,
+    where
+        E: Into<Box<dyn Error + Send + Sync>>,
 {
     io::Error::new(io::ErrorKind::Other, err)
 }
@@ -227,8 +227,8 @@ impl RestfulClient {
     }
 
     pub async fn get<T>(&self, path: impl AsRef<str>) -> Result<T>
-    where
-        T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+        where
+            T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
     {
         let path = path.as_ref();
         match self.request(path, Method::GET, None).await {
@@ -242,9 +242,9 @@ impl RestfulClient {
     }
 
     pub async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Resp>
-    where
-        Req: serde::ser::Serialize,
-        Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+        where
+            Req: serde::ser::Serialize,
+            Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
     {
         let path = path.as_ref();
         let body_data = Bytes::from(serde_json::to_vec(data)?);
@@ -311,7 +311,7 @@ mod tests {
             vec![
                 "127.0.0.1".to_string(),
                 "127.0.0.2:4379".to_string(),
-                "127.0.0.3:4380".to_string()
+                "127.0.0.3:4380".to_string(),
             ]
         );
     }
