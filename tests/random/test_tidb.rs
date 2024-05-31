@@ -25,7 +25,11 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::{test_jepsen::*, test_txn_file::TXN_CHUNK_MAX_SIZE, *};
+use crate::{
+    test_jepsen::*,
+    test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
+    *,
+};
 
 const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
@@ -69,11 +73,9 @@ const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 const TPC_USE_TXN_FILE_RATIO: f64 = 0.8;
 
-const JEPSEN_BANK_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_BANK_WORKLOAD";
+const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
-
-pub(crate) const TXN_FILE_MIN_SIZE: u64 = 64;
 
 #[test]
 fn test_random_with_tidb() {
@@ -112,7 +114,7 @@ fn test_random_with_tidb() {
         StartTidbOptions {
             tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),
             txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
-            txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE),
+            txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
         },
     ));
 
@@ -120,7 +122,7 @@ fn test_random_with_tidb() {
         .map(|s| s.parse().unwrap())
         .unwrap_or(1)
         > 0;
-    let jepsen_bank_switch_on = std::env::var(JEPSEN_BANK_WORKLOAD_SWITCH_ENV_KEY)
+    let jepsen_switch_on = std::env::var(JEPSEN_WORKLOAD_SWITCH_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(1)
         > 0;
@@ -139,7 +141,7 @@ fn test_random_with_tidb() {
             tpc_use_txn_file,
         )));
     }
-    if jepsen_bank_switch_on {
+    if jepsen_switch_on {
         prepare_tasks.push(runtime.spawn(prepare_jepsen_bank(
             tc.clone(),
             keyspace_manager.clone(),
@@ -161,7 +163,7 @@ fn test_random_with_tidb() {
             ));
         }
     }
-    if jepsen_bank_switch_on {
+    if jepsen_switch_on {
         async_handles.push(runtime.spawn(run_jepsen_bank(
             tc.clone(),
             keyspace_manager,
@@ -199,7 +201,13 @@ fn test_random_with_tidb() {
         stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
-        verify_cluster(&mut cluster, tpc_use_txn_file).await;
+        verify_cluster(
+            &mut cluster,
+            tpc_switch_on,
+            tpc_use_txn_file,
+            jepsen_switch_on,
+        )
+        .await;
     });
 
     // Stop cluster.
@@ -222,9 +230,10 @@ fn test_random_with_tidb() {
     let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
     let total_tpcc_txns = TPCC_COUNTER.load(Ordering::SeqCst);
     let total_jepsen_bank = JEPSEN_BANK_TXN_COUNTER.load(Ordering::SeqCst);
+    let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -241,6 +250,7 @@ fn test_random_with_tidb() {
         total_gc_resolved_locks,
         total_tpcc_txns,
         total_jepsen_bank,
+        total_jepsen_bank_retry,
     );
 
     tc.pd.stop_all();
@@ -437,7 +447,12 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
-async fn verify_cluster(cluster: &mut ServerCluster, tpc_use_txn_file: bool) {
+async fn verify_cluster(
+    cluster: &mut ServerCluster,
+    tpc_switch_on: bool,
+    tpc_use_txn_file: bool,
+    jepsen_switch_on: bool,
+) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -468,7 +483,12 @@ async fn verify_cluster(cluster: &mut ServerCluster, tpc_use_txn_file: bool) {
     )
     .expect("check_buckets failed");
 
-    check_tpc(tpc_use_txn_file);
+    if tpc_switch_on {
+        check_tpc(tpc_use_txn_file);
+    }
+    if jepsen_switch_on {
+        check_jepsen();
+    }
 }
 
 async fn prepare_tpcc(
@@ -614,6 +634,17 @@ fn check_tpc(use_txn_file: bool) {
         tpc_txns >= threshold,
         "TPC-C transactions are too few: {}, threshold: {}",
         tpc_txns,
+        threshold
+    );
+}
+
+fn check_jepsen() {
+    let jepsen_txns = JEPSEN_BANK_TXN_COUNTER.load(Ordering::Relaxed);
+    let threshold = 100;
+    assert!(
+        jepsen_txns >= threshold,
+        "Jepsen transactions are too few: {}, threshold: {}",
+        jepsen_txns,
         threshold
     );
 }
