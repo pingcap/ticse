@@ -23,7 +23,9 @@ use security::SecurityManager;
 use slog_global::error;
 use table::columnar::{
     builder::NO_COMPRESSION,
-    columnar::{COLUMN_DEL_FLAG, COLUMN_NORMAL_FLAG, COLUMN_TOMBSTONE_FLAG, COL_ID_OFFSET},
+    columnar::{
+        COLUMN_DEL_FLAG, COLUMN_NORMAL_FLAG, COLUMN_TOMBSTONE_FLAG, COLUMN_TYPE_I64, COL_ID_OFFSET,
+    },
 };
 use tikv_util::mpsc;
 
@@ -33,7 +35,10 @@ use self::{
             ColumnarTableBuildOptions, ColumnarTableBuilder, SchemaLoader, MAX_COLUMNAR_TABLE_ID,
             MIN_COLUMNAR_TABLE_ID,
         },
-        columnar::{ColumnarFile, ColumnarReader, MergeIterator, Schema, COLUMN_TYPE_BYTES},
+        columnar::{
+            ColumnarFile, ColumnarReader, MergeIterator, Schema, COLUMN_TYPE_BYTE,
+            COLUMN_TYPE_BYTES,
+        },
         row_decoder::RowDecoder,
     },
     util::try_parse_txn_keyspace_id,
@@ -735,12 +740,33 @@ impl Engine {
             false
         });
 
+        let mut columnar_deletes = 0;
+        let mut columnar_overlaps = 0;
+        for (lvl, t) in data.columnar_files.iter() {
+            if del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id());
+                delete.set_level(*lvl as u32);
+                delete.set_cf(WRITE_CF as i32);
+                deletes.push(delete);
+                columnar_deletes += 1;
+            } else if del_prefixes
+                .inner_delete_ranges()
+                .any(|(start, end)| !(start > t.biggest() || end < t.smallest()))
+            {
+                overlaps.push((t.id(), *lvl as u32, WRITE_CF as i32));
+                columnar_overlaps += 1;
+            }
+        }
+
         info!(
-            "start destroying range for {}, {:?}, destroyed: {}, overlapping: {}",
+            "start destroying range for {}, {:?}, destroyed: {} (columnar: {}), overlapping: {} (columnar: {})",
             shard.tag(),
             del_prefixes,
             deletes.len(),
-            overlaps.len()
+            columnar_deletes,
+            overlaps.len(),
+            columnar_overlaps
         );
 
         let mut cs = if overlaps.is_empty() {
@@ -800,6 +826,8 @@ impl Engine {
             }
             false
         });
+
+        // TODO: Add max_ts support to columnar file.
 
         info!(
             "start truncate ts for {}, truncate_ts: {:?}, overlaps: {}",
@@ -881,11 +909,32 @@ impl Engine {
             false
         });
 
+        let mut columnar_deletes = 0;
+        let mut columnar_overlaps = 0;
+        for (lvl, t) in data.columnar_files.iter() {
+            if t.biggest() < data.inner_start() || t.smallest() >= data.inner_end() {
+                // -----smallest-----biggest-----[start----------end)
+                // [start----------end)-----smallest-----biggest-----
+                let mut delete = pb::TableDelete::default();
+                delete.set_id(t.id());
+                delete.set_level(*lvl as u32);
+                delete.set_cf(WRITE_CF as i32);
+                deletes.push(delete);
+                columnar_deletes += 1;
+            } else if t.smallest() < data.inner_start() || t.biggest() >= data.inner_end() {
+                // -----smallest-----[start----------end)-----biggest-----
+                overlaps.push((t.id(), *lvl as u32, WRITE_CF as i32));
+                columnar_overlaps += 1;
+            }
+        }
+
         info!(
-            "start trim_over_bound for {}, destroyed: {}, overlapping: {}",
+            "start trim_over_bound for {}, destroyed: {} (columnar: {}), overlapping: {} (columnar: {})",
             shard.tag(),
             deletes.len(),
-            overlaps.len()
+            columnar_deletes,
+            overlaps.len(),
+            columnar_overlaps
         );
 
         let mut cs = if overlaps.is_empty() {
@@ -2123,7 +2172,7 @@ fn compact_destroy_range(
             }
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
-        } else {
+        } else if !is_columnar_file(level) {
             let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
@@ -2150,6 +2199,69 @@ fn compact_destroy_range(
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest)
+        } else {
+            // Columnar file.
+            let t = columnar::columnar::ColumnarFile::new(file);
+            let schemas = t
+                .tables
+                .iter()
+                .map(|t| t.schema.clone())
+                .collect::<Vec<_>>();
+            let mut builder = columnar::builder::ColumnarTableBuilder::new_for_compaction(
+                schemas[0].keyspace_id,
+                new_id,
+                &schemas,
+            );
+            let row_decoder = RowDecoder {};
+            for table_idx in t.tables.iter() {
+                let table_id = table_idx.schema.table_id;
+                builder.change_table(table_id, Some(table_idx.schema.clone()));
+                let mut reader = t.new_reader(table_id, Some(&table_idx.schema));
+                reader.rewind();
+                while reader.valid() {
+                    let handle = reader.get_int(0);
+                    let key = row_decoder.encode_row_key(table_id, handle);
+                    if del_prefixes.cover_prefix(InnerKey::from_inner_buf(&key)) {
+                        reader.next();
+                        continue;
+                    }
+
+                    builder.update_handle(handle);
+                    for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
+                        let col_off = col_off as usize;
+                        if reader.is_null(col_off) {
+                            builder.current_builder.columns[col_off].append_null();
+                            continue;
+                        }
+                        match col_tp {
+                            COLUMN_TYPE_I64 => {
+                                builder.current_builder.columns[col_off]
+                                    .append_int(reader.get_int(col_off));
+                            }
+                            COLUMN_TYPE_BYTES => {
+                                builder.current_builder.columns[col_off]
+                                    .append_bytes(reader.get_bytes(col_off));
+                            }
+                            COLUMN_TYPE_BYTE => {
+                                let flag = if reader.is_deleted() {
+                                    COLUMN_TOMBSTONE_FLAG
+                                } else if reader.is_user_deleted() {
+                                    COLUMN_DEL_FLAG
+                                } else {
+                                    COLUMN_NORMAL_FLAG
+                                };
+                                builder.current_builder.columns[col_off].append_deleted(flag);
+                            }
+                            _ => {
+                                panic!("unknown column type: {}", col_tp);
+                            }
+                        }
+                    }
+                    reader.next();
+                }
+            }
+            let data = builder.finish();
+            (data, builder.smallest_key, builder.biggest_key)
         };
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
@@ -2242,7 +2354,7 @@ fn compact_truncate_ts(
             }
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
-        } else {
+        } else if !is_columnar_file(level) {
             let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
@@ -2269,6 +2381,67 @@ fn compact_truncate_ts(
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest)
+        } else {
+            // Columnar file.
+            let t = columnar::columnar::ColumnarFile::new(file);
+            let schemas = t
+                .tables
+                .iter()
+                .map(|t| t.schema.clone())
+                .collect::<Vec<_>>();
+            let mut builder = columnar::builder::ColumnarTableBuilder::new_for_compaction(
+                schemas[0].keyspace_id,
+                new_id,
+                &schemas,
+            );
+            for table_idx in t.tables.iter() {
+                let table_id = table_idx.schema.table_id;
+                builder.change_table(table_id, Some(table_idx.schema.clone()));
+                let mut reader = t.new_reader(table_id, Some(&table_idx.schema));
+                reader.rewind();
+                while reader.valid() {
+                    let version = reader.get_int(1);
+                    if version as u64 <= truncate_ts {
+                        reader.next();
+                        continue;
+                    }
+                    let handle = reader.get_int(0);
+                    builder.update_handle(handle);
+                    for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
+                        let col_off = col_off as usize;
+                        if reader.is_null(col_off) {
+                            builder.current_builder.columns[col_off].append_null();
+                            continue;
+                        }
+                        match col_tp {
+                            COLUMN_TYPE_I64 => {
+                                builder.current_builder.columns[col_off]
+                                    .append_int(reader.get_int(col_off));
+                            }
+                            COLUMN_TYPE_BYTES => {
+                                builder.current_builder.columns[col_off]
+                                    .append_bytes(reader.get_bytes(col_off));
+                            }
+                            COLUMN_TYPE_BYTE => {
+                                let flag = if reader.is_deleted() {
+                                    COLUMN_TOMBSTONE_FLAG
+                                } else if reader.is_user_deleted() {
+                                    COLUMN_DEL_FLAG
+                                } else {
+                                    COLUMN_NORMAL_FLAG
+                                };
+                                builder.current_builder.columns[col_off].append_deleted(flag);
+                            }
+                            _ => {
+                                panic!("unknown column type: {}", col_tp);
+                            }
+                        }
+                    }
+                    reader.next();
+                }
+            }
+            let data = builder.finish();
+            (data, builder.smallest_key, builder.biggest_key)
         };
 
         let tx = tx.clone();
@@ -2363,7 +2536,7 @@ fn compact_trim_over_bound(
             }
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
-        } else {
+        } else if !is_columnar_file(level) {
             let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
@@ -2388,6 +2561,74 @@ fn compact_trim_over_bound(
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest)
+        } else {
+            // Columnar file.
+            let t = columnar::columnar::ColumnarFile::new(file);
+            let schemas = t
+                .tables
+                .iter()
+                .map(|t| t.schema.clone())
+                .collect::<Vec<_>>();
+            let mut builder = columnar::builder::ColumnarTableBuilder::new_for_compaction(
+                schemas[0].keyspace_id,
+                new_id,
+                &schemas,
+            );
+            let row_decoder = RowDecoder {};
+            let lower_handle = row_decoder
+                .parse_row_key(&req.inner_start())
+                .map(|(_, handle)| handle)
+                .unwrap_or_else(|| i64::MIN);
+            let upper_handle = row_decoder
+                .parse_row_key(&req.inner_end())
+                .map(|(_, handle)| handle)
+                .unwrap_or_else(|| i64::MAX);
+            for table_idx in t.tables.iter() {
+                let table_id = table_idx.schema.table_id;
+                builder.change_table(table_id, Some(table_idx.schema.clone()));
+                let mut reader = t.new_reader(table_id, Some(&table_idx.schema));
+                reader.seek(lower_handle);
+                while reader.valid() {
+                    let handle = reader.get_int(0);
+                    if handle >= upper_handle {
+                        break;
+                    }
+                    builder.update_handle(handle);
+                    for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
+                        let col_off = col_off as usize;
+                        if reader.is_null(col_off) {
+                            builder.current_builder.columns[col_off].append_null();
+                            continue;
+                        }
+                        match col_tp {
+                            COLUMN_TYPE_I64 => {
+                                builder.current_builder.columns[col_off]
+                                    .append_int(reader.get_int(col_off));
+                            }
+                            COLUMN_TYPE_BYTES => {
+                                builder.current_builder.columns[col_off]
+                                    .append_bytes(reader.get_bytes(col_off));
+                            }
+                            COLUMN_TYPE_BYTE => {
+                                let flag = if reader.is_deleted() {
+                                    COLUMN_TOMBSTONE_FLAG
+                                } else if reader.is_user_deleted() {
+                                    COLUMN_DEL_FLAG
+                                } else {
+                                    COLUMN_NORMAL_FLAG
+                                };
+                                builder.current_builder.columns[col_off].append_deleted(flag);
+                            }
+                            _ => {
+                                panic!("unknown column type: {}", col_tp);
+                            }
+                        }
+                    }
+                    reader.next();
+                }
+            }
+            let data = builder.finish();
+            (data, builder.smallest_key, builder.biggest_key)
         };
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
