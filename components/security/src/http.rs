@@ -17,7 +17,7 @@ use bytes::Bytes;
 use http::{Method, Request};
 use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
-use rustls::server::{AllowAnyAnonymousOrAuthenticatedClient, AllowAnyAuthenticatedClient};
+use rustls::server::AllowAnyAnonymousOrAuthenticatedClient;
 use rustls_pemfile::Item;
 use tikv_util::{box_err, debug, Either};
 
@@ -83,8 +83,8 @@ impl SecurityManager {
 }
 
 fn error<E>(err: E) -> io::Error
-where
-    E: Into<Box<dyn Error + Send + Sync>>,
+    where
+        E: Into<Box<dyn Error + Send + Sync>>,
 {
     io::Error::new(io::ErrorKind::Other, err)
 }
@@ -227,8 +227,8 @@ impl RestfulClient {
     }
 
     pub async fn get<T>(&self, path: impl AsRef<str>) -> Result<T>
-    where
-        T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+        where
+            T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
     {
         let path = path.as_ref();
         match self.request(path, Method::GET, None).await {
@@ -242,9 +242,9 @@ impl RestfulClient {
     }
 
     pub async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Resp>
-    where
-        Req: serde::ser::Serialize,
-        Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+        where
+            Req: serde::ser::Serialize,
+            Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
     {
         let path = path.as_ref();
         let body_data = Bytes::from(serde_json::to_vec(data)?);
