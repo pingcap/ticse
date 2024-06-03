@@ -916,6 +916,13 @@ impl Engine {
         let mut columnar_deletes = 0;
         let mut columnar_overlaps = 0;
         for (lvl, t) in data.columnar_files.iter() {
+            info!(
+                "data inner_start: {:?} inner_end: {:?}, smallest: {:?}, biggest: {:?}",
+                data.inner_start(),
+                data.inner_end(),
+                t.smallest(),
+                t.biggest()
+            );
             if t.biggest() < data.inner_start() || t.smallest() >= data.inner_end() {
                 // -----smallest-----biggest-----[start----------end)
                 // [start----------end)-----smallest-----biggest-----
@@ -2233,8 +2240,7 @@ fn compact_destroy_range(
 
                     builder.update_handle(handle);
                     builder.update_max_ts(version as u64);
-                    for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
-                        let col_off = col_off as usize;
+                    for (col_off, &(_, col_tp, _)) in table_idx.schema.columns.iter().enumerate() {
                         if reader.is_null(col_off) {
                             builder.current_builder.columns[col_off].append_null();
                             continue;
@@ -2415,8 +2421,7 @@ fn compact_truncate_ts(
                     let version = reader.get_int(1);
                     builder.update_handle(handle);
                     builder.update_max_ts(version as u64);
-                    for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
-                        let col_off = col_off as usize;
+                    for (col_off, &(_, col_tp, _)) in table_idx.schema.columns.iter().enumerate() {
                         if reader.is_null(col_off) {
                             builder.current_builder.columns[col_off].append_null();
                             continue;
@@ -2604,8 +2609,7 @@ fn compact_trim_over_bound(
                     let version = reader.get_int(1);
                     builder.update_handle(handle);
                     builder.update_max_ts(version as u64);
-                    for &(col_off, col_tp, _) in table_idx.schema.columns.iter() {
-                        let col_off = col_off as usize;
+                    for (col_off, &(_, col_tp, _)) in table_idx.schema.columns.iter().enumerate() {
                         if reader.is_null(col_off) {
                             builder.current_builder.columns[col_off].append_null();
                             continue;

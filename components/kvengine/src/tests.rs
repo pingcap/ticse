@@ -28,6 +28,7 @@ use security::SecurityManager;
 use table::columnar::{
     builder::ColumnarTableBuilder,
     columnar::{ColumnarFile, COLUMN_NORMAL_FLAG},
+    row_decoder::encode_i64_to_comparable_u64,
 };
 use tempfile::TempDir;
 use tidb_query_datatype::codec::row::v2::RowSlice;
@@ -42,8 +43,9 @@ use self::table::columnar::{
 use crate::{
     dfs::InMemFs,
     limiter::{RegionLimiter, StoreLimiter},
+    shard::TruncateTs,
     table::{
-        columnar::{columnar::COL_ID_OFFSET, tests::tests::encode_i64_to_comparable_u64},
+        columnar::columnar::COL_ID_OFFSET,
         memtable::CfTable,
         sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
         InnerKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, BIT_DELETE, OP_PUT,
@@ -65,6 +67,16 @@ macro_rules! unwrap_or_return {
 
 const DEF_BLOCK_SIZE: usize = 4 << 10;
 const DEF_MIN_BLOB_SIZE: u32 = 64;
+
+enum CompactionType {
+    Flush,
+    ColumnarBaseCompaction,
+    ColumnarCompaction,
+    ColumnarMajorCompaction,
+    DestroyRange,
+    TruncateTs,
+    TrimOverBound,
+}
 
 /// Wrap `Engine` to make sure that it will be closed after the test, and not
 /// interfere with other tests.
@@ -1322,7 +1334,7 @@ fn test_columnar_flush() {
         shard.get_data().mem_tbls.len()
     );
     // Trigger flush with columnar.
-    trigger_columnar_compact_for_test(&engine, id_ver, 0);
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::Flush);
     // Wait flush done.
     let ok = try_wait(
         || {
@@ -1387,7 +1399,7 @@ fn test_columnar_base_compaction() {
         .unwrap();
 
     let id_ver = shard.id_ver();
-    trigger_columnar_compact_for_test(&engine, id_ver, 1);
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::ColumnarBaseCompaction);
 
     let ok = try_wait(
         || {
@@ -1492,7 +1504,7 @@ fn test_columnar_compaction() {
         .unwrap();
 
     let id_ver = shard.id_ver();
-    trigger_columnar_compact_for_test(&engine, id_ver, 2);
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::ColumnarCompaction);
 
     let ok = try_wait(
         || {
@@ -1593,7 +1605,7 @@ fn test_columnar_major_compaction() {
     shard.set_data(shard_data);
     shard.initial_flushed.store(true, Ordering::SeqCst);
     let id_ver = shard.id_ver();
-    trigger_columnar_compact_for_test(&engine, id_ver, 3);
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::ColumnarMajorCompaction);
 
     let ok = try_wait(|| shard.get_data().columnar_files.len() > 0, 5);
     info!(
@@ -1613,6 +1625,250 @@ fn test_columnar_major_compaction() {
 }
 
 #[test]
+fn test_columnar_destroy_range() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+    let shard = engine.get_shard(shard_id).unwrap();
+    engine.id_allocator.alloc_id(6).unwrap();
+
+    let l1_table_1 = new_columnar_table(&engine, 4, 1, 100, 100, 900, 300, &schema);
+    let l1_table_2 = new_columnar_table(&engine, 5, 1, 100, 0, 800, 400, &schema);
+    let l1_table_3 = new_columnar_table(&engine, 6, 1, 100, 1200, 1500, 400, &schema);
+
+    let l2_table_1 = new_columnar_table(&engine, 1, 1, 100, 0, 300, 100, &schema);
+    let l2_table_2 = new_columnar_table(&engine, 2, 1, 100, 300, 900, 100, &schema);
+    let l2_table_3 = new_columnar_table(&engine, 3, 1, 100, 900, 1200, 100, &schema);
+
+    let shard_data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::new()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        Arc::new(vec![
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_3),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_3),
+        ]),
+        vec![],
+        WriteRateLimiter::dummy(),
+    );
+    shard.set_data(shard_data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    let id_ver = shard.id_ver();
+    // Set del_prefix
+    let mut del_prefixes = DeletePrefixes::new_with_inner_key_off(4);
+    let mut table_prefix = vec![b't'];
+    table_prefix.extend_from_slice(&encode_i64_to_comparable_u64(100).to_be_bytes());
+    del_prefixes.merge_prefix_in_place(&[keyspace_prefix(1), table_prefix].concat());
+    *shard.pending_ops.write().unwrap() = ShardPendingOperations {
+        del_prefixes: Arc::new(del_prefixes),
+        truncate_ts: None,
+        trim_over_bound: false,
+        manual_major_compaction: false,
+        manual_major_compaction_columnar: false,
+    };
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::DestroyRange);
+
+    let ok = try_wait(|| shard.get_data().columnar_files.iter().count() == 0, 5);
+    info!(
+        "columnar files count after compaction: {}, files: {:?}",
+        shard.get_data().columnar_files.len(),
+        shard
+            .get_data()
+            .columnar_files
+            .iter()
+            .map(|(lvl, tbl)| (lvl, tbl.id()))
+            .collect::<Vec<_>>()
+    );
+    assert!(ok, "columnar destroy compaction failed");
+}
+
+#[test]
+fn test_columnar_truncate_ts() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+    let shard = engine.get_shard(shard_id).unwrap();
+    engine.id_allocator.alloc_id(6).unwrap();
+
+    let l1_table_1 = new_columnar_table(&engine, 4, 1, 100, 100, 900, 300, &schema);
+    let l1_table_2 = new_columnar_table(&engine, 5, 1, 100, 0, 800, 400, &schema);
+    let l1_table_3 = new_columnar_table(&engine, 6, 1, 100, 1200, 1500, 400, &schema);
+
+    let l2_table_1 = new_columnar_table(&engine, 1, 1, 100, 0, 300, 100, &schema);
+    let l2_table_2 = new_columnar_table(&engine, 2, 1, 100, 300, 900, 100, &schema);
+    let l2_table_3 = new_columnar_table(&engine, 3, 1, 100, 900, 1200, 100, &schema);
+
+    let shard_data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::new()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        Arc::new(vec![
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_3),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_3),
+        ]),
+        vec![],
+        WriteRateLimiter::dummy(),
+    );
+    shard.set_data(shard_data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    let id_ver = shard.id_ver();
+    // Set truncate_ts
+    *shard.pending_ops.write().unwrap() = ShardPendingOperations {
+        del_prefixes: Arc::new(DeletePrefixes::new_with_inner_key_off(4)),
+        truncate_ts: Some(TruncateTs::from(200)),
+        trim_over_bound: false,
+        manual_major_compaction: false,
+        manual_major_compaction_columnar: false,
+    };
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::TruncateTs);
+
+    let ok = try_wait(
+        || shard.pending_ops.read().unwrap().truncate_ts.is_none(),
+        5,
+    );
+    info!(
+        "columnar files count after compaction: {}, files: {:?}",
+        shard.get_data().columnar_files.len(),
+        shard
+            .get_data()
+            .columnar_files
+            .iter()
+            .map(|(lvl, tbl)| (lvl, tbl.id()))
+            .collect::<Vec<_>>()
+    );
+    assert!(ok, "columnar truncate_ts compaction failed");
+
+    let snap_with_columnar = SnapAccess {
+        core: Arc::new(SnapAccessCore::new_with_external_columnar_opt(&shard, true)),
+    };
+    let mut columnar_iter = snap_with_columnar
+        .new_columnar_iterator(&keyspace_prefix(1), &keyspace_prefix(2), &schema)
+        .unwrap();
+    while columnar_iter.valid() {
+        let handle = columnar_iter.get_int(0);
+        let version = columnar_iter.get_int(1);
+        assert!(handle < 1200 && version == 100);
+        columnar_iter.next();
+    }
+}
+
+#[test]
+fn test_columnar_trim_over_bound() {
+    ::test_util::init_log_for_test();
+    let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
+    let schema = schema_loader.get_schema(1, 100).unwrap();
+    let schema_prev = schema_loader.get_schema(1, 99).unwrap();
+    let schema_next = schema_loader.get_schema(1, 101).unwrap();
+    let (engine, apply_tx) = new_test_engine_for_columnar(schema_loader);
+    // Split region.
+    prepare_table_region(&engine, &apply_tx);
+    let shard_id = 5;
+    let shard = engine.get_shard(shard_id).unwrap();
+    engine.id_allocator.alloc_id(8).unwrap();
+
+    let l1_table_1 = new_columnar_table(&engine, 4, 1, 100, 100, 900, 300, &schema);
+    let l1_table_2 = new_columnar_table(&engine, 5, 1, 100, 0, 800, 400, &schema);
+    let l1_table_3 = new_columnar_table(&engine, 6, 1, 100, 1200, 1500, 400, &schema);
+
+    // Add some over bound data.
+    let l1_table_4 = new_columnar_table(&engine, 7, 1, 101, 0, 800, 400, &schema_next);
+    let l2_table_0 = new_columnar_table(&engine, 0, 1, 99, 0, 300, 100, &schema_prev);
+    // End of over bound data.
+
+    let l2_table_1 = new_columnar_table(&engine, 1, 1, 100, 0, 300, 100, &schema);
+    let l2_table_2 = new_columnar_table(&engine, 2, 1, 100, 300, 900, 100, &schema);
+    let l2_table_3 = new_columnar_table(&engine, 3, 1, 100, 900, 1200, 100, &schema);
+
+    let shard_data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::new()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        Arc::new(vec![
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_3),
+            (COLUMNAR_BASE_LEVEL as usize + 1, l1_table_4),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_0),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_1),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_2),
+            (COLUMNAR_BASE_LEVEL as usize + 2, l2_table_3),
+        ]),
+        vec![],
+        WriteRateLimiter::dummy(),
+    );
+    shard.set_data(shard_data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    let id_ver = shard.id_ver();
+    // Set trim_over_bound
+    *shard.pending_ops.write().unwrap() = ShardPendingOperations {
+        del_prefixes: Arc::new(DeletePrefixes::new_with_inner_key_off(4)),
+        truncate_ts: None,
+        trim_over_bound: true,
+        manual_major_compaction: false,
+        manual_major_compaction_columnar: false,
+    };
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::TrimOverBound);
+
+    let ok = try_wait(
+        || shard.pending_ops.read().unwrap().trim_over_bound == false,
+        5,
+    );
+    info!(
+        "columnar files count after compaction: {}, files: {:?}",
+        shard.get_data().columnar_files.len(),
+        shard
+            .get_data()
+            .columnar_files
+            .iter()
+            .map(|(lvl, tbl)| (lvl, tbl.id()))
+            .collect::<Vec<_>>()
+    );
+    assert!(ok, "columnar trim_over_bound compaction failed");
+
+    assert!(shard.get_data().columnar_files.len() == 6);
+}
+
+#[test]
 fn test_columnar_union_iterate() {
     ::test_util::init_log_for_test();
     let schema_loader = Arc::new(TestSchemaLoader::new_with_keyspace_present());
@@ -1629,7 +1885,7 @@ fn test_columnar_union_iterate() {
     let shard = engine.get_shard(5).unwrap();
     let id_ver = shard.id_ver();
     // Trigger flush with columnar.
-    trigger_columnar_compact_for_test(&engine, id_ver, 0);
+    trigger_columnar_compact_for_test(&engine, id_ver, CompactionType::Flush);
     // Wait flush done.
     let ok = try_wait(
         || {
@@ -1656,14 +1912,14 @@ fn test_columnar_union_iterate() {
     assert!(ok);
 }
 
-fn trigger_columnar_compact_for_test(engine: &Engine, id_ver: IdVer, compact_tp: u8) {
+fn trigger_columnar_compact_for_test(engine: &Engine, id_ver: IdVer, compact_tp: CompactionType) {
     let shard = engine.get_shard_with_ver(id_ver.id, id_ver.ver).unwrap();
     match compact_tp {
-        0 => {
+        CompactionType::Flush => {
             // Memtable flush to COLUMNAR_BASE_LEVEL.
             engine.trigger_flush(&shard).unwrap();
         }
-        1 => {
+        CompactionType::ColumnarBaseCompaction => {
             // Columnar base compaction.
             // COLUMNAR_BASE_LEVEL -> COLUMNAR_BASE_LEVEL + 1
             *shard.compaction_priority.write().unwrap() =
@@ -1671,7 +1927,7 @@ fn trigger_columnar_compact_for_test(engine: &Engine, id_ver: IdVer, compact_tp:
             engine.trigger_compact(id_ver);
             info!("trigger columnar base compaction {}", shard.tag());
         }
-        2 => {
+        CompactionType::ColumnarCompaction => {
             // Columnar compaction.
             // COLUMNAR_BASE_LEVEL + 1 -> COLUMNAR_BASE_LEVEL + 2
             *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::Columnar {
@@ -1680,14 +1936,23 @@ fn trigger_columnar_compact_for_test(engine: &Engine, id_ver: IdVer, compact_tp:
             });
             engine.trigger_compact(id_ver);
         }
-        3 => {
+        CompactionType::ColumnarMajorCompaction => {
             // Columnar major compaction.
             *shard.compaction_priority.write().unwrap() =
                 Some(CompactionPriority::ColumnarMajor { score: 2.0 });
             engine.trigger_compact(id_ver);
         }
-        _ => {
-            unimplemented!("compact type {} not supported", compact_tp);
+        CompactionType::DestroyRange => {
+            *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+            engine.trigger_compact(id_ver);
+        }
+        CompactionType::TruncateTs => {
+            *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
+            engine.trigger_compact(id_ver);
+        }
+        CompactionType::TrimOverBound => {
+            *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
+            engine.trigger_compact(id_ver);
         }
     }
 }

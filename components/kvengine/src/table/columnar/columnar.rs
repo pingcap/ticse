@@ -395,12 +395,11 @@ impl ColumnarReader for ColumnarFileReader {
             return column.get_bytes(self.row_idx);
         }
         let col_id = self.column_id(col_off);
-        let default_value = self.read_cols_default.get(&col_id).unwrap();
-
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
             .contains_key(&col_id)
         {
+            let default_value = self.read_cols_default.get(&col_id).unwrap();
             // TODO: if default value is null and the column not exist in columnar file,
             // fill with empty bytes.
             if default_value.is_null() {
@@ -412,6 +411,7 @@ impl ColumnarReader for ColumnarFileReader {
         let col_start_offset = column_idx.col_start_offset as usize;
         // The column is added by alter table after some fields written.
         if self.row_idx < col_start_offset {
+            let default_value = self.read_cols_default.get(&col_id).unwrap();
             let value = default_value.as_slice().unwrap().unwrap();
             return value;
         }
@@ -426,12 +426,12 @@ impl ColumnarReader for ColumnarFileReader {
         let col_id = self.column_id(col_off);
         let ci = &self.read_cols[col_off].2;
         assert!(ci.is_some());
-        let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
 
         if !self.columnar_file.tables[self.tbl_idx_off]
             .column_indexes
             .contains_key(&col_id)
         {
+            let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
             if default_value.is_null() {
                 return 0;
             }
@@ -440,6 +440,7 @@ impl ColumnarReader for ColumnarFileReader {
         let column_idx = &self.columnar_file.tables[self.tbl_idx_off].column_indexes[&col_id];
         let col_start_offset = column_idx.col_start_offset as usize;
         if self.row_idx < col_start_offset {
+            let default_value = ci.as_ref().unwrap().get_default_value(false).unwrap();
             return default_value.into_i64(&mut EvalContext::default()).unwrap();
         }
         column.get_int(self.row_idx - col_start_offset)

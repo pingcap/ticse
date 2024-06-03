@@ -180,6 +180,6 @@ fn decode_comparable_u64_to_i64(u: u64) -> i64 {
 }
 
 #[inline]
-fn encode_i64_to_comparable_u64(v: i64) -> u64 {
+pub fn encode_i64_to_comparable_u64(v: i64) -> u64 {
     (v as u64) ^ (1 << 63)
 }

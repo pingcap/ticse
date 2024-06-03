@@ -632,9 +632,10 @@ impl EngineCore {
         cs: &ChangeSet,
         tc: &pb::TableChange,
         del_files: &mut HashMap<u64, bool>,
-    ) -> (Vec<L0Table>, [ShardCf; 3]) {
+    ) -> (Vec<L0Table>, [ShardCf; 3], Vec<(usize, ColumnarFile)>) {
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
+        let mut new_columnars = data.columnar_files.as_ref().clone();
         // Group files by cf and level.
         let mut grouped = HashMap::new();
         for deleted in tc.get_table_deletes() {
@@ -669,7 +670,7 @@ impl EngineCore {
                         .map(|id| cs.l0_tables.get(&id).unwrap().clone()),
                 );
                 new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
-            } else {
+            } else if !is_columnar_file(level as u32) {
                 let old_level = new_cfs[cf].get_level(level);
                 let mut new_level_tables = old_level.tables.as_ref().clone();
                 new_level_tables.retain(|t| {
@@ -687,10 +688,26 @@ impl EngineCore {
                 new_level_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let new_level = LevelHandler::new(level, new_level_tables);
                 new_cfs[cf].set_level(new_level);
+            } else {
+                new_columnars.retain(|(_, tbl)| {
+                    let is_deleted = deletes.contains(&tbl.id());
+                    if is_deleted {
+                        del_files.insert(
+                            tbl.id(),
+                            data.cover_full_table(tbl.smallest(), tbl.biggest()),
+                        );
+                    }
+                    !is_deleted
+                });
+                new_columnars.extend(
+                    creates
+                        .into_iter()
+                        .map(|id| (level, cs.columnar_files.get(&id).unwrap().clone())),
+                );
             }
         }
 
-        (new_l0s, new_cfs)
+        (new_l0s, new_cfs, new_columnars)
     }
 
     fn apply_destroy_range(&self, shard: &Shard, cs: &ChangeSet) {
@@ -698,7 +715,8 @@ impl EngineCore {
         let data = shard.get_data();
         let tc = cs.get_destroy_range();
         let mut del_files = HashMap::new();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
+        let (new_l0s, new_cfs, new_columnars) =
+            self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
 
         let new_data = ShardData::new(
             data.range.clone(),
@@ -707,7 +725,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
-            data.columnar_files.clone(),
+            Arc::new(new_columnars),
             data.lock_txn_files.clone(),
             data.limiter.clone(),
         );
@@ -726,7 +744,8 @@ impl EngineCore {
         let data = shard.get_data();
         let tc = cs.get_truncate_ts();
         let mut del_files = HashMap::new();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
+        let (new_l0s, new_cfs, new_columnars) =
+            self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
         assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         let new_data = ShardData::new(
             data.range.clone(),
@@ -735,7 +754,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
-            data.columnar_files.clone(),
+            Arc::new(new_columnars),
             data.lock_txn_files.clone(),
             data.limiter.clone(),
         );
@@ -755,7 +774,8 @@ impl EngineCore {
         let data = shard.get_data();
         let tc = cs.get_trim_over_bound();
         let mut del_files = HashMap::new();
-        let (new_l0s, new_cfs) = self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
+        let (new_l0s, new_cfs, new_columnars) =
+            self.get_sstables_from_table_change(&data, cs, tc, &mut del_files);
         let new_data = ShardData::new(
             data.range.clone(),
             data.mem_tbls.clone(),
@@ -763,7 +783,7 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
-            data.columnar_files.clone(),
+            Arc::new(new_columnars),
             data.lock_txn_files.clone(),
             data.limiter.clone(),
         );

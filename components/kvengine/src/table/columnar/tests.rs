@@ -24,16 +24,6 @@ pub mod tests {
         InnerKey,
     };
 
-    #[inline]
-    pub fn encode_i64_to_comparable_u64(v: i64) -> u64 {
-        (v as u64) ^ (1 << 63)
-    }
-
-    #[inline]
-    pub fn decode_comparable_u64_to_i64(u: u64) -> i64 {
-        (u ^ (1 << 63)) as i64
-    }
-
     pub fn encode_row(
         table_id: i64,
         handle: i64,
@@ -136,10 +126,12 @@ pub mod tests {
             let mut schema_loader = TestSchemaLoader::new();
             schema_loader.schema_version.insert(0, 1);
             schema_loader.schema_version.insert(1, 1);
-            schema_loader.add_column(1, 100, EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None);
-            schema_loader.add_column(1, 100, VERSION_COL_ID, COLUMN_TYPE_I64, None);
-            schema_loader.add_column(1, 100, TAG_COL_ID, COLUMN_TYPE_BYTE, None);
-            schema_loader.add_column(1, 100, 1, COLUMN_TYPE_BYTES, None);
+            for id in 99..102 {
+                schema_loader.add_column(1, id, EXTRA_HANDLE_COL_ID, COLUMN_TYPE_I64, None);
+                schema_loader.add_column(1, id, VERSION_COL_ID, COLUMN_TYPE_I64, None);
+                schema_loader.add_column(1, id, TAG_COL_ID, COLUMN_TYPE_BYTE, None);
+                schema_loader.add_column(1, id, 1, COLUMN_TYPE_BYTES, None);
+            }
             schema_loader
         }
         pub fn add_column(
