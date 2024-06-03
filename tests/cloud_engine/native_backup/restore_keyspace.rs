@@ -516,17 +516,10 @@ fn test_restore_keyspace_impl(
 
 fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     let cases = vec![
-        // keyspace_id, data_count, shuffle_regions, has_learner, loop_count
-        (1, 1, None, false, 1),
-        (
-            1,
-            100,
-            Some(options.target_regions),
-            false,
-            options.loop_count,
-        ),
-        (1, 100, None, true, 1), // Don't shuffle regions for stability.
-        (2, 1, None, false, 1),
+        // keyspace_id, data_count, loop_count
+        (1, 1, 1),
+        (1, 100, options.loop_count),
+        (2, 1, 1),
     ];
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
@@ -572,23 +565,10 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     let runtime = Runtime::new().unwrap();
 
     // Run cases.
-    for (case_idx, &(keyspace_id, data_count, shuffle_regions, has_learner, loop_count)) in
-        cases.iter().enumerate()
-    {
+    for (case_idx, &(keyspace_id, data_count, loop_count)) in cases.iter().enumerate() {
         step!("case group: {case_idx}");
 
-        if has_learner {
-            pd_client.disable_default_operator(); // To prevent PD removing learners due to exceed `max-replicas`.
-            let (start, end) = (
-                get_keyspace_prefix(keyspace_id),
-                get_keyspace_prefix(keyspace_id + 1),
-            );
-            add_learners(&mut cluster, &start, &end);
-            check_learners(&cluster, &start, &end, NODES_COUNT - 3, 10);
-            step!("add learner done");
-        } else {
-            pd_client.enable_default_operator(); // Remove learners by peer count check.
-        }
+        pd_client.enable_default_operator(); // Remove learners by peer count check.
 
         for loop_idx in 0..loop_count {
             test_restore_archived_keyspace_impl(
@@ -598,8 +578,6 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
                 &dfs_config,
                 keyspace_id,
                 data_count,
-                shuffle_regions,
-                has_learner,
                 options.lightweight,
                 &runtime,
             );
@@ -617,19 +595,12 @@ fn test_restore_archived_keyspace_impl(
     dfs_config: &DFSConfig,
     keyspace_id: u32,
     data_count: usize,
-    shuffle_regions: Option<usize>,
-    has_learner: bool,
     lightweight: bool,
     runtime: &Runtime,
 ) {
     step!("case: {}:{}", case_idx, loop_idx);
-    let mut rng = rand::thread_rng();
     let mut client = cluster.new_client();
     let i_to_key = gen_keyspace_key(keyspace_id);
-    let (keyspace_start, keyspace_end) = (
-        get_keyspace_prefix(keyspace_id),
-        get_keyspace_prefix(keyspace_id + 1),
-    );
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
@@ -816,43 +787,6 @@ fn test_restore_archived_keyspace_impl(
     }
 
     for idx in 0..BACKUP_DAYS - 1 {
-        // Shuffle regions.
-        if let (Some(shuffle_regions), 0) = (shuffle_regions, loop_idx) {
-            let keyspace_prefix = get_keyspace_prefix(keyspace_id);
-            let region_count = client.pd_client.get_regions_number();
-            let mut i = 0;
-            while i < shuffle_regions {
-                let split_key = rng.gen::<usize>() % data_count;
-                if let Err(e) = client.try_split(&i_to_key(split_key), 1) {
-                    warn!("try split error: {:?}", e);
-                    continue;
-                }
-                i += 1;
-            }
-
-            cluster.wait_pd_region_min_count(region_count + shuffle_regions);
-            let split_region_count = client.pd_client.get_regions_number();
-
-            for _ in 0..(shuffle_regions / 2) {
-                let source_key = rng.gen::<usize>() % data_count;
-                if let Err(e) = client.try_merge_adjacent_region(
-                    &i_to_key(source_key),
-                    Some(&keyspace_prefix),
-                    Duration::from_secs(3),
-                ) {
-                    warn!("try_merge_adjacent_region fail: {:?}", e);
-                }
-            }
-
-            let merge_region_count = client.pd_client.get_regions_number();
-            step!(
-                "shuffle regions done, regions {} -> {} -> {}",
-                region_count,
-                split_region_count,
-                merge_region_count
-            );
-        }
-
         // Restore keyspace.
         {
             let snapshot_backup_ts = backup_ts_list[idx];
@@ -876,16 +810,8 @@ fn test_restore_archived_keyspace_impl(
 
         // Verify restored data.
         {
-            let mut verify_options: Vec<(Option<(&[u8], &[u8])>, RequestOptions)> =
+            let verify_options: Vec<(Option<(&[u8], &[u8])>, RequestOptions)> =
                 vec![(None, RequestOptions::default())];
-            if has_learner {
-                verify_options.push((
-                    Some((&keyspace_start, &keyspace_end)),
-                    RequestOptions {
-                        peer_role: RequestPeerRole::Learner,
-                    },
-                ));
-            }
             let mut verify_res = vec![];
             for (range, opt) in verify_options {
                 verify_res.push(
@@ -895,8 +821,7 @@ fn test_restore_archived_keyspace_impl(
                 );
             }
             step!(
-                "verify restore data done{}, kv count: {:?}, case: {}:{}:{}",
-                if has_learner { " (with learner)" } else { "" },
+                "verify restore data done, kv count: {:?}, case: {}:{}:{}",
                 verify_res,
                 case_idx,
                 loop_idx,

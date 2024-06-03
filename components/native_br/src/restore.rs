@@ -283,6 +283,7 @@ fn setup_raft_engine(
             cluster_backup,
             &rf_engine,
             true,
+            true,
             Duration::from_secs(1), // NOTE: Retry is unnecessary for full restoration.
             wals,
         )?;

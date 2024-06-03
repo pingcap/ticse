@@ -477,7 +477,7 @@ fn get_cluster_backup_files(
         )));
     }
     if !cluster_backup.is_lightweight {
-        return Err(Error::BackupError(
+        return Err(Error::ArchiveError(
             "only support lightweight backups".to_string(),
         ));
     }

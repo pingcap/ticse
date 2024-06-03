@@ -844,13 +844,16 @@ impl BackupCluster {
         let rf_engine = TikvServer::init_raft_engine(conf)?;
 
         if let Some(wals) = wals {
+            // When archiving, the dfs should have complete wal chunks.
+            let complete_wal_chunks = archiving;
             replay_wal_logs(
                 pd_client.clone(),
                 dfs,
                 store_id,
                 cluster_backup,
                 &rf_engine,
-                archiving,
+                complete_wal_chunks,
+                false,
                 fetch_wal_timeout,
                 wals,
             )?;

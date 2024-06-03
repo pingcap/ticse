@@ -325,6 +325,7 @@ pub fn replay_wal_logs(
     store_id: u64,
     cluster_backup: &ClusterBackupMeta,
     rf: &RfEngine,
+    complete_wal_chunks: bool,
     full_restore: bool,
     fetch_wal_timeout: Duration,
     chunks_data: Vec<(u32, Vec<Bytes>)>,
@@ -348,6 +349,7 @@ pub fn replay_wal_logs(
             epoch_id,
             backup_epoch,
             backup_offset,
+            complete_wal_chunks,
             full_restore,
             fetch_wal_timeout,
         )?;
@@ -364,7 +366,7 @@ pub fn collect_wal_chunks_with_retry(
 ) -> Result<Vec<(u32, Vec<Bytes>)>> {
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
     // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
-    let mut replay_wal_retry = 0;
+    let mut collect_wal_retry = 0;
     loop {
         match collect_wal_chunks(dfs.clone(), store_id, snap_epoch, backup_epoch) {
             Ok(wals) => {
@@ -374,15 +376,15 @@ pub fn collect_wal_chunks_with_retry(
                 // If the dfs_worker upload the wal chunk is slow, there may be some wal
                 // chunks are not uploaded to s3 in previous epoch. So we need to retry
                 // replay wal chunks when meet wal chunks integrity error.
-                replay_wal_retry += 1;
-                if replay_wal_retry > crate::restore_keyspace::WAL_CHUNK_INTEGRITY_CHECK_COUNT {
+                collect_wal_retry += 1;
+                if collect_wal_retry > crate::restore_keyspace::WAL_CHUNK_INTEGRITY_CHECK_COUNT {
                     return Err(Error::WalChunkIntegrityError(msg));
                 }
                 warn!(
-                    "wal chunk integrity check failed, retry replay wal chunks, retry {} times.",
-                    replay_wal_retry
+                    "wal chunk integrity check failed, retry collect wal chunks, retry {} times.",
+                    collect_wal_retry
                 );
-                let sleep_secs = 2u64.pow(replay_wal_retry as u32);
+                let sleep_secs = 2u64.pow(collect_wal_retry as u32);
                 std::thread::sleep(Duration::from_secs(sleep_secs));
                 continue;
             }
@@ -519,6 +521,7 @@ fn replay_wal_chunks(
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
+    complete_wal_chunks: bool,
     full_restore: bool,
     fetch_wal_timeout: Duration,
 ) -> Result<()> {
@@ -536,8 +539,9 @@ fn replay_wal_chunks(
         // Replay finished.
         backup_offset
     } else if backup_epoch == epoch_id {
-        // If the cluster is for full restore, the wal should be integrated.
-        if full_restore {
+        // The cluster should have complete wal chunks in dfs,  but the wal chunk is not
+        // integrated.
+        if complete_wal_chunks {
             return Err(box_err!(
                 "wal chunk is not integrated, choose a earlier backup"
             ));
@@ -612,7 +616,7 @@ pub fn collect_snapshot_meta_rlog_files(
                 store_id
             );
             tikv_util::error!("{}", msg);
-            return Err(Error::BackupError(msg));
+            return Err(Error::NoSnapshotAvailableError(msg));
         }
         info!(
             "no snapshot available from epoch 1 for store {}, create empty snap file",
@@ -680,7 +684,7 @@ pub struct StoreWalRlog {
     pub snap_epoch: u32,
     pub snap_meta: Bytes,
     pub snap_rlog: Bytes,
-    pub wals: Vec<(u32, Vec<Bytes>)>,
+    pub wals: Vec<(u32, Vec<Bytes>)>, // Vec<(wal_epoch, Vec<wal_chunks>)>
 }
 
 impl fmt::Display for StoreWalRlog {
