@@ -226,7 +226,7 @@ pub(crate) async fn handle_load_data(
         }
         Method::PUT => {
             if !manager.has_task(&task_id) {
-                Ok(make_response(StatusCode::NOT_FOUND, ""))
+                return Ok(make_response(StatusCode::NOT_FOUND, ""));
             }
             let chunk_id = get_param::<u64>(&query_pairs, "chunk_id");
             if chunk_id.is_none() {
@@ -244,7 +244,7 @@ pub(crate) async fn handle_load_data(
             }
             let body = get_body(req).await?;
             let put_chunk_res = manager
-                .put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into())
+                .put_chunk(&task_id, writer_id.unwrap(), chunk_id.unwrap(), body.into())
                 .await;
 
             let json = serde_json::to_string(&put_chunk_res).unwrap();
