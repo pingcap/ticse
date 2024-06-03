@@ -226,7 +226,7 @@ pub(crate) async fn handle_load_data(
         }
         Method::PUT => {
             if !manager.has_task(&task_id) {
-                return Ok(make_response(StatusCode::NOT_FOUND, ""));
+                return Ok(make_response(StatusCode::BAD_REQUEST, "task not found"));
             }
             let chunk_id = get_param::<u64>(&query_pairs, "chunk_id");
             if chunk_id.is_none() {
