@@ -23,7 +23,6 @@ use std::{
 
 use ::load_data::task::ResourceGroupConfig;
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
-use futures_lite::future::FutureExt;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     table::ChecksumType,
@@ -76,7 +75,7 @@ impl Future for ServerFuture {
     type Output = hyper::Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.http_server.poll(cx)
+        Pin::new(&mut self.http_server).poll(cx)
     }
 }
 
