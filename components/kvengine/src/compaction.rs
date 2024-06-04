@@ -2223,6 +2223,9 @@ fn compact_destroy_range(
                 new_id,
                 &schemas,
             );
+            if level == COLUMNAR_BASE_LEVEL {
+                builder.set_l0_version(t.l0_version);
+            }
             let row_decoder = RowDecoder {};
             for table_idx in t.tables.iter() {
                 let table_id = table_idx.schema.table_id;
@@ -2406,6 +2409,9 @@ fn compact_truncate_ts(
                 new_id,
                 &schemas,
             );
+            if level == COLUMNAR_BASE_LEVEL {
+                builder.set_l0_version(t.l0_version);
+            }
             for table_idx in t.tables.iter() {
                 let table_id = table_idx.schema.table_id;
                 builder.change_table(table_id, Some(table_idx.schema.clone()));
@@ -2587,6 +2593,9 @@ fn compact_trim_over_bound(
                 new_id,
                 &schemas,
             );
+            if level == COLUMNAR_BASE_LEVEL {
+                builder.set_l0_version(t.l0_version);
+            }
             let row_decoder = RowDecoder {};
             let lower_handle = row_decoder
                 .parse_row_key(&req.inner_start())

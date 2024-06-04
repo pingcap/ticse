@@ -14,7 +14,7 @@ use crate::table::{
         row_decoder::RowDecoder,
     },
     memtable,
-    sstable::{PROP_KEY_BIGGEST, PROP_KEY_MAX_TS, PROP_KEY_SMALLEST},
+    sstable::{PROP_KEY_BIGGEST, PROP_KEY_L0_VERSION, PROP_KEY_MAX_TS, PROP_KEY_SMALLEST},
 };
 pub(crate) const PACK_ENTRIES: usize = 8192;
 
@@ -73,6 +73,7 @@ pub struct ColumnarTableBuilder {
     pub smallest_key: Vec<u8>,
     pub biggest_key: Vec<u8>,
     pub max_ts: u64,
+    pub l0_version: u64,
 }
 
 impl ColumnarTableBuilder {
@@ -89,6 +90,7 @@ impl ColumnarTableBuilder {
             smallest_key: vec![],
             biggest_key: vec![],
             max_ts: 0,
+            l0_version: 0,
         }
     }
 
@@ -109,7 +111,12 @@ impl ColumnarTableBuilder {
             smallest_key: vec![],
             biggest_key: vec![],
             max_ts: 0,
+            l0_version: 0,
         }
+    }
+
+    pub fn set_l0_version(&mut self, version: u64) {
+        self.l0_version = version;
     }
 
     pub fn estimated_size(&mut self) -> usize {
@@ -380,6 +387,13 @@ impl ColumnarTableBuilder {
             PROP_KEY_MAX_TS.as_bytes(),
             &self.max_ts.to_le_bytes(),
         );
+        if self.l0_version > 0 {
+            add_property(
+                &mut property_buf,
+                PROP_KEY_L0_VERSION.as_bytes(),
+                &self.l0_version.to_le_bytes(),
+            );
+        }
         let mut size = 12; // magic_number + index_length + property_length;
         size += property_buf.len();
         for builder in &mut self.builders {

@@ -19,7 +19,9 @@ use crate::{
             row_decoder::RowDecoder,
         },
         parse_prop_data,
-        sstable::{File, PROP_KEY_BIGGEST, PROP_KEY_MAX_TS, PROP_KEY_SMALLEST},
+        sstable::{
+            File, PROP_KEY_BIGGEST, PROP_KEY_L0_VERSION, PROP_KEY_MAX_TS, PROP_KEY_SMALLEST,
+        },
         InnerKey, TableExt,
     },
     Iterator,
@@ -201,6 +203,7 @@ pub struct ColumnarFileCore {
     pub biggest_key: Vec<u8>,
     pub tables: Vec<TableIndex>,
     pub max_ts: u64,
+    pub l0_version: u64,
 }
 
 impl ColumnarFileCore {
@@ -222,6 +225,7 @@ impl ColumnarFileCore {
         let mut start_key = vec![];
         let mut end_key = vec![];
         let mut max_ts = 0u64;
+        let mut l0_version = 0u64;
         while !props_data_buf.is_empty() {
             let (key, mut val, remain) = parse_prop_data(props_data_buf);
             props_data_buf = remain;
@@ -231,6 +235,8 @@ impl ColumnarFileCore {
                 end_key = val.to_vec();
             } else if key == PROP_KEY_MAX_TS.as_bytes() {
                 max_ts = val.read_u64_le().unwrap();
+            } else if key == PROP_KEY_L0_VERSION.as_bytes() {
+                l0_version = val.read_u64_le().unwrap();
             }
         }
         let mut idx_data_buf = &idx_props_data[..idx_length as usize];
@@ -277,6 +283,7 @@ impl ColumnarFileCore {
             biggest_key: end_key,
             tables,
             max_ts,
+            l0_version,
         }
     }
 

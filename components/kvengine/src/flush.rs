@@ -283,7 +283,6 @@ impl Engine {
                 send_cnt += 1;
             }
 
-            // TODO: the columnar files need split?
             if let Some((table_create, data)) = self.build_l0_columnar(m, &task) {
                 send_cnt += 1;
                 self.persist_table(
@@ -448,6 +447,7 @@ impl Engine {
         if builder.is_empty() {
             return None;
         }
+        builder.set_l0_version(m.get_version());
 
         let mut columnar_create = pb::TableCreate::new();
         columnar_create.set_id(builder.file_id);
