@@ -1,22 +1,20 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{mem, sync::Arc};
+use std::sync::Arc;
 
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use crate::table::{
-    columnar::{
-        builder::{
-            TableOffset, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST,
-        },
-        reader::ColumnarTableReader,
+    columnar::builder::{
+        TableOffset, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST,
     },
-    parse_prop_data,
+    parse_prop_data, search,
     sstable::{File, LZ4_COMPRESSION},
+    InnerKey,
 };
 
 pub(crate) const HANDLE_COL_ID: i32 = -1;
@@ -74,77 +72,71 @@ impl ColumnarFileFooter {
     }
 }
 
-struct ColumnarFileIndex {
-    tables: Vec<TableMeta>,
+pub(crate) struct HandleIndex {
+    pub(crate) buf: ColumnBuffer,
 }
 
-enum HandleIndex {
-    Int(IntHandleIndex),
-    Common(CommonHandleIndex),
-}
+impl HandleIndex {
+    fn new(buf: ColumnBuffer) -> Self {
+        Self { buf }
+    }
 
-struct IntHandleIndex(Vec<i64>);
-
-struct CommonHandleIndex {
-    data: Bytes,
-    offsets: Vec<u32>,
+    pub(crate) fn search_pack_idx(&self, mut handle: &[u8]) -> usize {
+        let idx = if self.buf.fixed_size > 0 {
+            let int_handle = handle.get_i64_le();
+            search(self.buf.length(), |i| {
+                self.buf.get_int_handle_value(i) > int_handle
+            })
+        } else {
+            search(self.buf.length(), |i| {
+                self.buf.get_not_null_value(i) > handle
+            })
+        };
+        if idx == 0 { 0 } else { idx - 1 }
+    }
 }
 
 pub(crate) struct TableMeta {
     pub(crate) table_id: i64,
-    pub(crate) handle_index: ColumnBuffer,
-    pub(crate) old_handle_index: Option<ColumnBuffer>,
-    pub(crate) handle_column: ColumnMeta,
-    pub(crate) version_column: ColumnMeta,
-    pub(crate) max_version: u64,
-    pub(crate) del_mark_bitmap: Vec<u8>,
-    pub(crate) columns: HashMap<i32, ColumnMeta>,
+    pub(crate) handle_index: HandleIndex,
+    pub(crate) handle_column: Arc<ColumnMeta>,
+    pub(crate) version_column: Arc<ColumnMeta>,
+    pub(crate) columns: HashMap<i32, Arc<ColumnMeta>>,
 }
 
 impl TableMeta {
     pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> Self {
         let num_cols = buf.get_u32_le();
-        let (handle_col, remained) = ColumnMeta::parse(buf);
+        let (handle_column, remained) = ColumnMeta::parse(buf);
         buf = remained;
-        let (version_col, remained) = ColumnMeta::parse(buf);
+        let (version_column, remained) = ColumnMeta::parse(buf);
         buf = remained;
         let mut columns = HashMap::default();
         for _ in 0..(num_cols - 2) {
             let (col, remained) = ColumnMeta::parse(buf);
             buf = remained;
-            columns.insert(col.col_info.get_column_id() as i32, col);
+            columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
         let mut uncompressed_buf = vec![];
         let compressed_handle_len = buf.get_u32_le() as usize;
         let compressed_handle_idx_buf = &buf[..compressed_handle_len];
         buf = &buf[compressed_handle_len..];
-        let handle_col_id = handle_col.col_info.get_column_id() as i32;
-        let mut handle_index =
-            ColumnBuffer::new(handle_col_id, handle_col.fixed_size, handle_col.nullable);
+        let handle_col_id = handle_column.col_info.get_column_id() as i32;
+        let mut handle_index_buf = ColumnBuffer::new(
+            handle_col_id,
+            handle_column.fixed_size,
+            handle_column.nullable,
+        );
         decompress_pack(compressed_handle_idx_buf, &mut uncompressed_buf);
-        handle_index.parse(&uncompressed_buf);
-        let old_handle_idx_len = buf.get_u32_le() as usize;
-        let old_handle_idx_opt = if old_handle_idx_len > 0 {
-            let compressed_old_handle_idx_buf = &buf[..old_handle_idx_len];
-            buf = &buf[old_handle_idx_len..];
-            let mut old_handle_idx_buffer =
-                ColumnBuffer::new(handle_col_id, handle_col.fixed_size, handle_col.nullable);
-            decompress_pack(compressed_old_handle_idx_buf, &mut uncompressed_buf);
-            old_handle_idx_buffer.parse(&uncompressed_buf);
-            Some(old_handle_idx_buffer)
-        } else {
-            None
-        };
-        let max_version = buf.get_u64_le();
+        handle_index_buf.parse(&uncompressed_buf);
+        let handle_index = HandleIndex::new(handle_index_buf);
         let _table_props_len = buf.get_u32_le() as usize;
+        let _properties = &buf[.._table_props_len];
         Self {
             table_id,
             handle_index,
-            old_handle_index: old_handle_idx_opt,
-            handle_column: handle_col,
-            version_column: version_col,
-            max_version,
-            del_mark_bitmap: vec![],
+            handle_column: Arc::new(handle_column),
+            version_column: Arc::new(version_column),
             columns,
         }
     }
@@ -156,7 +148,6 @@ pub struct ColumnMeta {
     pub(crate) nullable: bool,
     // The length is number_of_packs + 1, the last element is the end offset of the last pack.
     pub(crate) pack_offsets: PackOffsets,
-    pub(crate) old_pack_offsets: Option<PackOffsets>,
     // table level min-max, contains just two values, can be used to filter the whole file.
     pub(crate) min_max: Option<ColumnBuffer>,
     pub(crate) compressed_min_max_pack: Vec<u8>,
@@ -173,30 +164,15 @@ impl ColumnMeta {
             col_info,
             fixed_size,
             nullable,
-            pack_offsets: PackOffsets::new(),
-            old_pack_offsets: None,
+            pack_offsets: PackOffsets::default(),
             min_max,
             compressed_min_max_pack: vec![],
         }
     }
 
-    pub(crate) fn new_buffer(&self) -> ColumnBuffer {
-        ColumnBuffer::new(
-            self.col_info.get_column_id() as i32,
-            self.fixed_size,
-            self.nullable,
-        )
-    }
-
     pub(crate) fn parse(mut buf: &[u8]) -> (Self, &[u8]) {
         let pack_offsets = PackOffsets::parse(buf).unwrap();
         buf = &buf[pack_offsets.compute_size()..];
-        let old_pack_offsets = PackOffsets::parse(buf);
-        if let Some(old) = &old_pack_offsets {
-            buf = &buf[old.compute_size()..]
-        } else {
-            buf = &buf[4..];
-        }
         let col_info_len = buf.get_u32_le() as usize;
         let col_info_buf = &buf[..col_info_len];
         let mut col_info = ColumnInfo::new();
@@ -224,7 +200,6 @@ impl ColumnMeta {
                 fixed_size,
                 nullable,
                 pack_offsets,
-                old_pack_offsets,
                 min_max: min_max_opt,
                 compressed_min_max_pack: vec![],
             },
@@ -237,11 +212,6 @@ impl ColumnMeta {
     // min_max_idx_len(4) | min_max_idx | column_props_len(4) | column_props
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
         self.pack_offsets.write_to(buf);
-        if let Some(old_pack_offsets) = &self.old_pack_offsets {
-            old_pack_offsets.write_to(buf);
-        } else {
-            buf.put_u32_le(0);
-        }
         let col_info_len = self.col_info.compute_size();
         buf.put_u32_le(col_info_len);
         let col_info_bin = self.col_info.write_to_bytes().unwrap();
@@ -252,19 +222,20 @@ impl ColumnMeta {
     }
 
     pub(crate) fn compute_size(&self) -> usize {
-        let pack_offsets_len = 4 + self.pack_offsets.offsets.len() * 4;
-        let old_pack_offsets_len = self
-            .old_pack_offsets
-            .as_ref()
-            .map(|po| 4 + po.offsets.len() * 4)
-            .unwrap_or(4);
+        let pack_offsets_len = 4 + self.pack_offsets.offsets.len() * 8;
         let col_info_len = 4 + self.col_info.compute_size() as usize;
         let min_max_idx_len = 4 + self.compressed_min_max_pack.len();
         let column_props_len = 4;
-        pack_offsets_len + old_pack_offsets_len + col_info_len + min_max_idx_len + column_props_len
+        pack_offsets_len + col_info_len + min_max_idx_len + column_props_len
     }
 
-    pub(crate) fn get_pack_offset(&self, pack_idx: usize) -> (u32, u32) {
+    pub(crate) fn get_pack_offset(&self, pack_idx: usize) -> ((u32, u32), (u32, u32)) {
+        if pack_idx >= self.pack_offsets.num_packs() {
+            info!(
+                "get pack offset idx {} off {:?} row {:?}",
+                pack_idx, self.pack_offsets.offsets, self.pack_offsets.row_offsets
+            );
+        }
         let start = self.pack_offsets.get(pack_idx);
         let end = self.pack_offsets.get(pack_idx + 1);
         (start, end)
@@ -273,44 +244,60 @@ impl ColumnMeta {
 
 pub struct PackOffsets {
     offsets: Vec<u32>,
+    row_offsets: Vec<u32>,
+}
+
+impl Default for PackOffsets {
+    fn default() -> Self {
+        Self {
+            offsets: vec![0],
+            row_offsets: vec![0],
+        }
+    }
 }
 
 impl PackOffsets {
-    pub fn new() -> Self {
-        Self { offsets: vec![0] }
-    }
-
     pub fn parse(mut buf: &[u8]) -> Option<Self> {
         let offsets_len = buf.get_u32_le() as usize;
         if offsets_len == 0 {
             return None;
         }
         let mut offsets = Vec::with_capacity(offsets_len);
+        let mut row_offsets = Vec::with_capacity(offsets_len);
         for _ in 0..offsets_len {
             offsets.push(buf.get_u32_le());
         }
-        Some(Self { offsets })
+        for _ in 0..offsets_len {
+            row_offsets.push(buf.get_u32_le());
+        }
+        Some(Self {
+            offsets,
+            row_offsets,
+        })
     }
 
     pub fn compute_size(&self) -> usize {
-        4 + self.offsets.len() * 4
+        4 + self.offsets.len() * 8
     }
 
     pub fn write_to(&self, buf: &mut Vec<u8>) {
         buf.put_u32_le(self.offsets.len() as u32);
         buf.extend_from_slice(bytemuck::cast_slice(&self.offsets));
+        buf.extend_from_slice(bytemuck::cast_slice(&self.row_offsets));
     }
 
-    pub fn push(&mut self, offset: u32) {
+    pub fn push(&mut self, offset: u32, row_offset: u32) {
         self.offsets.push(offset);
+        self.row_offsets.push(row_offset);
     }
 
-    pub fn get(&self, idx: usize) -> u32 {
-        self.offsets[idx]
+    pub fn get(&self, idx: usize) -> (u32, u32) {
+        (self.offsets[idx], self.row_offsets[idx])
     }
 
-    pub fn end_offset(&self) -> u32 {
-        self.offsets[self.offsets.len() - 1]
+    pub fn end_offset(&self) -> (u32, u32) {
+        let idx = self.offsets.len() - 1;
+        (self.offsets[idx], self.row_offsets[idx])
     }
 
     pub fn update_base(&mut self, base: u32) {
@@ -321,6 +308,15 @@ impl PackOffsets {
 
     pub fn num_packs(&self) -> usize {
         self.offsets.len() - 1
+    }
+
+    pub fn search_pack_idx(&self, from_pack_idx: usize, row_idx: u32) -> usize {
+        for (i, &row_off) in self.row_offsets[from_pack_idx..].iter().enumerate() {
+            if row_idx < row_off {
+                return from_pack_idx + i - 1;
+            }
+        }
+        self.num_packs()
     }
 }
 
@@ -386,6 +382,14 @@ impl ColumnarFile {
     pub fn get_file(&self) -> Arc<dyn File> {
         self.core.file.clone()
     }
+
+    pub fn get_smallest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.core.smallest_key)
+    }
+
+    pub fn get_biggest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.core.biggest_key)
+    }
 }
 
 struct ColumnarFileCore {
@@ -397,8 +401,8 @@ struct ColumnarFileCore {
 
 pub(crate) struct ColumnBuffer {
     pub(crate) col_id: i32,
-    pub(crate) fixed_size: usize,
     pub(crate) nullable: bool,
+    pub(crate) fixed_size: usize,
     pub(crate) data_buf: Vec<u8>,
     pub(crate) offsets: Vec<u32>,
     pub(crate) nulls: Vec<u8>,
@@ -409,8 +413,8 @@ impl ColumnBuffer {
         let offsets = if fixed_size > 0 { vec![] } else { vec![0] };
         Self {
             col_id,
-            fixed_size,
             nullable,
+            fixed_size,
             data_buf: vec![],
             offsets,
             nulls: vec![],
@@ -432,6 +436,26 @@ impl ColumnBuffer {
         }
     }
 
+    pub fn data_size(&self) -> usize {
+        self.data_buf.len()
+    }
+
+    pub fn get_end_idx_in_size_limit(&self, from_idx: usize, size_limit: usize) -> usize {
+        if self.fixed_size > 0 {
+            return self.length();
+        }
+        let start = self.offsets[from_idx] as usize;
+        let end = self.offsets.last().cloned().unwrap() as usize;
+        if end - start > size_limit {
+            for (i, &offset) in self.offsets[from_idx + 1..].iter().enumerate() {
+                if offset as usize - start > size_limit {
+                    return from_idx + 1 + i;
+                }
+            }
+        }
+        self.length()
+    }
+
     pub fn reset(&mut self) {
         if self.fixed_size == 0 {
             self.offsets.truncate(1);
@@ -450,6 +474,15 @@ impl ColumnBuffer {
         self.nulls.push(1);
     }
 
+    // version is not 0 and delete is true represents mvcc delete.
+    // version is 0 and delete is true represents tombstone.
+    #[allow(dead_code)]
+    pub(crate) fn push_version(&mut self, version: u64, is_delete: bool) {
+        debug_assert_eq!(self.col_id, VERSION_COL_ID);
+        self.data_buf.put_u64_le(version);
+        self.nulls.push(is_delete as u8);
+    }
+
     pub(crate) fn push_value(&mut self, data: &[u8]) {
         self.data_buf.extend_from_slice(data);
         if self.fixed_size == 0 {
@@ -462,11 +495,36 @@ impl ColumnBuffer {
         }
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn get_nullable_value(&self, idx: usize) -> Option<&[u8]> {
+        debug_assert!(self.nullable);
+        if self.nulls[idx] == 1 {
+            return None;
+        }
+        if self.fixed_size == 0 {
+            let start = self.offsets[idx] as usize;
+            let end = self.offsets[idx + 1] as usize;
+            Some(&self.data_buf[start..end])
+        } else {
+            let start = idx * self.fixed_size;
+            let end = (idx + 1) * self.fixed_size;
+            Some(&self.data_buf[start..end])
+        }
+    }
+
     #[inline]
     pub(crate) fn get_not_null_value(&self, idx: usize) -> &[u8] {
-        debug_assert!(!self.nullable);
+        debug_assert!(
+            !self.nullable || self.nulls[idx] == 0,
+            "id: {}, nulls: {:?}, idx {}",
+            self.col_id,
+            self.nulls,
+            idx
+        );
         if self.fixed_size == 0 {
-            self.get_not_null_non_fixed_value(idx)
+            let start = self.offsets[idx] as usize;
+            let end = self.offsets[idx + 1] as usize;
+            &self.data_buf[start..end]
         } else {
             let start = idx * self.fixed_size;
             let end = (idx + 1) * self.fixed_size;
@@ -475,17 +533,21 @@ impl ColumnBuffer {
     }
 
     #[inline]
-    pub(crate) fn get_not_null_non_fixed_value(&self, idx: usize) -> &[u8] {
-        debug_assert!(!self.nullable);
-        let start = self.offsets[idx] as usize;
-        let end = self.offsets[idx + 1] as usize;
-        &self.data_buf[start..end]
+    pub(crate) fn get_int_handle_value(&self, idx: usize) -> i64 {
+        debug_assert!(self.fixed_size == 8);
+        let start = idx * self.fixed_size;
+        let end = (idx + 1) * self.fixed_size;
+        (&self.data_buf[start..end]).get_i64_le()
     }
 
-    pub(crate) fn cast_not_null_fixed<T: bytemuck::AnyBitPattern>(&self) -> &[T] {
-        debug_assert_eq!(self.fixed_size, mem::size_of::<T>());
-        debug_assert!(!self.nullable);
-        bytemuck::cast_slice(&self.data_buf)
+    pub(crate) fn get_version(&self, idx: usize) -> u64 {
+        debug_assert!(self.col_id == VERSION_COL_ID);
+        (&self.data_buf[idx * 8..]).get_u64_le()
+    }
+
+    pub(crate) fn is_null(&self, idx: usize) -> bool {
+        debug_assert!(self.nullable);
+        self.nulls[idx] == 1
     }
 
     pub(crate) fn append(
@@ -505,10 +567,19 @@ impl ColumnBuffer {
             let data_base_offset = self.data_buf.len() as u32;
             self.data_buf
                 .extend_from_slice(&other.data_buf[other_data_offset..other_data_end_offset]);
-            for i in row_offset..row_end_offset {
-                let data_offset_delta = other.offsets[i] - other_data_offset as u32;
-                let data_offset = data_base_offset + data_offset_delta;
-                self.offsets.push(data_offset);
+            let update_start = self.offsets.len();
+            self.offsets
+                .extend_from_slice(&other.offsets[row_offset + 1..=row_end_offset]);
+            if other_data_offset > data_base_offset as usize {
+                let delta = other_data_offset as u32 - data_base_offset;
+                for offset in &mut self.offsets[update_start..] {
+                    *offset -= delta;
+                }
+            } else {
+                let delta = data_base_offset - other_data_offset as u32;
+                for offset in &mut self.offsets[update_start..] {
+                    *offset += delta;
+                }
             }
         }
         if self.nullable {
@@ -517,10 +588,17 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn append_fixed_slice<T: bytemuck::NoUninit>(&mut self, data: &[T]) {
-        assert_eq!(self.fixed_size, std::mem::size_of::<T>());
-        self.data_buf.extend_from_slice(bytemuck::cast_slice(data));
-        self.nulls.resize(self.nulls.len() + data.len(), 0);
+    pub(crate) fn truncate(&mut self, length: usize) {
+        debug_assert!(self.length() >= length);
+        if self.fixed_size > 0 {
+            self.data_buf.truncate(length * self.fixed_size);
+        } else {
+            self.data_buf.truncate(self.offsets[length] as usize);
+            self.offsets.truncate(length + 1);
+        }
+        if self.nullable {
+            self.nulls.truncate(length);
+        }
     }
 
     pub(crate) fn parse(&mut self, mut uncompressed_pack: &[u8]) {
@@ -563,14 +641,13 @@ impl ColumnBuffer {
 pub struct Block {
     pub(crate) handles: ColumnBuffer,
     pub(crate) versions: ColumnBuffer,
-    pub(crate) deletes: Vec<u8>,
     pub(crate) columns: Vec<ColumnBuffer>,
 }
 
 impl Block {
     pub(crate) fn new(schema: &Schema) -> Self {
         let handles = ColumnBuffer::new_from_col_info(&schema.handle_column);
-        let versions = ColumnBuffer::new(VERSION_COL_ID, 8, false);
+        let versions = ColumnBuffer::new(VERSION_COL_ID, 8, true);
         let mut columns = vec![];
         for col_info in &schema.columns {
             columns.push(ColumnBuffer::new(
@@ -582,54 +659,32 @@ impl Block {
         Self {
             handles,
             versions,
-            deletes: vec![],
             columns,
         }
     }
 
-    pub(crate) fn next_old_version_offset(&self, idx: usize) -> usize {
-        let mut offset = idx + 1;
-        if self.handles.fixed_size > 0 {
-            let length = self.handles.length();
-            let int_handles = self.handles.cast_not_null_fixed::<i64>();
-            while offset < length && int_handles[offset - 1] != int_handles[offset] {
-                offset += 1;
-            }
-        } else {
-            let length = self.handles.length();
-            while offset < length
-                && self.handles.get_not_null_non_fixed_value(offset - 1)
-                    != self.handles.get_not_null_non_fixed_value(offset)
-            {
-                offset += 1;
-            }
-        }
-        offset
+    pub(crate) fn reset(&mut self) {
+        self.handles.reset();
+        self.versions.reset();
+        self.columns.iter_mut().for_each(|col| col.reset());
     }
 
-    pub(crate) fn next_new_version_offset(&self, idx: usize) -> usize {
-        let mut offset = idx + 1;
-        if self.handles.fixed_size > 0 {
-            let length = self.handles.length();
-            let int_handles = self.handles.cast_not_null_fixed::<i64>();
-            while offset < length && int_handles[offset - 1] == int_handles[offset] {
-                offset += 1;
-            }
-        } else {
-            let length = self.handles.length();
-            while offset < length
-                && self.handles.get_not_null_non_fixed_value(offset - 1)
-                    == self.handles.get_not_null_non_fixed_value(offset)
-            {
-                offset += 1;
-            }
+    pub(crate) fn truncate(&mut self, length: usize) {
+        self.handles.truncate(length);
+        self.versions.truncate(length);
+        for col in &mut self.columns {
+            col.truncate(length);
         }
-        offset
     }
 
-    pub(crate) fn max_version(&self) -> u64 {
-        let versions = self.versions.cast_not_null_fixed::<u64>();
-        versions.iter().copied().max().unwrap_or(0)
+    pub(crate) fn append(&mut self, other: &Block, row_offset: usize, row_end_offset: usize) {
+        self.handles
+            .append(&other.handles, row_offset, row_end_offset);
+        self.versions
+            .append(&other.versions, row_offset, row_end_offset);
+        for (col, other_col) in self.columns.iter_mut().zip(&other.columns) {
+            col.append(other_col, row_offset, row_end_offset);
+        }
     }
 }
 
@@ -659,24 +714,24 @@ pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {
 
 pub(crate) fn can_build_min_max(col_info: &ColumnInfo) -> bool {
     let tp = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
-    match tp {
+    matches!(
+        tp,
         FieldTypeTp::Tiny
-        | FieldTypeTp::Short
-        | FieldTypeTp::Int24
-        | FieldTypeTp::Long
-        | FieldTypeTp::Float
-        | FieldTypeTp::Double
-        | FieldTypeTp::Timestamp
-        | FieldTypeTp::LongLong
-        | FieldTypeTp::Date
-        | FieldTypeTp::Duration
-        | FieldTypeTp::Year
-        | FieldTypeTp::DateTime
-        | FieldTypeTp::NewDate
-        | FieldTypeTp::Enum
-        | FieldTypeTp::NewDecimal => true,
-        _ => false,
-    }
+            | FieldTypeTp::Short
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long
+            | FieldTypeTp::Float
+            | FieldTypeTp::Double
+            | FieldTypeTp::Timestamp
+            | FieldTypeTp::LongLong
+            | FieldTypeTp::Date
+            | FieldTypeTp::Duration
+            | FieldTypeTp::Year
+            | FieldTypeTp::DateTime
+            | FieldTypeTp::NewDate
+            | FieldTypeTp::Enum
+            | FieldTypeTp::NewDecimal
+    )
 }
 
 pub(crate) fn get_nullable(col_info: &ColumnInfo) -> bool {
@@ -688,9 +743,9 @@ pub(crate) fn get_unsigned(col_info: &ColumnInfo) -> bool {
 }
 
 pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut Vec<u8>) {
-    let mut offset = compressed_pack.len() - 4;
-    let checksum = (&compressed_pack[offset..]).get_u32_le();
-    compressed_pack = &compressed_pack[..offset];
+    let check_sum_offset = compressed_pack.len() - 4;
+    let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
+    compressed_pack = &compressed_pack[..check_sum_offset];
     if crc32fast::hash(compressed_pack) != checksum {
         panic!("checksum mismatch");
     }
@@ -712,7 +767,7 @@ pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8
         unsafe { lz4::liblz4::LZ4_compressBound(uncompressed_buf.len() as i32) };
     compressed_buf.resize(compress_bound as usize + 4, 0);
     let size =
-        lz4::block::compress_to_buffer(&uncompressed_buf, None, true, compressed_buf).unwrap();
+        lz4::block::compress_to_buffer(uncompressed_buf, None, true, compressed_buf).unwrap();
     let mut compressed_pack = Vec::with_capacity(size + 1 + 4);
     compressed_pack.extend_from_slice(&compressed_buf[..size]);
     compressed_pack.put_u8(LZ4_COMPRESSION);
