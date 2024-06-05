@@ -219,6 +219,7 @@ pub enum CommitAction {
 
 #[derive(Clone)]
 pub struct MutateOptions {
+    pub start_ts: Option<TimeStamp>,
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
 }
@@ -226,6 +227,7 @@ pub struct MutateOptions {
 impl Default for MutateOptions {
     fn default() -> Self {
         Self {
+            start_ts: None,
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
         }
@@ -298,7 +300,7 @@ impl ClusterClient {
     where
         F: Fn(usize) -> Vec<u8>,
     {
-        let start_ts = self.get_ts();
+        let start_ts = options.start_ts.unwrap_or_else(|| self.get_ts());
 
         let mut mutations = vec![];
         for i in rng {
@@ -380,7 +382,7 @@ impl ClusterClient {
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
-        let start_ts = self.get_ts();
+        let start_ts = options.start_ts.unwrap_or_else(|| self.get_ts());
 
         let mut mutations = vec![];
         for i in rng {
@@ -1708,8 +1710,8 @@ impl ClusterClient {
         ref_store: &RefStore,
         range: Option<(&[u8], &[u8])>,
         options: &RequestOptions,
-    ) -> Result<usize> {
-        let mut cnt = 0;
+    ) -> Result<(usize, usize)> {
+        let mut existed_cnt = 0;
         let mut deleted_cnt = 0;
         let start_time = Instant::now();
         for (k, v) in ref_store.iter() {
@@ -1720,18 +1722,18 @@ impl ClusterClient {
             }
             self.verify_key_value(k, v.as_ref(), start_time, options)?;
             if v.is_some() {
-                cnt += 1;
+                existed_cnt += 1;
             } else {
                 deleted_cnt += 1;
             }
         }
         info!(
             "verify_data_with_given_ref_store: verified keys: {}/{} (existed/deleted), takes {:?}",
-            cnt,
+            existed_cnt,
             deleted_cnt,
             start_time.saturating_elapsed()
         );
-        Ok(cnt)
+        Ok((existed_cnt, deleted_cnt))
     }
 
     pub fn verify_key_value<T: AsRef<[u8]> + ?Sized>(
@@ -1758,6 +1760,10 @@ impl ClusterClient {
 
     pub fn ref_store(&self) -> Arc<Mutex<RefStore>> {
         self.ref_store.clone()
+    }
+
+    pub fn replace_ref_store(&mut self, ref_store: Arc<Mutex<RefStore>>) -> Arc<Mutex<RefStore>> {
+        std::mem::replace(&mut self.ref_store, ref_store)
     }
 
     pub fn ref_store_contains_key(&self, key: &[u8]) -> bool {
@@ -2281,7 +2287,16 @@ impl TxnMutations {
             }
         }
         let mut region_chunks = region_chunks.into_values().collect::<Vec<_>>();
-        region_chunks.sort_by(|a, b| a.0.start_key().cmp(b.0.start_key()));
+        // Sort by both chunks and region, to make sure that primary key is in the first
+        // batch:
+        // * Different batches may contain the same chunks.
+        // * Different batches may have regions with same start key (if region merge
+        //   happens during grouping).
+        region_chunks.sort_by(|a, b| {
+            a.0.start_key()
+                .cmp(b.0.start_key())
+                .then_with(|| a.1[0].outer_smallest.cmp(&b.1[0].outer_smallest))
+        });
         info!("group_txn_chunks_by_regions"; "region_chunks" => ?region_chunks);
         region_chunks
     }

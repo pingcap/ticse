@@ -326,6 +326,7 @@ impl SnapAccessCore {
             HashMap::new(),
             lock_txn_files,
             RegionLimiter::new((&shard.opt.flow_control).into()), // Note: limiter is disabled here
+            NEW_DATA_UPDATE_COUNTER,
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -1028,12 +1029,18 @@ impl SnapAccessCore {
             if write_iter.key() >= upper_bound {
                 return None;
             }
-            if txn_file
-                .get_value(write_iter.key(), &mut outer_val_buf)
-                .1
-                .is_valid()
+            let write_iter_val = write_iter.value();
+            if !write_iter_val.is_deleted()
+                && txn_file
+                    .get_value(write_iter.key(), &mut outer_val_buf)
+                    .1
+                    .is_valid()
             {
-                let write_iter_val = write_iter.value();
+                debug_assert!(
+                    !write_iter_val.user_meta().is_empty(),
+                    "write_iter_val: {:?}",
+                    write_iter_val,
+                );
                 let um = UserMeta::from_slice(write_iter_val.user_meta());
                 if um.commit_ts > txn_file.start_ts() {
                     // Return outer key.
@@ -1054,6 +1061,10 @@ impl SnapAccessCore {
             }
         }
         None
+    }
+
+    pub fn get_lock_txn_files(&self) -> &[TxnFile] {
+        &self.data.lock_txn_files
     }
 
     pub fn get_limiter(&self) -> &RegionLimiter {
@@ -1229,7 +1240,7 @@ impl Iterator {
             // always seek if not reset monotonic range.
             if self.reversed {
                 self.inner.seek(inner_upper_bound);
-                if self.inner.key() == inner_upper_bound {
+                if self.inner.valid() && self.inner.key() == inner_upper_bound {
                     self.inner.next();
                 }
             } else {
@@ -1342,6 +1353,7 @@ mod tests {
             HashMap::new(),
             lock_txn_files,
             RegionLimiter::dummy(),
+            NEW_DATA_UPDATE_COUNTER,
         );
         shard.set_data(data);
         let snap = shard.new_snap_access();

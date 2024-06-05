@@ -44,8 +44,10 @@ pub(crate) const MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 ///
 /// 2. put chunk:
 ///   PUT /load_data?cluster_id=%d&task_id=%s&writer_id=%d&chunk_id=%d
-///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
-///   key_len(2) + key(key_len) + val_len(4) + value(val_len)
+///   key_len(2) + key(key_len) + val_len(4) + value(val_len) + row_id_len(2) +
+/// row_id(row_id_len)
+///   key_len(2) + key(key_len) + val_len(4) + value(val_len) + row_id_len(2) +
+/// row_id(row_id_len)
 ///   ...
 ///
 /// 3. flush:
@@ -147,6 +149,7 @@ pub(crate) async fn handle_load_data(
                 let start_ts = get_param::<u64>(&query_pairs, "start_ts").unwrap_or_default();
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
+                let new_client = get_param::<bool>(&query_pairs, "new_client").unwrap_or_default();
                 if data_size > manager.worker_scaler_conf.max_size.0 {
                     return Ok(make_response(
                         StatusCode::BAD_REQUEST,
@@ -213,6 +216,7 @@ pub(crate) async fn handle_load_data(
                     inner_key_off: None,
                     key_prefix: vec![],
                     encryption_key: None,
+                    new_client,
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
@@ -221,6 +225,9 @@ pub(crate) async fn handle_load_data(
             }
         }
         Method::PUT => {
+            if !manager.has_task(&task_id) {
+                return Ok(make_response(StatusCode::BAD_REQUEST, "task not found"));
+            }
             let chunk_id = get_param::<u64>(&query_pairs, "chunk_id");
             if chunk_id.is_none() {
                 return Ok(make_response(
@@ -228,12 +235,16 @@ pub(crate) async fn handle_load_data(
                     "chunk id is missing",
                 ));
             }
-            // To ensure compatibility, writer id can be None.
-            // TODO: check writer_id after all remote backends are upgraded.
-            let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
+            let writer_id = get_param::<u64>(&query_pairs, "writer_id");
+            if writer_id.is_none() {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    "writer id is missing",
+                ));
+            }
             let body = get_body(req).await?;
             let put_chunk_res = manager
-                .put_chunk(&task_id, writer_id, chunk_id.unwrap(), body.into())
+                .put_chunk(&task_id, writer_id.unwrap(), chunk_id.unwrap(), body.into())
                 .await;
 
             let json = serde_json::to_string(&put_chunk_res).unwrap();
@@ -383,6 +394,7 @@ impl LoadDataManager {
             inner_key_off: None,
             key_prefix: vec![],
             encryption_key: None,
+            new_client: check_point_ctx.new_client,
         };
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),

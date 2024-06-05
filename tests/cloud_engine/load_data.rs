@@ -156,6 +156,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     // Put chunks.
     let keyspace_prefix = table_key_prefix(5);
     let i_to_key = move |i: usize| -> Vec<u8> { i_to_key_with_prefix(&keyspace_prefix, i) };
+    let i_to_row_id = move |i: usize| -> Vec<u8> { i.to_be_bytes().to_vec() };
     let dup_count_fn = |i| {
         if i % DATA_BATCH_SIZE == 0 {
             i % 3 + 1
@@ -170,6 +171,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
         DATA_BATCH_SIZE,
         i_to_key,
         i_to_val,
+        i_to_row_id,
         DEFAULT_TIMEOUT,
         dup_count_fn,
     );
@@ -205,7 +207,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     let verified_count = client
         .verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
         .expect("verify_data_with_given_ref_store");
-    assert_eq!(verified_count, DATA_COUNT);
+    assert_eq!(verified_count, (DATA_COUNT, 0));
 
     // Verify that a `table create` contains only one table id
     verify_table_creates(&cluster, enable_inner_key_off);
@@ -292,6 +294,7 @@ fn test_load_data_overlap() {
         // Put chunks.
         let keyspace_prefix = table_key_prefix(5);
         let i_to_key = move |i: usize| -> Vec<u8> { i_to_key_with_prefix(&keyspace_prefix, i) };
+        let i_to_row_id = move |i: usize| -> Vec<u8> { i.to_be_bytes().to_vec() };
         let ref_store = put_chunks(
             &scheduler,
             WRITER_COUNT,
@@ -299,6 +302,7 @@ fn test_load_data_overlap() {
             DATA_BATCH_SIZE,
             i_to_key,
             i_to_val,
+            i_to_row_id,
             Duration::from_secs(10),
             |_| 0,
         );
@@ -317,7 +321,7 @@ fn test_load_data_overlap() {
     let verified_count = client
         .verify_data_with_given_ref_store(&ref_store0, None, &RequestOptions::default())
         .expect("verify_data_with_given_ref_store");
-    assert_eq!(verified_count, DATA_COUNT);
+    assert_eq!(verified_count, (DATA_COUNT, 0));
 
     // Ingest overlap data.
     let err = do_load_data().unwrap_err();
@@ -327,7 +331,7 @@ fn test_load_data_overlap() {
     let verified_count = client
         .verify_data_with_given_ref_store(&ref_store0, None, &RequestOptions::default())
         .expect("verify_data_with_given_ref_store");
-    assert_eq!(verified_count, DATA_COUNT);
+    assert_eq!(verified_count, (DATA_COUNT, 0));
 
     cluster.stop();
 }
