@@ -509,7 +509,7 @@ impl ColumnarMergeReader {
             for i in first.row_idx + 1..first.block.handles.length() {
                 let handle = first.block.handles.get_int_handle_value(i);
                 if handle >= int_second_handle {
-                    self.first_batch_end_row_idx = first.row_idx + 1 + i;
+                    self.first_batch_end_row_idx = i;
                     return;
                 }
             }
