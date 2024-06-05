@@ -27,6 +27,7 @@ pub const MAX_COLUMNAR_LEVEL: usize = 2;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
 pub const PROP_KEY_BIGGEST: &str = "biggest";
 pub const PROP_KEY_MAX_VERSION: &str = "max_ver";
+pub const PROP_KEY_L0_VERSION: &str = "l0_ver";
 
 pub fn new_version_column_info() -> ColumnInfo {
     let mut col_info = ColumnInfo::new();
@@ -56,6 +57,7 @@ pub fn new_common_handle_column_info() -> ColumnInfo {
 
 pub struct ColumnarFileBuilder {
     pub file_id: u64,
+    l0_version: Option<u64>,
     tables: Vec<ColumnarTableBuilder>,
 }
 
@@ -106,9 +108,10 @@ impl TableOffset {
 
 #[allow(dead_code)]
 impl ColumnarFileBuilder {
-    pub fn new(file_id: u64) -> Self {
+    pub fn new(file_id: u64, l0_version: Option<u64>) -> Self {
         ColumnarFileBuilder {
             file_id,
+            l0_version,
             tables: vec![],
         }
     }
@@ -122,8 +125,10 @@ impl ColumnarFileBuilder {
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
         let mut tables_offsets = vec![];
         let mut total_size = 0;
+        let mut max_version = 0;
         for table in &mut self.tables {
             table.finish_table();
+            max_version = max_version.max(table.max_version);
             let table_size = table.compute_size();
             let sum_table_size = table_size.packs_data_size + table_size.index_size;
             let table_offset = TableOffset::new(table.schema.table_id, total_size, table_size);
@@ -134,6 +139,18 @@ impl ColumnarFileBuilder {
         let (smallest, biggest) = self.build_smallest_biggest();
         add_property(&mut property_buf, PROP_KEY_SMALLEST.as_bytes(), &smallest);
         add_property(&mut property_buf, PROP_KEY_BIGGEST.as_bytes(), &biggest);
+        add_property(
+            &mut property_buf,
+            PROP_KEY_MAX_VERSION.as_bytes(),
+            &max_version.to_le_bytes(),
+        );
+        if let Some(l0_version) = self.l0_version {
+            add_property(
+                &mut property_buf,
+                PROP_KEY_L0_VERSION.as_bytes(),
+                &l0_version.to_le_bytes(),
+            );
+        }
         total_size += property_buf.len();
         total_size += tables_offsets.len() * TableOffset::compute_size();
         total_size += ColumnarFileFooter::compute_size();

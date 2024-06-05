@@ -660,7 +660,7 @@ mod tests {
         if block.handles.length() > 0 {
             table_builder.add_block(&block);
         }
-        let mut file_builder = ColumnarFileBuilder::new(file_id);
+        let mut file_builder = ColumnarFileBuilder::new(file_id, None);
         file_builder.add_table(table_builder);
         let file_data = file_builder.build();
         (Arc::new(InMemFile::new(1, file_data.into())), ref_rows)

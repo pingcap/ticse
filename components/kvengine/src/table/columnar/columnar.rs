@@ -10,7 +10,8 @@ use tipb::ColumnInfo;
 
 use crate::table::{
     columnar::builder::{
-        TableOffset, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_SMALLEST,
+        TableOffset, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_L0_VERSION,
+        PROP_KEY_MAX_VERSION, PROP_KEY_SMALLEST,
     },
     parse_prop_data, search,
     sstable::{File, LZ4_COMPRESSION},
@@ -344,16 +345,22 @@ impl ColumnarFile {
         }
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
+        let mut max_version = 0;
+        let mut l0_version = None;
         let property_offset = table_offsets_offset - footer.properties_size as u64;
         let mut property_buf = vec![0; footer.properties_size as usize];
         file.read_at(&mut property_buf, property_offset)?;
         let mut prop_remain = property_buf.as_slice();
         while !prop_remain.is_empty() {
-            let (key, val, remain) = parse_prop_data(prop_remain);
+            let (key, mut val, remain) = parse_prop_data(prop_remain);
             if key == PROP_KEY_SMALLEST.as_bytes() {
                 smallest_key = val.to_vec();
             } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 biggest_key = val.to_vec();
+            } else if key == PROP_KEY_MAX_VERSION.as_bytes() {
+                max_version = val.get_u64_le();
+            } else if key == PROP_KEY_L0_VERSION.as_bytes() {
+                l0_version = Some(val.get_u64_le());
             }
             prop_remain = remain;
         }
@@ -370,6 +377,8 @@ impl ColumnarFile {
                 file,
                 smallest_key,
                 biggest_key,
+                max_version,
+                l0_version,
                 tables,
             }),
         })
@@ -390,12 +399,22 @@ impl ColumnarFile {
     pub fn get_biggest(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(&self.core.biggest_key)
     }
+
+    pub fn get_max_version(&self) -> u64 {
+        self.core.max_version
+    }
+
+    pub fn get_l0_version(&self) -> Option<u64> {
+        self.core.l0_version
+    }
 }
 
 struct ColumnarFileCore {
     file: Arc<dyn File>,
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
+    max_version: u64,
+    l0_version: Option<u64>,
     tables: HashMap<i64, Arc<TableMeta>>,
 }
 
