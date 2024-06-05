@@ -7,6 +7,14 @@ use std::{
 };
 
 use bytes::Buf;
+use tidb_query_datatype::codec::datum::{
+    BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG, JSON_FLAG,
+    NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG, VECTOR_FLOAT32_FLAG,
+};
+use tikv_util::codec::{
+    bytes::{decode_bytes, decode_compact_bytes},
+    number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
+};
 use tipb::ColumnInfo;
 
 use crate::table::{
@@ -52,16 +60,20 @@ impl ColumnarTableReader {
             .columns
             .retain(|col| col.get_column_id() != handle_column_id);
         let handle_reader =
-            ColumnarColumnReader::new(file.clone(), table_meta.handle_column.clone());
+            ColumnarColumnReader::new(file.clone(), table_meta.handle_column.clone(), false);
         let version_reader =
-            ColumnarColumnReader::new(file.clone(), table_meta.version_column.clone());
+            ColumnarColumnReader::new(file.clone(), table_meta.version_column.clone(), false);
         let columns_readers = schema
             .columns
             .iter()
             .map(|col| {
                 let col_id = col.get_column_id() as i32;
-                let col_meta = table_meta.columns.get(&col_id).cloned().unwrap();
-                ColumnarColumnReader::new(file.clone(), col_meta)
+                if let Some(col_meta) = table_meta.columns.get(&col_id) {
+                    ColumnarColumnReader::new(file.clone(), col_meta.clone(), false)
+                } else {
+                    let col_meta = ColumnMeta::new(col.clone(), false);
+                    ColumnarColumnReader::new(file.clone(), Arc::new(col_meta), true)
+                }
             })
             .collect();
         ColumnarTableReader {
@@ -120,12 +132,23 @@ pub(crate) struct ColumnarColumnReader {
     pack_row_start: usize,
     pack_row_end: usize,
     row_idx_in_pack: usize,
+    is_default_val: bool,
+    default_val: Option<Vec<u8>>,
 }
 
 impl ColumnarColumnReader {
-    pub(crate) fn new(file: Arc<dyn File>, col_meta: Arc<ColumnMeta>) -> ColumnarColumnReader {
+    pub(crate) fn new(
+        file: Arc<dyn File>,
+        col_meta: Arc<ColumnMeta>,
+        is_default_val: bool,
+    ) -> ColumnarColumnReader {
         let pack_loader = PackLoader::new(file);
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
+        let default_val = if is_default_val {
+            parse_default_val(&col_meta.col_info)
+        } else {
+            None
+        };
         ColumnarColumnReader {
             pack_loader,
             col_meta,
@@ -134,10 +157,16 @@ impl ColumnarColumnReader {
             pack_row_start: 0,
             pack_row_end: 0,
             row_idx_in_pack: 0,
+            is_default_val,
+            default_val,
         }
     }
 
     pub(crate) fn set_row_idx(&mut self, row_idx: usize) -> crate::table::Result<()> {
+        if self.is_default_val {
+            self.row_idx_in_pack = row_idx;
+            return Ok(());
+        }
         if self.pack_row_start < row_idx && row_idx < self.pack_row_end {
             self.row_idx_in_pack = row_idx - self.pack_row_start;
             return Ok(());
@@ -161,6 +190,9 @@ impl ColumnarColumnReader {
         to: &mut ColumnBuffer,
         limit: usize,
     ) -> crate::table::Result<usize> {
+        if self.is_default_val {
+            return self.read_default(to, limit);
+        }
         let mut read_row = 0;
         let num_packs = self.col_meta.pack_offsets.num_packs();
         while read_row < limit {
@@ -184,6 +216,19 @@ impl ColumnarColumnReader {
             read_row += batch_size;
         }
         Ok(read_row)
+    }
+
+    fn read_default(&mut self, to: &mut ColumnBuffer, limit: usize) -> crate::table::Result<usize> {
+        if let Some(val) = &self.default_val {
+            for _ in 0..limit {
+                to.push_value(val);
+            }
+        } else {
+            for _ in 0..limit {
+                to.push_null();
+            }
+        }
+        Ok(limit)
     }
 
     fn load_pack(&mut self, pack_idx: usize) -> crate::table::Result<()> {
@@ -570,6 +615,42 @@ impl ColumnarReader for ColumnarMergeReader {
         }
         Ok(read_row)
     }
+}
+
+fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
+    let mut default_val = col_info.get_default_val();
+    if default_val.is_empty() {
+        return None;
+    }
+    let flag = default_val.get_u8();
+    let val = match flag {
+        INT_FLAG | DURATION_FLAG => decode_i64(&mut default_val).unwrap().to_le_bytes().to_vec(),
+        UINT_FLAG => decode_u64(&mut default_val).unwrap().to_le_bytes().to_vec(),
+        BYTES_FLAG => decode_bytes(&mut default_val, false).unwrap(),
+        COMPACT_BYTES_FLAG => decode_compact_bytes(&mut default_val).unwrap(),
+        NIL_FLAG => {
+            return None;
+        }
+        FLOAT_FLAG => decode_f64(&mut default_val).unwrap().to_le_bytes().to_vec(),
+        DECIMAL_FLAG | JSON_FLAG => default_val.to_vec(),
+        VAR_INT_FLAG => decode_var_i64(&mut default_val)
+            .unwrap()
+            .to_le_bytes()
+            .to_vec(),
+        VAR_UINT_FLAG => decode_var_u64(&mut default_val)
+            .unwrap()
+            .to_le_bytes()
+            .to_vec(),
+        VECTOR_FLOAT32_FLAG => {
+            warn!("unimplemented vector default");
+            return None;
+        }
+        f => {
+            warn!("parse default val get unknown flag {}", f);
+            return None;
+        }
+    };
+    Some(val)
 }
 
 #[cfg(test)]
