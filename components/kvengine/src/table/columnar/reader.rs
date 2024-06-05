@@ -10,10 +10,8 @@ use bytes::Buf;
 use tipb::ColumnInfo;
 
 use crate::table::{
-    columnar::{
-        columnar::{
-            decompress_pack, Block, ColumnBuffer, ColumnMeta, ColumnarFile, Schema, TableMeta,
-        },
+    columnar::columnar::{
+        decompress_pack, Block, ColumnBuffer, ColumnMeta, ColumnarFile, Schema, TableMeta,
     },
     search,
     sstable::File,
@@ -32,7 +30,6 @@ pub(crate) struct ColumnarTableReader {
     version_reader: ColumnarColumnReader,
     columns_readers: Vec<ColumnarColumnReader>,
 }
-
 
 #[allow(dead_code)]
 impl ColumnarTableReader {
@@ -251,7 +248,6 @@ pub struct ColumnarMvccReader {
     filter_block: Block,
     end_handle: Vec<u8>,
 }
-
 
 #[allow(dead_code)]
 impl ColumnarMvccReader {
@@ -583,19 +579,20 @@ mod tests {
     use bytes::Bytes;
     use rand::Rng;
     use test_util::init_log_for_test;
-    use tidb_query_datatype::Collation::Utf8Mb4GeneralCi;
-    use tidb_query_datatype::FieldTypeTp;
+    use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, FieldTypeTp};
 
     use super::*;
     use crate::table::{
         columnar::{
-            builder::new_common_handle_column_info,
+            builder::{
+                new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
+                ColumnarFileBuilder, ColumnarTableBuilder,
+            },
             columnar::ColumnarFile,
             reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
         },
         sstable::InMemFile,
     };
-    use crate::table::columnar::builder::{ColumnarFileBuilder, ColumnarTableBuilder, new_int_handle_column_info, new_version_column_info};
 
     #[derive(Default, Clone)]
     struct RefRow {
