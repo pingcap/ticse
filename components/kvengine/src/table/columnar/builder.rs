@@ -428,10 +428,6 @@ impl ColumnarColumnBuilder {
         for i in row_offset..row_end_off {
             let handle = input.get_not_null_value(i);
             let current_length = self.pack_buffer.length();
-            if current_length > 0 {
-                let last_handle = self.pack_buffer.get_not_null_value(current_length - 1);
-                assert!(last_handle <= handle);
-            }
             if current_length >= self.pack_max_row_count {
                 let last_handle = self.pack_buffer.get_not_null_value(current_length - 1);
                 if last_handle != handle {
