@@ -910,7 +910,7 @@ mod tests {
         let mut options = vec![];
         let mut rng = rand::thread_rng();
         for _ in 0..100 {
-            options.push(rng.gen_bool(0.99))
+            options.push(rng.gen_bool(0.5))
         }
         for common_handle in options {
             let schema = new_schema(1, common_handle);
