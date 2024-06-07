@@ -935,7 +935,7 @@ impl StatusServer {
         ))
     }
 
-    // URI: /columnar/status?keyspace_id=xxx&table_id=xxx
+    // URI: /columnar/status?keyspace_id=xxx[&table_id=xxx][&region_id=xxx]
     // Note: return 404 when no match region is found.
     async fn columnar_status(
         req: Request<Body>,
@@ -955,28 +955,71 @@ impl StatusServer {
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let keyspace_id = query_pairs.get("keyspace_id");
         let table_id = query_pairs.get("table_id");
-        if keyspace_id.is_none() || table_id.is_none() {
-            return Ok(bad_request_resp("keyspace_id or table_id not found"));
+        let region_id = query_pairs.get("region_id");
+        if keyspace_id.is_none() {
+            return Ok(bad_request_resp("keyspace_id not found"));
         }
+        if table_id.is_none() && region_id.is_none() {
+            return Ok(bad_request_resp("table_id and region_id not found"));
+        }
+
         let keyspace_id = match u32::from_str(keyspace_id.unwrap()) {
             Ok(keyspace_id) => keyspace_id,
             Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
         };
-        let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        let table_id = match u64::from_str(table_id.unwrap()) {
-            Ok(table_id) => table_id,
-            Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+        let region_ids = if let Some(table_id) = table_id {
+            let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            let table_id = match u64::from_str(table_id) {
+                Ok(table_id) => table_id,
+                Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+            };
+            prefix.put_u8(b't');
+            prefix.encode_i64(table_id as i64).unwrap();
+            let regions = if let Some(regions) =
+                collect_table_row_regions(&rf, keyspace_id, table_id as i64)
+            {
+                Some(
+                    regions
+                        .into_iter()
+                        .map(|(_, region_id, _)| region_id)
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            regions
+        } else {
+            let region_id = match u64::from_str(region_id.unwrap()) {
+                Ok(region_id) => region_id,
+                Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
+            };
+            let region_to_peers = rf.get_region_peer_map();
+            match region_to_peers.get(&region_id) {
+                Some(&peer_id) => {
+                    let cs = load_raft_engine_meta(&rf, peer_id);
+                    if cs.is_none() {
+                        return Ok(not_found_resp(
+                            format!("region {} peer {} not exists", region_id, peer_id).as_str(),
+                        ));
+                    }
+                    Some(vec![region_id])
+                }
+                None => {
+                    return Ok(not_found_resp(
+                        format!("region {} not exists", region_id).as_str(),
+                    ));
+                }
+            }
         };
-        prefix.put_u8(b't');
-        prefix.encode_i64(table_id as i64).unwrap();
-        if let Some(regions) = collect_table_row_regions(&rf, keyspace_id, table_id as i64) {
-            let total_regions = regions.len();
-            if regions.len() == 0 {
+
+        if let Some(region_ids) = region_ids {
+            let total_regions = region_ids.len();
+            if total_regions == 0 {
                 return Ok(not_found_resp("collect none region with prefix"));
             }
-            let columnar_region_count = regions
+            let columnar_region_count = region_ids
                 .into_iter()
-                .filter_map(|(_, region_id, _)| {
+                .filter_map(|region_id| {
                     if let Some(shard) = kv.get_shard(region_id) {
                         let shard_stats = shard.get_stats();
                         if shard_stats.columnar_table_count > 0 {

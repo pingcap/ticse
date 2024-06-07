@@ -1063,7 +1063,7 @@ impl TikvServer {
         }
         let master_key = dfs.get_runtime().block_on(conf.security.new_master_key());
         let schema_loader = Arc::new(SchemaLoader::new(
-            conf.pd.endpoints.clone(),
+            &conf.kvengine.remote_schema_manager_addr,
             security_mgr.clone(),
         ));
         let kv_engine = kvengine::Engine::open(

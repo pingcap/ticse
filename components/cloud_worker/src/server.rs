@@ -12,7 +12,7 @@ use cloud_encryption::MasterKey;
 use flate2::{write::GzEncoder, Compression};
 use http::{
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
-    HeaderValue, Request, Response,
+    HeaderValue, Method, Request, Response,
 };
 use hyper::{
     server::accept::Accept,
@@ -51,6 +51,9 @@ use crate::{
         REMOTE_COPR_SNAPSHOT_HISTOGRAM,
     },
     native_br::{self, NativeBrManager},
+    schema_manager::{
+        handle_get_latest_schema, handle_get_schema, handle_sync_schema, SchemaManager,
+    },
     txn_chunk::handle_txn_chunk,
 };
 
@@ -60,6 +63,7 @@ pub(crate) struct Context {
     pub cache_fs: Arc<CacheFs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
+    pub schema_manager: Arc<SchemaManager>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
     pub quota_limiter: Arc<QuotaLimiter>,
@@ -137,6 +141,15 @@ where
                             native_br::handle_restore_keyspace(ctx.br_manager.clone(), req).await
                         }
                         "/txn_chunk" => handle_txn_chunk(ctx, req).await,
+                        "/get_schema" if req.method() == &Method::GET => {
+                            handle_get_schema(ctx, req).await
+                        }
+                        "/get_latest_schema" if req.method() == &Method::GET => {
+                            handle_get_latest_schema(ctx, req).await
+                        }
+                        "/sync_schema" if req.method() == &Method::PUT => {
+                            handle_sync_schema(ctx, req).await
+                        }
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))

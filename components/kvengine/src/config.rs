@@ -48,6 +48,11 @@ pub struct Config {
     /// The remote coprocessor address to run heavy coprocessor requests.
     pub remote_coprocessor_addr: String,
 
+    /// The remote schema manager address to sync & serve schema requests, it
+    /// will callback to the status_server if columnar major compaction trigger
+    /// needed.
+    pub remote_schema_manager_addr: String,
+
     /// the minimum number of blocks for a coprocessor request to be run on
     /// remote worker.
     pub remote_coprocessor_min_blocks: usize,
@@ -73,6 +78,7 @@ impl Default for Config {
             read_columnar: false,
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks: 512,
+            remote_schema_manager_addr: "".to_string(),
             flush_split_l0: false,
         }
     }

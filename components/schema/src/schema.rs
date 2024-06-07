@@ -462,3 +462,10 @@ pub struct AffectedOption {
     pub old_table_id: i64,
     pub old_schema_id: i64,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SchemaVersionResponse {
+    pub version: i64,
+    pub schemas: Vec<TableInfo>,
+}

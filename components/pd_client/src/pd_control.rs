@@ -8,7 +8,7 @@ use kvproto::metapb;
 use security::{RestfulClient, SecurityManager};
 use serde::Deserialize;
 use slog_global::debug;
-use tikv_util::config::ReadableDuration;
+use tikv_util::{config::ReadableDuration, info};
 
 use crate::Config;
 
@@ -20,6 +20,7 @@ const PD_KEYSPACE_PATH: &str = "pd/api/v2/keyspaces";
 const PD_PLACEMENT_RULE_GROUP_PATH: &str = "pd/api/v1/config/placement-rule";
 const PD_PLACEMENT_RULE_PATH: &str = "pd/api/v1/config/rule";
 const PD_STATS_REGION: &str = "pd/api/v1/stats/region";
+const PD_REGIONS_KEY: &str = "pd/api/v1/regions/key";
 const PD_HEALTH_PATH: &str = "health";
 const PD_SCHEDULERS_PATH: &str = "pd/api/v1/schedulers";
 const PD_OPERATORS_PATH: &str = "pd/api/v1/operators";
@@ -97,6 +98,16 @@ impl PdControl {
         let path = format!("{PD_STATS_REGION}?start_key=&end_key=&count=true");
         let region_stats: RegionStats = self.client.get(path).await?;
         Ok(region_stats.count)
+    }
+
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/region.go
+    pub async fn scan_regions(&self, key: &str, end_key: &str, limit: i32) -> Result<RegionsInfo> {
+        let path = format!(
+            "{PD_REGIONS_KEY}?key={}&end_key={}&limit={}",
+            key, end_key, limit
+        );
+        let region_infos: RegionsInfo = self.client.get(path).await?;
+        Ok(region_infos)
     }
 
     // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/server/api/health.go
@@ -186,10 +197,18 @@ pub struct KeyspaceMeta {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
+pub struct RegionLeader {
+    pub id: u64,
+    pub store_id: u64,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct RegionInfo {
     pub id: u64,
     pub start_key: String,
     pub end_key: String,
+    pub leader: RegionLeader,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]

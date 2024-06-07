@@ -6,6 +6,7 @@ mod load_data;
 mod metrics;
 mod native_br;
 mod remote_cop;
+mod schema_manager;
 mod server;
 mod txn_chunk;
 mod worker_scaler;
@@ -28,6 +29,7 @@ use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use pd_client::PdClient;
+use schema_manager::SchemaManager;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info};
 use tikv_util::{
@@ -162,13 +164,23 @@ fn start_server(
         rg_config,
     ));
     let br_manager = Arc::new(NativeBrManager::new(
-        thread_pool,
+        thread_pool.clone(),
         pd.clone(),
         s3fs.clone(),
         Some(config.data_dir.clone()),
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
+
+    let schema_manager = Arc::new(SchemaManager::new(
+        security_mgr.clone(),
+        thread_pool,
+        pd.clone(),
+        config.pd.endpoints.clone(),
+        config.clone(),
+    ));
+    // Spawn schema loader background worker.
+    schema_manager.run();
 
     let ctx = Arc::new(server::Context {
         compression_lvl,
@@ -177,6 +189,7 @@ fn start_server(
         pd: pd.clone(),
         load_manager: load_manager.clone(),
         br_manager,
+        schema_manager,
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         block_cache,

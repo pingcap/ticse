@@ -3238,7 +3238,7 @@ fn transform_for_columnar(
         // The key is deleted by user.
         // We don't take safe_ts into consideration here. Old version will be cleaned in
         // GC.
-        if value.is_empty() {
+        if value.is_empty() || value.get_value().is_empty() {
             columnar_builder.current_builder.columns[0].append_int(handle);
             columnar_builder.current_builder.columns[1].append_int(value.version as i64);
             columnar_builder.current_builder.columns[2].append_deleted(COLUMN_DEL_FLAG);
