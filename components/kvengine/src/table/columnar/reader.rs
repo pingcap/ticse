@@ -31,11 +31,9 @@ use tipb::ColumnInfo;
 use crate::{
     table,
     table::{
-        columnar::{
-            columnar::{
-                decompress_pack, get_fixed_size, Block, ColumnBuffer, ColumnMeta, ColumnarFile,
-                Schema, TableMeta,
-            },
+        columnar::columnar::{
+            decompress_pack, get_fixed_size, Block, ColumnBuffer, ColumnMeta, ColumnarFile, Schema,
+            TableMeta,
         },
         search,
         sstable::File,
@@ -883,7 +881,8 @@ mod tests {
             columnar::{
                 builder::{
                     new_common_handle_column_info, new_int_handle_column_info,
-                    new_version_column_info, ColumnarFileBuilder, ColumnarTableBuilder,
+                    new_txn_id_column_info, new_version_column_info, ColumnarFileBuilder,
+                    ColumnarTableBuilder,
                 },
                 columnar::ColumnarFile,
                 reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
@@ -893,7 +892,6 @@ mod tests {
         },
         UserMeta, WRITE_CF,
     };
-    use crate::table::columnar::builder::new_txn_id_column_info;
 
     #[derive(Default, Clone)]
     struct RefRow {
