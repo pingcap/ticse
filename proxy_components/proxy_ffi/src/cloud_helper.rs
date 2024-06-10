@@ -76,9 +76,7 @@ impl CloudHelper {
         let cs_pb = Self::transform_cs(cs_pb, kv_engine);
         let runtime = self.dfs.get_runtime();
 
-        if let Some(shard) = self.shard_map.get(&(id_ver, meta_seq)) {
-            return shard.clone();
-        } else {
+        let entry = self.shard_map.entry((id_ver, meta_seq)).or_insert_with(|| {
             let shard = runtime.block_on(Shard::from_change_set(
                 self.dfs.clone(),
                 cs_pb,
@@ -87,9 +85,9 @@ impl CloudHelper {
                 &master_key.unwrap(),
             ));
             let arc_shard = Arc::new(shard);
-            self.shard_map.insert((id_ver, meta_seq), arc_shard.clone());
-            return arc_shard;
-        };
+            arc_shard
+        });
+        entry.clone()
     }
 
     pub fn on_drop_reader(&self, id_ver: IdVer, seq: u64) {
