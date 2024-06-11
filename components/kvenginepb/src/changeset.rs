@@ -2549,6 +2549,7 @@ pub struct Snapshot {
     pub max_ts: u64,
     pub inner_key_off: u32,
     pub columnar_creates: ::protobuf::RepeatedField<TableCreate>,
+    pub schema_file_id: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2809,6 +2810,21 @@ impl Snapshot {
     pub fn take_columnar_creates(&mut self) -> ::protobuf::RepeatedField<TableCreate> {
         ::std::mem::replace(&mut self.columnar_creates, ::protobuf::RepeatedField::new())
     }
+
+    // uint64 schema_file_id = 13;
+
+
+    pub fn get_schema_file_id(&self) -> u64 {
+        self.schema_file_id
+    }
+    pub fn clear_schema_file_id(&mut self) {
+        self.schema_file_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_schema_file_id(&mut self, v: u64) {
+        self.schema_file_id = v;
+    }
 }
 
 impl ::protobuf::Message for Snapshot {
@@ -2894,6 +2910,13 @@ impl ::protobuf::Message for Snapshot {
                 12 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.columnar_creates)?;
                 },
+                13 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.schema_file_id = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -2944,6 +2967,9 @@ impl ::protobuf::Message for Snapshot {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
+        if self.schema_file_id != 0 {
+            my_size += ::protobuf::rt::value_size(13, self.schema_file_id, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2993,6 +3019,9 @@ impl ::protobuf::Message for Snapshot {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
+        if self.schema_file_id != 0 {
+            os.write_uint64(13, self.schema_file_id)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -3090,6 +3119,11 @@ impl ::protobuf::Message for Snapshot {
                     |m: &Snapshot| { &m.columnar_creates },
                     |m: &mut Snapshot| { &mut m.columnar_creates },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "schema_file_id",
+                    |m: &Snapshot| { &m.schema_file_id },
+                    |m: &mut Snapshot| { &mut m.schema_file_id },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<Snapshot>(
                     "Snapshot",
                     fields,
@@ -3123,6 +3157,7 @@ impl ::protobuf::Clear for Snapshot {
         self.max_ts = 0;
         self.inner_key_off = 0;
         self.columnar_creates.clear();
+        self.schema_file_id = 0;
         self.unknown_fields.clear();
     }
 }
@@ -3143,6 +3178,7 @@ impl ::protobuf::PbPrint for Snapshot {
         ::protobuf::PbPrint::fmt(&self.max_ts, "max_ts", buf);
         ::protobuf::PbPrint::fmt(&self.inner_key_off, "inner_key_off", buf);
         ::protobuf::PbPrint::fmt(&self.columnar_creates, "columnar_creates", buf);
+        ::protobuf::PbPrint::fmt(&self.schema_file_id, "schema_file_id", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -3164,6 +3200,7 @@ impl ::std::fmt::Debug for Snapshot {
         ::protobuf::PbPrint::fmt(&self.max_ts, "max_ts", &mut s);
         ::protobuf::PbPrint::fmt(&self.inner_key_off, "inner_key_off", &mut s);
         ::protobuf::PbPrint::fmt(&self.columnar_creates, "columnar_creates", &mut s);
+        ::protobuf::PbPrint::fmt(&self.schema_file_id, "schema_file_id", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3712,7 +3749,7 @@ pub struct TableCreate {
     pub cf: i32,
     pub smallest: ::std::vec::Vec<u8>,
     pub biggest: ::std::vec::Vec<u8>,
-    pub columnar_table_ids: ::std::vec::Vec<i64>,
+    pub columnar_tables: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -3826,29 +3863,19 @@ impl TableCreate {
         ::std::mem::replace(&mut self.biggest, ::std::vec::Vec::new())
     }
 
-    // repeated int64 columnarTableIds = 6;
+    // uint32 columnar_tables = 6;
 
 
-    pub fn get_columnar_table_ids(&self) -> &[i64] {
-        &self.columnar_table_ids
+    pub fn get_columnar_tables(&self) -> u32 {
+        self.columnar_tables
     }
-    pub fn clear_columnar_table_ids(&mut self) {
-        self.columnar_table_ids.clear();
+    pub fn clear_columnar_tables(&mut self) {
+        self.columnar_tables = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_columnar_table_ids(&mut self, v: ::std::vec::Vec<i64>) {
-        self.columnar_table_ids = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_columnar_table_ids(&mut self) -> &mut ::std::vec::Vec<i64> {
-        &mut self.columnar_table_ids
-    }
-
-    // Take field
-    pub fn take_columnar_table_ids(&mut self) -> ::std::vec::Vec<i64> {
-        ::std::mem::replace(&mut self.columnar_table_ids, ::std::vec::Vec::new())
+    pub fn set_columnar_tables(&mut self, v: u32) {
+        self.columnar_tables = v;
     }
 }
 
@@ -3889,7 +3916,11 @@ impl ::protobuf::Message for TableCreate {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.biggest)?;
                 },
                 6 => {
-                    ::protobuf::rt::read_repeated_int64_into(wire_type, is, &mut self.columnar_table_ids)?;
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.columnar_tables = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -3918,9 +3949,9 @@ impl ::protobuf::Message for TableCreate {
         if !self.biggest.is_empty() {
             my_size += ::protobuf::rt::bytes_size(5, &self.biggest);
         }
-        for value in &self.columnar_table_ids {
-            my_size += ::protobuf::rt::value_size(6, *value, ::protobuf::wire_format::WireTypeVarint);
-        };
+        if self.columnar_tables != 0 {
+            my_size += ::protobuf::rt::value_size(6, self.columnar_tables, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -3942,9 +3973,9 @@ impl ::protobuf::Message for TableCreate {
         if !self.biggest.is_empty() {
             os.write_bytes(5, &self.biggest)?;
         }
-        for v in &self.columnar_table_ids {
-            os.write_int64(6, *v)?;
-        };
+        if self.columnar_tables != 0 {
+            os.write_uint32(6, self.columnar_tables)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -4012,10 +4043,10 @@ impl ::protobuf::Message for TableCreate {
                     |m: &TableCreate| { &m.biggest },
                     |m: &mut TableCreate| { &mut m.biggest },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
-                    "columnarTableIds",
-                    |m: &TableCreate| { &m.columnar_table_ids },
-                    |m: &mut TableCreate| { &mut m.columnar_table_ids },
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "columnar_tables",
+                    |m: &TableCreate| { &m.columnar_tables },
+                    |m: &mut TableCreate| { &mut m.columnar_tables },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<TableCreate>(
                     "TableCreate",
@@ -4044,7 +4075,7 @@ impl ::protobuf::Clear for TableCreate {
         self.cf = 0;
         self.smallest.clear();
         self.biggest.clear();
-        self.columnar_table_ids.clear();
+        self.columnar_tables = 0;
         self.unknown_fields.clear();
     }
 }
@@ -4059,7 +4090,7 @@ impl ::protobuf::PbPrint for TableCreate {
         ::protobuf::PbPrint::fmt(&self.cf, "cf", buf);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", buf);
         ::protobuf::PbPrint::fmt(&self.biggest, "biggest", buf);
-        ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", buf);
+        ::protobuf::PbPrint::fmt(&self.columnar_tables, "columnar_tables", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -4075,7 +4106,7 @@ impl ::std::fmt::Debug for TableCreate {
         ::protobuf::PbPrint::fmt(&self.cf, "cf", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", &mut s);
         ::protobuf::PbPrint::fmt(&self.biggest, "biggest", &mut s);
-        ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", &mut s);
+        ::protobuf::PbPrint::fmt(&self.columnar_tables, "columnar_tables", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -6160,7 +6191,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     teB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.PropertiesB\
     \0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06max_ts\x18\
     \x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\x0b2\x12.enginep\
-    b.L0CreateB\0:\0\"\xf6\x02\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\
+    b.L0CreateB\0:\0\"\x90\x03\n\x08Snapshot\x12\x15\n\x0bouter_start\x18\
     \x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\x12*\n\
     \nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12'\n\tl0\
     Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCr\
@@ -6169,36 +6200,37 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01(\x04B\0\x12+\n\x0bBlobCreates\x18\t\x20\x03(\x0b2\x14.enginepb.Blob\
     CreateB\0\x12\x10\n\x06max_ts\x18\n\x20\x01(\x04B\0\x12\x17\n\rinner_key\
     _off\x18\x0b\x20\x01(\rB\0\x120\n\x0fcolumnarCreates\x18\x0c\x20\x03(\
-    \x0b2\x15.enginepb.TableCreateB\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\
-    \x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\
-    \x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"C\n\nBlobCreate\x12\
-    \x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\
-    \x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"\x7f\n\x0b\
-    TableCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\
-    \x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\
-    \x08smallest\x18\x04\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\
-    \x01(\x0cB\0\x12\x1a\n\x10columnarTableIds\x18\x06\x20\x03(\x03B\0:\0\"<\
-    \n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05l\
-    evel\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\
-    \n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\x14.enginepb.Propert\
-    iesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\"\xd2\x01\n\x0bInges\
-    tFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\
-    \x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\
-    \0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\
-    \x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\
-    \x12\x10\n\x06max_ts\x18\x05\x20\x01(\x04B\0:\0\"C\n\nProperties\x12\x11\
-    \n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\
-    \tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTableChange\
-    \x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\
-    \0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreate\
-    B\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\
-    \x14.enginepb.TxnFileRefB\0:\0\"\xc9\x01\n\nTxnFileRef\x12\x12\n\x08star\
-    t_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\
-    \0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\
-    \x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\
-    \0\x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0\x12\x1b\n\x11inner_lower\
-    _bound\x18\x07\x20\x01(\x0cB\0\x12\x1b\n\x11inner_upper_bound\x18\x08\
-    \x20\x01(\x0cB\0:\0B\0b\x06proto3\
+    \x0b2\x15.enginepb.TableCreateB\0\x12\x18\n\x0eschema_file_id\x18\r\x20\
+    \x01(\x04B\0:\0\"A\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\
+    \x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\
+    \x03\x20\x01(\x0cB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\x20\x01\
+    (\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07bigg\
+    est\x18\x03\x20\x01(\x0cB\0:\0\"~\n\x0bTableCreate\x12\x0c\n\x02ID\x18\
+    \x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\
+    \x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\
+    \x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0\x12\x19\n\x0fcolumn\
+    ar_tables\x18\x06\x20\x01(\rB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\
+    \x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\
+    \x0c\n\x02CF\x18\x03\x20\x01(\x05B\0:\0\"D\n\x05Split\x12)\n\tnewShards\
+    \x18\x01\x20\x03(\x0b2\x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\
+    \x03\x20\x03(\x0cB\0:\0\"\xd2\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\
+    \x01\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\
+    \x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12*\n\nproperties\x18\
+    \x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\
+    \x04\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\
+    \x05\x20\x01(\x04B\0:\0\"C\n\nProperties\x12\x11\n\x07shardID\x18\x01\
+    \x20\x01(\x04B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06va\
+    lues\x18\x03\x20\x03(\x0cB\0:\0\"m\n\x0bTableChange\x12-\n\x0ctableDelet\
+    es\x18\x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCrea\
+    tes\x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0:\0\">\n\x0bTxnFile\
+    Refs\x12-\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\x14.enginepb.TxnFileRef\
+    B\0:\0\"\xc9\x01\n\nTxnFileRef\x12\x12\n\x08start_ts\x18\x01\x20\x01(\
+    \x04B\0\x12\x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\0\x12\x11\n\x07versio\
+    n\x18\x03\x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\x04\x20\x01(\x0cB\0\
+    \x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshard_v\
+    er\x18\x06\x20\x01(\x04B\0\x12\x1b\n\x11inner_lower_bound\x18\x07\x20\
+    \x01(\x0cB\0\x12\x1b\n\x11inner_upper_bound\x18\x08\x20\x01(\x0cB\0:\0B\
+    \0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
