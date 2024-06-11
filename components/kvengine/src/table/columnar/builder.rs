@@ -13,7 +13,7 @@ use crate::table::{
     add_property,
     columnar::columnar::{
         compress_pack, get_unsigned, Block, ColumnBuffer, ColumnMeta, ColumnarFileFooter, Schema,
-        COLUMNAR_MAGIC, HANDLE_COL_ID, VERSION_COL_ID,
+        COLUMNAR_MAGIC, HANDLE_COL_ID, TXN_ID_COL_ID, VERSION_COL_ID,
     },
     sstable::LZ4_COMPRESSION,
     ChecksumType,
@@ -27,13 +27,22 @@ pub const MAX_COLUMNAR_LEVEL: usize = 2;
 pub const PROP_KEY_SMALLEST: &str = "smallest";
 pub const PROP_KEY_BIGGEST: &str = "biggest";
 pub const PROP_KEY_MAX_VERSION: &str = "max_ver";
-pub const PROP_KEY_L0_VERSION: &str = "l0_ver";
+pub const PROP_KEY_SNAP_VERSION: &str = "snap_ver";
 
 pub fn new_version_column_info() -> ColumnInfo {
     let mut col_info = ColumnInfo::new();
     col_info.set_column_id(VERSION_COL_ID as i64);
     col_info.set_tp(FieldTypeTp::LongLong as i32);
     let flag = FieldTypeFlag::UNSIGNED.bits();
+    col_info.set_flag(flag as i32);
+    col_info
+}
+
+pub fn new_txn_id_column_info() -> ColumnInfo {
+    let mut col_info = ColumnInfo::new();
+    col_info.set_column_id(TXN_ID_COL_ID as i64);
+    col_info.set_tp(FieldTypeTp::LongLong as i32);
+    let flag = FieldTypeFlag::UNSIGNED.bits() | FieldTypeFlag::NOT_NULL.bits();
     col_info.set_flag(flag as i32);
     col_info
 }
@@ -57,7 +66,7 @@ pub fn new_common_handle_column_info() -> ColumnInfo {
 
 pub struct ColumnarFileBuilder {
     pub file_id: u64,
-    l0_version: Option<u64>,
+    snap_version: Option<u64>,
     tables: Vec<ColumnarTableBuilder>,
 }
 
@@ -106,12 +115,35 @@ impl TableOffset {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ColumnarTableBuildOptions {
+    pub compression_type: u8,
+    pub checksum_type: u8,
+    pub max_columnar_table_size: usize,
+    pub pack_max_row_count: usize,
+    pub pack_max_size: usize,
+}
+
+impl Default for ColumnarTableBuildOptions {
+    fn default() -> Self {
+        Self {
+            compression_type: LZ4_COMPRESSION,
+            checksum_type: ChecksumType::Crc32.value(),
+            max_columnar_table_size: 32 * 1024 * 1024,
+            pack_max_row_count: 8192,
+            pack_max_size: 256 * 1024,
+        }
+    }
+}
+
 #[allow(dead_code)]
 impl ColumnarFileBuilder {
-    pub fn new(file_id: u64, l0_version: Option<u64>) -> Self {
+    pub fn new(file_id: u64, snap_version: Option<u64>) -> Self {
         ColumnarFileBuilder {
             file_id,
-            l0_version,
+            snap_version,
             tables: vec![],
         }
     }
@@ -144,11 +176,11 @@ impl ColumnarFileBuilder {
             PROP_KEY_MAX_VERSION.as_bytes(),
             &max_version.to_le_bytes(),
         );
-        if let Some(l0_version) = self.l0_version {
+        if let Some(snap_version) = self.snap_version {
             add_property(
                 &mut property_buf,
-                PROP_KEY_L0_VERSION.as_bytes(),
-                &l0_version.to_le_bytes(),
+                PROP_KEY_SNAP_VERSION.as_bytes(),
+                &snap_version.to_le_bytes(),
             );
         }
         total_size += property_buf.len();
@@ -204,6 +236,7 @@ pub struct ColumnarTableBuilder {
     schema: Schema,
     handle_builder: ColumnarColumnBuilder,
     version_builder: ColumnarColumnBuilder,
+    txn_id_builder: ColumnarColumnBuilder,
     column_builders: Vec<ColumnarColumnBuilder>,
     compressed_handle_index: Vec<u8>,
     properties: Vec<u8>,
@@ -212,12 +245,9 @@ pub struct ColumnarTableBuilder {
 
 #[allow(dead_code)]
 impl ColumnarTableBuilder {
-    pub fn new(
-        schema: Schema,
-        pack_max_row_count: usize,
-        pack_max_size: usize,
-        need_min_max: bool,
-    ) -> Self {
+    pub fn new(schema: Schema, opts: ColumnarTableBuildOptions, need_min_max: bool) -> Self {
+        let pack_max_row_count = opts.pack_max_row_count;
+        let pack_max_size = opts.pack_max_size;
         let mut column_builders = vec![];
         for col_info in &schema.columns {
             let col_builder = ColumnarColumnBuilder::new(
@@ -237,10 +267,14 @@ impl ColumnarTableBuilder {
             pack_max_size,
             false,
         );
+        let txn_id_col = schema.txn_id_column.as_ref().unwrap().clone();
+        let txn_id_builder =
+            ColumnarColumnBuilder::new(txn_id_col, pack_max_row_count, pack_max_size, false);
         Self {
             schema,
             handle_builder,
             version_builder,
+            txn_id_builder,
             column_builders,
             compressed_handle_index: vec![],
             properties: vec![],
@@ -257,6 +291,9 @@ impl ColumnarTableBuilder {
             .append_handle(&block.handles, start_offset, end_offset);
         self.version_builder
             .append(&block.versions, start_offset, end_offset);
+        let txn_id_buf = block.txn_ids.as_ref().unwrap();
+        self.txn_id_builder
+            .append(txn_id_buf, start_offset, end_offset);
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
             col_builder.append(col_buf, start_offset, end_offset);
@@ -268,8 +305,24 @@ impl ColumnarTableBuilder {
 
     fn finish_table(&mut self) {
         self.handle_builder.finish_pack();
+        // handle index add the handle next to the max handle
+        // to avoid out of range seek load the last pack.
+        if self.handle_builder.col_meta.fixed_size > 0 {
+            let next_handle = self.handle_builder.max_handle.as_slice().get_i64_le();
+            // if the handle is already i64::MAX, there is no next handle.
+            if next_handle != i64::MAX {
+                self.handle_builder
+                    .handle_index
+                    .push((next_handle + 1).to_le_bytes().to_vec());
+            }
+        } else {
+            let mut next_handle = self.handle_builder.max_handle.clone();
+            next_handle.push(0);
+            self.handle_builder.handle_index.push(next_handle);
+        };
         self.compressed_handle_index = self.handle_builder.build_handle_index();
         self.version_builder.finish_pack();
+        self.txn_id_builder.finish_pack();
         for col_builder in &mut self.column_builders {
             col_builder.finish_pack();
         }
@@ -289,6 +342,8 @@ impl ColumnarTableBuilder {
         total_size.add(handle_col_size);
         let version_col_size = self.version_builder.compute_size();
         total_size.add(version_col_size);
+        let txn_id_col_size = self.txn_id_builder.compute_size();
+        total_size.add(txn_id_col_size);
         for col_builder in &self.column_builders {
             let col_size = col_builder.compute_size();
             total_size.add(col_size);
@@ -318,6 +373,14 @@ impl ColumnarTableBuilder {
             output_buf.extend_from_slice(pack);
         }
 
+        self.txn_id_builder
+            .col_meta
+            .pack_offsets
+            .update_base(output_buf.len() as u32);
+        for pack in &self.txn_id_builder.compressed_packs {
+            output_buf.extend_from_slice(pack);
+        }
+
         for column in &mut self.column_builders {
             column
                 .col_meta
@@ -329,10 +392,11 @@ impl ColumnarTableBuilder {
         }
 
         // index part:
-        let num_columns = self.column_builders.len() as u32 + 2;
+        let num_columns = self.column_builders.len() as u32 + 3;
         output_buf.put_u32_le(num_columns);
         self.handle_builder.col_meta.write_to(output_buf);
         self.version_builder.col_meta.write_to(output_buf);
+        self.txn_id_builder.col_meta.write_to(output_buf);
         for column in &mut self.column_builders {
             column.col_meta.write_to(output_buf);
         }
@@ -355,6 +419,7 @@ pub struct ColumnarColumnBuilder {
     uncompressed_buf: Vec<u8>,
     compressed_buf: Vec<u8>,
     compressed_packs: Vec<Vec<u8>>,
+    estimated_size: usize,
 }
 
 #[derive(Default, Copy, Clone, Debug)]
@@ -393,6 +458,7 @@ impl ColumnarColumnBuilder {
             uncompressed_buf: vec![],
             compressed_buf: vec![],
             compressed_packs: vec![],
+            estimated_size: 0,
         }
     }
 
@@ -467,6 +533,7 @@ impl ColumnarColumnBuilder {
         self.col_meta
             .pack_offsets
             .push(total_len + pack.len() as u32, self.row_count);
+        self.estimated_size += pack.len();
         self.compressed_packs.push(pack);
         self.pack_buffer.reset();
     }
