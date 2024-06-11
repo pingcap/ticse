@@ -192,6 +192,10 @@ impl S3FsCore {
         format!("{}/txn/{}.txn", self.prefix, id)
     }
 
+    pub fn schema_file_key(&self, keyspace_id: u32, id: u64) -> String {
+        format!("{}/schema/{}/{:016x}.schema", self.prefix, keyspace_id, id)
+    }
+
     pub fn get_prefix(&self) -> String {
         self.prefix.clone()
     }
@@ -985,6 +989,20 @@ impl Dfs for S3Fs {
                 target_storage_class,
             )
             .await;
+    }
+
+    async fn create_schema_file(&self, keyspace_id: u32, id: u64, data: Bytes) -> dfs::Result<()> {
+        self.put_object(self.schema_file_key(keyspace_id, id), data, id.to_string())
+            .await
+    }
+
+    async fn read_schema_file(&self, keyspace_id: u32, id: u64) -> dfs::Result<Bytes> {
+        self.get_object(
+            self.schema_file_key(keyspace_id, id),
+            id.to_string(),
+            GetObjectOptions::default(),
+        )
+        .await
     }
 
     fn get_runtime(&self) -> &Runtime {
