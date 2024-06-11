@@ -65,6 +65,9 @@ pub trait Dfs: Sync + Send {
     /// read_schema_file read the schema file to memory.
     async fn read_schema_file(&self, keyspace_id: u32, id: u64) -> Result<Bytes>;
 
+    /// remove_schema_file removes the schema file from the DFS.
+    async fn remove_schema_file(&self, keyspace_id: u32, id: u64);
+
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
 
@@ -178,6 +181,10 @@ impl Dfs for InMemFs {
         Err(Error::NotExists(id))
     }
 
+    async fn remove_schema_file(&self, keyspace_id: u32, id: u64) {
+        self.schema_files.remove(&(keyspace_id, id));
+    }
+
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
     }
@@ -282,6 +289,10 @@ impl Dfs for CacheFs {
     async fn read_schema_file(&self, keyspace_id: u32, id: u64) -> Result<Bytes> {
         self.read_file_inner(id, Options::new(0, 0), FileType::Schema, Some(keyspace_id))
             .await
+    }
+
+    async fn remove_schema_file(&self, _keyspace_id: u32, _id: u64) {
+        panic!("Do not call");
     }
 
     fn get_runtime(&self) -> &Runtime {
@@ -424,7 +435,7 @@ impl Dfs for LocalFs {
     }
 
     async fn remove_txn_chunk(&self, id: u64) {
-        if let Err(err) = fs::remove_file(self.tmp_file_path(id)) {
+        if let Err(err) = fs::remove_file(self.local_txn_chunk_path(id)) {
             error!("failed to remove local txn file {} {:?}", id, err);
         }
     }
@@ -443,6 +454,12 @@ impl Dfs for LocalFs {
         let local_schema_file_name = self.local_schema_file_path(keyspace_id, id);
         let data = fs::read(local_schema_file_name)?;
         Ok(data.into())
+    }
+
+    async fn remove_schema_file(&self, keyspace_id: u32, id: u64) {
+        if let Err(err) = fs::remove_file(self.local_schema_file_path(keyspace_id, id)) {
+            error!("failed to remove local schema file {} {:?}", id, err);
+        }
     }
 
     fn get_runtime(&self) -> &Runtime {
