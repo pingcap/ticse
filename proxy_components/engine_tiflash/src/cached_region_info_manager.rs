@@ -135,12 +135,21 @@ impl CachedRegionInfoManager {
 
     pub fn remove_cached_region_info(&self, region_id: u64) {
         let slot_id = Self::slot_index(region_id);
-        if let Ok(mut g) = self.cached_region_info.get(slot_id).unwrap().write() {
-            info!(
-                "remove_cached_region_info";
-                "region_id" => region_id,
-            );
-            let _ = g.remove(&region_id);
+        match self.cached_region_info.get(slot_id).unwrap().write() {
+            Ok(mut g) => {
+                info!(
+                    "remove_cached_region_info11";
+                    "region_id" => region_id,
+                );
+                let _ = g.remove(&region_id);
+            },
+            Err(e) => {
+                info!(
+                    "remove_cached_region_info22 error";
+                    "region_id" => region_id,
+                    "e" => ?e,
+                );
+            }
         }
     }
 
