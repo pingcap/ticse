@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, mem, ops::Deref, sync::Arc};
+use std::{mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
@@ -31,25 +31,6 @@ pub struct BlockIterator {
     entry_offs: Bytes,
     common_prefix_addr: LocalAddr,
     entries_data_addr: LocalAddr,
-}
-
-impl fmt::Debug for BlockIterator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BlockIterator")
-            // .field("b", &self.b)
-            .field("idx", &self.idx)
-            .field("err", &self.err)
-            .field("diff_key_addr", &self.diff_key_addr)
-            .field("meta", &self.meta)
-            .field("user_meta_len", &self.user_meta_len)
-            .field("ver", &self.ver)
-            .field("old_ver", &self.old_ver)
-            .field("val_addr", &self.val_addr)
-            // .field("entry_offs", &self.entry_offs)
-            .field("common_prefix_addr", &self.common_prefix_addr)
-            .field("entries_data_addr", &self.entries_data_addr)
-            .finish()
-    }
 }
 
 impl BlockIterator {
@@ -191,7 +172,7 @@ impl BlockIterator {
     }
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq)]
 enum IterState {
     NewVersion,
     OldVersion,
@@ -213,27 +194,6 @@ pub struct TableIterator {
     iter_state: IterState,
     block_buf: Vec<u8>,
     decryption_buf: Vec<u8>,
-}
-
-impl fmt::Debug for TableIterator {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TableIterator")
-            .field("t", &self.t)
-            // .field("idx", &self.idx)
-            // .field("old_idx", &self.old_idx)
-            .field("b_pos", &self.b_pos)
-            .field("bi", &self.bi)
-            .field("old_b_pos", &self.old_b_pos)
-            .field("old_bi", &self.old_bi)
-            .field("reversed", &self.reversed)
-            .field("fill_cache", &self.fill_cache)
-            .field("err", &self.err)
-            .field("key_buf", &self.key_buf)
-            .field("iter_state", &self.iter_state)
-            // .field("block_buf", &self.block_buf)
-            // .field("decryption_buf", &self.decryption_buf)
-            .finish()
-    }
 }
 
 impl TableIterator {

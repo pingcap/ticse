@@ -4,7 +4,6 @@ use std::{cmp::Ordering::*, mem};
 
 use crate::table::*;
 
-#[derive(Debug)]
 pub struct MergeIterator<'a> {
     smaller: Box<MergeIteratorChild<'a>>,
     bigger: Box<MergeIteratorChild<'a>>,
@@ -12,7 +11,6 @@ pub struct MergeIterator<'a> {
     same_key: bool,
 }
 
-#[derive(Debug)]
 pub(crate) struct MergeIteratorChild<'a> {
     is_first: bool,
     valid: bool,

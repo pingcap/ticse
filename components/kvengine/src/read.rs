@@ -1038,9 +1038,8 @@ impl SnapAccessCore {
             {
                 debug_assert!(
                     !write_iter_val.user_meta().is_empty(),
-                    "write_iter_val: {:?}, write_iter: {:?}",
+                    "write_iter_val: {:?}",
                     write_iter_val,
-                    write_iter,
                 );
                 let um = UserMeta::from_slice(write_iter_val.user_meta());
                 if um.commit_ts > txn_file.start_ts() {
