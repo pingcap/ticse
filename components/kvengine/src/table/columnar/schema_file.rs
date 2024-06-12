@@ -2,8 +2,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
 use protobuf::Message;
+use tidb_query_datatype::codec::table::decode_table_id;
 use tipb::TableInfo;
 
 use crate::table::{
@@ -19,6 +21,7 @@ use crate::table::{
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
 pub const SCHEMA_FILE_FORMAT_VER: u16 = 1;
 
+#[derive(Clone)]
 pub struct SchemaFile {
     core: Arc<SchemaFileCore>,
 }
@@ -140,6 +143,24 @@ impl SchemaFile {
 
     pub fn get_file_id(&self) -> u64 {
         self.core.file_id
+    }
+
+    pub fn overlap(&self, mut start_key: &[u8], mut end_key: &[u8], keyspace_id: u32) -> bool {
+        if keyspace_id != self.get_keyspace_id() {
+            return false;
+        }
+        if keyspace_id > 0 {
+            start_key.advance(KEYSPACE_PREFIX_LEN);
+            end_key.advance(KEYSPACE_PREFIX_LEN);
+        }
+        let start_table_id = decode_table_id(start_key).unwrap_or(0);
+        let end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
+        for &table_id in self.core.tables.keys() {
+            if start_table_id <= table_id && table_id <= end_table_id {
+                return true;
+            }
+        }
+        false
     }
 }
 
