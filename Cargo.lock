@@ -3705,7 +3705,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingyu/tidbcloud-kvproto.git?branch=pingyu/split-region-key-errors#8f899784f22001356206e12e417e1340108e57d3"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.5-serverless#63716e09027ada60979b8f1e418fb76754cb830f"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
