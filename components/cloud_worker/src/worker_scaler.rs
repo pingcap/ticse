@@ -674,28 +674,36 @@ impl WorkerScaler {
             );
             return false;
         }
+
         let resp = resp.unwrap();
         let status_code = resp.status();
         info!("{} gets http request status code {}", task_id, status_code);
-        if status_code == StatusCode::NOT_FOUND {
-            return true;
-        } else if status_code == StatusCode::OK {
-            let body = hyper::body::to_bytes(resp.into_body()).await;
-            if body.is_err() {
-                warn!("{} get resp body err {}", task_id, body.err().unwrap());
-                return false;
+
+        match status_code {
+            StatusCode::OK => {
+                let body = hyper::body::to_bytes(resp.into_body()).await;
+                if body.is_err() {
+                    warn!("{} get resp body err {}", task_id, body.err().unwrap());
+                    return false;
+                }
+                let body = String::from_utf8(body.unwrap().to_vec());
+                if body.is_err() {
+                    warn!("{} get resp body err {}", task_id, body.err().unwrap());
+                    return false;
+                }
+                let import_phase = body.unwrap();
+                if import_phase.trim() == "Complete" || import_phase.trim() == "Failed" {
+                    return true;
+                }
+                return false
             }
-            let body = String::from_utf8(body.unwrap().to_vec());
-            if body.is_err() {
-                warn!("{} get resp body err {}", task_id, body.err().unwrap());
-                return false;
-            }
-            let import_phase = body.unwrap();
-            if import_phase.trim() == "Complete" || import_phase.trim() == "Failed" {
+            StatusCode::NOT_FOUND => {
                 return true;
             }
+            _ => {
+                return false;
+            }
         }
-        return false;
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
@@ -868,7 +876,7 @@ fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use futures_executor::block_on;
+    use futures::executor::block_on;
     use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Time};
     use load_data::task::LoadTaskStates;
 
