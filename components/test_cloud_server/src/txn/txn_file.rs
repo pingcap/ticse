@@ -3,6 +3,7 @@
 use core::slice::SlicePattern;
 use std::{error::Error, fmt, mem, sync::Arc};
 
+use api_version::ApiV2;
 use bytes::{BufMut, Bytes, BytesMut};
 use cloud_worker::CreateTxnChunkResp;
 use hyper::Method;
@@ -51,7 +52,7 @@ impl TxnFileHelper {
             + TXN_CHUNK_OVERHEAD;
         let mut buf = BytesMut::with_capacity(total_size.min(self.max_chunk_size));
 
-        let mut outer_smallest = None;
+        let mut outer_smallest: Option<Bytes> = None;
         let mut chunks = vec![];
 
         for (i, m) in muts.iter().enumerate() {
@@ -60,9 +61,11 @@ impl TxnFileHelper {
                 && buf.len() + key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
                     > self.max_chunk_size
             {
+                let keyspace_id =
+                    ApiV2::get_u32_keyspace_id_by_key(outer_smallest.as_ref().unwrap()).unwrap();
                 let buf_to_flush =
                     mem::replace(&mut buf, BytesMut::with_capacity(self.max_chunk_size));
-                let chunk_id = self.flush_to_tikv_worker(buf_to_flush).await?;
+                let chunk_id = self.flush_to_tikv_worker(keyspace_id, buf_to_flush).await?;
                 chunks.push(TxnFileChunk {
                     chunk_id,
                     outer_smallest: outer_smallest.take().unwrap(),
@@ -80,7 +83,9 @@ impl TxnFileHelper {
         }
 
         if !buf.is_empty() {
-            let chunk_id = self.flush_to_tikv_worker(buf).await?;
+            let keyspace_id =
+                ApiV2::get_u32_keyspace_id_by_key(outer_smallest.as_ref().unwrap()).unwrap();
+            let chunk_id = self.flush_to_tikv_worker(keyspace_id, buf).await?;
             chunks.push(TxnFileChunk {
                 chunk_id,
                 outer_smallest: outer_smallest.unwrap(),
@@ -91,15 +96,17 @@ impl TxnFileHelper {
         Ok(chunks)
     }
 
-    async fn flush_to_tikv_worker(&self, mut buf: BytesMut) -> Result<u64 /* chunk_id */> {
+    async fn flush_to_tikv_worker(
+        &self,
+        keyspace_id: u32,
+        mut buf: BytesMut,
+    ) -> Result<u64 /* chunk_id */> {
         let checksum = crc32fast::hash(buf.as_slice());
         buf.put_u32_le(checksum);
 
+        let path = format!("txn_chunk?keyspace_id={keyspace_id}");
         let data = buf.freeze();
-        let resp = self
-            .cli
-            .request("txn_chunk", Method::POST, Some(data))
-            .await?;
+        let resp = self.cli.request(path, Method::POST, Some(data)).await?;
         let resp: CreateTxnChunkResp = serde_json::from_slice(&resp)?;
         Ok(resp.chunk_id)
     }
