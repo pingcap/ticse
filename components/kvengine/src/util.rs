@@ -262,8 +262,11 @@ impl TxnFileLocks {
         self.inner.remove(&start_ts).is_some()
     }
 
-    // Note: It's unreasonable that all locks are of the same key. But currently
-    // TiDB/client-go does not complain about it.
+    // Note:
+    // * `raw_key` is used to locate the region, it's not necessary to be in the txn
+    //   file. Resolving txn file locks do not depend on the key.
+    // * It's unreasonable that all locks from different transactions are of the
+    //   same key. But currently TiDB/client-go does not complain about it.
     pub fn get_key_errors(&self, raw_key: &[u8]) -> crate::Result<Vec<kvrpcpb::KeyError>> {
         let mut key_errors = Vec::with_capacity(self.inner.len());
         for (start_ts, lock_val_prefix) in self.inner.iter() {
