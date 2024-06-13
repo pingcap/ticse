@@ -161,7 +161,7 @@ impl WorkerPod {
         tasks: Option<Vec<LoadTaskStates>>,
         now_timestamp: i64,
         expire_seconds: i64,
-        should_canceled: impl futures::Future<Output = bool>,
+        should_cancel: impl futures::Future<Output = bool>,
     ) {
         if self.started_at == 0 {
             return;
@@ -231,7 +231,7 @@ impl WorkerPod {
                         "pod {} canceled for no progress for {} seconds",
                         &self.name, updated_duration
                     );
-                    if should_canceled.await {
+                    if should_cancel.await {
                         self.canceled = true;
                     }
                 }
@@ -630,18 +630,18 @@ impl WorkerScaler {
         let now_timestamp = chrono::Utc::now().timestamp();
 
         let mut worker_pod = locked_worker_pod.write().await;
-        let should_canceled = self.check_import_task_finished(task_id);
+        let should_cancel = self.should_cancel_task(task_id);
         worker_pod
             .update_task_states(
                 tasks,
                 now_timestamp,
                 self.config.expire_seconds,
-                should_canceled,
+                should_cancel,
             )
             .await;
     }
 
-    pub(crate) async fn check_import_task_finished(&self, task_id: &str) -> bool {
+    pub(crate) async fn should_cancel_task(&self, task_id: &str) -> bool {
         if !is_import_task(task_id) || self.config.manager_addr.is_empty() {
             return true;
         }
@@ -976,6 +976,7 @@ mod tests {
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.canceled);
+        worker_pod.canceled = false;
         block_on(
             worker_pod
                 .update_task_states(Some(vec![task_states]), now_ts + 800, 60, async { false }),
