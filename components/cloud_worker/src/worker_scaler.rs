@@ -697,12 +697,8 @@ impl WorkerScaler {
                 }
                 false
             }
-            StatusCode::NOT_FOUND => {
-                true
-            }
-            _ => {
-                false
-            }
+            StatusCode::NOT_FOUND => true,
+            _ => false,
         }
     }
 
@@ -971,10 +967,12 @@ mod tests {
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(!worker_pod.canceled);
-        block_on(
-            worker_pod
-                .update_task_states(Some(vec![task_states.clone()]), now_ts + 800, 60, async { true }),
-        );
+        block_on(worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 800,
+            60,
+            async { true },
+        ));
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.canceled);
