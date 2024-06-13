@@ -2053,8 +2053,6 @@ impl<'a> PreprocessRef<'a> {
                     req
                 ))
             })?;
-            // Note: It's unreasonable that all locks are of the same key. But currently
-            // TiDB/client-go will not complain about it.
             let key_errs = shard_meta
                 .txn_file_locks()
                 .get_key_errors(&raw_split_key)
