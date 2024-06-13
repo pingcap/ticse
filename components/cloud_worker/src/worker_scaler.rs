@@ -868,6 +868,7 @@ fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use futures_executor::block_on;
     use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Time};
     use load_data::task::LoadTaskStates;
 
@@ -895,23 +896,26 @@ mod tests {
         assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
 
         // worker pod is not canceled if no task states and not expired.
-        worker_pod.update_task_states(None, now_ts + 40, 60, async { true });
+        block_on(worker_pod.update_task_states(None, now_ts + 40, 60, async { true }));
         assert!(!worker_pod.canceled);
 
         // worker pod is canceled if no task states and expired.
-        worker_pod.update_task_states(None, now_ts + 100, 60, async { true });
+        block_on(worker_pod.update_task_states(None, now_ts + 100, 60, async { true }));
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is empty and expired.
         worker_pod = WorkerPod::new(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60, async { true });
+        block_on(worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60, async { true }));
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is canceled.
         let mut task_states = LoadTaskStates::default();
         task_states.canceled = true;
         worker_pod = WorkerPod::new(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 100, 60, async { true });
+        block_on(
+            worker_pod
+                .update_task_states(Some(vec![task_states]), now_ts + 100, 60, async { true }),
+        );
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is finished and not canceled, expired after
@@ -919,14 +923,20 @@ mod tests {
         let mut task_states = LoadTaskStates::default();
         task_states.finished = true;
         worker_pod = WorkerPod::new(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60, async {
-            true
-        });
+        block_on(worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 100,
+            60,
+            async { true },
+        ));
         // worker pod is not canceled if task finished duration not exceed expire time.
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 180, 60, async {
-            true
-        });
+        block_on(worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 180,
+            60,
+            async { true },
+        ));
         // worker pod is canceled if task finished duration exceed expire time.
         assert!(worker_pod.canceled);
 
@@ -934,29 +944,39 @@ mod tests {
         worker_pod = WorkerPod::new(task_id, &pod);
         task_states = LoadTaskStates::default();
         task_states.created_files = 1;
-        worker_pod.update_task_states(
+        block_on(worker_pod.update_task_states(
             Some(vec![task_states.clone()]),
             now_ts + 100,
             60,
             async { true },
-        );
+        ));
         assert_eq!(worker_pod.created_files, 1);
         assert_eq!(worker_pod.updated_at, now_ts + 100);
         assert!(!worker_pod.canceled);
         task_states.created_files = 2;
-        worker_pod.update_task_states(
+        block_on(worker_pod.update_task_states(
             Some(vec![task_states.clone()]),
             now_ts + 180,
             60,
             async { true },
+        ));
+        assert_eq!(worker_pod.created_files, 2);
+        assert_eq!(worker_pod.updated_at, now_ts + 180);
+        assert!(!worker_pod.canceled);
+        block_on(
+            worker_pod
+                .update_task_states(Some(vec![task_states]), now_ts + 800, 60, async { true }),
+        );
+        assert_eq!(worker_pod.created_files, 2);
+        assert_eq!(worker_pod.updated_at, now_ts + 180);
+        assert!(worker_pod.canceled);
+        block_on(
+            worker_pod
+                .update_task_states(Some(vec![task_states]), now_ts + 800, 60, async { false }),
         );
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 800, 60, async { true });
-        assert_eq!(worker_pod.created_files, 2);
-        assert_eq!(worker_pod.updated_at, now_ts + 180);
-        assert!(worker_pod.canceled);
     }
 
     #[test]
