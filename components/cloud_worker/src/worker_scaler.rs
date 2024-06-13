@@ -695,13 +695,13 @@ impl WorkerScaler {
                 if import_phase.trim() == "Complete" || import_phase.trim() == "Failed" {
                     return true;
                 }
-                return false;
+                false
             }
             StatusCode::NOT_FOUND => {
-                return true;
+                true
             }
             _ => {
-                return false;
+                false
             }
         }
     }
@@ -973,7 +973,7 @@ mod tests {
         assert!(!worker_pod.canceled);
         block_on(
             worker_pod
-                .update_task_states(Some(vec![task_states]), now_ts + 800, 60, async { true }),
+                .update_task_states(Some(vec![task_states.clone()]), now_ts + 800, 60, async { true }),
         );
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
