@@ -695,7 +695,7 @@ impl WorkerScaler {
                 if import_phase.trim() == "Complete" || import_phase.trim() == "Failed" {
                     return true;
                 }
-                return false
+                return false;
             }
             StatusCode::NOT_FOUND => {
                 return true;
