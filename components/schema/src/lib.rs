@@ -4,8 +4,8 @@
 extern crate serde_derive;
 
 mod load;
-mod sync;
 pub mod schema;
+mod sync;
 
 pub use load::{load_schema, KvScanner};
 pub use sync::{sync_schema, KvGetter};
