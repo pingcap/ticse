@@ -45,10 +45,10 @@ pub(crate) async fn handle_txn_chunk(
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
     let keyspace_id = match get_param::<u32>(&query_pairs, "keyspace_id") {
-        None | Some(0) => {
+        None => {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
-                "invalid keyspace id",
+                "missing keyspace id",
             ));
         }
         Some(keyspace_id) => keyspace_id,
