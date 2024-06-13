@@ -4,7 +4,7 @@ use std::{cmp::max, default::Default, fs, ops::Deref, str::FromStr, sync::Arc, t
 
 use dashmap::{mapref::entry::Entry, DashMap};
 use futures::StreamExt;
-use http::Uri;
+use http::{StatusCode, Uri};
 use k8s_openapi::{
     api::{
         apps::v1::StatefulSet,
@@ -62,6 +62,7 @@ pub struct WorkerScalerConfig {
     pub worker_max_cores: f64,
     pub expire_seconds: i64,
     pub worker_count_limit: usize,
+    pub manager_addr: String,
 }
 
 impl Default for WorkerScalerConfig {
@@ -78,6 +79,7 @@ impl Default for WorkerScalerConfig {
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
+            manager_addr: "".to_string(),
         }
     }
 }
@@ -154,11 +156,12 @@ impl WorkerPod {
         }
     }
 
-    fn update_task_states(
+    async fn update_task_states(
         &mut self,
         tasks: Option<Vec<LoadTaskStates>>,
         now_timestamp: i64,
         expire_seconds: i64,
+        should_canceled: impl futures::Future<Output = bool>,
     ) {
         if self.started_at == 0 {
             return;
@@ -228,7 +231,9 @@ impl WorkerPod {
                         "pod {} canceled for no progress for {} seconds",
                         &self.name, updated_duration
                     );
-                    self.canceled = true;
+                    if should_canceled.await {
+                        self.canceled = true;
+                    }
                 }
             }
         }
@@ -625,7 +630,72 @@ impl WorkerScaler {
         let now_timestamp = chrono::Utc::now().timestamp();
 
         let mut worker_pod = locked_worker_pod.write().await;
-        worker_pod.update_task_states(tasks, now_timestamp, self.config.expire_seconds);
+        let should_canceled = self.check_import_task_finished(task_id);
+        worker_pod
+            .update_task_states(
+                tasks,
+                now_timestamp,
+                self.config.expire_seconds,
+                should_canceled,
+            )
+            .await;
+    }
+
+    pub(crate) async fn check_import_task_finished(&self, task_id: &str) -> bool {
+        if !is_import_task(task_id) || self.config.manager_addr.is_empty() {
+            return true;
+        }
+        let import_id = parse_import_id_by_task_id(task_id);
+        if import_id.is_empty() {
+            return true;
+        }
+
+        let uri = self
+            .security_mgr
+            .build_uri(format!(
+                "{}/api/import/status?task-id={}",
+                &self.config.manager_addr, import_id,
+            ))
+            .unwrap();
+
+        let resp_fut = self.http_client.get(uri);
+        let timeout_dur = Duration::from_secs(5);
+        let result = tokio::time::timeout(timeout_dur, resp_fut).await;
+        if result.is_err() {
+            warn!("{} requests import task state timeout", task_id);
+            return false;
+        }
+        let resp = result.unwrap();
+        if resp.is_err() {
+            warn!(
+                "{} requests import task state error {}",
+                task_id,
+                resp.err().unwrap()
+            );
+            return false;
+        }
+        let resp = resp.unwrap();
+        let status_code = resp.status();
+        info!("{} gets http request status code {}", task_id, status_code);
+        if status_code == StatusCode::NOT_FOUND {
+            return true;
+        } else if status_code == StatusCode::OK {
+            let body = hyper::body::to_bytes(resp.into_body()).await;
+            if body.is_err() {
+                warn!("{} get resp body err {}", task_id, body.err().unwrap());
+                return false;
+            }
+            let body = String::from_utf8(body.unwrap().to_vec());
+            if body.is_err() {
+                warn!("{} get resp body err {}", task_id, body.err().unwrap());
+                return false;
+            }
+            let import_phase = body.unwrap();
+            if import_phase.trim() == "Complete" || import_phase.trim() == "Failed" {
+                return true;
+            }
+        }
+        return false;
     }
 
     pub(crate) fn get_worker_addr(&self, worker_pod: &WorkerPod) -> Option<String> {
@@ -704,7 +774,9 @@ impl WorkerScaler {
 
 fn parse_task_id_by_pod_name(pod_name: &str) -> String {
     // pod name format: load-data-worker-{task-id}-0
-    // task-id: {lightning-task-id}-{table-id}-{engine-id}
+    // task-id:
+    //  import: {lightning-task-id}-{table-id}-{engine-id}
+    //  ddl:    {ddl-job-id}-{table-id}-{keyspace-id}
     // example:
     //  load-data-worker-1701753296955293956-139-0-0 or
     //  load-data-worker-1701753296955293956-139--1-0
@@ -748,6 +820,28 @@ fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
     format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
 }
 
+fn is_import_task(task_id: &str) -> bool {
+    // pod name format: load-data-worker-{task-id}-0
+    // task-id:
+    //  import: {lightning-task-id}-{table-id}-{engine-id}
+    //  ddl:    {ddl-job-id}-{table-id}-{keyspace-id}
+    //
+    // for import task, the task_id ends with {engine-id}, {engine-id} is 0 or -1,
+    // when {engine-id} is 0, it means the task is a table's data engine,
+    // when {engine-id} is -1, it means the task is a table's index engine.
+    task_id.ends_with("-0") || task_id.ends_with("--1")
+}
+
+fn parse_import_id_by_task_id(task_id: &str) -> String {
+    if is_import_task(task_id) {
+        let fields: Vec<&str> = task_id.split('-').collect();
+        if !fields.is_empty() {
+            return fields[0].to_string();
+        }
+    }
+    "".to_string()
+}
+
 async fn get_proc_output(mut attached: AttachedProcess) -> String {
     let stdout = tokio_util::io::ReaderStream::new(attached.stdout().unwrap());
     let out = stdout
@@ -778,8 +872,9 @@ mod tests {
     use load_data::task::LoadTaskStates;
 
     use crate::worker_scaler::{
-        new_worker_pod_name, new_worker_pvc_name, new_worker_svc_name, parse_task_id_by_pod_name,
-        parse_task_id_by_pvc_name, WorkerPod,
+        is_import_task, new_worker_pod_name, new_worker_pvc_name, new_worker_svc_name,
+        parse_import_id_by_task_id, parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
+        WorkerPod,
     };
 
     #[test]
@@ -800,23 +895,23 @@ mod tests {
         assert_eq!(worker_pod.svc_name, new_worker_svc_name(task_id));
 
         // worker pod is not canceled if no task states and not expired.
-        worker_pod.update_task_states(None, now_ts + 40, 60);
+        worker_pod.update_task_states(None, now_ts + 40, 60, async { true });
         assert!(!worker_pod.canceled);
 
         // worker pod is canceled if no task states and expired.
-        worker_pod.update_task_states(None, now_ts + 100, 60);
+        worker_pod.update_task_states(None, now_ts + 100, 60, async { true });
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is empty and expired.
         worker_pod = WorkerPod::new(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60);
+        worker_pod.update_task_states(Some(vec![]), now_ts + 100, 60, async { true });
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is canceled.
         let mut task_states = LoadTaskStates::default();
         task_states.canceled = true;
         worker_pod = WorkerPod::new(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 100, 60);
+        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 100, 60, async { true });
         assert!(worker_pod.canceled);
 
         // worker pod is canceled if task is finished and not canceled, expired after
@@ -824,10 +919,14 @@ mod tests {
         let mut task_states = LoadTaskStates::default();
         task_states.finished = true;
         worker_pod = WorkerPod::new(task_id, &pod);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
+        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60, async {
+            true
+        });
         // worker pod is not canceled if task finished duration not exceed expire time.
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 180, 60);
+        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 180, 60, async {
+            true
+        });
         // worker pod is canceled if task finished duration exceed expire time.
         assert!(worker_pod.canceled);
 
@@ -835,16 +934,26 @@ mod tests {
         worker_pod = WorkerPod::new(task_id, &pod);
         task_states = LoadTaskStates::default();
         task_states.created_files = 1;
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 100, 60);
+        worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 100,
+            60,
+            async { true },
+        );
         assert_eq!(worker_pod.created_files, 1);
         assert_eq!(worker_pod.updated_at, now_ts + 100);
         assert!(!worker_pod.canceled);
         task_states.created_files = 2;
-        worker_pod.update_task_states(Some(vec![task_states.clone()]), now_ts + 180, 60);
+        worker_pod.update_task_states(
+            Some(vec![task_states.clone()]),
+            now_ts + 180,
+            60,
+            async { true },
+        );
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(!worker_pod.canceled);
-        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 800, 60);
+        worker_pod.update_task_states(Some(vec![task_states]), now_ts + 800, 60, async { true });
         assert_eq!(worker_pod.created_files, 2);
         assert_eq!(worker_pod.updated_at, now_ts + 180);
         assert!(worker_pod.canceled);
@@ -862,6 +971,19 @@ mod tests {
                 task_id,
                 parse_task_id_by_pvc_name(pvc_name.as_str(), pvc_template_name)
             );
+        }
+    }
+
+    #[test]
+    fn test_parse_import_id() {
+        let task_ids = vec![
+            ("123-1-0", true, "123"),
+            ("126-1--0", true, "126"),
+            ("123-1-96", false, ""),
+        ];
+        for task_id in task_ids {
+            assert_eq!(is_import_task(task_id.0), task_id.1);
+            assert_eq!(parse_import_id_by_task_id(task_id.0), task_id.2);
         }
     }
 }
