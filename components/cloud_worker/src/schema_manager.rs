@@ -214,7 +214,7 @@ impl SchemaManager {
                 dashmap::mapref::entry::Entry::Occupied(o) => Some(*o.get()),
                 dashmap::mapref::entry::Entry::Vacant(_) => {
                     read_schema_file_from_local(&self.config.dir, keyspace_id)
-                        .map(|f| f.map(|s| Some(s.get_schema_version())).unwrap_or(None))
+                        .map(|f| f.map(|s| Some(s.get_version())).unwrap_or(None))
                         .unwrap_or(None)
                 }
             };
@@ -608,11 +608,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(schema_file.get_keyspace_id(), 1234);
-        assert_eq!(schema_file.get_schema_version(), 201);
+        assert_eq!(schema_file.get_version(), 201);
         info!(
             "schema file keyspace_id: {}, schema_version: {}, file_id: {}",
             schema_file.get_keyspace_id(),
-            schema_file.get_schema_version(),
+            schema_file.get_version(),
             schema_file.get_file_id()
         );
         assert_eq!(schema_file.get_file_id(), 1001);
