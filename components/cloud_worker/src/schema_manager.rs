@@ -510,11 +510,11 @@ async fn broadcast_schema_update_to_all_stores(
         let status_addr = store.get_status_address();
         let uri = security_mgr
             .build_uri(format!(
-                "{}/kvengine/schema_set?keyspace_id={}&file_id={}",
+                "{}/kvengine/schema_file?keyspace_id={}&file_id={}",
                 status_addr, keyspace_id, file_id
             ))
             .unwrap();
-        let req = || Request::put(uri.clone()).body(Body::empty()).unwrap();
+        let req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
         if let Err(err) = send_request_to_store_with_retry(req, store, security_mgr, timeout).await
         {
             return Err(box_err!(
