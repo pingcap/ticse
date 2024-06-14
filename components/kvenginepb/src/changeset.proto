@@ -61,8 +61,8 @@ message MajorCompaction {
 
 message SchemaMeta {
   uint32 keyspace_id = 1;
-  uint64 schema_file_id = 2;
-  int64 schema_version = 3;
+  uint64 file_id = 2;
+  int64 version = 3;
 }
 
 message ColumnarCompaction {

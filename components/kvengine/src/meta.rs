@@ -36,7 +36,8 @@ pub struct ShardMeta {
     // max_ts is the max ts in all sst files.
     pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
-    pub schema_meta: Option<SchemaMeta>,
+    pub schema_file_id: u64,
+    pub schema_file_ver: i64,
 
     pub(crate) txn_file_locks: TxnFileLocks,
 }
@@ -101,7 +102,8 @@ impl ShardMeta {
         }
         if snap.has_schema_meta() {
             let sm = snap.get_schema_meta();
-            meta.schema_meta = Some(sm.clone());
+            meta.schema_file_id = sm.get_file_id();
+            meta.schema_file_ver = sm.get_version();
         }
         meta
     }
@@ -234,12 +236,9 @@ impl ShardMeta {
             return;
         }
         if cs.has_update_schema_meta() {
-            let schema_meta = cs.get_update_schema_meta();
-            if schema_meta.get_schema_file_id() == 0 {
-                self.schema_meta = None;
-            } else {
-                self.schema_meta = Some(cs.get_update_schema_meta().clone());
-            }
+            let sm = cs.get_update_schema_meta();
+            self.schema_file_id = sm.get_file_id();
+            self.schema_file_ver = sm.get_version();
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -401,18 +400,13 @@ impl ShardMeta {
             // TODO: skip duplicated
         }
         if cs.has_update_schema_meta() {
-            let schema_version = cs.get_update_schema_meta().get_schema_version();
-            if let Some(sm) = &self.schema_meta {
-                if schema_version <= sm.get_schema_version() {
-                    info!(
-                        "{} skip duplicated update schema meta version {}",
-                        self.tag(),
-                        schema_version
-                    );
-                    return true;
-                }
-            } else if cs.get_update_schema_meta().get_schema_file_id() == 0 {
-                info!("{} skip duplicated remove schema meta", self.tag());
+            let schema_version = cs.get_update_schema_meta().get_version();
+            if schema_version <= self.schema_file_ver {
+                info!(
+                    "{} skip duplicated update schema meta version {}",
+                    self.tag(),
+                    schema_version
+                );
                 return true;
             }
         }
@@ -825,8 +819,11 @@ impl ShardMeta {
                 snap.mut_table_creates().push(tbl);
             }
         }
-        if let Some(sm) = &self.schema_meta {
-            snap.set_schema_meta(sm.clone());
+        if self.schema_file_ver > 0 {
+            let mut sm = SchemaMeta::new();
+            sm.set_file_id(self.schema_file_id);
+            sm.set_version(self.schema_file_ver);
+            snap.set_schema_meta(sm);
         }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {

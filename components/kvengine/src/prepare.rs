@@ -49,6 +49,7 @@ impl EngineCore {
         let mut schema_file = None;
         let mut cs = ChangeSet::new(cs);
         let mut snap = None;
+        let mut schema_meta = None;
         if cs.has_flush() {
             let flush = cs.get_flush();
             if flush.has_l0_create() {
@@ -118,16 +119,7 @@ impl EngineCore {
             }
         }
         if cs.has_update_schema_meta() {
-            let schema_file_id = cs.get_update_schema_meta().get_schema_file_id();
-            if schema_file_id == 0 {
-                schema_file = None;
-            } else {
-                schema_file = Some(
-                    self.fs
-                        .get_runtime()
-                        .block_on(self.load_schema_file(schema_file_id))?,
-                );
-            }
+            schema_meta = Some(cs.get_update_schema_meta());
         }
         let mut encryption_key = encryption_key;
         if let Some(snap) = snap {
@@ -136,7 +128,14 @@ impl EngineCore {
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
             if snap.has_schema_meta() {
-                let schema_file_id = snap.get_schema_meta().get_schema_file_id();
+                schema_meta = Some(snap.get_schema_meta());
+            }
+        }
+        if let Some(schema_meta) = schema_meta {
+            let schema_file_id = schema_meta.get_file_id();
+            if schema_file_id == 0 {
+                schema_file = Some(SchemaFile::new_tombstone(schema_meta.get_version()));
+            } else {
                 schema_file = Some(
                     self.fs
                         .get_runtime()

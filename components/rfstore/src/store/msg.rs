@@ -492,7 +492,7 @@ impl fmt::Debug for CasualMessage {
                     fmt,
                     "update schema file id:{}, ver:{}",
                     schema_file.get_file_id(),
-                    schema_file.get_schema_version()
+                    schema_file.get_version()
                 )
             }
         }

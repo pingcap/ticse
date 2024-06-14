@@ -394,7 +394,7 @@ impl EngineCore {
         let (l0s, blob_tbls, scfs, lock_txn_files) =
             create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
         let schema_file = cs.get_snapshot().has_schema_meta().then(|| {
-            let schema_file_id = cs.get_snapshot().get_schema_meta().get_schema_file_id();
+            let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
             let runtime = self.fs.get_runtime();
             runtime
                 .block_on(self.load_schema_file(schema_file_id))

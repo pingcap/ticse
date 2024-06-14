@@ -1465,23 +1465,18 @@ impl<'a> PeerMsgHandler<'a> {
         let tag = self.peer.tag();
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
         let update_schema_meta = change_set.mut_update_schema_meta();
-        update_schema_meta.set_schema_file_id(schema_file.get_file_id());
-        update_schema_meta.set_schema_version(schema_file.get_schema_version());
-        match shard_meta.schema_meta.as_ref() {
-            None => {
-                if !overlap {
-                    return;
-                }
-            }
-            Some(schema_meta) => {
-                if schema_meta.schema_version >= schema_file.get_schema_version() {
-                    info!("{} skip stale schema file", tag);
-                    return;
-                }
-                if !overlap {
-                    info!("{} update schema file, remove non overlap", tag);
-                    update_schema_meta.set_schema_file_id(0);
-                }
+        update_schema_meta.set_file_id(schema_file.get_file_id());
+        update_schema_meta.set_version(schema_file.get_version());
+        if shard_meta.schema_file_ver >= schema_file.get_version() {
+            info!("{} skip stale schema file", tag);
+            return;
+        }
+        if !overlap {
+            if shard_meta.schema_file_id > 0 {
+                info!("{} update schema file, remove non overlap", tag);
+                update_schema_meta.set_file_id(0);
+            } else {
+                return;
             }
         }
         info!(
