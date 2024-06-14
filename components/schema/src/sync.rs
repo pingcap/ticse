@@ -59,7 +59,7 @@ pub async fn sync_schema(
         );
         let version_range = cur_version + 1..schema_version + 1;
         let schema_diffs = get_schema_diff(kv_getter.clone(), version_range, keyspace_id).await?;
-        info!("sync_schema, schema diffs {:?}", schema_diffs);
+        debug!("sync_schema, schema diffs {:?}", schema_diffs);
         for diff in schema_diffs {
             if diff.regenerate_schema_map {
                 return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
@@ -82,7 +82,7 @@ pub async fn sync_schema(
             let res: serde_json::Result<TableInfo> = serde_json::from_slice(&schema_data);
             match res {
                 Ok(tbl) => {
-                    info!(
+                    debug!(
                         "sync_schema, keyspace {} table {} schema {:?}",
                         keyspace_id, table_id, tbl
                     );

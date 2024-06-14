@@ -8,10 +8,9 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, KeyMode, KvFormat};
 use async_trait::async_trait;
 use bytes::Bytes;
-use dashmap::DashMap;
 use http::Request;
 use hyper::Body;
 use kvengine::{
@@ -166,7 +165,7 @@ impl SchemaManager {
 
     pub(crate) async fn refresh_keyspace_stats(
         &self,
-        keyspace_stats: &mut HashMap<u32, u64>,
+        keyspace_stats: &mut HashMap<u32, Vec<ShardStats>>,
         stores: &[Store],
     ) -> Result<()> {
         let mut all_shard_stats = vec![];
@@ -182,6 +181,9 @@ impl SchemaManager {
 
         for shard_stats in all_shard_stats {
             let start_key = shard_stats.start.to_vec();
+            if ApiV2::parse_key_mode(&start_key) != KeyMode::Txn {
+                continue;
+            }
             let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&start_key);
             if keyspace_id.is_none() {
                 continue;
@@ -189,52 +191,69 @@ impl SchemaManager {
             let keyspace_id = keyspace_id.unwrap();
             keyspace_stats
                 .entry(keyspace_id)
-                .and_modify(|v| *v += shard_stats.total_size)
-                .or_insert(0);
+                .or_default()
+                .push(shard_stats);
         }
         Ok(())
     }
 
     pub(crate) async fn refresh_keyspace_schema(
         &self,
-        keyspace_stats: &HashMap<u32, u64>,
+        keyspace_stats: &HashMap<u32, Vec<ShardStats>>,
         stores: &[Store],
     ) -> Result<()> {
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let runtime = self.ctx.s3fs.get_runtime();
         let mut spawn_task_count = 0;
-        for (&keyspace_id, _) in keyspace_stats
-            .iter()
-            .filter(|(_, v)| *v > &self.config.schema_refresh_threshold)
-        {
-            // 1. Get the schema_version in the cache, if not exist,
-            // try to rebuild it from local file.
-            let entry = self.schema_version.entry(keyspace_id);
-            let local_schema_version = match entry {
-                dashmap::mapref::entry::Entry::Occupied(o) => Some(*o.get()),
-                dashmap::mapref::entry::Entry::Vacant(_) => {
-                    read_schema_file_from_local(&self.config.dir, keyspace_id)
-                        .map(|f| f.map(|s| Some(s.get_version())).unwrap_or(None))
-                        .unwrap_or(None)
+        for (&keyspace_id, keyspace_shard_stats) in keyspace_stats.iter().filter(|(_, v)| {
+            v.iter().map(|s| s.total_size).sum::<u64>() > self.config.schema_refresh_threshold
+        }) {
+            // 1. Try to read schema file from local.
+            let local_schema_file = read_schema_file_from_local(&self.config.dir, keyspace_id);
+            let mut cur_schema_version = local_schema_file
+                .as_ref()
+                .map(|f| f.as_ref().map(|s| Some(s.get_version())).unwrap_or(None))
+                .unwrap_or(None);
+
+            info!(
+                "cur_schema_version read from local: {:?}",
+                cur_schema_version
+            );
+
+            // Check the remote schema_version in store shard_stats to ensure the state
+            // applied to kvengine.
+            if let Ok(Some(schema_file)) = local_schema_file {
+                for shard_stats in keyspace_shard_stats {
+                    let start_key = shard_stats.start.to_vec();
+                    let end_key = shard_stats.end.to_vec();
+                    if schema_file.overlap(&start_key, &end_key, keyspace_id)
+                        && cur_schema_version.unwrap() > shard_stats.schema_version
+                    {
+                        cur_schema_version = Some(shard_stats.schema_version);
+                    }
                 }
-            };
+            }
+            info!(
+                "cur_schema_version check from store: {:?}",
+                cur_schema_version
+            );
+
             // 2. Check the latest schema version compare with cache, if any
             // update, fetch all the new schemas and update to S3.
             let kv_scanner = Arc::new(self.clone());
             let kv_getter = Arc::new(self.clone());
             let (schema_version, table_infos) =
-                schema::sync_schema(kv_getter, kv_scanner, keyspace_id, local_schema_version)
+                schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_schema_version)
                     .await
                     .map_err(|e| crate::error::Error::SchemaError(e))?;
-            let local_schema_version = local_schema_version.unwrap_or(0);
-            if local_schema_version < schema_version {
+            let cur_schema_version = cur_schema_version.unwrap_or(0);
+            if cur_schema_version < schema_version {
                 if table_infos.is_empty() {
-                    self.schema_version.insert(keyspace_id, schema_version);
                     continue;
                 }
                 info!(
-                    "schema need to be rebuilt, keyspace: {} local_version: {} schema_version: {}",
-                    keyspace_id, local_schema_version, schema_version
+                    "schema need to be rebuilt, keyspace: {} cur_schema_version: {} schema_version: {}",
+                    keyspace_id, cur_schema_version, schema_version
                 );
                 // 3. Build the schema file and upload to S3.
                 let mut schemas = Vec::with_capacity(table_infos.len());
@@ -319,11 +338,6 @@ impl SchemaManager {
                 );
                 continue;
             }
-            // 5. Update the schema_version cache.
-            info!(
-                "update schema version cache done, keyspace_id: {}, file_id: {}, schema_version: {}",
-                keyspace_id, file_id, schema_version
-            );
             if let Err(err) =
                 write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
             {
@@ -333,7 +347,6 @@ impl SchemaManager {
                 );
                 continue;
             }
-            self.schema_version.insert(keyspace_id, schema_version);
         }
         Ok(())
     }
@@ -344,7 +357,6 @@ pub struct SchemaManagerCore {
     security_mgr: Arc<SecurityManager>,
     config: SchemaManagerConfig,
     txn_client: TxnClient,
-    schema_version: DashMap<u32 /* keyspace_id */, i64 /* schema version */>,
 }
 
 impl SchemaManagerCore {
@@ -359,7 +371,6 @@ impl SchemaManagerCore {
             security_mgr,
             config,
             txn_client,
-            schema_version: DashMap::default(),
         }
     }
 }
@@ -510,7 +521,7 @@ async fn broadcast_schema_update_to_all_stores(
         let status_addr = store.get_status_address();
         let uri = security_mgr
             .build_uri(format!(
-                "{}/kvengine/schema_file?keyspace_id={}&file_id={}",
+                "{}/schema_file?keyspace_id={}&file_id={}",
                 status_addr, keyspace_id, file_id
             ))
             .unwrap();
