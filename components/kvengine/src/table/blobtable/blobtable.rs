@@ -7,7 +7,7 @@ use bytes::{Buf, Bytes};
 use super::{builder::*, BlobRef};
 use crate::table::{
     sstable::{File, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
-    ChecksumType, Error, InnerKey, Result,
+    ChecksumType, Error, InnerKey, IoContext, Result,
 };
 
 #[derive(Clone)]
@@ -149,7 +149,13 @@ impl BlobTable {
                     compressed_data,
                     Some(original_len as i32),
                     decompressed_buf,
-                )?;
+                )
+                .with_context(|| {
+                    (
+                        self.file.as_ref().map(|f| f.id()).unwrap_or_default(),
+                        "BlobTable.lz4_decompress",
+                    )
+                })?;
                 Ok(true)
             }
             ZSTD_COMPRESSION => unsafe {
