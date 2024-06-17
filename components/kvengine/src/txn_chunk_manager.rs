@@ -100,6 +100,10 @@ impl TxnChunkManagerCore {
             for entry in read_dir.flatten() {
                 let file_name = entry.file_name();
                 if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
+                    // We don't have the encryption key here, we can do nothing but skip the
+                    // encrypted files.
+                    // As the number of encrypted files is expected to be small, this should be
+                    // fine.
                     let txn_chunk = match self.load_txn_chunk(txn_file_id, entry.path(), None) {
                         Ok(txn_chunk) => txn_chunk,
                         Err(Error::TableError(table::Error::NeedEncryptionKey { .. })) => continue,
