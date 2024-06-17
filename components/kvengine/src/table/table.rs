@@ -1,8 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt::{Debug, Formatter},
-    io,
+    fmt::{Debug, Display, Formatter},
     iter::Iterator as StdIterator,
     mem::size_of,
     ops::Deref,
@@ -415,13 +414,6 @@ pub enum Error {
     Other(String),
 }
 
-impl From<io::Error> for Error {
-    #[inline]
-    fn from(e: io::Error) -> Error {
-        Error::Io(e.to_string())
-    }
-}
-
 impl From<dfs::Error> for Error {
     #[inline]
     fn from(e: dfs::Error) -> Error {
@@ -430,6 +422,41 @@ impl From<dfs::Error> for Error {
 }
 
 pub type Result<T> = result::Result<T, Error>;
+
+// Ref: [`anyhow::Context`](https://github.com/dtolnay/anyhow/blob/1.0.26/src/lib.rs#L543)
+pub trait IoContext<T, E> {
+    /// Wrap the error value with additional context.
+    fn context<C>(self, file_id: u64, context: C) -> Result<T>
+    where
+        C: Display + Send + Sync + 'static;
+
+    /// Wrap the error value with additional context that is evaluated lazily
+    /// only once an error does occur.
+    fn with_context<C, F>(self, f: F) -> Result<T>
+    where
+        C: Display + Send + Sync + 'static,
+        F: FnOnce() -> (u64, C);
+}
+
+impl<T, E: Debug> IoContext<T, E> for result::Result<T, E> {
+    fn context<C>(self, file_id: u64, context: C) -> Result<T>
+    where
+        C: Display + Send + Sync + 'static,
+    {
+        self.map_err(|err| Error::Io(format!("{context}:{file_id}: {err:?}")))
+    }
+
+    fn with_context<C, F>(self, context_fn: F) -> Result<T>
+    where
+        C: Display + Send + Sync + 'static,
+        F: FnOnce() -> (u64, C),
+    {
+        self.map_err(|err| {
+            let (file_id, context) = context_fn();
+            Error::Io(format!("{context}:{file_id}: {err:?}"))
+        })
+    }
+}
 
 /// Simple rewrite of golang sort.Search
 /// Return i, f(x) == false when x in [0, i), f(x) == true when x in [i, n)
