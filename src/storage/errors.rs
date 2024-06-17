@@ -166,17 +166,6 @@ impl ErrorCodeExt for Error {
     }
 }
 
-impl Error {
-    pub fn new_region_not_found(region_id: u64) -> Self {
-        let mut err = errorpb::Error::default();
-        err.set_region_not_found(errorpb::RegionNotFound {
-            region_id,
-            ..Default::default()
-        });
-        Error::from(tikv_kv::Error::from(err))
-    }
-}
-
 /// Tags of errors for storage module.
 pub enum ErrorHeaderKind {
     NotLeader,

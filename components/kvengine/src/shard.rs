@@ -574,10 +574,6 @@ impl Shard {
         self.initial_flushed.load(Acquire)
     }
 
-    pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.clone()
-    }
-
     pub(crate) fn ready_to_destroy_range(
         del_prefixes: &DeletePrefixes,
         shard_data: &ShardData,

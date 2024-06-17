@@ -45,6 +45,7 @@ impl TxnFileHelper {
             return Ok(vec![]);
         }
 
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&muts[0].key).unwrap();
         let total_size = muts
             .iter()
             .map(|m| m.key.len() - DEFAULT_INNER_KEY_OFFSET + m.value.len() + TXN_ENTRY_OVERHEAD)
@@ -52,7 +53,7 @@ impl TxnFileHelper {
             + TXN_CHUNK_OVERHEAD;
         let mut buf = BytesMut::with_capacity(total_size.min(self.max_chunk_size));
 
-        let mut outer_smallest: Option<Bytes> = None;
+        let mut outer_smallest = None;
         let mut chunks = vec![];
 
         for (i, m) in muts.iter().enumerate() {
@@ -61,8 +62,6 @@ impl TxnFileHelper {
                 && buf.len() + key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
                     > self.max_chunk_size
             {
-                let keyspace_id =
-                    ApiV2::get_u32_keyspace_id_by_key(outer_smallest.as_ref().unwrap()).unwrap();
                 let buf_to_flush =
                     mem::replace(&mut buf, BytesMut::with_capacity(self.max_chunk_size));
                 let chunk_id = self.flush_to_tikv_worker(keyspace_id, buf_to_flush).await?;
@@ -83,8 +82,6 @@ impl TxnFileHelper {
         }
 
         if !buf.is_empty() {
-            let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(outer_smallest.as_ref().unwrap()).unwrap();
             let chunk_id = self.flush_to_tikv_worker(keyspace_id, buf).await?;
             chunks.push(TxnFileChunk {
                 chunk_id,
