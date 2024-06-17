@@ -32,7 +32,7 @@ use native_br::common::send_request_to_store_with_retry;
 use schema::schema::convert_column_infos_to_tipb;
 use security::SecurityManager;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
-use tikv_util::{box_err, config::ReadableDuration, error, info};
+use tikv_util::{box_err, config::ReadableDuration, debug, error, info};
 
 use crate::{get_all_stores_except_tiflash, server::Context};
 
@@ -215,9 +215,9 @@ impl SchemaManager {
                 .map(|f| f.as_ref().map(|s| Some(s.get_version())).unwrap_or(None))
                 .unwrap_or(None);
 
-            info!(
-                "cur_schema_version read from local: {:?}",
-                cur_schema_version
+            debug!(
+                "cur_schema_version read from local, keyspace_id: {} cur_schema_version: {:?}",
+                keyspace_id, cur_schema_version
             );
 
             // Check the remote schema_version in store shard_stats to ensure the state
@@ -229,13 +229,19 @@ impl SchemaManager {
                     if schema_file.overlap(&start_key, &end_key, keyspace_id)
                         && cur_schema_version.unwrap() > shard_stats.schema_version
                     {
+                        info!(
+                            "store has stale schema version, keyspace_id: {} set cur_schema_version from {} to {}",
+                            keyspace_id,
+                            cur_schema_version.unwrap(),
+                            shard_stats.schema_version,
+                        );
                         cur_schema_version = Some(shard_stats.schema_version);
                     }
                 }
             }
-            info!(
-                "cur_schema_version check from store: {:?}",
-                cur_schema_version
+            debug!(
+                "cur_schema_version check from store, keyspace_id: {} cur_schema_version: {:?}",
+                keyspace_id, cur_schema_version
             );
 
             // 2. Check the latest schema version compare with cache, if any
@@ -313,14 +319,14 @@ impl SchemaManager {
             let (keyspace_id, file_id, schema_version, data, res) = rx.recv().unwrap();
             if let Err(err) = res {
                 error!(
-                    "failed to update schema file, keyspace_id: {}, file_id: {}, err: {:?}",
+                    "failed to update schema file, keyspace_id: {} file_id: {} err: {:?}",
                     keyspace_id, file_id, err
                 );
                 continue;
             }
             // 4. Callback TiKV to update the new schema file to shard meta.
             info!(
-                "broadcast schema update to stores, keyspace_id: {}, file_id: {}, schema_version: {}",
+                "broadcast schema update to stores, keyspace_id: {} file_id: {} schema_version: {}",
                 keyspace_id, file_id, schema_version
             );
             if let Err(err) = broadcast_schema_update_to_all_stores(
@@ -333,7 +339,7 @@ impl SchemaManager {
             .await
             {
                 error!(
-                    "failed to broadcast schema update, keyspace_id: {}, file_id: {}, err: {:?}",
+                    "failed to broadcast schema update, keyspace_id: {} file_id: {} err: {:?}",
                     keyspace_id, file_id, err
                 );
                 continue;
@@ -342,7 +348,7 @@ impl SchemaManager {
                 write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
             {
                 error!(
-                    "failed to write schema file to local, keyspace_id: {}, file_id: {}, err: {:?}",
+                    "failed to write schema file to local, keyspace_id: {} file_id: {} err: {:?}",
                     keyspace_id, file_id, err
                 );
                 continue;
