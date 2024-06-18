@@ -211,12 +211,17 @@ impl SchemaFile {
         true
     }
 
-    pub fn export_schemas(&self) -> Vec<Schema> {
-        self.core
-            .tables
-            .iter()
-            .map(|(_, s)| s.clone())
-            .collect::<Vec<_>>()
+    pub fn has_overlap_ids(&self, others: &[i64]) -> bool {
+        for tbl_id in others {
+            if self.core.tables.contains_key(tbl_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn export_schemas(&self) -> HashMap<i64, Schema> {
+        self.core.tables.clone()
     }
 
     pub fn schema_count(&self) -> usize {

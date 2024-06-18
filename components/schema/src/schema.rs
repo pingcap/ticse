@@ -249,14 +249,14 @@ pub fn convert_column_infos_to_tipb(
 
 // Ref: SetPBColumnsDefaultValue in TiDB.
 // https://github.com/pingcap/tidb/blob/45318da24d8e4c0c6aab836d291a33f949dd18bf/pkg/table/tables/tables.go#L2303-L2329
-// If origin_default is none, return none.
+// If origin_default is none, return None.
 fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Option<Datum> {
     if !c.generated_expr_string.is_empty() && !c.generated_stored {
         return Some(Datum::Null);
     }
-    if c.origin_default.is_none() {
-        return None;
-    }
+
+    // return None if origin_default is none.
+    c.origin_default.as_ref()?;
 
     let field_type_tp = FieldTypeTp::from_u8(c.field_type.tp as u8).unwrap();
     let field_flag = c.field_type.flag;

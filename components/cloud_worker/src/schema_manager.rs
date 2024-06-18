@@ -477,11 +477,14 @@ impl SchemaManager {
                 } else {
                     Vec::with_capacity(table_infos.len())
                 };
+                let mut to_be_removed = vec![];
                 for ti in table_infos {
                     if ti.tiflash_replica.map(|t| t.count == 0).unwrap_or(true) {
+                        to_be_removed.push(ti.id);
                         continue;
                     }
                     if ti.cols.as_ref().map(|c| c.is_empty()).unwrap_or(true) {
+                        to_be_removed.push(ti.id);
                         continue;
                     }
 
@@ -504,7 +507,9 @@ impl SchemaManager {
 
                 if let Ok(Some(schema_file)) = &local_schema_file {
                     // Check if the schemas contains in schema file to avoid useless update.
-                    if schema_file.contains(&schemas) {
+                    if schema_file.contains(&schemas)
+                        && !schema_file.has_overlap_ids(&to_be_removed)
+                    {
                         // The schema change is not related to columnar, skip.
                         // Record the schema version to skip in later loop.
                         self.meta_file
@@ -513,8 +518,8 @@ impl SchemaManager {
                     }
 
                     // Merge schemas in file to build the new one.
-                    let mut schemas_in_file = schema_file.export_schemas();
-                    schemas.append(&mut schemas_in_file);
+                    let base = schema_file.export_schemas();
+                    schemas = merge_schema_diffs(base, schemas, &to_be_removed);
                 }
 
                 let new_schema_file_data =
@@ -721,6 +726,20 @@ fn find_latest_schema_file<P: AsRef<Path>>(dir_path: P) -> Result<Option<String>
         }
     }
     Ok(latest_file)
+}
+
+fn merge_schema_diffs(
+    mut base: HashMap<i64, Schema>,
+    added: Vec<Schema>,
+    removed_ids: &[i64],
+) -> Vec<Schema> {
+    for schema in added {
+        base.insert(schema.table_id, schema);
+    }
+    for id in removed_ids {
+        base.remove(id);
+    }
+    base.values().cloned().collect::<Vec<_>>()
 }
 
 fn read_schema_file_from_local<P: AsRef<Path>>(
