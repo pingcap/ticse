@@ -231,24 +231,17 @@ pub fn convert_column_infos_to_tipb(
                 .unwrap_or_default()
                 .into(),
         );
-        ci.set_array(
-            column_info
-                .field_type
-                .elems
-                .as_ref()
-                .map(|ele| !ele.is_empty())
-                .unwrap_or_default(),
-        );
+        ci.set_array(column_info.field_type.array.unwrap_or_default());
         let collation = Collation::from_name(column_info.field_type.collate.as_str()).unwrap();
         ci.set_collation(collation as i32);
         let is_pk_handle = column_info.field_type.flag as u32 & FieldTypeFlag::PRIMARY_KEY.bits()
             != 0
             && pk_is_handle;
         ci.set_pk_handle(is_pk_handle);
-        let default_val = decode_default_value_to_datum(&mut ctx, column_info);
-        ci.set_default_val(
-            datum::encode_value(&mut EvalContext::default(), &[default_val]).unwrap(),
-        );
+        let default_val = decode_default_value_to_datum(&mut ctx, column_info)
+            .map(|v| datum::encode_value(&mut EvalContext::default(), &[v]).unwrap())
+            .unwrap_or_default();
+        ci.set_default_val(default_val);
         tipb_column_infos.push(ci);
     }
     tipb_column_infos
@@ -256,12 +249,13 @@ pub fn convert_column_infos_to_tipb(
 
 // Ref: SetPBColumnsDefaultValue in TiDB.
 // https://github.com/pingcap/tidb/blob/45318da24d8e4c0c6aab836d291a33f949dd18bf/pkg/table/tables/tables.go#L2303-L2329
-fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Datum {
+// If origin_default is none, return none.
+fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Option<Datum> {
     if !c.generated_expr_string.is_empty() && !c.generated_stored {
-        return Datum::Null;
+        return Some(Datum::Null);
     }
     if c.origin_default.is_none() {
-        return Datum::Bytes(vec![]);
+        return None;
     }
 
     let field_type_tp = FieldTypeTp::from_u8(c.field_type.tp as u8).unwrap();
@@ -307,6 +301,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Datum
             })
         }
         FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
+            // TODO: handle timezone
             let x = default.to_lowercase();
             if x == "current_timestamp" || x == "current_data" {
                 Time::parse_datetime(
@@ -372,9 +367,9 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Datum
         _ => Ok(Datum::Bytes(vec![])),
     };
     if let Ok(datum) = result {
-        datum
+        Some(datum)
     } else {
-        Datum::Bytes(vec![])
+        Some(Datum::Bytes(vec![]))
     }
 }
 

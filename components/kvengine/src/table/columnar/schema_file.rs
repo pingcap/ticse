@@ -200,19 +200,27 @@ impl SchemaFile {
         false
     }
 
-    pub fn has_same_schemas(&self, others: &mut [Schema]) -> bool {
-        if others.len() != self.core.tables.len() {
-            return false;
-        }
-        let mut schemas = self.core.tables.values().cloned().collect::<Vec<_>>();
-        schemas.sort_by(|a, b| a.table_id.cmp(&b.table_id));
-        others.sort_by(|a, b| a.table_id.cmp(&b.table_id));
-        for i in 0..schemas.len() {
-            if schemas[i] != others[i] {
+    pub fn contains(&self, others: &[Schema]) -> bool {
+        for schema in others {
+            if self.get_table(schema.table_id).is_none()
+                || !self.get_table(schema.table_id).unwrap().eq(schema)
+            {
                 return false;
             }
         }
         true
+    }
+
+    pub fn export_schemas(&self) -> Vec<Schema> {
+        self.core
+            .tables
+            .iter()
+            .map(|(_, s)| s.clone())
+            .collect::<Vec<_>>()
+    }
+
+    pub fn schema_count(&self) -> usize {
+        self.core.tables.len()
     }
 }
 
@@ -357,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn test_has_same_schema() {
+    fn test_contains_schema() {
         let keyspace_id = 1;
         let schema_version = 1234i64;
         let schema_1 = Schema {
@@ -374,15 +382,24 @@ mod tests {
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
         };
-        let mut schemas = vec![schema_1.clone(), schema_2.clone()];
+        let schema_3 = Schema {
+            table_id: 30,
+            handle_column: new_int_handle_column_info(),
+            version_column: new_version_column_info(),
+            txn_id_column: Some(new_txn_id_column_info()),
+            columns: vec![new_column_info(3, false), new_column_info(4, true)],
+        };
+        let schemas = vec![schema_1.clone(), schema_2.clone()];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
         let file = Arc::new(InMemFile::new(100, data.into()));
         let schema_file = SchemaFile::open(file).unwrap();
-        assert!(schema_file.has_same_schemas(schemas.as_mut()));
-        let mut reverse_schemas = vec![schema_2, schema_1.clone()];
-        assert!(schema_file.has_same_schemas(reverse_schemas.as_mut()));
-        let mut single_schema = vec![schema_1];
-        assert!(!schema_file.has_same_schemas(single_schema.as_mut()));
+        assert!(schema_file.contains(&schemas));
+        let reverse_schemas = vec![schema_2.clone(), schema_1.clone()];
+        assert!(schema_file.contains(&reverse_schemas));
+        let single_schema = vec![schema_1.clone()];
+        assert!(schema_file.contains(&single_schema));
+        let more_schema = vec![schema_1, schema_2, schema_3];
+        assert!(!schema_file.contains(&more_schema));
     }
 
     #[derive(Debug)]

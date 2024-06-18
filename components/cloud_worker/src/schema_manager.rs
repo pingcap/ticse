@@ -472,7 +472,11 @@ impl SchemaManager {
                     keyspace_id, cur_schema_version, schema_version
                 );
                 // 3. Build the schema file and upload to S3.
-                let mut schemas = Vec::with_capacity(table_infos.len());
+                let mut schemas = if let Ok(Some(schema_file)) = &local_schema_file {
+                    Vec::with_capacity(table_infos.len() + schema_file.schema_count())
+                } else {
+                    Vec::with_capacity(table_infos.len())
+                };
                 for ti in table_infos {
                     if ti.tiflash_replica.map(|t| t.count == 0).unwrap_or(true) {
                         continue;
@@ -498,15 +502,19 @@ impl SchemaManager {
                     schemas.push(schema);
                 }
 
-                // Check if the schemas are same with schema file to avoid useless update.
                 if let Ok(Some(schema_file)) = &local_schema_file {
-                    if schema_file.has_same_schemas(schemas.as_mut()) {
+                    // Check if the schemas contains in schema file to avoid useless update.
+                    if schema_file.contains(&schemas) {
                         // The schema change is not related to columnar, skip.
                         // Record the schema version to skip in later loop.
                         self.meta_file
                             .add_checked_version(keyspace_id, schema_version);
                         continue;
                     }
+
+                    // Merge schemas in file to build the new one.
+                    let mut schemas_in_file = schema_file.export_schemas();
+                    schemas.append(&mut schemas_in_file);
                 }
 
                 let new_schema_file_data =
