@@ -272,7 +272,7 @@ mod tests {
             .unwrap();
         let resp: CreateTxnChunkResp = serde_json::from_slice(body.chunk()).unwrap();
         assert_eq!(resp.chunk_id, 155);
-        let opts = dfs::Options::default().with_type(FileType::Sst);
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         let chunk_data = dfs
             .get_runtime()
             .block_on(dfs.read_file(chunk_id, opts))
