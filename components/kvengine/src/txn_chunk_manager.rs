@@ -21,7 +21,7 @@ use crate::{
     table::{
         sstable::{BlockCacheKey, LocalFile},
         txn_file::TxnChunk,
-        TxnCtx, TxnFile, TxnFileId,
+        IoContext, TxnCtx, TxnFile, TxnFileId,
     },
     Error, Result,
 };
@@ -93,10 +93,11 @@ impl Default for TxnChunkEntry {
 impl TxnChunkManagerCore {
     fn init(&self) -> Result<()> {
         if !self.local_path.exists() {
-            fs::create_dir_all(&self.local_path)?;
+            fs::create_dir_all(&self.local_path).context(0, "txn_chunk_mgr.init.create_dir")?;
         }
         if self.local_path.is_dir() {
-            let read_dir = fs::read_dir(&self.local_path)?;
+            let read_dir =
+                fs::read_dir(&self.local_path).context(0, "txn_chunk_mgr.init.read_dir")?;
             for entry in read_dir.flatten() {
                 let file_name = entry.file_name();
                 if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
@@ -134,9 +135,11 @@ impl TxnChunkManagerCore {
             let runtime = self.dfs.get_runtime();
             let file_data = runtime.block_on(self.dfs.read_txn_chunk(txn_chunk_id))?;
             let txn_file_tmp_path = self.local_path.join(format!("{}.tmp", file_name));
-            fs::write(&txn_file_tmp_path, file_data.chunk())?;
+            fs::write(&txn_file_tmp_path, file_data.chunk())
+                .context(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
             let local_file_path = self.local_file_path(txn_chunk_id);
-            fs::rename(&txn_file_tmp_path, local_file_path)?;
+            fs::rename(&txn_file_tmp_path, local_file_path)
+                .context(txn_chunk_id, "txn_chunk.prepare.rename")?;
         }
         let txn_chunk = self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
         *guard = Some(txn_chunk);
@@ -208,9 +211,11 @@ impl TxnChunkManagerCore {
         if !local_file_path.exists() {
             let file_name = chunk_id.to_string();
             let txn_file_tmp_path = self.local_path.join(format!("{}.tmp", file_name));
-            fs::write(&txn_file_tmp_path, file_data.chunk())?;
+            fs::write(&txn_file_tmp_path, file_data.chunk())
+                .context(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
             let local_file_path = self.local_file_path(chunk_id);
-            fs::rename(&txn_file_tmp_path, local_file_path)?;
+            fs::rename(&txn_file_tmp_path, local_file_path)
+                .context(chunk_id, "txn_chunk_mgr.recv_chunk.rename")?;
         }
         let txn_chunk = self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?;
         *guard = Some(txn_chunk);

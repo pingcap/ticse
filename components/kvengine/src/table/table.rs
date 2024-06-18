@@ -443,7 +443,7 @@ impl<T, E: Debug> IoContext<T, E> for result::Result<T, E> {
     where
         C: Display + Send + Sync + 'static,
     {
-        self.map_err(|err| Error::Io(format!("{context}:{file_id}: {err:?}")))
+        self.map_err(|err| Error::Io(context_to_str(file_id, context, err)))
     }
 
     fn with_context<C, F>(self, context_fn: F) -> Result<T>
@@ -453,9 +453,18 @@ impl<T, E: Debug> IoContext<T, E> for result::Result<T, E> {
     {
         self.map_err(|err| {
             let (file_id, context) = context_fn();
-            Error::Io(format!("{context}:{file_id}: {err:?}"))
+            Error::Io(context_to_str(file_id, context, err))
         })
     }
+}
+
+#[inline]
+fn context_to_str<C, E>(file_id: u64, context: C, err: E) -> String
+where
+    C: Display + Send + Sync + 'static,
+    E: Debug,
+{
+    format!("{context}:{file_id}: {err:?}")
 }
 
 /// Simple rewrite of golang sort.Search
