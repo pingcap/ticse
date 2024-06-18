@@ -37,3 +37,5 @@ pub(crate) enum Error {
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
+
+pub(crate) type Result<T> = std::result::Result<T, Error>;
