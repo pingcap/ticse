@@ -415,7 +415,7 @@ impl SsTableCore {
         match compression_type {
             LZ4_COMPRESSION => {
                 let block = lz4::block::decompress(content, None)
-                    .context(self.file.id(), "read_block_from_file.lz4_decompress")?;
+                    .context(self.file.id(), "sst.read_block.lz4_decompress")?;
                 Ok(Bytes::from(block))
             }
             ZSTD_COMPRESSION => {
@@ -752,7 +752,7 @@ fn validate_checksum_with_fix(
                 );
                 // Just remove the sst file in local and download from dfs during next restart.
                 std::fs::remove_file(file_path)
-                    .context(file.id(), "validate_checksum.remove_file")?;
+                    .context(file.id(), "sst.validate_checksum.remove_file")?;
             }
             Err(err)
         }

@@ -54,9 +54,9 @@ impl LocalFile {
     pub fn open(id: u64, path: &Path, set_mtime: bool) -> table::Result<LocalFile> {
         if set_mtime {
             filetime::set_file_mtime(path, filetime::FileTime::now())
-                .context(id, "open.set_file_mtime")?;
+                .context(id, "local.open.set_file_mtime")?;
         }
-        let meta = std::fs::metadata(path).context(id, "open.metadata")?;
+        let meta = std::fs::metadata(path).context(id, "local.open.metadata")?;
         let local_file = LocalFile {
             id,
             size: meta.size(),
@@ -68,7 +68,7 @@ impl LocalFile {
 
     fn get_file(&self) -> table::Result<Arc<std::fs::File>> {
         self.fd
-            .get(|| std::fs::File::open(self.path.as_path()).context(self.id, "get_file"))
+            .get(|| std::fs::File::open(self.path.as_path()).context(self.id, "local.get_file"))
     }
 }
 
@@ -88,13 +88,14 @@ impl File for LocalFile {
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
-        fd.read_at(&mut buf, off).context(self.id(), "read")?;
+        fd.read_at(&mut buf, off).context(self.id(), "local.read")?;
         Ok(Bytes::from(buf))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         let fd = self.get_file()?;
-        fd.read_at(buf, offset).context(self.id(), "read_at")?;
+        fd.read_at(buf, offset)
+            .context(self.id(), "local.read_at")?;
         Ok(())
     }
 
