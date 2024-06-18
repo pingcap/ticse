@@ -179,6 +179,7 @@ pub struct SnapAccessCore {
     _base_version: u64,
     meta_seq: u64,
     write_sequence: u64,
+    columnar_snap_version: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
@@ -191,10 +192,12 @@ impl SnapAccessCore {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
+        let columnar_snap_version = shard.get_columnar_snap_version();
         let data = shard.get_data();
         Self {
             tag: shard.tag(),
             write_sequence,
+            columnar_snap_version,
             meta_seq,
             _base_version: base_version,
             managed_ts: 0,
@@ -1232,7 +1235,7 @@ mod tests {
             &master_key,
         );
 
-        let (l0s, blob_tbls, scfs, lock_txn_files) =
+        let (l0s, blob_tbls, scfs, lock_txn_files, col_lvls) =
             create_snapshot_tables(cs.get_snapshot(), &cs, false);
         let data = ShardData::new(
             shard.range.clone(),
@@ -1245,6 +1248,7 @@ mod tests {
             RegionLimiter::dummy(),
             NEW_DATA_UPDATE_COUNTER,
             cs.schema_file.clone(),
+            col_lvls,
         );
         shard.set_data(data);
         let snap = shard.new_snap_access();

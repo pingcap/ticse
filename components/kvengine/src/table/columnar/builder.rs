@@ -153,6 +153,9 @@ impl ColumnarFileBuilder {
     }
 
     pub fn build(&mut self) -> Vec<u8> {
+        if self.tables.is_empty() {
+            return vec![];
+        }
         self.tables
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
         let mut tables_offsets = vec![];
@@ -229,6 +232,10 @@ impl ColumnarFileBuilder {
             encode_common_handle_for_test(biggest_table_id, biggest_handle)
         };
         (smallest_key, biggest_key)
+    }
+
+    pub(crate) fn num_tables(&self) -> usize {
+        self.tables.len()
     }
 }
 
@@ -338,6 +345,9 @@ impl ColumnarTableBuilder {
 
     pub(crate) fn compute_size(&self) -> DataSizeTuple {
         let mut total_size = DataSizeTuple::default();
+        if self.handle_builder.row_count == 0 {
+            return total_size;
+        }
         let handle_col_size = self.handle_builder.compute_size();
         total_size.add(handle_col_size);
         let version_col_size = self.version_builder.compute_size();

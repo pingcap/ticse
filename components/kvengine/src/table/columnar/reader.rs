@@ -805,7 +805,7 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 
     fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
-        let row_key = if self.is_int_handle {
+        let row_key = if self.is_int_handle && !handle.is_empty() {
             encode_row_key(self.schema.table_id, (&handle[..]).get_i64_le())
         } else {
             encode_common_handle_for_test(self.schema.table_id, handle)

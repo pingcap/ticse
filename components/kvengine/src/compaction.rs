@@ -20,6 +20,7 @@ use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
+use api_version::ApiV2;
 use tikv_util::mpsc;
 
 use crate::{
@@ -29,7 +30,7 @@ use crate::{
             blobtable::BlobTable,
             builder::{BlobTableBuildOptions, BlobTableBuilder},
         },
-        columnar::builder::ColumnarTableBuildOptions,
+        columnar::ColumnarTableBuildOptions,
         get_tables_in_range,
         sstable::{
             self, builder::TableBuilderOptions, File, InMemFile, L0Builder, LocalFile, SsTable,
@@ -43,6 +44,8 @@ use crate::{
     },
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
 };
+use crate::dfs::FileType;
+use crate::table::columnar::{Block, ColumnarFileBuilder, ColumnarMergeReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableBuilder, SchemaFile};
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 
@@ -421,8 +424,10 @@ pub struct L1PlusCompaction {
 pub struct ColumnarCompaction {
     level: u32,
     safe_ts: u64,
-    source_row_tables: Vec<(u32, u64)>,      // (level, id)
-    source_columnar_tables: Vec<(u32, u64)>, // (level, id)
+    snap_version: u64,
+    source_row_files: Vec<(u32, u64)>,      // (level, id)
+    source_columnar_files: Vec<(u32, u64)>, // (level, id)
+    schema_file_id: u64,
     columnar_config: ColumnarTableBuildOptions,
 }
 
@@ -542,6 +547,7 @@ impl Engine {
             Some(CompactionPriority::DestroyRange) => self.destroy_range(&shard).transpose(),
             Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).transpose(),
             Some(CompactionPriority::TrimOverBound) => self.trim_over_bound(&shard).transpose(),
+            Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard),
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
                 store_bool(&shard.compacting, false);
@@ -1333,6 +1339,40 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
+    pub(crate) fn trigger_l0_to_columnar(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        let schema_file = shard.get_schema_file()?;
+        let col_snap_version = shard.get_columnar_snap_version();
+        let mut req = self.new_compact_request_with_shard(shard, 0, 0);
+        let mut source_row_tables = vec![];
+        let mut snap_version = 0;
+        for l0 in &data.l0_tbls {
+            if l0.version() > col_snap_version {
+                source_row_tables.push((0, l0.id()));
+                snap_version = snap_version.max(l0.version());
+            }
+        }
+        let estimated_num_files = source_row_tables.len();
+        let columnar_compaction = ColumnarCompaction {
+            level: 0,
+            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            snap_version,
+            source_row_files: source_row_tables,
+            source_columnar_files: vec![],
+            schema_file_id: schema_file.get_file_id(),
+            columnar_config: self.opts.columnar_build_options,
+        };
+        req.compaction_tp = CompactionType::Columnar(columnar_compaction);
+        self.set_alloc_ids_for_request(&mut req, estimated_num_files, estimated_num_files);
+        info!(
+            "start compact L0 to columnar for {}, num_ids: {}",
+            tag,
+            req.file_ids.len(),
+        );
+        Some(self.comp_client.compact(req))
+    }
+
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
     }
@@ -1346,6 +1386,7 @@ pub(crate) enum CompactionPriority {
     DestroyRange,
     TruncateTs,
     TrimOverBound,
+    L0ToColumnar,
 }
 
 impl CompactionPriority {
@@ -1357,6 +1398,7 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => f64::MAX,
             CompactionPriority::TruncateTs => f64::MAX,
             CompactionPriority::TrimOverBound => f64::MAX,
+            CompactionPriority::L0ToColumnar => 2.0,
         }
     }
 
@@ -1368,6 +1410,7 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => -1,
             CompactionPriority::TruncateTs => -1,
             CompactionPriority::TrimOverBound => -1,
+            CompactionPriority::L0ToColumnar => 0,
         }
     }
 
@@ -1379,6 +1422,7 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => -1,
             CompactionPriority::TruncateTs => -1,
             CompactionPriority::TrimOverBound => -1,
+            CompactionPriority::L0ToColumnar => 0,
         }
     }
 }
@@ -1742,10 +1786,14 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         CompactionType::Major(major_compaction) => {
             cs.set_major_compaction(major_compact_v3(ctx, major_compaction, &mut allocate_id)?);
         }
-        CompactionType::Unknown => unreachable!(),
-        CompactionType::Columnar(_) => {
-            unimplemented!()
+        CompactionType::Columnar(columnar_compaction) => {
+            cs.set_columnar_compaction(columnar_compact(
+                ctx,
+                columnar_compaction,
+                &mut allocate_id,
+            )?);
         }
+        CompactionType::Unknown => unreachable!(),
     }
     Ok(cs)
 }
@@ -2641,6 +2689,83 @@ fn major_compact_v3(
             ret.mut_new_blob_tables().push(blob_table_create);
         }
     }
+    Ok(ret)
+}
+
+fn columnar_compact(
+    ctx: &CompactionCtx,
+    columnar_compaction: &ColumnarCompaction,
+    allocate_id: &mut dyn FnMut() -> u64,
+) -> Result<pb::ColumnarCompaction> {
+    let mut ret = pb::ColumnarCompaction::new();
+    ret.set_snap_version(columnar_compaction.snap_version);
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    let runtime = ctx.dfs.get_runtime();
+    let schema_file_id = columnar_compaction.schema_file_id;
+    let schema_file_data = runtime.block_on(ctx.dfs.read_file(schema_file_id, opts))?;
+    let schema_file = SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_file_data)))?;
+    let l0_ids: Vec<u64> = columnar_compaction.source_row_files.iter().map(|(_, id)| *id).collect();
+    let fs = ctx.dfs.clone();
+    let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
+    let l0_files = load_table_files(
+        &l0_ids,
+        fs,
+        opts,
+        ctx.local_dir.as_ref(),
+        ctx.for_restore,
+    )?;
+    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
+    let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
+    let overlap_tables = schema_file.overlap_tables(smallest, biggest);
+    if overlap_tables.is_empty() {
+        return Ok(ret);
+    }
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&ctx.req.outer_start).unwrap_or_default();
+    let file_id = allocate_id();
+    let mut file_builder = ColumnarFileBuilder::new(file_id, Some(columnar_compaction.snap_version));
+    for overlap_table in overlap_tables {
+        let schema = schema_file.get_table(overlap_table).unwrap();
+        let mut builder = ColumnarTableBuilder::new(
+            schema.clone(),
+            columnar_compaction.columnar_config,
+            false,
+        );
+        let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for l0_tbl in &l0_tbls {
+            if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
+                let iter = tbl.new_iterator(false, false);
+                let reader = ColumnarRowTableReader::new(keyspace_id, schema.clone(), iter, true);
+                columnar_readers.push(Box::new(reader));
+            }
+        }
+        let mut merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let mut block = Block::new(&schema);
+        merge_reader.seek(&[])?;
+        let mut res = merge_reader.read(&mut block, 1024)?;
+        let mut row_count = 0;
+        while res > 0 {
+            row_count += res;
+            builder.add_block(&block);
+            block.reset();
+            res = merge_reader.read(&mut block, 1024)?;
+        }
+        if row_count > 0 {
+            file_builder.add_table(builder);
+        }
+    }
+    let num_tables = file_builder.num_tables();
+    if num_tables == 0 {
+        return Ok(ret);
+    }
+    let file_data = file_builder.build();
+    let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver).with_type(FileType::Columnar);
+    runtime.block_on(ctx.dfs.create(file_id, file_data.into(), opts))?;
+    let change = ret.mut_columnar_change();
+    let mut table_create = TableCreate::new();
+    table_create.set_columnar_tables(num_tables as u32);
+    table_create.set_id(file_id);
+    change.mut_table_creates().push(table_create);
     Ok(ret)
 }
 

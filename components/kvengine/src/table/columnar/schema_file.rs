@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{collections::HashMap, sync::Arc};
+use std::ops::Deref;
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
@@ -10,15 +11,10 @@ use tidb_query_datatype::codec::table::{
 };
 use tipb::TableInfo;
 
-use crate::table::{
-    self,
-    columnar::{
-        builder::{new_txn_id_column_info, new_version_column_info},
-        columnar::Schema,
-    },
-    sstable::{File, NO_COMPRESSION},
-    ChecksumType,
-};
+use crate::table::{self, columnar::{
+    builder::{new_txn_id_column_info, new_version_column_info},
+    columnar::Schema,
+}, sstable::{File, NO_COMPRESSION}, ChecksumType, InnerKey};
 
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
 pub const SCHEMA_FILE_FORMAT_VER: u16 = 1;
@@ -198,6 +194,14 @@ impl SchemaFile {
             }
         }
         false
+    }
+
+    pub fn overlap_tables(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> Vec<i64> {
+        let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
+        let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
+        self.core.tables.keys().filter(|&&tid| {
+            start_table_id <= tid && tid <= end_table_id
+        }).copied().collect()
     }
 
     pub fn contains(&self, others: &[Schema]) -> bool {

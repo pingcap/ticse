@@ -327,6 +327,7 @@ impl PackOffsets {
     }
 }
 
+#[derive(Clone)]
 pub struct ColumnarFile {
     core: Arc<ColumnarFileCore>,
 }
