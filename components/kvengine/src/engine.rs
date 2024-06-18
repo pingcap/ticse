@@ -36,7 +36,7 @@ use crate::{
         columnar::schema_file::SchemaFile,
         memtable::CfTable,
         sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
-        InnerKey, IoContext,
+        InnerKey,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
