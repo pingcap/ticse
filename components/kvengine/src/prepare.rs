@@ -372,7 +372,7 @@ impl EngineCore {
                 file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
             writer
                 .write_to_file(data.chunk(), &tmp_file_name)
-                .context(id, "write_local_file.direct_write")?;
+                .context(id, "write_local_file.direct_write_tmp")?;
         } else {
             let mut file =
                 std::fs::File::create(&tmp_file_name).context(id, "write_local_file.create_tmp")?;

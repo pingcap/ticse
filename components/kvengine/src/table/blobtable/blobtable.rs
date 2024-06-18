@@ -153,7 +153,7 @@ impl BlobTable {
                 .with_context(|| {
                     (
                         self.file.as_ref().map(|f| f.id()).unwrap_or_default(),
-                        "BlobTable.lz4_decompress",
+                        "blobtable.lz4_decompress",
                     )
                 })?;
                 Ok(true)
