@@ -410,7 +410,7 @@ impl EngineCore {
         )?)
     }
 
-    pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
+    pub async fn load_schema_file(&self, id: u64) -> table::Result<SchemaFile> {
         if let Some(schema_file) = self.schema_files.get(&id) {
             return Ok(schema_file.clone());
         }
