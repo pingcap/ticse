@@ -15,6 +15,7 @@ use dashmap::DashMap;
 use http::Request;
 use hyper::Body;
 use kvengine::{
+    dfs,
     dfs::Dfs,
     table::{
         columnar::{
@@ -463,7 +464,8 @@ impl SchemaManager {
                 spawn_task_count += 1;
                 runtime.spawn(async move {
                     let data = Bytes::from(new_schema_file_data.clone());
-                    if let Err(err) = dfs.create_schema_file(file_id, data.clone()).await {
+                    let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
+                    if let Err(err) = dfs.create(file_id, data.clone(), opts).await {
                         tx_clone
                             .send((
                                 keyspace_id,
