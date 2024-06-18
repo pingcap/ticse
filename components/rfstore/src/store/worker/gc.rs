@@ -103,7 +103,7 @@ impl GcRunner {
         kv_file_ids: &HashSet<u64>,
         blacklist_file_ids: &HashSet<u64>,
         txn_chunk_ids: &HashSet<u64>,
-    ) -> kvengine::Result<()> {
+    ) -> kvengine::table::Result<()> {
         let store_id = self.kv.get_engine_id();
         let entries = fs::read_dir(&self.kv.opts.local_dir).context(0, "gc.read_dir")?;
         for e in entries {
@@ -172,7 +172,7 @@ impl GcRunner {
         &self,
         txn_path: PathBuf,
         kv_txn_chunk_ids: &HashSet<u64>,
-    ) -> kvengine::Result<()> {
+    ) -> kvengine::table::Result<()> {
         let store_id = self.kv.get_engine_id();
         let entries = fs::read_dir(txn_path.as_path()).context(0, "gc.txn.read_dir")?;
         let txn_chunk_manager = self.kv.get_txn_chunk_manager();

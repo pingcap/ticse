@@ -2,6 +2,7 @@
 
 use std::{
     fmt::{Debug, Display, Formatter},
+    io,
     iter::Iterator as StdIterator,
     mem::size_of,
     ops::Deref,
@@ -424,7 +425,7 @@ impl From<dfs::Error> for Error {
 pub type Result<T> = result::Result<T, Error>;
 
 // Ref: [`anyhow::Context`](https://github.com/dtolnay/anyhow/blob/1.0.26/src/lib.rs#L543)
-pub trait IoContext<T, E> {
+pub trait IoContext<T> {
     /// Wrap the error value with additional context.
     fn context<C>(self, file_id: u64, context: C) -> Result<T>
     where
@@ -438,7 +439,7 @@ pub trait IoContext<T, E> {
         F: FnOnce() -> (u64, C);
 }
 
-impl<T, E: Debug> IoContext<T, E> for result::Result<T, E> {
+impl<T> IoContext<T> for io::Result<T> {
     fn context<C>(self, file_id: u64, context: C) -> Result<T>
     where
         C: Display + Send + Sync + 'static,

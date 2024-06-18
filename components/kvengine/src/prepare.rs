@@ -359,7 +359,7 @@ impl EngineCore {
         data: Bytes,
         use_direct_io: bool,
         meta: &FileMeta,
-    ) -> Result<()> {
+    ) -> table::Result<()> {
         let local_file_name = if meta.is_blob_file() {
             self.local_blob_file_path(id)
         } else {
