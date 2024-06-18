@@ -32,7 +32,7 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
-use schema::schema::convert_column_infos_to_tipb;
+use schema::schema::{convert_column_infos_to_tipb, TableInfo};
 use security::SecurityManager;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info};
@@ -402,43 +402,16 @@ impl SchemaManager {
             // Check the remote schema_version in store shard_stats to ensure the state
             // applied to kvengine.
             if let Ok(Some(schema_file)) = &local_schema_file {
-                let mut need_broadcast = false;
-                for shard_stats in keyspace_shard_stats {
-                    let start_key = shard_stats.start.to_vec();
-                    let end_key = shard_stats.end.to_vec();
-                    if schema_file.overlap(&start_key, &end_key, keyspace_id)
-                        && cur_schema_version.unwrap() > shard_stats.schema_version
-                    {
-                        info!(
-                            "store has stale schema version, keyspace_id: {} set cur_schema_version from {} to {}",
-                            keyspace_id,
-                            cur_schema_version.unwrap(),
-                            shard_stats.schema_version,
-                        );
-                        need_broadcast = true;
-                    }
-                }
-                // Broadcast schema update to stores without building schema again.
-                if need_broadcast {
-                    let file_id = schema_file.get_file_id();
-                    if let Err(err) = broadcast_schema_update_to_all_stores(
-                        stores,
-                        self.security_mgr.clone(),
-                        self.config.http_timeout.0,
+                if self
+                    .check_store_schema_version(
                         keyspace_id,
-                        file_id,
+                        cur_schema_version.unwrap(),
+                        schema_file,
+                        keyspace_shard_stats,
+                        stores,
                     )
                     .await
-                    {
-                        error!(
-                            "failed to broadcast schema update, keyspace_id: {} file_id: {} err: {:?}",
-                            keyspace_id, file_id, err
-                        );
-                    }
-                    info!(
-                        "broadcast schema update to all stores, keyspace_id: {} file_id: {}",
-                        keyspace_id, file_id
-                    );
+                {
                     continue;
                 }
             }
@@ -472,58 +445,18 @@ impl SchemaManager {
                     keyspace_id, cur_schema_version, schema_version
                 );
                 // 3. Build the schema file and upload to S3.
-                let mut schemas = if let Ok(Some(schema_file)) = &local_schema_file {
-                    Vec::with_capacity(table_infos.len() + schema_file.schema_count())
-                } else {
-                    Vec::with_capacity(table_infos.len())
-                };
-                let mut to_be_removed = vec![];
-                for ti in table_infos {
-                    if ti.tiflash_replica.map(|t| t.count == 0).unwrap_or(true) {
-                        to_be_removed.push(ti.id);
-                        continue;
-                    }
-                    if ti.cols.as_ref().map(|c| c.is_empty()).unwrap_or(true) {
-                        to_be_removed.push(ti.id);
-                        continue;
-                    }
-
-                    let columns =
-                        convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle);
-                    let handle_column = if ti.is_common_handle {
-                        new_common_handle_column_info()
-                    } else {
-                        new_int_handle_column_info()
-                    };
-                    let schema = Schema {
-                        table_id: ti.id,
-                        handle_column,
-                        version_column: new_version_column_info(),
-                        txn_id_column: Some(new_txn_id_column_info()),
-                        columns,
-                    };
-                    schemas.push(schema);
-                }
-
-                if let Ok(Some(schema_file)) = &local_schema_file {
-                    // Check if the schemas contains in schema file to avoid useless update.
-                    if schema_file.contains(&schemas)
-                        && !schema_file.has_overlap_ids(&to_be_removed)
-                    {
-                        // The schema change is not related to columnar, skip.
-                        // Record the schema version to skip in later loop.
-                        self.meta_file
-                            .add_checked_version(keyspace_id, schema_version);
-                        continue;
-                    }
-
-                    // Merge schemas in file to build the new one.
-                    let base = schema_file.export_schemas();
-                    schemas = merge_schema_diffs(base, schemas, &to_be_removed);
+                let schemas = self.build_new_schema(
+                    keyspace_id,
+                    &local_schema_file,
+                    schema_version,
+                    table_infos,
+                );
+                if schemas.is_none() {
+                    continue;
                 }
 
                 let new_schema_file_data =
-                    schema_file::build_schema_file(keyspace_id, schema_version, schemas);
+                    schema_file::build_schema_file(keyspace_id, schema_version, schemas.unwrap());
                 let file_id = self.ctx.pd.alloc_id()?;
                 let dfs = self.ctx.s3fs.clone();
                 let tx_clone = tx.clone();
@@ -596,6 +529,112 @@ impl SchemaManager {
         let meta = self.meta_file.write();
         write_meta_file_to_local(&self.config.dir, Bytes::from(meta)).unwrap();
         Ok(())
+    }
+
+    // return true if sent broadcast to stores
+    async fn check_store_schema_version(
+        &self,
+        keyspace_id: u32,
+        cur_schema_version: i64,
+        schema_file: &SchemaFile,
+        keyspace_shard_stats: &[ShardStatsLite],
+        stores: &[Store],
+    ) -> bool {
+        let mut need_broadcast = false;
+        for shard_stats in keyspace_shard_stats {
+            let start_key = shard_stats.start.to_vec();
+            let end_key = shard_stats.end.to_vec();
+            if schema_file.overlap(&start_key, &end_key, keyspace_id)
+                && cur_schema_version > shard_stats.schema_version
+            {
+                info!(
+                    "store has stale schema version, keyspace_id: {} set cur_schema_version from {} to {}",
+                    keyspace_id, cur_schema_version, shard_stats.schema_version,
+                );
+                need_broadcast = true;
+            }
+        }
+        // Broadcast schema update to stores without building schema again.
+        if need_broadcast {
+            let file_id = schema_file.get_file_id();
+            if let Err(err) = broadcast_schema_update_to_all_stores(
+                stores,
+                self.security_mgr.clone(),
+                self.config.http_timeout.0,
+                keyspace_id,
+                file_id,
+            )
+            .await
+            {
+                error!(
+                    "failed to broadcast schema update, keyspace_id: {} file_id: {} err: {:?}",
+                    keyspace_id, file_id, err
+                );
+            }
+            info!(
+                "broadcast schema update to all stores, keyspace_id: {} file_id: {}",
+                keyspace_id, file_id
+            );
+            return true;
+        }
+        false
+    }
+
+    fn build_new_schema(
+        &self,
+        keyspace_id: u32,
+        local_schema_file: &Result<Option<SchemaFile>>,
+        schema_version: i64,
+        table_infos: Vec<TableInfo>,
+    ) -> Option<Vec<Schema>> {
+        // 3. Build the schema file and upload to S3.
+        let mut schemas = if let Ok(Some(schema_file)) = local_schema_file {
+            Vec::with_capacity(table_infos.len() + schema_file.schema_count())
+        } else {
+            Vec::with_capacity(table_infos.len())
+        };
+        let mut to_be_removed = vec![];
+        for ti in table_infos {
+            if ti.tiflash_replica.map(|t| t.count == 0).unwrap_or(true) {
+                to_be_removed.push(ti.id);
+                continue;
+            }
+            if ti.cols.as_ref().map(|c| c.is_empty()).unwrap_or(true) {
+                to_be_removed.push(ti.id);
+                continue;
+            }
+
+            let columns = convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle);
+            let handle_column = if ti.is_common_handle {
+                new_common_handle_column_info()
+            } else {
+                new_int_handle_column_info()
+            };
+            let schema = Schema {
+                table_id: ti.id,
+                handle_column,
+                version_column: new_version_column_info(),
+                txn_id_column: Some(new_txn_id_column_info()),
+                columns,
+            };
+            schemas.push(schema);
+        }
+
+        if let Ok(Some(schema_file)) = &local_schema_file {
+            // Check if the schemas contains in schema file to avoid useless update.
+            if schema_file.contains(&schemas) && !schema_file.has_overlap_ids(&to_be_removed) {
+                // The schema change is not related to columnar, skip.
+                // Record the schema version to skip in later loop.
+                self.meta_file
+                    .add_checked_version(keyspace_id, schema_version);
+                return None;
+            }
+
+            // Merge schemas in file to build the new one.
+            let base = schema_file.export_schemas();
+            schemas = merge_schema_diffs(base, schemas, &to_be_removed);
+        }
+        Some(schemas)
     }
 }
 
