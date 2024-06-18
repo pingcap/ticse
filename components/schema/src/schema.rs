@@ -214,6 +214,7 @@ pub fn convert_column_infos_to_tipb(
     pk_is_handle: bool,
 ) -> Vec<tipb::ColumnInfo> {
     let mut tipb_column_infos = Vec::with_capacity(column_infos.len());
+    let mut ctx = EvalContext::default();
     for column_info in column_infos {
         let mut ci = tipb::ColumnInfo::new();
         ci.set_column_id(column_info.id);
@@ -244,7 +245,6 @@ pub fn convert_column_infos_to_tipb(
             != 0
             && pk_is_handle;
         ci.set_pk_handle(is_pk_handle);
-        let mut ctx = EvalContext::default();
         let default_val = decode_default_value_to_datum(&mut ctx, column_info);
         ci.set_default_val(
             datum::encode_value(&mut EvalContext::default(), &[default_val]).unwrap(),
