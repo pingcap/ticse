@@ -93,11 +93,10 @@ impl Default for TxnChunkEntry {
 impl TxnChunkManagerCore {
     fn init(&self) -> Result<()> {
         if !self.local_path.exists() {
-            fs::create_dir_all(&self.local_path).context(0, "txn_chunk_mgr.init.create_dir")?;
+            fs::create_dir_all(&self.local_path)?;
         }
         if self.local_path.is_dir() {
-            let read_dir =
-                fs::read_dir(&self.local_path).context(0, "txn_chunk_mgr.init.read_dir")?;
+            let read_dir = fs::read_dir(&self.local_path)?;
             for entry in read_dir.flatten() {
                 let file_name = entry.file_name();
                 if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
@@ -107,8 +106,8 @@ impl TxnChunkManagerCore {
                     // fine.
                     let txn_chunk = match self.load_txn_chunk(txn_file_id, entry.path(), None) {
                         Ok(txn_chunk) => txn_chunk,
-                        Err(Error::TableError(table::Error::NeedEncryptionKey { .. })) => continue,
-                        Err(err) => return Err(err),
+                        Err(table::Error::NeedEncryptionKey { .. }) => continue,
+                        Err(err) => return Err(err.into()),
                     };
                     let files_entry = self.txn_chunks.entry(txn_file_id).or_default().clone();
                     let mut guard = files_entry.chunk_data.wl();
@@ -123,7 +122,11 @@ impl TxnChunkManagerCore {
         self.worker_pool.handle()
     }
 
-    pub fn prepare(&self, txn_chunk_id: u64, encryption_key: Option<EncryptionKey>) -> Result<()> {
+    pub fn prepare(
+        &self,
+        txn_chunk_id: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> table::Result<()> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
         let mut guard = entry.chunk_data.write().unwrap();
         if guard.is_some() {
@@ -197,10 +200,12 @@ impl TxnChunkManagerCore {
         &self,
         rx: &tikv_util::mpsc::Receiver<(u64, crate::dfs::Result<Bytes>)>,
         encryption_key: Option<EncryptionKey>,
-    ) -> Result<()> {
+    ) -> table::Result<()> {
         let (chunk_id, file_data) = rx.recv().unwrap();
-        let file_data = file_data.map_err(|err| -> Error {
-            box_err!("read_txn_chunk failed: {:?}, chunk_id {}", err, chunk_id)
+        let file_data = file_data.map_err(|err| {
+            table::Error::Io(format!(
+                "read_txn_chunk failed: {err:?}, chunk_id {chunk_id}"
+            ))
         })?;
         let entry = self.txn_chunks.entry(chunk_id).or_default().clone();
         let mut guard = entry.chunk_data.write().unwrap();
@@ -227,7 +232,7 @@ impl TxnChunkManagerCore {
         txn_chunk_id: u64,
         path: PathBuf,
         encryption_key: Option<EncryptionKey>,
-    ) -> Result<TxnChunk> {
+    ) -> table::Result<TxnChunk> {
         let file = LocalFile::open(txn_chunk_id, path.as_path(), false)?;
         let txn_chunk = TxnChunk::new(Arc::new(file), Some(self.cache.clone()), encryption_key)?;
         Ok(txn_chunk)
