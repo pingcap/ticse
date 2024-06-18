@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use async_trait::async_trait;
 use tikv_util::{
     codec::{bytes::encode_bytes, number::NumberEncoder},
-    debug, info, warn,
+    debug, warn,
 };
 
 use crate::{
@@ -40,8 +40,6 @@ pub async fn sync_schema(
         .unwrap();
     if let Some(cur_version) = cur_version {
         if cur_version == schema_version {
-            // Schema version not changed.
-            debug!("sync_schema, schema version not changed");
             return Ok((schema_version, vec![]));
         }
         let mut table_infos = vec![];
@@ -53,7 +51,7 @@ pub async fn sync_schema(
             return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
         }
 
-        info!(
+        debug!(
             "sync_schema, current version is {}, schema meta version {}",
             cur_version, schema_version
         );

@@ -244,7 +244,8 @@ pub fn convert_column_infos_to_tipb(
             != 0
             && pk_is_handle;
         ci.set_pk_handle(is_pk_handle);
-        let default_val = decode_default_value_to_datum(column_info);
+        let mut ctx = EvalContext::default();
+        let default_val = decode_default_value_to_datum(&mut ctx, column_info);
         ci.set_default_val(
             datum::encode_value(&mut EvalContext::default(), &[default_val]).unwrap(),
         );
@@ -255,7 +256,7 @@ pub fn convert_column_infos_to_tipb(
 
 // Ref: SetPBColumnsDefaultValue in TiDB.
 // https://github.com/pingcap/tidb/blob/45318da24d8e4c0c6aab836d291a33f949dd18bf/pkg/table/tables/tables.go#L2303-L2329
-fn decode_default_value_to_datum(c: &ColumnInfo) -> Datum {
+fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Datum {
     if !c.generated_expr_string.is_empty() && !c.generated_stored {
         return Datum::Null;
     }
@@ -267,7 +268,6 @@ fn decode_default_value_to_datum(c: &ColumnInfo) -> Datum {
     let field_flag = c.field_type.flag;
 
     let default = c.origin_default.as_ref().unwrap();
-    let mut ctx = EvalContext::default();
     let result = match field_type_tp {
         FieldTypeTp::Tiny
         | FieldTypeTp::Short
@@ -310,7 +310,7 @@ fn decode_default_value_to_datum(c: &ColumnInfo) -> Datum {
             let x = default.to_lowercase();
             if x == "current_timestamp" || x == "current_data" {
                 Time::parse_datetime(
-                    &mut EvalContext::default(),
+                    ctx,
                     chrono::Utc::now()
                         .format("%Y-%m-%d %H:%M:%S")
                         .to_string()
@@ -327,7 +327,7 @@ fn decode_default_value_to_datum(c: &ColumnInfo) -> Datum {
                 })
             } else if x == "0000-00-00 00:00:00" {
                 Time::parse_from_i64(
-                    &mut ctx,
+                    ctx,
                     0,
                     TimeType::try_from(field_type_tp).unwrap(),
                     c.field_type.decimal as i8,
@@ -341,7 +341,7 @@ fn decode_default_value_to_datum(c: &ColumnInfo) -> Datum {
                 })
             } else {
                 Time::parse(
-                    &mut ctx,
+                    ctx,
                     default.as_str(),
                     TimeType::try_from(field_type_tp).unwrap(),
                     c.field_type.decimal as i8,

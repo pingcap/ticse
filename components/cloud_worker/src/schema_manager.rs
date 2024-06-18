@@ -10,7 +10,8 @@ use std::{
 
 use api_version::{ApiV2, KeyMode, KvFormat};
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes};
+use dashmap::DashMap;
 use http::Request;
 use hyper::Body;
 use kvengine::{
@@ -18,14 +19,16 @@ use kvengine::{
     table::{
         columnar::{
             builder::{
-                new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
+                new_common_handle_column_info, new_int_handle_column_info, new_txn_id_column_info,
+                new_version_column_info,
             },
             columnar::Schema,
             schema_file::{self, SchemaFile},
         },
-        sstable::LocalFile,
+        sstable::{File, LocalFile, NO_COMPRESSION},
+        ChecksumType,
     },
-    ShardStats,
+    ShardStatsLite,
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
@@ -40,6 +43,10 @@ const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(60);
 const SCHEMA_REFRESH_THRESHOLD: u64 = 10 * 1024 * 1024;
 
+const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
+const META_FILE_FORMAT_VER: u16 = 1;
+const META_FILE_NAME: &str = "schemas.meta";
+
 type Result<T> = std::result::Result<T, crate::error::Error>;
 
 #[derive(Clone, Default)]
@@ -52,6 +59,178 @@ impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
 }
 
 type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
+
+#[derive(Clone)]
+struct MetaFile {
+    core: Arc<MetaFileCore>,
+}
+
+struct MetaFileCore {
+    files: DashMap<u32 /* keyspace_id */, Vec<(u64 /* file_id */, i64 /* schema_version */)>>,
+    checked_version: DashMap<u32 /* keyspace_id */, i64 /* schema_version */>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MetaFileFooter {
+    pub checksum: u32,
+    pub checksum_type: u8,
+    pub compression_type: u8,
+    pub format_version: u16,
+    pub magic: u32,
+}
+
+impl MetaFileFooter {
+    fn new() -> Self {
+        MetaFileFooter {
+            checksum: 0,
+            checksum_type: ChecksumType::Crc32.value(),
+            compression_type: NO_COMPRESSION,
+            format_version: META_FILE_FORMAT_VER,
+            magic: META_FILE_MAGIC,
+        }
+    }
+
+    fn parse(mut buf: &[u8]) -> Self {
+        MetaFileFooter {
+            checksum: buf.get_u32_le(),
+            checksum_type: buf.get_u8(),
+            compression_type: buf.get_u8(),
+            format_version: buf.get_u16_le(),
+            magic: buf.get_u32_le(),
+        }
+    }
+
+    fn write_to(&self, data: &mut Vec<u8>) {
+        data.put_u32_le(self.checksum);
+        data.put_u8(self.checksum_type);
+        data.put_u8(self.compression_type);
+        data.put_u16_le(self.format_version);
+        data.put_u32_le(self.magic);
+    }
+}
+
+impl MetaFile {
+    fn new() -> Self {
+        let core = MetaFileCore {
+            files: DashMap::default(),
+            checked_version: DashMap::default(),
+        };
+        Self {
+            core: Arc::new(core),
+        }
+    }
+
+    fn open(file: LocalFile) -> Result<Self> {
+        let file_data = file.read(0, file.size() as usize)?;
+        let footer_size = std::mem::size_of::<MetaFileFooter>();
+        if file_data.len() < footer_size {
+            return Err(crate::error::Error::FileCorrupted);
+        }
+        let footer_offset = file_data.len() - footer_size;
+        let footer = MetaFileFooter::parse(&file_data[footer_offset..]);
+        let mut data = &file_data[..footer_offset];
+        if footer.magic != META_FILE_MAGIC {
+            return Err(crate::error::Error::FileCorrupted);
+        }
+        let checksum_type = ChecksumType::from(footer.checksum_type);
+        let got_checksum = checksum_type.checksum(data);
+        if got_checksum != footer.checksum {
+            return Err(crate::error::Error::FileCorrupted);
+        }
+        let keyspace_count = data.get_u64_le();
+        let files = DashMap::with_capacity(keyspace_count as usize);
+        for _ in 0..keyspace_count {
+            let keyspace_id = data.get_u32_le();
+            let file_count = data.get_u64_le();
+            let mut keyspace_files = Vec::with_capacity(file_count as usize);
+            for _ in 0..file_count {
+                let file_id = data.get_u64_le();
+                let schema_version = data.get_i64_le();
+                keyspace_files.push((file_id, schema_version));
+            }
+            files.insert(keyspace_id, keyspace_files);
+        }
+        let checked_count = data.get_u64_le();
+        let checked_version = DashMap::with_capacity(checked_count as usize);
+        for _ in 0..checked_count {
+            let keyspace_id = data.get_u32_le();
+            let version = data.get_i64_le();
+            checked_version.insert(keyspace_id, version);
+        }
+        let core = MetaFileCore {
+            files,
+            checked_version,
+        };
+        Ok(MetaFile {
+            core: Arc::new(core),
+        })
+    }
+
+    fn write(&self) -> Vec<u8> {
+        let mut data = Vec::new();
+        let keyspace_count = self.core.files.len();
+        data.put_u64_le(keyspace_count as u64);
+        for kv in self.core.files.iter() {
+            let keyspace_id = kv.key();
+            let v = kv.value();
+            data.put_u32_le(*keyspace_id);
+            data.put_u64_le(v.len() as u64);
+            for (file_id, schema_version) in v {
+                data.put_u64_le(*file_id);
+                data.put_i64_le(*schema_version);
+            }
+        }
+        let checked_count = self.core.checked_version.len();
+        data.put_u64_le(checked_count as u64);
+        for kv in self.core.checked_version.iter() {
+            let keyspace_id = kv.key();
+            let ver = kv.value();
+            data.put_u32_le(*keyspace_id);
+            data.put_i64_le(*ver);
+        }
+        let mut footer = MetaFileFooter::new();
+        let checksum_type = ChecksumType::Crc32;
+        footer.checksum = checksum_type.checksum(&data);
+        footer.write_to(&mut data);
+        data
+    }
+
+    fn add_file(&self, keyspace_id: u32, file_id: u64, schema_version: i64) {
+        if let Some((_, version)) = self.get_latest_file(keyspace_id) {
+            assert!(version < schema_version, "schema version must be in order");
+        }
+
+        self.core
+            .files
+            .entry(keyspace_id)
+            .and_modify(|v| v.push((file_id, schema_version)))
+            .or_insert(vec![(file_id, schema_version)]);
+    }
+
+    fn add_checked_version(&self, keyspace_id: u32, version: i64) {
+        self.core.checked_version.insert(keyspace_id, version);
+    }
+
+    fn get_checked_version(&self, keyspace_id: u32) -> Option<i64> {
+        self.core
+            .checked_version
+            .get(&keyspace_id)
+            .as_deref()
+            .cloned()
+    }
+
+    #[allow(dead_code)]
+    fn get_files(&self, keyspace_id: u32) -> Option<Vec<(u64, i64)>> {
+        self.core.files.get(&keyspace_id).as_deref().cloned()
+    }
+
+    fn get_latest_file(&self, keyspace_id: u32) -> Option<(u64, i64)> {
+        self.core
+            .files
+            .get(&keyspace_id)
+            .map(|m| m.last().cloned().unwrap())
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -150,6 +329,8 @@ impl SchemaManager {
                     .await
                 {
                     error!("refresh keyspace stats error: {:?}", e);
+                    tokio::time::sleep(self_clone.config.keyspace_refresh_interval.0).await;
+                    continue;
                 }
                 // Refresh keyspaces schema version.
                 if let Err(e) = self_clone
@@ -165,7 +346,7 @@ impl SchemaManager {
 
     pub(crate) async fn refresh_keyspace_stats(
         &self,
-        keyspace_stats: &mut HashMap<u32, Vec<ShardStats>>,
+        keyspace_stats: &mut HashMap<u32, Vec<ShardStatsLite>>,
         stores: &[Store],
     ) -> Result<()> {
         let mut all_shard_stats = vec![];
@@ -199,7 +380,7 @@ impl SchemaManager {
 
     pub(crate) async fn refresh_keyspace_schema(
         &self,
-        keyspace_stats: &HashMap<u32, Vec<ShardStats>>,
+        keyspace_stats: &HashMap<u32, Vec<ShardStatsLite>>,
         stores: &[Store],
     ) -> Result<()> {
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -209,20 +390,21 @@ impl SchemaManager {
             v.iter().map(|s| s.total_size).sum::<u64>() > self.config.schema_refresh_threshold
         }) {
             // 1. Try to read schema file from local.
-            let local_schema_file = read_schema_file_from_local(&self.config.dir, keyspace_id);
-            let mut cur_schema_version = local_schema_file
+            let local_schema_file =
+                read_schema_file_from_local(&self.config.dir, &self.meta_file, keyspace_id);
+            let cur_schema_version = local_schema_file
                 .as_ref()
-                .map(|f| f.as_ref().map(|s| Some(s.get_version())).unwrap_or(None))
-                .unwrap_or(None);
-
-            debug!(
-                "cur_schema_version read from local, keyspace_id: {} cur_schema_version: {:?}",
-                keyspace_id, cur_schema_version
-            );
+                .map(|f| {
+                    f.as_ref()
+                        .map(|s| Some(s.get_version()))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
 
             // Check the remote schema_version in store shard_stats to ensure the state
             // applied to kvengine.
-            if let Ok(Some(schema_file)) = local_schema_file {
+            if let Ok(Some(schema_file)) = &local_schema_file {
+                let mut need_broadcast = false;
                 for shard_stats in keyspace_shard_stats {
                     let start_key = shard_stats.start.to_vec();
                     let end_key = shard_stats.end.to_vec();
@@ -235,14 +417,33 @@ impl SchemaManager {
                             cur_schema_version.unwrap(),
                             shard_stats.schema_version,
                         );
-                        cur_schema_version = Some(shard_stats.schema_version);
+                        need_broadcast = true;
                     }
                 }
+                // Broadcast schema update to stores without building schema again.
+                if need_broadcast {
+                    let file_id = schema_file.get_file_id();
+                    if let Err(err) = broadcast_schema_update_to_all_stores(
+                        stores,
+                        self.security_mgr.clone(),
+                        self.config.http_timeout.0,
+                        keyspace_id,
+                        file_id,
+                    )
+                    .await
+                    {
+                        error!(
+                            "failed to broadcast schema update, keyspace_id: {} file_id: {} err: {:?}",
+                            keyspace_id, file_id, err
+                        );
+                    }
+                    info!(
+                        "broadcast schema update to all stores, keyspace_id: {} file_id: {}",
+                        keyspace_id, file_id
+                    );
+                    continue;
+                }
             }
-            debug!(
-                "cur_schema_version check from store, keyspace_id: {} cur_schema_version: {:?}",
-                keyspace_id, cur_schema_version
-            );
 
             // 2. Check the latest schema version compare with cache, if any
             // update, fetch all the new schemas and update to S3.
@@ -253,6 +454,17 @@ impl SchemaManager {
                     .await
                     .map_err(|e| crate::error::Error::SchemaError(e))?;
             let cur_schema_version = cur_schema_version.unwrap_or(0);
+            if let Some(checked_schema_version) = self.meta_file.get_checked_version(keyspace_id) {
+                if cur_schema_version < checked_schema_version
+                    && checked_schema_version == schema_version
+                {
+                    debug!(
+                        "skip checked schema_version, keyspace_id: {} cur_schema_version: {} checked_schema_version: {}",
+                        keyspace_id, cur_schema_version, checked_schema_version
+                    );
+                    continue;
+                }
+            }
             if cur_schema_version < schema_version {
                 if table_infos.is_empty() {
                     continue;
@@ -282,10 +494,21 @@ impl SchemaManager {
                         table_id: ti.id,
                         handle_column,
                         version_column: new_version_column_info(),
-                        txn_id_column: None,
+                        txn_id_column: Some(new_txn_id_column_info()),
                         columns,
                     };
                     schemas.push(schema);
+                }
+
+                // Check if the schemas are same with schema file to avoid useless update.
+                if let Ok(Some(schema_file)) = &local_schema_file {
+                    if schema_file.has_same_schemas(schemas.as_mut()) {
+                        // The schema change is not related to columnar, skip.
+                        // Record the schema version to skip in later loop.
+                        self.meta_file
+                            .add_checked_version(keyspace_id, schema_version);
+                        continue;
+                    }
                 }
 
                 let new_schema_file_data =
@@ -312,6 +535,8 @@ impl SchemaManager {
                             .unwrap();
                     }
                 });
+            } else {
+                debug!("schema has no changes, keyspace_id: {}", keyspace_id);
             }
         }
 
@@ -353,7 +578,12 @@ impl SchemaManager {
                 );
                 continue;
             }
+            self.meta_file
+                .add_file(keyspace_id, file_id, schema_version);
         }
+        // Save meta_file.
+        let meta = self.meta_file.write();
+        write_meta_file_to_local(&self.config.dir, Bytes::from(meta)).unwrap();
         Ok(())
     }
 }
@@ -363,6 +593,7 @@ pub struct SchemaManagerCore {
     security_mgr: Arc<SecurityManager>,
     config: SchemaManagerConfig,
     txn_client: TxnClient,
+    meta_file: MetaFile,
 }
 
 impl SchemaManagerCore {
@@ -372,11 +603,18 @@ impl SchemaManagerCore {
         config: SchemaManagerConfig,
         txn_client: TxnClient,
     ) -> Self {
+        let meta_file_path = config.dir.join(META_FILE_NAME);
+        let meta_file = if meta_file_path.exists() {
+            MetaFile::open(LocalFile::open(0, meta_file_path.as_path(), false).unwrap()).unwrap()
+        } else {
+            MetaFile::new()
+        };
         Self {
             ctx,
             security_mgr,
             config,
             txn_client,
+            meta_file,
         }
     }
 }
@@ -465,7 +703,7 @@ fn find_latest_schema_file<P: AsRef<Path>>(dir_path: P) -> Result<Option<String>
         "searching latest schema file in {}",
         dir_path.as_ref().display()
     );
-    let entries = fs::read_dir(dir_path)?;
+    let entries = fs::read_dir(&dir_path)?;
     for entry in entries {
         let entry = entry?;
         if let Ok(file_name) = entry.file_name().into_string() {
@@ -481,18 +719,25 @@ fn find_latest_schema_file<P: AsRef<Path>>(dir_path: P) -> Result<Option<String>
 
 fn read_schema_file_from_local<P: AsRef<Path>>(
     base_dir: P,
+    meta_file: &MetaFile,
     keyspace_id: u32,
 ) -> Result<Option<SchemaFile>> {
     let dir = base_dir.as_ref().join(keyspace_id.to_string());
-    let latest_schema_filename = find_latest_schema_file(&dir)?;
-    // If no schema file found, return None.
-    if latest_schema_filename.is_none() {
-        info!("no schema file found, keyspace_id: {}", keyspace_id);
-        return Ok(None);
-    }
-    let latest_schema_filename = latest_schema_filename.unwrap();
-    let file_id = u64::from_str_radix(latest_schema_filename.strip_suffix(".schema").unwrap(), 16)?;
-    let file_path = dir.join(latest_schema_filename);
+    // Try get file_id from meta_file.
+    let file_id = if let Some((file_id, _)) = meta_file.get_latest_file(keyspace_id) {
+        file_id
+    } else {
+        let latest_schema_filename = find_latest_schema_file(&dir)?;
+        // If no schema file found, return None.
+        if latest_schema_filename.is_none() {
+            info!("no schema file found, keyspace_id: {}", keyspace_id);
+            return Ok(None);
+        }
+        let latest_schema_filename = latest_schema_filename.unwrap();
+        u64::from_str_radix(latest_schema_filename.strip_suffix(".schema").unwrap(), 16)?
+    };
+
+    let file_path = dir.join(format!("{:016x}.schema", file_id));
     let local_file = Arc::new(LocalFile::open(file_id, file_path.as_path(), false)?);
     let file = SchemaFile::open(local_file)?;
     Ok(Some(file))
@@ -509,6 +754,16 @@ fn write_schema_file_to_local<P: AsRef<Path>>(
     let tmp_file = format!("{:016x}.schema.tmp", id);
     let file_path = dir.join(filename);
     let tmp_file_path = dir.join(tmp_file);
+    fs::create_dir_all(dir)?;
+    fs::write(tmp_file_path.as_path(), data)?;
+    fs::rename(tmp_file_path.as_path(), file_path)?;
+    Ok(())
+}
+
+fn write_meta_file_to_local<P: AsRef<Path>>(dir: P, data: Bytes) -> Result<()> {
+    let tmp_file = format!("{}.tmp", META_FILE_NAME);
+    let file_path = dir.as_ref().join(META_FILE_NAME);
+    let tmp_file_path = dir.as_ref().join(tmp_file);
     fs::create_dir_all(dir)?;
     fs::write(tmp_file_path.as_path(), data)?;
     fs::rename(tmp_file_path.as_path(), file_path)?;
@@ -548,14 +803,14 @@ async fn get_keyspace_stats_from_store(
     store: &Store,
     security_mgr: Arc<SecurityManager>,
     timeout: Duration,
-) -> Result<Vec<ShardStats>> {
+) -> Result<Vec<ShardStatsLite>> {
     let status_addr = store.get_status_address();
     let uri = security_mgr
-        .build_uri(format!("{}/kvengine/all", status_addr))
+        .build_uri(format!("{}/kvengine/active_lite", status_addr))
         .unwrap();
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
     let resp_bytes = send_request_to_store_with_retry(req, store, security_mgr, timeout).await?;
-    let resp: Vec<ShardStats> = serde_json::from_slice(&resp_bytes)?;
+    let resp: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)?;
     Ok(resp)
 }
 
@@ -564,15 +819,21 @@ mod tests {
     use std::fs;
 
     use bytes::Bytes;
-    use kvengine::table::columnar::{
-        builder::{new_int_handle_column_info, new_version_column_info},
-        columnar::Schema,
-        schema_file,
+    use kvengine::table::{
+        columnar::{
+            builder::{new_int_handle_column_info, new_version_column_info},
+            columnar::Schema,
+            schema_file,
+        },
+        sstable::LocalFile,
     };
     use tikv_util::info;
 
-    use super::{read_schema_file_from_local, write_schema_file_to_local};
-    use crate::schema_manager::find_latest_schema_file;
+    use super::{
+        read_schema_file_from_local, write_meta_file_to_local, write_schema_file_to_local,
+        META_FILE_NAME,
+    };
+    use crate::schema_manager::{find_latest_schema_file, MetaFile};
 
     #[test]
     fn test_find_latest_schema_file() {
@@ -609,7 +870,7 @@ mod tests {
             schemas.push(schema);
         }
         let schema_file_data = schema_file::build_schema_file(1234, 100, schemas.clone());
-        write_schema_file_to_local(dir.path(), 123, 1000, Bytes::from(schema_file_data)).unwrap();
+        write_schema_file_to_local(dir.path(), 1234, 1000, Bytes::from(schema_file_data)).unwrap();
         schemas.push(Schema {
             table_id: 11,
             handle_column: new_int_handle_column_info(),
@@ -618,10 +879,10 @@ mod tests {
             columns: vec![new_int_handle_column_info()],
         });
         let schema_file_data = schema_file::build_schema_file(1234, 201, schemas);
-        write_schema_file_to_local(dir.path(), 123, 1001, Bytes::from(schema_file_data)).unwrap();
+        write_schema_file_to_local(dir.path(), 1234, 1001, Bytes::from(schema_file_data)).unwrap();
 
         // schema_file is the newest schema file of the keyspace.
-        let schema_file = read_schema_file_from_local(dir.path(), 123)
+        let schema_file = read_schema_file_from_local(dir.path(), &MetaFile::new(), 1234)
             .unwrap()
             .unwrap();
         assert_eq!(schema_file.get_keyspace_id(), 1234);
@@ -633,5 +894,32 @@ mod tests {
             schema_file.get_file_id()
         );
         assert_eq!(schema_file.get_file_id(), 1001);
+    }
+
+    #[test]
+    fn test_meta_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = MetaFile::new();
+        for i in 1..100 {
+            meta.add_file(i, (i * 10) as u64, (i + i * 10) as i64);
+            meta.add_file(i, (i * 10 + 1) as u64, (i + i * 10 + 1) as i64);
+        }
+        for i in 1..10 {
+            meta.add_checked_version(i, (i + i * 11) as i64);
+        }
+        let data = meta.write();
+        write_meta_file_to_local(&dir, Bytes::from(data)).unwrap();
+        let meta_file_path = dir.as_ref().join(META_FILE_NAME);
+        let meta_file = LocalFile::open(0, &meta_file_path, false).unwrap();
+        let read_meta = MetaFile::open(meta_file).unwrap();
+        for i in 1..100 {
+            let (file_id, schema_version) = read_meta.get_latest_file(i).unwrap();
+            assert_eq!(file_id, (i * 10 + 1) as u64);
+            assert_eq!(schema_version, (i + i * 10 + 1) as i64);
+        }
+        for i in 1..10 {
+            let checked_version = read_meta.get_checked_version(i).unwrap();
+            assert_eq!(checked_version, (i + i * 11) as i64);
+        }
     }
 }

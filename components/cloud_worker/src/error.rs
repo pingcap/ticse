@@ -32,6 +32,8 @@ pub(crate) enum Error {
     TableFormatError(#[from] kvengine::table::Error),
     #[error("schema error {0}")]
     SchemaError(String),
+    #[error("file corrupted")]
+    FileCorrupted,
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

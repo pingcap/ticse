@@ -199,6 +199,21 @@ impl SchemaFile {
         }
         false
     }
+
+    pub fn has_same_schemas(&self, others: &mut [Schema]) -> bool {
+        if others.len() != self.core.tables.len() {
+            return false;
+        }
+        let mut schemas = self.core.tables.values().cloned().collect::<Vec<_>>();
+        schemas.sort_by(|a, b| a.table_id.cmp(&b.table_id));
+        others.sort_by(|a, b| a.table_id.cmp(&b.table_id));
+        for i in 0..schemas.len() {
+            if schemas[i] != others[i] {
+                return false;
+            }
+        }
+        return true;
+    }
 }
 
 pub fn build_schema_file(keyspace_id: u32, schema_version: i64, tables: Vec<Schema>) -> Vec<u8> {
@@ -339,6 +354,35 @@ mod tests {
                 case
             );
         }
+    }
+
+    #[test]
+    fn test_has_same_schema() {
+        let keyspace_id = 1;
+        let schema_version = 1234i64;
+        let schema_1 = Schema {
+            table_id: 10,
+            handle_column: new_common_handle_column_info(),
+            version_column: new_version_column_info(),
+            txn_id_column: Some(new_txn_id_column_info()),
+            columns: vec![new_column_info(3, true), new_column_info(4, false)],
+        };
+        let schema_2 = Schema {
+            table_id: 20,
+            handle_column: new_int_handle_column_info(),
+            version_column: new_version_column_info(),
+            txn_id_column: Some(new_txn_id_column_info()),
+            columns: vec![new_column_info(3, false), new_column_info(4, true)],
+        };
+        let mut schemas = vec![schema_1.clone(), schema_2.clone()];
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
+        let file = Arc::new(InMemFile::new(100, data.into()));
+        let schema_file = SchemaFile::open(file).unwrap();
+        assert!(schema_file.has_same_schemas(schemas.as_mut()));
+        let mut reverse_schemas = vec![schema_2, schema_1.clone()];
+        assert!(schema_file.has_same_schemas(reverse_schemas.as_mut()));
+        let mut single_schema = vec![schema_1];
+        assert!(!schema_file.has_same_schemas(single_schema.as_mut()));
     }
 
     #[derive(Debug)]
