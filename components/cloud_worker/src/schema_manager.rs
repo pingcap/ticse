@@ -41,7 +41,7 @@ use crate::{error::Result, get_all_stores_except_tiflash, server::Context};
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(60);
-const SCHEMA_REFRESH_THRESHOLD: u64 = 10 * 1024 * 1024;
+const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
 const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
 const META_FILE_FORMAT_VER: u16 = 1;
