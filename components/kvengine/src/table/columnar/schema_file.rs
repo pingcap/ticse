@@ -212,7 +212,7 @@ impl SchemaFile {
                 return false;
             }
         }
-        return true;
+        true
     }
 }
 
