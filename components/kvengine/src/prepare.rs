@@ -20,12 +20,12 @@ use tikv_util::{mpsc::Receiver, time::Instant};
 use crate::{
     apply::ChangeSet,
     dfs::FileType,
+    error::IoContext,
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         columnar::schema_file::SchemaFile,
         sstable::{InMemFile, LocalFile},
         table::TableExt,
-        IoContext,
     },
     EngineCore, *,
 };
@@ -360,7 +360,7 @@ impl EngineCore {
         data: Bytes,
         use_direct_io: bool,
         meta: &FileMeta,
-    ) -> table::Result<()> {
+    ) -> Result<()> {
         let local_file_name = if meta.is_blob_file() {
             self.local_blob_file_path(id)
         } else {
@@ -373,10 +373,10 @@ impl EngineCore {
                 file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
             writer
                 .write_to_file(data.chunk(), &tmp_file_name)
-                .context(id, "write_local_file.direct_write_tmp")?;
+                .table_ctx(id, "write_local_file.direct_write_tmp")?;
         } else {
-            let mut file =
-                std::fs::File::create(&tmp_file_name).context(id, "write_local_file.create_tmp")?;
+            let mut file = std::fs::File::create(&tmp_file_name)
+                .table_ctx(id, "write_local_file.create_tmp")?;
             let mut start_off = 0;
             let write_batch_size = 256 * 1024;
             while start_off < data.len() {
@@ -384,12 +384,14 @@ impl EngineCore {
                     .request(IoType::Compaction, IoOp::Write, write_batch_size);
                 let end_off = std::cmp::min(start_off + write_batch_size, data.len());
                 file.write_all(&data[start_off..end_off])
-                    .context(id, "write_local_file.write_tmp")?;
+                    .table_ctx(id, "write_local_file.write_tmp")?;
                 start_off = end_off;
             }
-            file.sync_data().context(id, "write_local_file.sync_tmp")?;
+            file.sync_data()
+                .table_ctx(id, "write_local_file.sync_tmp")?;
         }
-        std::fs::rename(&tmp_file_name, local_file_name).context(id, "write_local_file.rename")?;
+        std::fs::rename(&tmp_file_name, local_file_name)
+            .table_ctx(id, "write_local_file.rename")?;
         Ok(())
     }
 
@@ -411,7 +413,7 @@ impl EngineCore {
         )?)
     }
 
-    pub async fn load_schema_file(&self, id: u64) -> table::Result<SchemaFile> {
+    pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
         if let Some(schema_file) = self.schema_files.get(&id) {
             return Ok(schema_file.clone());
         }
@@ -440,9 +442,9 @@ impl EngineCore {
         }
         // Only the first one will write the file to disk.
         let tmp_file_name = self.tmp_file_path(id);
-        fs::write(&tmp_file_name, data.chunk()).context(id, "load_schema_file.write_tmp")?;
+        fs::write(&tmp_file_name, data.chunk()).table_ctx(id, "load_schema_file.write_tmp")?;
         fs::rename(&tmp_file_name, local_schema_file_path.as_path())
-            .context(id, "load_schema_file.rename")?;
+            .table_ctx(id, "load_schema_file.rename")?;
         Ok(schema_file)
     }
 

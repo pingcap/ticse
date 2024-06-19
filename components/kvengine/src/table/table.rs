@@ -1,8 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt::{Debug, Display, Formatter},
-    io,
+    fmt::{Debug, Formatter},
     iter::Iterator as StdIterator,
     mem::size_of,
     ops::Deref,
@@ -423,50 +422,6 @@ impl From<dfs::Error> for Error {
 }
 
 pub type Result<T> = result::Result<T, Error>;
-
-// Ref: [`anyhow::Context`](https://github.com/dtolnay/anyhow/blob/1.0.26/src/lib.rs#L543)
-pub trait IoContext<T> {
-    /// Wrap the error value with additional context.
-    fn context<C>(self, file_id: u64, context: C) -> Result<T>
-    where
-        C: Display + Send + Sync + 'static;
-
-    /// Wrap the error value with additional context that is evaluated lazily
-    /// only once an error does occur.
-    fn with_context<C, F>(self, f: F) -> Result<T>
-    where
-        C: Display + Send + Sync + 'static,
-        F: FnOnce() -> (u64, C);
-}
-
-impl<T> IoContext<T> for io::Result<T> {
-    fn context<C>(self, file_id: u64, context: C) -> Result<T>
-    where
-        C: Display + Send + Sync + 'static,
-    {
-        self.map_err(|err| Error::Io(context_to_str(file_id, context, err)))
-    }
-
-    fn with_context<C, F>(self, context_fn: F) -> Result<T>
-    where
-        C: Display + Send + Sync + 'static,
-        F: FnOnce() -> (u64, C),
-    {
-        self.map_err(|err| {
-            let (file_id, context) = context_fn();
-            Error::Io(context_to_str(file_id, context, err))
-        })
-    }
-}
-
-#[inline]
-fn context_to_str<C, E>(file_id: u64, context: C, err: E) -> String
-where
-    C: Display + Send + Sync + 'static,
-    E: Debug,
-{
-    format!("{context}:{file_id}: {err:?}")
-}
 
 /// Simple rewrite of golang sort.Search
 /// Return i, f(x) == false when x in [0, i), f(x) == true when x in [i, n)

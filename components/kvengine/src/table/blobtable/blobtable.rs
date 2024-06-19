@@ -5,9 +5,12 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 
 use super::{builder::*, BlobRef};
-use crate::table::{
-    sstable::{File, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
-    ChecksumType, Error, InnerKey, IoContext, Result,
+use crate::{
+    error::IoContext,
+    table::{
+        sstable::{File, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
+        ChecksumType, Error, InnerKey, Result,
+    },
 };
 
 #[derive(Clone)]
@@ -150,10 +153,10 @@ impl BlobTable {
                     Some(original_len as i32),
                     decompressed_buf,
                 )
-                .with_context(|| {
+                .with_table_ctx(|| {
                     (
                         self.file.as_ref().map(|f| f.id()).unwrap_or_default(),
-                        "blobtable.lz4_decompress",
+                        "blob.lz4_decompress",
                     )
                 })?;
                 Ok(true)
