@@ -65,17 +65,20 @@ impl SecurityManager {
             Ok(HttpClient::Http(hyper::Client::new()))
         } else {
             let ca = load_root_store(&self.cfg.ca_path)?;
-            let cert = load_certs(&self.cfg.cert_path)?;
-            let key = load_key(&self.cfg.key_path)?;
+            // let cert = load_certs(&self.cfg.cert_path)?;
+            // let key = load_key(&self.cfg.key_path)?;
+            // let tls_config = rustls::ClientConfig::builder()
+            // .with_safe_defaults()
+            // .with_root_certificates(ca)
+            // .with_client_auth_cert(cert, key)?;
             let tls_config = rustls::ClientConfig::builder()
                 .with_safe_defaults()
                 .with_root_certificates(ca)
-                .with_client_auth_cert(cert, key)?;
-
+                .with_no_client_auth();
 
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(tls_config)
-                .https_or_http()
+                .https_only()
                 .enable_http1()
                 .build();
             Ok(HttpClient::Https(client_builder.build(connector)))
