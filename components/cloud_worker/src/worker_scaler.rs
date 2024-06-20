@@ -658,18 +658,20 @@ impl WorkerScaler {
             ))
             .unwrap();
 
+        let uri_str = uri.to_string();
         let resp_fut = self.http_client.get(uri);
         let timeout_dur = Duration::from_secs(5);
         let result = tokio::time::timeout(timeout_dur, resp_fut).await;
         if result.is_err() {
-            warn!("{} requests import task state timeout", task_id);
+            warn!("{} requests import task state timeout, {}", task_id, uri_str);
             return false;
         }
         let resp = result.unwrap();
         if resp.is_err() {
             warn!(
-                "{} requests import task state error {}",
+                "{} requests import task state, {}, {}",
                 task_id,
+                uri_str,
                 resp.err().unwrap()
             );
             return false;

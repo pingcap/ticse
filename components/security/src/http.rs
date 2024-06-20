@@ -72,9 +72,10 @@ impl SecurityManager {
                 .with_root_certificates(ca)
                 .with_client_auth_cert(cert, key)?;
 
+
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(tls_config)
-                .https_only()
+                .https_or_http()
                 .enable_http1()
                 .build();
             Ok(HttpClient::Https(client_builder.build(connector)))
