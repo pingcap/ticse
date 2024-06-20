@@ -630,7 +630,7 @@ impl WorkerScaler {
         let now_timestamp = chrono::Utc::now().timestamp();
 
         let mut worker_pod = locked_worker_pod.write().await;
-        let should_cancel = self.should_cancel_task(task_id.to_string());
+        let should_cancel = self.should_cancel_task(task_id);
         worker_pod
             .update_task_states(
                 tasks,
@@ -641,11 +641,11 @@ impl WorkerScaler {
             .await;
     }
 
-    pub(crate) async fn should_cancel_task(&self, task_id: String) -> bool {
-        if !is_import_task(&task_id) || self.config.manager_addr.is_empty() {
+    pub(crate) async fn should_cancel_task(&self, task_id: &str) -> bool {
+        if !is_import_task(task_id) || self.config.manager_addr.is_empty() {
             return true;
         }
-        let import_id = parse_import_id_by_task_id(&task_id);
+        let import_id = parse_import_id_by_task_id(task_id);
         if import_id.is_empty() {
             return true;
         }
