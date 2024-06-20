@@ -8,8 +8,8 @@ use engine_traits::{
     IngestExternalFileOptions, IterOptions, Iterable, KvEngine, MiscExt, Mutable, MvccProperties,
     MvccPropertiesExt, Peekable, PerfContext, PerfContextExt, PerfContextKind, PerfLevel, Range,
     RangePropertiesExt, ReadOptions, Snapshot, SstCompressionType, SstExt, SstWriterBuilder,
-    StatisticsReporter, SyncMutable, TablePropertiesExt, TitanCfOptions, TtlProperties,
-    TtlPropertiesExt, WriteBatchExt, WriteOptions,
+    SyncMutable, TablePropertiesExt, TitanCfOptions, TtlProperties, TtlPropertiesExt,
+    WriteBatchExt, WriteOptions,
 };
 
 use crate::*;
@@ -43,16 +43,6 @@ impl CompactExt for Engine {
     }
 
     fn compact_range(
-        &self,
-        _start_key: Option<&[u8]>,
-        _end_key: Option<&[u8]>,
-        _exclusive_manual: bool,
-        _max_subcompactions: u32,
-    ) -> TraitsResult<()> {
-        panic!()
-    }
-
-    fn compact_range_cf(
         &self,
         _cf: &str,
         _start_key: Option<&[u8]>,
@@ -371,38 +361,12 @@ impl FlowControlFactorsExt for Engine {
     }
 }
 
-pub struct EngineReporter;
-
-impl StatisticsReporter<Engine> for EngineReporter {
-    fn new(name: &str) -> Self {
-        panic!()
-    }
-
-    fn collect(&mut self, engine: &Engine) {
-        panic!()
-    }
-
-    fn flush(&mut self) {
-        panic!()
-    }
-}
-
 impl MiscExt for Engine {
-    type StatisticsReporter = EngineReporter;
-
-    fn flush_cfs(&self, _cfs: &[&str], _wait: bool) -> TraitsResult<()> {
+    fn flush_cfs(&self, _wait: bool) -> engine_traits::Result<()> {
         panic!()
     }
 
-    fn flush_cf(&self, _cf: &str, _wait: bool) -> TraitsResult<()> {
-        panic!()
-    }
-
-    fn get_sst_key_ranges(
-        &self,
-        _cf: &str,
-        _level: usize,
-    ) -> TraitsResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    fn flush_cf(&self, _cf: &str, _sync: bool) -> TraitsResult<()> {
         panic!()
     }
 
@@ -471,22 +435,6 @@ impl MiscExt for Engine {
     fn is_stalled_or_stopped(&self) -> bool {
         panic!()
     }
-
-    fn pause_background_work(&self) -> TraitsResult<()> {
-        panic!()
-    }
-
-    fn continue_background_work(&self) -> TraitsResult<()> {
-        panic!()
-    }
-
-    fn locked(path: &str) -> TraitsResult<bool> {
-        panic!()
-    }
-
-    fn get_num_keys(&self) -> TraitsResult<u64> {
-        panic!()
-    }
 }
 
 impl MvccPropertiesExt for Engine {
@@ -504,8 +452,8 @@ impl MvccPropertiesExt for Engine {
 impl PerfContextExt for Engine {
     type PerfContext = EnginePerfContext;
 
-    fn get_perf_context(_level: PerfLevel, _kind: PerfContextKind) -> Self::PerfContext {
-        panic!()
+    fn get_perf_context(&self, _level: PerfLevel, _kind: PerfContextKind) -> Self::PerfContext {
+        EnginePerfContext
     }
 }
 
@@ -578,12 +526,6 @@ impl RangePropertiesExt for Engine {
 pub struct EngineSnapshot {}
 
 impl Snapshot for EngineSnapshot {}
-
-impl CfNamesExt for EngineSnapshot {
-    fn cf_names(&self) -> Vec<&str> {
-        panic!()
-    }
-}
 
 impl Peekable for EngineSnapshot {
     type DbVector = EngineDbVector;

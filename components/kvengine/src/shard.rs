@@ -3,6 +3,7 @@
 use std::{
     cmp,
     collections::HashMap,
+    fmt,
     iter::Iterator,
     ops::Deref,
     sync::{
@@ -11,25 +12,30 @@ use std::{
     },
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
-use kvenginepb as pb;
+use kvenginepb::{self as pb, TxnFileRef};
+use moka::sync::SegmentedCache;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
 
 use crate::{
+    limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,
+        columnar::schema_file::SchemaFile,
+        get_tables_in_range,
         memtable::{self, CfTable, WriteBatch},
         search,
-        sstable::{InMemFile, L0Table, SsTable},
-        InnerKey,
+        sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
+        InnerKey, TableExt, TxnFile,
     },
-    util::evenly_distribute,
-    Iterator as TableIterator, *,
+    util::{evenly_distribute, TxnFileRefPropertyHelper},
+    *,
 };
 
 #[derive(Clone)]
@@ -75,6 +81,10 @@ pub struct Shard {
     pub(crate) max_ts: AtomicU64,
     pub(crate) estimated_kv_size: AtomicU64,
 
+    pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
+    pub(crate) tombs: AtomicU64,      // number of tombstone entries
+    pub(crate) entries_write_cf: AtomicU64, // number of entries in WRITE_CF
+
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
     // than write_sequence.
@@ -85,23 +95,58 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) parent_snap: RwLock<Option<pb::Snapshot>>,
-
     pub(crate) encryption_key: Option<EncryptionKey>,
 }
 
+// Note: when add new property, consider whether to add it to following process:
+// * `PropertiesHelper`
+// * `is_property_need_initial_flush`
+// * `is_property_need_flush`
+// * `is_property_change_set`
+// * `PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY`
+
+// Following properties are maintained by Shard, and should be flushed to
+// `ShardMeta` for persistence.
+pub const TERM_KEY: &str = "term";
 pub const INGEST_ID_KEY: &str = "_ingest_id";
+pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
+pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
+pub const TXN_FILE_REF: &str = "_txn_file_ref";
+
+// Following properties are maintained by ShardMeta, and should be skipped
+// during flush.
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
+pub const TXN_FILE_LOCKS: &str = "_txn_file_locks";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 
-pub const TRIM_OVER_BOUND: &str = "_trim_over_bound";
+// Note: TERM_KEY should not be flushed during initial flush, to keep
+// `ShardMeta.data_sequence` consistent with `TERM_KEY`.
+#[inline]
+pub fn is_property_need_initial_flush(key: &str) -> bool {
+    matches!(
+        key,
+        INGEST_ID_KEY | TRIM_OVER_BOUND | MANUAL_MAJOR_COMPACTION | TXN_FILE_REF
+    )
+}
+
+#[inline]
+pub fn is_property_need_flush(key: &str) -> bool {
+    matches!(key, TERM_KEY) || is_property_need_initial_flush(key)
+}
+
+// Properties will change in parent shard during recovery.
+// See `Shard::add_parent_data`.
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
+
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 
-pub const MANUAL_MAJOR_COMPACTION: &str = "_manual_major_compaction";
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
+
+pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
+pub(crate) const NEW_DATA_UPDATE_COUNTER: u64 = 1;
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -122,6 +167,7 @@ impl Shard {
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
             .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+        let limiter = RegionLimiter::new((&opt.flow_control).into());
         let shard = Self {
             engine_id,
             id: props.shard_id,
@@ -129,7 +175,7 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.inner_key_off)),
-            data: RwLock::new(ShardData::new_empty(range)),
+            data: RwLock::new(ShardData::new_empty(range, limiter)),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
@@ -140,10 +186,12 @@ impl Shard {
             estimated_entries: Default::default(),
             max_ts: Default::default(),
             estimated_kv_size: Default::default(),
+            sst_max_ts: Default::default(),
+            tombs: Default::default(),
+            entries_write_cf: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             compaction_priority: RwLock::new(None),
-            parent_snap: RwLock::new(None),
             encryption_key,
         };
         {
@@ -162,6 +210,11 @@ impl Shard {
             if let Some(val) = get_shard_property(TRIM_OVER_BOUND, props) {
                 if !val.is_empty() {
                     pending_ops.trim_over_bound = true;
+                }
+            }
+            if let Some(val) = get_shard_property(MANUAL_MAJOR_COMPACTION, props) {
+                if !val.is_empty() {
+                    pending_ops.manual_major_compaction = true;
                 }
             }
         }
@@ -188,18 +241,10 @@ impl Shard {
             store_bool(&shard.initial_flushed, true);
         } else {
             shard.parent_id = cs.get_parent().shard_id;
-            let mut guard = shard.parent_snap.write().unwrap();
-            *guard = Some(cs.get_parent().get_snapshot().clone());
         }
         shard.base_version.store(snap.base_version, Release);
         shard.meta_seq.store(cs.sequence, Release);
         shard.write_sequence.store(snap.data_sequence, Release);
-        info!(
-            "ingest shard {} mem_table_version {}, change {:?}",
-            shard.tag(),
-            shard.load_mem_table_version(),
-            &cs,
-        );
         shard
     }
 
@@ -209,9 +254,11 @@ impl Shard {
         wb: Option<&mut WriteBatch>,
         ignore_lock: bool,
         master_key: &MasterKey,
+        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
+        let mut _txn_file_refs: Vec<TxnFileRef> = vec![];
         let mem_tbls = vec![CfTable::new()];
         // FIXME: Iterate over all memtables
         if let Some(wb) = wb {
@@ -232,6 +279,10 @@ impl Shard {
             for blob in snap.get_blob_creates() {
                 ids.insert(blob.id, BLOB_LEVEL);
             }
+            // TODO: load lock_txn_files
+            // if !ignore_lock {
+            //     _txn_file_refs = collect_snap_lock_txn_file_refs(snap);
+            // }
             get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
         } else {
@@ -239,7 +290,7 @@ impl Shard {
         };
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = dfs.get_runtime();
-        let opts = dfs::Options::new(cs.shard_id, cs.shard_ver);
+        let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, &level) in &ids {
             let tx = result_tx.clone();
@@ -270,14 +321,24 @@ impl Shard {
                         let blob_table = BlobTable::new(Arc::new(file)).unwrap();
                         cs.blob_tables.insert(id, blob_table);
                     } else if level == 0 {
-                        let l0_table =
-                            L0Table::new(Arc::new(file), None, ignore_lock, encryption_key.clone())
-                                .unwrap();
-                        cs.l0_tables.insert(id, l0_table);
+                        let l0_table = L0Table::new(
+                            Arc::new(file),
+                            block_cache.clone(),
+                            ignore_lock,
+                            encryption_key.clone(),
+                        )
+                        .unwrap();
+                        if let Some(l0_table) = l0_table {
+                            cs.l0_tables.insert(id, l0_table);
+                        }
                     } else {
-                        let ln_table =
-                            SsTable::new(Arc::new(file), None, level == 1, encryption_key.clone())
-                                .unwrap();
+                        let ln_table = SsTable::new(
+                            Arc::new(file),
+                            block_cache.clone(),
+                            level == 1,
+                            encryption_key.clone(),
+                        )
+                        .unwrap();
                         cs.ln_tables.insert(id, ln_table);
                     }
                 }
@@ -290,8 +351,12 @@ impl Shard {
         if !errors.is_empty() {
             panic!("errors is not empty: {:?}", errors);
         }
+
+        // TODO: load lock_txn_files
+
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
-        let (l0s, blob_tbls, scfs) = create_snapshot_tables(cs.get_snapshot(), &cs, false);
+        let (l0s, blob_tbls, scfs, lock_txn_files) =
+            create_snapshot_tables(cs.get_snapshot(), &cs, ignore_lock);
         let data = ShardData::new(
             shard.range.clone(),
             mem_tbls,
@@ -299,6 +364,10 @@ impl Shard {
             Arc::new(blob_tbls),
             scfs,
             HashMap::new(),
+            lock_txn_files,
+            RegionLimiter::new((&shard.opt.flow_control).into()), // Note: limiter is disabled here
+            NEW_DATA_UPDATE_COUNTER,
+            cs.schema_file.clone(),
         );
         shard.id = cs.shard_id;
         shard.set_data(data);
@@ -310,7 +379,7 @@ impl Shard {
         let data = self.get_data();
         for cf_tbl in &data.mem_tbls {
             let tbl = cf_tbl.get_cf(cf);
-            total_size += tbl.size();
+            total_size += tbl.size() as u64;
         }
         let shard_cf = data.get_cf(cf);
         for lh in shard_cf.levels.iter() {
@@ -329,7 +398,7 @@ impl Shard {
         self.active.store(active, Release);
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.active.load(Acquire)
     }
 
@@ -340,27 +409,28 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
-        let mut max_ts = data.get_mem_table_max_ts();
 
-        let (mut size, mut entries, mut kv_size, l0_max_ts) = data.get_l0_stats();
-        max_ts = cmp::max(max_ts, l0_max_ts);
-
+        let mut lv_stats = data.get_l0_stats();
         data.for_each_level(|cf, l| {
-            let (lv_size, lv_entries, lv_kv_size, lv_max_ts, lv_blob_size) =
-                data.get_level_stats(l);
-            size += lv_size + lv_blob_size;
-            max_ts = max_ts_by_cf(max_ts, cf, lv_max_ts);
-            entries += lv_entries;
-            if cf == WRITE_CF {
-                kv_size += lv_kv_size;
-            }
+            lv_stats.add(&data.get_level_stats(cf, l), cf);
             false
         });
 
-        store_u64(&self.estimated_size, size);
-        store_u64(&self.estimated_entries, entries);
-        store_u64(&self.max_ts, max_ts);
-        store_u64(&self.estimated_kv_size, kv_size);
+        store_u64(
+            &self.estimated_size,
+            lv_stats.data_size + lv_stats.blob_size,
+        );
+        store_u64(&self.estimated_entries, lv_stats.entries);
+        store_u64(&self.sst_max_ts, lv_stats.max_ts);
+        store_u64(
+            &self.max_ts,
+            std::cmp::max(lv_stats.max_ts, data.get_mem_table_max_ts()),
+        );
+        store_u64(&self.estimated_kv_size, lv_stats.kv_size);
+        store_u64(&self.tombs, lv_stats.tombs);
+        store_u64(&self.entries_write_cf, lv_stats.entries_write_cf);
+
+        data.refresh_for_limiter(&self.tag());
     }
 
     pub(crate) fn gen_rand_schedule_del_range_time(&self) -> u64 {
@@ -370,8 +440,22 @@ impl Shard {
     }
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
+        info!("{} Shard::merge_del_prefix: {:?}", self.tag(), val);
         let mut pending_ops = self.pending_ops.write().unwrap();
-        let mut del_prefixes = (*pending_ops.del_prefixes).merge(val);
+        let mut del_prefixes = (*pending_ops.del_prefixes).merge_prefix(val);
+        del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
+        pending_ops.del_prefixes = Arc::new(del_prefixes);
+    }
+
+    pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
+        info!("{} Shard::set_del_prefixes: {:?}", self.tag(), val);
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        if val.is_empty() {
+            pending_ops.del_prefixes =
+                Arc::new(DeletePrefixes::new_with_inner_key_off(self.inner_key_off));
+            return;
+        }
+        let mut del_prefixes = DeletePrefixes::unmarshal(val, self.inner_key_off);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
@@ -414,78 +498,85 @@ impl Shard {
 
     /// Get suggest key for region split.
     pub fn get_suggest_split_key(&self) -> Option<Bytes> {
-        let data = self.get_data();
-        let (max_level, left, right) = data.get_max_level_by_overlapping_tables_count()?;
-        let tables = &max_level.tables.as_slice()[left..right];
-        if tables.is_empty() {
+        let candidate_keys = self.get_candidate_inner_keys();
+        if candidate_keys.is_empty() {
             return None;
         }
-        // Split on block boundaries only when there is one table.
-        // As split on table boundaries would have lower cost for trim over bound data.
-        if tables.len() == 1 {
-            if let Some(inner_key) =
-                tables[0].get_suggest_split_key(Some(data.inner_start()), Some(data.inner_end()))
-            {
-                return Some(
-                    [self.key_prefix(), inner_key.to_vec().as_slice()]
-                        .concat()
-                        .into(),
-                );
-            }
-            return None;
-        }
-        let tbl_idx = tables.len() * 2 / 3;
-        Some(
-            [self.key_prefix(), tables[tbl_idx].smallest().deref()]
-                .concat()
-                .into(),
-        )
+        let split_idx = candidate_keys.len() * 2 / 3;
+        Some(self.to_outer_key(candidate_keys[split_idx].chunk()))
     }
 
-    /// Get evenly split keys, mainly for acquiring bucket keys.
+    fn to_outer_key(&self, inner_key: &[u8]) -> Bytes {
+        [self.key_prefix(), inner_key].concat().into()
+    }
+
+    fn get_candidate_inner_keys(&self) -> Vec<Bytes> {
+        let data = self.get_data();
+        let mut ln_tables = 0;
+        data.for_each_level(|_, lvl| {
+            ln_tables += lvl.tables.len();
+            false
+        });
+        let num_tables = data.l0_tbls.len() + ln_tables;
+        let mut candidate_inner_keys = Vec::with_capacity(num_tables);
+        for cf in WRITE_CF..=LOCK_CF {
+            let shard_cf = data.get_cf(cf);
+            for lvl in &shard_cf.levels {
+                for tbl in lvl.tables.iter() {
+                    if tbl.smallest() > data.inner_start() {
+                        // table smallest must be less than inner_end or it will not be included.
+                        candidate_inner_keys.push(tbl.clone_smallest())
+                    }
+                }
+            }
+        }
+        let max_table_size = self.opt.table_builder_options.max_table_size;
+        let block_size = self.opt.table_builder_options.block_size;
+        let step = max_table_size / block_size;
+        for l0 in data.l0_tbls.iter() {
+            for cf in WRITE_CF..=LOCK_CF {
+                if let Some(tbl) = l0.get_cf(cf) {
+                    if tbl.size() < max_table_size as u64 {
+                        // ignore small l0 table.
+                        continue;
+                    }
+                    let idx = tbl.load_index();
+                    if idx.num_blocks() <= step {
+                        continue;
+                    }
+                    for i in (step..idx.num_blocks()).step_by(step) {
+                        let sample_key = idx.block_key(i);
+                        if sample_key.chunk() > data.inner_start().deref()
+                            && sample_key.chunk() < data.inner_end().deref()
+                        {
+                            candidate_inner_keys.push(sample_key);
+                        }
+                    }
+                }
+            }
+        }
+        candidate_inner_keys.sort_unstable();
+        candidate_inner_keys
+    }
+
     pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
         if count <= 1 {
             return None;
         }
-
-        // Get tables in shard range.
-        let data = self.get_data();
-        let (max_level, left, right) = data.get_max_level_by_overlapping_tables_count()?;
-        let tables = &max_level.tables.as_slice()[left..right];
-        if tables.is_empty() {
+        let candidate_inner_keys = self.get_candidate_inner_keys();
+        if candidate_inner_keys.len() < 2 {
             return None;
         }
-
-        // Split at block boundaries when there are not enough tables.
-        if tables.len() < count {
-            let mut inner_keys = Vec::with_capacity(count);
-            let counts_in_table = evenly_distribute(count, tables.len());
-            debug_assert_eq!(counts_in_table.len(), tables.len());
-            for (i, (tbl, count_in_table)) in tables.iter().zip(counts_in_table).enumerate() {
-                let start = (i == 0).then_some(data.inner_start());
-                let end = (i == tables.len() - 1).then_some(data.inner_end());
-                inner_keys.extend(tbl.get_evenly_split_keys(start, end, count_in_table));
-            }
-            return Some(
-                inner_keys
-                    .into_iter()
-                    .skip(1)
-                    .map(|inner_key| [self.key_prefix(), inner_key.deref()].concat().into())
-                    .collect(),
-            );
-        }
-
         // Split at table boundaries.
-        let steps = evenly_distribute(tables.len(), count);
+        let steps = evenly_distribute(candidate_inner_keys.len(), count);
         let mut split_keys = Vec::with_capacity(count - 1);
-        let mut tbl_idx = steps[0];
+        let mut key_idx = steps[0];
         for step in steps.into_iter().skip(1) {
-            let tbl = &tables[tbl_idx];
-            let split_key = [self.key_prefix(), tbl.smallest().deref()].concat().into();
+            let split_key = self.to_outer_key(candidate_inner_keys[key_idx].chunk());
             split_keys.push(split_key);
-
-            tbl_idx += step;
+            key_idx += step;
         }
+        split_keys.dedup();
         Some(split_keys)
     }
 
@@ -508,6 +599,41 @@ impl Shard {
 
     pub fn set_property(&self, key: &str, val: &[u8]) {
         self.properties.set(key, val);
+        // sync shard pending ops when set shard property.
+        match key {
+            DEL_PREFIXES_KEY => {
+                self.set_del_prefixes(val);
+            }
+            TRUNCATE_TS_KEY => {
+                let mut pending_ops = self.pending_ops.write().unwrap();
+                if !val.is_empty() {
+                    pending_ops.truncate_ts = Some(TruncateTs::unmarshal(val));
+                } else {
+                    pending_ops.truncate_ts = None;
+                }
+            }
+            TRIM_OVER_BOUND => {
+                let mut pending_ops = self.pending_ops.write().unwrap();
+                if !val.is_empty() {
+                    pending_ops.trim_over_bound = true;
+                } else {
+                    pending_ops.trim_over_bound = false;
+                }
+            }
+            MANUAL_MAJOR_COMPACTION => {
+                let mut pending_ops = self.pending_ops.write().unwrap();
+                if !val.is_empty() {
+                    pending_ops.manual_major_compaction = true;
+                } else {
+                    pending_ops.manual_major_compaction = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn del_property(&self, key: &str) {
+        self.properties.remove(key);
     }
 
     pub(crate) fn load_mem_table_version(&self) -> u64 {
@@ -519,10 +645,22 @@ impl Shard {
         data.get_all_files()
     }
 
+    pub fn get_txn_chunks(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_txn_chunks()
+    }
+
+    #[inline]
+    pub fn has_txn_file_locks(&self) -> bool {
+        self.get_data().has_txn_file_locks()
+    }
+
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
-            if old_mem_tbl.has_data_in_range(self.inner_start(), self.inner_end()) {
+            if old_mem_tbl.is_force_switch()
+                || old_mem_tbl.has_data_in_range(self.inner_start(), self.inner_end())
+            {
                 new_mem_tbls.push(old_mem_tbl.new_split());
             }
         }
@@ -556,6 +694,10 @@ impl Shard {
             self.max_ts.load(Ordering::Relaxed),
             self.get_data().get_mem_table_max_ts(),
         )
+    }
+
+    pub fn get_sst_max_ts(&self) -> u64 {
+        self.sst_max_ts.load(Ordering::Relaxed)
     }
 
     pub fn get_estimated_kv_size(&self) -> u64 {
@@ -661,8 +803,8 @@ impl Shard {
         for cf in 0..NUM_CFS {
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
-                let level_total_size = data.get_level_total_size(lh);
-                let lvl_score = level_total_size as f64
+                let lvl_stats = data.get_level_stats(cf, lh);
+                let lvl_score = lvl_stats.data_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));
                 if score < lvl_score {
                     score = lvl_score;
@@ -702,12 +844,69 @@ impl Shard {
         self.compaction_priority.read().unwrap().clone()
     }
 
+    pub(crate) fn is_compacting(&self) -> bool {
+        load_bool(&self.compacting)
+    }
+
+    /// Check whether to trigger compaction for tombstones.
+    ///
+    /// Due to high costs of major compaction, the current strategies are
+    /// relatively conservative.
+    pub fn check_need_gc_tombstones(&self, safe_ts: u64) -> bool {
+        if self.is_compacting()
+            || self.get_compaction_priority().is_some()
+            || self.pending_ops.read().unwrap().manual_major_compaction
+        {
+            return false;
+        }
+
+        let sst_max_ts = self.sst_max_ts.load(Ordering::Relaxed);
+        if sst_max_ts > safe_ts {
+            return false;
+        }
+
+        let tombs = self.tombs.load(Ordering::Relaxed);
+        if tombs < self.opt.compaction_tombs_count {
+            return false;
+        }
+
+        let write_entries = self.entries_write_cf.load(Ordering::Relaxed);
+        let tombs_ratio = tombs as f64 / write_entries as f64;
+        if tombs_ratio >= self.opt.compaction_tombs_ratio {
+            let mut priority = self.compaction_priority.write().unwrap();
+            if priority.is_some() {
+                return false;
+            }
+            *priority = Some(CompactionPriority::Major { score: tombs_ratio });
+            return true;
+        }
+
+        false
+    }
+
     pub(crate) fn get_data(&self) -> ShardData {
         self.data.read().unwrap().clone()
     }
 
     pub(crate) fn set_data(&self, data: ShardData) {
+        self.set_data_opt(data, true);
+    }
+
+    pub(crate) fn set_data_opt(&self, data: ShardData, check_update_counter: bool) {
         let mut guard = self.data.write().unwrap();
+        if check_update_counter {
+            debug_assert_eq!(
+                guard.update_counter + 1,
+                data.update_counter,
+                "{} set_data: update counter mismatch: old: {:?}, new: {:?}",
+                self.tag(),
+                guard,
+                data
+            );
+            if guard.update_counter + 1 != data.update_counter {
+                warn!("{} set_data: update counter mismatch", self.tag(); "old" => ?guard, "new" => ?data);
+            }
+        }
         *guard = data
     }
 
@@ -748,16 +947,33 @@ impl Shard {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
 
+    pub fn get_schema_file(&self) -> Option<SchemaFile> {
+        self.data.read().unwrap().schema_file.clone()
+    }
+
     pub(crate) fn ready_to_compact(&self) -> bool {
         self.is_active() && self.get_initial_flushed()
     }
 
-    pub(crate) fn add_parent_mem_tbls(&self, parent: Arc<Shard>) {
+    pub(crate) fn add_parent_data(&self, parent: Arc<Shard>) {
         let shard_data = self.get_data();
         let parent_data = parent.get_data();
+
         let mem_tbls = self.split_mem_tables(&parent_data.mem_tbls);
         let mem_tbl_vers: Vec<u64> = mem_tbls.iter().map(|tbl| tbl.get_version()).collect();
-        info!("{} add parent mem-tables {:?}", self.tag(), mem_tbl_vers);
+
+        for prop_key in PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY {
+            if let Some(val) = parent.get_property(prop_key) {
+                self.set_property(prop_key, &val);
+            }
+        }
+
+        let lock_txn_files = parent_data.lock_txn_files.clone();
+
+        info!("{} add parent data", self.tag();
+            "mem-tables" => ?mem_tbl_vers,
+            "lock_txn_files" => ?lock_txn_files.iter().map(|x| x.start_ts()).collect::<Vec<_>>(),
+            "properties" => ?self.properties.multi_get(PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY));
         let new_data = ShardData::new(
             shard_data.range.clone(),
             mem_tbls,
@@ -765,6 +981,10 @@ impl Shard {
             shard_data.blob_tbl_map.clone(),
             shard_data.cfs.clone(),
             shard_data.unloaded_tbls.clone(),
+            lock_txn_files,
+            shard_data.limiter.clone(),
+            shard_data.update_counter + 1,
+            shard_data.schema_file.clone(),
         );
         self.set_data(new_data);
     }
@@ -783,11 +1003,48 @@ impl Shard {
         }
         &[]
     }
+
+    /// Whether the shard is empty.
+    ///
+    /// NOTE: use with caution.
+    /// The empty status of shard is not reliable, as the applying to kvengine
+    /// would be late.
+    pub(crate) fn is_empty(&self) -> bool {
+        let data = self.get_data();
+        if data.mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty()) {
+            return false;
+        }
+        self.get_estimated_size() == 0
+    }
+
+    pub(crate) fn clear_finished_txn_file_refs(&self, version: u64) {
+        if let Some(val) = self.get_property(TXN_FILE_REF) {
+            let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
+            prop.clear_finished(version);
+            self.set_property(TXN_FILE_REF, &prop.marshall());
+            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct ShardData {
     pub(crate) core: Arc<ShardDataCore>,
+}
+
+impl fmt::Debug for ShardData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShardData")
+            .field("range", &self.range)
+            .field("files", &self.get_all_files())
+            .field("txn_chunks", &self.get_txn_chunks())
+            .field("mem_table_max_ts", &self.get_mem_table_max_ts())
+            .field("mem_table_size", &self.get_mem_table_size())
+            .field("l0_total_size", &self.get_l0_total_size())
+            .field("unloaded_tbls", &self.unloaded_tbls)
+            .field("update_counter", &self.update_counter)
+            .finish()
+    }
 }
 
 impl Deref for ShardData {
@@ -799,7 +1056,7 @@ impl Deref for ShardData {
 }
 
 impl ShardData {
-    pub(crate) fn new_empty(shard_range: ShardRange) -> Self {
+    pub(crate) fn new_empty(shard_range: ShardRange, limiter: RegionLimiter) -> Self {
         Self::new(
             shard_range,
             vec![CfTable::new()],
@@ -807,6 +1064,10 @@ impl ShardData {
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            vec![],
+            limiter,
+            INITIAL_UPDATE_COUNTER,
+            None,
         )
     }
 
@@ -817,6 +1078,10 @@ impl ShardData {
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
         unloaded_tbls: HashMap<u64, FileMeta>,
+        lock_txn_files: Vec<TxnFile>,
+        limiter: RegionLimiter,
+        update_counter: u64,
+        schema_file: Option<SchemaFile>,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -824,10 +1089,14 @@ impl ShardData {
             core: Arc::new(ShardDataCore {
                 range,
                 mem_tbls,
+                lock_txn_files,
                 l0_tbls,
                 blob_tbl_map,
                 cfs,
                 unloaded_tbls,
+                limiter,
+                update_counter,
+                schema_file,
             }),
         }
     }
@@ -836,11 +1105,15 @@ impl ShardData {
 pub(crate) struct ShardDataCore {
     pub(crate) range: ShardRange,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
+    pub(crate) lock_txn_files: Vec<TxnFile>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
     pub(crate) cfs: [ShardCf; 3],
     /// Tables that are not loaded from DFS yet.
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
+    pub limiter: RegionLimiter,
+    pub update_counter: u64,
+    pub(crate) schema_file: Option<SchemaFile>,
 }
 
 impl Deref for ShardDataCore {
@@ -878,6 +1151,26 @@ impl ShardDataCore {
         files
     }
 
+    pub(crate) fn get_txn_chunks(&self) -> Vec<u64> {
+        let mut files = Vec::new();
+        for txn_file in &self.lock_txn_files {
+            files.extend_from_slice(&txn_file.chunk_ids());
+        }
+        for mem_tbl in &self.mem_tbls {
+            let skl = mem_tbl.get_cf(WRITE_CF);
+            if let Some(txn_file) = skl.get_txn_file() {
+                files.extend_from_slice(&txn_file.chunk_ids());
+            }
+        }
+        files.sort_unstable();
+        files
+    }
+
+    #[inline]
+    pub(crate) fn has_txn_file_locks(&self) -> bool {
+        !self.lock_txn_files.is_empty()
+    }
+
     pub(crate) fn for_each_level<F>(&self, mut f: F)
     where
         F: FnMut(usize /* cf */, &LevelHandler) -> bool, // stopped
@@ -901,59 +1194,61 @@ impl ShardDataCore {
         max_ts
     }
 
-    pub(crate) fn get_l0_total_size(&self) -> u64 {
-        let (total_size, ..) = self.get_l0_stats();
-        total_size
+    fn get_mem_table_size(&self) -> u64 {
+        self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
-    // Return (total_size, total_entries, total_kv_size, max_ts).
-    pub(crate) fn get_l0_stats(&self) -> (u64, u64, u64, u64) {
-        let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts) = (0, 0, 0, 0);
+    pub(crate) fn get_l0_total_size(&self) -> u64 {
+        self.get_l0_stats().data_size
+    }
+
+    pub(crate) fn get_l0_stats(&self) -> LevelStatsLite {
+        let mut stats = LevelStatsLite::default();
         self.l0_tbls.iter().for_each(|l0| {
             if self.cover_full_table(l0.smallest(), l0.biggest()) {
-                total_size += l0.size();
-                total_entries += l0.entries();
-                total_kv_size += l0.kv_size();
+                stats.data_size += l0.size();
+                stats.entries += l0.entries();
+                stats.kv_size += l0.kv_size();
+                stats.tombs += l0.tombs();
+                stats.entries_write_cf += l0.entries_write_cf();
             } else {
-                total_size += l0.size() / 2;
-                total_entries += l0.entries() / 2;
-                total_kv_size += l0.kv_size() / 2;
+                stats.data_size += l0.size() / 2;
+                stats.entries += l0.entries() / 2;
+                stats.kv_size += l0.kv_size() / 2;
+                stats.tombs += l0.tombs() / 2;
+                stats.entries_write_cf += l0.entries_write_cf() / 2;
             }
-            max_ts = cmp::max(max_ts, l0.max_ts());
+            stats.max_ts = cmp::max(stats.max_ts, l0.max_ts());
         });
-        (total_size, total_entries, total_kv_size, max_ts)
+        stats
     }
 
-    pub(crate) fn get_level_total_size(&self, level: &LevelHandler) -> u64 {
-        let (total_size, ..) = self.get_level_stats(level);
-        total_size
-    }
-
-    // Return (total_size, total_entries, total_kv_size, max_ts).
-    pub(crate) fn get_level_stats(&self, level: &LevelHandler) -> (u64, u64, u64, u64, u64) {
-        let (mut total_size, mut total_entries, mut total_kv_size, mut max_ts, mut total_blob_size) =
-            (0, 0, 0, 0, 0);
+    pub(crate) fn get_level_stats(&self, cf: usize, level: &LevelHandler) -> LevelStatsLite {
+        let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
-                total_size += tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
-                total_blob_size += tbl.in_use_total_blob_size / 2;
-                total_entries += tbl.entries as u64 / 2;
-                total_kv_size += tbl.kv_size / 2;
+                stats.data_size +=
+                    tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
+                stats.blob_size += tbl.in_use_total_blob_size / 2;
+                stats.entries += tbl.entries as u64 / 2;
+                if cf == WRITE_CF {
+                    stats.kv_size += tbl.kv_size / 2;
+                    stats.tombs += tbl.tombs as u64 / 2;
+                    stats.entries_write_cf += tbl.entries as u64 / 2;
+                }
             } else {
-                total_size += tbl.size();
-                total_blob_size += tbl.in_use_total_blob_size;
-                total_entries += tbl.entries as u64;
-                total_kv_size += tbl.kv_size;
+                stats.data_size += tbl.size();
+                stats.blob_size += tbl.in_use_total_blob_size;
+                stats.entries += tbl.entries as u64;
+                if cf == WRITE_CF {
+                    stats.kv_size += tbl.kv_size;
+                    stats.tombs += tbl.tombs as u64;
+                    stats.entries_write_cf += tbl.entries as u64;
+                }
             }
-            max_ts = cmp::max(max_ts, tbl.max_ts);
+            stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
-        (
-            total_size,
-            total_entries,
-            total_kv_size,
-            max_ts,
-            total_blob_size,
-        )
+        stats
     }
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
@@ -1009,24 +1304,9 @@ impl ShardDataCore {
         self.has_mem_over_bound_data() || self.has_file_over_bound_data()
     }
 
-    /// Get max level by count of overlapping tables.
-    /// Return level and range of the overlapping tables.
-    pub fn get_max_level_by_overlapping_tables_count(
-        &self,
-    ) -> Option<(
-        &LevelHandler,
-        usize, // left table index in shard range
-        usize, // exclusive right table index in shard range
-    )> {
-        self.get_cf(0)
-            .levels
-            .iter()
-            .map(|level| {
-                let (left, right) =
-                    level.overlapping_tables_exclusive_end(self.inner_start(), self.inner_end());
-                (level, left, right)
-            })
-            .max_by_key(|(_, left, right)| right - left)
+    pub fn refresh_for_limiter(&self, tag: &ShardTag) {
+        let mem_table_size = self.get_mem_table_size();
+        self.limiter.update_usage(tag, mem_table_size);
     }
 }
 
@@ -1253,9 +1533,61 @@ impl LevelHandler {
         let last = self.tables.last().unwrap();
         first.smallest() < start || last.biggest() >= end
     }
+
+    pub(crate) fn range_blocks_size(
+        &self,
+        ranges: &[(Bytes, Bytes)],
+        inner_key_off: usize,
+    ) -> usize {
+        let mut blocks_size = 0;
+        let mut prev_table_id = 0;
+        let mut prev_block_right = 0;
+        for ran in ranges {
+            let start_key = InnerKey::from_outer_key(&ran.0, inner_key_off);
+            let end_key = InnerKey::from_outer_end_key(&ran.1, inner_key_off);
+            let (left, right) = self.overlapping_tables_exclusive_end(start_key, end_key);
+            if left == right {
+                continue;
+            }
+            let overlap_tables = &self.tables[left..right];
+            let first_table = overlap_tables.first().unwrap();
+            let first_idx = first_table.load_index();
+            let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
+            let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
+            let first_block_right = if overlap_tables.len() == 1 {
+                first_idx.seek_block_bigger_or_equal(end_key.as_ref())
+            } else {
+                first_idx.num_blocks()
+            };
+            blocks_size += (first_block_right - first_block_left) * first_avg_block_size;
+            if first_table.id() == prev_table_id && first_block_left < prev_block_right {
+                // do not count duplicated block.
+                blocks_size -= first_avg_block_size;
+            }
+            if overlap_tables.len() == 1 {
+                prev_table_id = first_table.id();
+                prev_block_right = first_block_right;
+                continue;
+            }
+            if overlap_tables.len() > 2 {
+                let middle_tables = &overlap_tables[1..overlap_tables.len() - 1];
+                for middle_table in middle_tables {
+                    blocks_size += middle_table.kv_size as usize;
+                }
+            }
+            let last_table = overlap_tables.last().unwrap();
+            let last_idx = last_table.load_index();
+            let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
+            let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
+            blocks_size += last_block_right * last_avg_block_size;
+            prev_table_id = last_table.id();
+            prev_block_right = last_block_right;
+        }
+        blocks_size
+    }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct Properties {
     m: DashMap<String, Bytes>,
 }
@@ -1271,9 +1603,25 @@ impl Properties {
         self.m.insert(key.to_string(), Bytes::copy_from_slice(val));
     }
 
+    pub fn set_bytes(&self, key: &str, val: Bytes) {
+        self.m.insert(key.to_string(), val);
+    }
+
     pub fn get(&self, key: &str) -> Option<Bytes> {
         let bin = self.m.get(key)?;
         Some(bin.value().clone())
+    }
+
+    pub fn multi_get(&self, keys: &[&str]) -> Vec<(String, Bytes)> {
+        self.m
+            .iter()
+            .filter(|x| keys.contains(&x.key().as_str()))
+            .map(|x| (x.key().clone(), x.value().clone()))
+            .collect()
+    }
+
+    pub fn remove(&self, key: &str) {
+        self.m.remove(key);
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
@@ -1296,6 +1644,15 @@ impl Properties {
         }
         self
     }
+
+    // Complement properties from `props` if it's currently not set in self.
+    pub fn complement_merge(&mut self, props: Self) {
+        for (k, v) in props.m.into_iter() {
+            if let dashmap::mapref::entry::Entry::Vacant(e) = self.m.entry(k) {
+                e.insert(v);
+            }
+        }
+    }
 }
 
 pub fn get_shard_property(key: &str, props: &kvenginepb::Properties) -> Option<Vec<u8>> {
@@ -1306,6 +1663,13 @@ pub fn get_shard_property(key: &str, props: &kvenginepb::Properties) -> Option<V
         }
     }
     None
+}
+
+/// Returns the ingest id if it is a legacy ingest request from the TiDB BR
+/// tool.
+#[inline]
+pub fn is_legacy_ingest(ingest_files: &kvenginepb::IngestFiles) -> Option<Vec<u8>> {
+    get_shard_property(INGEST_ID_KEY, ingest_files.get_properties())
 }
 
 pub fn get_splitting_start_end<'a: 'b, 'b>(
@@ -1348,6 +1712,16 @@ impl std::fmt::Debug for DeletePrefixes {
                     .map(|p| log_wrappers::Value::key(p))
                     .collect::<Vec<_>>(),
             )
+            .field(
+                "prefixes_nexts",
+                &self
+                    .prefixes_nexts
+                    .iter()
+                    .map(|p| log_wrappers::Value::key(p))
+                    .collect::<Vec<_>>(),
+            )
+            .field("schedule_at", &self.schedule_at)
+            .field("inner_key_off", &self.inner_key_off)
             .finish()
     }
 }
@@ -1380,7 +1754,8 @@ impl DeletePrefixes {
         time::precise_time_ns() > self.schedule_at
     }
 
-    pub fn merge(&self, prefix: &[u8]) -> Self {
+    #[must_use]
+    pub fn merge_prefix(&self, prefix: &[u8]) -> Self {
         assert!(prefix.len() >= self.inner_key_off);
 
         let mut new_prefixes = vec![];
@@ -1404,6 +1779,77 @@ impl DeletePrefixes {
             schedule_at: 0,
             inner_key_off: self.inner_key_off,
         }
+    }
+
+    pub fn merge_prefix_in_place(&mut self, prefix: &[u8]) {
+        let merged = self.merge_prefix(prefix);
+        *self = merged;
+    }
+
+    /// Merges multiple prefixes & self into a new one.
+    ///
+    /// `sorted_prefixes` must be sorted.
+    ///
+    /// If `sorted_prefixes` contains a prefix that is covered by another prefix
+    /// in it, the covered one will not be dropped.
+    ///
+    /// `schedule_at` & `inner_key_off` are copied from self.
+    #[must_use]
+    fn merge_prefixes<'a, S: AsRef<[u8]> + 'a>(
+        &self,
+        sorted_prefixes: impl Iterator<Item = S>,
+    ) -> Self {
+        let mut new_prefixes = Vec::with_capacity(self.prefixes.len());
+
+        let mut first_iter = self.prefixes.iter();
+        let mut first_opt = first_iter.next();
+        let mut second_iter = sorted_prefixes;
+        let mut second_opt = second_iter.next();
+
+        while let (Some(first), Some(second)) = (first_opt, second_opt.as_ref()) {
+            let second = second.as_ref();
+            if first.as_slice().starts_with(second) {
+                // `second` covers `first`
+                first_opt = first_iter.next();
+            } else if second.starts_with(first) {
+                // `first` covers `second`
+                second_opt = second_iter.next();
+            } else {
+                // `first` and `second` are not covered by each other
+                if first.as_slice() < second {
+                    new_prefixes.push(first.clone());
+                    first_opt = first_iter.next();
+                } else {
+                    new_prefixes.push(second.to_vec());
+                    second_opt = second_iter.next();
+                }
+            }
+        }
+
+        while let Some(first) = first_opt {
+            new_prefixes.push(first.clone());
+            first_opt = first_iter.next();
+        }
+        while let Some(second) = second_opt {
+            new_prefixes.push(second.as_ref().to_vec());
+            second_opt = second_iter.next();
+        }
+
+        let new_prefixes_nexts = DeletePrefixes::gen_prefixes_nexts(&new_prefixes);
+        Self {
+            prefixes: new_prefixes,
+            prefixes_nexts: new_prefixes_nexts,
+            schedule_at: self.schedule_at,
+            inner_key_off: self.inner_key_off,
+        }
+    }
+
+    /// Merge another `DeletePrefixes` into self.
+    ///
+    /// `schedule_at` & `inner_key_off` are unchanged.
+    pub fn merge(&mut self, other: &Self) {
+        let merged = self.merge_prefixes(other.prefixes.iter().map(|p| p.as_slice()));
+        *self = merged;
     }
 
     /// Removes all prefixes in the `other` one.
@@ -1458,6 +1904,16 @@ impl DeletePrefixes {
         }
     }
 
+    pub(crate) fn cover_full_keyspace(&self, keyspace_prefix: &[u8]) -> bool {
+        let inner_key_off = self.inner_key_off;
+        self.prefixes.iter().any(|p| {
+            if inner_key_off >= p.len() {
+                return true;
+            }
+            keyspace_prefix.starts_with(p.as_slice())
+        })
+    }
+
     pub(crate) fn cover_prefix(&self, inner_prefix: InnerKey<'_>) -> bool {
         let inner_key_off = self.inner_key_off;
         self.prefixes.iter().any(|p| {
@@ -1499,6 +1955,72 @@ impl DeletePrefixes {
                 }
             }))
     }
+
+    /// Get ranges that are not covered by the delete prefixes.
+    pub fn get_complementary_ranges(
+        &self,
+        outer_start: &[u8],
+        outer_end: &[u8],
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut ranges = Vec::with_capacity(self.prefixes.len() + 1);
+        let mut start = outer_start.to_vec();
+        for (prefix, prefix_next) in self.prefixes.iter().zip(self.prefixes_nexts.iter()) {
+            if prefix_next.as_slice() <= outer_start {
+                continue;
+            }
+            if prefix.as_slice() >= outer_end {
+                break;
+            }
+            // `start` is possible to be equal to `prefix` here.
+            // e.q. prefixes: [00001, 00002] will generate iterations (00001, 00002),
+            // (00002, 00003).
+            if &start < prefix {
+                ranges.push((start.clone(), prefix.clone()));
+            }
+            start = prefix_next.clone();
+        }
+        if start.as_slice() < outer_end {
+            ranges.push((start, outer_end.to_vec()));
+        }
+        ranges
+    }
+
+    pub fn rewrite_range_prefix(&mut self, prefix: &[u8]) {
+        assert_eq!(prefix.len(), self.inner_key_off, "unexpected prefix.len()");
+
+        // If the prefixes is empty or the prefixes no need to update, return.
+        if self.prefixes.is_empty() || self.prefixes.first().unwrap().starts_with(prefix) {
+            return;
+        }
+        let offset = self.inner_key_off;
+        self.prefixes.iter_mut().for_each(|p| {
+            p[0..offset].copy_from_slice(prefix);
+        });
+        self.prefixes_nexts.iter_mut().for_each(|p| {
+            p[0..offset].copy_from_slice(prefix);
+        });
+    }
+}
+
+pub fn merge_del_prefixes_if_needed(
+    first: Option<Bytes>,
+    second: Option<Bytes>,
+    inner_key_off: usize,
+) -> Option<Vec<u8>> {
+    if first.is_none() && second.is_none() {
+        return None;
+    }
+
+    let mut first_prefixes = first
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
+        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+    let second_prefixes = second
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
+        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+    for prefix in &second_prefixes.prefixes {
+        first_prefixes = first_prefixes.merge_prefix(prefix);
+    }
+    Some(first_prefixes.marshal())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -1534,19 +2056,24 @@ pub(crate) fn need_update_truncate_ts(cur: Option<TruncateTs>, new: TruncateTs) 
     new <= cur.unwrap()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ShardRange {
     pub outer_start: Bytes,
     pub outer_end: Bytes,
     pub inner_key_off: usize,
+    pub keyspace_id: u32,
 }
 
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8], inner_key_off: usize) -> Self {
+        let keyspace_id = ApiV2::get_keyspace_prefix(outer_start)
+            .map(|prefix| ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(prefix)))
+            .unwrap_or_default();
         Self {
             outer_start: Bytes::from(outer_start.to_vec()),
             outer_end: Bytes::from(outer_end.to_vec()),
             inner_key_off,
+            keyspace_id,
         }
     }
 
@@ -1571,12 +2098,29 @@ impl ShardRange {
     }
 }
 
+impl fmt::Debug for ShardRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardRange")
+            .field(
+                "outer_start",
+                &log_wrappers::hex_encode_upper(&self.outer_start),
+            )
+            .field(
+                "outer_end",
+                &log_wrappers::hex_encode_upper(&self.outer_end),
+            )
+            .field("inner_key_off", &self.inner_key_off)
+            .field("keyspace_id", &self.keyspace_id)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_delete_prefix() {
+    fn test_del_prefixes() {
         for inner_key_off in [0, 4] {
             let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
                 assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
@@ -1594,7 +2138,7 @@ mod tests {
             let mut del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
             assert_prefix_invariant(&del_prefix);
             assert!(del_prefix.is_empty());
-            del_prefix = del_prefix.merge("0000101".as_bytes());
+            del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
             assert!(!del_prefix.is_empty());
             assert_eq!(del_prefix.prefixes.len(), 1);
             assert_prefix_invariant(&del_prefix);
@@ -1607,7 +2151,7 @@ mod tests {
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
-            del_prefix = del_prefix.merge("0000105".as_bytes());
+            del_prefix = del_prefix.merge_prefix("0000105".as_bytes());
             assert_prefix_invariant(&del_prefix);
             let bin = del_prefix.marshal();
             del_prefix = DeletePrefixes::unmarshal(&bin, inner_key_off);
@@ -1622,7 +2166,7 @@ mod tests {
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
-            del_prefix = del_prefix.merge("000010".as_bytes());
+            del_prefix = del_prefix.merge_prefix("000010".as_bytes());
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 1);
             for prefix in ["000010", "0000101", "0000103", "0000104"] {
@@ -1635,8 +2179,8 @@ mod tests {
             }
 
             del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
-            del_prefix = del_prefix.merge("0000101".as_bytes());
-            del_prefix = del_prefix.merge("0000102".as_bytes());
+            del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
+            del_prefix = del_prefix.merge_prefix("0000102".as_bytes());
             assert_prefix_invariant(&del_prefix);
             for (start, end) in [("0000101", "00001011"), ("0000102", "00001022")] {
                 let inner_start = InnerKey::from_outer_key(start.as_bytes(), inner_key_off);
@@ -1654,10 +2198,10 @@ mod tests {
             }
 
             del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
-            del_prefix = del_prefix.merge("0000101".as_bytes());
-            del_prefix = del_prefix.merge("00001033".as_bytes());
-            del_prefix = del_prefix.merge("00001055".as_bytes());
-            del_prefix = del_prefix.merge("0000107".as_bytes());
+            del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
+            del_prefix = del_prefix.merge_prefix("00001033".as_bytes());
+            del_prefix = del_prefix.merge_prefix("00001055".as_bytes());
+            del_prefix = del_prefix.merge_prefix("0000107".as_bytes());
             assert_prefix_invariant(&del_prefix);
 
             let split_del_range =
@@ -1682,12 +2226,13 @@ mod tests {
             assert_eq!(&split_del_range.prefixes[1], "00001055".as_bytes());
 
             del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off)
-                .merge("0000100".as_bytes())
-                .merge("0000200".as_bytes())
-                .merge("0000300".as_bytes());
+                .merge_prefix("0000100".as_bytes())
+                .merge_prefix("0000200".as_bytes())
+                .merge_prefix("0000300".as_bytes());
             assert_prefix_invariant(&del_prefix);
             del_prefix = del_prefix.split(
-                &DeletePrefixes::new_with_inner_key_off(inner_key_off).merge("0000100".as_bytes()),
+                &DeletePrefixes::new_with_inner_key_off(inner_key_off)
+                    .merge_prefix("0000100".as_bytes()),
             );
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 2);
@@ -1705,8 +2250,8 @@ mod tests {
             )));
             del_prefix = del_prefix.split(
                 &DeletePrefixes::new_with_inner_key_off(inner_key_off)
-                    .merge("0000200".as_bytes())
-                    .merge("0000300".as_bytes()),
+                    .merge_prefix("0000200".as_bytes())
+                    .merge_prefix("0000300".as_bytes()),
             );
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 0);
@@ -1726,6 +2271,144 @@ mod tests {
     }
 
     #[test]
+    fn test_del_prefixes_merge_prefix() {
+        for inner_key_off in [0, 4] {
+            let mut first = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            first = first.merge_prefix("0000101".as_bytes());
+            first = first.merge_prefix("00001033".as_bytes());
+            first = first.merge_prefix("00001055".as_bytes());
+            first = first.merge_prefix("0000107".as_bytes());
+
+            let mut second = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            second = second.merge_prefix("0000101".as_bytes());
+            second = second.merge_prefix("00001022".as_bytes());
+            second = second.merge_prefix("00001044".as_bytes());
+            second = second.merge_prefix("00001066".as_bytes());
+            second = second.merge_prefix("0000107".as_bytes());
+
+            let merged = merge_del_prefixes_if_needed(
+                Some(Bytes::from(first.marshal())),
+                Some(Bytes::from(second.marshal())),
+                inner_key_off,
+            )
+            .unwrap();
+            let merged_del_prefixes = DeletePrefixes::unmarshal(&merged, inner_key_off);
+            assert_eq!(
+                merged_del_prefixes.prefixes,
+                vec![
+                    "0000101".as_bytes(),
+                    "00001022".as_bytes(),
+                    "00001033".as_bytes(),
+                    "00001044".as_bytes(),
+                    "00001055".as_bytes(),
+                    "00001066".as_bytes(),
+                    "0000107".as_bytes()
+                ]
+            );
+
+            let rev_merged = merge_del_prefixes_if_needed(
+                Some(Bytes::from(second.marshal())),
+                Some(Bytes::from(first.marshal())),
+                inner_key_off,
+            );
+            let rev_merged_del_prefixes =
+                DeletePrefixes::unmarshal(&rev_merged.unwrap(), inner_key_off);
+            assert_eq!(
+                merged_del_prefixes.prefixes,
+                rev_merged_del_prefixes.prefixes,
+            );
+        }
+    }
+
+    #[test]
+    fn test_del_prefixes_merge_prefixes() {
+        let cases = vec![
+            (
+                vec![], // sorted_prefixes
+                vec![], // expected prefixes
+            ),
+            (vec!["00005000"], vec!["00005000"]),
+            (vec![], vec!["00005000"]),
+            (
+                vec!["00005000", "00005001", "00006"],
+                vec!["00005000", "00005001", "00006"],
+            ),
+            (
+                vec!["00004000", "0000500", "00007"],
+                vec!["00004000", "0000500", "00006", "00007"],
+            ),
+            (vec!["0000", "0001"], vec!["0000", "0001"]),
+            (vec!["00001"], vec!["0000", "0001"]),
+        ];
+
+        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        for (idx, (sorted_prefixes, expected_prefixes)) in cases.into_iter().enumerate() {
+            del_prefix.schedule_at = idx as u64;
+            del_prefix = del_prefix.merge_prefixes(sorted_prefixes.iter().map(|p| p.as_bytes()));
+            let expected_prefixes = expected_prefixes
+                .iter()
+                .map(|p| p.as_bytes().to_vec())
+                .collect::<Vec<_>>();
+            assert_eq!(del_prefix.prefixes, expected_prefixes, "case {}", idx);
+            assert_eq!(del_prefix.schedule_at, idx as u64);
+            assert_eq!(del_prefix.inner_key_off, 4);
+        }
+    }
+
+    #[test]
+    fn test_del_prefixes_complementary_ranges() {
+        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        del_prefix = del_prefix.merge_prefix("0000-1".as_bytes());
+        del_prefix = del_prefix.merge_prefix("0000-2".as_bytes());
+        del_prefix = del_prefix.merge_prefix("0000-33".as_bytes());
+        del_prefix = del_prefix.merge_prefix("0000-5".as_bytes());
+
+        let cases: Vec<(
+            (&str, &str),      // outer_range
+            Vec<(&str, &str)>, // expected
+        )> = vec![
+            (("0000-0", "0000-1"), vec![("0000-0", "0000-1")]),
+            (("0000-0", "0000-2"), vec![("0000-0", "0000-1")]),
+            (("0000-0", "0000-3"), vec![("0000-0", "0000-1")]),
+            (
+                ("0000-0", "0000-33"),
+                vec![("0000-0", "0000-1"), ("0000-3", "0000-33")],
+            ),
+            (
+                ("0000-0", "0000-333"),
+                vec![("0000-0", "0000-1"), ("0000-3", "0000-33")],
+            ),
+            (
+                ("0000-0", "0000-4"),
+                vec![
+                    ("0000-0", "0000-1"),
+                    ("0000-3", "0000-33"),
+                    ("0000-34", "0000-4"),
+                ],
+            ),
+            (
+                ("0000-0", "0000-9"),
+                vec![
+                    ("0000-0", "0000-1"),
+                    ("0000-3", "0000-33"),
+                    ("0000-34", "0000-5"),
+                    ("0000-6", "0000-9"),
+                ],
+            ),
+        ];
+
+        for (i, (outer_range, expected)) in cases.into_iter().enumerate() {
+            let ranges = del_prefix
+                .get_complementary_ranges(outer_range.0.as_bytes(), outer_range.1.as_bytes());
+            let expected = expected
+                .into_iter()
+                .map(|(start, end)| (start.as_bytes().to_vec(), end.as_bytes().to_vec()))
+                .collect::<Vec<_>>();
+            assert_eq!(ranges, expected, "case {}: {:?}", i, outer_range);
+        }
+    }
+
+    #[test]
     fn test_truncate_ts() {
         let ts = 437598164238729283;
         let truncate_ts = TruncateTs(ts);
@@ -1734,5 +2417,52 @@ mod tests {
             truncate_ts
         );
         assert_eq!(truncate_ts.inner(), ts);
+    }
+
+    #[test]
+    fn test_range_keyspace_id() {
+        let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2], 4);
+        assert_eq!(range.keyspace_id, 1);
+        range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY, 0);
+        assert_eq!(range.keyspace_id, 0);
+        range = ShardRange::new(&[b't', 0, 0, 0], &[], 0);
+        assert_eq!(range.keyspace_id, 0);
+    }
+
+    #[test]
+    fn test_rewrite_range_prefix() {
+        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        del_prefix = del_prefix.merge_prefix("0000-01".as_bytes());
+        del_prefix = del_prefix.merge_prefix("0000-10".as_bytes());
+        del_prefix = del_prefix.merge_prefix("0000-21".as_bytes());
+        assert!(del_prefix.prefixes.contains(&"0000-01".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"0000-10".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"0000-21".as_bytes().to_vec()));
+
+        del_prefix.rewrite_range_prefix("1111".as_bytes());
+        assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
+        assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_properties() {
+        let cases: Vec<(
+            &'static str, // property_key
+            bool,         // need_initial_flush
+            bool,         // need_flush
+        )> = vec![
+            (TERM_KEY, false, true),
+            (TXN_FILE_REF, true, true),
+            (TXN_FILE_LOCKS, false, false),
+        ];
+
+        for (property_key, need_initial_flush, need_flush) in cases {
+            assert_eq!(
+                is_property_need_initial_flush(property_key),
+                need_initial_flush
+            );
+            assert_eq!(is_property_need_flush(property_key), need_flush);
+        }
     }
 }

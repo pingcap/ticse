@@ -11,7 +11,11 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     result,
-    sync::{atomic::AtomicU64, Arc, Mutex},
+    sync::{
+        atomic,
+        atomic::{AtomicBool, AtomicU64},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -137,6 +141,14 @@ impl Dfs for InMemFs {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum FileType {
+    Sst,
+    TxnChunk,
+    Schema,
+    Columnar,
+}
+
 #[derive(Clone)]
 pub struct CacheFs {
     cache: moka::future::Cache<u64, Bytes>,
@@ -146,23 +158,41 @@ pub struct CacheFs {
 impl CacheFs {
     pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
         let builder = moka::future::CacheBuilder::new(cache_size);
-        let builder = builder.time_to_idle(Duration::from_secs(600));
+        let builder = builder.time_to_idle(Duration::from_secs(3600));
         let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);
         let cache = builder.build();
         Self { cache, s3_fs }
+    }
+
+    async fn read_file_inner(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+        let s3_fs = self.s3_fs.clone();
+        let cache_miss = Arc::new(AtomicBool::new(false));
+        let cache_miss_clone = cache_miss.clone();
+        let file = self
+            .cache
+            .try_get_with(file_id, async move {
+                cache_miss_clone.store(true, atomic::Ordering::Relaxed);
+                s3_fs.read_file(file_id, opts).await
+            })
+            .await
+            .map_err(|e| e.as_ref().clone())?;
+        if cache_miss.load(atomic::Ordering::Acquire) {
+            KVENGINE_CACHEFS_REQ_COUNTER_VEC
+                .with_label_values(&["miss"])
+                .inc();
+        } else {
+            KVENGINE_CACHEFS_REQ_COUNTER_VEC
+                .with_label_values(&["hit"])
+                .inc();
+        }
+        Ok(file)
     }
 }
 
 #[async_trait]
 impl Dfs for CacheFs {
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
-        let s3_fs = self.s3_fs.clone();
-        let file = self
-            .cache
-            .try_get_with(file_id, async move { s3_fs.read_file(file_id, opts).await })
-            .await
-            .map_err(|e| e.as_ref().clone())?;
-        Ok(file)
+        self.read_file_inner(file_id, opts).await
     }
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
         panic!("Do not call");
@@ -197,11 +227,17 @@ impl LocalFs {
     pub fn local_blob_file_path(&self, file_id: u64) -> PathBuf {
         self.dir.join(self.blob_filename(file_id))
     }
+    pub fn local_columnar_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.columnar_filename(file_id))
+    }
     pub fn sst_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.sst", file_id))
     }
     pub fn blob_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.blob", file_id))
+    }
+    pub fn columnar_filename(&self, file_id: u64) -> PathBuf {
+        PathBuf::from(format!("{:016x}.col", file_id))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
@@ -211,6 +247,20 @@ impl LocalFs {
     }
     pub fn new_tmp_filename(&self, file_id: u64, tmp_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.{}.tmp", file_id, tmp_id))
+    }
+    pub fn local_txn_chunk_path(&self, id: u64) -> PathBuf {
+        self.dir.join("txn").join(format!("{:016x}.txn", id))
+    }
+    pub fn local_schema_file_path(&self, id: u64) -> PathBuf {
+        self.dir.join("schema").join(format!("{:016x}.schema", id))
+    }
+    pub fn local_file_path(&self, file_id: u64, file_type: FileType) -> PathBuf {
+        match file_type {
+            FileType::Sst => self.local_sst_file_path(file_id),
+            FileType::TxnChunk => self.local_txn_chunk_path(file_id),
+            FileType::Schema => self.local_schema_file_path(file_id),
+            FileType::Columnar => self.local_columnar_file_path(file_id),
+        }
     }
 }
 
@@ -250,8 +300,8 @@ impl LocalFsCore {
 
 #[async_trait]
 impl Dfs for LocalFs {
-    async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
-        let local_file_name = self.local_sst_file_path(file_id);
+    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+        let local_file_name = self.local_file_path(file_id, opts.file_type);
         let fd = std::fs::File::open(local_file_name)?;
         let mut reader = BufReader::new(fd);
         let mut buf = Vec::new();
@@ -262,8 +312,8 @@ impl Dfs for LocalFs {
         Ok(Bytes::from(buf))
     }
 
-    async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
-        let local_file_name = self.local_sst_file_path(file_id);
+    async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
+        let local_file_name = self.local_file_path(file_id, opts.file_type);
         let tmp_file_name = self.tmp_file_path(file_id);
         let mut file = std::fs::File::create(&tmp_file_name)?;
         let mut start_off = 0;
@@ -282,8 +332,8 @@ impl Dfs for LocalFs {
         Ok(())
     }
 
-    async fn remove(&self, file_id: u64, _file_len: Option<u64>, _opts: Options) {
-        let local_file_path = self.local_sst_file_path(file_id);
+    async fn remove(&self, file_id: u64, _file_len: Option<u64>, opts: Options) {
+        let local_file_path = self.local_file_path(file_id, opts.file_type);
         if let Err(err) = std::fs::remove_file(local_file_path) {
             error!("failed to remove local file {:?}", err);
         }
@@ -301,15 +351,35 @@ impl Dfs for LocalFs {
 
 #[derive(Clone, Copy)]
 pub struct Options {
+    pub file_type: FileType,
     pub shard_id: u64,
     pub shard_ver: u64,
 }
 
-impl Options {
-    pub fn new(shard_id: u64, shard_ver: u64) -> Self {
+impl Default for Options {
+    fn default() -> Self {
         Self {
+            file_type: FileType::Sst,
+            shard_id: 0,
+            shard_ver: 0,
+        }
+    }
+}
+
+impl Options {
+    pub fn with_shard(&self, shard_id: u64, shard_ver: u64) -> Self {
+        Self {
+            file_type: self.file_type,
             shard_id,
             shard_ver,
+        }
+    }
+
+    pub fn with_type(&self, file_type: FileType) -> Self {
+        Self {
+            file_type,
+            shard_id: self.shard_id,
+            shard_ver: self.shard_ver,
         }
     }
 }
@@ -322,10 +392,14 @@ pub enum Error {
     Io(String),
     #[error("File {0} not exists")]
     NotExists(u64),
+    #[error("Txn Chunk {0} not exists")]
+    TxnChunkNotExists(u64),
     #[error("S3 error {0}")]
     S3(String),
     #[error("Other error {0}")]
     Other(String),
+    #[error("The specified key {0} does not exist.")]
+    NoSuchKey(String),
 }
 
 impl From<io::Error> for Error {
@@ -350,7 +424,7 @@ mod tests {
 
     #[test]
     fn test_local_fs() {
-        crate::tests::init_logger();
+        ::test_util::init_log_for_test();
 
         let local_dir = tempfile::tempdir().unwrap();
         let file_data = "abcdefgh".to_string().into_bytes();
@@ -364,7 +438,7 @@ mod tests {
                 .create(
                     file_id,
                     bytes::Bytes::from(file_data_clone),
-                    Options::new(1, 1),
+                    Options::default(),
                 )
                 .await
             {
@@ -383,7 +457,7 @@ mod tests {
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let f = async move {
-            let opts = Options::new(1, 1);
+            let opts = Options::default();
             match fs.read_file(file_id, opts).await {
                 Ok(data) => {
                     assert_eq!(&data, &file_data);
@@ -405,7 +479,7 @@ mod tests {
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let f = async move {
-            fs.remove(file_id, None, Options::new(1, 1)).await;
+            fs.remove(file_id, None, Options::default()).await;
             tx.send(true).unwrap();
         };
         localfs.runtime.spawn(f);

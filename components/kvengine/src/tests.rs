@@ -14,18 +14,23 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKey, MasterKey};
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
+use kvenginepb::{TxnFileRef, TxnFileRefs};
+use protobuf::Message;
+use rand::prelude::*;
+use security::SecurityManager;
 use tempfile::TempDir;
 use tikv_util::{mpsc, time::Instant};
 
 use crate::{
-    dfs::InMemFs,
+    dfs::{FileType, InMemFs},
+    limiter::{RegionLimiter, StoreLimiter},
     table::{
         memtable::CfTable,
-        sstable::{InMemFile, SsTable},
-        InnerKey, BIT_DELETE,
+        sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
+        ChecksumType, InnerKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, BIT_DELETE, OP_PUT,
     },
     *,
 };
@@ -43,21 +48,47 @@ macro_rules! unwrap_or_return {
 }
 
 const DEF_BLOCK_SIZE: usize = 4 << 10;
+const DEF_MIN_BLOB_SIZE: u32 = 64;
 
-fn new_test_engine() -> (Engine, mpsc::Sender<ApplyTask>) {
+// The shard get from TestEngine has been ingest once, so the update counter
+// starts from NEW_DATA_UPDATE_COUNTER + 1.
+const TEST_ENGINE_NEW_DATA_UPDATE_COUNTER: u64 = NEW_DATA_UPDATE_COUNTER + 1;
+
+/// Wrap `Engine` to make sure that it will be closed after the test, and not
+/// interfere with other tests.
+struct TestEngine {
+    engine: Engine,
+}
+
+impl std::ops::Deref for TestEngine {
+    type Target = Engine;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl Drop for TestEngine {
+    fn drop(&mut self) {
+        self.engine.close();
+    }
+}
+
+fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE)
 }
 
 fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
-) -> (Engine, mpsc::Sender<ApplyTask>) {
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(enable_inner_key_off, block_size);
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
     let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+    let store_limiter = Arc::new(StoreLimiter::dummy());
     let mut meta_iter = tester.clone();
     let engine = Engine::open(
         tester.fs.clone(),
@@ -68,8 +99,10 @@ fn new_test_engine_opt(
         tester.core.clone(),
         meta_change_listener,
         rate_limiter,
+        store_limiter,
         None,
         MasterKey::new(&[1u8; 32]),
+        Arc::new(SecurityManager::default()),
     )
     .unwrap();
     {
@@ -85,12 +118,12 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    (engine, applier_tx)
+    (TestEngine { engine }, applier_tx)
 }
 
 #[test]
 fn test_engine() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     // FIXME(youjiali1995): split has bugs.
     //
@@ -126,7 +159,7 @@ fn test_engine() {
 
 #[test]
 fn test_destroy_range() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     let mem_table_count = engine.get_shard_stat(1).mem_table_count;
     load_data(
@@ -268,7 +301,7 @@ fn test_destroy_range() {
 
 #[test]
 fn test_truncate_ts_request() {
-    init_logger();
+    ::test_util::init_log_for_test();
     // TODO: disable compaction, otherwise this case would be unstable.
     let (engine, applier_tx) = new_test_engine();
     let version = 1000;
@@ -327,7 +360,7 @@ fn test_truncate_ts_request() {
 
 #[test]
 fn test_truncate_ts() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
 
     // `tolerate_none`: set `true` when there is no data to be truncated.
@@ -528,7 +561,10 @@ fn test_truncate_ts() {
 
     {
         // Truncate all.
-        set_truncate_ts(999, false);
+        // Note: Truncate all would be very fast as it just remove SSTs from meta, so
+        // tolerate none here. If set truncate ts does not succeed, the `check_get`
+        // must fail.
+        set_truncate_ts(999, true);
         wait_for_truncate_ts();
         check_get(
             0,
@@ -552,7 +588,7 @@ fn test_truncate_ts() {
 // tombstone will be lost, cause deleted entries reappear.
 #[test]
 fn test_lost_tombstone_issue() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
@@ -578,6 +614,10 @@ fn test_lost_tombstone_issue() {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
+        None,
     );
     shard.set_data(data);
     let pri = CompactionPriority::L1Plus {
@@ -599,7 +639,7 @@ fn test_lost_tombstone_issue() {
 // the key, excluding the tombstoned key.
 #[test]
 fn test_read_iterator_all_versions() {
-    init_logger();
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let cf = 0;
@@ -632,6 +672,10 @@ fn test_read_iterator_all_versions() {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
+        None,
     );
     shard.set_data(data);
 
@@ -669,7 +713,7 @@ fn test_read_iterator_all_versions() {
 
 #[test]
 fn test_level_overlapping_tables() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_level_overlapping_tables_impl(false);
     test_level_overlapping_tables_impl(true);
 }
@@ -703,6 +747,10 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
         Arc::new(HashMap::default()),
         [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
         HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
+        None,
     );
 
     let cf0 = data.get_cf(0);
@@ -752,18 +800,18 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_get_suggest_split_key() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_get_suggest_split_key_impl(false);
     test_get_suggest_split_key_impl(true);
 }
 
 fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 10);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(100, 0).into_bytes(),
-        &i_to_key(200, 0).into_bytes(),
+        &i_to_key(30, 0).into_bytes(),
+        &i_to_key(600, 0).into_bytes(),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -776,81 +824,63 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
     );
 
     let cases: Vec<(
+        Vec<(usize, usize)>,
         Vec<(i32, i32)>, // table ranges
         Option<i32>,     // expected suggest split key,
     )> = vec![
-        (vec![(0, 20), (20, 50), (50, 100)], None),
-        (vec![(0, 20), (20, 50), (100, 150), (150, 180)], Some(150)),
+        (vec![], vec![(20, 50)], None),
+        (vec![], vec![(20, 50), (100, 150), (150, 180)], Some(150)),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
                 (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
             ],
             Some(180),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range, key in block
-                (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
             ],
-            Some(125),
+            Some(100),
         ),
         (
-            vec![
-                (20, 50),
-                (100, 200), // in range, key in block
-                (300, 400),
-                (400, 500),
-                (500, 600),
-                (700, 800),
-            ],
-            Some(150),
+            vec![(50, 400), (60, 460), (70, 670)], // L0 only
+            vec![],
+            Some(320),
         ),
         (
-            vec![
-                (20, 50),
-                (100, 500), // would be 366 if shard range is not considered
-                (500, 600),
-                (700, 800),
-            ],
-            Some(150),
+            vec![(70, 370)], // L0 + L1+
+            vec![(50, 80), (80, 100), (100, 120)],
+            Some(100),
         ),
         (
-            vec![
-                (20, 50),
-                (150, 151), // only one block
-                (500, 600),
-                (700, 800),
-            ],
-            None,
-        ),
-        (
-            vec![(20, 50), (197, 200), (500, 600), (700, 800)],
-            Some(199),
-        ),
-        (
-            vec![
-                (20, 50),
-                (198, 201), // will be 200 if shard range is not considered
-                (500, 600),
-                (700, 800),
-            ],
-            Some(199),
+            vec![(80, 380), (190, 570)], // more L0 + L1+
+            vec![(50, 80), (80, 100), (100, 120)],
+            Some(333),
         ),
     ];
-
-    for (idx, (table_ranges, expect_split_key)) in cases.into_iter().enumerate() {
-        let mut cf_builder = ShardCfBuilder::new(0);
+    let mut id_alloc = 1000;
+    for (idx, (l0_ranges, table_ranges, expect_split_key)) in cases.into_iter().enumerate() {
+        let mut l0_tables = vec![];
+        for (start, end) in l0_ranges {
+            let id = id_alloc;
+            id_alloc += 1;
+            let (begins, ends) = if idx % 2 == 0 {
+                ([start, 0, 0], [end, 0, 0])
+            } else {
+                ([0, start, 0], [0, end, 0])
+            };
+            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
+            l0_tables.push(l0_tbl);
+        }
+        let mut cf_builder = ShardCfBuilder::new(idx % 2);
         let mut saved_vals: Vec<Rc<String>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
@@ -871,12 +901,16 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         let data = ShardData::new(
             range.clone(),
             vec![CfTable::new()],
-            vec![],
+            l0_tables,
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            vec![],
+            RegionLimiter::dummy(),
+            TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
+            None,
         );
-        shard.set_data(data);
+        shard.set_data_opt(data, false);
 
         let key = shard.get_suggest_split_key();
         assert_eq!(
@@ -890,18 +924,18 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
 
 #[test]
 fn test_get_evenly_split_keys() {
-    init_logger();
+    ::test_util::init_log_for_test();
     test_get_evenly_split_keys_impl(false);
     test_get_evenly_split_keys_impl(true);
 }
 
 fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 10);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(100, 0).into_bytes(),
-        &i_to_key(200, 0).into_bytes(),
+        &i_to_key(30, 0).into_bytes(),
+        &i_to_key(600, 0).into_bytes(),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -914,18 +948,21 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
     );
 
     let cases: Vec<(
-        Vec<(i32, i32)>,  // table ranges
-        usize,            // split count
-        Option<Vec<i32>>, // expected evenly split keys,
+        Vec<(usize, usize)>, // l0 ranges
+        Vec<(i32, i32)>,     // table ranges
+        usize,               // split count
+        Option<Vec<i32>>,    // expected evenly split keys,
     )> = vec![
-        (vec![(0, 20), (20, 50), (50, 100)], 1, None),
-        (vec![(0, 20), (20, 50), (50, 100)], 2, None),
+        (vec![], vec![(20, 50), (50, 100)], 1, None),
+        (vec![], vec![(20, 50), (50, 100)], 2, None),
         (
+            vec![],
             vec![(0, 20), (20, 50), (100, 150), (150, 180)],
             2,
             Some(vec![150]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -937,28 +974,29 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             None,
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
-                (300, 400),
             ],
             2,
             Some(vec![180]),
         ),
         (
+            vec![],
             vec![
-                (20, 50),
-                (100, 150), // in range
+                (100, 120), // in range
+                (120, 150), // in range
                 (150, 180), // in range
                 (180, 300), // in range
-                (300, 400),
             ],
             3,
             Some(vec![150, 180]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -967,9 +1005,10 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            Some(vec![125, 150, 180]),
+            Some(vec![150, 180, 300]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -978,9 +1017,10 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            Some(vec![125, 150, 165, 180]),
+            Some(vec![150, 180, 300]),
         ),
         (
+            vec![],
             vec![
                 (20, 50),
                 (100, 150), // in range
@@ -989,12 +1029,45 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            Some(vec![125, 150, 165, 180, 190]),
+            Some(vec![150, 180, 300]),
+        ),
+        (
+            vec![(100, 400), (200, 500), (300, 600), (400, 700)], // L0 only
+            vec![],
+            4,
+            Some(vec![456, 556]),
+        ),
+        (
+            vec![(100, 400), (150, 550), (300, 700), (200, 800)], // L0 only
+            vec![],
+            4,
+            Some(vec![400, 456, 556]),
+        ),
+        (
+            vec![(100, 800), (200, 900)], // L0 + L1+
+            vec![(30, 80), (80, 100), (100, 130)],
+            4,
+            Some(vec![100, 356, 456]),
         ),
     ];
-
-    for (idx, (table_ranges, split_count, expect_split_keys)) in cases.into_iter().enumerate() {
-        let mut cf_builder = ShardCfBuilder::new(0);
+    let mut id_alloc = 1000;
+    for (idx, (l0_ranges, table_ranges, split_count, expect_split_keys)) in
+        cases.into_iter().enumerate()
+    {
+        let mut l0_tables = vec![];
+        for (start, end) in l0_ranges {
+            let id = id_alloc;
+            id_alloc += 1;
+            let (begins, ends) = if idx % 2 == 0 {
+                ([start, 0, 0], [end, 0, 0])
+            } else {
+                ([0, start, 0], [0, end, 0])
+            };
+            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
+            l0_tables.push(l0_tbl);
+        }
+        let mut cf_builder = ShardCfBuilder::new(idx % 2);
         let mut saved_vals: Vec<Rc<String>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
@@ -1015,12 +1088,16 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
         let data = ShardData::new(
             range.clone(),
             vec![CfTable::new()],
-            vec![],
+            l0_tables,
             Arc::new(HashMap::default()),
             [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
             HashMap::new(),
+            vec![],
+            RegionLimiter::dummy(),
+            TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
+            None,
         );
-        shard.set_data(data);
+        shard.set_data_opt(data, false);
 
         let split_keys = shard.get_evenly_split_keys(split_count);
         assert_eq!(
@@ -1036,96 +1113,396 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
 }
 
 #[test]
-fn test_overlap_ingest_files() {
-    init_logger();
+fn test_refresh_stats() {
+    ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
-    let cf = WRITE_CF;
 
-    let mut cf_builder = ShardCfBuilder::new(cf);
     let mut saved_vals: Vec<Rc<String>> = Vec::new();
 
-    let tables = vec![
-        (10, 10, 20), // file_id, begin, end (exclusive)
-        (20, 20, 30),
-        (40, 40, 50),
-    ];
-    tables.into_iter().for_each(|(id, begin, end)| {
-        cf_builder.add_table(
-            new_table(&engine, id, begin, end, 100, false, &mut saved_vals),
-            3, // ingest to level 3 only.
-        )
-    });
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    write_cf_builder.add_table(
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
+        2,
+    );
+    write_cf_builder.add_table(
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
+        1,
+    );
+
+    let mut lock_cf_builder = ShardCfBuilder::new(LOCK_CF);
+    lock_cf_builder.add_table(
+        new_table(&engine, 21, 50, 150, 1001, false, &mut saved_vals),
+        2,
+    );
+    lock_cf_builder.add_table(
+        new_table(&engine, 22, 70, 90, 1002, true, &mut saved_vals),
+        1,
+    );
+
+    let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
+    extra_cf_builder.add_table(
+        new_table(&engine, 31, 50, 150, 150, false, &mut saved_vals),
+        1,
+    );
+
     let data = ShardData::new(
         shard.range.clone(),
         vec![CfTable::new()],
         vec![],
         Arc::new(HashMap::default()),
-        [cf_builder.build(), ShardCf::new(1), ShardCf::new(2)],
+        [
+            write_cf_builder.build(),
+            lock_cf_builder.build(),
+            extra_cf_builder.build(),
+        ],
         HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
+        None,
     );
     shard.set_data(data);
+    shard.refresh_states();
 
-    let cases = vec![
-        // overlapped cases.
-        (vec![(1, 9, 9)], false), // Vec<(file_id, smallest, biggest)>, is_overlap
-        (vec![(1, 9, 10)], true),
-        (vec![(1, 9, 20)], true),
-        (vec![(1, 9, 30)], true),
-        (vec![(1, 9, 40)], true),
-        (vec![(1, 9, 50)], true),
-        (vec![(1, 9, 99)], true),
-        (vec![(1, 10, 10)], true),
-        (vec![(1, 10, 20)], true),
-        (vec![(1, 10, 30)], true),
-        (vec![(1, 10, 40)], true),
-        (vec![(1, 10, 50)], true),
-        (vec![(1, 20, 20)], true),
-        (vec![(1, 20, 30)], true),
-        (vec![(1, 20, 40)], true),
-        (vec![(1, 20, 50)], true),
-        (vec![(1, 30, 30)], false),
-        (vec![(1, 30, 40)], true),
-        (vec![(1, 30, 50)], true),
-        (vec![(1, 40, 40)], true),
-        (vec![(1, 40, 50)], true),
-        (vec![(1, 50, 50)], false),
-        // no overlapped cases.
-        (
-            vec![
-                (1, 1, 9),
-                (10, 10, 19),
-                (20, 20, 29),
-                (30, 30, 39),
-                (40, 40, 49),
-                (50, 50, 99),
-            ],
-            false,
-        ),
-    ];
+    // size per entry: key 9, value 18
+    assert_eq!(shard.get_estimated_entries(), 340); // 100 + 20 + 100 + 20 + 100
+    assert_eq!(load_u64(&shard.sst_max_ts), 150); // max(WRITE_CF, EXTRA_CF). TODO: test with mem tables.
+    assert_eq!(shard.get_max_ts(), 150); // max(WRITE_CF, EXTRA_CF)
+    assert_eq!(shard.get_estimated_kv_size(), 2880); // 100*27 + 20*9
+    assert_eq!(load_u64(&shard.tombs), 20); // WRITE_CF only
+    assert_eq!(load_u64(&shard.entries_write_cf), 120); // WRITE_CF only
+}
 
-    let snap = SnapAccess::new(&shard);
-    for (idx, (tbls, is_overlap)) in cases.into_iter().enumerate() {
-        let mut ingest_files = pb::IngestFiles::default();
-        for tbl in &tbls {
-            let tbl_create = pb::TableCreate {
-                id: tbl.0,
-                level: 3,
-                cf: cf as i32,
-                smallest: i_to_key(tbl.1, 0).into_bytes(),
-                biggest: i_to_key(tbl.2, 0).into_bytes(),
-                ..Default::default()
-            };
-            ingest_files.mut_table_creates().push(tbl_create);
+#[test]
+fn test_l0table_ignore_lock() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let file = new_l0table_file(
+        &engine,
+        1,
+        [0, 0, 0],
+        [0, 100, 0],
+        100,
+        [false, false, false],
+    );
+
+    let l0table = L0Table::new(file.clone(), None, false, None).unwrap();
+    assert!(l0table.is_some());
+
+    // l0table would be none when `ignore_lock` is true and only LOCK_CF has data.
+    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1026.
+    let l0table_ignore_lock = L0Table::new(file, None, true, None).unwrap();
+    assert!(l0table_ignore_lock.is_none());
+}
+
+#[test]
+fn test_txn_file() {
+    ::test_util::init_log_for_test();
+    test_txn_file_impl(None);
+    test_txn_file_impl(Some(&generate_encryption_key()));
+}
+
+fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
+    let (engine, tx) = new_test_engine();
+    let chunk_id = 200;
+    build_txn_chunk(&engine, 200, 300, chunk_id, enc_key);
+    let mut wb = WriteBatch::new(1, 0);
+    let txn_file_refs = make_txn_file_refs(1000, vec![chunk_id], make_lock_prefix(200), vec![]);
+    wb.set_property(TXN_FILE_REF, &txn_file_refs);
+    engine
+        .txn_chunk_mgr
+        .prepare(chunk_id, enc_key.cloned())
+        .unwrap();
+    write_data(wb, &tx);
+    verify_lock(&engine, 200, 300);
+
+    // rollback the txn file.
+    let txn_file_refs = make_txn_file_refs(1000, vec![chunk_id], vec![], make_user_meta(1000, 0));
+    let mut wb = WriteBatch::new(1, 0);
+    wb.set_property(TXN_FILE_REF, &txn_file_refs);
+    write_data(wb, &tx);
+    let shard = engine.get_shard(1).unwrap();
+    assert!(shard.get_property(TXN_FILE_REF).unwrap().is_empty());
+    assert!(shard.get_txn_chunks().is_empty());
+
+    // concurrent txn files.
+    let txn1_chunk_id = 201;
+    build_txn_chunk(&engine, 200, 300, txn1_chunk_id, enc_key);
+    let txn1_start_ts = 1003;
+    let txn1_lock = make_txn_file_refs(
+        txn1_start_ts,
+        vec![txn1_chunk_id],
+        make_lock_prefix(txn1_start_ts),
+        vec![],
+    );
+    let mut wb = WriteBatch::new(1, 0);
+    wb.set_property(TXN_FILE_REF, &txn1_lock);
+    engine
+        .txn_chunk_mgr
+        .prepare_txn_chunks(&[txn1_chunk_id], enc_key.cloned())
+        .unwrap();
+    write_data(wb, &tx);
+    let txn2_chunk_id = 202;
+    build_txn_chunk(&engine, 300, 400, txn2_chunk_id, enc_key);
+    let txn2_start_ts = 1004;
+    let txn2_lock = make_txn_file_refs(
+        txn2_start_ts,
+        vec![txn2_chunk_id],
+        make_lock_prefix(txn2_start_ts),
+        vec![],
+    );
+    let mut wb = WriteBatch::new(1, 0);
+    wb.set_property(TXN_FILE_REF, &txn2_lock);
+    engine
+        .txn_chunk_mgr
+        .prepare_txn_chunks(&[txn2_chunk_id], enc_key.cloned())
+        .unwrap();
+    write_data(wb, &tx);
+    verify_lock(&engine, 200, 400);
+
+    let txn1_commit = make_txn_file_refs(
+        txn1_start_ts,
+        vec![txn1_chunk_id],
+        vec![],
+        make_user_meta(txn1_start_ts, txn1_start_ts + 2),
+    );
+    let mut wb = WriteBatch::new(1, 0);
+    wb.set_property(TXN_FILE_REF, &txn1_commit);
+    write_data(wb, &tx);
+    verify_write(&engine, 200, 300);
+    verify_lock(&engine, 300, 400);
+
+    let conflict_chunk_id = 203;
+    let conflict_start_ts = 999;
+    build_txn_chunk(&engine, 250, 350, conflict_chunk_id, enc_key);
+    engine
+        .txn_chunk_mgr
+        .prepare(conflict_chunk_id, enc_key.cloned())
+        .unwrap();
+    let conflict_chunk = engine.txn_chunk_mgr.get(conflict_chunk_id).unwrap();
+    let lower_bound = InnerKey::from_inner_buf(b"");
+    let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+    let conflict_ctx = TxnCtx::new(
+        vec![].into(),
+        make_lock_prefix(conflict_start_ts).into(),
+        conflict_start_ts,
+        lower_bound,
+        upper_bound,
+    );
+    let conflict_txn_file = TxnFile::new(
+        TxnFileId::new(1, 1, conflict_start_ts),
+        vec![conflict_chunk],
+        conflict_ctx.clone(),
+    )
+    .unwrap();
+    let snap = engine.get_snap_access(1).unwrap();
+    let (key, um) = snap
+        .get_txn_file_conflict_write(&conflict_txn_file)
+        .unwrap();
+    assert_eq!(key, i_to_key(250, 0).into_bytes());
+    assert_eq!(um.start_ts, txn1_start_ts);
+    let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
+    assert_eq!(key, i_to_key(300, 0).into_bytes());
+    assert_eq!(lock.ts.into_inner(), txn2_start_ts);
+
+    let empty_txn_file = TxnFile::new(
+        TxnFileId::new(1, 1, conflict_start_ts),
+        vec![],
+        conflict_ctx,
+    )
+    .unwrap();
+    assert!(snap.get_txn_file_conflict_write(&empty_txn_file).is_none());
+    assert!(snap.get_txn_file_conflict_lock(&empty_txn_file).is_none());
+
+    let mut flushed = false;
+    for _ in 0..10 {
+        let shard = engine.get_shard(1).unwrap();
+        let prop_val = shard.get_property(TXN_FILE_REF).unwrap();
+        let mut txn_file_refs = TxnFileRefs::default();
+        txn_file_refs.merge_from_bytes(&prop_val).unwrap();
+        if txn_file_refs.get_txn_file_refs().len() == 1 {
+            assert_eq!(txn_file_refs.get_txn_file_refs()[0].start_ts, txn2_start_ts);
+            flushed = true;
+            break;
         }
-        assert_eq!(
-            snap.overlap_ingest_files(&ingest_files),
-            is_overlap,
-            "case {}: {:?}",
-            idx,
-            tbls
-        );
+        thread::sleep(Duration::from_secs(1));
     }
+    assert!(flushed);
+    verify_write(&engine, 200, 300);
+    verify_lock(&engine, 300, 400);
+
+    let txn2_commit = make_txn_file_refs(
+        txn2_start_ts,
+        vec![txn2_chunk_id],
+        vec![],
+        make_user_meta(txn2_start_ts, txn2_start_ts + 2),
+    );
+    let mut wb = WriteBatch::new(1, 0);
+    wb.set_property(TXN_FILE_REF, &txn2_commit);
+    write_data(wb, &tx);
+    verify_write(&engine, 200, 400);
+    flushed = false;
+    for _ in 0..10 {
+        let shard = engine.get_shard(1).unwrap();
+        let prop_val = shard.get_property(TXN_FILE_REF).unwrap();
+        if prop_val.is_empty() {
+            flushed = true;
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    assert!(flushed);
+    verify_write(&engine, 200, 400);
+}
+
+#[test]
+fn test_txn_file_multiple() {
+    ::test_util::init_log_for_test();
+    test_txn_file_multiple_impl(None);
+    test_txn_file_multiple_impl(Some(&generate_encryption_key()));
+}
+
+fn test_txn_file_multiple_impl(enc_key: Option<&EncryptionKey>) {
+    let (engine, tx) = new_test_engine();
+
+    let chunks_id: Vec<u64> = (100..500).step_by(10).collect();
+    let start_ts = 2000;
+    for &chunk_id in &chunks_id {
+        let start = chunk_id as usize;
+        build_txn_chunk(&engine, start, start + 10, chunk_id, enc_key);
+    }
+    let mut wb = WriteBatch::new(1, 0);
+    let txn_file_refs = make_txn_file_refs(
+        start_ts,
+        chunks_id.clone(),
+        make_lock_prefix(start_ts),
+        vec![],
+    );
+    wb.set_property(TXN_FILE_REF, &txn_file_refs);
+    engine
+        .txn_chunk_mgr
+        .prepare_txn_chunks(&chunks_id, enc_key.cloned())
+        .unwrap();
+    write_data(wb, &tx);
+    verify_lock(&engine, 100, 500);
+
+    let txn4_commit = make_txn_file_refs(
+        start_ts,
+        chunks_id,
+        vec![],
+        make_user_meta(start_ts, start_ts + 2),
+    );
+    let mut wb = WriteBatch::new(1, 0);
+    wb.set_property(TXN_FILE_REF, &txn4_commit);
+    write_data(wb, &tx);
+    verify_write(&engine, 100, 500);
+}
+
+fn build_txn_chunk(
+    engine: &TestEngine,
+    start: usize,
+    end: usize,
+    id: u64,
+    enc_key: Option<&EncryptionKey>,
+) {
+    let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned());
+    for i in start..end {
+        let key_str = i_to_key(i as i32, 0);
+        chunk_builder.add_entry(key_str.as_bytes(), OP_PUT, key_str.as_bytes());
+    }
+    let mut buf = vec![];
+    chunk_builder.finish(&mut buf);
+    let runtime = engine.fs.get_runtime();
+    let fs = engine.fs.clone();
+    let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+    runtime.block_on(fs.create(id, buf.into(), opts)).unwrap();
+}
+
+fn make_txn_file_refs(
+    start_ts: u64,
+    chunks_id: Vec<u64>,
+    lock_prefix: Vec<u8>,
+    user_meta: Vec<u8>,
+) -> Vec<u8> {
+    let mut txn_file_ref = TxnFileRef::new();
+    txn_file_ref.set_chunk_ids(chunks_id);
+    txn_file_ref.set_shard_ver(1);
+    txn_file_ref.set_start_ts(start_ts);
+    if !lock_prefix.is_empty() {
+        txn_file_ref.set_lock_val_prefix(lock_prefix);
+    }
+    if !user_meta.is_empty() {
+        txn_file_ref.set_user_meta(user_meta);
+    }
+    txn_file_ref.set_inner_lower_bound(vec![]);
+    txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+    let mut txn_file_refs = TxnFileRefs::new();
+    txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+    txn_file_refs.write_to_bytes().unwrap()
+}
+
+fn make_lock_prefix(start_ts: u64) -> Vec<u8> {
+    let min_commit_ts = start_ts + 1;
+    let mut lock = txn_types::Lock::new(
+        txn_types::LockType::Put,
+        b"key".to_vec(),
+        start_ts.into(),
+        3000,
+        None,
+        0.into(),
+        100,
+        min_commit_ts.into(),
+    );
+    lock.is_txn_file = true;
+    lock.to_bytes()
+}
+
+fn make_user_meta(start_ts: u64, commit_ts: u64) -> Vec<u8> {
+    UserMeta::new(start_ts, commit_ts).to_array().to_vec()
+}
+
+fn verify_lock(engine: &TestEngine, start: usize, end: usize) {
+    let snap = engine.get_snap_access(1).unwrap();
+    for i in start..end {
+        let key = i_to_key(i as i32, 0);
+        let item = snap.get(LOCK_CF, key.as_bytes(), 0);
+        assert!(item.is_valid());
+        let lock = txn_types::Lock::parse(item.get_value()).unwrap();
+        assert_eq!(lock.primary, b"key".to_vec());
+        assert!(lock.is_txn_file);
+        assert_eq!(lock.short_value.unwrap().as_slice(), key.as_bytes());
+    }
+    let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
+    it.rewind();
+    let mut i = start;
+    while it.valid() {
+        let lock = txn_types::Lock::parse(it.val()).unwrap();
+        let key = i_to_key(i as i32, 0);
+        assert_eq!(lock.short_value.unwrap().as_slice(), key.as_bytes());
+        it.next();
+        i += 1;
+    }
+    assert_eq!(i, end);
+}
+
+fn verify_write(engine: &TestEngine, start: usize, end: usize) {
+    let snap = engine.get_snap_access(1).unwrap();
+    for i in start..end {
+        let key = i_to_key(i as i32, 0);
+        let item = snap.get(WRITE_CF, key.as_bytes(), u64::MAX);
+        assert_eq!(item.get_value(), key.as_bytes());
+    }
+    let mut it = snap.new_iterator(WRITE_CF, false, false, None, false);
+    it.rewind();
+    let mut i = start;
+    while it.valid() {
+        let key = i_to_key(i as i32, 0);
+        assert_eq!(it.val(), key.as_bytes());
+        it.next();
+        i += 1;
+    }
+    assert_eq!(i, end);
 }
 
 #[derive(Clone)]
@@ -1282,7 +1659,9 @@ impl Applier {
                     self.engine.meta_committed(&cs, false);
                     unwrap_or_return!(
                         self.engine.apply_change_set(
-                            self.engine.prepare_change_set(cs, false, None).unwrap()
+                            self.engine
+                                .prepare_change_set(cs, false, None, None)
+                                .unwrap()
                         ),
                         "applier apply changeset"
                     );
@@ -1404,18 +1783,19 @@ fn new_test_options(
             Ok(n) => n,
             Err(e) => {
                 warn!("MIN_BLOB_SIZE=<number>, got {}", e);
-                1024
+                DEF_MIN_BLOB_SIZE
             }
         },
-        Err(_) => 1024,
+        Err(_) => DEF_MIN_BLOB_SIZE,
     };
     info!("MIN_BLOB_SIZE={}", min_blob_size);
     let mut opts = Options::default();
     opts.local_dir = path.as_ref().to_path_buf();
     opts.base_size = 64 << 10;
     opts.table_builder_options.block_size = block_size;
-    opts.table_builder_options.max_table_size = 16 << 10;
-    opts.max_mem_table_size = 16 << 10;
+    opts.table_builder_options.max_table_size = 8 << 10;
+    opts.table_builder_options.flush_split_l0 = true;
+    opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
     opts.max_del_range_delay = Duration::from_secs(1);
@@ -1446,8 +1826,14 @@ fn new_table(
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
     let fs = engine.fs.clone();
 
-    let mut builder =
-        table::sstable::builder::Builder::new(id, block_size, comp_tp, comp_lvl, None);
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        block_size,
+        comp_tp,
+        comp_lvl,
+        ChecksumType::Crc32c,
+        None,
+    );
     for i in begin..end {
         let key = i_to_key(i as i32, 0);
         let val = if del {
@@ -1464,11 +1850,41 @@ fn new_table(
     let mut data_buf = Vec::new();
     builder.finish(0, &mut data_buf);
     let data = Bytes::from(data_buf);
-    let opts = dfs::Options::new(1, 1);
+    let opts = dfs::Options::default();
     let runtime = fs.get_runtime();
     runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
     let file = InMemFile::new(id, data);
     SsTable::new(Arc::new(file), None, true, None).unwrap()
+}
+
+fn new_l0table_file(
+    engine: &Engine,
+    id: u64,
+    begin: [usize; NUM_CFS],
+    end: [usize; NUM_CFS],
+    version: u64,
+    del: [bool; NUM_CFS],
+) -> Arc<dyn File> {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let fs = engine.fs.clone();
+
+    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32c, None);
+    for cf in 0..NUM_CFS {
+        for i in begin[cf]..end[cf] {
+            let key = i_to_key(i as i32, 0);
+            let val = if del[cf] {
+                table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
+            } else {
+                table::Value::new_with_meta_version(0, version, 0, key.repeat(2).as_bytes())
+            };
+            builder.add(cf, InnerKey::from_inner_buf(key.as_bytes()), &val, None);
+        }
+    }
+    let (_, data) = builder.finish();
+    let opts = dfs::Options::default();
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
+    Arc::new(InMemFile::new(id, data))
 }
 
 fn load_data(
@@ -1589,15 +2005,7 @@ fn get_shard_for_key(key: &[u8], en: &Engine) -> Arc<Shard> {
     en.get_shard(1).unwrap()
 }
 
-pub(crate) fn init_logger() {
-    use slog::Drain;
-    let decorator = slog_term::PlainDecorator::new(std::io::stdout());
-    let drain = slog_term::CompactFormat::new(decorator).build();
-    let drain = std::sync::Mutex::new(drain).fuse();
-    let logger = slog::Logger::root(drain, o!());
-    slog_global::set_global(logger);
-}
-
+#[must_use]
 fn try_wait<F>(f: F, seconds: usize) -> bool
 where
     F: Fn() -> bool,
@@ -1611,4 +2019,10 @@ where
         thread::sleep(Duration::from_millis(100))
     }
     false
+}
+
+pub(crate) fn generate_encryption_key() -> EncryptionKey {
+    let master_key_plain_text = thread_rng().gen::<[u8; 32]>().to_vec();
+    let master_key = MasterKey::new(&master_key_plain_text);
+    master_key.generate_encryption_key()
 }
