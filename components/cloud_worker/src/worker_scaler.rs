@@ -652,14 +652,6 @@ impl WorkerScaler {
             return true;
         }
 
-        let uri = self
-            .security_mgr
-            .build_uri(format!(
-                "{}/api/import/status?task-id={}",
-                &self.config.manager_addr, import_id,
-            ))
-            .unwrap();
-
         let uri2 = self
             .security_mgr
             .build_uri2(format!(
@@ -668,39 +660,35 @@ impl WorkerScaler {
             ))
             .unwrap();
 
-        let uri_str = uri.to_string();
-        let resp_fut = self.http_client.get(uri);
+        let uri_str = uri2.to_string();
         let resp_fut2 = self.http_client2.get(uri2);
         let timeout_dur = Duration::from_secs(5);
-        let result = tokio::time::timeout(timeout_dur, resp_fut).await;
         let result2 = tokio::time::timeout(timeout_dur, resp_fut2).await;
-        if result.is_err() || result2.is_err() {
+        if result2.is_err() {
             warn!(
                 "{} requests import task state timeout, {}",
                 task_id, uri_str
             );
             return false;
         }
-        let resp = result.unwrap();
         let resp2 = result2.unwrap();
-        if resp.is_err() || resp2.is_err() {
+        if resp2.is_err() {
             warn!(
-                "{} requests import task state, {}, {}, {}",
+                "{} requests import task state, {}, {}",
                 task_id,
                 uri_str,
-                resp.err().unwrap(),
                 resp2.err().unwrap(),
             );
             return false;
         }
 
-        let resp = resp.unwrap();
-        let status_code = resp.status();
+        let resp2 = resp2.unwrap();
+        let status_code = resp2.status();
         info!("{} gets http request status code {}", task_id, status_code);
 
         match status_code {
             StatusCode::OK => {
-                let body = hyper::body::to_bytes(resp.into_body()).await;
+                let body = hyper::body::to_bytes(resp2.into_body()).await;
                 if body.is_err() {
                     warn!("{} get resp body err {}", task_id, body.err().unwrap());
                     return false;
