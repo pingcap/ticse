@@ -153,12 +153,7 @@ impl BlobTable {
                     Some(original_len as i32),
                     decompressed_buf,
                 )
-                .with_table_ctx(|| {
-                    (
-                        self.file.as_ref().map(|f| f.id()).unwrap_or_default(),
-                        "blob.lz4_decompress",
-                    )
-                })?;
+                .table_ctx(0, "blob.lz4_decompress")?;
                 Ok(true)
             }
             ZSTD_COMPRESSION => unsafe {
