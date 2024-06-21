@@ -114,7 +114,14 @@ pub(crate) struct WorkerScalerCore {
     cluster_id: u64,
     in_k8s: bool,
     http_client: security::HttpClient,
-    http_client2: security::HttpClient,
+    // Currently, the TLS certificate used by TiKV Worker and the TLS certificate
+    // used by manager are issued by different organizations. So TiKV Worker
+    // can't directly use HTTPs to request manger server.
+    // `no_verify_http_client` is used to access the manager server without
+    // validating the certificate.
+    //
+    // TODO: the best solution is to use a unified certificate.
+    no_verify_http_client: security::HttpClient,
     pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
     security_mgr: Arc<SecurityManager>,
 }
@@ -282,7 +289,9 @@ impl WorkerScaler {
                 cluster_id,
                 in_k8s,
                 http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
-                http_client2: security_mgr.http_client2(hyper::Client::builder()).unwrap(),
+                no_verify_http_client: security_mgr
+                    .no_verify_http_client(hyper::Client::builder())
+                    .unwrap(),
                 security_mgr,
             }),
         };
@@ -652,43 +661,43 @@ impl WorkerScaler {
             return true;
         }
 
-        let uri2 = self
+        let uri = self
             .security_mgr
-            .build_uri2(format!(
+            .build_uri(format!(
                 "{}/api/import/status?task-id={}",
                 &self.config.manager_addr, import_id,
             ))
             .unwrap();
 
-        let uri_str = uri2.to_string();
-        let resp_fut2 = self.http_client2.get(uri2);
+        let uri_str = uri.to_string();
+        let resp_fut = self.no_verify_http_client.get(uri);
         let timeout_dur = Duration::from_secs(5);
-        let result2 = tokio::time::timeout(timeout_dur, resp_fut2).await;
-        if result2.is_err() {
+        let result = tokio::time::timeout(timeout_dur, resp_fut).await;
+        if result.is_err() {
             warn!(
                 "{} requests import task state timeout, {}",
                 task_id, uri_str
             );
             return false;
         }
-        let resp2 = result2.unwrap();
-        if resp2.is_err() {
+        let resp = result.unwrap();
+        if resp.is_err() {
             warn!(
                 "{} requests import task state, {}, {}",
                 task_id,
                 uri_str,
-                resp2.err().unwrap(),
+                resp.err().unwrap(),
             );
             return false;
         }
 
-        let resp2 = resp2.unwrap();
-        let status_code = resp2.status();
+        let resp = resp.unwrap();
+        let status_code = resp.status();
         info!("{} gets http request status code {}", task_id, status_code);
 
         match status_code {
             StatusCode::OK => {
-                let body = hyper::body::to_bytes(resp2.into_body()).await;
+                let body = hyper::body::to_bytes(resp.into_body()).await;
                 if body.is_err() {
                     warn!("{} get resp body err {}", task_id, body.err().unwrap());
                     return false;
