@@ -733,28 +733,12 @@ impl EngineCore {
         }
     }
 
-    pub fn set_shard_active(
-        &self,
-        shard_id: u64,
-        active: bool,
-        compaction_paused_seq: Option<u64>,
-    ) {
+    pub fn set_shard_active(&self, shard_id: u64, active: bool) {
         if let Some(shard) = self.get_shard(shard_id) {
             info!("shard {} set active {}", shard.tag(), active);
-
-            let trigger_compact = if let Some(seq) = compaction_paused_seq {
-                self.send_compact_msg(CompactMsg::Pause {
-                    id_ver: shard.id_ver(),
-                    seq,
-                });
-                false
-            } else {
-                true
-            };
-
             shard.set_active(active);
             if active {
-                self.refresh_shard_states_opt(&shard, trigger_compact);
+                self.refresh_shard_states(&shard);
                 if let Err(err) = self.trigger_flush(&shard) {
                     warn!("{} trigger_flush error: {:?}", shard.tag(), err);
                 }
@@ -766,23 +750,22 @@ impl EngineCore {
         }
     }
 
-    #[inline]
     pub(crate) fn refresh_shard_states(&self, shard: &Shard) {
-        self.refresh_shard_states_opt(shard, true);
-    }
-
-    pub(crate) fn refresh_shard_states_opt(&self, shard: &Shard, trigger_compact: bool) {
         shard.refresh_states();
 
         fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if trigger_compact && shard.ready_to_compact() && shard.get_compaction_priority().is_some()
-        {
+        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
         }
     }
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
+    }
+
+    #[inline]
+    pub fn pause_compaction(&self, id_ver: IdVer, seq: u64) {
+        self.send_compact_msg(CompactMsg::Pause { id_ver, seq });
     }
 
     pub fn get_cache_size(&self) -> u64 {
