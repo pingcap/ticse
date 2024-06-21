@@ -168,6 +168,23 @@ impl KvEngine for RocksEngine {
     }
 }
 
+impl Peekable for RocksEngine {
+    type DbVector = RocksDbVector;
+
+    fn get_value_opt(&self, opts: &ReadOptions, key: &[u8]) -> Result<Option<RocksDbVector>> {
+        self.rocks.get_value_opt(opts, key)
+    }
+
+    fn get_value_cf_opt(
+        &self,
+        opts: &ReadOptions,
+        cf: &str,
+        key: &[u8],
+    ) -> Result<Option<RocksDbVector>> {
+        self.rocks.get_value_cf_opt(opts, cf, key)
+    }
+}
+
 impl RocksEngine {
     pub fn do_write(&self, cf: &str, key: &[u8]) -> bool {
         crate::do_write(cf, key)

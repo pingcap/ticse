@@ -16,12 +16,11 @@ use regex::Regex;
 use tikv_util::{box_err, HandyRwLock};
 
 use crate::{
-    dfs,
-    dfs::{Dfs, FileType},
+    dfs::{self, Dfs, FileType},
     error::IoContext,
-    table,
     table::{
-        sstable::{BlockCacheKey, LocalFile},
+        self,
+        sstable::{BlockCacheKey, InMemFile, LocalFile},
         txn_file::TxnChunk,
         TxnCtx, TxnFile, TxnFileId,
     },
@@ -52,10 +51,32 @@ impl TxnChunkManager {
             .unwrap();
         let manager = Self {
             core: Arc::new(TxnChunkManagerCore {
-                local_path,
+                local_path: Some(local_path),
                 dfs,
                 txn_chunks: DashMap::new(),
-                cache,
+                cache: Some(cache),
+                worker_pool,
+            }),
+        };
+        manager.init().unwrap();
+        manager
+    }
+
+    pub fn new_in_mem(dfs: Arc<dyn Dfs>, worker_pool_size: usize) -> Self {
+        info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
+        let worker_pool = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("txn-chunk-worker")
+            .worker_threads(1) // currently not used.
+            .max_blocking_threads(worker_pool_size)
+            .enable_all()
+            .build()
+            .unwrap();
+        let manager = Self {
+            core: Arc::new(TxnChunkManagerCore {
+                local_path: None,
+                dfs,
+                txn_chunks: DashMap::new(),
+                cache: None,
                 worker_pool,
             }),
         };
@@ -73,10 +94,10 @@ impl Deref for TxnChunkManager {
 }
 
 pub struct TxnChunkManagerCore {
-    local_path: PathBuf,
+    local_path: Option<PathBuf>,
     dfs: Arc<dyn Dfs>,
     txn_chunks: DashMap<u64, Arc<TxnChunkEntry>>,
-    cache: SegmentedCache<BlockCacheKey, Bytes>,
+    cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     worker_pool: tokio::runtime::Runtime,
 }
 
@@ -94,11 +115,15 @@ impl Default for TxnChunkEntry {
 
 impl TxnChunkManagerCore {
     fn init(&self) -> Result<()> {
-        if !self.local_path.exists() {
-            fs::create_dir_all(&self.local_path).ctx("txn_chunk_mgr.init.create_dir")?;
+        if self.local_path.is_none() {
+            return Ok(());
         }
-        if self.local_path.is_dir() {
-            let read_dir = fs::read_dir(&self.local_path).ctx("txn_chunk_mgr.init.read_dir")?;
+        let local_path = self.local_path.as_ref().unwrap();
+        if !local_path.exists() {
+            fs::create_dir_all(&local_path).ctx("txn_chunk_mgr.init.create_dir")?;
+        }
+        if local_path.is_dir() {
+            let read_dir = fs::read_dir(&local_path).ctx("txn_chunk_mgr.init.read_dir")?;
             for entry in read_dir.flatten() {
                 let file_name = entry.file_name();
                 if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
@@ -130,20 +155,32 @@ impl TxnChunkManagerCore {
         if guard.is_some() {
             return Ok(());
         }
-        let local_file_path = self.local_file_path(txn_chunk_id);
-        if !local_file_path.exists() {
-            let file_name = txn_chunk_id.to_string();
-            let runtime = self.dfs.get_runtime();
-            let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-            let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
-            let txn_file_tmp_path = self.local_path.join(format!("{}.tmp", file_name));
-            fs::write(&txn_file_tmp_path, file_data.chunk())
-                .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
+        let file_name = txn_chunk_id.to_string();
+        let runtime = self.dfs.get_runtime();
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+        let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
+        let txn_chunk = if self.local_path.is_none() {
+            TxnChunk::new(
+                Arc::new(InMemFile::new(txn_chunk_id, file_data)),
+                None,
+                encryption_key,
+            )?
+        } else {
             let local_file_path = self.local_file_path(txn_chunk_id);
-            fs::rename(&txn_file_tmp_path, local_file_path)
-                .table_ctx(txn_chunk_id, "txn_chunk.prepare.rename")?;
-        }
-        let txn_chunk = self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
+            if !local_file_path.exists() {
+                let txn_file_tmp_path = self
+                    .local_path
+                    .as_ref()
+                    .unwrap()
+                    .join(format!("{}.tmp", file_name));
+                fs::write(&txn_file_tmp_path, file_data.chunk())
+                    .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
+                let local_file_path = self.local_file_path(txn_chunk_id);
+                fs::rename(&txn_file_tmp_path, local_file_path)
+                    .table_ctx(txn_chunk_id, "txn_chunk.prepare.rename")?;
+            }
+            self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
+        };
         *guard = Some(txn_chunk);
         Ok(())
     }
@@ -164,12 +201,14 @@ impl TxnChunkManagerCore {
                     continue;
                 }
 
-                let local_file_path = self.local_file_path(chunk_id);
-                if local_file_path.exists() {
-                    let txn_chunk =
-                        self.load_txn_chunk(chunk_id, local_file_path, encryption_key.clone())?;
-                    *guard = Some(txn_chunk);
-                    continue;
+                if self.local_path.is_some() {
+                    let local_file_path = self.local_file_path(chunk_id);
+                    if local_file_path.exists() {
+                        let txn_chunk =
+                            self.load_txn_chunk(chunk_id, local_file_path, encryption_key.clone())?;
+                        *guard = Some(txn_chunk);
+                        continue;
+                    }
                 }
             }
 
@@ -210,17 +249,30 @@ impl TxnChunkManagerCore {
         if guard.is_some() {
             return Ok(());
         }
-        let local_file_path = self.local_file_path(chunk_id);
-        if !local_file_path.exists() {
-            let file_name = chunk_id.to_string();
-            let txn_file_tmp_path = self.local_path.join(format!("{}.tmp", file_name));
-            fs::write(&txn_file_tmp_path, file_data.chunk())
-                .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
+
+        let txn_chunk = if self.local_path.is_none() {
+            TxnChunk::new(
+                Arc::new(InMemFile::new(chunk_id, file_data)),
+                None,
+                encryption_key,
+            )?
+        } else {
             let local_file_path = self.local_file_path(chunk_id);
-            fs::rename(&txn_file_tmp_path, local_file_path)
-                .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.rename")?;
-        }
-        let txn_chunk = self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?;
+            if !local_file_path.exists() {
+                let file_name = chunk_id.to_string();
+                let txn_file_tmp_path = self
+                    .local_path
+                    .as_ref()
+                    .unwrap()
+                    .join(format!("{}.tmp", file_name));
+                fs::write(&txn_file_tmp_path, file_data.chunk())
+                    .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
+                let local_file_path = self.local_file_path(chunk_id);
+                fs::rename(&txn_file_tmp_path, local_file_path)
+                    .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.rename")?;
+            }
+            self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
+        };
         *guard = Some(txn_chunk);
         Ok(())
     }
@@ -232,7 +284,7 @@ impl TxnChunkManagerCore {
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
         let file = LocalFile::open(txn_chunk_id, path.as_path(), false)?;
-        let txn_chunk = TxnChunk::new(Arc::new(file), Some(self.cache.clone()), encryption_key)?;
+        let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?;
         Ok(txn_chunk)
     }
 
@@ -267,7 +319,10 @@ impl TxnChunkManagerCore {
     }
 
     fn local_file_path(&self, txn_chunk_id: u64) -> PathBuf {
-        self.local_path.join(format!("{:016x}.txn", txn_chunk_id))
+        self.local_path
+            .as_ref()
+            .unwrap()
+            .join(format!("{:016x}.txn", txn_chunk_id))
     }
 
     // `encryption_key` is required only when `is_prepared` is false.

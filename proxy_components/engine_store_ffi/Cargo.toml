@@ -35,8 +35,10 @@ batch-system = { workspace = true, default-features = false }
 bitflags = "1.0.1"
 byteorder = "1.2"
 bytes = "1.0"
+cloud_encryption = { workspace = true }
 collections = { workspace = true }
 crossbeam = "0.8"
+dashmap = "4.0"
 derivative = "2"
 encryption = { workspace = true, default-features = false }
 
@@ -57,7 +59,7 @@ grpcio-health = { version = "0.10", default-features = false, features = ["proto
 into_other = { workspace = true, default-features = false }
 itertools = "0.10"
 keys = { workspace = true, default-features = false }
-kvengine = { path = "../../components/kvengine" }
+kvengine = { workspace = true }
 kvenginepb = { path = "../../components/kvenginepb" }
 kvproto = { workspace = true }
 lazy_static = "1.3"

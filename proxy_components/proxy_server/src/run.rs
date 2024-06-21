@@ -54,6 +54,7 @@ use file_system::{
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use kvproto::{
     debugpb::create_debug, diagnosticspb::create_diagnostics, import_sstpb::create_import_sst,
 };
@@ -1371,6 +1372,25 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             pd_endpoints: self.config.pd.endpoints.clone(),
             snap_handle_pool_size: self.proxy_config.raft_store.snap_handle_pool_size,
         };
+        let dfs_conf = &self.config.dfs;
+        let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
+            || dfs_conf.s3_endpoint == "local"
+        {
+            let local_path = PathBuf::from(&config.storage.data_dir).join(Path::new("local"));
+            Arc::new(kvengine::dfs::LocalFs::new(&local_path))
+        } else if dfs_conf.s3_endpoint == "memory" {
+            Arc::new(kvengine::dfs::InMemFs::new())
+        } else {
+            Arc::new(kvengine::dfs::S3Fs::new(
+                dfs_conf.prefix.clone(),
+                dfs_conf.s3_endpoint.clone(),
+                dfs_conf.s3_key_id.clone(),
+                dfs_conf.s3_secret_key.clone(),
+                dfs_conf.s3_region.clone(),
+                dfs_conf.s3_bucket.clone(),
+            ))
+        };
+        let txn_chunk_mgr = TxnChunkManager::new_in_mem(dfs, 10);
         let tiflash_ob = engine_store_ffi::observer::TiFlashObserver::new(
             node.id(),
             self.engines.as_ref().unwrap().engines.kv.clone(),
@@ -1380,6 +1400,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             snap_mgr.clone(),
             packed_envs,
             DebugStruct::default(),
+            txn_chunk_mgr,
         );
         tiflash_ob.register_to(self.coprocessor_host.as_mut().unwrap());
 

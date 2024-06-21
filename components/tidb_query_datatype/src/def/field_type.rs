@@ -47,6 +47,7 @@ pub enum FieldTypeTp {
     VarString = 0xfd,
     String = 0xfe,
     Geometry = 0xff,
+    TiDbVectorFloat32 = 0xe1,
 }
 
 impl FieldTypeTp {

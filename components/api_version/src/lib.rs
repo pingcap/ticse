@@ -1,21 +1,19 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(min_specialization)]
-#![feature(associated_type_defaults)]
 
 mod api_v1;
 mod api_v1ttl;
 pub mod api_v2;
-pub mod keyspace;
 
 use engine_traits::Result;
 use kvproto::kvrpcpb::ApiVersion;
 pub use match_template::match_template;
 use txn_types::{Key, TimeStamp};
 
-use crate::keyspace::Keyspace;
+use crate::api_v2::KeyspaceId;
 
-pub trait KvFormat: Keyspace + Clone + Copy + 'static + Send + Sync {
+pub trait KvFormat: Clone + Copy + 'static + Send + Sync {
     const TAG: ApiVersion;
     /// Corresponding TAG of client requests. For test only.
     #[cfg(any(test, feature = "testexport"))]
@@ -102,6 +100,10 @@ pub trait KvFormat: Keyspace + Clone + Copy + 'static + Send + Sync {
             Ok(Self::encode_raw_value(raw_value))
         })
     }
+
+    fn strip_keyspace(key: &[u8]) -> Result<(Option<KeyspaceId>, &[u8])> {
+        Ok((None, key))
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -165,7 +167,7 @@ macro_rules! match_template_api_version {
 /// ```
 #[macro_export]
 macro_rules! dispatch_api_version {
-    ($api_version:expr, $e:expr) => {{
+    ($api_version:expr, $e:expr) => {
         $crate::match_template! {
             API = [
                 V1 => $crate::ApiV1,
@@ -176,7 +178,7 @@ macro_rules! dispatch_api_version {
                 kvproto::kvrpcpb::ApiVersion::API => $e,
             }
         }
-    }};
+    };
 }
 
 /// The key mode inferred from the key prefix.
@@ -273,13 +275,15 @@ mod tests {
         assert_eq!(ApiV1::parse_key_mode(&b"t_a"[..]), KeyMode::Unknown);
         assert_eq!(ApiV1Ttl::parse_key_mode(&b"ot"[..]), KeyMode::Raw);
         assert_eq!(
-            ApiV2::parse_key_mode(&[RAW_KEY_PREFIX, b'a', b'b']),
+            ApiV2::parse_key_mode(&[RAW_KEY_PREFIX, b'a', b'b', b'c']),
             KeyMode::Raw
         );
-        assert_eq!(ApiV2::parse_key_mode(&[RAW_KEY_PREFIX]), KeyMode::Raw);
-        assert_eq!(ApiV2::parse_key_mode(&[TXN_KEY_PREFIX]), KeyMode::Txn);
-        assert_eq!(ApiV2::parse_key_mode(&b"t_a"[..]), KeyMode::Tidb);
-        assert_eq!(ApiV2::parse_key_mode(&b"m"[..]), KeyMode::Tidb);
+        assert_eq!(
+            ApiV2::parse_key_mode(&[TXN_KEY_PREFIX, b'a', b'b', b'c']),
+            KeyMode::Txn
+        );
+        assert_eq!(ApiV2::parse_key_mode(&b"t_a\0\0"[..]), KeyMode::Tidb);
+        assert_eq!(ApiV2::parse_key_mode(&b"m\0\0\0"[..]), KeyMode::Tidb);
         assert_eq!(ApiV2::parse_key_mode(&b"ot"[..]), KeyMode::Unknown);
     }
 
@@ -295,35 +299,35 @@ mod tests {
             KeyMode::Raw
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"t_a"), Some(b"t_z"))),
+            ApiV2::parse_range_mode((Some(b"t_a\0"), Some(b"t_z\0"))),
             KeyMode::Tidb
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"t"), Some(b"u"))),
+            ApiV2::parse_range_mode((Some(b"t\0\0\0"), Some(b"u"))),
             KeyMode::Tidb
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"m"), Some(b"n"))),
+            ApiV2::parse_range_mode((Some(b"m\0\0\0"), Some(b"n"))),
             KeyMode::Tidb
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"m_a"), Some(b"m_z"))),
+            ApiV2::parse_range_mode((Some(b"m_a\0"), Some(b"m_z\0"))),
             KeyMode::Tidb
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"x\0a"), Some(b"x\0z"))),
+            ApiV2::parse_range_mode((Some(b"x\0\0a"), Some(b"x\0\0z"))),
             KeyMode::Txn
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"x"), Some(b"y"))),
+            ApiV2::parse_range_mode((Some(b"x\0\0\0"), Some(b"y"))),
             KeyMode::Txn
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"r\0a"), Some(b"r\0z"))),
+            ApiV2::parse_range_mode((Some(b"r\0\0a"), Some(b"r\0\0z"))),
             KeyMode::Raw
         );
         assert_eq!(
-            ApiV2::parse_range_mode((Some(b"r"), Some(b"s"))),
+            ApiV2::parse_range_mode((Some(b"r\0\0\0"), Some(b"s"))),
             KeyMode::Raw
         );
         assert_eq!(

@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use engine_traits::RaftEngine;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use kvproto::{
     raft_cmdpb::{AdminRequest, RaftCmdRequest},
     raft_serverpb::{RaftApplyState, RaftMessage, RaftTruncatedState},
@@ -42,6 +43,7 @@ impl<T: Transport + 'static, ER: RaftEngine> TiFlashObserver<T, ER> {
         snap_mgr: SnapManager,
         packed_envs: PackedEnvs,
         debug_struct: DebugStruct,
+        txn_chunk_mgr: TxnChunkManager,
     ) -> Self {
         TiFlashObserver {
             forwarder: ProxyForwarder::new(
@@ -53,6 +55,7 @@ impl<T: Transport + 'static, ER: RaftEngine> TiFlashObserver<T, ER> {
                 snap_mgr,
                 packed_envs,
                 debug_struct,
+                txn_chunk_mgr,
             ),
         }
     }

@@ -1,10 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use ::bytes::Buf;
+use bytes::Buf;
 use codec::byte::MemComparableByteCodec;
 use engine_traits::Result;
 use tikv_util::codec::{
-    bytes,
+    bytes as codecBytes,
     number::{self, NumberEncoder},
     Error,
 };
@@ -21,7 +21,7 @@ pub const DEFAULT_KEY_SPACE_ID: [u8; 3] = [0, 0, 0]; // reserve 3 bytes for key 
 pub const DEFAULT_KEY_SPACE_ID_END: [u8; 3] = [0, 0, 1];
 pub const KEYSPACE_ID_LEN: usize = DEFAULT_KEY_SPACE_ID.len();
 pub const KEYSPACE_PREFIX_LEN: usize = KEYSPACE_ID_LEN + 1;
-pub const UNKOWN_KEYSPACE_ID: [u8; 3] = [0xFF, 0xFF, 0xFF];
+pub const UNKNOWN_KEYSPACE_ID: [u8; 3] = [0xFF, 0xFF, 0xFF];
 
 pub const TIDB_RANGES: &[(&[u8], &[u8])] = &[
     (&[TIDB_META_KEY_PREFIX], &[TIDB_META_KEY_PREFIX + 1]),
@@ -40,6 +40,8 @@ bitflags::bitflags! {
     }
 }
 
+pub type KeyspaceId = [u8; KEYSPACE_ID_LEN];
+
 impl KvFormat for ApiV2 {
     const TAG: ApiVersion = ApiVersion::V2;
     #[cfg(any(test, feature = "testexport"))]
@@ -47,7 +49,7 @@ impl KvFormat for ApiV2 {
     const IS_TTL_ENABLED: bool = true;
 
     fn parse_key_mode(key: &[u8]) -> KeyMode {
-        if key.is_empty() {
+        if key.len() < KEYSPACE_PREFIX_LEN {
             return KeyMode::Unknown;
         }
 
@@ -214,6 +216,14 @@ impl KvFormat for ApiV2 {
             ApiVersion::V2 => Ok((start_key, end_key)),
         }
     }
+
+    fn strip_keyspace(key: &[u8]) -> Result<(Option<KeyspaceId>, &[u8])> {
+        if key.len() < KEYSPACE_PREFIX_LEN {
+            return Err(Error::KeyLength.into());
+        }
+        let id = Self::get_keyspace_id(key);
+        Ok((Some(id), &key[KEYSPACE_PREFIX_LEN..]))
+    }
 }
 
 impl ApiV2 {
@@ -260,27 +270,60 @@ impl ApiV2 {
             .get_u32()
     }
 
-    pub fn get_keyspace_id_str(key: &[u8]) -> String {
-        let key_mode = ApiV2::parse_key_mode(key);
-
-        // let mut keyspace_id_string = String::new();
+    /// Return `None` when the key is not an API V2 key.
+    pub fn get_u32_keyspace_id_by_key(key: &[u8]) -> Option<u32> {
+        let key_mode = Self::parse_key_mode(key);
         if key_mode == KeyMode::Raw || key_mode == KeyMode::Txn {
-            let keyspace_id = ApiV2::get_keyspace_id(key);
-            let keyspace_id_u32 = ApiV2::get_u32_keyspace_id(keyspace_id);
-            let keyspace_id_string = keyspace_id_u32.to_string();
-            return keyspace_id_string;
+            Some(Self::get_u32_keyspace_id(Self::get_keyspace_id(key)))
+        } else {
+            None
         }
-        String::new()
+    }
+
+    pub fn get_keyspace_id_str(key: &[u8]) -> String {
+        Self::get_u32_keyspace_id_by_key(key)
+            .map(|id| id.to_string())
+            .unwrap_or_default()
     }
 
     pub fn get_txn_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
+        let start_key = Self::get_txn_keyspace_prefix(keyspace_id);
+        let end_key = Self::get_txn_keyspace_prefix(keyspace_id + 1);
+        (start_key, end_key)
+    }
+
+    pub fn get_txn_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
         let mut start_key = keyspace_id.to_be_bytes();
         start_key[0] = TXN_KEY_PREFIX;
+        start_key.to_vec()
+    }
 
-        let mut end_key = (keyspace_id + 1).to_be_bytes();
-        end_key[0] = TXN_KEY_PREFIX;
+    pub fn get_keyspace_prefix(key: &[u8]) -> Option<&[u8]> {
+        let key_mode = ApiV2::parse_key_mode(key);
+        if key_mode == KeyMode::Unknown || key_mode == KeyMode::Tidb {
+            return None;
+        }
+        Some(&key[0..KEYSPACE_PREFIX_LEN])
+    }
 
-        (start_key.to_vec(), end_key.to_vec())
+    /// Check whether two keys are in the same keyspace.
+    ///
+    /// For keys of ApiV2 (including Raw and Txn), they are in the same keyspace
+    /// only when the keyspace_id are equal.
+    ///
+    /// For keys of ApiV1 (including Unknown and TiDB), consider they are in the
+    /// same keyspace.
+    pub fn is_belongs_to_same_keyspace(first_key: &[u8], second_key: &[u8]) -> bool {
+        match (
+            Self::get_keyspace_prefix(first_key),
+            Self::get_keyspace_prefix(second_key),
+        ) {
+            (Some(first_keyspace_prefix), Some(second_keyspace_prefix)) => {
+                first_keyspace_prefix == second_keyspace_prefix
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => true,
+        }
     }
 
     pub const ENCODED_LOGICAL_DELETE: [u8; 1] = [ValueMeta::DELETE_FLAG.bits];
@@ -291,7 +334,7 @@ impl ApiV2 {
 // keys. The validity is ensured by client & Storage interfaces.
 #[inline]
 fn is_valid_encoded_bytes(mut encoded_bytes: &[u8], with_ts: bool) -> bool {
-    bytes::decode_bytes(&mut encoded_bytes, false).is_ok()
+    codecBytes::decode_bytes(&mut encoded_bytes, false).is_ok()
         && encoded_bytes.len() == number::U64_SIZE * (with_ts as usize)
 }
 
@@ -330,7 +373,10 @@ pub fn is_whole_keyspace_range(mut start: &[u8], mut end: &[u8]) -> bool {
 mod tests {
     use txn_types::{Key, TimeStamp};
 
-    use crate::{api_v2::is_whole_keyspace_range, ApiV2, KvFormat, RawValue};
+    use crate::{
+        api_v2::{is_whole_keyspace_range, TXN_KEY_PREFIX},
+        ApiV2, KvFormat, RawValue,
+    };
 
     #[test]
     fn test_key_decode_err() {
@@ -480,6 +526,59 @@ mod tests {
     }
 
     #[test]
+    fn test_keyspace_id_to_string() {
+        let keyspace_id_pd_alloc = 1_u32;
+        let keyspace_id_pd_alloc_str = keyspace_id_pd_alloc.to_string();
+        let keyspace_id_bytes = keyspace_id_pd_alloc.to_be_bytes();
+        let user_key_prefix = &[
+            TXN_KEY_PREFIX,
+            keyspace_id_bytes[1],
+            keyspace_id_bytes[2],
+            keyspace_id_bytes[3],
+        ];
+
+        let keyspace_id_str = ApiV2::get_keyspace_id_str(user_key_prefix);
+        assert_eq!(keyspace_id_pd_alloc_str, keyspace_id_str);
+    }
+
+    #[test]
+    fn test_get_u32_keyspace_id() {
+        let cases = vec![
+            (vec![], None),
+            (vec![b'x', 0], None),
+            (vec![b'x', 0, 0, 1], Some(1)),
+            (vec![b'x', 1, 2, 3, 4, 5], Some(0x10203)),
+        ];
+
+        for (key, expected) in cases.into_iter() {
+            assert_eq!(ApiV2::get_u32_keyspace_id_by_key(&key), expected);
+        }
+    }
+
+    #[test]
+    fn test_get_txn_keyspace_range() {
+        let test_cases = vec![
+            (10u32, vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0B]),
+            (100, vec![b'x', 0, 0, 0x64], vec![b'x', 0, 0, 0x65]),
+            (1000, vec![b'x', 0, 0x03, 0xE8], vec![b'x', 0, 0x03, 0xE9]),
+            (
+                100000,
+                vec![b'x', 0x01, 0x86, 0xA0],
+                vec![b'x', 0x01, 0x86, 0xA1],
+            ),
+        ];
+
+        for (i, (id, start, end)) in test_cases.into_iter().enumerate() {
+            assert_eq!(
+                ApiV2::get_txn_keyspace_range(id),
+                (start, end),
+                "case {}",
+                i
+            );
+        }
+    }
+
+    #[test]
     fn test_is_whole_keyspace_range() {
         let test_cases = vec![
             (vec![b'x', 0, 0, 0x0A], vec![b'x', 0, 0, 0x0B], true),
@@ -496,6 +595,35 @@ mod tests {
             assert_eq!(
                 is_whole_keyspace_range(&start, &end),
                 is_whole,
+                "case {}",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_belongs_to_same_keyspace() {
+        let test_cases = vec![
+            (b"x001111".to_vec(), b"x001112".to_vec(), true), // Txn
+            (b"x001".to_vec(), b"x0011".to_vec(), true),
+            (b"x0011".to_vec(), b"x002".to_vec(), false),
+            (b"r0011".to_vec(), b"r0012".to_vec(), true), // Raw
+            (b"r001".to_vec(), b"r0011".to_vec(), true),
+            (b"r0011".to_vec(), b"r0021".to_vec(), false),
+            (b"x0011".to_vec(), b"r0011".to_vec(), false), // Txn vs. Raw
+            (b"x0011".to_vec(), b"00121".to_vec(), false), // Txn/Raw vs. Unknown/TiDB
+            (b"r0011".to_vec(), b"00121".to_vec(), false),
+            (b"01234".to_vec(), b"02345".to_vec(), true), // Unknown/TiDB
+            (b"m1234".to_vec(), b"m2345".to_vec(), true),
+            (b"m1234".to_vec(), b"t2345".to_vec(), true),
+            (b"01234".to_vec(), b"t1234".to_vec(), true),
+            (b"".to_vec(), b"t1234".to_vec(), true),
+        ];
+
+        for (i, (start, end, is_same)) in test_cases.into_iter().enumerate() {
+            assert_eq!(
+                ApiV2::is_belongs_to_same_keyspace(&start, &end),
+                is_same,
                 "case {}",
                 i
             );

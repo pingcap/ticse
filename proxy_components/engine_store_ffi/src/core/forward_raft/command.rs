@@ -1,4 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+use cloud_encryption::EncryptionKey;
+use kvengine::table::SkipOpTxnFileIterator;
 use kvproto::raft_serverpb::RaftTruncatedState;
 use raftstore::coprocessor::ObserverContext;
 
@@ -468,6 +470,12 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }),
             rlog::TYPE_SWITCH_MEM_TABLE => {}
             rlog::TYPE_TRIGGER_TRIM_OVER_BOUND => {}
+            rlog::TYPE_TRIGGER_MAJOR_COMPACTION => {}
+            rlog::TYPE_TXN_FILE_REF => {
+                let txn_file_ref = cl.get_txn_file_ref().unwrap();
+                self.exec_txn_file_ref(&mut write_cmds, region_id, txn_file_ref);
+            }
+
             _ => panic!("unknown custom log type"),
         }
 
@@ -492,5 +500,49 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
 
     pub fn on_raft_message(&self, msg: &RaftMessage) -> bool {
         !self.maybe_fast_path_tick(&msg)
+    }
+
+    fn get_region_encryption_key(&self, region_id: u64) -> Option<EncryptionKey> {
+        let master_key = self.engine.get_master_key().unwrap();
+        let region_encryption_key = keys::region_encryption_key_key(region_id);
+        self.engine
+            .get_value_cf(CF_RAFT, &region_encryption_key)
+            .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
+            .unwrap()
+    }
+
+    fn exec_txn_file_ref(
+        &self,
+        write_cmds: &mut Vec<WriteCmd>,
+        region_id: u64,
+        txn_file_ref: TxnFileRef,
+    ) {
+        if !txn_file_ref.user_meta.is_empty() {
+            // commit or rollback
+        } else {
+            // write
+            let shard_ver = txn_file_ref.shard_ver;
+            let start_ts = txn_file_ref.start_ts;
+            let encryption_key = self.get_region_encryption_key(region_id);
+            let txn_file = self
+                .txn_chunk_mgr
+                .load_txn_file_from_ref(
+                    region_id,
+                    shard_ver,
+                    txn_file_ref,
+                    is_prepared,
+                    encryption_key,
+                )
+                .unwrap();
+            let txn_file_iter = TxnFileIterator::new(txn_file, false);
+            let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+            iter.rewind();
+            while iter.valid() {
+                let key = it.key();
+                // TODO: need to check end bound?
+                let value = it.value();
+                //
+            }
+        }
     }
 }

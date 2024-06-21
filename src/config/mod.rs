@@ -45,6 +45,7 @@ use engine_traits::{
 };
 use file_system::IoRateLimiter;
 use keys::region_raft_prefix_len;
+use kvengine::KvEngineConfig;
 use kvproto::kvrpcpb::ApiVersion;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use pd_client::Config as PdConfig;
@@ -3090,6 +3091,9 @@ pub struct TikvConfig {
 
     #[online_config(submodule)]
     pub dfs: DFSConfig,
+
+    #[online_config(skip)]
+    pub kvengine: KvEngineConfig,
 }
 
 impl Default for TikvConfig {
@@ -3134,6 +3138,7 @@ impl Default for TikvConfig {
             causal_ts: CausalTsConfig::default(),
             resource_control: ResourceControlConfig::default(),
             dfs: DFSConfig::default(),
+            kvengine: KvEngineConfig::default(),
         }
     }
 }
@@ -3282,8 +3287,7 @@ impl TikvConfig {
             self.coprocessor.enable_region_bucket(),
             self.coprocessor.region_bucket_size,
         )?;
-        self.security
-            .validate(self.storage.engine == EngineType::RaftKv2)?;
+        self.security.validate()?;
         self.import.validate()?;
         self.backup.validate()?;
         self.backup_stream.validate()?;

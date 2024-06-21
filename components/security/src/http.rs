@@ -1,0 +1,318 @@
+// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+
+// TODO(iosmanthus): introduce TLS support for the whole integration test.
+
+use std::{
+    convert::TryFrom,
+    error::Error,
+    fs, io, iter,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+use bstr::ByteSlice;
+use bytes::Bytes;
+use http::{Method, Request};
+use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
+use hyper_rustls::{HttpsConnector, TlsAcceptor};
+use rustls::server::AllowAnyAnonymousOrAuthenticatedClient;
+use rustls_pemfile::Item;
+use tikv_util::{box_err, debug, Either};
+
+use crate::SecurityManager;
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Sync + Send>>;
+
+impl SecurityManager {
+    pub fn acceptor(&self, incoming: AddrIncoming) -> Result<Either<AddrIncoming, TlsAcceptor>> {
+        if self.cfg.ca_path.is_empty() {
+            Ok(Either::Left(incoming))
+        } else {
+            Ok(Either::Right(self.tls_acceptor(incoming)?))
+        }
+    }
+
+    pub fn build_uri<T: AsRef<str>>(&self, rest: T) -> Result<Uri> {
+        let scheme = if self.cfg.ca_path.is_empty() {
+            "http"
+        } else {
+            "https"
+        };
+        Ok(Uri::try_from(format!("{}://{}", scheme, rest.as_ref()))?)
+    }
+
+    fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor> {
+        let ca = load_root_store(&self.cfg.ca_path)?;
+        let cert = load_certs(&self.cfg.cert_path)?;
+        let key = load_key(&self.cfg.key_path)?;
+
+        let tls_config = rustls::ServerConfig::builder()
+            .with_safe_defaults()
+            .with_client_cert_verifier(AllowAnyAnonymousOrAuthenticatedClient::new(ca).boxed())
+            .with_single_cert(cert, key)?;
+        let acceptor = TlsAcceptor::builder()
+            .with_tls_config(tls_config)
+            .with_alpn_protocols(vec![b"http/1.1".to_vec(), b"h2".to_vec()])
+            .with_incoming(incoming);
+
+        Ok(acceptor)
+    }
+
+    pub fn http_client(&self, client_builder: hyper::client::Builder) -> Result<HttpClient> {
+        if self.cfg.ca_path.is_empty() {
+            Ok(HttpClient::Http(hyper::Client::new()))
+        } else {
+            let ca = load_root_store(&self.cfg.ca_path)?;
+            let cert = load_certs(&self.cfg.cert_path)?;
+            let key = load_key(&self.cfg.key_path)?;
+            let tls_config = rustls::ClientConfig::builder()
+                .with_safe_defaults()
+                .with_root_certificates(ca)
+                .with_client_auth_cert(cert, key)?;
+
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config)
+                .https_only()
+                .enable_http1()
+                .build();
+            Ok(HttpClient::Https(client_builder.build(connector)))
+        }
+    }
+}
+
+fn error<E>(err: E) -> io::Error
+where
+    E: Into<Box<dyn Error + Send + Sync>>,
+{
+    io::Error::new(io::ErrorKind::Other, err)
+}
+
+fn load_certs(filename: &str) -> io::Result<Vec<rustls::Certificate>> {
+    let certfile = fs::File::open(filename)?;
+    let mut reader = io::BufReader::new(certfile);
+    let certs = rustls_pemfile::certs(&mut reader)?;
+    Ok(certs.into_iter().map(rustls::Certificate).collect())
+}
+
+fn load_key(filename: &str) -> io::Result<rustls::PrivateKey> {
+    let keyfile = fs::File::open(filename)?;
+    let mut reader = io::BufReader::new(keyfile);
+    if let Some(item) = iter::from_fn(|| rustls_pemfile::read_one(&mut reader).transpose()).next() {
+        let key = match item? {
+            Item::RSAKey(key) => key,
+            Item::PKCS8Key(key) => key,
+            Item::ECKey(key) => key,
+            _ => return Err(error("unsupported private key type")),
+        };
+        return Ok(rustls::PrivateKey(key));
+    }
+    Err(error("no private keys found"))
+}
+
+fn load_root_store(filename: &str) -> io::Result<rustls::RootCertStore> {
+    let ca_certs = load_certs(filename)?;
+    let mut store = rustls::RootCertStore::empty();
+    for cert in ca_certs.iter() {
+        store.add(cert).map_err(error)?;
+    }
+    Ok(store)
+}
+
+#[derive(Clone)]
+pub enum HttpClient {
+    Http(hyper::Client<HttpConnector>),
+    Https(hyper::Client<HttpsConnector<HttpConnector>>),
+}
+
+impl HttpClient {
+    pub fn get(&self, uri: Uri) -> hyper::client::ResponseFuture {
+        match self {
+            HttpClient::Http(client) => client.get(uri),
+            HttpClient::Https(client) => client.get(uri),
+        }
+    }
+
+    pub fn request(&self, req: hyper::http::Request<hyper::Body>) -> hyper::client::ResponseFuture {
+        match self {
+            HttpClient::Http(client) => client.request(req),
+            HttpClient::Https(client) => client.request(req),
+        }
+    }
+}
+
+pub struct RestfulClient {
+    tag: String,
+    security_mgr: Arc<SecurityManager>,
+    endpoints: Vec<String>,
+    last_endpoint_idx: Option<AtomicUsize>,
+}
+
+impl Clone for RestfulClient {
+    fn clone(&self) -> Self {
+        Self {
+            tag: self.tag.clone(),
+            security_mgr: self.security_mgr.clone(),
+            endpoints: self.endpoints.clone(),
+            last_endpoint_idx: self
+                .last_endpoint_idx
+                .as_ref()
+                .map(|idx| AtomicUsize::new(idx.load(Ordering::Relaxed))),
+        }
+    }
+}
+
+impl RestfulClient {
+    pub fn new(
+        tag: impl AsRef<str>,
+        endpoints: Vec<String>,
+        security_mgr: Arc<SecurityManager>,
+    ) -> Result<Self> {
+        let endpoint_idx = (endpoints.len() > 1).then(|| AtomicUsize::new(0));
+        Ok(Self {
+            tag: tag.as_ref().to_owned(),
+            endpoints: Self::trim_schema(endpoints),
+            security_mgr,
+            last_endpoint_idx: endpoint_idx,
+        })
+    }
+
+    pub async fn request(
+        &self,
+        path: impl AsRef<str>,
+        method: Method,
+        body_data: Option<Bytes>,
+    ) -> Result<Bytes> {
+        let path = path.as_ref();
+        let client = self.security_mgr.http_client(hyper::Client::builder())?;
+        let mut err = None;
+        let last_ep_idx = self.last_endpoint_idx();
+        for idx in 0..self.endpoints.len() {
+            let current_ep_idx = (last_ep_idx + idx) % self.endpoints.len();
+            let endpoint = &self.endpoints[current_ep_idx];
+
+            let uri = self.security_mgr.build_uri(format!("{endpoint}/{path}"))?;
+            let tag = format!("{}:{}:{}", self.tag, method.as_str(), uri);
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .body(match body_data {
+                    Some(ref data) => Body::from(data.clone()),
+                    None => Body::empty(),
+                })
+                .unwrap();
+            let resp = client.request(req).await;
+            match resp {
+                Err(e) => err = Some(box_err!("{tag}: return error: {}", e.to_string())),
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                    if status.is_success() {
+                        debug!("{}: success: {}", tag, body.to_str_lossy());
+                        if current_ep_idx != last_ep_idx {
+                            self.set_last_endpoint_idx(current_ep_idx);
+                        }
+                        return Ok(body);
+                    } else {
+                        err = Some(box_err!(
+                            "{tag}: return error: {status}: {}",
+                            body.to_str_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+        Err(err.expect("there must be error"))
+    }
+
+    pub async fn get<T>(&self, path: impl AsRef<str>) -> Result<T>
+    where
+        T: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+    {
+        let path = path.as_ref();
+        match self.request(path, Method::GET, None).await {
+            Ok(resp) => {
+                let t: T = serde_json::from_slice(&resp)?;
+                debug!("{}: get", self.tag; "path" => path, "resp" => ?t);
+                Ok(t)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn post<Req, Resp>(&self, path: impl AsRef<str>, data: &Req) -> Result<Resp>
+    where
+        Req: serde::ser::Serialize,
+        Resp: std::fmt::Debug + for<'a> serde::de::Deserialize<'a>,
+    {
+        let path = path.as_ref();
+        let body_data = Bytes::from(serde_json::to_vec(data)?);
+        match self.request(path, Method::POST, Some(body_data)).await {
+            Ok(resp) => {
+                let t: Resp = serde_json::from_slice(&resp)?;
+                debug!("{}: post", self.tag; "path" => path, "resp" => ?t);
+                Ok(t)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn delete(&self, path: impl AsRef<str>) -> Result<Bytes> {
+        let path = path.as_ref();
+        match self.request(path, Method::DELETE, None).await {
+            Ok(resp) => {
+                debug!("{}: delete", self.tag; "path" => path, "resp" => resp.to_str_lossy().as_ref());
+                Ok(resp)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn trim_schema(mut endpoints: Vec<String>) -> Vec<String> {
+        endpoints.iter_mut().for_each(|endpoint| {
+            for prefix in &["http://", "https://"] {
+                if endpoint.starts_with(prefix) {
+                    endpoint.replace_range(0..prefix.len(), "");
+                    break;
+                }
+            }
+        });
+        endpoints
+    }
+
+    fn last_endpoint_idx(&self) -> usize {
+        self.last_endpoint_idx
+            .as_ref()
+            .map_or(0, |idx| idx.load(Ordering::Relaxed))
+    }
+
+    fn set_last_endpoint_idx(&self, ep_idx: usize) {
+        if let Some(idx) = self.last_endpoint_idx.as_ref() {
+            idx.store(ep_idx, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_restful_client() {
+        let endpoints = vec![
+            "127.0.0.1".to_string(),
+            "http://127.0.0.2:4379".to_string(),
+            "https://127.0.0.3:4380".to_string(),
+        ];
+        let endpoints = RestfulClient::trim_schema(endpoints);
+        assert_eq!(
+            endpoints,
+            vec![
+                "127.0.0.1".to_string(),
+                "127.0.0.2:4379".to_string(),
+                "127.0.0.3:4380".to_string(),
+            ]
+        );
+    }
+}
