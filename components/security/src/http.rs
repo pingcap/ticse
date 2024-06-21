@@ -43,6 +43,11 @@ impl SecurityManager {
         Ok(Uri::try_from(format!("{}://{}", scheme, rest.as_ref()))?)
     }
 
+    pub fn build_uri2<T: AsRef<str>>(&self, rest: T) -> Result<Uri> {
+        let scheme = "http";
+        Ok(Uri::try_from(format!("{}://{}", scheme, rest.as_ref()))?)
+    }
+
     fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor> {
         let ca = load_root_store(&self.cfg.ca_path)?;
         let cert = load_certs(&self.cfg.cert_path)?;

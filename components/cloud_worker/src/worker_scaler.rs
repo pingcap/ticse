@@ -660,9 +660,17 @@ impl WorkerScaler {
             ))
             .unwrap();
 
+        let uri2 = self
+            .security_mgr
+            .build_uri2(format!(
+                "{}/api/import/status?task-id={}",
+                &self.config.manager_addr, import_id,
+            ))
+            .unwrap();
+
         let uri_str = uri.to_string();
-        let resp_fut = self.http_client.get(uri.clone());
-        let resp_fut2 = self.http_client2.get(uri);
+        let resp_fut = self.http_client.get(uri);
+        let resp_fut2 = self.http_client2.get(uri2);
         let timeout_dur = Duration::from_secs(5);
         let result = tokio::time::timeout(timeout_dur, resp_fut).await;
         let result2 = tokio::time::timeout(timeout_dur, resp_fut2).await;
