@@ -271,6 +271,7 @@ pub(crate) enum ChangeSetType {
     TrimOverBound,
     InitialFlush,
     DestroyRange,
+    Compaction,
 }
 
 impl ChangeSetType {
@@ -283,6 +284,8 @@ impl ChangeSetType {
             ChangeSetType::InitialFlush
         } else if cs.has_destroy_range() {
             ChangeSetType::DestroyRange
+        } else if cs.has_compaction() || cs.has_major_compaction() || cs.has_columnar_compaction() {
+            ChangeSetType::Compaction
         } else {
             ChangeSetType::Normal
         }
@@ -1246,8 +1249,14 @@ impl Applier {
 
     fn on_role_changed(&mut self, ctx: &mut ApplyContext, new_role: StateRole) {
         self.role = new_role;
+        let is_leader = self.is_leader();
+        let compaction_paused_seq = if is_leader {
+            self.last_scheduled_compaction()
+        } else {
+            None
+        };
         ctx.engine
-            .set_shard_active(self.region.get_id(), self.is_leader());
+            .set_shard_active(self.region.get_id(), is_leader, compaction_paused_seq);
     }
 
     fn is_leader(&self) -> bool {
@@ -1575,6 +1584,13 @@ impl Applier {
         }
         self.paused_apply_queue.paused_sequences.sort_unstable();
         self.paused_apply_queue.paused_sequences.dedup();
+    }
+
+    fn last_scheduled_compaction(&self) -> Option<u64 /* seq */> {
+        self.scheduled_change_sets
+            .iter()
+            .rev()
+            .find_map(|&(seq, cs_tp)| matches!(cs_tp, ChangeSetType::Compaction).then_some(seq))
     }
 
     fn handle_resume_commit_merge(

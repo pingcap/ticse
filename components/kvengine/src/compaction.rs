@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering as CmpOrdering,
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     hash::Hash,
     iter::Iterator as StdIterator,
     ops::{Deref, Sub},
@@ -10,7 +10,6 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
-use std::collections::hash_map::Entry;
 
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
@@ -529,7 +528,7 @@ impl Engine {
     pub(crate) fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
-            debug!("Shard {} is not ready for compaction", tag);
+            info!("Shard {} is not ready for compaction", tag);
             return None;
         }
         store_bool(&shard.compacting, true);
@@ -2664,13 +2663,15 @@ pub(crate) enum CompactMsg {
     /// This simplifies the logic, avoid race condition.
     Clear(IdVer),
 
-    /// Pause message is used to pause compaction when a shard becomes leader but there are scheduled compactions.
-    /// In this scene, we need to prevent new compaction tasks. Otherwise, compaction based on stale shard meta may be conflict with scheduled compactions.
-    /// `seq` is the last log index sequence of scheduled compactions.
-    Pause {
-        id_ver: IdVer,
-        seq: u64,
-    },
+    /// Pause message is used to pause compaction when a shard becomes leader
+    /// but there are scheduled compactions.
+    ///
+    /// In this scene, we need to prevent new compaction tasks. Otherwise,
+    /// compaction based on stale shard meta may be conflict with scheduled
+    /// compactions.
+    ///
+    /// `seq` is the maximum log index sequence of scheduled compactions.
+    Pause { id_ver: IdVer, seq: u64 },
 
     /// Stop background compact thread.
     Stop,
@@ -2694,7 +2695,8 @@ pub(crate) struct CompactRunner {
     /// `pending` contains shards that want to do compaction but the job queue
     /// is full now.
     pending: HashSet<IdVer>,
-    /// `paused_seq` is used to indicate that compaction should be paused until `meta_seq` of shard is larger than `paused_seq`.
+    /// `paused_seq` is used to indicate that compaction should be paused until
+    /// `Shard::meta_seq >= paused_seq`.
     paused_seq: HashMap<IdVer, u64>,
 }
 
@@ -2726,17 +2728,23 @@ impl CompactRunner {
 
                 CompactMsg::Clear(id_ver) => self.clear(id_ver),
 
-                CompactMsg::Pause { id_ver, seq} => {
+                CompactMsg::Pause { id_ver, seq } => {
                     let old_seq = self.paused_seq.insert(id_ver, seq);
 
                     let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
                     info!("{} compaction paused", tag; "seq" => seq, "old_seq" => ?old_seq);
-                    debug_assert!(old_seq.map_or(true, |old| old <= seq), "{}: old_seq {:?} > seq {}", tag, old_seq, seq);
+                    debug_assert!(
+                        old_seq.map_or(true, |old| old <= seq),
+                        "{}: compaction paused old_seq {:?} > seq {}",
+                        tag,
+                        old_seq,
+                        seq
+                    );
                 }
 
                 CompactMsg::Stop => {
                     info!(
-                        "{} compaction worker receive stop msg and stop now",
+                        "Engine {} compaction worker receive stop msg and stop now",
                         self.engine.get_engine_id()
                     );
                     break;
@@ -2755,6 +2763,7 @@ impl CompactRunner {
             self.pending.insert(id_ver);
             return;
         }
+
         let shard = match self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
             Ok(shard) => shard,
             Err(_) => {
@@ -2763,7 +2772,7 @@ impl CompactRunner {
             }
         };
 
-        if self.check_paused(id_ver, shard.get_meta_sequence()) {
+        if self.is_paused(id_ver, shard.get_meta_sequence()) {
             return;
         }
 
@@ -2885,16 +2894,16 @@ impl CompactRunner {
         self.running.contains_key(&id_ver) || self.notified.contains(&id_ver)
     }
 
-    fn check_paused(&mut self, id_ver: IdVer, meta_seq: u64) -> bool {
+    fn is_paused(&mut self, id_ver: IdVer, meta_seq: u64) -> bool {
         match self.paused_seq.entry(id_ver) {
             Entry::Occupied(entry) => {
                 let paused_seq = *entry.get();
-                if meta_seq > paused_seq {
+                if meta_seq < paused_seq {
+                    true
+                } else {
                     entry.remove();
                     let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
                     info!("{} compaction resumed", tag; "meta_seq" => meta_seq, "paused_seq" => paused_seq);
-                    true
-                } else {
                     false
                 }
             }

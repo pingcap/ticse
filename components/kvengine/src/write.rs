@@ -378,7 +378,7 @@ impl Engine {
             self.load_unloaded_tables(shard.id, shard.ver, false)?;
         }
         self.switch_mem_table(shard, ver, false);
-        self.set_shard_active(shard.id, true);
+        self.set_shard_active(shard.id, true, None);
         self.trigger_flush(shard)
     }
 }

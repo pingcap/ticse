@@ -1235,7 +1235,7 @@ impl<'a> StoreMsgHandler<'a> {
             .global
             .engines
             .kv
-            .set_shard_active(region_id, is_leader);
+            .set_shard_active(region_id, is_leader, None);
         let tag = peer_fsm.peer.tag();
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx);
@@ -1768,7 +1768,7 @@ impl<'a> StoreMsgHandler<'a> {
             .global
             .engines
             .kv
-            .set_shard_active(region.id, is_leader);
+            .set_shard_active(region.id, is_leader, None);
         self.ctx.store_meta.set_region(
             region,
             &mut peer_fsm.peer,
@@ -1807,7 +1807,7 @@ impl<'a> StoreMsgHandler<'a> {
             .global
             .engines
             .kv
-            .set_shard_active(region.id, is_leader);
+            .set_shard_active(region.id, is_leader, None);
         self.ctx.store_meta.set_region(
             region.clone(),
             &mut peer_fsm.peer,
