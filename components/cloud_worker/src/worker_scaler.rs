@@ -282,7 +282,7 @@ impl WorkerScaler {
                 cluster_id,
                 in_k8s,
                 http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
-                http_client2: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+                http_client2: security_mgr.http_client2(hyper::Client::builder()).unwrap(),
                 security_mgr,
             }),
         };
