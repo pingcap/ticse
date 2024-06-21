@@ -114,6 +114,7 @@ pub(crate) struct WorkerScalerCore {
     cluster_id: u64,
     in_k8s: bool,
     http_client: security::HttpClient,
+    http_client2: security::HttpClient,
     pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
     security_mgr: Arc<SecurityManager>,
 }
@@ -281,6 +282,7 @@ impl WorkerScaler {
                 cluster_id,
                 in_k8s,
                 http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+                http_client2: security_mgr.http_client(hyper::Client::builder()).unwrap(),
                 security_mgr,
             }),
         };
@@ -659,10 +661,12 @@ impl WorkerScaler {
             .unwrap();
 
         let uri_str = uri.to_string();
-        let resp_fut = self.http_client.get(uri);
+        let resp_fut = self.http_client.get(uri.clone());
+        let resp_fut2 = self.http_client2.get(uri);
         let timeout_dur = Duration::from_secs(5);
         let result = tokio::time::timeout(timeout_dur, resp_fut).await;
-        if result.is_err() {
+        let result2 = tokio::time::timeout(timeout_dur, resp_fut2).await;
+        if result.is_err() || result2.is_err() {
             warn!(
                 "{} requests import task state timeout, {}",
                 task_id, uri_str
@@ -670,12 +674,14 @@ impl WorkerScaler {
             return false;
         }
         let resp = result.unwrap();
-        if resp.is_err() {
+        let resp2 = result2.unwrap();
+        if resp.is_err() || resp2.is_err() {
             warn!(
-                "{} requests import task state, {}, {}",
+                "{} requests import task state, {}, {}, {}",
                 task_id,
                 uri_str,
-                resp.err().unwrap()
+                resp.err().unwrap(),
+                resp2.err().unwrap(),
             );
             return false;
         }

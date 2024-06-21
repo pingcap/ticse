@@ -60,6 +60,10 @@ impl SecurityManager {
         Ok(acceptor)
     }
 
+    pub fn http_client2(&self, client_builder: hyper::client::Builder) -> Result<HttpClient> {
+        Ok(HttpClient::Http(hyper::Client::new()))
+    }
+
     pub fn http_client(&self, client_builder: hyper::client::Builder) -> Result<HttpClient> {
         if self.cfg.ca_path.is_empty() {
             Ok(HttpClient::Http(hyper::Client::new()))
@@ -71,6 +75,7 @@ impl SecurityManager {
             // .with_safe_defaults()
             // .with_root_certificates(ca)
             // .with_client_auth_cert(cert, key)?;
+            //
             let tls_config = rustls::ClientConfig::builder()
                 .with_safe_defaults()
                 .with_root_certificates(ca)
