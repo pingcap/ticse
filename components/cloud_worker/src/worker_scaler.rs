@@ -180,11 +180,13 @@ impl WorkerPod {
                 return;
             }
         }
+
+        let mut check_again = false;
         if let Some(tasks) = tasks {
             if tasks.is_empty() {
                 // the task is cleaned up by client and GCed by the load data worker.
                 info!("task {} is GCed by the load data worker", self.name);
-                self.canceled = true;
+                check_again = true;
             } else {
                 let task = &tasks[0];
                 if task.canceled {
@@ -214,7 +216,7 @@ impl WorkerPod {
             }
         } else {
             warn!("failed get pod {} task states", self.name);
-            self.canceled = true;
+            check_again = true;
         }
         if self.finished_at > 0 {
             let finished_duration = now_timestamp - self.finished_at;
@@ -235,15 +237,16 @@ impl WorkerPod {
                     &self.name, updated_duration
                 );
                 if updated_duration > expire_seconds * 10 {
+                    check_again = true;
                     warn!(
                         "pod {} canceled for no progress for {} seconds",
                         &self.name, updated_duration
                     );
-                    if should_cancel.await {
-                        self.canceled = true;
-                    }
                 }
             }
+        }
+        if check_again && should_cancel.await {
+            self.canceled = true
         }
     }
 }
@@ -708,6 +711,7 @@ impl WorkerScaler {
                     return false;
                 }
                 let import_phase = body.unwrap();
+                info!("{} get import task state {}", task_id, import_phase);
                 if import_phase.trim() == "Complete" || import_phase.trim() == "Failed" {
                     return true;
                 }
