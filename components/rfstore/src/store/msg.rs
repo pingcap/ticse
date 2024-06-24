@@ -186,6 +186,8 @@ pub struct MsgApply {
     pub(crate) new_role: Option<raft::StateRole>,
     pub(crate) cbs: Vec<Proposal>,
     pub(crate) bucket_meta: Option<Arc<BucketMeta>>,
+    // The last index of the region (not the last index of the entries).
+    pub(crate) region_last_index: u64,
 }
 
 impl MsgApply {
@@ -217,18 +219,19 @@ impl MsgApply {
             new_role: self.new_role,
             cbs: split_cbs,
             bucket_meta: self.bucket_meta.clone(),
+            region_last_index: self.region_last_index,
         })
     }
 
     /// Return `None` when there is no entry.
     #[inline]
-    pub fn first_raft_index(&self) -> Option<u64> {
+    pub fn first_entry_raft_index(&self) -> Option<u64> {
         self.entries.first().map(|e| e.get_index())
     }
 
     /// Return `None` when there is no entry.
     #[inline]
-    pub fn last_raft_index(&self) -> Option<u64> {
+    pub fn last_entry_raft_index(&self) -> Option<u64> {
         self.entries.last().map(|e| e.get_index())
     }
 }
