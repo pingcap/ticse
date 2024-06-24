@@ -262,6 +262,8 @@ pub(crate) struct Applier {
 
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
+
+    pending_become_leader: Option<u64 /* raft log index */>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1249,17 +1251,38 @@ impl Applier {
         ctx.finish_for(self, results);
     }
 
-    fn on_role_changed(&mut self, ctx: &mut ApplyContext, new_role: StateRole) {
+    fn on_role_changed(
+        &mut self,
+        ctx: &mut ApplyContext,
+        new_role: StateRole,
+        raft_last_index: u64,
+    ) {
         self.role = new_role;
-        let region_id = self.region.get_id();
-        let is_leader = self.is_leader();
-        if is_leader {
-            if let Some((seq, shard_ver)) = self.last_scheduled_compaction() {
-                let id_ver = kvengine::IdVer::new(region_id, shard_ver);
-                ctx.engine.pause_compaction(id_ver, seq);
+        if self.is_leader() {
+            if ctx.exec_log_index < raft_last_index {
+                self.pending_become_leader = Some(raft_last_index);
+                info!(
+                    "{} pending to become leader at {}",
+                    self.tag(),
+                    raft_last_index
+                );
+            } else {
+                self.become_leader(ctx);
             }
+        } else {
+            self.pending_become_leader = None;
+            ctx.engine.set_shard_active(self.region.get_id(), false);
         }
-        ctx.engine.set_shard_active(region_id, is_leader);
+    }
+
+    fn become_leader(&self, ctx: &ApplyContext) {
+        debug_assert!(self.is_leader());
+        let region_id = self.region.get_id();
+        if let Some((seq, shard_ver)) = self.last_scheduled_compaction() {
+            let id_ver = kvengine::IdVer::new(region_id, shard_ver);
+            ctx.engine.pause_compaction(id_ver, seq);
+        }
+        ctx.engine.set_shard_active(region_id, true);
     }
 
     fn is_leader(&self) -> bool {
@@ -1292,7 +1315,17 @@ impl Applier {
         self.handle_raft_committed_entries(ctx, apply.entries.drain(..));
         self.snap.take();
         if let Some(state) = apply.new_role {
-            self.on_role_changed(ctx, state);
+            self.on_role_changed(ctx, state, apply.region_last_index);
+        } else if let Some(pending_log_index) = self.pending_become_leader {
+            if ctx.exec_log_index >= pending_log_index {
+                info!(
+                    "{} resume to become leader at {}",
+                    self.tag(),
+                    ctx.exec_log_index
+                );
+                self.become_leader(ctx);
+                self.pending_become_leader = None;
+            }
         }
         if self.pending_remove {
             self.destroy();
@@ -2366,11 +2399,11 @@ impl PausedApplyQueue {
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
             if front
-                .last_raft_index()
+                .last_entry_raft_index()
                 .map_or(true, |idx| !Self::index_should_pause(idx, seq))
             {
                 self.queue.pop_front()
-            } else if Self::index_should_pause(front.first_raft_index().unwrap(), seq) {
+            } else if Self::index_should_pause(front.first_entry_raft_index().unwrap(), seq) {
                 None
             } else {
                 front.split_off(seq)
@@ -2543,6 +2576,7 @@ mod tests {
                 new_role: None,
                 cbs,
                 bucket_meta: None,
+                region_last_index: 0,
             }
         }
 
