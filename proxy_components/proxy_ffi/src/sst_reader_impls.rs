@@ -4,7 +4,7 @@ use std::{cell::RefCell, sync::Arc};
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
-use kvengine::WRITE_CF;
+use kvengine::{LOCK_CF, WRITE_CF};
 use protobuf::Message;
 
 use super::{
@@ -135,21 +135,17 @@ pub unsafe extern "C" fn ffi_sst_reader_seek(
     seek_type: EngineIteratorSeekType,
     key: BaseBuffView,
 ) {
-    // Only support WRITE_CF
-    if type_ != ColumnFamilyType::Write {
-        return;
-    }
     reader.as_mut().ffi_seek(seek_type, key.to_slice());
 }
 
 pub unsafe extern "C" fn ffi_approx_size(mut reader: SSTReaderPtr, type_: ColumnFamilyType) -> u64 {
     match reader.kind {
         SSTFormatKind::KIND_SST => {
-            if type_ != ColumnFamilyType::Write {
-                return 0;
+            if type_ == ColumnFamilyType::Write {
+                reader.as_mut().ffi_approx_size(WRITE_CF)
+            } else {
+                reader.as_mut().ffi_approx_size(LOCK_CF)
             }
-            // Only support WRITE_CF
-            reader.as_mut().ffi_approx_size(WRITE_CF)
         }
         SSTFormatKind::KIND_TABLET => unreachable!(),
     }
