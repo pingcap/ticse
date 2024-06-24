@@ -807,19 +807,10 @@ impl Shard {
                 return;
             }
         }
-        if data.schema_file.is_some() {
-            let col_snap_ver = self.get_columnar_snap_version();
-            let max_l0_version = data
-                .l0_tbls
-                .iter()
-                .map(|l0| l0.version())
-                .max()
-                .unwrap_or_default();
-            if col_snap_ver < max_l0_version {
-                let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::L0ToColumnar);
-                return;
-            }
+        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+            let mut lock = self.compaction_priority.write().unwrap();
+            *lock = Some(CompactionPriority::L0ToColumnar);
+            return;
         }
         let mut score = 0.0;
         let mut cf_with_highest_score = -1;

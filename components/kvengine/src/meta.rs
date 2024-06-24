@@ -735,11 +735,19 @@ impl ShardMeta {
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
+            meta.schema_file_id = self.schema_file_id;
+            meta.schema_file_ver = self.schema_file_ver;
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
             for (fid, fm) in &old.files {
                 if new_shard.overlap_table(fm.smallest(), fm.biggest()) {
+                    if fm.get_level() == 0
+                        && new_shard.schema_file_id > 0
+                        && old.unconverted_l0s.contains(fid)
+                    {
+                        new_shard.unconverted_l0s.push(*fid);
+                    }
                     new_shard.files.insert(*fid, fm.clone());
                 }
             }
@@ -756,6 +764,8 @@ impl ShardMeta {
         for col_delete in col_change.get_table_deletes() {
             self.files.remove(&col_delete.get_id());
         }
+        self.unconverted_l0s
+            .retain(|unconverted_l0| !comp.row_l0s.contains(unconverted_l0));
         self.columnar_snap_version = self.columnar_snap_version.max(comp.snap_version);
     }
 
@@ -967,6 +977,10 @@ impl ShardMeta {
                 self.range.inner_key_off,
             ) {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+            }
+            if source.schema_file_ver >= self.schema_file_ver {
+                self.schema_file_id = source.schema_file_id;
+                self.schema_file_ver = source.schema_file_ver;
             }
         } else {
             info!(

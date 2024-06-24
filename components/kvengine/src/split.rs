@@ -3,22 +3,22 @@
 use std::{
     cmp::{max, min},
     collections::HashMap,
+    iter::Iterator,
     sync::{
         atomic::{Ordering, Ordering::Release},
         Arc,
     },
 };
-use std::iter::Iterator;
 
 use api_version::{
     api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
     ApiV2, KeyMode, KvFormat,
 };
 use bytes::{Buf, Bytes};
+use collections::HashSet;
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use slog_global::info;
-use collections::HashSet;
 
 use crate::{limiter::RegionLimiter, table::TableExt, *};
 
@@ -111,7 +111,12 @@ impl Engine {
             }
             new_shards.push(Arc::new(new_shard));
         }
-        let unconverted_l0s: HashSet<u64> = old_data.col_levels.unconverted_l0s.iter().map(|l0| l0.id()).collect();
+        let unconverted_l0s: HashSet<u64> = old_data
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|l0| l0.id())
+            .collect();
         for new_shard in &new_shards {
             let new_mem_tbls = new_shard.split_mem_tables(&old_data.mem_tbls);
             let mut new_l0s = vec![];

@@ -362,7 +362,7 @@ impl ColumnarMvccReader {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
-                if version > self.read_ts || handle == prev_handle {
+                if version > self.read_ts || (i > 0 && handle == prev_handle) {
                     self.finish_range(i);
                     continue;
                 }
@@ -613,7 +613,9 @@ impl ColumnarReader for ColumnarMergeReader {
             reader.seek(handle)?;
         }
         self.heap.retain(|r| r.valid());
-        self.init_heap();
+        if !self.heap.is_empty() {
+            self.init_heap();
+        }
         Ok(())
     }
 
@@ -1015,7 +1017,7 @@ mod tests {
                 break;
             }
             read_rows += read;
-            table_builder.add_block(&block);
+            table_builder.append_block(&block, 0);
         }
         let mut file_builder = ColumnarFileBuilder::new(file_id, None);
         file_builder.add_table(table_builder);

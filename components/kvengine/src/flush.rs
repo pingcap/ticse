@@ -259,19 +259,26 @@ impl Engine {
             initial_flush.mut_blob_creates().push(blob_create);
         }
         if let Some(schema_file) = &flush.shard_data.schema_file {
-            let mut schema_meta = SchemaMeta::new();
-            schema_meta.set_file_id(schema_file.get_file_id());
-            schema_meta.set_version(schema_file.get_version());
-            schema_meta.set_keyspace_id(schema_file.get_keyspace_id());
-            initial_flush.set_schema_meta(schema_meta);
-            let unconverted_l0s = flush
-                .shard_data
-                .col_levels
-                .unconverted_l0s
-                .iter()
-                .map(|l0| l0.id())
-                .collect();
-            initial_flush.set_unconverted_l0s(unconverted_l0s);
+            // After split, the schema file may not overlap the schema file anymore.
+            if schema_file.overlap(
+                &task.range.outer_start,
+                &task.range.outer_end,
+                task.range.keyspace_id,
+            ) {
+                let mut schema_meta = SchemaMeta::new();
+                schema_meta.set_file_id(schema_file.get_file_id());
+                schema_meta.set_version(schema_file.get_version());
+                schema_meta.set_keyspace_id(schema_file.get_keyspace_id());
+                initial_flush.set_schema_meta(schema_meta);
+                let unconverted_l0s = flush
+                    .shard_data
+                    .col_levels
+                    .unconverted_l0s
+                    .iter()
+                    .map(|l0| l0.id())
+                    .collect();
+                initial_flush.set_unconverted_l0s(unconverted_l0s);
+            }
         }
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;

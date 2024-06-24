@@ -19,6 +19,10 @@ use crate::{
     limiter::RegionLimiter,
     table::{
         blobtable::blobtable::BlobPrefetcher,
+        columnar::{
+            ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
+            ColumnarTableReader, Schema,
+        },
         memtable::{Hint, WriteBatch},
         sstable::BlockCacheKey,
         table, InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
@@ -962,6 +966,48 @@ impl SnapAccessCore {
 
     pub fn get_limiter(&self) -> &RegionLimiter {
         &self.data.limiter
+    }
+
+    pub fn new_columnar_mvcc_reader(
+        &self,
+        schema: &Schema,
+        read_ts: u64,
+    ) -> Option<ColumnarMvccReader> {
+        if self.columnar_snap_version == 0 {
+            return None;
+        }
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for mem in &self.data.mem_tbls {
+            let skl = mem.get_cf(WRITE_CF);
+            if !skl.is_empty() {
+                let iter = skl.new_iterator(false);
+                let row_reader =
+                    ColumnarRowTableReader::new(self.data.keyspace_id, schema.clone(), iter, false);
+                readers.push(Box::new(row_reader));
+            }
+        }
+        for l0 in &self.data.col_levels.unconverted_l0s {
+            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                let iter = l0_write.new_iterator(false, true);
+                let row_reader =
+                    ColumnarRowTableReader::new(self.data.keyspace_id, schema.clone(), iter, false);
+                readers.push(Box::new(row_reader));
+            }
+        }
+        for columnar_level in &self.data.col_levels.levels {
+            for col_file in &columnar_level.files {
+                let col_reader = ColumnarTableReader::new(
+                    col_file,
+                    schema.table_id,
+                    schema.columns.clone(),
+                    false,
+                );
+                readers.push(Box::new(col_reader));
+            }
+        }
+        let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), schema, read_ts);
+        Some(mvcc_reader)
     }
 }
 

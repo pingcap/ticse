@@ -122,6 +122,12 @@ impl EngineCore {
         if cs.has_update_schema_meta() {
             schema_meta = Some(cs.get_update_schema_meta());
         }
+        if cs.has_columnar_compaction() {
+            let columnar_comp = cs.get_columnar_compaction();
+            for tbl in columnar_comp.get_columnar_change().get_table_creates() {
+                ids.insert(tbl.get_id(), FileMeta::from_table(tbl));
+            }
+        }
         let mut encryption_key = encryption_key;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);

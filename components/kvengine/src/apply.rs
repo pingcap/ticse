@@ -228,6 +228,7 @@ impl EngineCore {
             || cs.has_truncate_ts()
             || cs.has_trim_over_bound()
             || cs.has_major_compaction()
+            || cs.has_columnar_compaction()
         {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, &cs);
@@ -239,6 +240,8 @@ impl EngineCore {
                 self.apply_trim_over_bound(&shard, &cs);
             } else if cs.has_major_compaction() {
                 self.apply_major_compaction(&shard, &cs);
+            } else if cs.has_columnar_compaction() {
+                self.apply_columnar_compaction(&shard, &cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
@@ -250,8 +253,6 @@ impl EngineCore {
             self.apply_restore_shard(&shard, &cs)?;
         } else if cs.has_update_schema_meta() {
             self.apply_update_schema_meta(&shard, &cs);
-        } else if cs.has_columnar_compaction() {
-            self.apply_columnar_compaction(&shard, &cs)?;
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 
@@ -301,7 +302,9 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
-            col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
+            if old_data.schema_file.is_some() {
+                col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
+            }
 
             let new_data = ShardData::new(
                 old_data.range.clone(),
@@ -697,7 +700,7 @@ impl EngineCore {
             data.limiter.clone(),
             data.update_counter + 1,
             data.schema_file.clone(),
-            col_levels.clone(),
+            col_levels,
         );
         shard.set_data(new_data);
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
@@ -728,7 +731,7 @@ impl EngineCore {
             data.limiter.clone(),
             data.update_counter + 1,
             data.schema_file.clone(),
-            col_levels.clone(),
+            col_levels,
         );
         shard.set_data(new_data);
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
@@ -959,39 +962,38 @@ impl EngineCore {
         shard.set_data(new_data);
     }
 
-    fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) -> Result<()> {
+    fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
         let col_comp = cs.get_columnar_compaction();
         let col_change = col_comp.get_columnar_change();
-        if !col_change.get_table_creates().is_empty() || !col_change.get_table_deletes().is_empty()
-        {
-            let old_data = shard.get_data();
-            let mut new_col_levels = old_data.col_levels.clone();
-            let deletes: HashSet<u64> = col_change
-                .get_table_deletes()
-                .iter()
-                .map(|del| del.get_id())
-                .collect();
-            new_col_levels.retain(|c| !deletes.contains(&c.get_file().id()));
-            for create in col_change.get_table_creates() {
-                let col_file = cs.col_files.get(&create.get_id()).unwrap().clone();
-                new_col_levels.add_file(create.get_level() as usize, col_file);
-            }
-            let new_data = ShardData::new(
-                old_data.range.clone(),
-                old_data.mem_tbls.clone(),
-                old_data.l0_tbls.clone(),
-                old_data.blob_tbl_map.clone(),
-                old_data.cfs.clone(),
-                old_data.unloaded_tbls.clone(),
-                old_data.lock_txn_files.clone(),
-                old_data.limiter.clone(),
-                old_data.update_counter + 1,
-                cs.schema_file.clone(),
-                new_col_levels,
-            );
-            shard.set_data(new_data);
+        let old_data = shard.get_data();
+        let mut new_col_levels = old_data.col_levels.clone();
+        let deletes: HashSet<u64> = col_change
+            .get_table_deletes()
+            .iter()
+            .map(|del| del.get_id())
+            .collect();
+        new_col_levels.retain(|c| !deletes.contains(&c.get_file().id()));
+        for create in col_change.get_table_creates() {
+            let col_file = cs.col_files.get(&create.get_id()).unwrap().clone();
+            new_col_levels.add_file(create.get_level() as usize, col_file);
         }
+        new_col_levels
+            .unconverted_l0s
+            .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
+        let new_data = ShardData::new(
+            old_data.range.clone(),
+            old_data.mem_tbls.clone(),
+            old_data.l0_tbls.clone(),
+            old_data.blob_tbl_map.clone(),
+            old_data.cfs.clone(),
+            old_data.unloaded_tbls.clone(),
+            old_data.lock_txn_files.clone(),
+            old_data.limiter.clone(),
+            old_data.update_counter + 1,
+            old_data.schema_file.clone(),
+            new_col_levels,
+        );
+        shard.set_data(new_data);
         store_u64(&shard.col_snap_version, col_comp.get_snap_version());
-        Ok(())
     }
 }
