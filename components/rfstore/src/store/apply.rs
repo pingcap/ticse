@@ -1307,7 +1307,8 @@ impl Applier {
         self.snap.take();
         if let Some(state) = apply.new_role {
             self.on_role_changed(state);
-        } else if let Some((pending_term, is_active)) = self.shard_pending_active {
+        }
+        if let Some((pending_term, is_active)) = self.shard_pending_active {
             if ctx.exec_log_term >= pending_term {
                 self.set_shard_active(ctx, is_active);
                 self.shard_pending_active = None;
