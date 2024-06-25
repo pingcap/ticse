@@ -263,16 +263,12 @@ pub(crate) struct Applier {
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
 
-    /// Shard is waiting to be active until the specified raft log index is
-    /// preprocessed, to make sure that all change sets of previous leader are
-    /// scheduled.
-    ///
-    /// The raft log index is the raft last index at the time the peer become
-    /// leader, which must be the last index of all committed or comitting
-    /// raft entries of previous term.
+    /// Shard is waiting to be active until the raft logs of previous term are
+    /// all been preprocessed, so that all change sets proposed by the previous
+    /// leader are scheduled.
     ///
     /// Note that the `role` of applier is NOT pending.
-    shard_pending_active: Option<u64 /* raft log index */>,
+    shard_pending_active: Option<u64 /* current leader's term */>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1260,17 +1256,12 @@ impl Applier {
         ctx.finish_for(self, results);
     }
 
-    fn on_role_changed(
-        &mut self,
-        ctx: &mut ApplyContext,
-        new_role: StateRole,
-        raft_last_index: u64,
-    ) {
+    fn on_role_changed(&mut self, ctx: &mut ApplyContext, new_role: StateRole) {
         self.role = new_role;
         let is_leader = self.is_leader();
-        if is_leader && ctx.exec_log_index < raft_last_index {
-            info!("{} pending to be active at {}", self.tag(), raft_last_index);
-            self.shard_pending_active = Some(raft_last_index);
+        if is_leader && ctx.exec_log_term < self.term {
+            info!("{} pending to be active", self.tag(); "pending_term" => self.term, "exec_term" => ctx.exec_log_term);
+            self.shard_pending_active = Some(self.term);
             return;
         }
         self.set_shard_active(ctx, is_leader);
@@ -1319,13 +1310,14 @@ impl Applier {
         self.handle_raft_committed_entries(ctx, apply.entries.drain(..));
         self.snap.take();
         if let Some(state) = apply.new_role {
-            self.on_role_changed(ctx, state, apply.region_last_index);
-        } else if let Some(pending_log_index) = self.shard_pending_active {
-            if ctx.exec_log_index >= pending_log_index {
+            self.on_role_changed(ctx, state);
+        } else if let Some(pending_term) = self.shard_pending_active {
+            if ctx.exec_log_term >= pending_term {
                 info!(
-                    "{} resume to be active at {}",
-                    self.tag(),
-                    ctx.exec_log_index
+                    "{} resume to be active",
+                    self.tag();
+                    "term" => ctx.exec_log_term,
+                    "index" => ctx.exec_log_index,
                 );
                 self.set_shard_active(ctx, true);
                 self.shard_pending_active = None;
@@ -2403,11 +2395,11 @@ impl PausedApplyQueue {
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
             if front
-                .last_entry_raft_index()
+                .last_raft_index()
                 .map_or(true, |idx| !Self::index_should_pause(idx, seq))
             {
                 self.queue.pop_front()
-            } else if Self::index_should_pause(front.first_entry_raft_index().unwrap(), seq) {
+            } else if Self::index_should_pause(front.first_raft_index().unwrap(), seq) {
                 None
             } else {
                 front.split_off(seq)
@@ -2580,7 +2572,6 @@ mod tests {
                 new_role: None,
                 cbs,
                 bucket_meta: None,
-                region_last_index: 0,
             }
         }
 

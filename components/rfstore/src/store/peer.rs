@@ -1750,7 +1750,6 @@ impl Peer {
             new_role,
             cbs,
             bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-            region_last_index: self.get_store().last_index(),
         });
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
