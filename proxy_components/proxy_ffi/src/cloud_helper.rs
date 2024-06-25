@@ -9,7 +9,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use engine_traits::CF_RAFT;
-use kvengine::{dfs::Dfs, table::is_deleted, IdVer, Shard, SnapAccess};
+use kvengine::{dfs::Dfs, table::is_deleted, IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY};
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use tikv_util::{
@@ -305,8 +305,7 @@ impl CloudSstReader {
                 self.iter.rewind();
             }
             EngineIteratorSeekType::Last => {
-                let last = self.shard.as_ref().unwrap().range.outer_end.to_vec();
-                self.iter.seek(&last);
+                self.iter.seek(GLOBAL_SHARD_END_KEY);
             }
             EngineIteratorSeekType::Key => {
                 if key.len() == 0 {
