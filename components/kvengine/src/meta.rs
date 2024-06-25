@@ -26,6 +26,7 @@ pub struct ShardMeta {
     pub ver: u64,
     pub range: ShardRange,
     // sequence is the raft log index of the applied change set.
+    // Should be updated and ONLY be updated when LSM is changed.
     pub seq: u64,
     pub(crate) files: HashMap<u64, FileMeta>,
 
