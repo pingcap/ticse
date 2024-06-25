@@ -64,6 +64,10 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const TIDB_LOG_LEVEL: &str = "info";
 
+const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
+const TIFLASH_SERVER_COUNT: usize = 1;
+const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
+
 const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
 const TPCC_WAREHOUSES: usize = 2;
@@ -116,6 +120,12 @@ fn test_random_with_tidb() {
             txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
             txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
         },
+    ));
+
+    runtime.block_on(tc.start_tiflash(
+        TIFLASH_SERVER_COUNT as u16,
+        &dfs_config,
+        TIFLASH_HEALTHY_TIMEOUT,
     ));
 
     let tpc_switch_on = std::env::var(TPC_WORKLOAD_SWITCH_ENV_KEY)
@@ -270,6 +280,8 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
         .map(|s| s.parse().unwrap())
         .unwrap_or(TIDB_STATUS_PORT_DEFAULT);
 
+    let tiflash_bin = std::env::var(TIFLASH_BIN_ENV_KEY).expect("env TIFLASH_BIN is not set");
+
     let max_merge_region_size = REGION_SIZE.div(5);
     let max_merge_region_keys = max_merge_region_size.0 / 100; // Assume 100 bytes per key, about 2000 keys.
     let pd_scheduler_config = PdScheduleConfig {
@@ -295,6 +307,7 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
         PathBuf::from(tidb_bin),
         tidb_port_base,
         tidb_status_port_base,
+        PathBuf::from(tiflash_bin),
         INITIAL_KEYSPACE_COUNT as u16,
         security_config,
     );

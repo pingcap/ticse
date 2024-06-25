@@ -13,6 +13,7 @@ use std::{
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
+use kvengine::dfs::DFSConfig;
 use pd_client::{
     pd_control::{PdControl, PdScheduleConfig},
     PdClient,
@@ -22,7 +23,7 @@ use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tikv_util::{box_err, config::ReadableDuration, info, warn};
 
-use crate::try_wait_result_async;
+use crate::{tiflash::TiFlashServers, try_wait_result_async};
 
 const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;
 
@@ -494,11 +495,13 @@ impl TidbCluster {
         tidb_bin: PathBuf,
         tidb_port_base: u16,
         tidb_status_port_base: u16,
+        tiflash_bin: PathBuf,
         pre_alloc_keyspaces: u16,
         security_conf: &SecurityConfig,
     ) -> Self {
         check_binary("pd_server", &pd_bin);
         check_binary("tidb-server", &tidb_bin);
+        check_binary("tiflash", &tiflash_bin);
 
         let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
         let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
@@ -519,11 +522,13 @@ impl TidbCluster {
             tidb_status_port_base,
             security_mgr,
         );
+        let tiflash = TiFlashServers::new(tiflash_bin, base_path.path().to_owned());
 
         let inner = TidbClusterCore {
             _data_path: base_path,
             pd,
             tidb,
+            tiflash,
         };
 
         Self {
@@ -552,6 +557,7 @@ pub struct TidbClusterCore {
 
     pub pd: PdServers,
     pub tidb: TidbServers,
+    pub tiflash: TiFlashServers,
 }
 
 impl TidbClusterCore {
@@ -575,6 +581,13 @@ impl TidbClusterCore {
                 .start(idx, &pd_endpoints, log_level, options.clone());
         }
         self.tidb.must_all_healthy(timeout).await;
+    }
+
+    pub async fn start_tiflash(&self, count: u16, dfs: &DFSConfig, _timeout: Duration) {
+        let pd_endpoints = self.pd.endpoints();
+        for idx in 0..count {
+            self.tiflash.start(idx, dfs.clone(), &pd_endpoints);
+        }
     }
 }
 
@@ -711,7 +724,11 @@ fn get_idx_from_keyspace_name(name: &str) -> u16 {
 /// Check binaries by running with "-V".
 fn check_binary(name: &str, bin_path: &Path) {
     let mut cmd = Command::new(bin_path);
-    cmd.arg("-V");
+    if name == "tiflash" {
+        cmd.arg("--version");
+    } else {
+        cmd.arg("-V");
+    }
     let output = cmd.output().unwrap_or_else(|e| {
         panic!("check_binary {} at {:?} failed: {:?}", name, bin_path, e);
     });
