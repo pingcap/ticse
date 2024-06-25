@@ -263,7 +263,16 @@ pub(crate) struct Applier {
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
 
-    pending_become_leader: Option<u64 /* raft log index */>,
+    /// Shard is waiting to be active until the specified raft log index is
+    /// preprocessed, to make sure that all change sets of previous leader are
+    /// scheduled.
+    ///
+    /// The raft log index is the raft last index at the time the peer become
+    /// leader, which must be the last index of all committed or comitting
+    /// raft entries of previous term.
+    ///
+    /// Note that the `role` of applier is NOT pending.
+    shard_pending_active: Option<u64 /* raft log index */>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1258,31 +1267,26 @@ impl Applier {
         raft_last_index: u64,
     ) {
         self.role = new_role;
-        if self.is_leader() {
-            if ctx.exec_log_index < raft_last_index {
-                self.pending_become_leader = Some(raft_last_index);
-                info!(
-                    "{} pending to become leader at {}",
-                    self.tag(),
-                    raft_last_index
-                );
-            } else {
-                self.become_leader(ctx);
-            }
-        } else {
-            self.pending_become_leader = None;
-            ctx.engine.set_shard_active(self.region.get_id(), false);
+        let is_leader = self.is_leader();
+        if is_leader && ctx.exec_log_index < raft_last_index {
+            info!("{} pending to be active at {}", self.tag(), raft_last_index);
+            self.shard_pending_active = Some(raft_last_index);
+            return;
         }
+        self.set_shard_active(ctx, is_leader);
+        self.shard_pending_active = None;
     }
 
-    fn become_leader(&self, ctx: &ApplyContext) {
-        debug_assert!(self.is_leader());
+    fn set_shard_active(&self, ctx: &ApplyContext, active: bool) {
         let region_id = self.region.get_id();
-        if let Some((seq, shard_ver)) = self.last_scheduled_compaction() {
-            let id_ver = kvengine::IdVer::new(region_id, shard_ver);
-            ctx.engine.pause_compaction(id_ver, seq);
+        if active {
+            debug_assert!(self.is_leader());
+            if let Some((seq, shard_ver)) = self.last_scheduled_compaction() {
+                let id_ver = kvengine::IdVer::new(region_id, shard_ver);
+                ctx.engine.pause_compaction(id_ver, seq);
+            }
         }
-        ctx.engine.set_shard_active(region_id, true);
+        ctx.engine.set_shard_active(region_id, active);
     }
 
     fn is_leader(&self) -> bool {
@@ -1316,15 +1320,15 @@ impl Applier {
         self.snap.take();
         if let Some(state) = apply.new_role {
             self.on_role_changed(ctx, state, apply.region_last_index);
-        } else if let Some(pending_log_index) = self.pending_become_leader {
+        } else if let Some(pending_log_index) = self.shard_pending_active {
             if ctx.exec_log_index >= pending_log_index {
                 info!(
-                    "{} resume to become leader at {}",
+                    "{} resume to be active at {}",
                     self.tag(),
                     ctx.exec_log_index
                 );
-                self.become_leader(ctx);
-                self.pending_become_leader = None;
+                self.set_shard_active(ctx, true);
+                self.shard_pending_active = None;
             }
         }
         if self.pending_remove {
