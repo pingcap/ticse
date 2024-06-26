@@ -26,10 +26,10 @@ while [[ $# -gt 0 ]]; do
 		RELEASE=0
 		shift
 		;;
-  --env-logger)
-    ENV_LOGGER=1
-    shift
-    ;;
+	--env-logger)
+		ENV_LOGGER=1
+		shift
+		;;
 	--help)
 		show_help
 		exit 0
@@ -42,7 +42,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [ "$ENV_LOGGER" -eq 1 ]; then
-  TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES env-logger"
+	TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES env-logger"
 fi
 
 declare -a BUILD_FLAG

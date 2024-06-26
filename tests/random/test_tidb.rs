@@ -70,12 +70,12 @@ const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
+const TPC_USE_TXN_FILE_RATIO: f64 = 0.8;
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
-const TPC_USE_TXN_FILE_RATIO: f64 = 0.8;
 
 const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
 const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
@@ -84,7 +84,6 @@ const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[test]
 fn test_random_with_tidb() {
-    // let _logger_guard = test_util::init_log_for_test_with_opt(false);
     let _logger_guard = test_util::init_log_for_test_async();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

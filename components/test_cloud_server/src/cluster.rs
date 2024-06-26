@@ -783,9 +783,6 @@ pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> Tik
         .flow_control
         .validate()
         .expect("storage.flow-control is invalid"); // To fill optional arguments.
-
-    config.memory.enable_heap_profiling = false;
-
     config
 }
 

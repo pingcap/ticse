@@ -46,7 +46,8 @@ done
 
 export RUST_BACKTRACE=1
 export LOG_LEVEL=info
-export RUST_LOG="info,raft=debug"
+# Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
+export RUST_LOG="info"
 
 export TPC_WORKLOAD
 export JEPSEN_WORKLOAD
@@ -65,7 +66,7 @@ for i in $(seq -w 1 100000); do
     /random/random-bin test_random_"$TESTNAME" >"$LOG" 2>&1 || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
-        # rm "$LOG"
+        rm "$LOG"
         rm -rf "$TMPDIR" || true
     else
         mv "$LOG" "$LOG_PATH"/error-logs/
