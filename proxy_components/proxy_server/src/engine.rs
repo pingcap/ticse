@@ -1,5 +1,6 @@
+use engine_rocks::RocksEngine;
 use engine_store_ffi::TiFlashEngine;
-use engine_traits::{CfOptionsExt, DbOptions, DbOptionsExt, CF_DEFAULT};
+use engine_traits::{CfOptionsExt, DbOptions, DbOptionsExt, TabletAccessor, CF_DEFAULT};
 use tikv::config::ConfigurableDb;
 
 #[derive(Clone, Debug)]
@@ -51,5 +52,18 @@ impl ConfigurableDb for ProxyRocksEngine {
         let opt = self.inner.get_options_cf(CF_DEFAULT).unwrap(); // FIXME unwrap
         opt.set_block_cache_capacity(capacity as u64)
             .map_err(Box::from)
+    }
+}
+
+impl TabletAccessor<RocksEngine> for ProxyRocksEngine {
+    /// Loop visit all opened tablets by the specified function.
+    fn for_each_opened_tablet(&self, f: &mut (dyn FnMut(u64, u64, &RocksEngine))) {
+        f(0, 0, &self.inner.rocks)
+    }
+
+    /// return true if it's single engine;
+    /// return false if it's a multi-tablet factory;
+    fn is_single_engine(&self) -> bool {
+        true
     }
 }

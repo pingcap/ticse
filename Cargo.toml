@@ -27,18 +27,9 @@ failpoints = [
   "tikv_util/failpoints",
   "engine_rocks/failpoints",
 ]
-cloud-aws = [
-  "encryption_export/cloud-aws",
-  "sst_importer/cloud-aws",
-]
-cloud-gcp = [
-  "encryption_export/cloud-gcp",
-  "sst_importer/cloud-gcp",
-]
-cloud-azure = [
-  "encryption_export/cloud-azure",
-  "sst_importer/cloud-azure",
-]
+cloud-aws = ["encryption_export/cloud-aws", "sst_importer/cloud-aws"]
+cloud-gcp = ["encryption_export/cloud-gcp", "sst_importer/cloud-gcp"]
+cloud-azure = ["encryption_export/cloud-azure", "sst_importer/cloud-azure"]
 testexport = ["raftstore/testexport", "api_version/testexport", "causal_ts/testexport", "engine_traits/testexport"]
 test-engine-kv-rocksdb = [
   "engine_test/test-engine-kv-rocksdb"
@@ -71,6 +62,7 @@ async-trait = "0.1"
 backtrace = "0.3"
 batch-system = { workspace = true }
 byteorder = "1.2"
+bytes = "1.1"
 case_macros = { workspace = true }
 causal_ts = { workspace = true }
 chrono = "0.4"
@@ -90,6 +82,7 @@ engine_traits = { workspace = true }
 engine_traits_tests = { workspace = true }
 error_code = { workspace = true }
 fail = "0.5"
+farmhash = "1.1.5"
 file_system = { workspace = true }
 flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
 futures = { version = "0.3", features = ["thread-pool", "compat"] }
@@ -108,6 +101,8 @@ into_other = { workspace = true }
 itertools = "0.10"
 keyed_priority_queue = "0.4"
 keys = { workspace = true }
+kvengine = { workspace = true }
+kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = "1.3"
 libc = "0.2"
@@ -126,6 +121,7 @@ num-traits = "0.2.14"
 num_cpus = "1"
 online_config = { workspace = true }
 openssl = "0.10"
+overload_protector = { workspace = true }
 parking_lot = "0.12"
 paste = "1.0"
 pd_client = { workspace = true }
@@ -231,7 +227,7 @@ procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229
 # kvproto at the same time.
 # After the PR to kvproto is merged, remember to comment this out and run `cargo update -p kvproto`.
 [patch.'https://github.com/pingcap/kvproto']
-kvproto = { git = "https://github.com/tidbcloud/kvproto.git", branch = "release-7.0-serverless" }
+kvproto = { git = "https://github.com/tidbcloud/kvproto.git", branch = "release-7.5-serverless" }
 
 [workspace]
 members = [
@@ -265,6 +261,7 @@ members = [
   "components/keys",
   "components/log_wrappers",
   "components/online_config",
+  "components/overload_protector",
   "components/panic_hook",
   "components/pd_client",
   "components/profiler",
@@ -350,10 +347,12 @@ gcp = { path = "components/cloud/gcp" }
 into_other = { path = "components/into_other" }
 keys = { path = "components/keys" }
 kvengine = { path = "components/kvengine" }
+kvenginepb = { path = "components/kvenginepb" }
 log_wrappers = { path = "components/log_wrappers" }
 memory_trace_macros = { path = "components/memory_trace_macros" }
 moka = { version = "0.9.6", features = ["future"] }
 online_config = { path = "components/online_config" }
+overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client" }
 profiler = { path = "components/profiler" }

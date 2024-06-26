@@ -85,6 +85,7 @@ dependencies = [
  "codec",
  "engine_traits",
  "kvproto",
+ "log_wrappers",
  "match-template",
  "panic_hook",
  "thiserror",
@@ -388,6 +389,7 @@ dependencies = [
  "azure_core",
  "azure_identity",
  "azure_storage",
+ "azure_storage_blobs",
  "base64 0.13.0",
  "chrono",
  "cloud",
@@ -406,8 +408,9 @@ dependencies = [
 
 [[package]]
 name = "azure_core"
-version = "0.1.0"
-source = "git+https://github.com/Azure/azure-sdk-for-rust#b3c53f4cec4a6b541e49388b51e696dc892f18a3"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c61455ab776eedabfc7e166dda27c6c6bc2a882c043c35817501f1bd7440158"
 dependencies = [
  "async-trait",
  "base64 0.13.0",
@@ -432,8 +435,9 @@ dependencies = [
 
 [[package]]
 name = "azure_identity"
-version = "0.1.0"
-source = "git+https://github.com/Azure/azure-sdk-for-rust#b3c53f4cec4a6b541e49388b51e696dc892f18a3"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebda98657980528a8f0f0f7cc85c88c7dabc160e026bf258d06e54b77b698b08"
 dependencies = [
  "async-timer",
  "async-trait",
@@ -452,7 +456,8 @@ dependencies = [
 [[package]]
 name = "azure_storage"
 version = "0.1.0"
-source = "git+https://github.com/Azure/azure-sdk-for-rust#b3c53f4cec4a6b541e49388b51e696dc892f18a3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22c413e8459badf86c9e6e0c84f5894609663bcc8fa5eb1e49bfb985273dac58"
 dependencies = [
  "RustyXML",
  "async-trait",
@@ -463,9 +468,33 @@ dependencies = [
  "futures 0.3.15",
  "http",
  "log",
- "md5",
  "once_cell",
  "ring 0.16.16",
+ "serde",
+ "serde-xml-rs",
+ "serde_derive",
+ "serde_json",
+ "thiserror",
+ "url",
+ "uuid 0.8.2",
+]
+
+[[package]]
+name = "azure_storage_blobs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a70ec6fab8a2cae5d774098267870c0f3fbef1cb63cac12afab38b8c17cc8d97"
+dependencies = [
+ "RustyXML",
+ "azure_core",
+ "azure_storage",
+ "base64 0.13.0",
+ "bytes",
+ "chrono",
+ "futures 0.3.15",
+ "http",
+ "log",
+ "md5",
  "serde",
  "serde-xml-rs",
  "serde_derive",
@@ -1717,6 +1746,7 @@ dependencies = [
 name = "engine_store_ffi"
 version = "0.0.1"
 dependencies = [
+ "api_version",
  "batch-system",
  "bitflags 1.3.2",
  "byteorder",
@@ -1959,7 +1989,7 @@ dependencies = [
 [[package]]
 name = "etcd-client"
 version = "0.10.2"
-source = "git+https://github.com/pingcap/etcd-client?rev=41d393c32a7a7c728550cee1d9a138dafe6f3e27#41d393c32a7a7c728550cee1d9a138dafe6f3e27"
+source = "git+https://github.com/pingcap/etcd-client?rev=14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e#14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e"
 dependencies = [
  "http",
  "hyper",
@@ -3162,12 +3192,12 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.0-serverless#072a36fd5b6ee5cc6b11e2e6aacbbad45843bd55"
+source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.5-serverless#3bb337ea31a53967d20148eea2a0b3b99d2cd7f0"
 dependencies = [
  "futures 0.3.15",
  "grpcio",
  "protobuf",
- "protobuf-build 0.13.0",
+ "protobuf-build 0.14.0",
  "raft-proto",
 ]
 
@@ -4176,6 +4206,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "overload_protector"
+version = "0.1.0"
+dependencies = [
+ "online_config",
+ "serde",
+ "serde_derive",
+ "slog",
+ "slog-global",
+ "tikv_util",
+ "txn_types",
+]
+
+[[package]]
 name = "page_size"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4769,7 +4812,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b2be70fa994657539e3c872cc54363c9bf28b0d7a7f774df70e9fd760df3bc4"
 dependencies = [
  "bitflags 1.3.2",
- "grpcio-compiler",
  "protobuf",
  "protobuf-codegen",
  "regex",
@@ -4782,6 +4824,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fb3c02f54ecaf12572c1a60dbdb36b1f8f713a16105881143f2be84cca5bbe3"
 dependencies = [
  "bitflags 1.3.2",
+ "grpcio-compiler",
  "protobuf",
  "protobuf-codegen",
  "regex",
@@ -6097,9 +6140,9 @@ dependencies = [
 
 [[package]]
 name = "serde-xml-rs"
-version = "0.4.1"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0bf1ba0696ccf0872866277143ff1fd14d22eec235d2b23702f95e6660f7dfa"
+checksum = "65162e9059be2f6a3421ebbb4fef3e74b7d9e7c60c50a0e292c6239f19f1edfa"
 dependencies = [
  "log",
  "serde",
@@ -7225,10 +7268,12 @@ dependencies = [
  "bitflags 1.3.2",
  "boolinator",
  "bstr",
+ "bytemuck",
  "chrono",
  "chrono-tz",
  "codec",
  "collections",
+ "criterion",
  "encoding_rs 0.8.29 (git+https://github.com/xiongjiwei/encoding_rs.git?rev=68e0bc5a72a37a78228d80cd98047326559cf43c)",
  "error_code",
  "hex 0.4.2",
@@ -7333,6 +7378,7 @@ dependencies = [
  "backtrace",
  "batch-system",
  "byteorder",
+ "bytes",
  "case_macros",
  "causal_ts",
  "chrono",
@@ -7353,6 +7399,7 @@ dependencies = [
  "error_code",
  "example_coprocessor_plugin",
  "fail",
+ "farmhash",
  "file_system",
  "flate2",
  "futures 0.3.15",
@@ -7372,6 +7419,8 @@ dependencies = [
  "itertools 0.10.0",
  "keyed_priority_queue",
  "keys",
+ "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "libc 0.2.155",
@@ -7390,6 +7439,7 @@ dependencies = [
  "num_cpus",
  "online_config",
  "openssl",
+ "overload_protector",
  "panic_hook",
  "parking_lot 0.12.1",
  "paste",
@@ -7517,6 +7567,8 @@ dependencies = [
  "futures 0.3.15",
  "into_other",
  "keys",
+ "kvengine",
+ "kvenginepb",
  "kvproto",
  "log_wrappers",
  "panic_hook",

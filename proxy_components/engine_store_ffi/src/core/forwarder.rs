@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use dashmap::DashMap;
-use kvengine::txn_chunk_manager::{self, TxnChunkManager};
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use kvenginepb::TxnFileRef;
 
 use crate::core::common::*;
@@ -141,7 +141,7 @@ impl<T: Transport + 'static, ER: RaftEngine> Clone for ProxyForwarder<T, ER> {
             snap_mgr: self.snap_mgr.clone(),
             packed_envs: self.packed_envs.clone(),
             debug_struct: self.debug_struct.clone(),
-            txn_chunk_mgr: self.txn_trunk_mgr.clone(),
+            txn_chunk_mgr: self.txn_chunk_mgr.clone(),
             txn_files: self.txn_files.clone(),
         }
     }

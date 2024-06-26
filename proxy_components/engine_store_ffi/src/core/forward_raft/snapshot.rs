@@ -1,7 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use proxy_ffi::interfaces_ffi::SSTReaderPtr;
-
 use crate::{
     core::{common::*, PrehandleTask, ProxyForwarder, PtrWrapper},
     fatal,
