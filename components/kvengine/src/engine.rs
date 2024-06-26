@@ -96,8 +96,8 @@ impl Engine {
             panic!("path {:?} is not dir", &opts.local_dir);
         }
         let lock_path = opts.local_dir.join("LOCK");
-        let mut x = fslock::LockFile::open(&lock_path)?;
-        x.lock()?;
+        let mut x = fslock::LockFile::open(&lock_path).ctx("engine.open.open_lockfile")?;
+        x.lock().ctx("engine.open.lock")?;
         let mut max_capacity = opts.max_block_cache_size as usize;
         if max_capacity < 512 * opts.table_builder_options.block_size {
             max_capacity = 512 * opts.table_builder_options.block_size;
@@ -762,6 +762,11 @@ impl EngineCore {
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
+    }
+
+    #[inline]
+    pub fn pause_compaction(&self, id_ver: IdVer, seq: u64) {
+        self.send_compact_msg(CompactMsg::Pause { id_ver, seq });
     }
 
     pub fn get_cache_size(&self) -> u64 {
