@@ -116,10 +116,6 @@ where
         router: RT,
         pd_client: Arc<PDC>,
         concurrency_manager: ConcurrencyManager,
-        // Required by Leadership Resolver.
-        env: Arc<Environment>,
-        region_read_progress: RegionReadProgressRegistry,
-        security_mgr: Arc<SecurityManager>,
     ) -> Self {
         crate::metrics::STREAM_ENABLED.inc();
         let pool = create_tokio_runtime((config.num_threads / 2).max(1), "backup-stream")
@@ -156,14 +152,6 @@ where
         let initial_scan_throughput_quota = Limiter::new(limit);
         info!("the endpoint of stream backup started"; "path" => %config.temp_path);
         let subs = SubscriptionTracer::default();
-        let leadership_resolver = LeadershipResolver::new(
-            store_id,
-            Arc::clone(&pd_client) as _,
-            env,
-            security_mgr,
-            region_read_progress,
-            Duration::from_secs(60),
-        );
         let (region_operator, op_loop) = RegionSubscriptionManager::start(
             InitialDataLoader::new(
                 router.clone(),
@@ -179,7 +167,6 @@ where
             meta_client.clone(),
             pd_client.clone(),
             ((config.num_threads + 1) / 2).max(1),
-            leadership_resolver,
         );
         pool.spawn(op_loop);
         let mut checkpoint_mgr = CheckpointManager::default();

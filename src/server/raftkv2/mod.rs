@@ -215,14 +215,13 @@ impl<EK: KvEngine, ER: RaftEngine> tikv_kv::Engine for RaftKv2<EK, ER> {
         on_applied: Option<tikv_kv::OnAppliedCb>,
     ) -> Self::WriteRes {
         let region_id = ctx.region_id;
-        ASYNC_REQUESTS_COUNTER_VEC.write.all.inc();
         let begin_instant = Instant::now_coarse();
         let mut header = Box::new(new_request_header(ctx));
         let mut flags = 0;
         if batch.extra.one_pc {
             flags |= WriteBatchFlags::ONE_PC.bits();
         }
-        if batch.extra.allowed_in_flashback {
+        if batch.extra.for_flashback {
             flags |= WriteBatchFlags::FLASHBACK.bits();
         }
         header.set_flags(flags);
@@ -265,16 +264,8 @@ impl<EK: KvEngine, ER: RaftEngine> tikv_kv::Engine for RaftKv2<EK, ER> {
         .inspect(move |ev| {
             let WriteEvent::Finished(res) = ev else { return };
             match res {
-                Ok(()) => {
-                    ASYNC_REQUESTS_COUNTER_VEC.write.success.inc();
-                    ASYNC_REQUESTS_DURATIONS_VEC
-                        .write
-                        .observe(begin_instant.saturating_elapsed_secs());
-                }
-                Err(e) => {
-                    let status_kind = get_status_kind_from_engine_error(e);
-                    ASYNC_REQUESTS_COUNTER_VEC.write.get(status_kind).inc();
-                }
+                Ok(()) => {}
+                Err(e) => {}
             }
         })
     }

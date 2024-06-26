@@ -56,15 +56,11 @@ impl<ER: RaftEngine, T: RaftExtension> Service<ER, T> {
     /// `GcWorker`.
     pub fn new(
         engines: Engines<RocksEngine, ER>,
-        kv_statistics: Option<Arc<RocksStatistics>>,
-        raft_statistics: Option<Arc<RocksStatistics>>,
         pool: Handle,
         raft_router: T,
         cfg_controller: ConfigController,
     ) -> Self {
         let mut debugger = Debugger::new(engines, cfg_controller);
-        debugger.set_kv_statistics(kv_statistics);
-        debugger.set_raft_statistics(raft_statistics);
         Service {
             pool,
             debugger,

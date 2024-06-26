@@ -5,13 +5,14 @@
 //! some cases it's unavoidable to access raft interface somehow. This module
 //! supports the access pattern via extension.
 
+use engine_traits::{KvEngine, RaftEngine};
 use futures::future::BoxFuture;
 use kvproto::{
     metapb::{Region, RegionEpoch},
     raft_serverpb::RaftMessage,
 };
 use raft::SnapshotStatus;
-use raftstore::store::region_meta::RegionMeta;
+use raftstore::store::{region_meta::RegionMeta, RaftRouter};
 
 use crate::Result;
 
@@ -60,6 +61,13 @@ pub trait RaftExtension: Clone + Send {
     fn check_consistency(&self, _region_id: u64) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move { Err(box_err!("consistency check is not supported")) })
     }
+}
+
+impl<EK, ER> RaftExtension for RaftRouter<EK, ER>
+where
+    EK: KvEngine,
+    ER: RaftEngine,
+{
 }
 
 /// An extension that does nothing or panic on all operations.

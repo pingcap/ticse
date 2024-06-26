@@ -15,8 +15,8 @@ use kvproto::kvrpcpb::{
 };
 use tikv_kv::SnapshotExt;
 use txn_types::{
-    insert_old_value_if_resolved, Key, Mutation, OldValue, OldValues, TimeStamp, TxnExtra, Write,
-    WriteType,
+    insert_old_value_if_resolved, Key, Mutation, OldValue, OldValues, ReqType, TimeStamp, TxnExtra,
+    Write, WriteType,
 };
 
 use super::ReaderWithStats;
@@ -73,6 +73,8 @@ command! {
             /// Assertions is a mechanism to check the constraint on the previous version of data
             /// that must be satisfied as long as data is consistent.
             assertion_level: AssertionLevel,
+            /// Used in File based transaction.
+            txn_file_chunks: Vec<u64>,
         }
 }
 
@@ -80,7 +82,7 @@ impl std::fmt::Display for Prewrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "kv::command::prewrite mutations({:?}) primary({:?}) secondary_len({:?})@ {} {} {} {} {} {} {} {:?} | {:?}",
+            "kv::command::prewrite mutations({:?}) primary({:?}) secondary_len({:?})@ {} {} {} {} {} {} {} {:?} {:?} | {:?}",
             self.mutations,
             log_wrappers::Value::key(self.primary.as_slice()),
             self.secondary_keys.as_ref().map(|sk| sk.len()),
@@ -92,6 +94,7 @@ impl std::fmt::Display for Prewrite {
             self.max_commit_ts,
             self.try_one_pc,
             self.assertion_level,
+            self.txn_file_chunks,
             self.ctx,
         )
     }
@@ -122,6 +125,7 @@ impl Prewrite {
             None,
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -145,6 +149,7 @@ impl Prewrite {
             None,
             true,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -168,6 +173,7 @@ impl Prewrite {
             None,
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -190,6 +196,7 @@ impl Prewrite {
             None,
             false,
             AssertionLevel::Off,
+            vec![],
             ctx,
         )
     }
@@ -243,6 +250,10 @@ impl CommandExt for Prewrite {
     }
 
     gen_lock!(mutations: multiple(|x| x.key()));
+
+    fn can_build_txn_file(&self) -> bool {
+        !self.txn_file_chunks.is_empty()
+    }
 }
 
 impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for Prewrite {
@@ -672,13 +683,13 @@ impl<K: PrewriteKind> Prewriter<K> {
                 old_values: self.old_values,
                 // Set one_pc flag in TxnExtra to let CDC skip handling the resolver.
                 one_pc: self.try_one_pc,
-                allowed_in_flashback: false,
+                req_type: ReqType::Prewrite,
+                for_flashback: false,
             };
             // Here the lock guards are taken and will be released after the write finishes.
             // If an error (KeyIsLocked or WriteConflict) occurs before, these lock guards
             // are dropped along with `txn` automatically.
             let lock_guards = txn.take_guards();
-            let new_acquired_locks = txn.take_new_locks();
             let mut to_be_write = WriteData::new(txn.into_modifies(), extra);
             to_be_write.set_disk_full_opt(self.ctx.get_disk_full_opt());
 
@@ -689,7 +700,6 @@ impl<K: PrewriteKind> Prewriter<K> {
                 pr,
                 lock_info: vec![],
                 released_locks,
-                new_acquired_locks,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
             }
@@ -709,7 +719,6 @@ impl<K: PrewriteKind> Prewriter<K> {
                 pr,
                 lock_info: vec![],
                 released_locks: ReleasedLocks::new(),
-                new_acquired_locks: vec![],
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
             }
@@ -873,9 +882,8 @@ fn handle_1pc_locks(txn: &mut MvccTxn, commit_ts: TimeStamp) -> ReleasedLocks {
 
 /// Change all 1pc locks in txn to 2pc locks.
 pub(in crate::storage::txn) fn fallback_1pc_locks(txn: &mut MvccTxn) {
-    for (key, lock, remove_pessimistic_lock) in std::mem::take(&mut txn.locks_for_1pc) {
-        let is_new_lock = !remove_pessimistic_lock;
-        txn.put_lock(key, &lock, is_new_lock);
+    for (key, lock, _) in std::mem::take(&mut txn.locks_for_1pc) {
+        txn.put_lock(key, &lock);
     }
 }
 
@@ -1110,6 +1118,7 @@ mod tests {
             None,
             true,
             AssertionLevel::Off,
+            vec![],
             ctx,
         );
         prewrite_command(&mut engine, cm, &mut statistics, cmd).unwrap();
@@ -1380,6 +1389,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
 
@@ -1413,6 +1423,7 @@ mod tests {
                 Some(vec![k2.to_vec()]),
                 false,
                 AssertionLevel::Off,
+                vec![],
                 Context::default(),
             );
 
@@ -1712,6 +1723,7 @@ mod tests {
                     secondary_keys,
                     case.one_pc,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 )
             };
@@ -1827,6 +1839,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let context = WriteContext {
@@ -2238,6 +2251,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let context = WriteContext {
@@ -2468,6 +2482,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let context = WriteContext {

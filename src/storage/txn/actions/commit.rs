@@ -8,6 +8,7 @@ use crate::storage::{
         metrics::{MVCC_CONFLICT_COUNTER, MVCC_DUPLICATE_CMD_COUNTER_VEC},
         ErrorInner, LockType, MvccTxn, ReleasedLock, Result as MvccResult, SnapshotReader,
     },
+    txn::commands::find_mvcc_infos_by_key,
     Snapshot,
 };
 
@@ -47,11 +48,15 @@ pub fn commit<S: Snapshot>(
             // lock again(due to WriteConflict). If the transaction is committed, we should
             // commit this pessimistic lock too.
             if lock.lock_type == LockType::Pessimistic {
+                let (_, writes, _) =
+                    find_mvcc_infos_by_key(reader, &key, TimeStamp::max()).unwrap();
                 warn!(
                     "commit a pessimistic lock with Lock type";
                     "key" => %key,
                     "start_ts" => reader.start_ts,
                     "commit_ts" => commit_ts,
+                    "lock" => ?lock,
+                    "writes" => ?writes,
                 );
                 // Commit with WriteType::Lock.
                 lock.lock_type = LockType::Lock;
@@ -87,10 +92,14 @@ pub fn commit<S: Snapshot>(
             };
         }
     };
+    let short_value = match reader.cloud_reader {
+        Some(_) => None, // cloud reader doesn't need to put short value to commit entry.
+        None => lock.short_value.take(),
+    };
     let mut write = Write::new(
         WriteType::from_lock_type(lock.lock_type).unwrap(),
         reader.start_ts,
-        lock.short_value.take(),
+        short_value,
     )
     .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
     .set_txn_source(lock.txn_source);

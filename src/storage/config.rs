@@ -6,6 +6,10 @@ use std::{cmp::max, error::Error};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
+use kvengine::config::{
+    DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
+    DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
+};
 use kvproto::kvrpcpb::ApiVersion;
 use libc::c_int;
 use online_config::OnlineConfig;
@@ -14,7 +18,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
-use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE, RAFTSTORE_V2_BLOCK_CACHE_RATE};
+use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
 
 pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
@@ -31,6 +35,9 @@ const DEFAULT_SCHED_PENDING_WRITE_MB: u64 = 100;
 const DEFAULT_RESERVED_SPACE_GB: u64 = 5;
 const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 
+pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.1;
+pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.15;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineType {
@@ -45,8 +52,6 @@ pub enum EngineType {
 pub struct Config {
     #[online_config(skip)]
     pub data_dir: String,
-    #[online_config(skip)]
-    pub engine: EngineType,
     // Replaced by `GcConfig.ratio_threshold`. Keep it for backward compatibility.
     #[online_config(skip)]
     pub gc_ratio_threshold: f64,
@@ -85,15 +90,10 @@ impl Default for Config {
         let cpu_num = SysQuota::cpu_cores_quota();
         Config {
             data_dir: DEFAULT_DATA_DIR.to_owned(),
-            engine: EngineType::RaftKv,
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
-            scheduler_worker_pool_size: if cpu_num >= 16.0 {
-                8
-            } else {
-                cpu_num.clamp(1., 4.) as usize
-            },
+            scheduler_worker_pool_size: (cpu_num / 2.).clamp(1., 8.) as usize,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
@@ -141,6 +141,7 @@ impl Config {
                 ).into()
             );
         }
+        self.flow_control.validate()?;
         self.io_rate_limit.validate()?;
 
         Ok(())
@@ -186,17 +187,77 @@ pub struct FlowControlConfig {
     pub memtables_threshold: u64,
     #[online_config(skip)]
     pub l0_files_threshold: u64,
+
+    // Store level flow controls:
+    #[online_config(skip)]
+    pub soft_store_mem_limit: Option<ReadableSize>,
+    #[online_config(skip)]
+    pub hard_store_mem_limit: Option<ReadableSize>,
+
+    // Region level flow controls:
+    #[online_config(skip)]
+    pub soft_region_mem_limit: ReadableSize,
+    #[online_config(skip)]
+    pub hard_region_mem_limit: ReadableSize,
+    // Max speed limit of single region when size of memory usage reaches `soft_region_mem_limit`,
+    // per second.
+    #[online_config(skip)]
+    pub max_region_speed_limit: ReadableSize,
+    // Min speed limit of single region when size of memory usage reaches `hard_region_mem_limit`,
+    // per second.
+    #[online_config(skip)]
+    pub min_region_speed_limit: ReadableSize,
 }
 
 impl Default for FlowControlConfig {
     fn default() -> FlowControlConfig {
         FlowControlConfig {
-            enable: true,
+            enable: false,
             soft_pending_compaction_bytes_limit: ReadableSize::gb(192),
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
             l0_files_threshold: 20,
+            soft_store_mem_limit: None,
+            hard_store_mem_limit: None,
+            soft_region_mem_limit: ReadableSize::mb(DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB),
+            hard_region_mem_limit: ReadableSize::mb(DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB),
+            max_region_speed_limit: ReadableSize::mb(DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC),
+            min_region_speed_limit: ReadableSize::mb(DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC),
         }
+    }
+}
+
+impl FlowControlConfig {
+    pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
+        let total_mem = SysQuota::memory_limit_in_bytes() as f64;
+        if self.soft_store_mem_limit.is_none() {
+            let limit = (total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64;
+            self.soft_store_mem_limit = Some(ReadableSize(limit));
+        }
+        if self.hard_store_mem_limit.is_none() {
+            let limit = (total_mem * HARD_STORE_MEM_LIMIT_RATE) as u64;
+            self.hard_store_mem_limit = Some(ReadableSize(limit));
+        }
+        if self.soft_store_mem_limit.unwrap() > self.hard_store_mem_limit.unwrap() {
+            return Err(
+                    "storage.flow-control.soft-store-mem-limit should be less than or equal to storage.flow-control.hard-store-mem-limit."
+                        .into(),
+                );
+        }
+
+        if self.soft_region_mem_limit.0 > self.hard_region_mem_limit.0 {
+            return Err(
+                    "storage.flow-control.soft-region-mem-limit should be less than or equal to storage.flow-control.hard-region-mem-limit."
+                        .into(),
+                );
+        }
+        if self.min_region_speed_limit.0 > self.max_region_speed_limit.0 {
+            return Err(
+                    "storage.flow-control.min-region-speed-limit should be less than or equal to storage.flow-control.max-region-speed-limit."
+                        .into(),
+                );
+        }
+        Ok(())
     }
 }
 
@@ -205,7 +266,7 @@ impl Default for FlowControlConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct BlockCacheConfig {
     #[online_config(skip)]
-    pub shared: Option<bool>,
+    pub shared: bool,
     pub capacity: Option<ReadableSize>,
     #[online_config(skip)]
     pub num_shard_bits: i32,
@@ -220,7 +281,7 @@ pub struct BlockCacheConfig {
 impl Default for BlockCacheConfig {
     fn default() -> BlockCacheConfig {
         BlockCacheConfig {
-            shared: None,
+            shared: true,
             capacity: None,
             num_shard_bits: 6,
             strict_capacity_limit: false,
@@ -240,18 +301,14 @@ impl BlockCacheConfig {
         }
     }
 
-    pub fn build_shared_cache(&self, engine_type: EngineType) -> Cache {
-        if self.shared == Some(false) {
-            warn!("storage.block-cache.shared is deprecated, cache is always shared.");
+    pub fn build_shared_cache(&self) -> Option<Cache> {
+        if !self.shared {
+            return None;
         }
         let capacity = match self.capacity {
             None => {
                 let total_mem = SysQuota::memory_limit_in_bytes();
-                if engine_type == EngineType::RaftKv2 {
-                    ((total_mem as f64) * RAFTSTORE_V2_BLOCK_CACHE_RATE) as usize
-                } else {
-                    ((total_mem as f64) * BLOCK_CACHE_RATE) as usize
-                }
+                ((total_mem as f64) * BLOCK_CACHE_RATE) as usize
             }
             Some(c) => c.0 as usize,
         };
@@ -263,7 +320,7 @@ impl BlockCacheConfig {
         if let Some(allocator) = self.new_memory_allocator() {
             cache_opts.set_memory_allocator(allocator);
         }
-        Cache::new_lru_cache(cache_opts)
+        Some(Cache::new_lru_cache(cache_opts))
     }
 
     fn new_memory_allocator(&self) -> Option<MemoryAllocator> {

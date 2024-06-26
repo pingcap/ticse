@@ -497,6 +497,7 @@ impl From<ErrorHeaderKind> for RequestStatusKind {
             ErrorHeaderKind::StoreNotMatch => RequestStatusKind::err_store_not_match,
             ErrorHeaderKind::RaftEntryTooLarge => RequestStatusKind::err_raft_entry_too_large,
             ErrorHeaderKind::Other => RequestStatusKind::err_other,
+            _ => RequestStatusKind::err_other,
         }
     }
 }

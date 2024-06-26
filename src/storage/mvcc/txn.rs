@@ -5,7 +5,6 @@ use std::fmt;
 
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use kvproto::kvrpcpb::LockInfo;
 use txn_types::{Key, Lock, PessimisticLock, TimeStamp, Value};
 
 use super::metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM};
@@ -65,11 +64,6 @@ pub struct MvccTxn {
     // `writes`, so it can be further processed. The elements are tuples representing
     // (key, lock, remove_pessimistic_lock)
     pub(crate) locks_for_1pc: Vec<(Key, Lock, bool)>,
-    // Collects the information of locks that are acquired in this MvccTxn. Locks that already
-    // exists but updated in this MvccTxn won't be collected. The collected information will be
-    // used to update the lock waiting information and redo deadlock detection, if there are some
-    // pessimistic lock requests waiting on the keys.
-    pub(crate) new_locks: Vec<LockInfo>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -90,8 +84,7 @@ impl MvccTxn {
             start_ts,
             write_size: 0,
             modifies: vec![],
-            locks_for_1pc: vec![],
-            new_locks: vec![],
+            locks_for_1pc: Vec::new(),
             concurrency_manager,
             guards: vec![],
         }
@@ -106,10 +99,6 @@ impl MvccTxn {
         std::mem::take(&mut self.guards)
     }
 
-    pub fn take_new_locks(&mut self) -> Vec<LockInfo> {
-        std::mem::take(&mut self.new_locks)
-    }
-
     pub fn write_size(&self) -> usize {
         self.write_size
     }
@@ -118,12 +107,7 @@ impl MvccTxn {
         self.modifies.len() == 0 && self.locks_for_1pc.len() == 0
     }
 
-    // Write a lock. If the key doesn't have lock before, `is_new` should be set.
-    pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock, is_new: bool) {
-        if is_new {
-            self.new_locks
-                .push(lock.clone().into_lock_info(key.to_raw().unwrap()));
-        }
+    pub(crate) fn put_lock(&mut self, key: Key, lock: &Lock) {
         let write = Modify::Put(CF_LOCK, key, lock.to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);
@@ -133,13 +117,7 @@ impl MvccTxn {
         self.locks_for_1pc.push((key, lock, remove_pessimstic_lock));
     }
 
-    // Write a pessimistic lock. If the key doesn't have lock before, `is_new`
-    // should be set.
-    pub(crate) fn put_pessimistic_lock(&mut self, key: Key, lock: PessimisticLock, is_new: bool) {
-        if is_new {
-            self.new_locks
-                .push(lock.to_lock().into_lock_info(key.to_raw().unwrap()));
-        }
+    pub(crate) fn put_pessimistic_lock(&mut self, key: Key, lock: PessimisticLock) {
         self.modifies.push(Modify::PessimisticLock(key, lock))
     }
 
@@ -147,7 +125,10 @@ impl MvccTxn {
     /// committing, a non-zero `commit_ts` needs to be provided; otherwise if
     /// the lock is removed due to rolling back, `commit_ts` must be set to
     /// zero.
-    pub(crate) fn unlock_key(
+    ///
+    /// Note: This method is also used by resolving locks during restoring
+    /// keyspace.
+    pub fn unlock_key(
         &mut self,
         key: Key,
         pessimistic: bool,
@@ -172,7 +153,9 @@ impl MvccTxn {
         self.modifies.push(write);
     }
 
-    pub(crate) fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value) {
+    /// Note: This method is also used by resolving locks during restoring
+    /// keyspace.
+    pub fn put_write(&mut self, key: Key, ts: TimeStamp, value: Value) {
         let write = Modify::Put(CF_WRITE, key.append_ts(ts), value);
         self.write_size += write.size();
         self.modifies.push(write);
@@ -195,38 +178,39 @@ impl MvccTxn {
     /// record by checking the information in the lock.
     pub(crate) fn mark_rollback_on_mismatching_lock(
         &mut self,
-        key: &Key,
-        mut lock: Lock,
-        is_protected: bool,
+        _key: &Key,
+        mut _lock: Lock,
+        _is_protected: bool,
     ) {
-        assert_ne!(lock.ts, self.start_ts);
+        // No need to do it because of the extra-cf.
 
-        if !is_protected {
-            // A non-protected rollback record is ok to be overwritten, so do nothing in
-            // this case.
-            return;
-        }
-
-        if self.start_ts < lock.min_commit_ts {
-            // The rollback will surely not be overwritten by committing the lock. Do
-            // nothing.
-            return;
-        }
-
-        if !lock.use_async_commit {
-            // Currently only async commit may use calculated commit_ts. Do nothing if it's
-            // not a async commit transaction.
-            return;
-        }
-
-        lock.rollback_ts.push(self.start_ts);
-        self.put_lock(key.clone(), &lock, false);
+        // assert_ne!(lock.ts, self.start_ts);
+        //
+        // if !is_protected {
+        // A non-protected rollback record is ok to be overwritten, so do
+        // nothing in this case.
+        // return;
+        // }
+        //
+        // if self.start_ts < lock.min_commit_ts {
+        // The rollback will surely not be overwritten by committing the lock.
+        // Do nothing.
+        // return;
+        // }
+        //
+        // if !lock.use_async_commit {
+        // Currently only async commit may use calculated commit_ts. Do nothing
+        // if it's not a async commit transaction.
+        // return;
+        // }
+        //
+        // lock.rollback_ts.push(self.start_ts);
+        // self.put_lock(key.clone(), &lock);
     }
 
     pub(crate) fn clear(&mut self) {
         self.write_size = 0;
         self.modifies.clear();
-        self.new_locks.clear();
         self.locks_for_1pc.clear();
         self.guards.clear();
     }

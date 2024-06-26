@@ -38,15 +38,14 @@ use cdc::{CdcConfigManager, MemoryQuota};
 use concurrency_manager::ConcurrencyManager;
 use encryption_export::{data_key_manager_from_config, DataKeyManager};
 use engine_rocks::{
-    flush_engine_statistics, from_rocks_compression_type,
+    from_rocks_compression_type,
     raw::{Cache, Env},
-    FlowInfo, RocksEngine, RocksStatistics,
+    FlowInfo, RocksEngine,
 };
 use engine_rocks_helper::sst_recovery::{RecoveryRunner, DEFAULT_CHECK_INTERVAL};
 use engine_traits::{
-    CachedTablet, CfOptions, CfOptionsExt, Engines, FlowControlFactorsExt, KvEngine, MiscExt,
-    RaftEngine, SingletonFactory, StatisticsReporter, TabletContext, TabletRegistry, CF_DEFAULT,
-    CF_LOCK, CF_WRITE,
+    CfOptions, CfOptionsExt, Engines, FlowControlFactorsExt, KvEngine, MiscExt, RaftEngine,
+    TabletAccessor, TabletFactory, CF_DEFAULT, CF_LOCK, CF_WRITE,
 };
 use error_code::ErrorCodeExt;
 use file_system::{
@@ -58,8 +57,8 @@ use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
-    debugpb::create_debug, diagnosticspb::create_diagnostics, import_sstpb::create_import_sst,
-    kvrpcpb::ApiVersion, logbackuppb::create_log_backup, recoverdatapb::create_recover_data,
+    debugpb::create_debug, import_sstpb::create_import_sst, kvrpcpb::ApiVersion,
+    logbackuppb::create_log_backup, recoverdatapb::create_recover_data,
     resource_usage_agent::create_resource_metering_pub_sub,
 };
 use pd_client::{PdClient, RpcClient};
@@ -82,9 +81,6 @@ use raftstore::{
     },
     RaftRouterCompactedEventSender,
 };
-use resource_control::{
-    ResourceGroupManager, ResourceManagerService, MIN_PRIORITY_UPDATE_INTERVAL,
-};
 use security::SecurityManager;
 use snap_recovery::RecoveryService;
 use tikv::{
@@ -92,16 +88,15 @@ use tikv::{
     coprocessor::{self, MEMTRACE_ROOT as MEMTRACE_COPROCESSOR},
     coprocessor_v2,
     import::{ImportSstService, SstImporter},
-    read_pool::{
-        build_yatp_read_pool, ReadPool, ReadPoolConfigManager, UPDATE_EWMA_TIME_SLICE_INTERVAL,
-    },
+    read_pool::{build_yatp_read_pool, ReadPool, ReadPoolConfigManager},
     server::{
         config::{Config as ServerConfig, ServerConfigManager},
+        create_raft_storage,
         gc_worker::{AutoGcConfig, GcWorker},
         lock_manager::LockManager,
         raftkv::ReplicaReadLockChecker,
         resolve,
-        service::{DebugService, DiagnosticsService},
+        service::DebugService,
         status_server::StatusServer,
         ttl::TtlChecker,
         KvEngineFactoryBuilder, Node, RaftKv, Server, CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID,
@@ -112,7 +107,7 @@ use tikv::{
         config_manager::StorageConfigManger,
         mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{EngineFlowController, FlowController},
-        Engine, Storage,
+        Engine,
     },
 };
 use tikv_util::{
@@ -128,8 +123,6 @@ use tikv_util::{
     thread_group::GroupProperties,
     time::{Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Scheduler, Worker},
-    yatp_pool::CleanupMethod,
-    Either,
 };
 use tokio::runtime::Builder;
 
@@ -176,11 +169,7 @@ fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(config: TikvConfig) {
     tikv.run_status_server();
     tikv.init_quota_tuning_task(tikv.quota_limiter.clone());
 
-    signal_handler::wait_for_signal(
-        Some(tikv.engines.take().unwrap().engines),
-        tikv.kv_statistics.clone(),
-        tikv.raft_statistics.clone(),
-    );
+    signal_handler::wait_for_signal(Some(tikv.engines.take().unwrap().engines));
     tikv.stop();
 }
 
@@ -237,8 +226,6 @@ struct TikvServer<ER: RaftEngine> {
     snap_mgr: Option<SnapManager>, // Will be filled in `init_servers`.
     encryption_key_manager: Option<Arc<DataKeyManager>>,
     engines: Option<TikvEngines<RocksEngine, ER>>,
-    kv_statistics: Option<Arc<RocksStatistics>>,
-    raft_statistics: Option<Arc<RocksStatistics>>,
     servers: Option<Servers<RocksEngine, ER>>,
     region_info_accessor: RegionInfoAccessor,
     coprocessor_host: Option<CoprocessorHost<RocksEngine>>,
@@ -250,9 +237,8 @@ struct TikvServer<ER: RaftEngine> {
     check_leader_worker: Worker,
     sst_worker: Option<Box<LazyWorker<String>>>,
     quota_limiter: Arc<QuotaLimiter>,
-    resource_manager: Option<Arc<ResourceGroupManager>>,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for rawkv apiv2
-    tablet_registry: Option<TabletRegistry<RocksEngine>>,
+    tablet_factory: Option<Arc<dyn TabletFactory<RocksEngine> + Send + Sync>>,
     br_snap_recovery_mode: bool, // use for br snapshot recovery
 }
 
@@ -328,32 +314,13 @@ where
 
         let store_path = Path::new(&config.storage.data_dir).to_owned();
 
+        // Initialize raftstore channels.
+        let (router, system) = fsm::create_raft_batch_system(&config.raft_store);
+
         let thread_count = config.server.background_thread_count;
         let background_worker = WorkerBuilder::new("background")
             .thread_count(thread_count)
             .create();
-
-        let resource_manager = if config.resource_control.enabled {
-            let mgr = Arc::new(ResourceGroupManager::default());
-            let mut resource_mgr_service =
-                ResourceManagerService::new(mgr.clone(), pd_client.clone());
-            // spawn a task to periodically update the minimal virtual time of all resource
-            // groups.
-            let resource_mgr = mgr.clone();
-            background_worker.spawn_interval_task(MIN_PRIORITY_UPDATE_INTERVAL, move || {
-                resource_mgr.advance_min_virtual_time();
-            });
-            // spawn a task to watch all resource groups update.
-            background_worker.spawn_async_task(async move {
-                resource_mgr_service.watch_resource_groups().await;
-            });
-            Some(mgr)
-        } else {
-            None
-        };
-
-        // Initialize raftstore channels.
-        let (router, system) = fsm::create_raft_batch_system(&config.raft_store, &resource_manager);
 
         let mut coprocessor_host = Some(CoprocessorHost::new(
             router.clone(),
@@ -409,8 +376,6 @@ where
             snap_mgr: None,
             encryption_key_manager: None,
             engines: None,
-            kv_statistics: None,
-            raft_statistics: None,
             servers: None,
             region_info_accessor,
             coprocessor_host,
@@ -424,9 +389,8 @@ where
             flow_info_receiver: None,
             sst_worker: None,
             quota_limiter,
-            resource_manager,
             causal_ts_provider,
-            tablet_registry: None,
+            tablet_factory: None,
             br_snap_recovery_mode: is_recovering_marked,
         }
     }
@@ -760,29 +724,14 @@ where
         }
 
         let unified_read_pool = if self.config.readpool.is_unified_pool_enabled() {
-            let resource_ctl = self
-                .resource_manager
-                .as_ref()
-                .map(|m| m.derive_controller("unified-read-pool".into(), true));
             Some(build_yatp_read_pool(
                 &self.config.readpool.unified,
                 pd_sender.clone(),
                 engines.engine.clone(),
-                resource_ctl,
-                CleanupMethod::Remote(self.background_worker.remote()),
             ))
         } else {
             None
         };
-        if let Some(unified_read_pool) = &unified_read_pool {
-            let handle = unified_read_pool.handle();
-            self.background_worker.spawn_interval_task(
-                UPDATE_EWMA_TIME_SLICE_INTERVAL,
-                move || {
-                    handle.update_ewma_time_slice();
-                },
-            );
-        }
 
         // The `DebugService` and `DiagnosticsService` will share the same thread pool
         let props = tikv_util::thread_group::current_properties();
@@ -839,7 +788,7 @@ where
             storage_read_pools.handle()
         };
 
-        let storage = Storage::<_, _, F>::from_engine(
+        let storage = create_raft_storage::<_, _, _, F, _>(
             engines.engine.clone(),
             &self.config.storage,
             storage_read_pool_handle,
@@ -852,15 +801,13 @@ where
             Arc::clone(&self.quota_limiter),
             self.pd_client.feature_gate().clone(),
             self.causal_ts_provider.clone(),
-            self.resource_manager
-                .as_ref()
-                .map(|m| m.derive_controller("scheduler-worker-pool".to_owned(), true)),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
         cfg_controller.register(
             tikv::config::Module::Storage,
             Box::new(StorageConfigManger::new(
-                self.tablet_registry.as_ref().unwrap().clone(),
+                self.tablet_factory.as_ref().unwrap().clone(),
+                self.config.storage.block_cache.shared,
                 ttl_scheduler,
                 flow_controller,
                 storage.get_scheduler(),
@@ -870,7 +817,7 @@ where
         let (resolver, state) = resolve::new_resolver(
             self.pd_client.clone(),
             &self.background_worker,
-            storage.get_engine().raft_extension(),
+            storage.get_engine().raft_extension().clone(),
         );
         self.resolver = Some(resolver);
 
@@ -968,8 +915,11 @@ where
         self.config
             .raft_store
             .validate(
-                self.config.coprocessor.region_split_size(),
-                self.config.coprocessor.enable_region_bucket(),
+                self.config.coprocessor.region_split_size.unwrap(),
+                self.config
+                    .coprocessor
+                    .enable_region_bucket
+                    .unwrap_or_default(),
                 self.config.coprocessor.region_bucket_size,
             )
             .unwrap_or_else(|e| fatal!("failed to validate raftstore config {}", e));
@@ -1002,10 +952,12 @@ where
                 self.concurrency_manager.clone(),
                 resource_tag_factory,
                 Arc::clone(&self.quota_limiter),
+                None,
+                self.security_mgr.clone(),
             ),
             coprocessor_v2::Endpoint::new(&self.config.coprocessor_v2),
             self.resolver.clone().unwrap(),
-            Either::Left(snap_mgr.clone()),
+            tikv_util::Either::Left(snap_mgr.clone()),
             gc_worker.clone(),
             check_leader_scheduler,
             self.env.clone(),
@@ -1043,7 +995,13 @@ where
                 ConnectionConfig {
                     keep_alive_interval: self.config.server.grpc_keepalive_time.0,
                     keep_alive_timeout: self.config.server.grpc_keepalive_timeout.0,
-                    tls: Arc::clone(&self.security_mgr),
+                    tls: self
+                        .security_mgr
+                        .client_suite()
+                        .map_err(|err| {
+                            warn!("Failed to load client TLS suite, ignoring TLS config."; "err" => %err);
+                        })
+                        .ok(),
                 },
             );
             let backup_stream_endpoint = backup_stream::Endpoint::new(
@@ -1056,14 +1014,6 @@ where
                 self.router.clone(),
                 self.pd_client.clone(),
                 self.concurrency_manager.clone(),
-                Arc::clone(&self.env),
-                engines
-                    .store_meta
-                    .lock()
-                    .unwrap()
-                    .region_read_progress
-                    .clone(),
-                Arc::clone(&self.security_mgr),
             );
             backup_stream_worker.start(backup_stream_endpoint);
             self.to_stop.push(backup_stream_worker);
@@ -1260,10 +1210,8 @@ where
         // Debug service.
         let debug_service = DebugService::new(
             engines.engines.clone(),
-            self.kv_statistics.clone(),
-            self.raft_statistics.clone(),
             servers.server.get_debug_thread_pool().clone(),
-            engines.engine.raft_extension(),
+            engines.engine.raft_extension().clone(),
             self.cfg_controller.as_ref().unwrap().clone(),
         );
         if servers
@@ -1275,18 +1223,18 @@ where
         }
 
         // Create Diagnostics service
-        let diag_service = DiagnosticsService::new(
-            servers.server.get_debug_thread_pool().clone(),
-            self.config.log.file.filename.clone(),
-            self.config.slow_log_file.clone(),
-        );
-        if servers
-            .server
-            .register_service(create_diagnostics(diag_service))
-            .is_some()
-        {
-            fatal!("failed to register diagnostics service");
-        }
+        // let diag_service = DiagnosticsService::new(
+        //     servers.server.get_debug_thread_pool().clone(),
+        //     self.config.log.file.filename.clone(),
+        //     self.config.slow_log_file.clone(),
+        // );
+        // if servers
+        //     .server
+        //     .register_service(create_diagnostics(diag_service))
+        //     .is_some()
+        // {
+        //     fatal!("failed to register diagnostics service");
+        // }
 
         // Lock manager.
         if servers
@@ -1311,10 +1259,7 @@ where
         // Backup service.
         let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
         let backup_scheduler = backup_worker.scheduler();
-        let backup_service = backup::Service::<RocksEngine, RaftRouter<RocksEngine, ER>>::new(
-            backup_scheduler,
-            self.router.clone(),
-        );
+        let backup_service = backup::Service::<RocksEngine>::new(backup_scheduler);
         if servers
             .server
             .register_service(create_backup(backup_service))
@@ -1414,11 +1359,7 @@ where
         engines_info: Arc<EnginesResourceInfo>,
     ) {
         let mut engine_metrics = EngineMetricsManager::<RocksEngine, ER>::new(
-            self.tablet_registry.clone().unwrap(),
-            self.kv_statistics.clone(),
-            self.config.rocksdb.titan.enabled,
-            self.engines.as_ref().unwrap().engines.raft.clone(),
-            self.raft_statistics.clone(),
+            self.engines.as_ref().unwrap().engines.clone(),
         );
         let mut io_metrics = IoMetricsManager::new(fetcher);
         let engines_info_clone = engines_info.clone();
@@ -1428,7 +1369,7 @@ where
         // for recording the latest tablet for each region.
         // `cached_latest_tablets` is passed to `update` to avoid memory
         // allocation each time when calling `update`.
-        let mut cached_latest_tablets = HashMap::default();
+        let mut cached_latest_tablets: HashMap<u64, (u64, RocksEngine)> = HashMap::new();
         self.background_worker
             .spawn_interval_task(DEFAULT_METRICS_FLUSH_INTERVAL, move || {
                 let now = Instant::now();
@@ -1697,9 +1638,9 @@ where
                 self.config.server.status_thread_pool_size,
                 self.cfg_controller.take().unwrap(),
                 Arc::new(self.config.security.clone()),
-                self.engines.as_ref().unwrap().engine.raft_extension(),
+                self.router.clone(),
                 self.store_path.clone(),
-                self.resource_manager.clone(),
+                None,
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {
@@ -1742,10 +1683,14 @@ pub trait ConfiguredRaftEngine: RaftEngine {
         _: &TikvConfig,
         _: &Arc<Env>,
         _: &Option<Arc<DataKeyManager>>,
-        _: &Cache,
-    ) -> (Self, Option<Arc<RocksStatistics>>);
-    fn as_rocks_engine(&self) -> Option<&RocksEngine>;
-    fn register_config(&self, _cfg_controller: &mut ConfigController);
+        _: &Option<Cache>,
+    ) -> Self;
+    fn as_rocks_engine(&self) -> Option<&RocksEngine> {
+        None
+    }
+    fn register_config(&self, _cfg_controller: &mut ConfigController, _share_cache: bool) {
+        unimplemented!()
+    }
 }
 
 impl<T: RaftEngine> ConfiguredRaftEngine for T {
@@ -1753,14 +1698,14 @@ impl<T: RaftEngine> ConfiguredRaftEngine for T {
         _: &TikvConfig,
         _: &Arc<Env>,
         _: &Option<Arc<DataKeyManager>>,
-        _: &Cache,
-    ) -> (Self, Option<Arc<RocksStatistics>>) {
+        _: &Option<Cache>,
+    ) -> Self {
         unimplemented!()
     }
     default fn as_rocks_engine(&self) -> Option<&RocksEngine> {
         None
     }
-    default fn register_config(&self, _cfg_controller: &mut ConfigController) {}
+    default fn register_config(&self, _cfg_controller: &mut ConfigController, _share_cache: bool) {}
 }
 
 impl ConfiguredRaftEngine for RocksEngine {
@@ -1768,8 +1713,8 @@ impl ConfiguredRaftEngine for RocksEngine {
         config: &TikvConfig,
         env: &Arc<Env>,
         key_manager: &Option<Arc<DataKeyManager>>,
-        block_cache: &Cache,
-    ) -> (Self, Option<Arc<RocksStatistics>>) {
+        block_cache: &Option<Cache>,
+    ) -> Self {
         let mut raft_data_state_machine = RaftDataStateMachine::new(
             &config.storage.data_dir,
             &config.raft_engine.config().dir,
@@ -1779,11 +1724,13 @@ impl ConfiguredRaftEngine for RocksEngine {
 
         let raft_db_path = &config.raft_store.raftdb_path;
         let config_raftdb = &config.raftdb;
-        let statistics = Arc::new(RocksStatistics::new_titan());
-        let raft_db_opts = config_raftdb.build_opt(env.clone(), Some(&statistics));
+        let mut raft_db_opts = config_raftdb.build_opt();
+        raft_db_opts.set_env(env.clone());
         let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
-        let raftdb = engine_rocks::util::new_engine_opt(raft_db_path, raft_db_opts, raft_cf_opts)
-            .expect("failed to open raftdb");
+        let mut raftdb =
+            engine_rocks::util::new_engine_opt(raft_db_path, raft_db_opts, raft_cf_opts)
+                .expect("failed to open raftdb");
+        raftdb.set_shared_block_cache(block_cache.is_some());
 
         if should_dump {
             let raft_engine =
@@ -1794,17 +1741,21 @@ impl ConfiguredRaftEngine for RocksEngine {
             drop(raft_engine);
             raft_data_state_machine.after_dump_data();
         }
-        (raftdb, Some(statistics))
+        raftdb
     }
 
     fn as_rocks_engine(&self) -> Option<&RocksEngine> {
         Some(self)
     }
 
-    fn register_config(&self, cfg_controller: &mut ConfigController) {
+    fn register_config(&self, cfg_controller: &mut ConfigController, share_cache: bool) {
         cfg_controller.register(
             tikv::config::Module::Raftdb,
-            Box::new(DbConfigManger::new(self.clone(), DbType::Raft)),
+            Box::new(DbConfigManger::new(
+                Arc::new(self.clone()),
+                DbType::Raft,
+                share_cache,
+            )),
         );
     }
 }
@@ -1814,8 +1765,8 @@ impl ConfiguredRaftEngine for RaftLogEngine {
         config: &TikvConfig,
         env: &Arc<Env>,
         key_manager: &Option<Arc<DataKeyManager>>,
-        block_cache: &Cache,
-    ) -> (Self, Option<Arc<RocksStatistics>>) {
+        block_cache: &Option<Cache>,
+    ) -> Self {
         let mut raft_data_state_machine = RaftDataStateMachine::new(
             &config.storage.data_dir,
             &config.raft_store.raftdb_path,
@@ -1830,7 +1781,8 @@ impl ConfiguredRaftEngine for RaftLogEngine {
 
         if should_dump {
             let config_raftdb = &config.raftdb;
-            let raft_db_opts = config_raftdb.build_opt(env.clone(), None);
+            let mut raft_db_opts = config_raftdb.build_opt();
+            raft_db_opts.set_env(env.clone());
             let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
             let raftdb = engine_rocks::util::new_engine_opt(
                 &config.raft_store.raftdb_path,
@@ -1843,7 +1795,7 @@ impl ConfiguredRaftEngine for RaftLogEngine {
             drop(raftdb);
             raft_data_state_machine.after_dump_data();
         }
-        (raft_engine, None)
+        raft_engine
     }
 }
 
@@ -1852,55 +1804,53 @@ impl<CER: ConfiguredRaftEngine> TikvServer<CER> {
         &mut self,
         flow_listener: engine_rocks::FlowListener,
     ) -> (Engines<RocksEngine, CER>, Arc<EnginesResourceInfo>) {
-        let block_cache = self
-            .config
-            .storage
-            .block_cache
-            .build_shared_cache(self.config.storage.engine);
+        let block_cache = self.config.storage.block_cache.build_shared_cache();
         let env = self
             .config
             .build_shared_rocks_env(self.encryption_key_manager.clone(), get_io_rate_limiter())
             .unwrap();
 
         // Create raft engine
-        let (raft_engine, raft_statistics) = CER::build(
+        let raft_engine = CER::build(
             &self.config,
             &env,
             &self.encryption_key_manager,
             &block_cache,
         );
-        self.raft_statistics = raft_statistics;
 
         // Create kv engine.
-        let builder = KvEngineFactoryBuilder::new(env, &self.config, block_cache)
+        let mut builder = KvEngineFactoryBuilder::new(env, &self.config, &self.store_path)
             .compaction_event_sender(Arc::new(RaftRouterCompactedEventSender {
                 router: Mutex::new(self.router.clone()),
             }))
             .region_info_accessor(self.region_info_accessor.clone())
             .sst_recovery_sender(self.init_sst_recovery_sender())
             .flow_listener(flow_listener);
-        let factory = Box::new(builder.build());
+        if let Some(cache) = block_cache {
+            builder = builder.block_cache(cache);
+        }
+        let factory = Arc::new(builder.build());
         let kv_engine = factory
-            .create_shared_db(&self.store_path)
+            .create_shared_db()
             .unwrap_or_else(|s| fatal!("failed to create kv engine: {}", s));
-        self.kv_statistics = Some(factory.rocks_statistics());
-        let engines = Engines::new(kv_engine.clone(), raft_engine);
+        let engines = Engines::new(kv_engine, raft_engine);
 
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
         cfg_controller.register(
             tikv::config::Module::Rocksdb,
-            Box::new(DbConfigManger::new(kv_engine.clone(), DbType::Kv)),
+            Box::new(DbConfigManger::new(
+                factory.clone(),
+                DbType::Kv,
+                self.config.storage.block_cache.shared,
+            )),
         );
-        let reg = TabletRegistry::new(Box::new(SingletonFactory::new(kv_engine)), &self.store_path)
-            .unwrap();
-        // It always use the singleton kv_engine, use arbitrary id and suffix.
-        let ctx = TabletContext::with_infinite_region(0, Some(0));
-        reg.load(ctx, false).unwrap();
-        self.tablet_registry = Some(reg.clone());
-        engines.raft.register_config(cfg_controller);
+        self.tablet_factory = Some(factory.clone());
+        engines
+            .raft
+            .register_config(cfg_controller, self.config.storage.block_cache.shared);
 
         let engines_info = Arc::new(EnginesResourceInfo::new(
-            reg,
+            factory,
             engines.raft.as_rocks_engine().cloned(),
             180, // max_samples_to_preserve
         ));
@@ -2001,13 +1951,13 @@ fn get_lock_dir() -> String {
 
 /// A small trait for components which can be trivially stopped. Lets us keep
 /// a list of these in `TiKV`, rather than storing each component individually.
-pub(crate) trait Stop {
+trait Stop {
     fn stop(self: Box<Self>);
 }
 
-impl<R> Stop for StatusServer<R>
+impl<E> Stop for StatusServer<E>
 where
-    R: 'static + Send,
+    E: 'static + Send,
 {
     fn stop(self: Box<Self>) {
         (*self).stop()
@@ -2026,65 +1976,32 @@ impl<T: fmt::Display + Send + 'static> Stop for LazyWorker<T> {
     }
 }
 
-pub struct EngineMetricsManager<EK: KvEngine, ER: RaftEngine> {
-    tablet_registry: TabletRegistry<EK>,
-    kv_statistics: Option<Arc<RocksStatistics>>,
-    kv_is_titan: bool,
-    raft_engine: ER,
-    raft_statistics: Option<Arc<RocksStatistics>>,
+pub struct EngineMetricsManager<EK: KvEngine, R: RaftEngine> {
+    engines: Engines<EK, R>,
     last_reset: Instant,
 }
 
-impl<EK: KvEngine, ER: RaftEngine> EngineMetricsManager<EK, ER> {
-    pub fn new(
-        tablet_registry: TabletRegistry<EK>,
-        kv_statistics: Option<Arc<RocksStatistics>>,
-        kv_is_titan: bool,
-        raft_engine: ER,
-        raft_statistics: Option<Arc<RocksStatistics>>,
-    ) -> Self {
+impl<EK: KvEngine, R: RaftEngine> EngineMetricsManager<EK, R> {
+    pub fn new(engines: Engines<EK, R>) -> Self {
         EngineMetricsManager {
-            tablet_registry,
-            kv_statistics,
-            kv_is_titan,
-            raft_engine,
-            raft_statistics,
+            engines,
             last_reset: Instant::now(),
         }
     }
 
     pub fn flush(&mut self, now: Instant) {
-        let mut reporter = EK::StatisticsReporter::new("kv");
-        self.tablet_registry
-            .for_each_opened_tablet(|_, db: &mut CachedTablet<EK>| {
-                if let Some(db) = db.latest() {
-                    reporter.collect(db);
-                }
-                true
-            });
-        reporter.flush();
-        self.raft_engine.flush_metrics("raft");
-
-        if let Some(s) = self.kv_statistics.as_ref() {
-            flush_engine_statistics(s, "kv", self.kv_is_titan);
-        }
-        if let Some(s) = self.raft_statistics.as_ref() {
-            flush_engine_statistics(s, "raft", false);
-        }
+        KvEngine::flush_metrics(&self.engines.kv, "kv");
+        self.engines.raft.flush_metrics("raft");
         if now.saturating_duration_since(self.last_reset) >= DEFAULT_ENGINE_METRICS_RESET_INTERVAL {
-            if let Some(s) = self.kv_statistics.as_ref() {
-                s.reset();
-            }
-            if let Some(s) = self.raft_statistics.as_ref() {
-                s.reset();
-            }
+            KvEngine::reset_statistics(&self.engines.kv);
+            self.engines.raft.reset_statistics();
             self.last_reset = now;
         }
     }
 }
 
 pub struct EnginesResourceInfo {
-    tablet_registry: TabletRegistry<RocksEngine>,
+    tablet_factory: Arc<dyn TabletFactory<RocksEngine> + Sync + Send>,
     raft_engine: Option<RocksEngine>,
     latest_normalized_pending_bytes: AtomicU32,
     normalized_pending_bytes_collector: MovingAvgU32,
@@ -2094,12 +2011,12 @@ impl EnginesResourceInfo {
     const SCALE_FACTOR: u64 = 100;
 
     fn new(
-        tablet_registry: TabletRegistry<RocksEngine>,
+        tablet_factory: Arc<dyn TabletFactory<RocksEngine> + Sync + Send>,
         raft_engine: Option<RocksEngine>,
         max_samples_to_preserve: usize,
     ) -> Self {
         EnginesResourceInfo {
-            tablet_registry,
+            tablet_factory,
             raft_engine,
             latest_normalized_pending_bytes: AtomicU32::new(0),
             normalized_pending_bytes_collector: MovingAvgU32::new(max_samples_to_preserve),
@@ -2109,7 +2026,7 @@ impl EnginesResourceInfo {
     pub fn update(
         &self,
         _now: Instant,
-        cached_latest_tablets: &mut HashMap<u64, CachedTablet<RocksEngine>>,
+        cached_latest_tablets: &mut HashMap<u64, (u64, RocksEngine)>,
     ) {
         let mut normalized_pending_bytes = 0;
 
@@ -2132,11 +2049,19 @@ impl EnginesResourceInfo {
             fetch_engine_cf(raft_engine, CF_DEFAULT, &mut normalized_pending_bytes);
         }
 
-        self.tablet_registry
-            .for_each_opened_tablet(|id, db: &mut CachedTablet<RocksEngine>| {
-                cached_latest_tablets.insert(id, db.clone());
-                true
-            });
+        self.tablet_factory
+            .for_each_opened_tablet(
+                &mut |id, suffix, db: &RocksEngine| match cached_latest_tablets.entry(id) {
+                    collections::HashMapEntry::Occupied(mut slot) => {
+                        if slot.get().0 < suffix {
+                            slot.insert((suffix, db.clone()));
+                        }
+                    }
+                    collections::HashMapEntry::Vacant(slot) => {
+                        slot.insert((suffix, db.clone()));
+                    }
+                },
+            );
 
         // todo(SpadeA): Now, there's a potential race condition problem where the
         // tablet could be destroyed after the clone and before the fetching
@@ -2147,8 +2072,7 @@ impl EnginesResourceInfo {
         // propose another PR to tackle it such as destory tablet lazily in a GC
         // thread.
 
-        for (_, cache) in cached_latest_tablets.iter_mut() {
-            let Some(tablet) = cache.latest() else { continue };
+        for (_, (_, tablet)) in cached_latest_tablets.iter() {
             for cf in &[CF_DEFAULT, CF_WRITE, CF_LOCK] {
                 fetch_engine_cf(tablet, cf, &mut normalized_pending_bytes);
             }
@@ -2192,9 +2116,9 @@ mod test {
         sync::{atomic::Ordering, Arc},
     };
 
-    use engine_rocks::raw::Env;
+    use engine_rocks::{raw::Env, RocksEngine};
     use engine_traits::{
-        FlowControlFactorsExt, MiscExt, SyncMutable, TabletContext, TabletRegistry, CF_DEFAULT,
+        FlowControlFactorsExt, MiscExt, OpenOptions, SyncMutable, TabletFactory, CF_DEFAULT,
     };
     use tempfile::Builder;
     use tikv::{config::TikvConfig, server::KvEngineFactoryBuilder};
@@ -2211,21 +2135,19 @@ mod test {
         config.rocksdb.lockcf.soft_pending_compaction_bytes_limit = Some(ReadableSize(1));
         let env = Arc::new(Env::default());
         let path = Builder::new().prefix("test-update").tempdir().unwrap();
-        let cache = config
-            .storage
-            .block_cache
-            .build_shared_cache(config.storage.engine);
 
-        let factory = KvEngineFactoryBuilder::new(env, &config, cache).build();
-        let reg = TabletRegistry::new(Box::new(factory), path.path().join("tablets")).unwrap();
+        let builder = KvEngineFactoryBuilder::new(env, &config, path.path());
+        let factory = builder.build_v2();
 
         for i in 1..6 {
-            let ctx = TabletContext::with_infinite_region(i, Some(10));
-            reg.load(ctx, true).unwrap();
+            let _ = factory
+                .open_tablet(i, Some(10), OpenOptions::default().set_create_new(true))
+                .unwrap();
         }
 
-        let mut cached = reg.get(1).unwrap();
-        let mut tablet = cached.latest().unwrap();
+        let tablet = factory
+            .open_tablet(1, Some(10), OpenOptions::default().set_cache_only(true))
+            .unwrap();
         // Prepare some data for two tablets of the same region. So we can test whether
         // we fetch the bytes from the latest one.
         for i in 1..21 {
@@ -2239,9 +2161,9 @@ mod test {
             .unwrap()
             .unwrap();
 
-        let ctx = TabletContext::with_infinite_region(1, Some(20));
-        reg.load(ctx, true).unwrap();
-        tablet = cached.latest().unwrap();
+        let tablet = factory
+            .open_tablet(1, Some(20), OpenOptions::default().set_create_new(true))
+            .unwrap();
 
         for i in 1..11 {
             tablet.put_cf(CF_DEFAULT, b"key", b"val").unwrap();
@@ -2256,9 +2178,9 @@ mod test {
 
         assert!(old_pending_compaction_bytes > new_pending_compaction_bytes);
 
-        let engines_info = Arc::new(EnginesResourceInfo::new(reg, None, 10));
+        let engines_info = Arc::new(EnginesResourceInfo::new(Arc::new(factory), None, 10));
 
-        let mut cached_latest_tablets = HashMap::default();
+        let mut cached_latest_tablets: HashMap<u64, (u64, RocksEngine)> = HashMap::new();
         engines_info.update(Instant::now(), &mut cached_latest_tablets);
 
         // The memory allocation should be reserved

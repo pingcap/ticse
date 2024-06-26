@@ -1,5 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod cloud_reader;
 mod point_getter;
 mod reader;
 mod scanner;
@@ -9,6 +10,7 @@ use txn_types::{TimeStamp, Write, WriteType};
 #[cfg(test)]
 pub use self::reader::tests as reader_tests;
 pub use self::{
+    cloud_reader::{parse_write, CloudReader},
     point_getter::{PointGetter, PointGetterBuilder},
     reader::{MvccReader, SnapshotReader},
     scanner::{

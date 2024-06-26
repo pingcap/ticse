@@ -2,7 +2,7 @@
 
 mod storage_impl;
 
-use std::{marker::PhantomData, sync::Arc};
+use std::sync::Arc;
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ use crate::{
     tikv_util::quota_limiter::QuotaLimiter,
 };
 
-pub struct DagHandlerBuilder<S: Store + 'static, F: KvFormat> {
+pub struct DagHandlerBuilder<S: Store + 'static> {
     req: DagRequest,
     ranges: Vec<KeyRange>,
     store: S,
@@ -30,10 +30,9 @@ pub struct DagHandlerBuilder<S: Store + 'static, F: KvFormat> {
     is_cache_enabled: bool,
     paging_size: Option<u64>,
     quota_limiter: Arc<QuotaLimiter>,
-    _phantom: PhantomData<F>,
 }
 
-impl<S: Store + 'static, F: KvFormat> DagHandlerBuilder<S, F> {
+impl<S: Store + 'static> DagHandlerBuilder<S> {
     pub fn new(
         req: DagRequest,
         ranges: Vec<KeyRange>,
@@ -56,7 +55,6 @@ impl<S: Store + 'static, F: KvFormat> DagHandlerBuilder<S, F> {
             is_cache_enabled,
             paging_size,
             quota_limiter,
-            _phantom: PhantomData,
         }
     }
 
@@ -66,7 +64,7 @@ impl<S: Store + 'static, F: KvFormat> DagHandlerBuilder<S, F> {
         self
     }
 
-    pub fn build(self) -> Result<Box<dyn RequestHandler>> {
+    pub fn build<F: KvFormat>(self) -> Result<Box<dyn RequestHandler>> {
         COPR_DAG_REQ_COUNT.with_label_values(&["batch"]).inc();
         Ok(BatchDagHandler::new::<_, F>(
             self.req,

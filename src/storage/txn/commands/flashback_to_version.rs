@@ -33,7 +33,7 @@ command! {
             commit_ts: TimeStamp,
             version: TimeStamp,
             start_key: Key,
-            end_key: Option<Key>,
+            end_key: Key,
             state: FlashbackToVersionState,
         }
 }
@@ -46,11 +46,17 @@ impl CommandExt for FlashbackToVersion {
     fn gen_lock(&self) -> latch::Lock {
         match &self.state {
             FlashbackToVersionState::RollbackLock { key_locks, .. } => {
-                latch::Lock::new(key_locks.iter().map(|(key, _)| key))
+                latch::Lock::new(self.ctx.keyspace_id, key_locks.iter().map(|(key, _)| key))
             }
-            FlashbackToVersionState::Prewrite { key_to_lock } => latch::Lock::new([key_to_lock]),
-            FlashbackToVersionState::FlashbackWrite { keys, .. } => latch::Lock::new(keys.iter()),
-            FlashbackToVersionState::Commit { key_to_commit } => latch::Lock::new([key_to_commit]),
+            FlashbackToVersionState::Prewrite { key_to_lock } => {
+                latch::Lock::new(self.ctx.keyspace_id, [key_to_lock])
+            }
+            FlashbackToVersionState::FlashbackWrite { keys, .. } => {
+                latch::Lock::new(self.ctx.keyspace_id, keys.iter())
+            }
+            FlashbackToVersionState::Commit { key_to_commit } => {
+                latch::Lock::new(self.ctx.keyspace_id, [key_to_commit])
+            }
         }
     }
 
@@ -118,7 +124,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for FlashbackToVersion {
         let rows = txn.modifies.len();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         // To let the flashback modification could be proposed and applied successfully.
-        write_data.extra.allowed_in_flashback = true;
+        write_data.extra.for_flashback = true;
         // To let the CDC treat the flashback modification as an 1PC transaction.
         if matches!(self.state, FlashbackToVersionState::FlashbackWrite { .. }) {
             write_data.extra.one_pc = true;
@@ -159,7 +165,6 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for FlashbackToVersion {
             })(),
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
-            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
         })

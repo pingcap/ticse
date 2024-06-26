@@ -3,7 +3,7 @@
 use std::{marker::PhantomData, sync::atomic::*};
 
 use engine_traits::KvEngine;
-use futures::{channel::mpsc, FutureExt, SinkExt, StreamExt, TryFutureExt};
+use futures::{channel::mpsc, executor::block_on, FutureExt, SinkExt, StreamExt, TryFutureExt};
 use grpcio::{self, *};
 use kvproto::brpb::*;
 use raftstore::{
@@ -17,31 +17,27 @@ use super::Task;
 /// Service handles the RPC messages for the `Backup` service.
 
 #[derive(Clone)]
-pub struct Service<E, RR> {
+pub struct Service<E> {
     scheduler: Scheduler<Task>,
-    router: RR,
     _phantom: PhantomData<E>,
 }
 
-impl<E, RR> Service<E, RR>
+impl<E> Service<E>
 where
     E: KvEngine,
-    RR: RaftStoreRouter<E>,
 {
     /// Create a new backup service.
-    pub fn new(scheduler: Scheduler<Task>, router: RR) -> Self {
+    pub fn new(scheduler: Scheduler<Task>) -> Self {
         Service {
             scheduler,
-            router,
             _phantom: PhantomData,
         }
     }
 }
 
-impl<E, RR> Backup for Service<E, RR>
+impl<E> Backup for Service<E>
 where
     E: KvEngine,
-    RR: RaftStoreRouter<E>,
 {
     fn check_pending_admin_op(
         &mut self,
@@ -49,10 +45,8 @@ where
         _req: CheckAdminRequest,
         mut sink: ServerStreamingSink<CheckAdminResponse>,
     ) {
-        let (tx, rx) = mpsc::unbounded();
-        self.router.broadcast_normal(|| {
-            PeerMsg::SignificantMsg(SignificantMsg::CheckPendingAdmin(tx.clone()))
-        });
+        let (mut tx, rx) = mpsc::unbounded();
+        block_on(tx.send(CheckAdminResponse::default())).unwrap();
 
         let send_task = async move {
             let mut s = rx.map(|resp| Ok((resp, WriteFlags::default())));
@@ -142,8 +136,7 @@ mod tests {
     fn new_rpc_suite() -> (Server, BackupClient, ReceiverWrapper<Task>) {
         let env = Arc::new(EnvBuilder::new().build());
         let (scheduler, rx) = dummy_scheduler();
-        let backup_service =
-            super::Service::<RocksEngine, RaftStoreBlackHole>::new(scheduler, RaftStoreBlackHole);
+        let backup_service = super::Service::<RocksEngine, RaftStoreBlackHole>::new(scheduler);
         let builder =
             ServerBuilder::new(env.clone()).register_service(create_backup(backup_service));
         let mut server = builder.bind("127.0.0.1", 0).build().unwrap();

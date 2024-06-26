@@ -334,8 +334,7 @@ pub use crate::errors::*;
 mod options;
 pub use crate::options::*;
 pub mod range;
-pub use crate::range::*;
-
+pub use crate::{engine::TabletFactory, range::*};
 // FIXME: Move raft engine traits to a separate crate.
 
 mod raft_engine;

@@ -227,6 +227,10 @@ impl SecurityManager {
             )
         }
     }
+
+    pub fn get_config(&self) -> Arc<SecurityConfig> {
+        self.cfg.clone()
+    }
 }
 
 #[derive(Clone)]

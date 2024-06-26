@@ -60,6 +60,7 @@ pub trait Scanner: Send {
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
     fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
+        debug!("scan limit {}", limit);
         let mut row_count = 0;
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
@@ -79,7 +80,13 @@ pub trait Scanner: Send {
                         ..
                     }))),
                 ) => {
-                    results.push(Err(e));
+                    // If we return key level error, TiDB will assume the key is in order, cause
+                    // DDL skip a table range to build the table index.
+                    // In cloud storage engine, the lock CF is checked first, then a large lock
+                    // cf key maybe returned before write CF.
+                    // So here we return a response level error, TiDB will resolve the lock and
+                    // retry the scan request.
+                    return Err(e);
                 }
                 Err(e) => return Err(e),
             }
@@ -92,6 +99,17 @@ pub trait Scanner: Send {
 
     /// Take statistics.
     fn take_statistics(&mut self) -> Statistics;
+
+    // Reset the range for the scanner, the caller need create a new
+    // scanner if false is returned.
+    fn reset_range(
+        &mut self,
+        _desc: bool,
+        _lower_bound: Option<Key>,
+        _upper_bound: Option<Key>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub trait TxnEntryStore: Send {

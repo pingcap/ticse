@@ -1,6 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use api_version::{keyspace::KvPair, KvFormat};
+use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::{
@@ -41,7 +41,7 @@ pub trait ScanExecutorImpl: Send {
 /// A shared executor implementation for both table scan and index scan.
 /// Implementation differences between table scan and index scan are further
 /// given via `ScanExecutorImpl`.
-pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F: KvFormat> {
+pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
     /// The internal scanning implementation.
     imp: I,
 
@@ -112,8 +112,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             if let Some(row) = some_row {
                 // Retrieved one row from point range or non-point range.
 
-                let (key, value) = row.kv();
-                if let Err(e) = self.imp.process_kv_pair(key, value, columns) {
+                if let Err(e) = self.imp.process_kv_pair(row.key(), row.value(), columns) {
                     // When there are errors in `process_kv_pair`, columns' length may not be
                     // identical. For example, the filling process may be partially done so that
                     // first several columns have N rows while the rest have N-1 rows. Since we do
@@ -188,10 +187,17 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         // *successfully* retrieving these rows. After that, if we only consumes
         // some of the rows (TopN / Limit), we should ignore this error.
 
-        match &is_drained {
+        let is_drained = match is_drained {
             // Note: `self.is_ended` is only used for assertion purpose.
-            Err(_) | Ok(true) => self.is_ended = true,
-            Ok(false) => {}
+            Err(e) => {
+                self.is_ended = true;
+                Err(e)
+            }
+            Ok(true) => {
+                self.is_ended = true;
+                Ok(BatchExecIsDrain::Drain)
+            }
+            Ok(false) => Ok(BatchExecIsDrain::Remain),
         };
 
         BatchExecuteResult {

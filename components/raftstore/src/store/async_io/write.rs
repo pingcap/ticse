@@ -914,6 +914,16 @@ impl<EK: KvEngine, ER: RaftEngine> StoreWriters<EK, ER> {
     }
 }
 
+impl<EK: KvEngine, ER: RaftEngine> Default for StoreWriters<EK, ER> {
+    fn default() -> Self {
+        Self {
+            resource_ctl: None,
+            writers: Arc::new(VersionTrack::default()),
+            handlers: Arc::new(Mutex::new(vec![])),
+        }
+    }
+}
+
 impl<EK, ER> StoreWriters<EK, ER>
 where
     EK: KvEngine,

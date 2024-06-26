@@ -181,6 +181,14 @@ impl Key {
         Ok(&key[..key.len() - number::U64_SIZE])
     }
 
+    pub fn decode_raw_ts_from(key: &[u8]) -> Result<&[u8], codec::Error> {
+        let len = key.len();
+        if len < number::U64_SIZE {
+            return Err(codec::Error::KeyLength);
+        }
+        Ok(&key[key.len() - number::U64_SIZE..])
+    }
+
     /// Decode the timestamp from a ts encoded key.
     #[inline]
     pub fn decode_ts_from(key: &[u8]) -> Result<TimeStamp, codec::Error> {
@@ -522,6 +530,26 @@ impl OldValue {
 // MutationType is the type of mutation of the current write.
 pub type OldValues = HashMap<Key, (OldValue, Option<MutationType>)>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReqType {
+    Noop,
+    PessimisticLock,
+    Prewrite,
+    Commit,
+    PessimisticRollback,
+    CheckTxnStatus,
+    CheckSecondaryLocks,
+    Rollback,
+    ResolveLock,
+    Heartbeat,
+}
+
+impl Default for ReqType {
+    fn default() -> Self {
+        ReqType::Noop
+    }
+}
+
 pub fn insert_old_value_if_resolved(
     old_values: &mut OldValues,
     key: Key,
@@ -542,8 +570,9 @@ pub struct TxnExtra {
     // Marks that this transaction is a 1PC transaction. RaftKv should set this flag
     // in the raft command request.
     pub one_pc: bool,
-    // Marks that this transaction is allowed in the flashback state.
-    pub allowed_in_flashback: bool,
+    pub req_type: ReqType,
+    // Marks that this transaction is a flashback transaction.
+    pub for_flashback: bool,
 }
 
 impl TxnExtra {

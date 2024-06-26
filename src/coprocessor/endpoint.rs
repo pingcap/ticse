@@ -11,27 +11,41 @@ use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
-use futures::{channel::mpsc, future::Either, prelude::*};
-use kvproto::{coprocessor as coppb, errorpb, kvrpcpb};
+use futures::{channel::mpsc, prelude::*};
+use kvproto::{
+    coprocessor as coppb, errorpb, kvrpcpb,
+    kvrpcpb::{ScanDetailV2, TimeDetail},
+};
+use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
+use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
-use tikv_util::{quota_limiter::QuotaLimiter, time::Instant};
+use tikv_util::{codec::bytes::encode_bytes, quota_limiter::QuotaLimiter, time::Instant};
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
 use txn_types::Lock;
 
 use crate::{
-    coprocessor::{cache::CachedRequestHandler, interceptors::*, metrics::*, tracker::Tracker, *},
+    coprocessor::{
+        cache::CachedRequestHandler,
+        interceptors::*,
+        metrics::*,
+        remote_dispatcher::{try_remote_dag_handler, RemoteContext, RemoteRequest},
+        tracker::Tracker,
+        Error, *,
+    },
     read_pool::ReadPoolHandle,
     server::Config,
     storage::{
         self,
         kv::{self, with_tls_engine, SnapContext},
         mvcc::Error as MvccError,
-        need_check_locks, need_check_locks_in_replica_read, Engine, Snapshot, SnapshotStore,
+        need_check_locks, need_check_locks_in_replica_read,
+        txn::CloudStore,
+        Engine, Snapshot,
     },
 };
 
@@ -39,6 +53,10 @@ use crate::{
 /// light ones, which means they don't need a permit from the semaphore before
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
+
+/// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
+/// Modify the size to reduce RU consumption.
+const SIZE_DISCOUNT_PERCENT: usize = 50;
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -71,6 +89,12 @@ pub struct Endpoint<E: Engine> {
     _phantom: PhantomData<E>,
 
     quota_limiter: Arc<QuotaLimiter>,
+
+    remote_ctx: Option<RemoteContext>,
+
+    pub overload_protector: Option<OverloadProtector>,
+
+    security_mgr: Arc<SecurityManager>,
 }
 
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
@@ -82,6 +106,8 @@ impl<E: Engine> Endpoint<E> {
         concurrency_manager: ConcurrencyManager,
         resource_tag_factory: ResourceTagFactory,
         quota_limiter: Arc<QuotaLimiter>,
+        overload_protector: Option<OverloadProtector>,
+        security_mgr: Arc<SecurityManager>,
     ) -> Self {
         // FIXME: When yatp is used, we need to limit coprocessor requests in progress
         // to avoid using too much memory. However, if there are a number of large
@@ -92,6 +118,7 @@ impl<E: Engine> Endpoint<E> {
             }
             _ => None,
         };
+
         Self {
             read_pool,
             semaphore,
@@ -106,20 +133,40 @@ impl<E: Engine> Endpoint<E> {
             slow_log_threshold: cfg.end_point_slow_log_threshold.0,
             _phantom: Default::default(),
             quota_limiter,
+            remote_ctx: None,
+            overload_protector,
+            security_mgr,
         }
     }
 
-    fn check_memory_locks(&self, req_ctx: &ReqContext) -> Result<()> {
+    pub fn set_remote_url(
+        &mut self,
+        remote_worker_url: String,
+        remote_cop_url: String,
+        remote_cop_min_blocks_size: usize,
+    ) {
+        self.remote_ctx = RemoteContext::new(
+            remote_worker_url,
+            remote_cop_url,
+            remote_cop_min_blocks_size,
+            self.security_mgr.clone(),
+        );
+    }
+
+    fn check_memory_locks(
+        concurrency_manager: &ConcurrencyManager,
+        req_ctx: &ReqContext,
+    ) -> Result<()> {
         let start_ts = req_ctx.txn_start_ts;
         if !req_ctx.context.get_stale_read() {
-            self.concurrency_manager.update_max_ts(start_ts);
+            concurrency_manager.update_max_ts(start_ts);
         }
         if need_check_locks(req_ctx.context.get_isolation_level()) {
             let begin_instant = Instant::now();
             for range in &req_ctx.ranges {
                 let start_key = txn_types::Key::from_raw_maybe_unbounded(range.get_start());
                 let end_key = txn_types::Key::from_raw_maybe_unbounded(range.get_end());
-                self.concurrency_manager
+                concurrency_manager
                     .read_range_check(start_key.as_ref(), end_key.as_ref(), |key, lock| {
                         Lock::check_ts_conflict(
                             Cow::Borrowed(lock),
@@ -143,17 +190,14 @@ impl<E: Engine> Endpoint<E> {
         Ok(())
     }
 
-    /// Parse the raw `Request` to create `RequestHandlerBuilder` and
-    /// `ReqContext`. Returns `Err` if fails.
-    ///
-    /// It also checks if there are locks in memory blocking this read request.
     fn parse_request_and_check_memory_locks(
         &self,
         req: coppb::Request,
         peer: Option<String>,
         is_streaming: bool,
     ) -> Result<(RequestHandlerBuilder<E::Snap>, ReqContext)> {
-        dispatch_api_version!(req.get_context().get_api_version(), {
+        let api_version = req.get_context().get_api_version();
+        dispatch_api_version!(api_version, {
             self.parse_request_and_check_memory_locks_impl::<API>(req, peer, is_streaming)
         })
     }
@@ -171,7 +215,13 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
-
+        let cop_req = if self.remote_ctx.is_some()
+            && (req.get_tp() == REQ_TYPE_ANALYZE || req.get_tp() == REQ_TYPE_CHECKSUM)
+        {
+            req.write_to_bytes().unwrap()
+        } else {
+            Vec::default()
+        };
         let (context, data, ranges, mut start_ts) = (
             req.take_context(),
             req.take_data(),
@@ -187,7 +237,7 @@ impl<E: Engine> Endpoint<E> {
         let mut input = CodedInputStream::from_bytes(&data);
         input.set_recursion_limit(self.recursion_limit);
 
-        let mut req_ctx: ReqContext;
+        let req_ctx: ReqContext;
         let builder: RequestHandlerBuilder<E::Snap>;
 
         match req.get_tp() {
@@ -229,26 +279,32 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
+                let remote_ctx = self.remote_ctx.clone();
                 builder = Box::new(move |snap, req_ctx| {
+                    if let Some(handler) = try_remote_dag_handler::<E>(
+                        snap.get_kvengine_snap(),
+                        &dag,
+                        req_ctx,
+                        remote_ctx,
+                    ) {
+                        return Ok(handler);
+                    }
                     let data_version = snap.ext().get_data_version();
-                    let store = SnapshotStore::new(
+                    let store = CloudStore::new(
                         snap,
-                        start_ts.into(),
-                        req_ctx.context.get_isolation_level(),
-                        !req_ctx.context.get_not_fill_cache(),
+                        start_ts,
                         req_ctx.bypass_locks.clone(),
-                        req_ctx.access_locks.clone(),
-                        req.get_is_cache_enabled(),
+                        !req_ctx.context.get_not_fill_cache(),
                     );
                     let paging_size = match req.get_paging_size() {
                         0 => None,
                         i => Some(i),
                     };
-                    dag::DagHandlerBuilder::<_, F>::new(
+                    dag::DagHandlerBuilder::new(
                         dag,
                         req_ctx.ranges.clone(),
                         store,
@@ -260,7 +316,7 @@ impl<E: Engine> Endpoint<E> {
                         quota_limiter,
                     )
                     .data_version(data_version)
-                    .build()
+                    .build::<F>()
                 });
             }
             REQ_TYPE_ANALYZE => {
@@ -292,10 +348,15 @@ impl<E: Engine> Endpoint<E> {
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let quota_limiter = self.quota_limiter.clone();
-
+                let remote_req = RemoteRequest {
+                    key: String::default(),
+                    cop_req,
+                    req_body: Vec::new(),
+                };
+                let remote_ctx = self.remote_ctx.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     statistics::analyze::AnalyzeContext::<_, F>::new(
                         analyze,
@@ -304,6 +365,8 @@ impl<E: Engine> Endpoint<E> {
                         snap,
                         req_ctx,
                         quota_limiter,
+                        remote_ctx,
+                        remote_req,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -332,16 +395,19 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     self.perf_level,
                 );
-                // Checksum is allowed during the flashback period to make sure the tool such
-                // like BR can work.
-                req_ctx.allowed_in_flashback = true;
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorChecksum;
                     tracker.req_info.start_ts = start_ts;
                 });
 
-                self.check_memory_locks(&req_ctx)?;
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
+                let remote_req = RemoteRequest {
+                    key: String::default(),
+                    cop_req,
+                    req_body: Vec::new(),
+                };
+                let remote_ctx = self.remote_ctx.clone();
                 builder = Box::new(move |snap, req_ctx| {
                     checksum::ChecksumContext::new(
                         checksum,
@@ -349,6 +415,8 @@ impl<E: Engine> Endpoint<E> {
                         start_ts,
                         snap,
                         req_ctx,
+                        remote_ctx,
+                        remote_req,
                     )
                     .map(|h| h.into_boxed())
                 });
@@ -369,27 +437,30 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
+    fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
+        // Need to pass start_ts and ranges to check memory locks for replica read
+        for r in &ctx.ranges {
+            let start_key = txn_types::Key::from_raw(r.get_start());
+            let end_key = txn_types::Key::from_raw(r.get_end());
+            let mut key_range = kvrpcpb::KeyRange::default();
+            key_range.set_start_key(start_key.into_encoded());
+            key_range.set_end_key(end_key.into_encoded());
+            snap_ctx.key_ranges.push(key_range);
+        }
+    }
+
     #[inline]
     fn async_snapshot(
         engine: &mut E,
-        ctx: &ReqContext,
+        req_ctx: &ReqContext,
     ) -> impl std::future::Future<Output = Result<E::Snap>> {
         let mut snap_ctx = SnapContext {
-            pb_ctx: &ctx.context,
-            start_ts: Some(ctx.txn_start_ts),
-            allowed_in_flashback: ctx.allowed_in_flashback,
+            pb_ctx: &req_ctx.context,
+            start_ts: Some(req_ctx.txn_start_ts),
             ..Default::default()
         };
-        // need to pass start_ts and ranges to check memory locks for replica read
-        if need_check_locks_in_replica_read(&ctx.context) {
-            for r in &ctx.ranges {
-                let start_key = txn_types::Key::from_raw(r.get_start());
-                let end_key = txn_types::Key::from_raw(r.get_end());
-                let mut key_range = kvrpcpb::KeyRange::default();
-                key_range.set_start_key(start_key.into_encoded());
-                key_range.set_end_key(end_key.into_encoded());
-                snap_ctx.key_ranges.push(key_range);
-            }
+        if need_check_locks_in_replica_read(&req_ctx.context) {
+            Self::add_ranges_to_snap_context(req_ctx, &mut snap_ctx);
         }
         kv::snapshot(engine, snap_ctx).map_err(Error::from)
     }
@@ -415,10 +486,27 @@ impl<E: Engine> Endpoint<E> {
         let snapshot =
             unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx)) }
                 .await?;
+        let latest_buckets = snapshot.ext().get_buckets();
+
+        // Check if the buckets version is latest.
+        if let Some(ref buckets) = latest_buckets &&
+            buckets.version > tracker.req_ctx.context.buckets_version {
+                // check if the request has large range, we don't need to return error if the range is small.
+                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
+                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
+                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
+                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+                    bucket_not_match.set_version(buckets.version);
+                    bucket_not_match.set_keys(buckets.keys.clone().into());
+                    let mut err = errorpb::Error::default();
+                    err.set_bucket_version_not_match(bucket_not_match);
+                    return Err(Error::Region(err));
+                }
+        }
         // When snapshot is retrieved, deadline may exceed.
         tracker.on_snapshot_finished();
         tracker.req_ctx.deadline.check()?;
-        tracker.buckets = snapshot.ext().get_buckets();
+        tracker.buckets = latest_buckets;
         let buckets_version = tracker.buckets.as_ref().map_or(0, |b| b.version);
 
         let mut handler = if tracker.req_ctx.cache_match_version.is_some()
@@ -486,11 +574,6 @@ impl<E: Engine> Endpoint<E> {
         let resource_tag = self
             .resource_tag_factory
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
-        let group_name = req_ctx
-            .context
-            .get_resource_group_name()
-            .as_bytes()
-            .to_owned();
         // box the tracker so that moving it is cheap.
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
 
@@ -501,7 +584,6 @@ impl<E: Engine> Endpoint<E> {
                     .in_resource_metering_tag(resource_tag),
                 priority,
                 task_id,
-                group_name,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move { res.await? }
@@ -516,16 +598,21 @@ impl<E: Engine> Endpoint<E> {
         mut req: coppb::Request,
         peer: Option<String>,
     ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
-        // Check the load of the read pool. If it's too busy, generate and return
-        // error in the gRPC thread to avoid waiting in the queue of the read pool.
-        if let Err(busy_err) = self.read_pool.check_busy_threshold(Duration::from_millis(
-            req.get_context().get_busy_threshold_ms() as u64,
-        )) {
-            let mut resp = coppb::Response::default();
-            resp.mut_region_error().set_server_is_busy(busy_err);
-            return Either::Left(async move { resp.into() });
+        let overload_protector = self.overload_protector.clone();
+        let start_ts = req.start_ts;
+        if let Some(protector) = &overload_protector {
+            if let Some(stats) = protector.is_overloaded(req.start_ts) {
+                let store_id = req.get_context().get_peer().get_store_id();
+                return async move {
+                    make_error_response(Error::OverloadProtection(format!(
+                        "{:?} on store {}",
+                        stats, store_id
+                    )))
+                    .into()
+                }
+                .boxed();
+            }
         }
-
         let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             req.get_context(),
             RequestType::Unknown,
@@ -536,7 +623,7 @@ impl<E: Engine> Endpoint<E> {
         let result_of_future = self
             .parse_request_and_check_memory_locks(req, peer, false)
             .map(|(handler_builder, req_ctx)| self.handle_unary_request(req_ctx, handler_builder));
-        let fut = async move {
+        async move {
             let res = match result_of_future {
                 Err(e) => {
                     let mut res = make_error_response(e);
@@ -551,20 +638,24 @@ impl<E: Engine> Endpoint<E> {
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(res.mut_exec_details_v2().mut_scan_detail_v2());
                     });
+                    if let Some(protector) = overload_protector {
+                        let stats = make_cop_task_stats(start_ts, &res);
+                        protector.report_cop_task_stats(stats);
+                    }
                     res
                 }
             };
             GLOBAL_TRACKERS.remove(tracker);
             res
-        };
-        Either::Right(fut)
+        }
+        .boxed()
     }
 
     // process_batch_tasks process the input batched coprocessor tasks if any,
     // prepare all the requests and schedule them into the read pool, then
     // collect all the responses and convert them into the `StoreBatchResponse`
     // type.
-    pub fn process_batch_tasks(
+    fn process_batch_tasks(
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
@@ -667,6 +758,7 @@ impl<E: Engine> Endpoint<E> {
                 with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx))
             }
             .await?;
+
             // When snapshot is retrieved, deadline may exceed.
             tracker.on_snapshot_finished();
             tracker.req_ctx.deadline.check()?;
@@ -725,11 +817,6 @@ impl<E: Engine> Endpoint<E> {
     ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>>> {
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
-        let group_name = req_ctx
-            .context
-            .get_resource_group_name()
-            .as_bytes()
-            .to_owned();
         let key_ranges = req_ctx
             .ranges
             .iter()
@@ -752,7 +839,6 @@ impl<E: Engine> Endpoint<E> {
                     }),
                 priority,
                 task_id,
-                group_name,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded)?;
         Ok(rx)
@@ -809,6 +895,10 @@ fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: 
             errorpb.set_server_is_busy(server_is_busy_err);
             batch_resp.set_region_error(errorpb);
         }
+        Error::OverloadProtection(_) => {
+            tag = "overload_protection";
+            batch_resp.set_other_error(e.to_string());
+        }
         Error::Other(_) => {
             tag = "other";
             batch_resp.set_other_error(e.to_string());
@@ -846,6 +936,10 @@ fn make_error_response(e: Error) -> coppb::Response {
             errorpb.set_server_is_busy(server_is_busy_err);
             resp.set_region_error(errorpb);
         }
+        Error::OverloadProtection(_) => {
+            tag = "overload_protector";
+            resp.set_other_error(e.to_string());
+        }
         Error::Other(_) => {
             tag = "other";
             resp.set_other_error(e.to_string());
@@ -853,6 +947,70 @@ fn make_error_response(e: Error) -> coppb::Response {
     };
     COPR_REQ_ERROR.with_label_values(&[tag]).inc();
     resp
+}
+
+fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
+    warn!(
+        "error-response";
+        "err" => %e
+    );
+    let mut resp = coppb::DelegateResponse::default();
+    let tag;
+    match e {
+        Error::Region(e) => {
+            tag = storage::get_tag_from_header(&e);
+            resp.set_region_error(e);
+        }
+        Error::Locked(info) => {
+            tag = "meet_lock";
+            resp.set_locked(info);
+        }
+        Error::DeadlineExceeded => {
+            tag = "deadline_exceeded";
+            resp.set_other_error(e.to_string());
+        }
+        Error::MaxPendingTasksExceeded => {
+            tag = "max_pending_tasks_exceeded";
+            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+            server_is_busy_err.set_reason(e.to_string());
+            let mut errorpb = errorpb::Error::default();
+            errorpb.set_message(e.to_string());
+            errorpb.set_server_is_busy(server_is_busy_err);
+            resp.set_region_error(errorpb);
+        }
+        Error::OverloadProtection(_) => {
+            tag = "overload_protection";
+            resp.set_other_error(e.to_string());
+        }
+        Error::Other(_) => {
+            tag = "other";
+            resp.set_other_error(e.to_string());
+        }
+    };
+    COPR_REQ_ERROR.with_label_values(&[tag]).inc();
+    resp
+}
+
+fn make_cop_task_stats(start_ts: u64, resp: &coppb::Response) -> CopTaskStats {
+    let mut stats = CopTaskStats::default();
+    stats.task_id = start_ts;
+    stats.num_reqs = 1;
+    let exec_details = resp.get_exec_details_v2();
+    stats.num_keys = exec_details.get_scan_detail_v2().get_processed_versions();
+    stats.data_size = exec_details
+        .get_scan_detail_v2()
+        .get_processed_versions_size();
+    stats.duration_ms = exec_details.get_time_detail().get_process_wall_time_ms() as u32;
+    for batch_resp in resp.get_batch_responses() {
+        stats.num_reqs += 1;
+        let exec_details = batch_resp.get_exec_details_v2();
+        stats.num_keys += exec_details.get_scan_detail_v2().get_processed_versions();
+        stats.data_size += exec_details
+            .get_scan_detail_v2()
+            .get_processed_versions_size();
+        stats.duration_ms += exec_details.get_time_detail().get_process_wall_time_ms() as u32;
+    }
+    stats
 }
 
 #[cfg(test)]
@@ -1035,6 +1193,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         // a normal request
@@ -1076,6 +1236,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
         copr.recursion_limit = 100;
 
@@ -1114,6 +1276,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         let mut req = coppb::Request::default();
@@ -1137,6 +1301,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         let mut req = coppb::Request::default();
@@ -1185,6 +1351,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         let (tx, rx) = mpsc::channel();
@@ -1233,6 +1401,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         let handler_builder =
@@ -1258,6 +1428,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         // Fail immediately
@@ -1311,6 +1483,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(vec![]).into_boxed()));
@@ -1339,6 +1513,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         // handler returns `finished == true` should not be called again.
@@ -1438,6 +1614,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         let counter = Arc::new(atomic::AtomicIsize::new(0));
@@ -1507,6 +1685,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1830,6 +2010,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
 
         {
@@ -1893,6 +2075,8 @@ mod tests {
             cm,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
         );
         let mut req = coppb::Request::default();
         req.mut_context().set_isolation_level(IsolationLevel::Si);
