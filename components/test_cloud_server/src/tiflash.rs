@@ -199,28 +199,28 @@ impl Default for StorageConfig {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct TiFlashProxyConfig {
     log_file: String,
+    log_level: String,
     dfs: DFSConfig,
-    raftstore: ProxyRaftstoreConfig,
     server: ProxyServerConfig,
     storage: ProxyStorageConfig,
+    engine_store: ProxyEngineStoreConfig,
+    raft_engine: ProxyRaftEngineConfig,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-struct ProxyRaftstoreConfig {
-    apply_pool_size: usize,
-    store_pool_size: usize,
-}
-
-impl Default for ProxyRaftstoreConfig {
+impl Default for TiFlashProxyConfig {
     fn default() -> Self {
         Self {
-            apply_pool_size: 2,
-            store_pool_size: 2,
+            log_file: "tiflash-proxy.log".to_owned(),
+            log_level: "info".to_owned(),
+            dfs: DFSConfig::default(),
+            server: ProxyServerConfig::default(),
+            storage: ProxyStorageConfig::default(),
+            engine_store: ProxyEngineStoreConfig::default(),
+            raft_engine: ProxyRaftEngineConfig::default(),
         }
     }
 }
@@ -239,6 +239,7 @@ struct ProxyStorageConfig {
     data_dir: String,
     api_version: u16,
     enable_ttl: bool,
+    reserve_space: String,
 }
 
 impl Default for ProxyStorageConfig {
@@ -247,6 +248,27 @@ impl Default for ProxyStorageConfig {
             data_dir: "data".to_owned(),
             api_version: 2,
             enable_ttl: true,
+            reserve_space: "0".to_owned(),
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct ProxyRaftEngineConfig {
+    enable: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct ProxyEngineStoreConfig {
+    enable_fast_add_peer: bool,
+}
+
+impl Default for ProxyEngineStoreConfig {
+    fn default() -> Self {
+        Self {
+            enable_fast_add_peer: true,
         }
     }
 }
