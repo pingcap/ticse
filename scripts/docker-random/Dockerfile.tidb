@@ -17,7 +17,8 @@ RUN sed -i s@/archive.ubuntu.com/@/apt.ksyun.cn/@g /etc/apt/sources.list && \
     binutils \
     libjemalloc-dev \
     graphviz \
-    ghostscript
+    ghostscript \
+    curl
 
 COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server

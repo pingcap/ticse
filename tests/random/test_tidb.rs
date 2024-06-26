@@ -78,6 +78,7 @@ const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 const TPC_USE_TXN_FILE_RATIO: f64 = 0.8;
 
 const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
+const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -111,31 +112,41 @@ fn test_random_with_tidb() {
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
-    runtime.block_on(tc.start_tidb(
-        INITIAL_KEYSPACE_COUNT as u16,
-        TIDB_HEALTHY_TIMEOUT,
-        TIDB_LOG_LEVEL,
-        StartTidbOptions {
-            tikv_worker_addr: cluster.tikv_worker_endpoints().pop().unwrap(),
-            txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
-            txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
-        },
-    ));
+    let start_tidb = {
+        let tc = tc.clone();
+        let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
+        runtime.spawn(async move {
+            tc.start_tidb(
+                INITIAL_KEYSPACE_COUNT as u16,
+                TIDB_HEALTHY_TIMEOUT,
+                TIDB_LOG_LEVEL,
+                StartTidbOptions {
+                    tikv_worker_addr,
+                    txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
+                    txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
+                },
+            )
+            .await
+        })
+    };
+    let start_tiflash = {
+        let tc = tc.clone();
+        runtime.spawn_blocking(move || {
+            tc.start_tiflash(
+                TIFLASH_SERVER_COUNT as u16,
+                &dfs_config,
+                TIFLASH_HEALTHY_TIMEOUT,
+            );
+        })
+    };
+    let (start_tidb, start_tiflash) =
+        runtime.block_on(async move { futures::join!(start_tidb, start_tiflash) });
+    start_tidb.unwrap();
+    start_tiflash.unwrap();
 
-    runtime.block_on(tc.start_tiflash(
-        TIFLASH_SERVER_COUNT as u16,
-        &dfs_config,
-        TIFLASH_HEALTHY_TIMEOUT,
-    ));
-
-    let tpc_switch_on = std::env::var(TPC_WORKLOAD_SWITCH_ENV_KEY)
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(1)
-        > 0;
-    let jepsen_switch_on = std::env::var(JEPSEN_WORKLOAD_SWITCH_ENV_KEY)
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(1)
-        > 0;
+    let tpc_switch_on = env_switch(TPC_WORKLOAD_SWITCH_ENV_KEY);
+    let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
+    let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
 
     let mut rng = thread_rng();
     let tpc_use_txn_file = rng.gen_bool(TPC_USE_TXN_FILE_RATIO);
@@ -156,6 +167,8 @@ fn test_random_with_tidb() {
             tc.clone(),
             keyspace_manager.clone(),
             JEPSEN_WORKLOAD_KEYSPACE,
+            TIFLASH_SERVER_COUNT,
+            jepsen_use_txn_file,
         )));
     }
     runtime.block_on(futures::future::join_all(prepare_tasks));
@@ -178,6 +191,7 @@ fn test_random_with_tidb() {
             tc.clone(),
             keyspace_manager,
             JEPSEN_WORKLOAD_KEYSPACE,
+            jepsen_use_txn_file,
             TEST_DURATION,
         )));
     }
@@ -207,7 +221,9 @@ fn test_random_with_tidb() {
         info!("stop TiDB and schedulers");
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+        tc.tiflash.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tidb.stop_all(); // To stop background tasks.
+        tc.tiflash.stop_all();
         stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");

@@ -13,6 +13,7 @@ LOG_PATH="/random"
 MEMORY_PROFILE=0
 TPC_WORKLOAD=1
 JEPSEN_WORKLOAD=1
+JEPSEN_TXN_FILE=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -32,6 +33,9 @@ while [ $# -gt 0 ]; do
     --no-jepsen)
         JEPSEN_WORKLOAD=0
         ;;
+    --jepsen-no-txn-file)
+        JEPSEN_TXN_FILE=0
+        ;;
     *)
         echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
         exit 1
@@ -46,6 +50,7 @@ export RUST_LOG="info,raft=debug"
 
 export TPC_WORKLOAD
 export JEPSEN_WORKLOAD
+export JEPSEN_TXN_FILE
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
@@ -60,7 +65,7 @@ for i in $(seq -w 1 100000); do
     /random/random-bin test_random_"$TESTNAME" >"$LOG" 2>&1 || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
-        rm "$LOG"
+        # rm "$LOG"
         rm -rf "$TMPDIR" || true
     else
         mv "$LOG" "$LOG_PATH"/error-logs/

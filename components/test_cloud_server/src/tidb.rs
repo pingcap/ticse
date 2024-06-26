@@ -14,6 +14,7 @@ use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
 use kvengine::dfs::DFSConfig;
+use kvproto::metapb;
 use pd_client::{
     pd_control::{PdControl, PdScheduleConfig},
     PdClient,
@@ -23,7 +24,7 @@ use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tikv_util::{box_err, config::ReadableDuration, info, warn};
 
-use crate::{tiflash::TiFlashServers, try_wait_result_async};
+use crate::{tiflash::TiFlashServers, try_wait, try_wait_result_async};
 
 const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;
 
@@ -520,9 +521,9 @@ impl TidbCluster {
             base_path.path().to_owned(),
             tidb_port_base,
             tidb_status_port_base,
-            security_mgr,
+            security_mgr.clone(),
         );
-        let tiflash = TiFlashServers::new(tiflash_bin, base_path.path().to_owned());
+        let tiflash = TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr);
 
         let inner = TidbClusterCore {
             _data_path: base_path,
@@ -583,11 +584,36 @@ impl TidbClusterCore {
         self.tidb.must_all_healthy(timeout).await;
     }
 
-    pub async fn start_tiflash(&self, count: u16, dfs: &DFSConfig, _timeout: Duration) {
+    pub fn start_tiflash(&self, count: u16, dfs: &DFSConfig, timeout: Duration) {
         let pd_endpoints = self.pd.endpoints();
         for idx in 0..count {
             self.tiflash.start(idx, dfs.clone(), &pd_endpoints);
         }
+        block_on(self.tiflash.must_all_healthy(timeout));
+        self.wait_tiflash_up(count, timeout);
+    }
+
+    pub fn wait_tiflash_up(&self, count: u16, timeout: Duration) {
+        let pd_client = self.pd.get_client();
+        let is_up_tiflash = |s: &metapb::Store| {
+            s.get_state() == metapb::StoreState::Up
+                && s.get_labels().iter().any(|l| {
+                    l.key.to_lowercase() == "engine" && l.value.to_lowercase() == "tiflash"
+                })
+        };
+        let ok = try_wait(
+            || {
+                let up_count = pd_client
+                    .get_all_stores(true)
+                    .unwrap()
+                    .into_iter()
+                    .filter(is_up_tiflash)
+                    .count();
+                up_count == count as usize
+            },
+            timeout.as_secs() as usize,
+        );
+        assert!(ok, "stores: {:?}", pd_client.get_all_stores(true).unwrap());
     }
 }
 
