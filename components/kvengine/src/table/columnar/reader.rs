@@ -1008,16 +1008,20 @@ mod tests {
         opts.pack_max_size = 256;
         let mut table_builder = ColumnarTableBuilder::new(schema.clone(), opts, true);
         row_tbl_reader.seek(&ref_rows[0].handle).unwrap();
-        let mut read_rows = 0;
-        while read_rows < ref_rows.len() {
-            block.reset();
-            let limit = rng.gen_range(2..10);
-            let read = row_tbl_reader.read(&mut block, limit).unwrap();
-            if read == 0 {
-                break;
+        let mut append_rows = 0;
+        let mut block_off = 0;
+        while append_rows < ref_rows.len() {
+            if block_off == block.length() {
+                block_off = 0;
+                block.reset();
+                let limit = rng.gen_range(2..10);
+                let read = row_tbl_reader.read(&mut block, limit).unwrap();
+                if read == 0 {
+                    break;
+                }
             }
-            read_rows += read;
-            table_builder.append_block(&block, 0);
+            block_off = table_builder.append_block(&block, block_off);
+            append_rows += block.length() - block_off;
         }
         let mut file_builder = ColumnarFileBuilder::new(file_id, None);
         file_builder.add_table(table_builder);
