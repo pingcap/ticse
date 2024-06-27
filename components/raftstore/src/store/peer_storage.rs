@@ -13,6 +13,7 @@ use std::{
     u64,
 };
 
+use api_version::{ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBatch, CF_RAFT};
@@ -694,21 +695,25 @@ where
         let cs_bin = change_set.write_to_bytes().unwrap();
         kv_wb.put_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id), &cs_bin)?;
 
-        // Write inner_key_off to region local state, after the region snapshot is
-        // applied. This is used by tiflash proxy learner to ingest files.
-        // Because snapshot always applied before ingest files, so it's safe to
-        // write inner_key_off after applying. This will be cleared when peer
-        // destroy.
+        // In case of ingest files, apply snapshot may cannot be invoked, so we save
+        // inner_key_off & encryption_key by keyspace, write repeatedly has no side
+        // effect. The keyspace items are restricted, it's safe to ignore the key
+        // cleanup procedure.
+        let keyspace_id = if ApiV2::parse_key_mode(region.get_start_key()) == KeyMode::Txn {
+            ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(region.get_start_key()))
+        } else {
+            0
+        };
         kv_wb.put_cf(
             CF_RAFT,
-            &keys::region_inner_key_off_key(region_id),
+            &keys::keyspace_inner_key_off_key(keyspace_id),
             &inner_key_off.to_be_bytes(),
         )?;
 
         kv_wb.put_cf(
             CF_RAFT,
-            &keys::region_encryption_key_key(region_id),
-            &encryption_key.unwrap_or(vec![]),
+            &keys::keyspace_encryption_key_key(keyspace_id),
+            &encryption_key.unwrap_or_default(),
         )?;
 
         let snap_index = snap.get_metadata().get_index();
@@ -744,6 +749,8 @@ where
             "peer_id" => self.peer_id,
             "region" => ?region,
             "state" => ?self.apply_state(),
+            "keyspace_id" => keyspace_id,
+            "inner_key_off" => inner_key_off,
         );
 
         Ok((region, change_set))
@@ -1083,7 +1090,9 @@ where
     let t = Instant::now();
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_state_key(region_id)));
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::apply_state_key(region_id)));
+    // deprecated, keep the delete for stale key cleanup.
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_inner_key_off_key(region_id)));
+    // deprecated, keep the delete for stale key cleanup.
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_encryption_key_key(region_id)));
     box_try!(
         engines

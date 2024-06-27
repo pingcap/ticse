@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use api_version::{ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
@@ -117,7 +118,6 @@ impl CloudHelper {
             let guard = kv_engine.read().unwrap();
             let engine = guard.as_ref().unwrap();
             let region_state_key = keys::region_state_key(region_id);
-            let region_inner_key = keys::region_inner_key_off_key(region_id);
             let mut state = RegionLocalState::default();
             engine.get_value_cf(CF_RAFT, &region_state_key, &mut |value: Result<
                 Option<&[u8]>,
@@ -132,8 +132,16 @@ impl CloudHelper {
             });
             let enc_outer_start = state.get_region().get_start_key().to_vec();
             let enc_outer_end = state.get_region().get_end_key().to_vec();
+            let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+            let outer_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
+            let keyspace_id = if ApiV2::parse_key_mode(&outer_start) == KeyMode::Txn {
+                ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start))
+            } else {
+                0
+            };
             let mut inner_key_off = 0;
-            engine.get_value_cf(CF_RAFT, &region_inner_key, &mut |value: Result<
+            let keyspace_inner_key = keys::keyspace_inner_key_off_key(keyspace_id);
+            engine.get_value_cf(CF_RAFT, &keyspace_inner_key, &mut |value: Result<
                 Option<&[u8]>,
                 String,
             >| {
@@ -149,16 +157,19 @@ impl CloudHelper {
                 }
             });
 
-            let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
-            let outer_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
             snap.set_outer_start(outer_start);
             snap.set_outer_end(outer_end);
             snap.set_inner_key_off(inner_key_off as u32);
             snap.set_l0_creates(ingest_files.get_l0_creates().into());
-
             snap.set_table_creates(ingest_files.get_table_creates().into());
             snap.set_properties(ingest_files.get_properties().clone());
             cs.set_snapshot(snap);
+            info!(
+                "transform ingest_files to snapshot";
+                "keyspace_id" => keyspace_id,
+                "region_id" => region_id,
+                "cs" => ?cs
+            );
             cs
         } else {
             assert!(cs_pb.has_snapshot());
