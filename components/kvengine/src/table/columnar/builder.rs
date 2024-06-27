@@ -441,7 +441,7 @@ impl ColumnarTableBuilder {
     pub(crate) fn get_estimated_size(&self) -> usize {
         let mut estimated_size = self.handle_builder.estimated_size
             + self.version_builder.estimated_size
-            + self.version_builder.estimated_size;
+            + self.txn_id_builder.estimated_size;
         for cb in &self.column_builders {
             estimated_size += cb.estimated_size;
         }
