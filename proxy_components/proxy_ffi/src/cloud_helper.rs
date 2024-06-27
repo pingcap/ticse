@@ -301,9 +301,6 @@ impl CloudSstReader {
         } else {
             panic!("invalid cf: {}", self.cf);
         }
-        if !self.key_buf.is_empty() {
-            info!("key: {:?}, val: {:?}", self.key_buf, self.val_buf);
-        }
     }
 
     pub fn ffi_next(&mut self) {
