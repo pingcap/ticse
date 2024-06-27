@@ -34,6 +34,7 @@ openssl-vendored = []
 external-jemalloc = []
 
 [dependencies]
+api_version = { workspace = true }
 byteorder = "1.2"
 bytes = "1.0"
 cloud_encryption = { workspace = true }
