@@ -687,6 +687,12 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             ))
         };
 
+        let environment = config
+            .build_shared_rocks_env(None, get_io_rate_limiter())
+            .unwrap();
+        let builder = KvEngineFactoryBuilder::new(environment, &config, &store_path)
+            .region_info_accessor(region_info_accessor.clone());
+        let factory = Arc::new(builder.build());
         TiKvServer {
             config,
             proxy_config,
@@ -717,7 +723,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             quota_limiter,
             resource_manager: None,
             tablet_registry: None,
-            tablet_factory: None,
+            tablet_factory: Some(factory),
             dfs,
         }
     }

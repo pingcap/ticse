@@ -1,6 +1,7 @@
+// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{convert::TryInto, ops::Deref};
 
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+use api_version::{ApiV2, KeyMode, KvFormat};
 use cloud_encryption::EncryptionKey;
 use engine_traits::Peekable;
 use kvengine::{
@@ -509,21 +510,13 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         !self.maybe_fast_path_tick(&msg)
     }
 
-    fn get_region_encryption_key(&self, region_id: u64) -> Option<EncryptionKey> {
+    fn get_region_encryption_key(&self, keyspace_id: u32) -> Option<EncryptionKey> {
         let master_key = self.engine.get_master_key().unwrap();
-        let region_encryption_key = keys::region_encryption_key_key(region_id);
+        let encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
         self.engine
-            .get_value_cf(CF_RAFT, &region_encryption_key)
+            .get_value_cf(CF_RAFT, &encryption_key)
             .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
-            .unwrap()
-    }
-
-    fn get_region_inner_key_off(&self, region_id: u64) -> Option<usize> {
-        let region_inner_key_off_key = keys::region_inner_key_off_key(region_id);
-        self.engine
-            .get_value_cf(CF_RAFT, &region_inner_key_off_key)
-            .map(|k| k.map(|data| u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize))
-            .unwrap()
+            .unwrap_or_default()
     }
 
     fn exec_txn_file_ref(
@@ -532,7 +525,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         region_id: u64,
         txn_file_ref: TxnFileRef,
     ) {
-        let encryption_key = self.get_region_encryption_key(region_id);
+        let lock = txn_types::Lock::parse(&txn_file_ref.lock_val_prefix).unwrap();
+        let primary_key = lock.primary.as_slice();
+        let keyspace_id = if ApiV2::parse_key_mode(primary_key) == KeyMode::Txn {
+            ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(primary_key))
+        } else {
+            0
+        };
+        let encryption_key = self.get_region_encryption_key(keyspace_id);
         let shard_ver = txn_file_ref.shard_ver;
         let start_ts = txn_file_ref.start_ts;
         let is_prepared = self.txn_file_exists(start_ts);

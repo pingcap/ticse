@@ -3161,8 +3161,8 @@ impl TikvConfig {
         self.pd.validate()?;
         self.coprocessor.validate()?;
         self.raft_store.validate(
-            self.coprocessor.region_split_size.unwrap(),
-            self.coprocessor.enable_region_bucket.unwrap(),
+            self.coprocessor.region_split_size.unwrap_or_default(),
+            self.coprocessor.enable_region_bucket.unwrap_or_default(),
             self.coprocessor.region_bucket_size,
         )?;
         self.security.validate()?;
