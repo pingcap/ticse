@@ -1316,7 +1316,7 @@ impl Applier {
             self.on_role_changed(state);
         }
         if let Some((pending_term, is_active)) = self.shard_pending_active {
-            if ctx.exec_log_term >= pending_term {
+            if self.apply_state.applied_index_term >= pending_term {
                 if is_active {
                     info!("{} resume active", self.tag(); "exec_term" => ctx.exec_log_term, "exec_idx" => ctx.exec_log_index);
                 }
