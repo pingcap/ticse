@@ -1262,13 +1262,6 @@ impl Applier {
     fn on_role_changed(&mut self, new_role: StateRole) {
         self.role = new_role;
         self.shard_pending_active = Some((self.term, self.is_leader()));
-        if self.is_leader() {
-            info!(
-                "{} pending active: {:?}",
-                self.tag(),
-                self.shard_pending_active
-            );
-        }
     }
 
     fn set_shard_active(&self, ctx: &ApplyContext, active: bool) {
@@ -1317,9 +1310,6 @@ impl Applier {
         }
         if let Some((pending_term, is_active)) = self.shard_pending_active {
             if self.apply_state.applied_index_term >= pending_term {
-                if is_active {
-                    info!("{} resume active", self.tag(); "exec_term" => ctx.exec_log_term, "exec_idx" => ctx.exec_log_index);
-                }
                 self.set_shard_active(ctx, is_active);
                 self.shard_pending_active = None;
             }
