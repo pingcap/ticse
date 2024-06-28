@@ -130,6 +130,31 @@ impl PropertiesHelper {
     }
 }
 
+pub trait TxnFileRefExt {
+    fn is_locked(&self) -> bool;
+    fn is_commit_or_rollback(&self) -> bool {
+        !self.is_locked()
+    }
+    fn get_commit_or_rollback(&self) -> (bool /* is_commit */, bool /* is_rollback */);
+}
+
+impl TxnFileRefExt for kvenginepb::TxnFileRef {
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.get_user_meta().is_empty()
+    }
+
+    fn get_commit_or_rollback(&self) -> (bool, bool) {
+        if self.is_locked() {
+            (false, false)
+        } else {
+            let user_meta = UserMeta::from_slice(&self.user_meta);
+            let is_rollback = user_meta.is_rollback();
+            (!is_rollback, is_rollback)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TxnFileRefPropertyHelper {
     txn_file_refs: kvenginepb::TxnFileRefs,
@@ -161,14 +186,7 @@ impl TxnFileRefPropertyHelper {
         tag: &ShardTag,
         wb_ref: &kvenginepb::TxnFileRef,
     ) -> (bool /* is_commit */, bool /* is_rollback */) {
-        let (is_commit, is_rollback) = if wb_ref.get_user_meta().is_empty() {
-            (false, false)
-        } else {
-            let user_meta = UserMeta::from_slice(&wb_ref.user_meta);
-            let is_rollback = user_meta.is_rollback();
-            (!is_rollback, is_rollback)
-        };
-
+        let (is_commit, is_rollback) = wb_ref.get_commit_or_rollback();
         let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
         if let Some(idx) = refs.iter().position(|x| x.start_ts == wb_ref.start_ts) {
             if is_rollback {
@@ -203,8 +221,7 @@ impl TxnFileRefPropertyHelper {
             .txn_file_refs
             .into_iter()
             .filter_map(|r| {
-                r.get_user_meta()
-                    .is_empty()
+                r.is_locked()
                     .then(|| (r.start_ts, Bytes::from(r.lock_val_prefix)))
             })
             .collect();

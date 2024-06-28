@@ -11,6 +11,7 @@ use kvenginepb as pb;
 use kvenginepb::{SchemaMeta, TxnFileRef};
 use protobuf::Message;
 use slog_global::*;
+use util::TxnFileRefExt as _;
 
 use super::*;
 use crate::{
@@ -1017,7 +1018,7 @@ impl ShardMeta {
             wb_ref
         );
 
-        if wb_ref.get_user_meta().is_empty() {
+        if wb_ref.is_locked() {
             self.txn_file_locks
                 .insert(log_index, wb_ref.start_ts, wb_ref.get_lock_val_prefix());
         } else {
