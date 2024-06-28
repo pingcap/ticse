@@ -209,6 +209,10 @@ impl TxnChunkManagerCore {
                         *guard = Some(txn_chunk);
                         continue;
                     }
+                } else {
+                    if self.txn_chunks.contains_key(&chunk_id) {
+                        continue;
+                    }
                 }
             }
 
@@ -314,7 +318,9 @@ impl TxnChunkManagerCore {
     }
 
     pub fn remove(&self, txn_chunk_id: u64) -> bool {
-        let _ = fs::remove_file(self.local_file_path(txn_chunk_id));
+        if self.local_path.is_some() {
+            let _ = fs::remove_file(self.local_file_path(txn_chunk_id));
+        }
         self.txn_chunks.remove(&txn_chunk_id).is_some()
     }
 
@@ -331,14 +337,11 @@ impl TxnChunkManagerCore {
         shard_id: u64,
         shard_ver: u64,
         txn_file_ref: &kvenginepb::TxnFileRef,
-        is_prepared: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnFile> {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
-            if !is_prepared {
-                self.prepare(chunk_id, encryption_key.clone())?;
-            }
+            self.prepare(chunk_id, encryption_key.clone())?;
             let txn_chunk = self.get(chunk_id).ok_or_else(|| -> Error {
                 box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
             })?;
@@ -365,7 +368,7 @@ impl TxnChunkManagerCore {
         txn_file_refs
             .iter()
             .map(|txn_file_ref| {
-                self.load_txn_file_from_ref(shard_id, shard_ver, txn_file_ref, true, None)
+                self.load_txn_file_from_ref(shard_id, shard_ver, txn_file_ref, None)
             })
             .collect()
     }

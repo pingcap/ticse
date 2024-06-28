@@ -11,6 +11,7 @@ use kvengine::{
 use kvenginepb::TxnFileRef;
 use kvproto::raft_serverpb::RaftTruncatedState;
 use raftstore::coprocessor::ObserverContext;
+use txn_types::TimeStamp;
 
 use crate::core::{common::*, ProxyForwarder};
 
@@ -519,64 +520,66 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             .unwrap_or_default()
     }
 
+    fn get_keyspace_id(&self, region_id: u64) -> u32 {
+        let region_state_key = keys::region_state_key(region_id);
+        let mut state = RegionLocalState::default();
+        self.engine
+            .get_value_cf(CF_RAFT, &region_state_key)
+            .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
+            .unwrap_or_default();
+
+        let enc_outer_start = state.get_region().get_start_key().to_vec();
+        let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+        let keyspace_id = if ApiV2::parse_key_mode(&outer_start) == KeyMode::Txn {
+            ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start))
+        } else {
+            0
+        };
+        keyspace_id
+    }
+
     fn exec_txn_file_ref(
         &self,
         write_cmds: &mut Vec<WriteCmd>,
         region_id: u64,
         txn_file_ref: TxnFileRef,
     ) {
-        let lock = txn_types::Lock::parse(&txn_file_ref.lock_val_prefix).unwrap();
-        let primary_key = lock.primary.as_slice();
-        let keyspace_id = if ApiV2::parse_key_mode(primary_key) == KeyMode::Txn {
-            ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(primary_key))
-        } else {
-            0
-        };
+        let keyspace_id = self.get_keyspace_id(region_id);
         let encryption_key = self.get_region_encryption_key(keyspace_id);
         let shard_ver = txn_file_ref.shard_ver;
         let start_ts = txn_file_ref.start_ts;
-        let is_prepared = self.txn_file_exists(start_ts);
+        info!(
+            "exec_txn_file_ref, start_ts: {}, txn_file_ref: {:?}",
+            start_ts, txn_file_ref
+        );
         let txn_file = self
             .txn_chunk_mgr
-            .load_txn_file_from_ref(
-                region_id,
-                shard_ver,
-                &txn_file_ref,
-                is_prepared,
-                encryption_key,
-            )
+            .load_txn_file_from_ref(region_id, shard_ver, &txn_file_ref, encryption_key)
             .unwrap();
         if !txn_file_ref.user_meta.is_empty() {
             let um = UserMeta::from_slice(&txn_file_ref.user_meta);
             if um.is_rollback() {
-                debug_assert!(self.txn_file_exists(start_ts));
-                self.remove_txn_file(start_ts);
-                self.txn_file_rollback(write_cmds, txn_file, start_ts);
+                self.txn_file_rollback(write_cmds, txn_file, start_ts, keyspace_id);
             } else {
-                self.txn_file_commit(write_cmds, txn_file, start_ts, &um);
+                self.txn_file_commit(write_cmds, txn_file, start_ts, &um, keyspace_id);
             }
         } else {
-            self.txn_file_prewrite(write_cmds, txn_file, txn_file_ref, start_ts);
+            self.txn_file_prewrite(write_cmds, txn_file, start_ts);
         }
     }
 
-    fn txn_file_prewrite(
-        &self,
-        write_cmds: &mut Vec<WriteCmd>,
-        txn_file: TxnFile,
-        txn_file_ref: TxnFileRef,
-        start_ts: u64,
-    ) {
+    fn txn_file_prewrite(&self, write_cmds: &mut Vec<WriteCmd>, txn_file: TxnFile, start_ts: u64) {
+        info!("txn_file_prewrite, start_ts: {}", start_ts);
         let lock_prefix = txn_file.get_lock_val_prefix();
         let lock = txn_types::Lock::parse(lock_prefix).unwrap();
         let primary = lock.primary.as_slice();
         let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix(primary).unwrap();
-        if self.txn_file_exists(start_ts) {
-            // Transaction file already exists, just need to update primary key.
-            Self::put_lock(write_cmds, primary, &lock.to_bytes());
-            return;
-        }
-        self.add_txn_file(start_ts, txn_file_ref);
+        // TODO:
+        // if self.txn_file_exists(start_ts) {
+        //     // Transaction file already exists, just need to update primary key.
+        //     Self::put_lock(write_cmds, primary, &lock.to_bytes());
+        //     return;
+        // }
         let txn_file_iter = TxnFileIterator::new(txn_file, false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
         iter.rewind();
@@ -596,12 +599,16 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         }
     }
 
-    fn txn_file_rollback(&self, write_cmds: &mut Vec<WriteCmd>, txn_file: TxnFile, start_ts: u64) {
-        let lock_prefix = txn_file.get_lock_val_prefix();
-        let lock = txn_types::Lock::parse(lock_prefix).unwrap();
-        let primary = lock.primary.as_slice();
-        let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix(primary).unwrap();
-        let txn_file_iter = TxnFileIterator::new(txn_file, false);
+    fn txn_file_rollback(
+        &self,
+        write_cmds: &mut Vec<WriteCmd>,
+        txn_file: TxnFile,
+        start_ts: u64,
+        keyspace_id: u32,
+    ) {
+        info!("txn_file_rollback, start_ts: {}", start_ts);
+        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
         iter.rewind();
         while iter.valid() {
@@ -611,8 +618,12 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            Self::del_lock(write_cmds, get_outer_key(keyspace_prefix, &key));
+            Self::del_lock(write_cmds, get_outer_key(&keyspace_prefix, &key));
             iter.next();
+        }
+        let chunk_ids = txn_file.chunk_ids();
+        for chunk_id in chunk_ids {
+            self.txn_chunk_mgr.remove(chunk_id);
         }
     }
 
@@ -622,14 +633,13 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         txn_file: TxnFile,
         start_ts: u64,
         user_meta: &UserMeta,
+        keyspace_id: u32,
     ) {
-        debug_assert!(self.txn_file_exists(start_ts));
-        self.remove_txn_file(start_ts);
-        let lock_prefix = txn_file.get_lock_val_prefix();
-        let lock = txn_types::Lock::parse(lock_prefix).unwrap();
-        let primary = lock.primary.as_slice();
-        let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix(primary).unwrap();
-        let txn_file_iter = TxnFileIterator::new(txn_file, false);
+        info!("txn_file_commit, start_ts: {}", start_ts);
+        // let lock_prefix = txn_file.get_lock_val_prefix();
+        // let lock = txn_types::Lock::parse(lock_prefix).unwrap();
+        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, true, true);
         iter.rewind();
         while iter.valid() {
@@ -640,21 +650,22 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 continue;
             }
             let encoded_lock_key =
-                Key::from_raw(&get_outer_key(keyspace_prefix, &key)).into_encoded();
-            if lock.lock_type == LockType::Lock || lock.lock_type == LockType::Pessimistic {
-                Self::del_lock(write_cmds, encoded_lock_key);
-                continue;
-            }
+                Key::from_raw(&get_outer_key(&keyspace_prefix, &key)).into_encoded();
+            // if lock.lock_type == LockType::Lock || lock.lock_type ==
+            // LockType::Pessimistic {     Self::del_lock(write_cmds,
+            // encoded_lock_key);     continue;
+            // }
             let value = val.get_value();
             let write_type = if value.is_empty() {
                 txn_types::WriteType::Delete
             } else {
                 txn_types::WriteType::Put
             };
-            let write_key = Key::from_raw(&get_outer_key(keyspace_prefix, &key))
+            let write_key = Key::from_raw(&get_outer_key(&keyspace_prefix, &key))
                 .append_ts(user_meta.commit_ts.into())
                 .into_encoded();
-            let write = txn_types::Write::new(write_type, lock.ts, Some(value.to_vec()));
+            let write =
+                txn_types::Write::new(write_type, TimeStamp::new(start_ts), Some(value.to_vec()));
             let write_val = write.as_ref().to_bytes();
             write_cmds.push(WriteCmd::new(
                 write_key,
@@ -665,18 +676,10 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             Self::del_lock(write_cmds, encoded_lock_key);
             iter.next();
         }
-    }
-
-    fn txn_file_exists(&self, start_ts: u64) -> bool {
-        self.txn_files.contains_key(&start_ts)
-    }
-
-    fn add_txn_file(&self, start_ts: u64, txn_file: TxnFileRef) {
-        self.txn_files.insert(start_ts, txn_file);
-    }
-
-    fn remove_txn_file(&self, start_ts: u64) {
-        self.txn_files.remove(&start_ts);
+        let chunk_ids = txn_file.chunk_ids();
+        for chunk_id in chunk_ids {
+            self.txn_chunk_mgr.remove(chunk_id);
+        }
     }
 }
 

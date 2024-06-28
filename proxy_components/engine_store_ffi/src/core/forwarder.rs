@@ -61,7 +61,7 @@ pub struct ProxyForwarder<T: Transport, ER: RaftEngine> {
     pub packed_envs: Arc<PackedEnvs>,
     pub debug_struct: Arc<DebugStruct>,
     pub txn_chunk_mgr: TxnChunkManager,
-    pub txn_files: Arc<DashMap<u64 /* start_ts */, TxnFileRef>>,
+    pub txn_files: Arc<DashMap<u64 /* start_ts */, ()>>,
 }
 
 impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
