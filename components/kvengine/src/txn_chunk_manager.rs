@@ -209,10 +209,6 @@ impl TxnChunkManagerCore {
                         *guard = Some(txn_chunk);
                         continue;
                     }
-                } else {
-                    if self.txn_chunks.contains_key(&chunk_id) {
-                        continue;
-                    }
                 }
             }
 
