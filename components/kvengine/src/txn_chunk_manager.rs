@@ -150,14 +150,18 @@ impl TxnChunkManagerCore {
         txn_chunks_id: &[u64],
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        // To avoid deadlocks.
-        let mut txn_chunks_id = txn_chunks_id.to_vec();
-        txn_chunks_id.sort_unstable();
+        // Should be sorted to avoid deadlocks.
+        debug_assert!(
+            txn_chunks_id.is_sorted(),
+            "txn_chunks_id is not sorted: {:?}",
+            txn_chunks_id
+        );
+        info!("prepare txn chunks: {:?}", txn_chunks_id);
 
         let (tx, rx) = tikv_util::mpsc::bounded(READ_DFS_CONCURRENCY);
         let runtime = self.dfs.get_runtime();
         let mut msg_count: usize = 0;
-        for chunk_id in txn_chunks_id {
+        for &chunk_id in txn_chunks_id {
             let entry = self.txn_chunks.entry(chunk_id).or_default().clone();
             let mut guard = block_on(entry.chunk_data.write_owned());
             if guard.is_some() {
