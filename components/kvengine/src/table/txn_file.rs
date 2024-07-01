@@ -109,6 +109,14 @@ impl TxnCtx {
         }
     }
 
+    pub fn to_txn_file_ref(&self, txn_file_ref: &mut kvenginepb::TxnFileRef) {
+        txn_file_ref.set_user_meta(self.user_meta.to_vec());
+        txn_file_ref.set_lock_val_prefix(self.lock_val_prefix.to_vec());
+        txn_file_ref.set_version(self.version);
+        txn_file_ref.set_inner_lower_bound(self.lower_bound_buf.to_vec());
+        txn_file_ref.set_inner_upper_bound(self.upper_bound_buf.to_vec());
+    }
+
     pub fn is_lock(&self) -> bool {
         !self.lock_val_prefix.is_empty()
     }
@@ -236,6 +244,15 @@ impl TxnFile {
             }
         }
         Ok(())
+    }
+
+    pub fn to_txn_file_ref(&self) -> kvenginepb::TxnFileRef {
+        let mut txn_file_ref = kvenginepb::TxnFileRef::default();
+        txn_file_ref.set_start_ts(self.id.start_ts);
+        txn_file_ref.set_shard_ver(self.id.shard_ver);
+        self.txn_ctx.to_txn_file_ref(&mut txn_file_ref);
+        txn_file_ref.set_chunk_ids(self.chunk_ids());
+        txn_file_ref
     }
 }
 

@@ -3,7 +3,9 @@
 use core::panic;
 use std::{
     fmt::{Debug, Formatter},
+    iter::Iterator as _,
     marker::PhantomData,
+    mem,
     ops::Deref,
     sync::{Arc, Mutex},
 };
@@ -13,6 +15,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use moka::sync::SegmentedCache;
 use protobuf::Message;
+use tikv_util::codec::number::{U32_SIZE, U64_SIZE, U8_SIZE};
 use txn_types::Lock;
 
 use crate::{
@@ -23,14 +26,17 @@ use crate::{
             ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarTableReader, Schema,
         },
-        memtable::{Hint, WriteBatch},
+        memtable::{Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
         table, InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
     },
     *,
 };
 
+/// Mem data format V1: format_ver,data
 const MEM_DATA_FORMAT_V1: u32 = 1;
+/// Mem data format V2: format_ver,count,type,length,data,type,length,data,...
+const MEM_DATA_FORMAT_V2: u32 = 2;
 
 pub struct Item<'a> {
     val: table::Value,
@@ -736,7 +742,66 @@ impl SnapAccessCore {
     }
 
     pub fn build_mem_data(&self, ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
-        let mut mem_iterator = self.new_memtable_iterator(0, false, false, Some(start_ts));
+        let mut mem_data = Vec::with_capacity(U32_SIZE /* format */ + U32_SIZE /* count */);
+        let mem_tbls = self.get_mem_tables_group_by_type(WRITE_CF);
+
+        if mem_tbls.len() == 1 {
+            // TODO: remove after all tikv-workers are upgraded.
+            if let MemTableInnerType::SkipLists(skls) = &mem_tbls[0] {
+                mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
+                let skl_iters = skls
+                    .iter()
+                    .map(|skl| Box::new(skl.new_iterator(false)) as _)
+                    .collect();
+                self.build_skl_data(ranges, start_ts, skl_iters, &mut mem_data, false);
+                return mem_data;
+            }
+        }
+
+        mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
+        mem_data.put_u32_le(mem_tbls.len() as u32);
+        for mem_tbl in mem_tbls {
+            match mem_tbl {
+                MemTableInnerType::SkipLists(skls) => {
+                    let skl_iters = skls
+                        .iter()
+                        .map(|skl| Box::new(skl.new_iterator(false)) as _)
+                        .collect();
+                    self.build_skl_data(ranges, start_ts, skl_iters, &mut mem_data, true);
+                }
+                MemTableInnerType::TxnFile(txn_file) => {
+                    self.build_txn_file_data(&txn_file, &mut mem_data);
+                }
+            }
+        }
+        mem_data
+    }
+
+    fn build_skl_data(
+        &self,
+        ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+        skl_iters: Vec<Box<dyn table::Iterator>>,
+        mem_data: &mut Vec<u8>,
+        encode_meta: bool,
+    ) {
+        let merge_iter = table::new_merge_iterator(skl_iters, false);
+
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.prefix());
+        let mut mem_iterator = Iterator {
+            all_versions: false,
+            reversed: false,
+            read_ts: start_ts,
+            key,
+            val: table::Value::new(),
+            inner: merge_iter,
+            blob_prefetcher: None,
+            data,
+            range: None,
+        };
+
         let mut rows = vec![];
         for (range_start, range_end) in ranges {
             mem_iterator.seek(range_start.chunk());
@@ -756,10 +821,23 @@ impl SnapAccessCore {
         let mem_size = bincode::serialized_size(&rows)
             .map_err(|e| Error::Other(e))
             .unwrap();
-        let mut mem_data = Vec::with_capacity(mem_size as usize + 4);
-        mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
-        bincode::serialize_into(&mut mem_data, &rows).unwrap();
-        mem_data
+        if encode_meta {
+            mem_data.reserve(U8_SIZE /* type id */ + U64_SIZE /* mem_size */ + mem_size as usize);
+            mem_data.put_u8(MEM_TABLE_SKIP_LIST_TYPE_ID);
+            mem_data.put_u64_le(mem_size);
+        } else {
+            mem_data.reserve(mem_size as usize);
+        }
+        bincode::serialize_into(mem_data, &rows).unwrap();
+    }
+
+    fn build_txn_file_data(&self, txn_file: &TxnFile, mem_data: &mut Vec<u8>) {
+        let txn_file_ref = txn_file.to_txn_file_ref();
+        let msg_len = txn_file_ref.compute_size();
+        mem_data.reserve(U8_SIZE /* type id */ + U32_SIZE /* msg_len */ + msg_len as usize);
+        mem_data.put_u8(MEM_TABLE_TXN_FILE_TYPE_ID);
+        mem_data.put_u32_le(msg_len);
+        txn_file_ref.write_to_vec(mem_data).unwrap();
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
@@ -1007,6 +1085,25 @@ impl SnapAccessCore {
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), schema, read_ts);
         Some(mvcc_reader)
     }
+
+    fn get_mem_tables_group_by_type(&self, cf: usize) -> Vec<MemTableInnerType> {
+        let mut mem_tbls = Vec::new();
+        let mut skls = Vec::new();
+        for mem_tbl in &self.data.mem_tbls {
+            let skl_ext = mem_tbl.get_cf(cf);
+            if let Some(txn_file) = skl_ext.get_txn_file() {
+                if !skls.is_empty() {
+                    mem_tbls.push(MemTableInnerType::SkipLists(mem::take(&mut skls)))
+                }
+                mem_tbls.push(MemTableInnerType::TxnFile(txn_file));
+            }
+            skls.push(skl_ext.get_skl());
+        }
+        if !skls.is_empty() {
+            mem_tbls.push(MemTableInnerType::SkipLists(skls))
+        }
+        mem_tbls
+    }
 }
 
 pub struct Iterator {
@@ -1228,6 +1325,14 @@ impl Iterator {
         }
     }
 }
+
+enum MemTableInnerType {
+    SkipLists(Vec<SkipList>),
+    TxnFile(TxnFile),
+}
+
+const MEM_TABLE_SKIP_LIST_TYPE_ID: u8 = 0;
+const MEM_TABLE_TXN_FILE_TYPE_ID: u8 = 1;
 
 #[cfg(test)]
 mod tests {

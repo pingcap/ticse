@@ -138,6 +138,10 @@ impl SkipListExt {
     pub fn get_txn_file(&self) -> Option<TxnFile> {
         self.txn_file.clone()
     }
+
+    pub fn get_skl(&self) -> SkipList {
+        self.skl.clone()
+    }
 }
 
 #[cfg(test)]
