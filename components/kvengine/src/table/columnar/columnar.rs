@@ -18,7 +18,7 @@ use crate::table::{
     InnerKey,
 };
 
-pub(crate) const HANDLE_COL_ID: i32 = -1;
+pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
 pub(crate) const TXN_ID_COL_ID: i32 = -1034;
 
@@ -31,6 +31,12 @@ pub struct Schema {
     pub version_column: ColumnInfo,
     pub txn_id_column: Option<ColumnInfo>,
     pub columns: Vec<ColumnInfo>,
+}
+
+impl Schema {
+    pub fn is_common_handle(&self) -> bool {
+        get_fixed_size(&self.handle_column) == 0
+    }
 }
 
 #[repr(C)]
@@ -525,22 +531,6 @@ impl ColumnBuffer {
         }
     }
 
-    pub fn get_nullable_value(&self, idx: usize) -> Option<&[u8]> {
-        debug_assert!(self.nullable);
-        if self.nulls[idx] == 1 {
-            return None;
-        }
-        if self.fixed_size == 0 {
-            let start = self.offsets[idx] as usize;
-            let end = self.offsets[idx + 1] as usize;
-            Some(&self.data_buf[start..end])
-        } else {
-            let start = idx * self.fixed_size;
-            let end = (idx + 1) * self.fixed_size;
-            Some(&self.data_buf[start..end])
-        }
-    }
-
     #[inline]
     pub fn get_not_null_value(&self, idx: usize) -> &[u8] {
         debug_assert!(
@@ -561,6 +551,21 @@ impl ColumnBuffer {
         }
     }
 
+    pub fn get_value(&self, idx: usize) -> Option<&[u8]> {
+        if self.nullable && self.nulls[idx] == 1 {
+            return None;
+        }
+        if self.fixed_size == 0 {
+            let start = self.offsets[idx] as usize;
+            let end = self.offsets[idx + 1] as usize;
+            Some(&self.data_buf[start..end])
+        } else {
+            let start = idx * self.fixed_size;
+            let end = (idx + 1) * self.fixed_size;
+            Some(&self.data_buf[start..end])
+        }
+    }
+
     #[inline]
     pub fn get_int_handle_value(&self, idx: usize) -> i64 {
         debug_assert!(self.fixed_size == 8);
@@ -577,6 +582,10 @@ impl ColumnBuffer {
     pub fn is_null(&self, idx: usize) -> bool {
         debug_assert!(self.nullable);
         self.nulls[idx] == 1
+    }
+
+    pub fn is_nullable(&self) -> bool {
+        self.nullable
     }
 
     pub(crate) fn append(
@@ -747,12 +756,12 @@ impl Block {
 pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {
     let tp = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
     match tp {
+        FieldTypeTp::Float => 4,
         FieldTypeTp::Tiny
         | FieldTypeTp::Short
         | FieldTypeTp::Int24
         | FieldTypeTp::Long
-        | FieldTypeTp::Float => 4,
-        FieldTypeTp::Double
+        | FieldTypeTp::Double
         | FieldTypeTp::Timestamp
         | FieldTypeTp::LongLong
         | FieldTypeTp::Date
@@ -796,6 +805,10 @@ pub(crate) fn get_nullable(col_info: &ColumnInfo) -> bool {
 
 pub(crate) fn get_unsigned(col_info: &ColumnInfo) -> bool {
     col_info.get_flag() as u32 & FieldTypeFlag::UNSIGNED.bits() == 1
+}
+
+pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
+    col_info.get_flag() as u32 & FieldTypeFlag::PRIMARY_KEY.bits() == 1
 }
 
 pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut Vec<u8>) {

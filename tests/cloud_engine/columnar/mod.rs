@@ -218,7 +218,9 @@ fn test_covert_row_to_columnar() {
     let shard = kvengine.get_shard(shard_id).unwrap();
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
-    let mut columnar_reader = snap_access.new_columnar_mvcc_reader(&schema, ts).unwrap();
+    let mut columnar_reader = snap_access
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
+        .unwrap();
     let start_handle = 0i64.to_le_bytes().to_vec();
     let end_handle = 190i64.to_le_bytes().to_vec();
     columnar_reader
