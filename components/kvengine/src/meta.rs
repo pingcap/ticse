@@ -9,14 +9,14 @@ use api_version::{
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{SchemaMeta, TxnFileRef};
-use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use slog_global::*;
+use util::TxnFileRefExt as _;
 
 use super::*;
 use crate::{
     table::{InnerKey, TableExt},
-    util::TxnFileLocks,
+    util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
 #[derive(Default, Clone)]
@@ -39,6 +39,8 @@ pub struct ShardMeta {
     pub parent: Option<Box<ShardMeta>>,
     pub schema_file_id: u64,
     pub schema_file_ver: i64,
+    pub columnar_snap_version: u64,
+    pub unconverted_l0s: Vec<u64>,
 
     pub(crate) txn_file_locks: TxnFileLocks,
 }
@@ -57,11 +59,9 @@ impl ShardMeta {
         };
 
         let properties = Properties::new().apply_pb(snap.get_properties());
-        let txn_file_locks = if let Some(bs) = properties.get(TXN_FILE_LOCKS) {
-            TxnFileLocks::unmarshall(bs)
-        } else {
-            TxnFileLocks::default()
-        };
+        let txn_file_locks = TxnFileRefPropertyHelper::from_property(properties.get(TXN_FILE_REF))
+            .unwrap()
+            .into_txn_file_locks(snap.data_sequence);
 
         let mut meta = Self {
             engine_id,
@@ -73,29 +73,22 @@ impl ShardMeta {
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
+            columnar_snap_version: snap.columnar_snap_version,
+            unconverted_l0s: snap.unconverted_l0s.clone(),
             txn_file_locks,
             ..Default::default()
         };
         for l0 in snap.get_l0_creates() {
-            meta.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
+            meta.add_file(l0.id, FileMeta::from_l0_table(l0));
         }
         for blob in snap.get_blob_creates() {
-            meta.add_file(
-                blob.id,
-                -1,
-                BLOB_LEVEL,
-                blob.get_smallest(),
-                blob.get_biggest(),
-            );
+            meta.add_file(blob.id, FileMeta::from_blob_table(blob));
         }
         for tbl in snap.get_table_creates() {
-            meta.add_file(
-                tbl.id,
-                tbl.cf,
-                tbl.level,
-                tbl.get_smallest(),
-                tbl.get_biggest(),
-            );
+            meta.add_file(tbl.id, FileMeta::from_table(tbl));
+        }
+        for col in snap.get_columnar_creates() {
+            meta.add_file(col.get_id(), FileMeta::from_table(col));
         }
         if cs.has_parent() {
             let parent_meta = Box::new(Self::new(engine_id, cs.get_parent()));
@@ -161,9 +154,8 @@ impl ShardMeta {
         fm.level = level as u8;
     }
 
-    pub fn add_file(&mut self, id: u64, cf: i32, level: u32, smallest: &[u8], biggest: &[u8]) {
-        self.files
-            .insert(id, FileMeta::new(cf, level, smallest, biggest, 0));
+    pub fn add_file(&mut self, id: u64, file_meta: FileMeta) {
+        self.files.insert(id, file_meta);
     }
 
     fn delete_file(&mut self, id: u64, level: u32) {
@@ -240,6 +232,10 @@ impl ShardMeta {
             let sm = cs.get_update_schema_meta();
             self.schema_file_id = sm.get_file_id();
             self.schema_file_ver = sm.get_version();
+            return;
+        }
+        if cs.has_columnar_compaction() {
+            self.apply_columnar_compaction(cs.get_columnar_compaction());
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -486,12 +482,18 @@ impl ShardMeta {
     fn apply_flush(&mut self, cs: &pb::ChangeSet) {
         let flush = cs.get_flush();
         self.apply_properties(flush.get_properties());
+        let mut new_l0s = vec![];
         if flush.has_l0_create() {
             let l0 = flush.get_l0_create();
-            self.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
+            self.add_file(l0.id, FileMeta::from_l0_table(l0));
+            new_l0s.push(l0.id);
         }
         for l0 in flush.get_l0_creates() {
-            self.add_file(l0.id, -1, 0, l0.get_smallest(), l0.get_biggest());
+            self.add_file(l0.id, FileMeta::from_l0_table(l0));
+            new_l0s.push(l0.id);
+        }
+        if self.schema_file_id > 0 {
+            self.unconverted_l0s.extend_from_slice(&new_l0s);
         }
         let new_data_seq = flush.get_version() - self.base_version;
         if self.data_sequence < new_data_seq {
@@ -539,22 +541,10 @@ impl ShardMeta {
             self.delete_file(*id, comp.level + 1);
         }
         for tbl in comp.get_table_creates() {
-            self.add_file(
-                tbl.id,
-                tbl.cf,
-                tbl.level,
-                tbl.get_smallest(),
-                tbl.get_biggest(),
-            )
+            self.add_file(tbl.get_id(), FileMeta::from_table(tbl));
         }
         for blob_table in comp.get_blob_tables() {
-            self.add_file(
-                blob_table.get_id(),
-                -1,
-                BLOB_LEVEL,
-                blob_table.get_smallest(),
-                blob_table.get_biggest(),
-            );
+            self.add_file(blob_table.get_id(), FileMeta::from_blob_table(blob_table));
         }
     }
 
@@ -563,25 +553,13 @@ impl ShardMeta {
             self.delete_file(delete.get_id(), delete.get_level());
         }
         for create in comp.get_sstable_change().get_table_creates() {
-            self.add_file(
-                create.id,
-                create.cf,
-                create.level,
-                create.get_smallest(),
-                create.get_biggest(),
-            );
+            self.add_file(create.id, FileMeta::from_table(create));
         }
         for delete in comp.get_old_blob_tables() {
             self.delete_file(*delete, BLOB_LEVEL);
         }
         for create in comp.get_new_blob_tables() {
-            self.add_file(
-                create.get_id(),
-                -1,
-                BLOB_LEVEL,
-                create.get_smallest(),
-                create.get_biggest(),
-            );
+            self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
     }
 
@@ -600,13 +578,7 @@ impl ShardMeta {
             self.delete_file(deleted.get_id(), deleted.get_level());
         }
         for created in tc.get_table_creates() {
-            self.add_file(
-                created.id,
-                created.cf,
-                created.level,
-                created.get_smallest(),
-                created.get_biggest(),
-            );
+            self.add_file(created.id, FileMeta::from_table(created));
         }
     }
 
@@ -666,25 +638,13 @@ impl ShardMeta {
         self.max_ts = std::cmp::max(self.max_ts, ingest_files.max_ts);
         self.apply_properties(ingest_files.get_properties());
         for tbl in ingest_files.get_table_creates() {
-            self.add_file(tbl.id, 0, tbl.level, tbl.get_smallest(), tbl.get_biggest());
+            self.add_file(tbl.id, FileMeta::from_table(tbl));
         }
         for l0_tbl in ingest_files.get_l0_creates() {
-            self.add_file(
-                l0_tbl.id,
-                -1,
-                0,
-                l0_tbl.get_smallest(),
-                l0_tbl.get_biggest(),
-            );
+            self.add_file(l0_tbl.id, FileMeta::from_l0_table(l0_tbl));
         }
         for blob_tbl in ingest_files.get_blob_creates() {
-            self.add_file(
-                blob_tbl.id,
-                -1,
-                BLOB_LEVEL,
-                blob_tbl.get_smallest(),
-                blob_tbl.get_biggest(),
-            );
+            self.add_file(blob_tbl.id, FileMeta::from_blob_table(blob_tbl));
         }
     }
 
@@ -774,16 +734,38 @@ impl ShardMeta {
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
+            meta.schema_file_id = self.schema_file_id;
+            meta.schema_file_ver = self.schema_file_ver;
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
             for (fid, fm) in &old.files {
                 if new_shard.overlap_table(fm.smallest(), fm.biggest()) {
+                    if fm.get_level() == 0
+                        && new_shard.schema_file_id > 0
+                        && old.unconverted_l0s.contains(fid)
+                    {
+                        new_shard.unconverted_l0s.push(*fid);
+                    }
                     new_shard.files.insert(*fid, fm.clone());
                 }
             }
         }
         new_shards
+    }
+
+    pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
+        let col_change = comp.get_columnar_change();
+        for col_create in col_change.get_table_creates() {
+            self.files
+                .insert(col_create.get_id(), FileMeta::from_table(col_create));
+        }
+        for col_delete in col_change.get_table_deletes() {
+            self.files.remove(&col_delete.get_id());
+        }
+        self.unconverted_l0s
+            .retain(|unconverted_l0| !comp.row_l0s.contains(unconverted_l0));
+        self.columnar_snap_version = self.columnar_snap_version.max(comp.snap_version);
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
@@ -797,6 +779,7 @@ impl ShardMeta {
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
+        snap.set_columnar_snap_version(self.columnar_snap_version);
         for (k, v) in self.files.iter() {
             if v.is_blob_file() {
                 let mut blob = pb::BlobCreate::new();
@@ -804,6 +787,12 @@ impl ShardMeta {
                 blob.set_smallest(v.smallest.to_vec());
                 blob.set_biggest(v.biggest.to_vec());
                 snap.mut_blob_creates().push(blob);
+            } else if v.is_columnar_file() {
+                let mut col_file = pb::TableCreate::new();
+                col_file.set_id(*k);
+                col_file.set_level(v.get_level());
+                col_file.set_columnar_tables(v.columnar_tables);
+                snap.mut_columnar_creates().push(col_file);
             } else if v.get_level() == 0 {
                 let mut l0 = pb::L0Create::new();
                 l0.set_id(*k);
@@ -826,6 +815,7 @@ impl ShardMeta {
             sm.set_version(self.schema_file_ver);
             snap.set_schema_meta(sm);
         }
+        snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.to_change_set());
@@ -987,6 +977,10 @@ impl ShardMeta {
             ) {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }
+            if source.schema_file_ver >= self.schema_file_ver {
+                self.schema_file_id = source.schema_file_id;
+                self.schema_file_ver = source.schema_file_ver;
+            }
         } else {
             info!(
                 "{} clear data of source region on merge, source: {:?}",
@@ -1008,30 +1002,21 @@ impl ShardMeta {
         self.seq = sequence;
     }
 
-    pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) -> bool /* modified */
-    {
+    pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
         let tag = self.tag();
 
-        if self.txn_file_locks.seq() >= log_index {
-            info!("{} skip stale merge txn file ref", tag;
-                "seq" => self.txn_file_locks.seq(),
-                "log_index" => log_index,
-                "wb_ref" => ?wb_ref);
-            return false;
-        }
+        debug_assert!(
+            self.txn_file_locks.seq() < log_index,
+            "{} duplicated merge txn file ref, seq {}, log_index {}, wb_ref {:?}",
+            tag,
+            self.txn_file_locks.seq(),
+            log_index,
+            wb_ref
+        );
 
-        let modified = if wb_ref.get_user_meta().is_empty() {
-            let inserted = self.txn_file_locks.insert(
-                log_index,
-                wb_ref.start_ts,
-                wb_ref.get_lock_val_prefix(),
-            );
-            debug!("{} ShardMeta merge txn file locks (insert by lock)", tag;
-                "wb_ref" => ?wb_ref,
-                "log_index" => log_index,
-                "merged" => ?self.txn_file_locks,
-            );
-            inserted
+        if wb_ref.is_locked() {
+            self.txn_file_locks
+                .insert(log_index, wb_ref.start_ts, wb_ref.get_lock_val_prefix());
         } else {
             let existed = self.txn_file_locks.remove(log_index, wb_ref.start_ts);
             debug_assert!(
@@ -1039,24 +1024,11 @@ impl ShardMeta {
                 "{} unexpected txn not existed, wb_ref {:?}, log_index {}, current locks {:?}",
                 tag, wb_ref, log_index, self.txn_file_locks
             );
-            debug!("{} ShardMeta merge txn file locks (remove by commit/rollback)", tag;
-                "wb_ref" => ?wb_ref,
-                "log_index" => log_index,
-                "merged" => ?self.txn_file_locks,
-            );
-            existed
-        };
-
-        if modified {
-            self.set_property_bytes(TXN_FILE_LOCKS, self.txn_file_locks.marshall())
         }
         info!("{} ShardMeta merge txn file ref", tag;
             "wb_ref" => ?wb_ref,
             "log_index" => log_index,
-            "modified" => modified,
-            "prop" => &LogValue::value(self.get_property(TXN_FILE_LOCKS).unwrap_or_default().chunk()),
             "locks" => ?self.txn_file_locks);
-        modified
     }
 
     pub fn has_txn_file_locks(&self) -> bool {
@@ -1065,6 +1037,21 @@ impl ShardMeta {
 
     pub fn txn_file_locks(&self) -> &TxnFileLocks {
         &self.txn_file_locks
+    }
+
+    pub fn recover_txn_file_locks_from_kv(&mut self, kv: &Engine) {
+        match kv.get_shard_with_ver(self.id, self.ver) {
+            Ok(shard) => {
+                self.txn_file_locks = TxnFileLocks::from_lock_txn_files(
+                    shard.get_write_sequence(),
+                    shard.get_data().get_lock_txn_files(),
+                );
+                info!("{} recover txn file locks from kv", self.tag(); "locks" => ?self.txn_file_locks);
+            }
+            Err(err) => {
+                warn!("{} failed to get shard", self.tag(); "err" => ?err);
+            }
+        }
     }
 }
 
