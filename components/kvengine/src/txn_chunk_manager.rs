@@ -149,11 +149,15 @@ impl TxnChunkManagerCore {
         self.worker_pool.handle()
     }
 
-    pub fn prepare(&self, txn_chunk_id: u64, encryption_key: Option<EncryptionKey>) -> Result<()> {
+    pub fn prepare(
+        &self,
+        txn_chunk_id: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<TxnChunk> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
         let mut guard = entry.chunk_data.write().unwrap();
         if guard.is_some() {
-            return Ok(());
+            return Ok(guard.as_ref().unwrap().clone());
         }
         let file_name = txn_chunk_id.to_string();
         let runtime = self.dfs.get_runtime();
@@ -181,8 +185,8 @@ impl TxnChunkManagerCore {
             }
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
         };
-        *guard = Some(txn_chunk);
-        Ok(())
+        *guard = Some(txn_chunk.clone());
+        Ok(txn_chunk)
     }
 
     pub fn prepare_txn_chunks(
@@ -337,10 +341,7 @@ impl TxnChunkManagerCore {
     ) -> Result<TxnFile> {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
-            self.prepare(chunk_id, encryption_key.clone())?;
-            let txn_chunk = self.get(chunk_id).ok_or_else(|| -> Error {
-                box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
-            })?;
+            let txn_chunk = self.prepare(chunk_id, encryption_key.clone())?;
             chunks.push(txn_chunk);
         }
         let txn_ctx = TxnCtx::from_txn_file_ref(txn_file_ref);
