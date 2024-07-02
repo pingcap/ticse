@@ -183,7 +183,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 last_change_ts: lock.last_change_ts,
                 versions_to_last_change: lock.versions_to_last_change,
             };
-            txn.put_pessimistic_lock(key, lock, false);
+            txn.put_pessimistic_lock(key, lock);
         } else {
             MVCC_DUPLICATE_CMD_COUNTER_VEC
                 .acquire_pessimistic_lock
@@ -205,6 +205,30 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // Following seek_write read the previous write.
     let (prev_write_loaded, mut prev_write) = (true, None);
     let (mut last_change_ts, mut versions_to_last_change);
+
+    // Check EXTRA_CF for cloud_reader.
+    if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
+        if let Some((ts, write)) = cloud_reader.get_extra(&key, reader.start_ts) {
+            return if write.write_type == WriteType::Rollback {
+                Err(ErrorInner::PessimisticLockRolledBack {
+                    start_ts: ts,
+                    key: key.into_raw()?,
+                }
+                .into())
+            } else {
+                Err(ErrorInner::WriteConflict {
+                    start_ts: reader.start_ts,
+                    conflict_start_ts: write.start_ts,
+                    conflict_commit_ts: ts,
+                    key: key.into_raw()?,
+                    primary: primary.to_vec(),
+                    reason: WriteConflictReason::PessimisticRetry,
+                }
+                .into())
+            };
+        }
+    }
+
     if let Some((commit_ts, write)) = reader.seek_write(&key, TimeStamp::max())? {
         // Find a previous write.
         if need_old_value {
@@ -236,7 +260,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 .into());
             }
         }
-
+        /*
         // Handle rollback.
         // The rollback information may come from either a Rollback record or a record
         // with `has_overlapped_rollback` flag.
@@ -268,6 +292,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 }
             }
         }
+        */
 
         // Check data constraint when acquiring pessimistic lock. But in case we are
         // going to lock it with write conflict, we do not check it since the
@@ -337,7 +362,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // When lock_only_if_exists is false, always acquire pessimistic lock, otherwise
     // do it when val exists
     if !lock_only_if_exists || val.is_some() {
-        txn.put_pessimistic_lock(key, lock, true);
+        txn.put_pessimistic_lock(key, lock);
     }
     // TODO don't we need to commit the modifies in txn?
 
@@ -1843,135 +1868,5 @@ pub mod tests {
         must_pessimistic_locked(&mut engine, b"k1", 10, 50);
         must_pessimistic_rollback(&mut engine, b"k1", 10, 50);
         must_unlocked(&mut engine, b"k1");
-    }
-
-    #[test]
-    fn test_repeated_request_check_should_not_exist() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-
-        for &(return_values, check_existence) in
-            &[(false, false), (false, true), (true, false), (true, true)]
-        {
-            let key = &[b'k', (return_values as u8 * 2) + check_existence as u8] as &[u8];
-
-            // An empty key.
-            must_succeed(&mut engine, key, key, 10, 10);
-            let res = must_succeed_impl(
-                &mut engine,
-                key,
-                key,
-                10,
-                true,
-                1000,
-                10,
-                return_values,
-                check_existence,
-                15,
-                false,
-            );
-            assert!(res.is_none());
-            must_pessimistic_prewrite_lock(&mut engine, key, key, 10, 10, DoPessimisticCheck);
-            must_commit(&mut engine, key, 10, 19);
-
-            // The key has one record: Lock(10, 19)
-            must_succeed(&mut engine, key, key, 20, 20);
-            let res = must_succeed_impl(
-                &mut engine,
-                key,
-                key,
-                20,
-                true,
-                1000,
-                20,
-                return_values,
-                check_existence,
-                25,
-                false,
-            );
-            assert!(res.is_none());
-            must_pessimistic_prewrite_put(&mut engine, key, b"v1", key, 20, 20, DoPessimisticCheck);
-            must_commit(&mut engine, key, 20, 29);
-
-            // The key has records:
-            // Lock(10, 19), Put(20, 29)
-            must_succeed(&mut engine, key, key, 30, 30);
-            let error = must_err_impl(
-                &mut engine,
-                key,
-                key,
-                30,
-                true,
-                30,
-                return_values,
-                check_existence,
-                35,
-                false,
-            );
-            assert!(matches!(
-                error,
-                MvccError(box ErrorInner::AlreadyExist { .. })
-            ));
-            must_pessimistic_prewrite_lock(&mut engine, key, key, 30, 30, DoPessimisticCheck);
-            must_commit(&mut engine, key, 30, 39);
-
-            // Lock(10, 19), Put(20, 29), Lock(30, 39)
-            must_succeed(&mut engine, key, key, 40, 40);
-            let error = must_err_impl(
-                &mut engine,
-                key,
-                key,
-                40,
-                true,
-                40,
-                return_values,
-                check_existence,
-                45,
-                false,
-            );
-            assert!(matches!(
-                error,
-                MvccError(box ErrorInner::AlreadyExist { .. })
-            ));
-            must_pessimistic_prewrite_delete(&mut engine, key, key, 40, 40, DoPessimisticCheck);
-            must_commit(&mut engine, key, 40, 49);
-
-            // Lock(10, 19), Put(20, 29), Lock(30, 39), Delete(40, 49)
-            must_succeed(&mut engine, key, key, 50, 50);
-            let res = must_succeed_impl(
-                &mut engine,
-                key,
-                key,
-                50,
-                true,
-                1000,
-                50,
-                return_values,
-                check_existence,
-                55,
-                false,
-            );
-            assert!(res.is_none());
-            must_pessimistic_prewrite_lock(&mut engine, key, key, 50, 50, DoPessimisticCheck);
-            must_commit(&mut engine, key, 50, 59);
-
-            // Lock(10, 19), Put(20, 29), Lock(30, 39), Delete(40, 49), Lock(50, 59)
-            must_succeed(&mut engine, key, key, 60, 60);
-            let res = must_succeed_impl(
-                &mut engine,
-                key,
-                key,
-                60,
-                true,
-                1000,
-                60,
-                return_values,
-                check_existence,
-                65,
-                false,
-            );
-            assert!(res.is_none());
-            must_pessimistic_prewrite_lock(&mut engine, key, key, 60, 60, DoPessimisticCheck);
-            must_commit(&mut engine, key, 60, 69);
-        }
     }
 }

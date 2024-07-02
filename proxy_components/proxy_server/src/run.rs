@@ -43,8 +43,8 @@ use engine_store_ffi::{
 use engine_tiflash::PSLogEngine;
 use engine_traits::{
     CachedTablet, CfOptionsExt, Engines, FlowControlFactorsExt, KvEngine, MiscExt, RaftEngine,
-    SingletonFactory, StatisticsReporter, TabletContext, TabletRegistry, CF_DEFAULT, CF_LOCK,
-    CF_WRITE,
+    SingletonFactory, StatisticsReporter, TabletContext, TabletFactory, TabletRegistry, CF_DEFAULT,
+    CF_LOCK, CF_WRITE,
 };
 use error_code::ErrorCodeExt;
 use file_system::{
@@ -54,6 +54,7 @@ use file_system::{
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
+use kvengine::{dfs::Dfs, txn_chunk_manager::TxnChunkManager};
 use kvproto::{
     debugpb::create_debug, diagnosticspb::create_diagnostics, import_sstpb::create_import_sst,
 };
@@ -447,7 +448,8 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
             .config
             .storage
             .block_cache
-            .build_shared_cache(self.config.storage.engine);
+            .build_shared_cache()
+            .unwrap();
         let env = self
             .config
             .build_shared_rocks_env(self.encryption_key_manager.clone(), get_io_rate_limiter())
@@ -470,7 +472,7 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
         }
 
         // Create kv engine.
-        let builder = KvEngineFactoryBuilder::new(env, &self.config, block_cache)
+        let builder = KvEngineFactoryBuilder::new(env, &self.config, &self.store_path)
             // TODO(tiflash) check if we need a old version of RocksEngine, or if we need to upgrade
             // .compaction_filter_router(self.router.clone())
             .region_info_accessor(self.region_info_accessor.clone())
@@ -478,10 +480,8 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
             .flow_listener(flow_listener);
         let factory = Box::new(builder.build());
         let kv_engine = factory
-            .create_shared_db(&self.store_path)
+            .create_shared_db()
             .unwrap_or_else(|s| fatal!("failed to create kv engine: {}", s));
-
-        self.kv_statistics = Some(factory.rocks_statistics());
 
         let helper =
             engine_store_ffi::ffi::gen_engine_store_server_helper(engine_store_server_helper);
@@ -507,7 +507,11 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
         cfg_controller.register(
             tikv::config::Module::Rocksdb,
-            Box::new(DbConfigManger::new(proxy_rocks_engine, DbType::Kv)),
+            Box::new(DbConfigManger::new(
+                Arc::new(proxy_rocks_engine),
+                DbType::Kv,
+                false,
+            )),
         );
 
         let reg = TabletRegistry::new(
@@ -567,6 +571,7 @@ struct TiKvServer<ER: RaftEngine> {
     quota_limiter: Arc<QuotaLimiter>,
     resource_manager: Option<Arc<ResourceGroupManager>>,
     tablet_registry: Option<TabletRegistry<RocksEngine>>,
+    tablet_factory: Option<Arc<dyn TabletFactory<RocksEngine> + Send + Sync>>,
     dfs: Arc<dyn kvengine::dfs::Dfs>,
 }
 
@@ -627,26 +632,8 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             .thread_count(thread_count)
             .create();
 
-        let resource_manager = if config.resource_control.enabled {
-            let mgr = Arc::new(ResourceGroupManager::default());
-            let mut resource_mgr_service =
-                ResourceManagerService::new(mgr.clone(), pd_client.clone());
-            // spawn a task to periodically update the minimal virtual time of all resource
-            // groups.
-            let resource_mgr = mgr.clone();
-            background_worker.spawn_interval_task(MIN_PRIORITY_UPDATE_INTERVAL, move || {
-                resource_mgr.advance_min_virtual_time();
-            });
-            // spawn a task to watch all resource groups update.
-            background_worker.spawn_async_task(async move {
-                resource_mgr_service.watch_resource_groups().await;
-            });
-            Some(mgr)
-        } else {
-            None
-        };
         // Initialize raftstore channels.
-        let (router, system) = fsm::create_raft_batch_system(&config.raft_store, &resource_manager);
+        let (router, system) = fsm::create_raft_batch_system(&config.raft_store);
 
         let mut coprocessor_host = Some(CoprocessorHost::new(
             router.clone(),
@@ -700,6 +687,12 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             ))
         };
 
+        let environment = config
+            .build_shared_rocks_env(None, get_io_rate_limiter())
+            .unwrap();
+        let builder = KvEngineFactoryBuilder::new(environment, &config, &store_path)
+            .region_info_accessor(region_info_accessor.clone());
+        let factory = Arc::new(builder.build());
         TiKvServer {
             config,
             proxy_config,
@@ -728,8 +721,9 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             flow_info_receiver: None,
             sst_worker: None,
             quota_limiter,
-            resource_manager,
+            resource_manager: None,
             tablet_registry: None,
+            tablet_factory: Some(factory),
             dfs,
         }
     }
@@ -1050,8 +1044,6 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 &self.config.readpool.unified,
                 pd_sender.clone(),
                 engines.engine.clone(),
-                resource_ctl,
-                CleanupMethod::Remote(self.background_worker.remote()),
             ))
         } else {
             None
@@ -1134,16 +1126,14 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             Arc::clone(&self.quota_limiter),
             self.pd_client.feature_gate().clone(),
             None, // causal_ts_provider
-            self.resource_manager
-                .as_ref()
-                .map(|m| m.derive_controller("scheduler-worker-pool".to_owned(), true)),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
         cfg_controller.register(
             tikv::config::Module::Storage,
             Box::new(StorageConfigManger::new(
-                self.tablet_registry.as_ref().unwrap().clone(),
+                self.tablet_factory.as_ref().unwrap().clone(),
+                true,
                 ttl_scheduler,
                 flow_controller,
                 storage.get_scheduler(),
@@ -1353,6 +1343,8 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 self.concurrency_manager.clone(),
                 resource_tag_factory,
                 Arc::clone(&self.quota_limiter),
+                None,
+                self.security_mgr.clone(),
             ),
             coprocessor_v2::Endpoint::new(&self.config.coprocessor_v2),
             self.resolver.clone().unwrap(),
@@ -1371,6 +1363,28 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             pd_endpoints: self.config.pd.endpoints.clone(),
             snap_handle_pool_size: self.proxy_config.raft_store.snap_handle_pool_size,
         };
+        let dfs_conf = &self.config.dfs;
+        let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
+            || dfs_conf.s3_endpoint == "local"
+        {
+            let local_path = PathBuf::from(&self.config.storage.data_dir).join(Path::new("local"));
+            Arc::new(kvengine::dfs::LocalFs::new(&local_path))
+        } else if dfs_conf.s3_endpoint == "memory" {
+            Arc::new(kvengine::dfs::InMemFs::new())
+        } else {
+            Arc::new(kvengine::dfs::S3Fs::new(
+                dfs_conf.prefix.clone(),
+                dfs_conf.s3_endpoint.clone(),
+                dfs_conf.s3_key_id.clone(),
+                dfs_conf.s3_secret_key.clone(),
+                dfs_conf.s3_region.clone(),
+                dfs_conf.s3_bucket.clone(),
+            ))
+        };
+        let txn_chunk_mgr = TxnChunkManager::new_in_mem(
+            dfs,
+            self.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
+        );
         let tiflash_ob = engine_store_ffi::observer::TiFlashObserver::new(
             node.id(),
             self.engines.as_ref().unwrap().engines.kv.clone(),
@@ -1380,6 +1394,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             snap_mgr.clone(),
             packed_envs,
             DebugStruct::default(),
+            txn_chunk_mgr,
         );
         tiflash_ob.register_to(self.coprocessor_host.as_mut().unwrap());
 
@@ -1528,8 +1543,6 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 kv: engines.engines.kv.rocks.clone(),
                 raft: engines.engines.raft.clone(),
             },
-            self.kv_statistics.clone(),
-            self.raft_statistics.clone(),
             servers.server.get_debug_thread_pool().clone(),
             engines.engine.raft_extension().clone(),
             self.cfg_controller.as_ref().unwrap().clone(),
@@ -1793,6 +1806,10 @@ pub trait ConfiguredRaftEngine: RaftEngine {
     }
 }
 
+fn as_option_ref<T>(value: &T) -> &Option<T> {
+    unsafe { std::mem::transmute::<&T, &Option<T>>(value) }
+}
+
 impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
     fn build(
         config: &TikvConfig,
@@ -1810,8 +1827,8 @@ impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
         let raft_db_path = &config.raft_store.raftdb_path;
         let config_raftdb = &config.raftdb;
         let statistics = Arc::new(RocksStatistics::new_titan());
-        let raft_db_opts = config_raftdb.build_opt(env.clone(), Some(&statistics));
-        let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
+        let raft_db_opts = config_raftdb.build_opt();
+        let raft_cf_opts = config_raftdb.build_cf_opts(as_option_ref(block_cache));
         let raftdb = engine_rocks::util::new_engine_opt(raft_db_path, raft_db_opts, raft_cf_opts)
             .expect("failed to open raftdb");
 
@@ -1834,7 +1851,11 @@ impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
     fn register_config(&self, cfg_controller: &mut ConfigController) {
         cfg_controller.register(
             tikv::config::Module::Raftdb,
-            Box::new(DbConfigManger::new(self.clone(), DbType::Raft)),
+            Box::new(DbConfigManger::new(
+                Arc::new(self.clone()),
+                DbType::Raft,
+                true,
+            )),
         );
     }
 }
@@ -1860,8 +1881,8 @@ impl ConfiguredRaftEngine for RaftLogEngine {
 
         if should_dump {
             let config_raftdb = &config.raftdb;
-            let raft_db_opts = config_raftdb.build_opt(env.clone(), None);
-            let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
+            let raft_db_opts = config_raftdb.build_opt();
+            let raft_cf_opts = config_raftdb.build_cf_opts(as_option_ref(block_cache));
             let raftdb = engine_rocks::util::new_engine_opt(
                 &config.raft_store.raftdb_path,
                 raft_db_opts,

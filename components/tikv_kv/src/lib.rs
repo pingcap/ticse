@@ -41,6 +41,7 @@ use engine_traits::{
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::{compat::Future01CompatExt, future::BoxFuture, prelude::*};
 use into_other::IntoOther;
+use kvenginepb::TxnFileRef;
 use kvproto::{
     errorpb::Error as ErrorHeader,
     kvrpcpb::{Context, DiskFullOpt, ExtraOp as TxnExtraOp, KeyRange},
@@ -51,7 +52,7 @@ use raftstore::store::{PessimisticLockPair, TxnExt};
 use thiserror::Error;
 use tikv_util::{deadline::Deadline, escape, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
 use tracker::with_tls_tracker;
-use txn_types::{Key, PessimisticLock, TimeStamp, TxnExtra, Value};
+use txn_types::{Key, PessimisticLock, ReqType, TimeStamp, TxnExtra, Value};
 
 pub use self::{
     btree_engine::{BTreeEngine, BTreeEngineIterator, BTreeEngineSnapshot},
@@ -220,6 +221,7 @@ pub struct WriteData {
     pub extra: TxnExtra,
     pub deadline: Option<Deadline>,
     pub disk_full_opt: DiskFullOpt,
+    pub txn_file: Option<TxnFileRef>,
 }
 
 impl WriteData {
@@ -229,6 +231,7 @@ impl WriteData {
             extra,
             deadline: None,
             disk_full_opt: DiskFullOpt::NotAllowedOnFull,
+            txn_file: None,
         }
     }
 
@@ -250,6 +253,10 @@ impl WriteData {
 
     pub fn set_disk_full_opt(&mut self, level: DiskFullOpt) {
         self.disk_full_opt = level
+    }
+
+    pub fn set_req_type(&mut self, tp: ReqType) {
+        self.extra.req_type = tp;
     }
 }
 
@@ -433,6 +440,10 @@ pub trait Engine: Send + Clone + 'static {
     /// the engine there is probably a notable difference in range, so
     /// engine may update its statistics.
     fn hint_change_in_range(&self, _start_key: Vec<u8>, _end_key: Vec<u8>) {}
+
+    fn get_kvengine(&self) -> Option<kvengine::Engine> {
+        None
+    }
 }
 
 /// A Snapshot is a consistent view of the underlying engine at a given point in
@@ -473,6 +484,11 @@ pub trait Snapshot: Sync + Send + Clone {
     }
 
     fn ext(&self) -> Self::Ext<'_>;
+
+    /// Specific for KVEngine.
+    fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
+        None
+    }
 }
 
 pub trait SnapshotExt {

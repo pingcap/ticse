@@ -1,5 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use dashmap::DashMap;
+use kvengine::txn_chunk_manager::TxnChunkManager;
+use kvenginepb::TxnFileRef;
+
 use crate::core::common::*;
 
 pub struct PtrWrapper(pub RawCppPtr);
@@ -56,6 +60,8 @@ pub struct ProxyForwarder<T: Transport, ER: RaftEngine> {
     pub snap_mgr: Arc<SnapManager>,
     pub packed_envs: Arc<PackedEnvs>,
     pub debug_struct: Arc<DebugStruct>,
+    pub txn_chunk_mgr: TxnChunkManager,
+    pub txn_files: Arc<DashMap<u64 /* start_ts */, ()>>,
 }
 
 impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
@@ -87,6 +93,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         snap_mgr: SnapManager,
         packed_envs: PackedEnvs,
         debug_struct: DebugStruct,
+        txn_chunk_mgr: TxnChunkManager,
     ) -> Self {
         let engine_store_server_helper =
             gen_engine_store_server_helper(engine.proxy_ext.engine_store_server_helper);
@@ -108,6 +115,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             snap_mgr: Arc::new(snap_mgr),
             packed_envs: Arc::new(packed_envs),
             debug_struct: Arc::new(debug_struct),
+            txn_chunk_mgr,
+            txn_files: Arc::new(DashMap::default()),
         }
     }
 
@@ -132,6 +141,8 @@ impl<T: Transport + 'static, ER: RaftEngine> Clone for ProxyForwarder<T, ER> {
             snap_mgr: self.snap_mgr.clone(),
             packed_envs: self.packed_envs.clone(),
             debug_struct: self.debug_struct.clone(),
+            txn_chunk_mgr: self.txn_chunk_mgr.clone(),
+            txn_files: self.txn_files.clone(),
         }
     }
 }

@@ -354,7 +354,7 @@ impl WriteRef<'_> {
             {
                 SHORT_VALUE_PREFIX => {
                     let len = b
-                        .read_var_u64()
+                        .read_u64()
                         .map_err(|_| Error::from(ErrorInner::BadFormatWrite))?;
                     if b.len() < len as usize {
                         panic!(

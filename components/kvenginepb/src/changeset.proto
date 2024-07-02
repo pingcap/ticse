@@ -38,6 +38,8 @@ message ChangeSet {
   TableChange trim_over_bound = 20;
   Snapshot restore_shard = 21;
   MajorCompaction major_compaction = 22;
+  SchemaMeta update_schema_meta = 23;
+  ColumnarCompaction columnar_compaction = 24;
 }
 
 message Compaction {
@@ -57,11 +59,24 @@ message MajorCompaction {
   bool conflicted = 4;
 }
 
+message SchemaMeta {
+  uint32 keyspace_id = 1;
+  uint64 file_id = 2;
+  int64 version = 3;
+}
+
+message ColumnarCompaction {
+  TableChange columnar_change = 1;
+  uint64 snap_version = 2;
+}
+
 message Flush {
   L0Create l0Create = 1;
   Properties properties = 2;
   uint64 version = 3;
   uint64 max_ts = 5;
+  // used for txn file transaction which may be too large to flush a single L0 file.
+  repeated L0Create l0Creates = 6;
 }
 
 message Snapshot {
@@ -75,6 +90,9 @@ message Snapshot {
   repeated BlobCreate BlobCreates = 9;
   uint64 max_ts = 10;
   uint32 inner_key_off = 11;
+  repeated TableCreate columnarCreates = 12;
+  SchemaMeta schema_meta = 13;
+  uint64 columnar_snap_version = 14;
 }
 
 message L0Create {
@@ -95,6 +113,7 @@ message TableCreate {
   int32 CF = 3;
   bytes smallest = 4;
   bytes biggest = 5;
+  uint32 columnar_tables = 6;
 }
 
 message TableDelete {
@@ -127,4 +146,26 @@ message TableChange {
   repeated TableDelete tableDeletes = 1;
   // Tables that created by destroy range / truncate ts.
   repeated TableCreate tableCreates = 2;
+}
+
+message TxnFileRefs {
+  repeated TxnFileRef txn_file_refs = 1;
+}
+
+message TxnFileRef {
+  uint64 start_ts = 1;
+  repeated uint64 chunk_ids = 2;
+  // The value of version is data_sequence for lock CF, commit_ts for write CF.
+  uint64 version = 3;
+  // empty for Lock CF,
+  bytes user_meta = 4;
+  // encoded txn_types::Lock without short value.
+  bytes lock_val_prefix = 5;
+  // Not used for now, but maybe useful for merge/split
+  uint64 shard_ver = 6;
+
+  // Lower bound without keyspace prefix.
+  bytes inner_lower_bound = 7;
+  // Upper bound (exclusive) without keyspace prefix.
+  bytes inner_upper_bound = 8;
 }

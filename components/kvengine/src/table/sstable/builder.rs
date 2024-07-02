@@ -9,9 +9,9 @@ use farmhash;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
-use crate::table::{blobtable::BlobRef, InnerKey, BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN};
-
-pub const CRC32C: u8 = 1;
+use crate::table::{
+    blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN,
+};
 pub const PROP_KEY_SMALLEST: &str = "smallest";
 pub const PROP_KEY_BIGGEST: &str = "biggest";
 pub const PROP_KEY_MAX_TS: &str = "max_ts";
@@ -21,6 +21,7 @@ pub const PROP_KEY_TOMBS: &str = "tombs";
 pub const PROP_KEY_KV_SIZE: &str = "kv_size";
 pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &str = "in_use_total_blob_size";
 pub const PROP_KEY_ENCRYPTION_VER: &str = "encryption_ver";
+pub const PROP_KEY_L0_VERSION: &str = "l0_ver";
 pub const AUX_INDEX_BINARY_FUSE8: u32 = 1;
 pub const INDEX_FORMAT_V1: u32 = 1;
 pub const BLOCK_FORMAT_V1: u32 = 1;
@@ -29,6 +30,7 @@ pub const LZ4_COMPRESSION: u8 = 1;
 pub const ZSTD_COMPRESSION: u8 = 2;
 pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
+pub const MAGIC_NUMBER_SPLIT_L0: u32 = 2940551258;
 pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -37,6 +39,7 @@ pub struct TableBuilderOptions {
     pub max_table_size: usize,
     pub compression_tps: [u8; 3],
     pub compression_lvl: i32,
+    pub flush_split_l0: bool,
 }
 
 impl Default for TableBuilderOptions {
@@ -46,26 +49,20 @@ impl Default for TableBuilderOptions {
             max_table_size: 16 * 1024 * 1024,
             compression_tps: [LZ4_COMPRESSION, ZSTD_COMPRESSION, ZSTD_COMPRESSION],
             compression_lvl: 3,
+            flush_split_l0: false,
         }
     }
 }
 
 #[derive(Default)]
-struct EntrySlice {
+pub(crate) struct EntrySlice {
     buf: Vec<u8>,
     end_offs: Vec<u32>,
 }
 
 #[allow(dead_code)]
 impl EntrySlice {
-    fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            end_offs: Vec::new(),
-        }
-    }
-
-    fn append(&mut self, data: &[u8]) {
+    pub(crate) fn append(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
         self.end_offs.push(self.buf.len() as u32);
     }
@@ -86,15 +83,15 @@ impl EntrySlice {
         self.end_offs.push(new_len as u32);
     }
 
-    fn length(&self) -> usize {
+    pub(crate) fn length(&self) -> usize {
         self.end_offs.len()
     }
 
-    fn get_last(&self) -> &[u8] {
+    pub(crate) fn get_last(&self) -> &[u8] {
         self.get_entry(self.length() - 1)
     }
 
-    fn get_entry(&self, i: usize) -> &[u8] {
+    pub(crate) fn get_entry(&self, i: usize) -> &[u8] {
         let start_off = if i > 0 {
             self.end_offs[i - 1] as usize
         } else {
@@ -104,11 +101,11 @@ impl EntrySlice {
         &slice[start_off..self.end_offs[i] as usize]
     }
 
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.buf.len() + self.end_offs.len() * 4
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.buf.truncate(0);
         self.end_offs.truncate(0);
     }
@@ -120,7 +117,7 @@ pub struct Builder {
     block_builder: BlockBuilder,
     old_builder: BlockBuilder,
     block_size: usize,
-    checksum_tp: u8,
+    checksum_type: ChecksumType,
     key_hashes: Vec<u64>,
     smallest: Vec<u8>,
     biggest: Vec<u8>,
@@ -133,6 +130,7 @@ pub struct Builder {
     /// Total size of the in use values stored in the blob table.
     total_blob_size: u64,
     encryption_key: Option<EncryptionKey>,
+    l0_version: u64,
 }
 
 impl Builder {
@@ -142,11 +140,12 @@ impl Builder {
         block_size: usize,
         compression_tp: u8,
         compression_lvl: i32,
+        checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         let mut x = Self::default();
         x.sst_fid = sst_fid;
-        x.checksum_tp = CRC32C;
+        x.checksum_type = checksum_type;
         x.block_size = block_size;
         x.block_builder.compression_tp = compression_tp;
         x.block_builder.compression_lvl = compression_lvl;
@@ -154,6 +153,10 @@ impl Builder {
         x.old_builder.compression_lvl = compression_lvl;
         x.encryption_key = encryption_key;
         x
+    }
+
+    pub fn set_l0_version(&mut self, l0_version: u64) {
+        self.l0_version = l0_version;
     }
 
     pub fn reset(&mut self, sst_fid: u64) {
@@ -165,6 +168,8 @@ impl Builder {
         self.biggest.truncate(0);
         self.max_ts = 0;
         self.tombs = 0;
+        self.total_blob_size = 0;
+        self.old_entries = 0;
         self.kv_size = 0;
     }
 
@@ -191,11 +196,11 @@ impl Builder {
             // Only try to finish block when the key is different than last.
             if self.block_builder.need_finish_block(self.block_size) {
                 self.block_builder
-                    .finish_block(self.sst_fid, self.checksum_tp);
+                    .finish_block(self.sst_fid, self.checksum_type);
             }
             if self.old_builder.need_finish_block(self.block_size) {
                 self.old_builder
-                    .finish_block(self.sst_fid, self.checksum_tp);
+                    .finish_block(self.sst_fid, self.checksum_type);
             }
             self.kv_size += (key.len() + val.user_meta_len()) as u64;
             if let Some(blob_ref) = blob_ref {
@@ -253,11 +258,11 @@ impl Builder {
             let last_key = self.block_builder.block.tmp_keys.get_last();
             self.biggest.extend_from_slice(last_key);
             self.block_builder
-                .finish_block(self.sst_fid, self.checksum_tp);
+                .finish_block(self.sst_fid, self.checksum_type);
         }
         if self.old_builder.block.kv_size > 0 {
             self.old_builder
-                .finish_block(self.sst_fid, self.checksum_tp);
+                .finish_block(self.sst_fid, self.checksum_type);
         }
         assert_eq!(self.block_builder.block_keys.length() > 0, true);
         if let Some(encryption_key) = &self.encryption_key {
@@ -278,11 +283,11 @@ impl Builder {
         }
         let old_data_section_size = self.old_builder.buf.len() as u32;
 
-        self.block_builder.build_index(base_off, self.checksum_tp);
+        self.block_builder.build_index(base_off, self.checksum_type);
         data_buf.extend_from_slice(self.block_builder.buf.as_slice());
         let index_section_size = self.block_builder.buf.len() as u32;
         self.old_builder
-            .build_index(base_off + data_section_size, self.checksum_tp);
+            .build_index(base_off + data_section_size, self.checksum_type);
         data_buf.extend_from_slice(self.old_builder.buf.as_slice());
         let old_index_section_size = self.old_builder.buf.len() as u32;
         let aux_index_section_size = if let Ok(filter) = BinaryFuse8::try_from(&self.key_hashes) {
@@ -303,9 +308,13 @@ impl Builder {
         footer.aux_index_offset = footer.old_index_offset + old_index_section_size;
         footer.properties_offset = footer.aux_index_offset + aux_index_section_size;
         footer.compression_type = self.block_builder.compression_tp;
-        footer.checksum_type = self.checksum_tp;
+        footer.checksum_type = self.checksum_type.value();
         footer.table_format_version = TABLE_FORMAT_V1;
-        footer.magic = MAGIC_NUMBER;
+        footer.magic = if self.l0_version > 0 {
+            MAGIC_NUMBER_SPLIT_L0
+        } else {
+            MAGIC_NUMBER
+        };
         data_buf.extend_from_slice(footer.marshal());
 
         BuildResult {
@@ -321,10 +330,8 @@ impl Builder {
         buf.put_u32_le(AUX_INDEX_BINARY_FUSE8);
         buf.put_u32_le(fuse8.len() as u32);
         buf.extend_from_slice(fuse8);
-        if self.checksum_tp == CRC32C {
-            let checksum = crc32c::crc32c(&buf[(origin_len + 4)..]);
-            LittleEndian::write_u32(&mut buf[origin_len..], checksum);
-        }
+        let checksum = self.checksum_type.checksum(&buf[(origin_len + 4)..]);
+        LittleEndian::write_u32(&mut buf[origin_len..], checksum);
     }
 
     fn build_properties(&self, buf: &mut Vec<u8>) {
@@ -358,10 +365,15 @@ impl Builder {
                 &encryption_key.current_ver.to_le_bytes(),
             );
         }
-        if self.checksum_tp == CRC32C {
-            let checksum = crc32c::crc32c(&buf[(origin_len + 4)..]);
-            LittleEndian::write_u32(&mut buf[origin_len..], checksum);
+        if self.l0_version > 0 {
+            Builder::add_property(
+                buf,
+                PROP_KEY_L0_VERSION.as_bytes(),
+                &self.l0_version.to_le_bytes(),
+            );
         }
+        let checksum = self.checksum_type.checksum(&buf[(origin_len + 4)..]);
+        LittleEndian::write_u32(&mut buf[origin_len..], checksum);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -544,7 +556,7 @@ impl BlockBuilder {
         self.block.kv_size - self.block.tmp_keys.length() * self.block.common_prefix_len
     }
 
-    fn finish_block(&mut self, sst_fid: u64, checksum_tp: u8) {
+    fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) {
         self.block_keys.append(self.block.tmp_keys.get_entry(0));
         self.block_addrs
             .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
@@ -579,10 +591,7 @@ impl BlockBuilder {
             ZSTD_COMPRESSION => self.compress_zstd(),
             _ => panic!("unexpected compression type {}", self.compression_tp),
         }
-        let mut checksum = 0u32;
-        if checksum_tp == CRC32C {
-            checksum = crc32c::crc32c(&self.buf[begin_off..]);
-        }
+        let checksum = checksum_tp.checksum(&self.buf[begin_off..]);
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
         self.block.reset()
@@ -607,7 +616,7 @@ impl BlockBuilder {
         self.block_addrs.truncate(0);
     }
 
-    fn build_index(&mut self, base_off: u32, checksum_tp: u8) {
+    fn build_index(&mut self, base_off: u32, checksum_tp: ChecksumType) {
         self.buf.truncate(0);
         let num_blocks = self.block_addrs.len();
         // checksum place holder.
@@ -641,10 +650,9 @@ impl BlockBuilder {
             let block_key = self.block_keys.get_entry(i);
             self.buf.extend_from_slice(&block_key[common_prefix_len..]);
         }
-        if checksum_tp == CRC32C {
-            let slice = self.buf.as_mut_slice();
-            LittleEndian::write_u32(slice, crc32c::crc32c(&slice[4..]))
-        }
+        let slice = self.buf.as_mut_slice();
+        let checksum = checksum_tp.checksum(&slice[4..]);
+        LittleEndian::write_u32(slice, checksum)
     }
 
     fn compress_lz4(&mut self) {
@@ -718,7 +726,7 @@ pub struct BuildResult {
     pub biggest: Vec<u8>,
 }
 
-fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
+pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
     let mut i: usize = 0;
     while i < k1.len() && i < k2.len() {
         if k1[i] != k2[i] {
@@ -734,7 +742,7 @@ mod tests {
     use super::*;
     #[test]
     fn test_entry_slice() {
-        let mut es = EntrySlice::new();
+        let mut es = EntrySlice::default();
         es.append("abc".as_bytes());
         let val_buf = Value::encode_buf(1, &[1], 1, "abc".as_bytes());
         let val = Value::decode(&val_buf);

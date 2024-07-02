@@ -4,7 +4,15 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use dyn_clone::DynClone;
 
+use self::config::{
+    DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
+    DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
+};
 use crate::{
+    config::{
+        DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
+        DEFAULT_COMPACTION_TOMBS_RATIO,
+    },
     table::{blobtable, sstable},
     *,
 };
@@ -50,9 +58,21 @@ pub struct Options {
     /// Indicate kvengine is used for restore or not.
     pub for_restore: bool,
 
+    // Start try to get gc safe point from gc v2 cache.
     pub enable_safe_point_v2: bool,
 
+    // Block keyspace gc safe point back to gc v1.
+    pub disable_safe_point_fallback_v1: bool,
+
     pub compaction_request_version: u32,
+    /// The ratio threshold of tombstone entries to trigger compaction.
+    pub compaction_tombs_ratio: f64,
+    /// The number threshold of tombstone entries to trigger compaction.
+    pub compaction_tombs_count: u64,
+
+    pub flow_control: FlowControlOptions,
+
+    pub txn_file_worker_pool_size: usize,
 }
 
 impl Default for Options {
@@ -75,7 +95,12 @@ impl Default for Options {
             enable_inner_key_offset: false,
             for_restore: false,
             enable_safe_point_v2: false,
-            compaction_request_version: 2,
+            disable_safe_point_fallback_v1: false,
+            compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
+            compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
+            compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            flow_control: Default::default(),
+            txn_file_worker_pool_size: 16,
         }
     }
 }
@@ -91,6 +116,39 @@ impl CfConfig {
         Self {
             managed,
             max_levels,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FlowControlOptions {
+    pub enable: bool,
+    pub soft_region_mem_limit: u64,
+    pub hard_region_mem_limit: u64,
+    pub max_region_speed_limit: u64,
+    pub min_region_speed_limit: u64,
+}
+
+impl Default for FlowControlOptions {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            soft_region_mem_limit: DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB << 20,
+            hard_region_mem_limit: DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB << 20,
+            max_region_speed_limit: DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
+            min_region_speed_limit: DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC << 20,
+        }
+    }
+}
+
+impl From<&FlowControlOptions> for limiter::LimiterOptions {
+    fn from(opt: &FlowControlOptions) -> Self {
+        Self {
+            enable: opt.enable,
+            soft_limit: opt.soft_region_mem_limit,
+            hard_limit: opt.hard_region_mem_limit,
+            max_speed_limit: opt.max_region_speed_limit,
+            min_speed_limit: opt.min_region_speed_limit,
         }
     }
 }
@@ -112,6 +170,9 @@ pub trait MetaIterator {
     where
         F: FnMut(kvenginepb::ChangeSet);
 
+    fn take_files_in_blacklist(&mut self) -> Vec<u64> {
+        vec![]
+    }
     fn engine_id(&self) -> u64;
 }
 

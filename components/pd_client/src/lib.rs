@@ -114,6 +114,37 @@ impl Ord for BucketMeta {
 }
 
 impl BucketMeta {
+    pub fn new(
+        region: &metapb::Region,
+        bucket_keys: Vec<Vec<u8>>,
+        bucket_initial_size: u64,
+    ) -> Self {
+        assert!(bucket_keys.len() >= 2);
+        let bucket_count = bucket_keys.len() - 1;
+        Self {
+            region_id: region.get_id(),
+            version: 0,
+            region_epoch: region.get_region_epoch().clone(),
+            keys: bucket_keys,
+            sizes: vec![bucket_initial_size; bucket_count],
+        }
+    }
+
+    pub fn incr_version(&mut self, term: u64) {
+        // bucket version layout
+        //     term     logical counter
+        // |-----------|---------------|
+        //   high bits     low bits
+        // term: given 10s election timeout, the 32 bit means 1362 year running time
+        let current_version_term = self.version >> 32;
+        let bucket_version: u64 = if current_version_term == term {
+            self.version + 1
+        } else {
+            term << 32
+        };
+        self.version = bucket_version;
+    }
+
     pub fn split(&mut self, idx: usize, key: Vec<u8>) {
         assert!(idx != 0);
         self.keys.insert(idx, key);
@@ -124,6 +155,18 @@ impl BucketMeta {
         self.sizes[idx - 1] += self.sizes[idx];
         self.keys.remove(idx);
         self.sizes.remove(idx);
+    }
+
+    pub fn span_count(&self, encoded_lower_bound: &[u8], encoded_upper_bound: &[u8]) -> usize {
+        let mut overlap_count = 0;
+        let start = 1;
+        let end = self.keys.len() - 1;
+        for key in &self.keys[start..end] {
+            if encoded_lower_bound <= key.as_slice() && key.as_slice() < encoded_upper_bound {
+                overlap_count += 1;
+            }
+        }
+        overlap_count
     }
 }
 

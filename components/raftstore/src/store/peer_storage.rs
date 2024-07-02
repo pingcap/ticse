@@ -710,11 +710,15 @@ where
             &inner_key_off.to_be_bytes(),
         )?;
 
-        kv_wb.put_cf(
-            CF_RAFT,
-            &keys::keyspace_encryption_key_key(keyspace_id),
-            &encryption_key.unwrap_or_default(),
-        )?;
+        if let Some(encryption_key) = encryption_key {
+            if !encryption_key.is_empty() {
+                kv_wb.put_cf(
+                    CF_RAFT,
+                    &keys::keyspace_encryption_key_key(keyspace_id),
+                    &encryption_key,
+                )?;
+            }
+        }
 
         let snap_index = snap.get_metadata().get_index();
         let snap_term = snap.get_metadata().get_term();

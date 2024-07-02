@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath
-//! TxnScheduler which schedules the execution of `storage::Command`s.
+//! Scheduler which schedules the execution of `storage::Command`s.
 //!
 //! There is one scheduler for each store. It receives commands from clients,
 //! executes them against the MVCC layer storage engine.
@@ -12,16 +12,16 @@
 //! leader. When the client read or write a row, the command is sent to the
 //! scheduler which is on the region leader's store.
 //!
-//! TxnScheduler runs in a single-thread event loop, but command executions are
+//! Scheduler runs in a single-thread event loop, but command executions are
 //! delegated to a pool of worker thread.
 //!
-//! TxnScheduler keeps track of all the running commands and uses latches to
-//! ensure serialized access to the overlapping rows involved in concurrent
-//! commands. But note that scheduler only ensures serialized access to the
-//! overlapping rows at command level, but a transaction may consist of multiple
-//! commands, therefore conflicts may happen at transaction level. Transaction
-//! semantics is ensured by the transaction protocol implemented in the client
-//! library, which is transparent to the scheduler.
+//! Scheduler keeps track of all the running commands and uses latches to ensure
+//! serialized access to the overlapping rows involved in concurrent commands.
+//! But note that scheduler only ensures serialized access to the overlapping
+//! rows at command level, but a transaction may consist of multiple commands,
+//! therefore conflicts may happen at transaction level. Transaction semantics
+//! is ensured by the transaction protocol implemented in the client library,
+//! which is transparent to the scheduler.
 
 use std::{
     marker::PhantomData,
@@ -47,11 +47,15 @@ use kvproto::{
 use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
 use raftstore::store::TxnExt;
-use resource_control::ResourceController;
 use resource_metering::{FutureExt, ResourceTagFactory};
 use smallvec::{smallvec, SmallVec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
-use tikv_util::{quota_limiter::QuotaLimiter, time::Instant, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{
+    deadline::Deadline,
+    quota_limiter::QuotaLimiter,
+    time::{duration_to_sec, Instant},
+    timer::GLOBAL_TIMER_HANDLE,
+};
 use tracker::{get_tls_tracker_token, set_tls_tracker_token, TrackerToken};
 use txn_types::TimeStamp;
 
@@ -74,13 +78,13 @@ use crate::{
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
-            commands,
             commands::{
-                Command, RawExt, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo,
+                self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
+                ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
             },
-            flow_controller::FlowController,
-            latch::{Latches, Lock},
+            flow_controller::{FlowControlHelper, FlowController},
+            latch::Lock,
+            region_latch::GlobalLatches,
             sched_pool::{tls_collect_query, tls_collect_scan_details, SchedPool},
             Error, ErrorInner, ProcessResult,
         },
@@ -155,9 +159,15 @@ struct TaskContext {
 }
 
 impl TaskContext {
-    fn new(task: Task, cb: SchedulerTaskCallback, prepared_latches: Option<Lock>) -> TaskContext {
+    fn new(
+        mut task: Task,
+        cb: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+    ) -> TaskContext {
         let tag = task.cmd.tag();
         let lock = prepared_latches.unwrap_or_else(|| task.cmd.gen_lock());
+        task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id); // keyspace_id may be fixed in `Lock::new`.
+
         // The initial locks should be either all acquired or all not acquired.
         assert!(lock.owned_count == 0 || lock.owned_count == lock.required_hashes.len());
         // Write command should acquire write lock.
@@ -238,7 +248,7 @@ impl SchedulerTaskCallback {
     }
 }
 
-struct TxnSchedulerInner<L: LockManager> {
+struct SchedulerInner<L: LockManager> {
     // slot_id -> { cid -> `TaskContext` } in the slot.
     task_slots: Vec<CachePadded<Mutex<HashMap<u64, TaskContext>>>>,
 
@@ -246,12 +256,17 @@ struct TxnSchedulerInner<L: LockManager> {
     id_alloc: CachePadded<AtomicU64>,
 
     // write concurrency control
-    latches: Latches,
+    latches: GlobalLatches,
+
+    engine: Option<kvengine::Engine>,
 
     sched_pending_write_threshold: usize,
 
-    // all tasks are executed in this pool
-    sched_worker_pool: SchedPool,
+    // worker pool
+    worker_pool: SchedPool,
+
+    // high priority commands and system commands will be delivered to this pool
+    high_priority_pool: SchedPool,
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
@@ -260,8 +275,6 @@ struct TxnSchedulerInner<L: LockManager> {
 
     // used for apiv2
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
-
-    control_mutex: Arc<tokio::sync::Mutex<bool>>,
 
     lock_mgr: L,
 
@@ -288,7 +301,7 @@ fn id_index(cid: u64) -> usize {
     cid as usize % TASKS_SLOTS_NUM
 }
 
-impl<L: LockManager> TxnSchedulerInner<L> {
+impl<L: LockManager> SchedulerInner<L> {
     /// Generates the next command ID.
     #[inline]
     fn gen_id(&self) -> u64 {
@@ -374,22 +387,16 @@ impl<L: LockManager> TxnSchedulerInner<L> {
     fn acquire_lock_on_wakeup(
         &self,
         cid: u64,
-    ) -> Result<Option<Task>, (String, CommandPri, StorageError)> {
+    ) -> Result<Option<Task>, (u64 /* region_id */, StorageError)> {
         let mut task_slot = self.get_task_slot(cid);
         let tctx = task_slot.get_mut(&cid).unwrap();
-        // Check deadline early during acquiring latches to avoid expired requests
-        // blocking other requests.
-        let cmd = &tctx.task.as_ref().unwrap().cmd;
-        if let Err(e) = cmd.deadline().check() {
-            // `acquire_lock_on_wakeup` is called when another command releases its locks
-            // and wakes up command `cid`. This command inserted its lock before
-            // and now the lock is at the front of the queue. The actual
-            // acquired count is one more than the `owned_count` recorded in the
-            // lock, so we increase one to make `release` work.
-            tctx.lock.owned_count += 1;
-            return Err((cmd.group_name(), cmd.priority(), e.into()));
-        }
         if self.latches.acquire(&mut tctx.lock, cid) {
+            // Check deadline early.
+            // TODO: implement a fast path to release without acquiring the latch.
+            if let Err(e) = tctx.task.as_ref().unwrap().cmd.deadline().check() {
+                info!("acquire_lock_on_wakeup: deadline exceeded"; "cid" => cid, "lock" => ?tctx.lock);
+                return Err((tctx.lock.region_id, e.into()));
+            }
             tctx.on_schedule();
             return Ok(tctx.task.take());
         }
@@ -401,22 +408,25 @@ impl<L: LockManager> TxnSchedulerInner<L> {
     }
 
     fn scale_pool_size(&self, pool_size: usize) {
-        self.sched_worker_pool.scale_pool_size(pool_size);
+        self.worker_pool.pool.scale_pool_size(pool_size);
+        self.high_priority_pool
+            .pool
+            .scale_pool_size(std::cmp::max(1, pool_size / 2));
     }
 }
 
-/// TxnScheduler which schedules the execution of `storage::Command`s.
+/// Scheduler which schedules the execution of `storage::Command`s.
 #[derive(Clone)]
-pub struct TxnScheduler<E: Engine, L: LockManager> {
-    inner: Arc<TxnSchedulerInner<L>>,
+pub struct Scheduler<E: Engine, L: LockManager> {
+    inner: Arc<SchedulerInner<L>>,
     // The engine can be fetched from the thread local storage of scheduler threads.
     // So, we don't store the engine here.
     _engine: PhantomData<E>,
 }
 
-unsafe impl<E: Engine, L: LockManager> Send for TxnScheduler<E, L> {}
+unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
-impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
+impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Creates a scheduler.
     pub(in crate::storage) fn new<R: FlowStatsReporter>(
         engine: E,
@@ -430,7 +440,6 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         resource_tag_factory: ResourceTagFactory,
         quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
-        resource_ctl: Option<Arc<ResourceController>>,
     ) -> Self {
         let t = Instant::now_coarse();
         let mut task_slots = Vec::with_capacity(TASKS_SLOTS_NUM);
@@ -440,20 +449,27 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
         let lock_wait_queues = LockWaitQueues::new(lock_mgr.clone());
 
-        let inner = Arc::new(TxnSchedulerInner {
+        let inner = Arc::new(SchedulerInner {
             task_slots,
             id_alloc: AtomicU64::new(0).into(),
-            latches: Latches::new(config.scheduler_concurrency),
+            latches: GlobalLatches::new(config.scheduler_concurrency),
+            engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
-            sched_worker_pool: SchedPool::new(
-                engine,
+            worker_pool: SchedPool::new(
+                engine.clone(),
                 config.scheduler_worker_pool_size,
+                reporter.clone(),
+                feature_gate.clone(),
+                "sched-worker-pool",
+            ),
+            high_priority_pool: SchedPool::new(
+                engine,
+                std::cmp::max(1, config.scheduler_worker_pool_size / 2),
                 reporter,
                 feature_gate.clone(),
-                resource_ctl,
+                "sched-high-pri-pool",
             ),
-            control_mutex: Arc::new(tokio::sync::Mutex::new(false)),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -472,7 +488,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             t.saturating_elapsed(),
             "initialized the transaction scheduler"
         );
-        TxnScheduler {
+        Scheduler {
             inner,
             _engine: PhantomData,
         }
@@ -537,11 +553,19 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             .get(priority_tag)
             .inc();
 
+        let region_id = cmd.ctx().get_region_id();
+        tikv_util::set_current_region(region_id);
+        if cmd.can_build_txn_file() {
+            self.build_and_schedule_txn_file_cmd(tag, cid, cmd, callback, prepared_latches);
+            return;
+        }
+        let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             self.inner
                 .new_task_context(Task::new(cid, tracker, cmd), callback, prepared_latches)
         });
+        tctx.lock.set_region_id_start_ts(region_id, ts);
 
         if self.inner.latches.acquire(&mut tctx.lock, cid) {
             fail_point!("txn_scheduler_acquire_success");
@@ -552,19 +576,26 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             return;
         }
         let task = tctx.task.as_ref().unwrap();
-        self.fail_fast_or_check_deadline(cid, &task.cmd);
+        let deadline = task.cmd.deadline();
+        let cmd_ctx = task.cmd.ctx().clone();
+        self.fail_fast_or_check_deadline(cid, tag, cmd_ctx, deadline);
         fail_point!("txn_scheduler_acquire_fail");
     }
 
-    fn fail_fast_or_check_deadline(&self, cid: u64, cmd: &Command) {
-        let tag = cmd.tag();
-        let ctx = cmd.ctx().clone();
-        let deadline = cmd.deadline();
+    fn fail_fast_or_check_deadline(
+        &self,
+        cid: u64,
+        tag: CommandKind,
+        cmd_ctx: Context,
+        deadline: Deadline,
+    ) {
         let sched = self.clone();
-        self.get_sched_pool()
-            .spawn(&cmd.group_name(), cmd.priority(), async move {
+        self.inner
+            .high_priority_pool
+            .pool
+            .spawn(async move {
                 match unsafe {
-                    with_tls_engine(|engine: &mut E| engine.precheck_write_with_ctx(&ctx))
+                    with_tls_engine(|engine: &mut E| engine.precheck_write_with_ctx(&cmd_ctx))
                 } {
                     // Precheck failed, try to return err early.
                     Err(e) => {
@@ -616,12 +647,15 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 self.execute(task);
             }
             Ok(None) => {}
-            Err((group_name, pri, err)) => {
+            Err((region_id, err)) => {
                 // Spawn the finish task to the pool to avoid stack overflow
                 // when many queuing tasks fail successively.
                 let this = self.clone();
-                self.get_sched_pool()
-                    .spawn(&group_name, pri, async move {
+                self.inner
+                    .worker_pool
+                    .pool
+                    .spawn(async move {
+                        tikv_util::set_current_region(region_id);
                         this.finish_with_err(cid, err);
                     })
                     .unwrap();
@@ -652,17 +686,21 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
     }
 
     // pub for test
-    pub fn get_sched_pool(&self) -> &SchedPool {
-        &self.inner.sched_worker_pool
+    pub fn get_sched_pool(&self, priority: CommandPri) -> &SchedPool {
+        if priority == CommandPri::High {
+            &self.inner.high_priority_pool
+        } else {
+            &self.inner.worker_pool
+        }
     }
 
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
         set_tls_tracker_token(task.tracker);
         let sched = self.clone();
-
-        self.get_sched_pool()
-            .spawn(&task.cmd.group_name(), task.cmd.priority(), async move {
+        self.get_sched_pool(task.cmd.priority())
+            .pool
+            .spawn(async move {
                 fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
                     return;
@@ -670,6 +708,15 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
                 let tag = task.cmd.tag();
                 SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
+
+                if !task.cmd.readonly() {
+                    // TiDB may incorrectly set `replica_read` to true when retrying even for write
+                    // commands. So we fix the flags here.
+                    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1211.
+                    let ctx = task.cmd.ctx_mut();
+                    ctx.set_replica_read(false);
+                    ctx.set_stale_read(false);
+                }
 
                 let mut snap_ctx = SnapContext {
                     pb_ctx: task.cmd.ctx(),
@@ -776,9 +823,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         lock_guards: Vec<KeyHandleGuard>,
         pipelined: bool,
         async_apply_prewrite: bool,
-        new_acquired_locks: Vec<kvrpcpb::LockInfo>,
         tag: CommandKind,
-        group_name: &str,
     ) {
         // TODO: Does async apply prewrite worth a special metric here?
         if pipelined {
@@ -826,13 +871,16 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             assert!(pipelined || async_apply_prewrite);
         }
 
-        self.on_acquired_locks_finished(group_name, new_acquired_locks);
+        // TODO: Update lock wait relationships after acquiring some locks.
 
         if do_wake_up {
+            let keyspace_id = tctx.lock.keyspace_id;
             let woken_up_resumable_lock_requests = tctx.woken_up_resumable_lock_requests;
             let next_cid = self.inner.gen_id();
-            let mut next_latches =
-                Self::gen_latches_for_lock_wait_entries(woken_up_resumable_lock_requests.iter());
+            let mut next_latches = Self::gen_latches_for_lock_wait_entries(
+                keyspace_id,
+                woken_up_resumable_lock_requests.iter(),
+            );
 
             self.release_latches(tctx.lock, cid, Some((next_cid, &next_latches)));
 
@@ -851,9 +899,10 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
     }
 
     fn gen_latches_for_lock_wait_entries<'a>(
+        keyspace_id: u32,
         entries: impl IntoIterator<Item = &'a Box<LockWaitEntry>>,
     ) -> Lock {
-        Lock::new(entries.into_iter().map(|entry| &entry.key))
+        Lock::new(keyspace_id, entries.into_iter().map(|entry| &entry.key))
     }
 
     /// Event handler for the request of waiting for lock
@@ -911,11 +960,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         );
     }
 
-    fn on_release_locks(
-        &self,
-        group_name: &str,
-        released_locks: ReleasedLocks,
-    ) -> SVec<Box<LockWaitEntry>> {
+    fn on_release_locks(&self, released_locks: ReleasedLocks) -> SVec<Box<LockWaitEntry>> {
         // This function is always called when holding the latch of the involved keys.
         // So if we found the lock waiting queues are empty, there's no chance
         // that other threads/commands adds new lock-wait entries to the keys
@@ -956,53 +1001,23 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         });
 
         if !legacy_wake_up_list.is_empty() || !delay_wake_up_futures.is_empty() {
-            self.wake_up_legacy_pessimistic_locks(
-                group_name,
-                legacy_wake_up_list,
-                delay_wake_up_futures,
-            );
+            self.wake_up_legacy_pessimistic_locks(legacy_wake_up_list, delay_wake_up_futures);
         }
 
         resumable_wake_up_list
     }
 
-    fn on_acquired_locks_finished(
-        &self,
-        group_name: &str,
-        new_acquired_locks: Vec<kvrpcpb::LockInfo>,
-    ) {
-        if new_acquired_locks.is_empty() || self.inner.lock_wait_queues.is_empty() {
-            return;
-        }
-
-        // If there are not too many new locks, do not spawn the task to the high
-        // priority pool since it may consume more CPU.
-        if new_acquired_locks.len() < 30 {
-            self.inner
-                .lock_wait_queues
-                .update_lock_wait(new_acquired_locks);
-        } else {
-            let lock_wait_queues = self.inner.lock_wait_queues.clone();
-            self.get_sched_pool()
-                .spawn(group_name, CommandPri::High, async move {
-                    lock_wait_queues.update_lock_wait(new_acquired_locks);
-                })
-                .unwrap();
-        }
-    }
-
     fn wake_up_legacy_pessimistic_locks(
         &self,
-        group_name: &str,
         legacy_wake_up_list: impl IntoIterator<Item = (Box<LockWaitEntry>, ReleasedLock)>
         + Send
         + 'static,
         delayed_wake_up_futures: impl IntoIterator<Item = DelayedNotifyAllFuture> + Send + 'static,
     ) {
         let self1 = self.clone();
-        let group_name1 = group_name.to_owned();
-        self.get_sched_pool()
-            .spawn(group_name, CommandPri::High, async move {
+        self.get_sched_pool(CommandPri::High)
+            .pool
+            .spawn(async move {
                 for (lock_info, released_lock) in legacy_wake_up_list {
                     let cb = lock_info.key_cb.unwrap().into_inner();
                     let e = StorageError::from(Error::from(MvccError::from(
@@ -1021,8 +1036,9 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 for f in delayed_wake_up_futures {
                     let self2 = self1.clone();
                     self1
-                        .get_sched_pool()
-                        .spawn(&group_name1, CommandPri::High, async move {
+                        .get_sched_pool(CommandPri::High)
+                        .pool
+                        .spawn(async move {
                             let res = f.await;
                             if let Some(resumable_lock_wait_entry) = res {
                                 self2.schedule_awakened_pessimistic_locks(
@@ -1111,11 +1127,14 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
     }
 
     /// Processes a read command within a worker thread, then posts
-    /// `ReadFinished` message back to the `TxnScheduler`.
+    /// `ReadFinished` message back to the `Scheduler`.
     fn process_read(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_read");
         debug!("process read cmd in worker pool"; "cid" => task.cid);
 
+        if let Some(snap_access) = snapshot.get_kvengine_snap() {
+            tikv_util::set_current_region(snap_access.get_id());
+        }
         let tag = task.cmd.tag();
 
         let begin_instant = Instant::now();
@@ -1134,13 +1153,14 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
     /// Processes a write command within a worker thread, then posts either a
     /// `WriteFinished` message if successful or a `FinishedWithErr` message
-    /// back to the `TxnScheduler`.
+    /// back to the `Scheduler`.
     async fn process_write(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_write");
+        let snap = snapshot.get_kvengine_snap();
+        let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
         let write_bytes = task.cmd.write_bytes();
         let tag = task.cmd.tag();
         let cid = task.cid;
-        let group_name = task.cmd.group_name();
         let tracker = task.tracker;
         let scheduler = self.clone();
         let quota_limiter = self.inner.quota_limiter.clone();
@@ -1152,6 +1172,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         let max_ts_synced = snapshot.ext().is_max_ts_synced();
         let causal_ts_provider = self.inner.causal_ts_provider.clone();
         let concurrency_manager = self.inner.concurrency_manager.clone();
+        let region_limiter = snap.as_ref().map(|snap| snap.get_limiter().clone());
 
         let raw_ext = get_raw_ext(
             causal_ts_provider,
@@ -1181,6 +1202,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             let begin_instant = Instant::now();
             let res = unsafe {
                 with_perf_context::<E, _, _>(tag, || {
+                    tikv_util::set_current_region(region_id);
                     task.cmd
                         .process_write(snapshot, context)
                         .map_err(StorageError::from)
@@ -1215,7 +1237,6 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             pr,
             lock_info,
             released_locks,
-            new_acquired_locks,
             lock_guards,
             response_policy,
         } = match deadline
@@ -1276,7 +1297,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         }
 
         let woken_up_resumable_entries = if !released_locks.is_empty() {
-            scheduler.on_release_locks(&group_name, released_locks)
+            scheduler.on_release_locks(released_locks)
         } else {
             smallvec![]
         };
@@ -1288,17 +1309,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
         }
 
         if to_be_write.modifies.is_empty() {
-            scheduler.on_write_finished(
-                cid,
-                pr,
-                Ok(()),
-                lock_guards,
-                false,
-                false,
-                new_acquired_locks,
-                tag,
-                &group_name,
-            );
+            scheduler.on_write_finished(cid, pr, Ok(()), lock_guards, false, false, tag);
             return;
         }
 
@@ -1319,17 +1330,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                     engine.schedule_txn_extra(to_be_write.extra);
                 })
             }
-            scheduler.on_write_finished(
-                cid,
-                pr,
-                Ok(()),
-                lock_guards,
-                false,
-                false,
-                new_acquired_locks,
-                tag,
-                &group_name,
-            );
+            scheduler.on_write_finished(cid, pr, Ok(()), lock_guards, false, false, tag);
             return;
         }
 
@@ -1352,38 +1353,52 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
             _ => (),
         }
 
-        if self.inner.flow_controller.enabled() {
-            if self.inner.flow_controller.is_unlimited(region_id) {
+        let flow_control = FlowControlHelper::new(
+            region_id,
+            write_size,
+            self.inner.flow_controller.clone(),
+            region_limiter,
+        );
+        if flow_control.enabled() {
+            if flow_control.is_unlimited() {
                 // no need to delay if unthrottled, just call consume to record write flow
-                let _ = self.inner.flow_controller.consume(region_id, write_size);
+                let _ = flow_control.consume();
             } else {
                 let start = Instant::now_coarse();
-                // Control mutex is used to ensure there is only one request consuming the
-                // quota. The delay may exceed 1s, and the speed limit is changed every second.
-                // If the speed of next second is larger than the one of first second, without
-                // the mutex, the write flow can't throttled strictly.
-                let control_mutex = self.inner.control_mutex.clone();
-                let _guard = control_mutex.lock().await;
-                let delay = self.inner.flow_controller.consume(region_id, write_size);
-                let delay_end = Instant::now_coarse() + delay;
-                while !self.inner.flow_controller.is_unlimited(region_id) {
-                    let now = Instant::now_coarse();
-                    if now >= delay_end {
-                        break;
-                    }
-                    if now >= deadline.inner() {
-                        scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
-                        self.inner.flow_controller.unconsume(region_id, write_size);
-                        SCHED_THROTTLE_TIME.observe(start.saturating_elapsed_secs());
-                        return;
-                    }
+
+                // Note: cloud storage engine remove the `control_mutex`.
+                let consume_delay = flow_control.consume();
+
+                let deadline_delay = deadline.inner().saturating_duration_since(start);
+                let deadline_exceeded = consume_delay >= deadline_delay;
+                if deadline_exceeded {
+                    flow_control.unconsume();
+                }
+
+                // Always sleep even if it must exceed deadline.
+                let delay = consume_delay.min(deadline_delay);
+                let after_delay = if delay > Duration::ZERO {
                     GLOBAL_TIMER_HANDLE
-                        .delay(std::time::Instant::now() + Duration::from_millis(1))
+                        .delay(std::time::Instant::now() + delay)
                         .compat()
                         .await
                         .unwrap();
+                    let after_delay = Instant::now_coarse();
+                    SCHED_THROTTLE_TIME.observe(duration_to_sec(
+                        after_delay.saturating_duration_since(start),
+                    ));
+                    after_delay
+                } else {
+                    start
+                };
+
+                if deadline_exceeded || after_delay >= deadline.inner() {
+                    scheduler.finish_with_err(cid, StorageErrorInner::DeadlineExceeded);
+                    if !deadline_exceeded {
+                        flow_control.unconsume();
+                    }
+                    return;
                 }
-                SCHED_THROTTLE_TIME.observe(start.saturating_elapsed_secs());
             }
         }
 
@@ -1451,6 +1466,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
 
         let mut res = unsafe {
             with_tls_engine(|e: &mut E| {
+                tikv_util::set_current_region(region_id);
                 e.async_write(&ctx, to_be_write, subscribed, Some(on_applied))
             })
         };
@@ -1513,9 +1529,7 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         lock_guards,
                         pipelined,
                         is_async_apply_prewrite,
-                        new_acquired_locks,
                         tag,
-                        &group_name,
                     );
                     KV_COMMAND_KEYWRITE_HISTOGRAM_VEC
                         .get(tag)
@@ -1525,8 +1539,8 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                         // Only consume the quota when write succeeds, otherwise failed write
                         // requests may exhaust the quota and other write requests would be in long
                         // delay.
-                        if sched.inner.flow_controller.enabled() {
-                            sched.inner.flow_controller.unconsume(region_id, write_size);
+                        if flow_control.enabled() {
+                            flow_control.unconsume();
                         }
                     }
                     return;
@@ -1738,6 +1752,98 @@ impl<E: Engine, L: LockManager> TxnScheduler<E, L> {
                 .push_lock_wait(entry, Default::default());
         }
     }
+
+    // Build commands with `can_build_txn_file() == true` to TxnFileCommand, and
+    // re-schedule it.
+    fn build_and_schedule_txn_file_cmd(
+        &self,
+        tag: CommandKind,
+        cid: u64,
+        cmd: Command,
+        callback: SchedulerTaskCallback,
+        prepared_latches: Option<Lock>,
+    ) {
+        let sched = self.clone();
+        let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
+        let worker_pool = manager.worker_pool().clone();
+        let mut start = Instant::now();
+        sched
+            .clone()
+            .get_sched_pool(cmd.priority())
+            .pool
+            .spawn(async move {
+                let region_id = cmd.ctx().get_region_id();
+                tikv_util::set_current_region(region_id);
+
+                let snap_ctx = SnapContext {
+                    pb_ctx: cmd.ctx(),
+                    ..Default::default()
+                };
+                match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
+                    .await
+                {
+                    Ok(snapshot) => {
+                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                        let chunks_id = txn_file::command_chunks_to_load(&cmd);
+                        if !chunks_id.is_empty() {
+                            let snap = snapshot.get_kvengine_snap().unwrap();
+                            let encryption_key = snap.get_encryption_key();
+                            let manager = manager.clone();
+                            let chunks_id = chunks_id.to_vec();
+                            let prepare_res = worker_pool
+                                .spawn_blocking(move || -> kvengine::Result<()> {
+                                    tikv_util::set_current_region(region_id);
+
+                                    let wait_dur = start.saturating_elapsed();
+                                    start = Instant::now();
+                                    manager.prepare_txn_chunks(&chunks_id, encryption_key)?;
+                                    let prepare_dur = start.saturating_elapsed();
+                                    SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
+                                        .get(tag)
+                                        .prepare
+                                        .observe(prepare_dur.as_secs_f64());
+                                    info!("prepare txn file chunks";
+                                        "region_id" => region_id,
+                                        "cid" => cid,
+                                        "chunks_id" => ?chunks_id,
+                                        "chunks_count" => chunks_id.len(),
+                                        "wait_dur" => ?wait_dur,
+                                        "prepare_dur" => ?prepare_dur,
+                                    );
+                                    Ok(())
+                                })
+                                .await;
+                            tikv_util::set_current_region(region_id);
+                            if let Err(err) = prepare_res.unwrap() {
+                                callback.execute(ProcessResult::Failed {
+                                    err: StorageErrorInner::Other(box_err!(err)).into(),
+                                });
+                                return;
+                            }
+                        }
+
+                        let txn_file_cmd = match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                            Ok(txn_file_cmd) => txn_file_cmd,
+                            Err(err) => {
+                                callback.execute(ProcessResult::Failed {
+                                    err: StorageError::from(err),
+                                });
+                                return;
+                            }
+                        };
+                        sched.schedule_command(Some(cid), txn_file_cmd, callback, prepared_latches);
+                    }
+                    Err(err) => {
+                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+                        info!("get snapshot failed"; "cid" => cid, "cmd" => ?cmd, "err" => ?err);
+                        callback.execute(ProcessResult::Failed {
+                            err: StorageError::from(err),
+                        });
+                    }
+                }
+            })
+            .unwrap();
+    }
 }
 
 pub async fn get_raw_ext(
@@ -1822,7 +1928,7 @@ mod tests {
     }
 
     // TODO(cosven): use this in the following test cases to reduce duplicate code.
-    fn new_test_scheduler() -> (TxnScheduler<RocksEngine, MockLockManager>, RocksEngine) {
+    fn new_test_scheduler() -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
             scheduler_concurrency: 1024,
@@ -1832,7 +1938,7 @@ mod tests {
             ..Default::default()
         };
         (
-            TxnScheduler::new(
+            Scheduler::new(
                 engine.clone(),
                 MockLockManager::new(),
                 ConcurrencyManager::new(1.into()),
@@ -1848,7 +1954,6 @@ mod tests {
                 ResourceTagFactory::new_for_test(),
                 Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
-                Some(Arc::new(ResourceController::new("test".to_owned(), true))),
             ),
             engine,
         )
@@ -1890,6 +1995,7 @@ mod tests {
                 vec![Key::from_raw(b"k")],
                 10.into(),
                 20.into(),
+                false,
                 Context::default(),
             )
             .into(),
@@ -1900,8 +2006,13 @@ mod tests {
                 Context::default(),
             )
             .into(),
-            commands::Rollback::new(vec![Key::from_raw(b"k")], 10.into(), Context::default())
-                .into(),
+            commands::Rollback::new(
+                vec![Key::from_raw(b"k")],
+                10.into(),
+                false,
+                Context::default(),
+            )
+            .into(),
             commands::PessimisticRollback::new(
                 vec![Key::from_raw(b"k")],
                 10.into(),
@@ -1925,6 +2036,7 @@ mod tests {
                         TimeStamp::zero(),
                     ),
                 )],
+                Default::default(),
                 Context::default(),
             )
             .into(),
@@ -1932,11 +2044,18 @@ mod tests {
                 10.into(),
                 TimeStamp::zero(),
                 vec![Key::from_raw(b"k")],
+                false,
                 Context::default(),
             )
             .into(),
-            commands::TxnHeartBeat::new(Key::from_raw(b"k"), 10.into(), 100, Context::default())
-                .into(),
+            commands::TxnHeartBeat::new(
+                Key::from_raw(b"k"),
+                10.into(),
+                100,
+                false,
+                Context::default(),
+            )
+            .into(),
         ];
 
         let latches = Latches::new(1024);
@@ -1973,9 +2092,33 @@ mod tests {
 
     #[test]
     fn test_acquire_latch_deadline() {
-        let (scheduler, _) = new_test_scheduler();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            None,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+        );
 
-        let mut lock = Lock::new(&[Key::from_raw(b"b")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2024,7 +2167,7 @@ mod tests {
         block_on(f).unwrap().unwrap();
 
         // Acquire the latch, so that next command(req2) can't require all latches.
-        let mut lock = Lock::new(&[Key::from_raw(b"d")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"d")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2055,15 +2198,38 @@ mod tests {
 
     #[test]
     fn test_pool_available_deadline() {
-        let (scheduler, _) = new_test_scheduler();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            None,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+        );
 
         // Spawn a task that sleeps for 500ms to occupy the pool. The next request
         // cannot run within 500ms.
         scheduler
-            .get_sched_pool()
-            .spawn("", CommandPri::Normal, async {
-                thread::sleep(Duration::from_millis(500))
-            })
+            .get_sched_pool(CommandPri::Normal)
+            .pool
+            .spawn(async { thread::sleep(Duration::from_millis(500)) })
             .unwrap();
 
         let mut req = BatchRollbackRequest::default();
@@ -2092,7 +2258,31 @@ mod tests {
 
     #[test]
     fn test_flow_control_trottle_deadline() {
-        let (scheduler, _) = new_test_scheduler();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            None,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+        );
 
         let mut req = CheckTxnStatusRequest::default();
         req.mut_context().max_execution_duration_ms = 100;
@@ -2136,9 +2326,33 @@ mod tests {
 
     #[test]
     fn test_accumulate_many_expired_commands() {
-        let (scheduler, _) = new_test_scheduler();
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            None,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+        );
 
-        let mut lock = Lock::new(&[Key::from_raw(b"b")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2183,7 +2397,7 @@ mod tests {
         let feature_gate = FeatureGate::default();
         feature_gate.set_version("6.0.0").unwrap();
 
-        let scheduler = TxnScheduler::new(
+        let scheduler = Scheduler::new(
             engine,
             MockLockManager::new(),
             ConcurrencyManager::new(1.into()),
@@ -2199,7 +2413,6 @@ mod tests {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             feature_gate.clone(),
-            Some(Arc::new(ResourceController::new("test".to_owned(), true))),
         );
         // Use sync mode if pipelined_pessimistic_lock is false.
         assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);

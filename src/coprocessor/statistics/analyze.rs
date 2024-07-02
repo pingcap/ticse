@@ -1,12 +1,17 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::Reverse, collections::BinaryHeap, hash::Hasher, marker::PhantomData, mem, sync::Arc,
+    cmp::Reverse, collections::BinaryHeap, hash::Hasher, marker::PhantomData, mem,
+    string::ToString, sync::Arc,
 };
 
-use api_version::{keyspace::KvPair, KvFormat};
+use api_version::KvFormat;
 use async_trait::async_trait;
-use kvproto::coprocessor::{KeyRange, Response};
+use bytes::Bytes;
+use kvproto::{
+    coprocessor::{KeyRange, Response},
+    kvrpcpb::ExecDetailsV2,
+};
 use mur3::Hasher128;
 use protobuf::Message;
 use rand::{rngs::StdRng, Rng};
@@ -32,13 +37,18 @@ use tikv_alloc::trace::{MemoryTraceGuard, TraceEvent};
 use tikv_util::{
     metrics::{ThrottleType, NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC},
     quota_limiter::QuotaLimiter,
+    time::Instant,
 };
 use tipb::{self, AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType};
 
 use super::{cmsketch::CmSketch, fmsketch::FmSketch, histogram::Histogram};
 use crate::{
-    coprocessor::{dag::TikvStorage, MEMTRACE_ANALYZE, *},
-    storage::{Snapshot, SnapshotStore, Statistics},
+    coprocessor::{
+        dag::TikvStorage,
+        remote_dispatcher::{encode_remote_cop_request, remote_handle_request, RemoteContext},
+        MEMTRACE_ANALYZE, *,
+    },
+    storage::{txn::CloudStore, Snapshot, Statistics},
 };
 
 const ANALYZE_VERSION_V1: i32 = 1;
@@ -47,12 +57,15 @@ const ANALYZE_VERSION_V2: i32 = 2;
 // `AnalyzeContext` is used to handle `AnalyzeReq`
 pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     req: AnalyzeReq,
-    storage: Option<TikvStorage<SnapshotStore<S>>>,
+    storage: Option<TikvStorage<CloudStore<S>>>,
     ranges: Vec<KeyRange>,
     storage_stats: Statistics,
     quota_limiter: Arc<QuotaLimiter>,
-    is_auto_analyze: bool,
     _phantom: PhantomData<F>,
+    remote_ctx: Option<RemoteContext>,
+    remote_req: RemoteRequest,
+    remote_exec_details: Option<ExecDetailsV2>,
+    is_auto_analyze: bool,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
@@ -63,15 +76,36 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         snap: S,
         req_ctx: &ReqContext,
         quota_limiter: Arc<QuotaLimiter>,
+        remote_ctx: Option<RemoteContext>,
+        mut remote_req: RemoteRequest,
     ) -> Result<Self> {
-        let store = SnapshotStore::new(
+        let remote_ctx = remote_ctx.map(|ctx| {
+            let mut kv_ranges = Vec::with_capacity(ranges.len());
+            for range in &ranges {
+                let kv_range = (
+                    Bytes::copy_from_slice(&range.start),
+                    Bytes::copy_from_slice(&range.end),
+                );
+                kv_ranges.push(kv_range)
+            }
+            let (key, snap_bytes) =
+                snap.get_kvengine_snap()
+                    .unwrap()
+                    .marshal(kv_ranges.as_slice(), false, true);
+            let req_body = encode_remote_cop_request(
+                &remote_req.cop_req,
+                Vec::default().as_slice(),
+                &snap_bytes,
+            );
+            remote_req.key = format!("analyze:{}", key);
+            remote_req.req_body = req_body;
+            ctx
+        });
+        let store = CloudStore::new(
             snap,
-            start_ts.into(),
-            req_ctx.context.get_isolation_level(),
-            !req_ctx.context.get_not_fill_cache(),
+            start_ts,
             req_ctx.bypass_locks.clone(),
-            req_ctx.access_locks.clone(),
-            false,
+            !req_ctx.context.get_not_fill_cache(),
         );
         let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
 
@@ -81,8 +115,11 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             ranges,
             storage_stats: Statistics::default(),
             quota_limiter,
-            is_auto_analyze,
             _phantom: PhantomData,
+            remote_ctx,
+            remote_req,
+            is_auto_analyze,
+            remote_exec_details: None,
         })
     }
 
@@ -128,7 +165,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
     // it would build a histogram and count-min sketch of index values.
     async fn handle_index(
         req: AnalyzeIndexReq,
-        scanner: &mut RangesScanner<TikvStorage<SnapshotStore<S>>, F>,
+        scanner: &mut RangesScanner<TikvStorage<CloudStore<S>>, F>,
         is_common_handle: bool,
     ) -> Result<Vec<u8>> {
         let mut hist = Histogram::new(req.get_bucket_size() as usize);
@@ -212,17 +249,14 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         let dt = box_try!(res.write_to_bytes());
         Ok(dt)
     }
-}
 
-#[async_trait]
-impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        let ret = match self.req.get_tp() {
+    pub async fn local_handle_request(&mut self) -> Result<Vec<u8>> {
+        match self.req.get_tp() {
             AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => {
                 let req = self.req.take_idx_req();
                 let ranges = std::mem::take(&mut self.ranges);
                 table::check_table_ranges::<F>(&ranges)?;
-                let mut scanner = RangesScanner::<_, F>::new(RangesScannerOptions {
+                let mut scanner = RangesScanner::new(RangesScannerOptions {
                     storage: self.storage.take().unwrap(),
                     ranges: ranges
                         .into_iter()
@@ -232,7 +266,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                     is_key_only: true,
                     is_scanned_range_aware: false,
                 });
-                let res = AnalyzeContext::handle_index(
+                let res = AnalyzeContext::<_, F>::handle_index(
                     req,
                     &mut scanner,
                     self.req.get_tp() == AnalyzeType::TypeCommonHandle,
@@ -246,8 +280,8 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 let col_req = self.req.take_col_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = SampleBuilder::<_, F>::new(col_req, None, storage, ranges)?;
-                let res = AnalyzeContext::handle_column(&mut builder).await;
+                let mut builder = SampleBuilder::new(col_req, None, storage, ranges)?;
+                let res = AnalyzeContext::<_, F>::handle_column(&mut builder).await;
                 builder.data.collect_storage_stats(&mut self.storage_stats);
                 res
             }
@@ -269,7 +303,6 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 let col_req = self.req.take_col_req();
                 let storage = self.storage.take().unwrap();
                 let ranges = std::mem::take(&mut self.ranges);
-
                 let mut builder = RowSampleBuilder::<_, F>::new(
                     col_req,
                     storage,
@@ -286,31 +319,89 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
             AnalyzeType::TypeSampleIndex => Err(Error::Other(
                 "Analyze of this kind not implemented".to_string(),
             )),
-        };
-        match ret {
-            Ok(data) => {
-                let memory_size = data.capacity();
+        }
+    }
+}
+
+#[async_trait]
+impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
+    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        let start_time = Instant::now_coarse();
+        let is_remote = self.remote_ctx.is_some();
+        let remote_tag = self
+            .remote_ctx
+            .as_ref()
+            .map(|ctx| {
+                format!(
+                    " url [{}] [{}]",
+                    ctx.remote_worker_url.clone(),
+                    self.remote_req.key.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let tag = format!("is remote {}{}", is_remote, remote_tag);
+        let ret = if let Some(remote_ctx) = &self.remote_ctx {
+            remote_handle_request(
+                "analyze".to_string(),
+                tag.clone(),
+                remote_ctx.clone(),
+                self.remote_req.clone(),
+            )
+            .await
+            // Do not fallback to local if remote analyze failed. Or else it may
+            // cause server overloaded.
+        } else {
+            self.local_handle_request().await.map(|data| {
                 let mut resp = Response::default();
                 resp.set_data(data);
+                resp
+            })
+        };
+        match ret {
+            Ok(mut resp) => {
+                info!(
+                    "analyze response data size {}, takes {:?}, {}",
+                    resp.data.len(),
+                    start_time.saturating_elapsed(),
+                    tag,
+                );
+                let memory_size = resp.data.capacity();
+                if is_remote {
+                    self.remote_exec_details = resp.exec_details_v2.take();
+                }
                 Ok(MEMTRACE_ANALYZE.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
+                error!("analyze other failed, {} error {}", tag, e,);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
                 Ok(resp.into())
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                error!("analyze failed, {} error {:?}", tag, e,);
+                Err(e)
+            }
         }
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+        if let Some(exec_details_v2) = self.remote_exec_details.take() {
+            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
+                dest.processed_size += scan_detail_v2.processed_versions_size as usize;
+                dest.write.processed_keys = dest
+                    .write
+                    .processed_keys
+                    .saturating_add(scan_detail_v2.processed_versions as usize);
+            }
+            return;
+        }
         dest.add(&self.storage_stats);
         self.storage_stats = Statistics::default();
     }
 }
 
 struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
-    data: BatchTableScanExecutor<TikvStorage<SnapshotStore<S>>, F>,
+    data: BatchTableScanExecutor<TikvStorage<CloudStore<S>>, F>,
 
     max_sample_size: usize,
     max_fm_sketch_size: usize,
@@ -324,7 +415,7 @@ struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
 impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
     fn new(
         mut req: AnalyzeColumnsReq,
-        storage: TikvStorage<SnapshotStore<S>>,
+        storage: TikvStorage<CloudStore<S>>,
         ranges: Vec<KeyRange>,
         quota_limiter: Arc<QuotaLimiter>,
         is_auto_analyze: bool,
@@ -376,6 +467,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
 
         let mut is_drained = false;
         let mut collector = self.new_collector();
+        let mut ctx = EvalContext::default();
         while !is_drained {
             let mut sample = self.quota_limiter.new_sample(!self.is_auto_analyze);
             let mut read_size: usize = 0;
@@ -388,44 +480,39 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                     res
                 };
                 let _guard = sample.observe_cpu();
-                is_drained = result.is_drained?;
+                is_drained = result.is_drained?.stop();
 
                 let columns_slice = result.physical_columns.as_slice();
-
+                let mut column_vals: Vec<Vec<u8>> = vec![vec![]; self.columns_info.len()];
+                let mut collation_key_vals: Vec<Vec<u8>> = vec![vec![]; self.columns_info.len()];
                 for logical_row in &result.logical_rows {
-                    let mut column_vals: Vec<Vec<u8>> = Vec::new();
-                    let mut collation_key_vals: Vec<Vec<u8>> = Vec::new();
                     for i in 0..self.columns_info.len() {
-                        let mut val = vec![];
+                        column_vals[i].clear();
+                        collation_key_vals[i].clear();
                         columns_slice[i].encode(
                             *logical_row,
                             &self.columns_info[i],
-                            &mut EvalContext::default(),
-                            &mut val,
+                            &mut ctx,
+                            &mut column_vals[i],
                         )?;
                         if self.columns_info[i].as_accessor().is_string_like() {
-                            let sorted_val = match_template_collator! {
+                            match_template_collator! {
                                 TT, match self.columns_info[i].as_accessor().collation()? {
                                     Collation::TT => {
-                                        let mut mut_val = &val[..];
-                                        let decoded_val = table::decode_col_value(&mut mut_val, &mut EvalContext::default(), &self.columns_info[i])?;
+                                        let mut mut_val = &column_vals[i][..];
+                                        let decoded_val = table::decode_col_value(&mut mut_val, &mut ctx, &self.columns_info[i])?;
                                         if decoded_val == Datum::Null {
-                                            val.clone()
+                                            collation_key_vals[i].clone_from(&column_vals[i]);
                                         } else {
                                             // Only if the `decoded_val` is Datum::Null, `decoded_val` is a Ok(None).
                                             // So it is safe the unwrap the Ok value.
-                                            let decoded_sorted_val = TT::sort_key(&decoded_val.as_string()?.unwrap())?;
-                                            decoded_sorted_val
+                                            TT::write_sort_key(&mut collation_key_vals[i], &decoded_val.as_string()?.unwrap())?;
                                         }
                                     }
                                 }
                             };
-                            collation_key_vals.push(sorted_val);
-                        } else {
-                            collation_key_vals.push(Vec::new());
                         }
-                        read_size += val.len();
-                        column_vals.push(val);
+                        read_size += column_vals[i].len();
                     }
                     collector.mut_base().count += 1;
                     collector.collect_column_group(
@@ -434,7 +521,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                         &self.columns_info,
                         &self.column_groups,
                     );
-                    collector.collect_column(column_vals, collation_key_vals, &self.columns_info);
+                    collector.collect_column(&column_vals, &collation_key_vals, &self.columns_info);
                 }
             }
 
@@ -470,11 +557,11 @@ trait RowSampleCollector: Send {
     );
     fn collect_column(
         &mut self,
-        columns_val: Vec<Vec<u8>>,
-        collation_keys_val: Vec<Vec<u8>>,
+        columns_val: &[Vec<u8>],
+        collation_keys_val: &[Vec<u8>],
         columns_info: &[tipb::ColumnInfo],
     );
-    fn sampling(&mut self, data: Vec<Vec<u8>>);
+    fn sampling(&mut self, data: &[Vec<u8>]);
     fn to_proto(&mut self) -> tipb::RowSampleCollector;
     fn get_reported_memory_usage(&mut self) -> usize {
         self.mut_base().reported_memory_usage
@@ -662,22 +749,23 @@ impl RowSampleCollector for BernoulliRowSampleCollector {
     }
     fn collect_column(
         &mut self,
-        columns_val: Vec<Vec<u8>>,
-        collation_keys_val: Vec<Vec<u8>>,
+        columns_val: &[Vec<u8>],
+        collation_keys_val: &[Vec<u8>],
         columns_info: &[tipb::ColumnInfo],
     ) {
         self.base
-            .collect_column(&columns_val, &collation_keys_val, columns_info);
+            .collect_column(columns_val, collation_keys_val, columns_info);
         self.sampling(columns_val);
     }
-    fn sampling(&mut self, data: Vec<Vec<u8>>) {
+    fn sampling(&mut self, data: &[Vec<u8>]) {
         let cur_rng = self.base.rng.gen_range(0.0, 1.0);
         if cur_rng >= self.sample_rate {
             return;
         }
-        self.base.memory_usage += data.iter().map(|x| x.capacity()).sum::<usize>();
+        let sample = data.to_vec();
+        self.base.memory_usage += sample.iter().map(|x| x.capacity()).sum::<usize>();
         self.base.report_memory_usage(false);
-        self.samples.push(data);
+        self.samples.push(sample);
     }
     fn to_proto(&mut self) -> tipb::RowSampleCollector {
         self.base.memory_usage = 0;
@@ -739,16 +827,16 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
 
     fn collect_column(
         &mut self,
-        columns_val: Vec<Vec<u8>>,
-        collation_keys_val: Vec<Vec<u8>>,
+        columns_val: &[Vec<u8>],
+        collation_keys_val: &[Vec<u8>],
         columns_info: &[tipb::ColumnInfo],
     ) {
         self.base
-            .collect_column(&columns_val, &collation_keys_val, columns_info);
+            .collect_column(columns_val, collation_keys_val, columns_info);
         self.sampling(columns_val);
     }
 
-    fn sampling(&mut self, data: Vec<Vec<u8>>) {
+    fn sampling(&mut self, data: &[Vec<u8>]) {
         // We should tolerate the abnormal case => `self.max_sample_size == 0`.
         if self.max_sample_size == 0 {
             return;
@@ -764,9 +852,10 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
         }
 
         if need_push {
-            self.base.memory_usage += data.iter().map(|x| x.capacity()).sum::<usize>();
-            self.samples.push(Reverse((cur_rng, data)));
+            let sample = data.to_vec();
+            self.base.memory_usage += sample.iter().map(|x| x.capacity()).sum::<usize>();
             self.base.report_memory_usage(false);
+            self.samples.push(Reverse((cur_rng, sample)));
         }
     }
 
@@ -797,7 +886,7 @@ impl Drop for BaseRowSampleCollector {
 }
 
 struct SampleBuilder<S: Snapshot, F: KvFormat> {
-    data: BatchTableScanExecutor<TikvStorage<SnapshotStore<S>>, F>,
+    data: BatchTableScanExecutor<TikvStorage<CloudStore<S>>, F>,
 
     max_bucket_size: usize,
     max_sample_size: usize,
@@ -818,7 +907,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
     fn new(
         mut req: AnalyzeColumnsReq,
         common_handle_req: Option<tipb::AnalyzeIndexReq>,
-        storage: TikvStorage<SnapshotStore<S>>,
+        storage: TikvStorage<CloudStore<S>>,
         ranges: Vec<KeyRange>,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
@@ -888,21 +977,17 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
         let mut common_handle_hist = Histogram::new(self.max_bucket_size);
         let mut common_handle_cms = CmSketch::new(self.cm_sketch_depth, self.cm_sketch_width);
         let mut common_handle_fms = FmSketch::new(self.max_fm_sketch_size);
+        let mut ctx = EvalContext::default();
         while !is_drained {
             let result = self.data.next_batch(BATCH_MAX_SIZE).await;
-            is_drained = result.is_drained?;
+            is_drained = result.is_drained?.stop();
 
             let mut columns_slice = result.physical_columns.as_slice();
             let mut columns_info = &self.columns_info[..];
             if columns_without_handle_len + 1 == columns_slice.len() {
                 for logical_row in &result.logical_rows {
                     let mut data = vec![];
-                    columns_slice[0].encode(
-                        *logical_row,
-                        &columns_info[0],
-                        &mut EvalContext::default(),
-                        &mut data,
-                    )?;
+                    columns_slice[0].encode(*logical_row, &columns_info[0], &mut ctx, &mut data)?;
                     pk_builder.append(&data, false);
                 }
                 columns_slice = &columns_slice[1..];
@@ -922,7 +1007,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
                         columns_slice[i].encode(
                             *logical_row,
                             &columns_info[i],
-                            &mut EvalContext::default(),
+                            &mut ctx,
                             &mut handle_col_val,
                         )?;
                         data.extend_from_slice(&handle_col_val);
@@ -967,12 +1052,7 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
             for (i, collector) in collectors.iter_mut().enumerate() {
                 for logical_row in &result.logical_rows {
                     let mut val = vec![];
-                    columns_slice[i].encode(
-                        *logical_row,
-                        &columns_info[i],
-                        &mut EvalContext::default(),
-                        &mut val,
-                    )?;
+                    columns_slice[i].encode(*logical_row, &columns_info[i], &mut ctx, &mut val)?;
 
                     // This is a workaround for different encoding methods used by TiDB and TiKV for
                     // CM Sketch. We need this because we must ensure we are using the same encoding
@@ -993,9 +1073,8 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
                         INT_FLAG | UINT_FLAG | DURATION_FLAG => {
                             let mut mut_val = &val[..];
                             let decoded_val = mut_val.read_datum()?;
-                            let flattened =
-                                table::flatten(&mut EvalContext::default(), decoded_val)?;
-                            encode_value(&mut EvalContext::default(), &[flattened])?
+                            let flattened = table::flatten(&mut ctx, decoded_val)?;
+                            encode_value(&mut ctx, &[flattened])?
                         }
                         _ => val,
                     };
@@ -1005,14 +1084,14 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
                             TT, match columns_info[i].as_accessor().collation()? {
                                 Collation::TT => {
                                     let mut mut_val = &val[..];
-                                    let decoded_val = table::decode_col_value(&mut mut_val, &mut EvalContext::default(), &columns_info[i])?;
+                                    let decoded_val = table::decode_col_value(&mut mut_val, &mut ctx, &columns_info[i])?;
                                     if decoded_val == Datum::Null {
                                         val
                                     } else {
                                         // Only if the `decoded_val` is Datum::Null, `decoded_val` is a Ok(None).
                                         // So it is safe the unwrap the Ok value.
                                         let decoded_sorted_val = TT::sort_key(&decoded_val.as_string()?.unwrap().into_owned())?;
-                                        encode_value(&mut EvalContext::default(), &[Datum::Bytes(decoded_sorted_val)])?
+                                        encode_value(&mut ctx, &[Datum::Bytes(decoded_sorted_val)])?
                                     }
                                 }
                             }
@@ -1230,8 +1309,9 @@ mod tests {
         );
         let cases = vec![Datum::I64(1), Datum::Null, Datum::I64(2), Datum::I64(5)];
 
+        let mut ctx = EvalContext::default();
         for data in cases {
-            sample.collect(datum::encode_value(&mut EvalContext::default(), &[data]).unwrap());
+            sample.collect(datum::encode_value(&mut ctx, &[data]).unwrap());
         }
         assert_eq!(sample.samples.len(), max_sample_size);
         assert_eq!(sample.null_count, 1);
@@ -1247,15 +1327,14 @@ mod tests {
         let loop_cnt = 1000;
         let mut item_cnt: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut nums: Vec<Vec<u8>> = Vec::with_capacity(row_num);
+        let mut ctx = EvalContext::default();
         for i in 0..row_num {
-            nums.push(
-                datum::encode_value(&mut EvalContext::default(), &[Datum::I64(i as i64)]).unwrap(),
-            );
+            nums.push(datum::encode_value(&mut ctx, &[Datum::I64(i as i64)]).unwrap());
         }
         for loop_i in 0..loop_cnt {
             let mut collector = ReservoirRowSampleCollector::new(sample_num, 1000, 1);
             for row in &nums {
-                collector.sampling([row.clone()].to_vec());
+                collector.sampling(&[row.clone()]);
             }
             assert_eq!(collector.samples.len(), sample_num);
             for sample in &collector.samples {
@@ -1295,16 +1374,15 @@ mod tests {
         let loop_cnt = 1000;
         let mut item_cnt: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut nums: Vec<Vec<u8>> = Vec::with_capacity(row_num);
+        let mut ctx = EvalContext::default();
         for i in 0..row_num {
-            nums.push(
-                datum::encode_value(&mut EvalContext::default(), &[Datum::I64(i as i64)]).unwrap(),
-            );
+            nums.push(datum::encode_value(&mut ctx, &[Datum::I64(i as i64)]).unwrap());
         }
         for loop_i in 0..loop_cnt {
             let mut collector =
                 BernoulliRowSampleCollector::new(sample_num as f64 / row_num as f64, 1000, 1);
             for row in &nums {
-                collector.sampling([row.clone()].to_vec());
+                collector.sampling(&[row.clone()]);
             }
             for sample in &collector.samples {
                 *item_cnt.entry(sample[0].clone()).or_insert(0) += 1;
@@ -1341,16 +1419,15 @@ mod tests {
         let sample_num = 0; // abnormal.
         let row_num = 100;
         let mut nums: Vec<Vec<u8>> = Vec::with_capacity(row_num);
+        let mut ctx = EvalContext::default();
         for i in 0..row_num {
-            nums.push(
-                datum::encode_value(&mut EvalContext::default(), &[Datum::I64(i as i64)]).unwrap(),
-            );
+            nums.push(datum::encode_value(&mut ctx, &[Datum::I64(i as i64)]).unwrap());
         }
         {
             // Test for ReservoirRowSampleCollector
             let mut collector = ReservoirRowSampleCollector::new(sample_num, 1000, 1);
             for row in &nums {
-                collector.sampling([row.clone()].to_vec());
+                collector.sampling(&[row.clone()]);
             }
             assert_eq!(collector.samples.len(), 0);
         }
@@ -1359,7 +1436,7 @@ mod tests {
             let mut collector =
                 BernoulliRowSampleCollector::new(sample_num as f64 / row_num as f64, 1000, 1);
             for row in &nums {
-                collector.sampling([row.clone()].to_vec());
+                collector.sampling(&[row.clone()]);
             }
             assert_eq!(collector.samples.len(), 0);
         }
@@ -1402,19 +1479,16 @@ mod benches {
         }
         let mut column_vals = Vec::new();
         let mut collation_key_vals = Vec::new();
+        let mut ctx = EvalContext::default();
         for i in 0..columns_info.len() {
             let mut val = vec![];
             columns_slice[i]
-                .encode(0, &columns_info[i], &mut EvalContext::default(), &mut val)
+                .encode(0, &columns_info[i], &mut ctx, &mut val)
                 .unwrap();
             if columns_info[i].as_accessor().is_string_like() {
                 let mut mut_val = &val[..];
-                let decoded_val = table::decode_col_value(
-                    &mut mut_val,
-                    &mut EvalContext::default(),
-                    &columns_info[i],
-                )
-                .unwrap();
+                let decoded_val =
+                    table::decode_col_value(&mut mut_val, &mut ctx, &columns_info[i]).unwrap();
                 let decoded_sorted_val =
                     CollatorUtf8Mb4Bin::sort_key(&decoded_val.as_string().unwrap().unwrap())
                         .unwrap();

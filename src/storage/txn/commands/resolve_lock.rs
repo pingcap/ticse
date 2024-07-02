@@ -2,7 +2,7 @@
 
 // #[PerformanceCriticalPath]
 use collections::HashMap;
-use txn_types::{Key, Lock, TimeStamp};
+use txn_types::{Key, Lock, ReqType, TimeStamp};
 
 use crate::storage::{
     kv::WriteData,
@@ -51,6 +51,8 @@ command! {
             txn_status: HashMap<TimeStamp, TimeStamp>,
             scan_key: Option<Key>,
             key_locks: Vec<(Key, Lock)>,
+            // Used by file based transaction.
+            txn_file_status: HashMap<TimeStamp, TimeStamp>,
         }
 }
 
@@ -68,6 +70,10 @@ impl CommandExt for ResolveLock {
     }
 
     gen_lock!(key_locks: multiple(|(key, _)| key));
+
+    fn can_build_txn_file(&self) -> bool {
+        !self.txn_file_status.is_empty()
+    }
 }
 
 impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for ResolveLock {
@@ -138,8 +144,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
             }
         };
-        let new_acquired_locks = txn.take_new_locks();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
+        write_data.set_req_type(ReqType::ResolveLock);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx,
@@ -148,7 +154,6 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for ResolveLock {
             pr,
             lock_info: vec![],
             released_locks,
-            new_acquired_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
         })

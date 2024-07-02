@@ -152,25 +152,13 @@ impl SubscriptionTracer {
     pub fn current_regions(&self) -> Vec<u64> {
         self.0.iter().map(|s| *s.key()).collect()
     }
-
     /// try advance the resolved ts with the min ts of in-memory locks.
     /// returns the regions and theirs resolved ts.
-    pub fn resolve_with(
-        &self,
-        min_ts: TimeStamp,
-        regions: impl IntoIterator<Item = u64>,
-    ) -> Vec<ResolveResult> {
-        let rs = regions.into_iter().collect::<HashSet<_>>();
+    pub fn resolve_with(&self, min_ts: TimeStamp) -> Vec<(Region, TimeStamp)> {
         self.0
             .iter_mut()
-            .filter(|s| {
-                let contains = rs.contains(s.key());
-                if !contains {
-                    crate::metrics::LOST_LEADER_REGION.inc();
-                }
-                contains
-            })
-            .map(|mut s| ResolveResult::resolve(s.value_mut(), min_ts))
+            // Don't advance the checkpoint ts of removed region.
+            .map(|mut s| (s.meta.clone(), s.resolver.resolve(min_ts)))
             .collect()
     }
 

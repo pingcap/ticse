@@ -160,7 +160,7 @@ pub fn new_request_header(ctx: &Context) -> RaftRequestHeader {
     }
     header.set_sync_log(ctx.get_sync_log());
     header.set_replica_read(ctx.get_replica_read());
-    header.set_resource_group_name(ctx.get_resource_group_name().to_owned());
+    // header.set_resource_group_name(ctx.get_resource_group_name().to_owned());
     header
 }
 
@@ -453,7 +453,7 @@ where
         if txn_extra.one_pc {
             flags |= WriteBatchFlags::ONE_PC.bits();
         }
-        if txn_extra.allowed_in_flashback {
+        if txn_extra.for_flashback {
             flags |= WriteBatchFlags::FLASHBACK.bits();
         }
         header.set_flags(flags);

@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Debug, Formatter},
+    iter::Iterator,
     ops::Deref,
     sync::Arc,
 };
@@ -16,9 +17,10 @@ use crate::{
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
+        columnar::schema_file::SchemaFile,
         memtable::CfTable,
         sstable::{BlockCacheKey, L0Table, LocalFile, SsTable},
-        InnerKey,
+        InnerKey, TableExt, TxnFile,
     },
     *,
 };
@@ -30,6 +32,8 @@ pub struct ChangeSet {
     pub blob_tables: HashMap<u64, BlobTable>,
     /// Tables that are not loaded from DFS.
     pub unloaded_tables: HashMap<u64, FileMeta>,
+    pub lock_txn_files: Vec<TxnFile>,
+    pub schema_file: Option<SchemaFile>,
 }
 
 impl Deref for ChangeSet {
@@ -54,6 +58,8 @@ impl ChangeSet {
             ln_tables: HashMap::new(),
             blob_tables: HashMap::new(),
             unloaded_tables: HashMap::new(),
+            lock_txn_files: vec![],
+            schema_file: None,
         }
     }
 
@@ -61,29 +67,41 @@ impl ChangeSet {
         &mut self,
         id: u64,
         file: LocalFile,
-        level: u32,
+        meta: &FileMeta,
         cache: SegmentedCache<BlockCacheKey, Bytes>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        if is_blob_file(level) {
+        if meta.is_blob_file() {
             let blob_table = BlobTable::new(Arc::new(file))?;
             self.blob_tables.insert(id, blob_table);
-        } else if level == 0 {
+        } else if meta.get_level() == 0 {
             let l0_table = L0Table::new(Arc::new(file), Some(cache), false, encryption_key)?;
-            self.l0_tables.insert(id, l0_table);
+            self.l0_tables.insert(id, l0_table.unwrap());
         } else {
-            let ln_table = SsTable::new(Arc::new(file), Some(cache), level == 1, encryption_key)?;
+            let ln_table = SsTable::new(
+                Arc::new(file),
+                Some(cache),
+                meta.get_level() == 1,
+                encryption_key,
+            )?;
             self.ln_tables.insert(id, ln_table);
         }
         Ok(())
     }
 }
 
+// `not_all_tables_loaded` means that some tables in `snap` are not loaded to
+// `tables`. Should only happen in "ignore lock" or restoration (`for_restore`).
 pub(crate) fn create_snapshot_tables(
     snap: &kvenginepb::Snapshot,
     tables: &ChangeSet,
-    for_restore: bool,
-) -> (Vec<L0Table>, HashMap<u64, BlobTable>, [ShardCf; 3]) {
+    not_all_tables_loaded: bool,
+) -> (
+    Vec<L0Table>,
+    HashMap<u64, BlobTable>,
+    [ShardCf; 3],
+    Vec<TxnFile>,
+) {
     // Note: Some tables in `snap` will not exist in `tables` if it's not necessary
     // to load from DFS.
     // Should only happen in restoration.
@@ -95,7 +113,11 @@ pub(crate) fn create_snapshot_tables(
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
                 blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
             } else {
-                assert!(for_restore, "{:?}", blob_create);
+                assert!(
+                    not_all_tables_loaded,
+                    "blob_create: {:?}, tables: {:?}",
+                    blob_create, tables,
+                );
             }
         }
     };
@@ -104,7 +126,11 @@ pub(crate) fn create_snapshot_tables(
         if let Some(l0_tbl) = tables.l0_tables.get(&l0_create.id) {
             l0_tbls.push(l0_tbl.clone());
         } else {
-            assert!(for_restore, "{:?}", l0_create);
+            assert!(
+                not_all_tables_loaded,
+                "l0_create: {:?}, tables: {:?}",
+                l0_create, tables,
+            );
         }
     }
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -119,7 +145,11 @@ pub(crate) fn create_snapshot_tables(
             let scf = &mut scf_builders.as_mut_slice()[table_create.cf as usize];
             scf.add_table(tbl.clone(), table_create.level as usize);
         } else {
-            assert!(for_restore, "{:?}", table_create);
+            assert!(
+                not_all_tables_loaded,
+                "table_create: {:?}, tables: {:?}",
+                table_create, tables,
+            );
         }
     }
     let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
@@ -127,7 +157,7 @@ pub(crate) fn create_snapshot_tables(
         let scf = &mut scf_builders.as_mut_slice()[cf];
         scfs[cf] = scf.build();
     }
-    (l0_tbls, blob_tbl_map, scfs)
+    (l0_tbls, blob_tbl_map, scfs, tables.lock_txn_files.clone())
 }
 
 impl EngineCore {
@@ -161,8 +191,6 @@ impl EngineCore {
                 cs.sequence
             );
             return Ok(());
-        } else {
-            store_u64(&shard.meta_seq, cs.sequence);
         }
         if cs.has_flush() {
             self.apply_flush(&shard, &cs);
@@ -191,6 +219,8 @@ impl EngineCore {
             self.apply_ingest_files(&shard, &cs)?;
         } else if cs.has_restore_shard() {
             self.apply_restore_shard(&shard, &cs)?;
+        } else if cs.has_update_schema_meta() {
+            self.apply_update_schema_meta(&shard, &cs);
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 
@@ -199,6 +229,9 @@ impl EngineCore {
         // thread) at this point.
         if let Some(shard) = self.get_shard(cs.shard_id) {
             self.refresh_shard_states(&shard);
+            // Since shard maybe replaced, we update the meta_seq here to avoid the
+            // the case that the old shard's meta_sequence mismatch the old shard data.
+            store_u64(&shard.meta_seq, cs.sequence);
         }
 
         Ok(())
@@ -206,27 +239,35 @@ impl EngineCore {
 
     fn apply_flush(&self, shard: &Shard, cs: &ChangeSet) {
         let flush = cs.get_flush();
-        if flush.has_l0_create() {
-            let l0_id = flush.get_l0_create().get_id();
-            let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
-            let old_data = shard.get_data();
-            let mut new_mem_tbls = old_data.mem_tbls.clone();
+        let old_data = shard.get_data();
+        let mut new_mem_tbls = old_data.mem_tbls.clone();
+        if flush.has_l0_create() || !flush.get_l0_creates().is_empty() {
+            let mut l0s = vec![];
+            if flush.has_l0_create() {
+                let l0_id = flush.get_l0_create().get_id();
+                let l0_tbl = cs.l0_tables.get(&l0_id).unwrap().clone();
+                l0s.push(l0_tbl);
+            }
+            for l0_create in flush.get_l0_creates() {
+                let l0_tbl = cs.l0_tables.get(&l0_create.get_id()).unwrap().clone();
+                l0s.push(l0_tbl);
+            }
+            let l0_version = l0s.first().unwrap().version();
             let last = new_mem_tbls.pop().unwrap();
             let last_version = last.get_version();
-            if last_version != l0_tbl.version() {
+            if last_version != l0_version {
                 panic!(
                     "{} mem table last version {}, size {} not match L0 version {}, shard meta seq {}, flush seq {}",
                     shard.tag(),
                     last_version,
                     last.size(),
-                    l0_tbl.version(),
+                    l0_version,
                     shard.get_meta_sequence(),
                     cs.sequence,
                 );
             }
-
-            let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + 1);
-            new_l0_tbls.push(l0_tbl);
+            let mut new_l0_tbls = Vec::with_capacity(old_data.l0_tbls.len() + l0s.len());
+            new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
 
             let new_data = ShardData::new(
@@ -236,10 +277,39 @@ impl EngineCore {
                 old_data.blob_tbl_map.clone(),
                 old_data.cfs.clone(),
                 old_data.unloaded_tbls.clone(),
+                old_data.lock_txn_files.clone(),
+                old_data.limiter.clone(),
+                old_data.update_counter + 1,
+                old_data.schema_file.clone(),
             );
             shard.set_data(new_data);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
+        } else {
+            // If there is no L0Create, it means the mem-table is empty during flush.
+            // It's possible that the mem-table is not empty but doesn't have any data.
+            // So we need to use has_data_in_range to check.
+            let last = new_mem_tbls.last().unwrap();
+            if new_mem_tbls.len() > 1
+                && !last.has_data_in_range(shard.inner_start(), shard.inner_end())
+            {
+                let last = new_mem_tbls.pop().unwrap();
+                let new_data = ShardData::new(
+                    old_data.range.clone(),
+                    new_mem_tbls,
+                    old_data.l0_tbls.clone(),
+                    old_data.blob_tbl_map.clone(),
+                    old_data.cfs.clone(),
+                    old_data.unloaded_tbls.clone(),
+                    old_data.lock_txn_files.clone(),
+                    old_data.limiter.clone(),
+                    old_data.update_counter + 1,
+                    old_data.schema_file.clone(),
+                );
+                shard.set_data(new_data);
+                self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
+            }
         }
+        shard.clear_finished_txn_file_refs(flush.version);
     }
 
     fn apply_initial_flush(&self, shard: &Shard, cs: &ChangeSet) {
@@ -247,13 +317,19 @@ impl EngineCore {
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
 
-        let (l0s, blob_tbl_map, scfs) =
+        // `lock_txn_files` is ignored because it does not depend on initial flush to
+        // keep consistency between peers, as only target region has txn file locks.
+        let (l0s, blob_tbl_map, scfs, _lock_txn_files) =
             create_snapshot_tables(initial_flush, cs, self.opts.for_restore);
+        let mut max_flushed_mem_tbl_version = 0;
         mem_tbls.retain(|x| {
             let version = x.get_version();
             let flushed =
                 version > 0 && version <= initial_flush.base_version + initial_flush.data_sequence;
             if flushed {
+                if max_flushed_mem_tbl_version < version {
+                    max_flushed_mem_tbl_version = version;
+                }
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(x.clone()));
             }
             !flushed
@@ -265,12 +341,23 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             scfs,
             data.unloaded_tbls.clone(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
+            data.update_counter + 1,
+            data.schema_file.clone(),
         );
+        info!("{} apply_initial_flush", shard.tag();
+            "seq" => cs.sequence,
+            "lock_txn_files" => ?new_data.lock_txn_files);
         shard.set_data(new_data);
+        shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
+
         store_bool(&shard.initial_flushed, true);
         // Switched memtables can't be flushed until initial flush finished, so we
         // trigger it actively.
-        self.trigger_flush(shard);
+        if let Err(err) = self.trigger_flush(shard) {
+            warn!("{} trigger_flush error: {:?}", shard.tag(), err);
+        }
     }
 
     fn apply_compaction(&self, shard: &Shard, cs: &ChangeSet) {
@@ -296,9 +383,10 @@ impl EngineCore {
         let mut new_blob_tbl_map = data.blob_tbl_map.as_ref().clone();
         assert!(!is_blob_file(comp.level));
         if comp.level == 0 {
+            let is_move_down = is_move_down(comp);
             new_l0s.retain(|x| {
                 let is_deleted = comp.get_top_deletes().contains(&x.id());
-                if is_deleted {
+                if is_deleted && !is_move_down {
                     del_files.insert(x.id(), shard.cover_full_table(x.smallest(), x.biggest()));
                 }
                 !is_deleted
@@ -327,6 +415,10 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
+            data.update_counter + 1,
+            data.schema_file.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_files);
@@ -425,11 +517,13 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
+            data.update_counter + 1,
+            data.schema_file.clone(),
         );
         shard.set_data(new_data);
         self.remove_dfs_files(shard, del_file_is_subrange);
-        let mut lock = shard.pending_ops.write().unwrap();
-        lock.manual_major_compaction = false;
         shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
     }
 
@@ -514,14 +608,17 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
+            data.update_counter + 1,
+            data.schema_file.clone(),
         );
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.inner_key_off);
-        let mut lock = shard.pending_ops.write().unwrap();
-        lock.del_prefixes = Arc::new(lock.del_prefixes.split(&done));
-        let new_del_prefixes = lock.del_prefixes.marshal();
         shard.set_data(new_data);
-        shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+        let del_prefixes = shard.get_del_prefixes();
+        let new_del_prefixes = del_prefixes.split(&done);
+        shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -540,13 +637,16 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
+            data.update_counter + 1,
+            data.schema_file.clone(),
         );
         shard.set_data(new_data);
         let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
         // if applied truncate_ts is smaller than truncate ts in shard, remove it.
-        let mut lock = shard.pending_ops.write().unwrap();
-        if need_update_truncate_ts(lock.truncate_ts, truncated_ts) {
-            lock.truncate_ts = None;
+        let old_truncated_ts = shard.get_truncate_ts();
+        if need_update_truncate_ts(old_truncated_ts, truncated_ts) {
             shard.set_property(TRUNCATE_TS_KEY, b"");
         }
         self.remove_dfs_files(shard, del_files);
@@ -566,10 +666,12 @@ impl EngineCore {
             data.blob_tbl_map.clone(),
             new_cfs,
             data.unloaded_tbls.clone(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
+            data.update_counter + 1,
+            data.schema_file.clone(),
         );
         shard.set_data(new_data);
-        let mut lock = shard.pending_ops.write().unwrap();
-        lock.trim_over_bound = false;
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
         self.remove_dfs_files(shard, del_files);
     }
@@ -607,8 +709,17 @@ impl EngineCore {
             for new_tbl_create in comp.get_table_creates() {
                 if new_tbl_create.cf as usize == cf {
                     let new_tbl = if is_move_down(comp) {
-                        let old_top_level = old_scf.get_level(level - 1);
-                        old_top_level.get_table_by_id(new_tbl_create.id).unwrap()
+                        if comp.level == 0 {
+                            let old_l0 = data
+                                .l0_tbls
+                                .iter()
+                                .find(|l0| l0.id() == new_tbl_create.id)
+                                .unwrap();
+                            old_l0.get_cf(WRITE_CF).clone().unwrap()
+                        } else {
+                            let old_top_level = old_scf.get_level(level - 1);
+                            old_top_level.get_table_by_id(new_tbl_create.id).unwrap()
+                        }
                     } else {
                         cs.ln_tables.get(&new_tbl_create.get_id()).unwrap().clone()
                     };
@@ -626,16 +737,8 @@ impl EngineCore {
         if !shard.is_active() {
             return;
         }
-        let fs = self.fs.clone();
-        let opts = dfs::Options::new(shard.id, shard.ver);
-        let runtime = fs.get_runtime();
-        for (id, cover) in del_files {
+        for (id, _cover) in del_files {
             self.set_local_file_mtime(id);
-            if cover {
-                let file_len = self.local_file_len(id);
-                let fs_n = fs.clone();
-                runtime.spawn(async move { fs_n.remove(id, file_len, opts).await });
-            }
         }
     }
 
@@ -649,7 +752,7 @@ impl EngineCore {
         }
     }
 
-    fn local_file_len(&self, file_id: u64) -> Option<u64> {
+    fn _local_file_len(&self, file_id: u64) -> Option<u64> {
         let local_file_path = self.local_sst_file_path(file_id);
         match std::fs::metadata(local_file_path) {
             Ok(metadata) => Some(metadata.len()),
@@ -703,6 +806,10 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             new_cfs,
             old_data.unloaded_tbls.clone(),
+            old_data.lock_txn_files.clone(),
+            old_data.limiter.clone(),
+            old_data.update_counter + 1,
+            old_data.schema_file.clone(),
         );
         shard.set_data(new_data);
         Ok(())
@@ -732,7 +839,7 @@ impl EngineCore {
         );
         let snap_data = new_shard.get_data();
         let old_data = old_shard.get_data();
-        let (l0_tbls, blob_tbl_map, cfs) =
+        let (l0_tbls, blob_tbl_map, cfs, _) =
             create_snapshot_tables(cs.get_restore_shard(), cs, self.opts.for_restore);
         let new_data = ShardData::new(
             snap_data.range.clone(),
@@ -741,6 +848,10 @@ impl EngineCore {
             Arc::new(blob_tbl_map),
             cfs,
             snap_data.unloaded_tbls.clone(),
+            vec![],
+            old_data.limiter.clone(),
+            NEW_DATA_UPDATE_COUNTER,
+            old_data.schema_file.clone(),
         );
         new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());
@@ -766,5 +877,22 @@ impl EngineCore {
         self.shards.insert(new_shard.id, Arc::new(new_shard));
 
         Ok(())
+    }
+
+    fn apply_update_schema_meta(&self, shard: &Shard, cs: &ChangeSet) {
+        let old_data = shard.get_data();
+        let new_data = ShardData::new(
+            old_data.range.clone(),
+            old_data.mem_tbls.clone(),
+            old_data.l0_tbls.clone(),
+            old_data.blob_tbl_map.clone(),
+            old_data.cfs.clone(),
+            old_data.unloaded_tbls.clone(),
+            old_data.lock_txn_files.clone(),
+            old_data.limiter.clone(),
+            old_data.update_counter + 1,
+            cs.schema_file.clone(),
+        );
+        shard.set_data(new_data);
     }
 }

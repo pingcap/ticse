@@ -8,17 +8,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
-use kvenginepb::IngestFiles;
+use moka::sync::SegmentedCache;
 use protobuf::Message;
+use txn_types::Lock;
 
 use crate::{
+    limiter::RegionLimiter,
     table::{
         blobtable::blobtable::BlobPrefetcher,
         memtable::{Hint, WriteBatch},
-        table, InnerKey,
+        sstable::BlockCacheKey,
+        table, InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
     },
     *,
 };
@@ -58,6 +61,12 @@ impl Item<'_> {
     }
 }
 
+impl Default for Item<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct AccessPath {
     pub mem_table: u8,
@@ -81,22 +90,34 @@ impl SnapAccess {
         change_set: pb::ChangeSet,
         ignore_lock: bool,
         master_key: &MasterKey,
+        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Self {
         let core = Arc::new(
-            SnapAccessCore::from_change_set(dfs, change_set, None, ignore_lock, master_key).await,
+            SnapAccessCore::from_change_set(
+                dfs,
+                change_set,
+                None,
+                ignore_lock,
+                master_key,
+                block_cache,
+            )
+            .await,
         );
         Self { core }
     }
 
-    pub async fn from_change_set_and_memtable_data(
+    async fn from_change_set_and_memtable_data(
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
         wb: &mut WriteBatch,
         master_key: &MasterKey,
+        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Self {
         let wb = if wb.is_empty() { None } else { Some(wb) };
-        let core =
-            Arc::new(SnapAccessCore::from_change_set(dfs, change_set, wb, true, master_key).await);
+        let core = Arc::new(
+            SnapAccessCore::from_change_set(dfs, change_set, wb, true, master_key, block_cache)
+                .await,
+        );
         Self { core }
     }
 
@@ -105,13 +126,14 @@ impl SnapAccess {
         mut mem_table_data: &[u8],
         snapshot: &[u8],
         master_key: &MasterKey,
+        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Result<Self> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
         let inner_key_off = change_set.get_snapshot().get_inner_key_off() as usize;
         let mut wb = crate::table::memtable::WriteBatch::new();
         if !mem_table_data.is_empty() {
-            let format_version = mem_table_data.get_u32();
+            let format_version = mem_table_data.get_u32_le();
             if format_version != MEM_DATA_FORMAT_V1 {
                 return Err(Error::RemoteRead(format!(
                     "unsupported mem data format {}",
@@ -126,7 +148,14 @@ impl SnapAccess {
                 wb.put(key, 0, &row.user_meta.to_array(), 0, &row.value);
             }
         }
-        Ok(Self::from_change_set_and_memtable_data(dfs, change_set, &mut wb, master_key).await)
+        Ok(Self::from_change_set_and_memtable_data(
+            dfs,
+            change_set,
+            &mut wb,
+            master_key,
+            block_cache,
+        )
+        .await)
     }
 }
 
@@ -183,8 +212,10 @@ impl SnapAccessCore {
         wb: Option<&mut WriteBatch>,
         ignore_lock: bool,
         master_key: &MasterKey,
+        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
     ) -> Self {
-        let shard = Shard::from_change_set(dfs, change_set, wb, ignore_lock, master_key).await;
+        let shard =
+            Shard::from_change_set(dfs, change_set, wb, ignore_lock, master_key, block_cache).await;
         Self::new(&shard)
     }
 
@@ -212,7 +243,7 @@ impl SnapAccessCore {
             read_ts,
             key,
             val: table::Value::new(),
-            inner: self.new_table_iterator(cf, reversed, fill_cache),
+            inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             blob_prefetcher: None,
             data,
             range: None,
@@ -240,7 +271,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
-            inner: self.new_table_iterator(cf, reversed, fill_cache),
+            inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             blob_prefetcher,
             data,
             range: None,
@@ -317,11 +348,27 @@ impl SnapAccessCore {
             version,
             &mut item.path,
             item.owned_val.as_mut().unwrap(),
+            false,
         );
         if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
+        item
+    }
+
+    pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
+        let inner_key = InnerKey::from_outer_key(key, self.data.inner_key_off);
+        let mut item = Item::new();
+        item.owned_val = Some(vec![]);
+        item.val = self.get_value(
+            LOCK_CF,
+            inner_key,
+            u64::MAX,
+            &mut item.path,
+            item.owned_val.as_mut().unwrap(),
+            true,
+        );
         item
     }
 
@@ -332,26 +379,36 @@ impl SnapAccessCore {
         version: u64,
         path: &mut AccessPath,
         out_val_owner: &mut Vec<u8>,
+        ignore_txn_file: bool,
     ) -> table::Value {
+        if cf == LOCK_CF && !ignore_txn_file {
+            for txn_file in &self.data.lock_txn_files {
+                let (_, val) = txn_file.get_value(inner_key, out_val_owner);
+                if val.is_valid() {
+                    return val;
+                }
+            }
+        }
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
             let v = if i == 0 && cf == 0 {
                 // only use hint for the first mem-table and cf 0.
                 let mut hint = self.get_hint.lock().unwrap();
-                tbl.get_with_hint(inner_key.deref(), version, &mut hint)
+                tbl.get_with_hint(inner_key, version, &mut hint, out_val_owner)
             } else {
-                tbl.get(inner_key.deref(), version)
+                tbl.get(inner_key, version, out_val_owner)
             };
-            path.mem_table += 1;
+            path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
-                out_val_owner.resize(v.encoded_size(), 0);
-                v.encode(out_val_owner.as_mut_slice());
-                return table::Value::decode(out_val_owner.as_slice());
+                return v;
             }
         }
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
+                if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
+                    continue;
+                }
                 let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
@@ -388,10 +445,23 @@ impl SnapAccessCore {
         cf: usize,
         reversed: bool,
         fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
     ) -> Box<dyn table::Iterator> {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
+            for txn_file in &self.data.lock_txn_files {
+                if skip_txn_file_with_start_ts
+                    .map_or(false, |start_ts| txn_file.start_ts() == start_ts)
+                {
+                    continue;
+                }
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);
+                let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+                iters.push(Box::new(skip_op_iter))
+            }
+        }
         for mem_tbl in &self.data.mem_tbls {
-            iters.push(Box::new(mem_tbl.get_cf(cf).new_iterator(reversed)));
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
@@ -419,9 +489,37 @@ impl SnapAccessCore {
     pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
-            iters.push(Box::new(mem_tbl.get_cf(cf).new_iterator(reversed)));
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
         }
         table::new_merge_iterator(iters, reversed)
+    }
+
+    pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+        for mem_tbl in &self.data.mem_tbls {
+            if mem_tbl.data_max_ts() > since_ts {
+                iters.push(mem_tbl.get_cf(WRITE_CF).new_iterator(false));
+            }
+        }
+        for l0 in &self.data.l0_tbls {
+            if let Some(tbl) = &l0.get_cf(WRITE_CF) {
+                if tbl.max_ts > since_ts {
+                    iters.push(tbl.new_iterator(false, true));
+                }
+            }
+        }
+        let scf = self.data.get_cf(WRITE_CF);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.len() == 0 || lh.max_ts < since_ts {
+                continue;
+            }
+            if lh.tables.len() == 1 {
+                iters.push(lh.tables[0].new_iterator(false, true));
+                continue;
+            }
+            iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
+        }
+        table::new_merge_iterator(iters, false)
     }
 
     pub fn get_write_sequence(&self) -> u64 {
@@ -436,8 +534,20 @@ impl SnapAccessCore {
         self.data.outer_end.chunk()
     }
 
+    pub fn get_inner_start(&self) -> InnerKey<'_> {
+        self.data.inner_start()
+    }
+
+    pub fn get_inner_end(&self) -> InnerKey<'_> {
+        self.data.inner_end()
+    }
+
     pub fn clone_end_key(&self) -> Bytes {
         self.data.outer_end.clone()
+    }
+
+    pub fn get_inner_key_offset(&self) -> usize {
+        self.data.range.inner_key_off
     }
 
     pub fn get_tag(&self) -> ShardTag {
@@ -458,8 +568,9 @@ impl SnapAccessCore {
 
     pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
         let key_hash = farmhash::fingerprint64(key.deref());
+        let mut outer_val_owner = vec![];
         for tbl in &self.data.mem_tbls[1..] {
-            let val = tbl.get_cf(cf).get(key.deref(), u64::MAX);
+            let val = tbl.get_cf(cf).get(key, u64::MAX, &mut outer_val_owner);
             if val.is_valid() {
                 return !val.is_deleted();
             }
@@ -617,6 +728,33 @@ impl SnapAccessCore {
         (key, cs.write_to_bytes().unwrap())
     }
 
+    pub fn build_mem_data(&self, ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+        let mut mem_iterator = self.new_memtable_iterator(0, false, false, Some(start_ts));
+        let mut rows = vec![];
+        for (range_start, range_end) in ranges {
+            mem_iterator.seek(range_start.chunk());
+            while mem_iterator.valid() {
+                let key = mem_iterator.key();
+                if key >= range_end.chunk() {
+                    break;
+                }
+                rows.push(table::Row {
+                    key: key.to_vec(),
+                    user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
+                    value: mem_iterator.val().to_vec(),
+                });
+                mem_iterator.next();
+            }
+        }
+        let mem_size = bincode::serialized_size(&rows)
+            .map_err(|e| Error::Other(e))
+            .unwrap();
+        let mut mem_data = Vec::with_capacity(mem_size as usize + 4);
+        mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
+        bincode::serialize_into(&mut mem_data, &rows).unwrap();
+        mem_data
+    }
+
     pub fn get_all_files(&self) -> Vec<u64> {
         self.data.get_all_files()
     }
@@ -643,11 +781,9 @@ impl SnapAccessCore {
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = tbl.get_newer(inner_key.deref(), version);
+            let v = tbl.get_newer(inner_key, version, out_val_owner);
             if v.is_valid() {
-                out_val_owner.resize(v.encoded_size(), 0);
-                v.encode(out_val_owner.as_mut_slice());
-                return table::Value::decode(out_val_owner.as_slice());
+                return v;
             }
         }
         for l0 in &self.data.l0_tbls {
@@ -699,27 +835,128 @@ impl SnapAccessCore {
         !self.data.unloaded_tbls.is_empty()
     }
 
-    // check if the ingest files overlaps with the existing data in the shard.
-    pub fn overlap_ingest_files(&self, ingest_files: &IngestFiles) -> bool {
-        let table_creates = ingest_files.get_table_creates();
-        let cf = self.data.get_cf(WRITE_CF); // Ingest to WRITE_CF only.
-        for table_create in table_creates {
-            let inner_smallest = InnerKey::from_inner_buf(table_create.get_smallest());
-            let inner_biggest = InnerKey::from_inner_buf(table_create.get_biggest());
-            let lvl = cf.get_level(table_create.level as usize);
-            if let Some(old_tbl) = lvl.get_table(inner_smallest) {
-                // Ingest file with same file id is allowed for frontend retry. And will be
-                // de-duplicated in `ShardMeta::preprocess_change_set`.
-                if old_tbl.id() != table_create.id && old_tbl.smallest() <= inner_biggest {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
         self.encryption_key.clone()
+    }
+
+    pub fn estimated_range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
+        // ignore L0 tables, only estimate L1+ for simplicity and performance.
+        let inner_key_off = self.data.inner_key_off;
+        let mut blocks_size = 0;
+        let write_cf = &self.data.cfs[0];
+        for lvl in &write_cf.levels {
+            blocks_size += lvl.range_blocks_size(ranges, inner_key_off);
+        }
+        blocks_size
+    }
+
+    pub fn get_keyspace_id(&self) -> u32 {
+        self.data.keyspace_id
+    }
+
+    fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
+        if txn_file.smallest() < self.data.inner_start() {
+            iter.seek(self.data.inner_start());
+        } else {
+            iter.seek(txn_file.smallest());
+        }
+    }
+
+    fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'_> {
+        if txn_file.biggest() < self.data.inner_end() {
+            buf.extend_from_slice(txn_file.biggest().deref());
+            buf.push(0);
+            InnerKey::from_inner_buf(buf)
+        } else {
+            self.data.inner_end()
+        }
+    }
+
+    pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
+        if txn_file.is_empty() {
+            return None;
+        }
+        let mut lock_iter =
+            self.new_table_iterator(LOCK_CF, false, true, Some(txn_file.start_ts()));
+        self.seek_txn_file(&mut lock_iter, txn_file);
+        let mut upper_bound_buf = vec![];
+        let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
+        let mut outer_val_buf = vec![];
+        while lock_iter.valid() {
+            if lock_iter.key() >= upper_bound {
+                return None;
+            }
+            let lock_iter_val = lock_iter.value();
+            if !lock_iter_val.is_deleted()
+                && txn_file
+                    .get_value(lock_iter.key(), &mut outer_val_buf)
+                    .1
+                    .is_valid()
+            {
+                let conflict_lock = Lock::parse(lock_iter_val.get_value()).unwrap();
+                // Return outer key.
+                let mut key = self.data.prefix().to_vec();
+                key.extend_from_slice(lock_iter.key().as_ref());
+                return Some((key, conflict_lock));
+            }
+            lock_iter.next();
+        }
+        None
+    }
+
+    pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
+        if txn_file.is_empty() {
+            return None;
+        }
+        let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
+        self.seek_txn_file(&mut write_iter, txn_file);
+        let mut upper_bound_buf = vec![];
+        let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
+        let mut outer_val_buf = vec![];
+        while write_iter.valid() {
+            if write_iter.key() >= upper_bound {
+                return None;
+            }
+            let write_iter_val = write_iter.value();
+            if !write_iter_val.is_deleted()
+                && txn_file
+                    .get_value(write_iter.key(), &mut outer_val_buf)
+                    .1
+                    .is_valid()
+            {
+                debug_assert!(
+                    !write_iter_val.user_meta().is_empty(),
+                    "write_iter_val: {:?}",
+                    write_iter_val,
+                );
+                let um = UserMeta::from_slice(write_iter_val.user_meta());
+                if um.commit_ts > txn_file.start_ts() {
+                    // Return outer key.
+                    let mut key = self.data.prefix().to_vec();
+                    key.extend_from_slice(write_iter.key().as_ref());
+                    return Some((key, um));
+                }
+            }
+            write_iter.next();
+        }
+        None
+    }
+
+    pub fn get_lock_txn_file(&self, start_ts: u64) -> Option<TxnFile> {
+        for txn_file in &self.data.lock_txn_files {
+            if txn_file.start_ts() == start_ts {
+                return Some(txn_file.clone());
+            }
+        }
+        None
+    }
+
+    pub fn get_lock_txn_files(&self) -> &[TxnFile] {
+        &self.data.lock_txn_files
+    }
+
+    pub fn get_limiter(&self) -> &RegionLimiter {
+        &self.data.limiter
     }
 }
 
@@ -891,7 +1128,7 @@ impl Iterator {
             // always seek if not reset monotonic range.
             if self.reversed {
                 self.inner.seek(inner_upper_bound);
-                if self.inner.key() == inner_upper_bound {
+                if self.inner.valid() && self.inner.key() == inner_upper_bound {
                     self.inner.next();
                 }
             } else {
@@ -940,5 +1177,120 @@ impl Iterator {
         } else {
             self.inner.key() >= self.data.inner_end()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, iter::Iterator};
+
+    use kvenginepb::TableCreate;
+
+    use super::*;
+    use crate::table::{memtable::CfTable, sstable::build_test_table_with_kvs};
+
+    #[test]
+    fn test_estimated_range_blocks_size() {
+        let mut cs_pb = kvenginepb::ChangeSet::default();
+        let mut cs = ChangeSet::new(cs_pb.clone());
+        let snap = cs_pb.mut_snapshot();
+        let mut build_table_fn =
+            |start: i32, end: i32, level: u32, tbl_entries: usize, step: usize| {
+                let mut kvs = vec![];
+                for i in (start..end).step_by(step) {
+                    let key = format!("key{:05x}", i);
+                    let val = key.repeat(10);
+                    kvs.push((key, val));
+                    if kvs.len() == tbl_entries {
+                        let tbl = build_test_table_with_kvs(&kvs, false);
+                        let mut tbl_create = TableCreate::default();
+                        tbl_create.id = tbl.id();
+                        tbl_create.level = level;
+                        tbl_create.smallest = tbl.smallest().to_vec();
+                        tbl_create.biggest = tbl.biggest().to_vec();
+                        kvs.truncate(0);
+                        cs.ln_tables.insert(tbl.id(), tbl.clone());
+                        snap.mut_table_creates().push(tbl_create);
+                    }
+                }
+            };
+        build_table_fn(0, 10000, 3, 1000, 1);
+        build_table_fn(0, 10000, 2, 500, 5);
+        build_table_fn(0, 10000, 1, 200, 20);
+        cs.change_set = cs_pb;
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY, 0);
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            range,
+            opt,
+            &master_key,
+        );
+
+        let (l0s, blob_tbls, scfs, lock_txn_files) =
+            create_snapshot_tables(cs.get_snapshot(), &cs, false);
+        let data = ShardData::new(
+            shard.range.clone(),
+            vec![CfTable::new()],
+            l0s,
+            Arc::new(blob_tbls),
+            scfs,
+            HashMap::new(),
+            lock_txn_files,
+            RegionLimiter::dummy(),
+            NEW_DATA_UPDATE_COUNTER,
+            cs.schema_file.clone(),
+        );
+        shard.set_data(data);
+        let snap = shard.new_snap_access();
+
+        let build_range_fn = |start: i32, end: i32| {
+            (
+                Bytes::from(format!("key{:05x}", start)),
+                Bytes::from(format!("key{:05x}", end)),
+            )
+        };
+        let total_blocks_size = snap.estimated_range_blocks_size(&[build_range_fn(0, 10000)]);
+        assert_eq!(total_blocks_size, 1103598);
+
+        // verify that many small ranges are properly deduplicated, num blocks never
+        // exceed total.
+        let mut many_small_ranges = vec![];
+        for i in (0..10000).step_by(10) {
+            let small_range = build_range_fn(i, i + 5);
+            many_small_ranges.push(small_range);
+        }
+        let many_small_ranges_blocks_size = snap.estimated_range_blocks_size(&many_small_ranges);
+        assert_eq!(many_small_ranges_blocks_size + 2, total_blocks_size);
+
+        let half_num_blocks = snap.estimated_range_blocks_size(&[build_range_fn(5000, 10000)]);
+        assert_eq!(half_num_blocks, 548238);
+
+        for i in (100..10000).step_by(100) {
+            let blocks_size = snap.estimated_range_blocks_size(&[build_range_fn(i, i + 1)]);
+            // some range on level 1 doesn't overlap any table, so blocks_size may vary.
+            assert!(blocks_size == 10543 || blocks_size == 6983);
+        }
+
+        let blocks_size = snap.estimated_range_blocks_size(&[
+            build_range_fn(1, 2),
+            build_range_fn(2, 3),
+            build_range_fn(3, 4),
+            build_range_fn(4, 5),
+        ]);
+        // each level only access one block.
+        assert_eq!(blocks_size, 10543);
+
+        let blocks_size = snap.estimated_range_blocks_size(&[
+            build_range_fn(1, 2),
+            build_range_fn(2000, 2001),
+            build_range_fn(3000, 3001),
+            build_range_fn(4000, 4001),
+        ]);
+        // each range on each level access one block.
+        assert_eq!(blocks_size, 42172);
     }
 }

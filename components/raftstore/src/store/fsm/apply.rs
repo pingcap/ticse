@@ -4920,15 +4920,10 @@ impl<EK: KvEngine> ApplyBatchSystem<EK> {
 
 pub fn create_apply_batch_system<EK: KvEngine>(
     cfg: &Config,
-    resource_ctl: Option<Arc<ResourceController>>,
 ) -> (ApplyRouter<EK>, ApplyBatchSystem<EK>) {
     let (control_tx, control_fsm) = ControlFsm::new();
-    let (router, system) = batch_system::create_system(
-        &cfg.apply_batch_system,
-        control_tx,
-        control_fsm,
-        resource_ctl,
-    );
+    let (router, system) =
+        batch_system::create_system(&cfg.apply_batch_system, control_tx, control_fsm);
     (ApplyRouter { router }, ApplyBatchSystem { system })
 }
 

@@ -11,53 +11,14 @@ use std::{
     time::Duration,
 };
 
-use collections::{HashMap, HashMapEntry};
+use collections::HashMap;
 use engine_rocks::FlowInfo;
-use engine_traits::{CfNamesExt, FlowControlFactorsExt, TabletRegistry};
+use engine_traits::{CfNamesExt, FlowControlFactorsExt, OpenOptions, TabletFactory};
 use rand::Rng;
 use tikv_util::{sys::thread::StdThreadBuildWrapper, time::Limiter};
 
-use super::singleton_flow_controller::{
-    FlowChecker, FlowControlFactorStore, Msg, RATIO_SCALE_FACTOR, TICK_DURATION,
-};
+use super::singleton_flow_controller::{FlowChecker, Msg, RATIO_SCALE_FACTOR, TICK_DURATION};
 use crate::storage::config::FlowControlConfig;
-
-pub struct TabletFlowFactorStore<EK> {
-    registry: TabletRegistry<EK>,
-}
-
-impl<EK: Clone> TabletFlowFactorStore<EK> {
-    pub fn new(registry: TabletRegistry<EK>) -> Self {
-        Self { registry }
-    }
-
-    fn query(&self, region_id: u64, f: impl Fn(&EK) -> engine_traits::Result<Option<u64>>) -> u64 {
-        self.registry
-            .get(region_id)
-            .and_then(|mut c| c.latest().and_then(|t| f(t).ok().flatten()))
-            .unwrap_or(0)
-    }
-}
-
-impl<EK: CfNamesExt + FlowControlFactorsExt + Clone> FlowControlFactorStore
-    for TabletFlowFactorStore<EK>
-{
-    fn cf_names(&self, _region_id: u64) -> Vec<String> {
-        engine_traits::DATA_CFS
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    }
-    fn num_files_at_level(&self, region_id: u64, cf: &str, level: usize) -> u64 {
-        self.query(region_id, |t| t.get_cf_num_files_at_level(cf, level))
-    }
-    fn num_immutable_mem_table(&self, region_id: u64, cf: &str) -> u64 {
-        self.query(region_id, |t| t.get_cf_num_immutable_mem_table(cf))
-    }
-    fn pending_compaction_bytes(&self, region_id: u64, cf: &str) -> u64 {
-        self.query(region_id, |t| t.get_cf_pending_compaction_bytes(cf))
-    }
-}
 
 type Limiters = Arc<RwLock<HashMap<u64, (Arc<Limiter>, Arc<AtomicU32>)>>>;
 pub struct TabletFlowController {
@@ -86,9 +47,9 @@ impl Drop for TabletFlowController {
 }
 
 impl TabletFlowController {
-    pub fn new<E: CfNamesExt + FlowControlFactorsExt + Clone + Send + Sync + 'static>(
+    pub fn new<E: CfNamesExt + FlowControlFactorsExt + Send + Sync + 'static>(
         config: &FlowControlConfig,
-        registry: TabletRegistry<E>,
+        tablet_factory: Arc<dyn TabletFactory<E> + Send + Sync>,
         flow_info_receiver: Receiver<FlowInfo>,
     ) -> Self {
         let (tx, rx) = mpsc::sync_channel(5);
@@ -98,7 +59,8 @@ impl TabletFlowController {
             Msg::Disable
         })
         .unwrap();
-        let flow_checkers = Arc::new(RwLock::new(HashMap::default()));
+        let flow_checkers: Arc<RwLock<HashMap<u64, FlowChecker<E>>>> =
+            Arc::new(RwLock::new(HashMap::default()));
         let limiters: Limiters = Arc::new(RwLock::new(HashMap::default()));
         Self {
             enabled: Arc::new(AtomicBool::new(config.enable)),
@@ -107,7 +69,7 @@ impl TabletFlowController {
             handle: Some(FlowInfoDispatcher::start(
                 rx,
                 flow_info_receiver,
-                registry,
+                tablet_factory,
                 flow_checkers,
                 limiters,
                 config.clone(),
@@ -124,11 +86,11 @@ impl TabletFlowController {
 struct FlowInfoDispatcher;
 
 impl FlowInfoDispatcher {
-    fn start<E: CfNamesExt + FlowControlFactorsExt + Clone + Send + Sync + 'static>(
+    fn start<E: CfNamesExt + FlowControlFactorsExt + Send + Sync + 'static>(
         rx: Receiver<Msg>,
         flow_info_receiver: Receiver<FlowInfo>,
-        registry: TabletRegistry<E>,
-        flow_checkers: Arc<RwLock<HashMap<u64, FlowChecker<TabletFlowFactorStore<E>>>>>,
+        tablet_factory: Arc<dyn TabletFactory<E> + Send + Sync>,
+        flow_checkers: Arc<RwLock<HashMap<u64, FlowChecker<E>>>>,
         limiters: Limiters,
         config: FlowControlConfig,
     ) -> JoinHandle<()> {
@@ -154,6 +116,32 @@ impl FlowInfoDispatcher {
                         Err(_) => {}
                     }
 
+                    let insert_limiter_and_checker = |region_id, suffix| -> FlowChecker<E> {
+                        let engine = tablet_factory
+                            .open_tablet(
+                                region_id,
+                                Some(suffix),
+                                OpenOptions::default().set_cache_only(true),
+                            )
+                            .unwrap();
+                        let mut v = limiters.as_ref().write().unwrap();
+                        let discard_ratio = Arc::new(AtomicU32::new(0));
+                        let limiter = v.entry(region_id).or_insert((
+                            Arc::new(
+                                <Limiter>::builder(f64::INFINITY)
+                                    .refill(Duration::from_millis(1))
+                                    .build(),
+                            ),
+                            discard_ratio,
+                        ));
+                        FlowChecker::new_with_tablet_suffix(
+                            &config,
+                            engine,
+                            limiter.1.clone(),
+                            limiter.0.clone(),
+                            suffix,
+                        )
+                    };
                     let msg = flow_info_receiver.recv_deadline(deadline);
                     match msg.clone() {
                         Ok(FlowInfo::L0(_cf, _, region_id, suffix))
@@ -177,30 +165,23 @@ impl FlowInfoDispatcher {
                         }
                         Ok(FlowInfo::Created(region_id, suffix)) => {
                             let mut checkers = flow_checkers.as_ref().write().unwrap();
-                            match checkers.entry(region_id) {
-                                HashMapEntry::Occupied(e) => e.into_mut(),
-                                HashMapEntry::Vacant(e) => {
-                                    let engine = TabletFlowFactorStore::new(registry.clone());
-                                    let mut v = limiters.as_ref().write().unwrap();
-                                    let discard_ratio = Arc::new(AtomicU32::new(0));
-                                    let limiter = v.entry(region_id).or_insert((
-                                        Arc::new(
-                                            <Limiter>::builder(f64::INFINITY)
-                                                .refill(Duration::from_millis(1))
-                                                .build(),
-                                        ),
-                                        discard_ratio,
-                                    ));
-                                    e.insert(FlowChecker::new_with_region_id(
+                            let checker = checkers
+                                .entry(region_id)
+                                .or_insert_with(|| insert_limiter_and_checker(region_id, suffix));
+                            // check if the checker's engine is exactly (region_id, suffix)
+                            // if checker.suffix < suffix, it means its tablet is old and needs the
+                            // refresh
+                            if checker.tablet_suffix() < suffix {
+                                let engine = tablet_factory
+                                    .open_tablet(
                                         region_id,
-                                        suffix,
-                                        &config,
-                                        engine,
-                                        limiter.1.clone(),
-                                        limiter.0.clone(),
-                                    ))
-                                }
-                            };
+                                        Some(suffix),
+                                        OpenOptions::default().set_cache_only(true),
+                                    )
+                                    .unwrap();
+                                checker.set_engine(engine);
+                                checker.set_tablet_suffix(suffix);
+                            }
                         }
                         Ok(FlowInfo::Destroyed(region_id, suffix)) => {
                             let mut remove_limiter = false;
@@ -315,44 +296,35 @@ impl TabletFlowController {
 #[cfg(test)]
 mod tests {
     use engine_rocks::FlowInfo;
-    use engine_traits::{SingletonFactory, TabletContext};
-    use tempfile::TempDir;
+    use engine_traits::DummyFactory;
 
     use super::{
         super::{singleton_flow_controller::tests::*, FlowController},
         *,
     };
 
-    fn create_tablet_flow_controller() -> (
-        TempDir,
-        FlowController,
-        mpsc::SyncSender<FlowInfo>,
-        TabletRegistry<EngineStub>,
-    ) {
+    fn create_tablet_flow_controller() -> (FlowController, mpsc::SyncSender<FlowInfo>, EngineStub) {
         let (tx, rx) = mpsc::sync_channel(0);
-        let temp_dir = tempfile::tempdir().unwrap();
+        let root_path = "/tmp";
         let stub = EngineStub::new();
-        let factory = Box::new(SingletonFactory::new(stub));
-        let registry = TabletRegistry::new(factory, temp_dir.path()).unwrap();
+        let factory = DummyFactory::<EngineStub>::new(Some(stub.clone()), root_path.to_string());
+        let tablet_factory = Arc::new(factory);
         (
-            temp_dir,
             FlowController::Tablet(TabletFlowController::new(
                 &FlowControlConfig::default(),
-                registry.clone(),
+                tablet_factory,
                 rx,
             )),
             tx,
-            registry,
+            stub,
         )
     }
 
     #[test]
     fn test_tablet_flow_controller_basic() {
-        let (_dir, flow_controller, tx, reg) = create_tablet_flow_controller();
+        let (flow_controller, tx, _) = create_tablet_flow_controller();
         let region_id = 5_u64;
         let tablet_suffix = 5_u64;
-        let tablet_context = TabletContext::with_infinite_region(region_id, Some(tablet_suffix));
-        reg.load(tablet_context, false).unwrap();
         tx.send(FlowInfo::Created(region_id, tablet_suffix))
             .unwrap();
         tx.send(FlowInfo::L0Intra(
@@ -376,12 +348,9 @@ mod tests {
 
     #[test]
     fn test_tablet_flow_controller_memtable() {
-        let (_dir, flow_controller, tx, reg) = create_tablet_flow_controller();
+        let (flow_controller, tx, stub) = create_tablet_flow_controller();
         let region_id = 5_u64;
         let tablet_suffix = 5_u64;
-        let tablet_context = TabletContext::with_infinite_region(region_id, Some(tablet_suffix));
-        let mut cached = reg.load(tablet_context, false).unwrap();
-        let stub = cached.latest().unwrap().clone();
         tx.send(FlowInfo::Created(region_id, tablet_suffix))
             .unwrap();
         tx.send(FlowInfo::L0Intra(
@@ -396,12 +365,9 @@ mod tests {
 
     #[test]
     fn test_tablet_flow_controller_l0() {
-        let (_dir, flow_controller, tx, reg) = create_tablet_flow_controller();
+        let (flow_controller, tx, stub) = create_tablet_flow_controller();
         let region_id = 5_u64;
         let tablet_suffix = 5_u64;
-        let tablet_context = TabletContext::with_infinite_region(region_id, Some(tablet_suffix));
-        let mut cached = reg.load(tablet_context, false).unwrap();
-        let stub = cached.latest().unwrap().clone();
         tx.send(FlowInfo::Created(region_id, tablet_suffix))
             .unwrap();
         tx.send(FlowInfo::L0Intra(
@@ -416,12 +382,9 @@ mod tests {
 
     #[test]
     fn test_tablet_flow_controller_pending_compaction_bytes() {
-        let (_dir, flow_controller, tx, reg) = create_tablet_flow_controller();
+        let (flow_controller, tx, stub) = create_tablet_flow_controller();
         let region_id = 5_u64;
         let tablet_suffix = 5_u64;
-        let tablet_context = TabletContext::with_infinite_region(region_id, Some(tablet_suffix));
-        let mut cached = reg.load(tablet_context, false).unwrap();
-        let stub = cached.latest().unwrap().clone();
         tx.send(FlowInfo::Created(region_id, tablet_suffix))
             .unwrap();
         tx.send(FlowInfo::L0Intra(

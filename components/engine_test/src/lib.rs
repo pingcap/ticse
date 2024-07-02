@@ -88,7 +88,7 @@ pub mod kv {
         RocksEngine as KvTestEngine, RocksEngineIterator as KvTestEngineIterator,
         RocksSnapshot as KvTestSnapshot, RocksWriteBatchVec as KvTestWriteBatch,
     };
-    use engine_traits::{MiscExt, Result, TabletContext, TabletFactory};
+    use engine_traits::{MiscExt, OpenOptions, Result, TabletContext, TabletFactory};
 
     use crate::ctor::{CfOptions as KvTestCfOptions, DbOptions, KvEngineConstructorExt};
 
@@ -118,7 +118,7 @@ pub mod kv {
         }
     }
 
-    impl TabletFactory<KvTestEngine> for TestTabletFactory {
+    impl TestTabletFactory {
         fn open_tablet(&self, ctx: TabletContext, path: &Path) -> Result<KvTestEngine> {
             KvTestEngine::new_tablet(
                 path.to_str().unwrap(),
@@ -134,10 +134,6 @@ pub mod kv {
             std::fs::rename(path, &tombstone_path)?;
             std::fs::remove_dir_all(tombstone_path)?;
             Ok(())
-        }
-
-        fn exists(&self, path: &Path) -> bool {
-            KvTestEngine::exists(path.to_str().unwrap_or_default())
         }
     }
 }

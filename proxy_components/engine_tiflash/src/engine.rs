@@ -13,7 +13,7 @@ use cloud_encryption::MasterKey;
 pub(crate) use details::RocksEngine;
 pub use details::RocksEngine as MixedModeEngine;
 use engine_rocks::RocksSnapshot;
-use engine_traits::{Checkpointable, Checkpointer, Error, KvEngine, Result};
+use engine_traits::{Checkpointable, Checkpointer, Error, KvEngine, ReadOptions, Result};
 use rocksdb::DB;
 
 use crate::{
@@ -130,6 +130,10 @@ impl RocksEngine {
 
     pub fn set_master_key(&mut self, key: MasterKey) {
         self.master_key = Some(key);
+    }
+
+    pub fn get_master_key(&self) -> Option<MasterKey> {
+        self.master_key.clone()
     }
 }
 

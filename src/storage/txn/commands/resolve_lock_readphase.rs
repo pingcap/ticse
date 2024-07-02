@@ -5,13 +5,13 @@ use collections::HashMap;
 use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
-    mvcc::MvccReader,
+    mvcc::SnapshotReader,
     txn::{
         commands::{Command, CommandExt, ReadCommand, ResolveLock, TypedCommand},
         sched_pool::tls_collect_keyread_histogram_vec,
         ProcessResult, Result, RESOLVE_LOCK_BATCH_SIZE,
     },
-    ScanMode, Snapshot, Statistics,
+    Snapshot, Statistics,
 };
 
 command! {
@@ -47,14 +47,14 @@ impl<S: Snapshot> ReadCommand<S> for ResolveLockReadPhase {
     fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
         let tag = self.tag();
         let (ctx, txn_status) = (self.ctx, self.txn_status);
-        let mut reader = MvccReader::new_with_ctx(snapshot, Some(ScanMode::Forward), &ctx);
+        let mut reader = SnapshotReader::new_with_ctx(TimeStamp::default(), snapshot, &ctx);
         let result = reader.scan_locks(
             self.scan_key.as_ref(),
             None,
             |lock| txn_status.contains_key(&lock.ts),
             RESOLVE_LOCK_BATCH_SIZE,
         );
-        statistics.add(&reader.statistics);
+        statistics.add(&reader.take_statistics());
         let (kv_pairs, has_remain) = result?;
         tls_collect_keyread_histogram_vec(tag.get_str(), kv_pairs.len() as f64);
 
@@ -74,6 +74,7 @@ impl<S: Snapshot> ReadCommand<S> for ResolveLockReadPhase {
                 txn_status,
                 scan_key: next_scan_key,
                 key_locks: kv_pairs,
+                txn_file_status: Default::default(),
             };
             Ok(ProcessResult::NextCommand {
                 cmd: Command::ResolveLock(next_cmd),

@@ -84,6 +84,7 @@ impl CloudHelper {
                 None,
                 false,
                 &master_key.unwrap(),
+                None,
             ));
             let arc_shard = Arc::new(shard);
             arc_shard

@@ -1,17 +1,19 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
+    iter::Iterator as StdIterator,
+    mem,
     ops::Deref,
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
-use slog_global::info;
+use kvenginepb::L0Create;
 use tikv_util::{
-    mpsc,
+    info, mpsc,
     time::{monotonic_raw_now, timespec_to_ns},
     Either,
 };
@@ -21,9 +23,10 @@ use crate::{
         memtable,
         memtable::CfTable,
         sstable,
-        sstable::{L0Builder, L0Table, SsTable},
-        InnerKey, Iterator,
+        sstable::{Builder, NO_COMPRESSION},
+        InnerKey, TableExt,
     },
+    util::TxnFileRefPropertyHelper,
     *,
 };
 
@@ -74,8 +77,12 @@ impl FlushTask {
         Self::new(shard, None, Some(initial), shard.encryption_key.clone())
     }
 
-    pub(crate) fn overlap_table(&self, start_key: InnerKey<'_>, end_key: InnerKey<'_>) -> bool {
-        self.inner_start() <= end_key && start_key < self.inner_end()
+    pub(crate) fn table_double_overbound(
+        &self,
+        smallest: InnerKey<'_>,
+        biggest: InnerKey<'_>,
+    ) -> bool {
+        smallest < self.inner_start() && self.inner_end() <= biggest
     }
 
     pub(crate) fn table_version(&self) -> u64 {
@@ -89,12 +96,12 @@ impl FlushTask {
 
 #[derive(Clone)]
 pub(crate) struct InitialFlush {
-    pub(crate) parent_snap: pb::Snapshot,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) base_version: u64,
     pub(crate) data_sequence: u64,
-    pub(crate) double_over_bound_l0s: Vec<L0Table>,
-    pub(crate) double_over_bound_tbls: Vec<SsTable>,
+    pub(crate) shard_data: ShardData,
+    pub(crate) max_ts: u64,
+    pub(crate) properties: Option<kvenginepb::Properties>,
 }
 
 impl InitialFlush {
@@ -135,35 +142,53 @@ impl Engine {
         flush.set_version(flush_version);
         flush.set_max_ts(max_ts);
         if let Some(props) = m.get_properties() {
-            flush.set_properties(props);
+            let mut filtered_props = kvenginepb::Properties::default();
+            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
+            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
+                if is_property_need_flush(&key) {
+                    if key == TXN_FILE_REF {
+                        val = clear_finished_txn_files(&tag, val, flush_version);
+                    }
+                    filtered_props.mut_keys().push(key);
+                    filtered_props.mut_values().push(val);
+                }
+            }
+            flush.set_properties(filtered_props);
         }
-        let l0_builder = self.build_l0_table(
-            m,
-            task.inner_start(),
-            task.inner_end(),
-            task.encryption_key.clone(),
-        );
-        if l0_builder.is_empty() {
+        let results = self.build_l0_tables(m, &task);
+        if results.is_empty() {
             return Ok(cs);
         }
-        let (tx, rx) = tikv_util::mpsc::bounded(2);
-        self.persist_tables(l0_builder, tx, task.id_ver);
+        let num_l0s = results.len();
+        let (tx, rx) = mpsc::bounded(num_l0s);
+        for (l0_create, data) in results {
+            self.persist_table(l0_create, data, tx.clone(), task.id_ver);
+        }
         let mut errs = vec![];
-        match rx.recv().unwrap() {
-            Ok(l0_create) => {
-                flush.set_l0_create(l0_create);
-            }
-            Err(err) => {
-                errs.push(err);
+        for _ in 0..num_l0s {
+            match rx.recv().unwrap() {
+                Ok(l0_create) => {
+                    if self.opts.table_builder_options.flush_split_l0 {
+                        flush.mut_l0_creates().push(l0_create);
+                    } else {
+                        flush.set_l0_create(l0_create);
+                    }
+                }
+                Err(err) => {
+                    errs.push(err);
+                }
             }
         }
-        assert!(errs.is_empty());
+        if !errs.is_empty() {
+            error!("{} flush mem-tables failed {:?}", tag, errs);
+            return Err(errs.pop().unwrap());
+        }
         Ok(cs)
     }
 
-    pub(crate) fn flush_initial(&self, task: FlushTask) -> Result<pb::ChangeSet> {
+    pub(crate) fn flush_initial(&self, mut task: FlushTask) -> Result<pb::ChangeSet> {
         fail_point!("kvengine_flush_initial");
-        let flush = task.initial.as_ref().unwrap();
+        let flush = task.initial.take().unwrap();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         info!(
             "{} initial flush {} mem-tables, base_version {}, data_sequence {}",
@@ -172,26 +197,6 @@ impl Engine {
             flush.base_version,
             flush.data_sequence
         );
-        let max_ts = std::cmp::max(
-            flush.parent_snap.max_ts,
-            flush
-                .mem_tbls
-                .iter()
-                .map(|m| m.data_max_ts())
-                .max()
-                .unwrap_or(0),
-        );
-        let mut discard_overbound_tables: HashSet<u64> = HashSet::new();
-        for l0 in &flush.double_over_bound_l0s {
-            if !l0.has_data_in_range(task.inner_start(), task.inner_end()) {
-                discard_overbound_tables.insert(l0.id());
-            }
-        }
-        for tbl in &flush.double_over_bound_tbls {
-            if !tbl.has_overlap(task.inner_start(), task.inner_end(), false) {
-                discard_overbound_tables.insert(tbl.id());
-            }
-        }
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let initial_flush = cs.mut_initial_flush();
         initial_flush.set_outer_start(task.range.outer_start.to_vec());
@@ -199,57 +204,77 @@ impl Engine {
         initial_flush.set_inner_key_off(task.range.inner_key_off as u32);
         initial_flush.set_base_version(flush.base_version);
         initial_flush.set_data_sequence(flush.data_sequence);
-        initial_flush.set_max_ts(max_ts);
-        for tbl_create in flush.parent_snap.get_table_creates() {
-            if task.overlap_table(
-                InnerKey::from_inner_buf(tbl_create.get_smallest()),
-                InnerKey::from_inner_buf(tbl_create.get_biggest()),
-            ) && !discard_overbound_tables.contains(&tbl_create.get_id())
+        initial_flush.set_max_ts(flush.max_ts);
+        if let Some(props) = flush.properties {
+            let flush_version = flush.base_version + flush.data_sequence;
+            let mut filtered_props = kvenginepb::Properties::default();
+            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
+            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
+                if is_property_need_initial_flush(&key) {
+                    if key == TXN_FILE_REF {
+                        val = clear_finished_txn_files(&tag, val, flush_version);
+                    }
+                    filtered_props.mut_keys().push(key);
+                    filtered_props.mut_values().push(val);
+                }
+            }
+            initial_flush.set_properties(filtered_props);
+        }
+        for l0 in &flush.shard_data.l0_tbls {
+            if task.table_double_overbound(l0.smallest(), l0.biggest())
+                && !l0.has_data_in_range(task.inner_start(), task.inner_end())
             {
-                initial_flush.mut_table_creates().push(tbl_create.clone());
+                // only double overbound tables may not have any data in the shard range.
+                continue;
             }
+            let mut l0_create = L0Create::new();
+            l0_create.set_id(l0.id());
+            l0_create.set_smallest(l0.smallest().to_vec());
+            l0_create.set_biggest(l0.biggest().to_vec());
+            initial_flush.mut_l0_creates().push(l0_create);
         }
-        for l0_create in flush.parent_snap.get_l0_creates() {
-            if task.overlap_table(
-                InnerKey::from_inner_buf(l0_create.get_smallest()),
-                InnerKey::from_inner_buf(l0_create.get_biggest()),
-            ) && !discard_overbound_tables.contains(&l0_create.get_id())
-            {
-                initial_flush.mut_l0_creates().push(l0_create.clone());
+        flush.shard_data.for_each_level(|cf, lvl| {
+            for tbl in lvl.tables.iter() {
+                if task.table_double_overbound(tbl.smallest(), tbl.biggest())
+                    && !tbl.has_overlap(task.inner_start(), task.inner_end(), false)
+                {
+                    // only double overbound tables may not have any data in the shard range.
+                    continue;
+                }
+                let mut tbl_create = pb::TableCreate::new();
+                tbl_create.set_id(tbl.id());
+                tbl_create.set_cf(cf as i32);
+                tbl_create.set_level(lvl.level as u32);
+                tbl_create.set_smallest(tbl.smallest().to_vec());
+                tbl_create.set_biggest(tbl.biggest().to_vec());
+                initial_flush.mut_table_creates().push(tbl_create);
             }
+            false
+        });
+        for blob in flush.shard_data.blob_tbl_map.values() {
+            let mut blob_create = pb::BlobCreate::new();
+            blob_create.set_id(blob.id());
+            blob_create.set_smallest(blob.smallest_key().to_vec());
+            blob_create.set_biggest(blob.biggest_key().to_vec());
+            initial_flush.mut_blob_creates().push(blob_create);
         }
-        for blob_create in flush.parent_snap.get_blob_creates() {
-            if task.overlap_table(
-                InnerKey::from_inner_buf(blob_create.get_smallest()),
-                InnerKey::from_inner_buf(blob_create.get_biggest()),
-            ) {
-                initial_flush.mut_blob_creates().push(blob_create.clone());
-            }
-        }
-        let mut builders = vec![];
+        let (tx, rx) = mpsc::unbounded();
+        let mut send_cnt = 0;
         for m in &flush.mem_tbls {
-            let l0_builder = self.build_l0_table(
-                m,
-                task.inner_start(),
-                task.inner_end(),
-                task.encryption_key.clone(),
-            );
-            builders.push(l0_builder);
-        }
-        let num_mem_tables = builders.len();
-        let (tx, rx) = tikv_util::mpsc::bounded(num_mem_tables);
-        for l0_builder in builders {
-            self.persist_tables(l0_builder, tx.clone(), task.id_ver);
+            let results = self.build_l0_tables(m, &task);
+            for (l0_create, data) in results {
+                self.persist_table(l0_create, data, tx.clone(), task.id_ver);
+                send_cnt += 1;
+            }
         }
         let mut errs = vec![];
-        for _ in 0..num_mem_tables {
+        for _ in 0..send_cnt {
             match rx.recv().unwrap() {
                 Ok(l0_create) => {
                     initial_flush.mut_l0_creates().push(l0_create);
                 }
                 Err(err) => {
                     errs.push(err);
-                    break;
                 }
             }
         }
@@ -259,21 +284,71 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
-    pub(crate) fn build_l0_table(
-        &self,
-        m: &CfTable,
-        start: InnerKey<'_>,
-        end: InnerKey<'_>,
-        encryption_key: Option<EncryptionKey>,
-    ) -> L0Builder {
-        let sst_fid = self.id_allocator.alloc_id(1).unwrap().pop().unwrap();
+    pub(crate) fn build_l0_tables(&self, m: &CfTable, task: &FlushTask) -> Vec<(L0Create, Bytes)> {
+        let start = task.inner_start();
+        let end = task.inner_end();
+        let opts = &self.opts.table_builder_options;
+        let split_l0_size = opts.max_table_size as u64 * 3 / 2; // use fixed ratio for split l0 size.
+        let write_cf_size = m.get_cf(WRITE_CF).size() as u64;
+        let (fid_count, l0_builder_start_cf) =
+            if opts.flush_split_l0 && write_cf_size > split_l0_size {
+                ((write_cf_size / split_l0_size) + 2, LOCK_CF)
+            } else {
+                (1, WRITE_CF)
+            };
+        let checksum_type = self.comp_client.checksum_type;
+        let mut l0s = vec![];
+        let mut fids = self.id_allocator.alloc_id(fid_count as usize).unwrap();
+        let l0_fid = fids.pop().unwrap();
+        if l0_builder_start_cf == LOCK_CF {
+            let mut write_cf_builder = Builder::new(
+                fids.pop().unwrap(),
+                opts.block_size,
+                NO_COMPRESSION,
+                0,
+                checksum_type,
+                task.encryption_key.clone(),
+            );
+            write_cf_builder.set_l0_version(m.get_version());
+            let mut it = m.get_cf(WRITE_CF).new_iterator(false);
+            it.seek(start);
+            let mut last_key = vec![];
+            while it.valid() {
+                let key = it.key();
+                if key >= end {
+                    break;
+                }
+                let is_new_key = key.deref() != last_key.as_slice();
+                if is_new_key {
+                    last_key.truncate(0);
+                    last_key.extend_from_slice(key.deref());
+                }
+                if write_cf_builder.estimated_size() as u64 > split_l0_size && is_new_key {
+                    // We can not ensure the order of l0 files with the same version, so we must
+                    // ensure a single key's multiple versions are stored
+                    // in a single file.
+                    l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder));
+                    let next_fid = fids
+                        .pop()
+                        .unwrap_or_else(|| self.id_allocator.alloc_id(1).unwrap().pop().unwrap());
+                    write_cf_builder.reset(next_fid);
+                }
+                let v = it.value();
+                write_cf_builder.add(key, &v, None);
+                it.next_all_version();
+            }
+            if !write_cf_builder.is_empty() {
+                l0s.push(Self::finish_builder_for_l0(&mut write_cf_builder));
+            }
+        }
         let mut l0_builder = sstable::L0Builder::new(
-            sst_fid,
+            l0_fid,
             self.opts.table_builder_options.block_size,
             m.get_version(),
-            encryption_key,
+            checksum_type,
+            task.encryption_key.clone(),
         );
-        for cf in 0..NUM_CFS {
+        for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
             if skl.is_empty() {
                 continue;
@@ -302,12 +377,30 @@ impl Engine {
                 it.next_all_version();
             }
         }
-        l0_builder
+        if !l0_builder.is_empty() {
+            l0s.push(l0_builder.finish());
+        }
+        if l0s.len() > 1 {
+            let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
+            info!("{} flush split to {} files", tag, l0s.len());
+        }
+        l0s
     }
 
-    pub(crate) fn persist_tables(
+    fn finish_builder_for_l0(builder: &mut Builder) -> (L0Create, Bytes) {
+        let mut data_buf = Vec::with_capacity(builder.estimated_size());
+        let mut res = builder.finish(0, &mut data_buf);
+        let mut l0_create = L0Create::new();
+        l0_create.set_id(res.id);
+        l0_create.set_smallest(mem::take(&mut res.smallest));
+        l0_create.set_biggest(mem::take(&mut res.biggest));
+        (l0_create, data_buf.into())
+    }
+
+    pub(crate) fn persist_table(
         &self,
-        mut l0_builder: L0Builder,
+        l0_create: pb::L0Create,
+        data: Bytes,
         tx: tikv_util::mpsc::Sender<Result<pb::L0Create>>,
         id_ver: IdVer,
     ) {
@@ -315,20 +408,15 @@ impl Engine {
         self.fs.get_runtime().spawn(async move {
             let res = fs_clone
                 .create(
-                    l0_builder.get_fid(),
-                    l0_builder.finish(),
-                    dfs::Options::new(id_ver.id, id_ver.ver),
+                    l0_create.get_id(),
+                    data,
+                    dfs::Options::default().with_shard(id_ver.id, id_ver.ver),
                 )
                 .await;
             if let Err(e) = res {
                 tx.send(Err(e.into())).unwrap();
                 return;
             }
-            let mut l0_create = pb::L0Create::new();
-            let (smallest_key, biggest_key) = l0_builder.smallest_biggest();
-            l0_create.set_id(l0_builder.get_fid());
-            l0_create.set_smallest(smallest_key.to_vec());
-            l0_create.set_biggest(biggest_key.to_vec());
             tx.send(Ok(l0_create)).unwrap();
         });
     }
@@ -554,6 +642,13 @@ pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> u64 {
         return initial_flush.base_version + initial_flush.data_sequence;
     }
     unreachable!("unexpected change set {:?}", cs);
+}
+
+pub(crate) fn clear_finished_txn_files(tag: &ShardTag, v: Vec<u8>, version: u64) -> Vec<u8> {
+    let mut prop = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(v))).unwrap();
+    prop.clear_finished(version);
+    info!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
+    prop.marshall()
 }
 
 pub(crate) struct FlushResult {

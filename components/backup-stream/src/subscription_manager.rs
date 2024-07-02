@@ -352,7 +352,6 @@ where
         meta_cli: MetadataClient<S>,
         pd_client: Arc<PDC>,
         scan_pool_size: usize,
-        leader_checker: LeadershipResolver,
     ) -> (Self, future![()])
     where
         E: KvEngine,
@@ -372,7 +371,7 @@ where
             scan_pool_handle: Arc::new(scan_pool_handle),
             scans: CallbackWaitGroup::new(),
         };
-        let fut = op.clone().region_operator_loop(rx, leader_checker);
+        let fut = op.clone().region_operator_loop(rx);
         (op, fut)
     }
 
@@ -392,11 +391,7 @@ where
     }
 
     /// the handler loop.
-    async fn region_operator_loop(
-        self,
-        mut message_box: Receiver<ObserveOp>,
-        mut leader_checker: LeadershipResolver,
-    ) {
+    async fn region_operator_loop(self, mut message_box: Receiver<ObserveOp>) {
         while let Some(op) = message_box.recv().await {
             info!("backup stream: on_modify_observe"; "op" => ?op);
             match op {
@@ -460,20 +455,14 @@ where
                         warn!("waiting for initial scanning done timed out, forcing progress!"; 
                             "take" => ?now.saturating_elapsed(), "timedout" => %timedout);
                     }
-                    let regions = leader_checker
-                        .resolve(self.subs.current_regions(), min_ts)
-                        .await;
-                    let cps = self.subs.resolve_with(min_ts, regions);
-                    let min_region = cps.iter().min_by_key(|rs| rs.checkpoint);
+                    let cps = self.subs.resolve_with(min_ts);
+                    let min_region = cps.iter().min_by_key(|(_, rts)| rts);
                     // If there isn't any region observed, the `min_ts` can be used as resolved ts
                     // safely.
-                    let rts = min_region.map(|rs| rs.checkpoint).unwrap_or(min_ts);
-                    info!("getting checkpoint"; "defined_by_region" => ?min_region);
+                    let rts = min_region.map(|(_, rts)| *rts).unwrap_or(min_ts);
+                    info!("getting checkpoint"; "defined_by_region" => ?min_region.map(|r| r.0.get_id()), "checkpoint" => %rts);
                     self.subs.warn_if_gap_too_huge(rts);
-                    callback(ResolvedRegions::new(
-                        rts,
-                        cps.into_iter().map(|r| (r.region, r.checkpoint)).collect(),
-                    ));
+                    callback(ResolvedRegions::new(rts, cps));
                 }
             }
         }

@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use txn_types::{Key, TimeStamp};
+use txn_types::{Key, ReqType, TimeStamp};
 
 use crate::storage::{
     kv::WriteData,
@@ -30,6 +30,8 @@ command! {
             commit_ts: TimeStamp,
             /// The keys to resolve.
             resolve_keys: Vec<Key>,
+            /// Used by file based transaction.
+            is_txn_file: bool,
         }
 }
 
@@ -41,6 +43,7 @@ impl CommandExt for ResolveLockLite {
     property!(is_sys_cmd);
     write_bytes!(resolve_keys: multiple);
     gen_lock!(resolve_keys: multiple);
+    can_build_txn_file!();
 }
 
 impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for ResolveLockLite {
@@ -63,8 +66,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for ResolveLockLite {
             });
         }
 
-        let new_acquired_locks = txn.take_new_locks();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
+        write_data.set_req_type(ReqType::ResolveLock);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx: self.ctx,
@@ -73,7 +76,6 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for ResolveLockLite {
             pr: ProcessResult::Res,
             lock_info: vec![],
             released_locks,
-            new_acquired_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
         })

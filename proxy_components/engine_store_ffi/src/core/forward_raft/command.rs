@@ -1,6 +1,17 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+use std::{convert::TryInto, ops::Deref};
+
+use api_version::{ApiV2, KeyMode, KvFormat};
+use cloud_encryption::EncryptionKey;
+use engine_traits::Peekable;
+use kvengine::{
+    table::{InnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator},
+    Iterator, UserMeta,
+};
+use kvenginepb::TxnFileRef;
 use kvproto::raft_serverpb::RaftTruncatedState;
 use raftstore::coprocessor::ObserverContext;
+use txn_types::TimeStamp;
 
 use crate::core::{common::*, ProxyForwarder};
 
@@ -468,6 +479,12 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }),
             rlog::TYPE_SWITCH_MEM_TABLE => {}
             rlog::TYPE_TRIGGER_TRIM_OVER_BOUND => {}
+            rlog::TYPE_TRIGGER_MAJOR_COMPACTION => {}
+            rlog::TYPE_TXN_FILE_REF => {
+                let txn_file_ref = cl.get_txn_file_ref().unwrap();
+                self.exec_txn_file_ref(&mut write_cmds, region_id, txn_file_ref);
+            }
+
             _ => panic!("unknown custom log type"),
         }
 
@@ -493,4 +510,251 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     pub fn on_raft_message(&self, msg: &RaftMessage) -> bool {
         !self.maybe_fast_path_tick(&msg)
     }
+
+    fn get_region_encryption_key(&self, keyspace_id: u32) -> Option<EncryptionKey> {
+        let master_key = self.engine.get_master_key().unwrap();
+        let encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
+        self.engine
+            .get_value_cf(CF_RAFT, &encryption_key)
+            .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
+            .unwrap_or_default()
+    }
+
+    fn get_keyspace_id(&self, region_id: u64) -> u32 {
+        let region_state_key = keys::region_state_key(region_id);
+        let mut state = RegionLocalState::default();
+        self.engine
+            .get_value_cf(CF_RAFT, &region_state_key)
+            .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
+            .unwrap_or_default();
+
+        let enc_outer_start = state.get_region().get_start_key().to_vec();
+        let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+        let keyspace_id = if ApiV2::parse_key_mode(&outer_start) == KeyMode::Txn {
+            ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start))
+        } else {
+            0
+        };
+        keyspace_id
+    }
+
+    fn get_region_range(&self, region_id: u64) -> (Vec<u8>, Vec<u8>) {
+        let region_state_key = keys::region_state_key(region_id);
+        let mut state = RegionLocalState::default();
+        self.engine
+            .get_value_cf(CF_RAFT, &region_state_key)
+            .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
+            .unwrap_or_default();
+
+        let enc_outer_start = state.get_region().get_start_key().to_vec();
+        let enc_outer_end = state.get_region().get_end_key().to_vec();
+        let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+        let outer_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
+        (outer_start, outer_end)
+    }
+
+    fn get_region_inner_key_off(&self, region_id: u64) -> usize {
+        let keyspace_id = self.get_keyspace_id(region_id);
+        let keyspace_inner_key = keys::keyspace_inner_key_off_key(keyspace_id);
+        let inner_key_off = self
+            .engine
+            .get_value_cf(CF_RAFT, &keyspace_inner_key)
+            .map(|k| {
+                k.map(|s| u32::from_be_bytes(s[0..4].try_into().unwrap()) as usize)
+                    .unwrap()
+            })
+            .unwrap_or_default();
+        inner_key_off
+    }
+
+    fn exec_txn_file_ref(
+        &self,
+        write_cmds: &mut Vec<WriteCmd>,
+        region_id: u64,
+        txn_file_ref: TxnFileRef,
+    ) {
+        let keyspace_id = self.get_keyspace_id(region_id);
+        let encryption_key = self.get_region_encryption_key(keyspace_id);
+        let shard_ver = txn_file_ref.shard_ver;
+        let start_ts = txn_file_ref.start_ts;
+        info!(
+            "exec_txn_file_ref, region_id: {} start_ts: {}, txn_file_ref: {:?}",
+            region_id, start_ts, txn_file_ref,
+        );
+        let txn_file = self
+            .txn_chunk_mgr
+            .load_txn_file_from_ref(region_id, shard_ver, &txn_file_ref, encryption_key)
+            .unwrap();
+        if !txn_file_ref.user_meta.is_empty() {
+            let um = UserMeta::from_slice(&txn_file_ref.user_meta);
+            if um.is_rollback() {
+                self.txn_file_rollback(write_cmds, region_id, txn_file, start_ts, keyspace_id);
+            } else {
+                self.txn_file_commit(write_cmds, region_id, txn_file, start_ts, &um, keyspace_id);
+            }
+        } else {
+            self.txn_file_prewrite(write_cmds, region_id, txn_file, start_ts);
+        }
+    }
+
+    fn txn_file_prewrite(
+        &self,
+        write_cmds: &mut Vec<WriteCmd>,
+        region_id: u64,
+        txn_file: TxnFile,
+        start_ts: u64,
+    ) {
+        info!(
+            "txn_file_prewrite, region_id: {} start_ts: {}",
+            region_id, start_ts
+        );
+        let lock_prefix = txn_file.get_lock_val_prefix();
+        let lock = txn_types::Lock::parse(lock_prefix).unwrap();
+        let primary = lock.primary.as_slice();
+        let saved_lock_bin = self
+            .engine_store_server_helper
+            .get_lock_by_key(region_id, &primary);
+        if !saved_lock_bin.is_empty() {
+            let saved_lock = txn_types::Lock::parse(&saved_lock_bin).unwrap();
+            if saved_lock.ts.into_inner() == start_ts {
+                // Txn already prewrite, update primary lock only.
+                Self::put_lock(write_cmds, primary, &lock.to_bytes());
+                return;
+            }
+        }
+        let inner_key_off = self.get_region_inner_key_off(region_id);
+        let (outer_start, outer_end) = self.get_region_range(region_id);
+        let (inner_start, inner_end) = (
+            InnerKey::from_outer_key(&outer_start, inner_key_off),
+            InnerKey::from_outer_end_key(&outer_end, inner_key_off),
+        );
+        let keyspace_prefix = ApiV2::get_keyspace_prefix(primary).unwrap();
+        let txn_file_iter = TxnFileIterator::new(txn_file, false);
+        let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+        iter.seek(inner_start);
+        while iter.valid() {
+            let key = iter.key();
+            if key >= inner_end {
+                break;
+            }
+            let val = iter.value();
+            if val.is_deleted() {
+                iter.next();
+                continue;
+            }
+            Self::put_lock(
+                write_cmds,
+                &get_outer_key(keyspace_prefix, &key),
+                &lock.to_bytes(),
+            );
+            iter.next();
+        }
+    }
+
+    fn txn_file_rollback(
+        &self,
+        write_cmds: &mut Vec<WriteCmd>,
+        region_id: u64,
+        txn_file: TxnFile,
+        start_ts: u64,
+        keyspace_id: u32,
+    ) {
+        info!(
+            "txn_file_rollback, region_id: {} start_ts: {}",
+            region_id, start_ts
+        );
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+        let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
+        let inner_key_off = self.get_region_inner_key_off(region_id);
+        let (outer_start, outer_end) = self.get_region_range(region_id);
+        let (inner_start, inner_end) = (
+            InnerKey::from_outer_key(&outer_start, inner_key_off),
+            InnerKey::from_outer_end_key(&outer_end, inner_key_off),
+        );
+        iter.seek(inner_start);
+        while iter.valid() {
+            let key = iter.key();
+            if key >= inner_end {
+                break;
+            }
+            let val = iter.value();
+            if val.is_deleted() {
+                iter.next();
+                continue;
+            }
+            Self::del_lock(write_cmds, get_outer_key(&keyspace_prefix, &key));
+            iter.next();
+        }
+        let chunk_ids = txn_file.chunk_ids();
+        for chunk_id in chunk_ids {
+            self.txn_chunk_mgr.remove(chunk_id);
+        }
+    }
+
+    fn txn_file_commit(
+        &self,
+        write_cmds: &mut Vec<WriteCmd>,
+        region_id: u64,
+        txn_file: TxnFile,
+        start_ts: u64,
+        user_meta: &UserMeta,
+        keyspace_id: u32,
+    ) {
+        info!(
+            "txn_file_commit, region_id: {} start_ts: {}",
+            region_id, start_ts
+        );
+        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+        let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, true, true);
+        let inner_key_off = self.get_region_inner_key_off(region_id);
+        let (outer_start, outer_end) = self.get_region_range(region_id);
+        let (inner_start, inner_end) = (
+            InnerKey::from_outer_key(&outer_start, inner_key_off),
+            InnerKey::from_outer_end_key(&outer_end, inner_key_off),
+        );
+        iter.seek(inner_start);
+        while iter.valid() {
+            let key = iter.key();
+            if key >= inner_end {
+                break;
+            }
+            let val = iter.value();
+            if val.is_deleted() {
+                iter.next();
+                continue;
+            }
+            let encoded_lock_key =
+                Key::from_raw(&get_outer_key(&keyspace_prefix, &key)).into_encoded();
+            let value = val.get_value();
+            let write_type = if value.is_empty() {
+                txn_types::WriteType::Delete
+            } else {
+                txn_types::WriteType::Put
+            };
+            let write_key = Key::from_raw(&get_outer_key(&keyspace_prefix, &key))
+                .append_ts(user_meta.commit_ts.into())
+                .into_encoded();
+            let write =
+                txn_types::Write::new(write_type, TimeStamp::new(start_ts), Some(value.to_vec()));
+            let write_val = write.as_ref().to_bytes();
+            write_cmds.push(WriteCmd::new(
+                write_key,
+                write_val,
+                WriteCmdType::Put,
+                ColumnFamilyType::Write,
+            ));
+            Self::del_lock(write_cmds, encoded_lock_key);
+            iter.next();
+        }
+        let chunk_ids = txn_file.chunk_ids();
+        for chunk_id in chunk_ids {
+            self.txn_chunk_mgr.remove(chunk_id);
+        }
+    }
+}
+
+fn get_outer_key(keyspace_prefix: &[u8], key: &InnerKey<'_>) -> Vec<u8> {
+    [keyspace_prefix, &key.deref()].concat()
 }

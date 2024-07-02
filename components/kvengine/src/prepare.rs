@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fs,
     io::Write,
     iter::Iterator,
     path::PathBuf,
@@ -10,11 +11,23 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
+use dashmap::mapref::entry::Entry;
 use file_system::{IoOp, IoType};
+use kvenginepb::{TxnFileRef, TxnFileRefs};
+use protobuf::Message;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
 use crate::{
-    apply::ChangeSet, metrics::ENGINE_LEVEL_WRITE_VEC, table::sstable::LocalFile, EngineCore, *,
+    apply::ChangeSet,
+    dfs::FileType,
+    error::IoContext,
+    metrics::ENGINE_LEVEL_WRITE_VEC,
+    table::{
+        columnar::schema_file::SchemaFile,
+        sstable::{InMemFile, LocalFile},
+        table::TableExt,
+    },
+    EngineCore, *,
 };
 
 pub const BLOB_LEVEL: u32 = 1 << 31;
@@ -30,9 +43,15 @@ impl EngineCore {
         cs: kvenginepb::ChangeSet,
         use_direct_io: bool,
         table_filter: Option<LoadTableFilterFn>,
+        encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
+                                                * snapshot or restore_shard */
     ) -> Result<ChangeSet> {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
+        let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
+        let mut schema_file = None;
         let mut cs = ChangeSet::new(cs);
+        let mut snap = None;
+        let mut schema_meta = None;
         if cs.has_flush() {
             let flush = cs.get_flush();
             if flush.has_l0_create() {
@@ -40,6 +59,9 @@ impl EngineCore {
                     flush.get_l0_create().id,
                     FileMeta::from_l0_table(flush.get_l0_create()),
                 );
+            }
+            for l0 in flush.get_l0_creates() {
+                ids.insert(l0.get_id(), FileMeta::from_l0_table(l0));
             }
         }
         if cs.has_compaction() {
@@ -69,13 +91,13 @@ impl EngineCore {
             }
         }
         if cs.has_snapshot() {
-            self.collect_snap_ids(cs.get_snapshot(), &mut ids);
+            snap = Some(cs.get_snapshot());
         }
         if cs.has_initial_flush() {
             self.collect_snap_ids(cs.get_initial_flush(), &mut ids);
         }
         if cs.has_restore_shard() {
-            self.collect_snap_ids(cs.get_restore_shard(), &mut ids);
+            snap = Some(cs.get_restore_shard());
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
@@ -98,10 +120,36 @@ impl EngineCore {
                 ids.insert(blob.get_id(), FileMeta::from_blob_table(blob));
             }
         }
+        if cs.has_update_schema_meta() {
+            schema_meta = Some(cs.get_update_schema_meta());
+        }
+        let mut encryption_key = encryption_key;
+        if let Some(snap) = snap {
+            self.collect_snap_ids(snap, &mut ids);
+            lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap).into_iter());
+            encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
+                .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
+            if snap.has_schema_meta() {
+                schema_meta = Some(snap.get_schema_meta());
+            }
+        }
+        if let Some(schema_meta) = schema_meta {
+            let schema_file_id = schema_meta.get_file_id();
+            if schema_file_id == 0 {
+                schema_file = Some(SchemaFile::new_tombstone(schema_meta.get_version()));
+            } else {
+                schema_file = Some(
+                    self.fs
+                        .get_runtime()
+                        .block_on(self.load_schema_file(schema_file_id))?,
+                );
+            }
+        }
 
+        let tag = ShardTag::new(self.get_engine_id(), IdVer::from_change_set(&cs));
         if let Some(table_filter) = table_filter {
             info!(
-                "[{}:{}] is preparing change set (before table filter)", cs.shard_id, cs.shard_ver;
+                "{} is preparing change set (before table filter)", tag;
                 "ids" => ?ids.keys(),
             );
             cs.unloaded_tables = ids
@@ -110,30 +158,33 @@ impl EngineCore {
         }
 
         info!(
-            "[{}:{}] is preparing change set, loading file by ids", cs.shard_id, cs.shard_ver;
+            "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
+            "encryption_key" => ?encryption_key,
         );
-        let encryption_key = if cs.has_snapshot() {
-            get_shard_property(ENCRYPTION_KEY, cs.get_snapshot().get_properties())
-                .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap())
-        } else {
-            match self.get_shard(cs.shard_id) {
-                Some(shard) => shard.encryption_key.clone(),
-                None => {
-                    // If shard not exists it means the peer has been destroyed, return the empty
-                    // changeset.
-                    return Ok(cs);
-                }
-            }
-        };
         self.load_tables_by_ids(
             cs.shard_id,
             cs.shard_ver,
             &ids,
             &mut cs,
             use_direct_io,
-            encryption_key,
+            encryption_key.clone(),
         )?;
+
+        if !lock_txn_file_refs.is_empty() {
+            cs.lock_txn_files = self.txn_chunk_mgr.load_txn_files_from_refs(
+                cs.shard_id,
+                cs.shard_ver,
+                &lock_txn_file_refs,
+                encryption_key.clone(),
+            )?;
+            info!(
+                "{} is preparing change set, load lock txn files", tag;
+                "lock_txn_files" => ?cs.lock_txn_files,
+                "encryption_key" => ?encryption_key,
+            );
+        }
+        cs.schema_file = schema_file;
         Ok(cs)
     }
 
@@ -160,36 +211,24 @@ impl EngineCore {
     ) -> Result<()> {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime();
-        let opts = dfs::Options::new(shard_id, shard_ver);
+        let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let mut msg_count = 0;
         for (&id, tb) in ids {
             if tb.is_blob_file() {
                 if let Ok(file) = self.open_blob_table_file(id) {
-                    cs.add_file(
-                        id,
-                        file,
-                        tb.get_level(),
-                        self.cache.clone(),
-                        encryption_key.clone(),
-                    )?;
+                    cs.add_file(id, file, tb, self.cache.clone(), encryption_key.clone())?;
                     continue;
                 }
             } else if let Ok(file) = self.open_sstable_file(id) {
-                cs.add_file(
-                    id,
-                    file,
-                    tb.get_level(),
-                    self.cache.clone(),
-                    encryption_key.clone(),
-                )?;
+                cs.add_file(id, file, tb, self.cache.clone(), encryption_key.clone())?;
                 continue;
             }
-            let level = tb.get_level();
             let fs = self.fs.clone();
             let tx = result_tx.clone();
+            let file_meta = tb.clone();
             runtime.spawn(async move {
                 let res = fs.read_file(id, opts).await;
-                let _ = tx.send(res.map(|data| (id, level, data)));
+                let _ = tx.send(res.map(|data| (id, file_meta, data)));
             });
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
@@ -207,26 +246,26 @@ impl EngineCore {
         &self,
         cs: &mut ChangeSet,
         use_direct_io: bool,
-        result_tx: &Receiver<dfs::Result<(u64, u32, Bytes)>>,
+        result_tx: &Receiver<dfs::Result<(u64, FileMeta, Bytes)>>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (id, level, data) = result_tx.recv().unwrap()?;
+        let (id, meta, data) = result_tx.recv().unwrap()?;
         let data_len = data.len();
         let start = Instant::now();
-        self.write_local_file(id, data, use_direct_io, is_blob_file(level))?;
+        self.write_local_file(id, data, use_direct_io, &meta)?;
         info!(
             "write local file {} takes {:?}",
             id,
             start.saturating_elapsed()
         );
-        let file = if is_blob_file(level) {
+        let file = if meta.is_blob_file() {
             self.open_blob_table_file(id)?
         } else {
             self.open_sstable_file(id)?
         };
-        cs.add_file(id, file, level, self.cache.clone(), encryption_key)?;
+        cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
         ENGINE_LEVEL_WRITE_VEC
-            .with_label_values(&[&level.to_string()])
+            .with_label_values(&[&meta.get_level().to_string()])
             .inc_by(data_len as u64);
         Ok(())
     }
@@ -306,6 +345,10 @@ impl EngineCore {
             Arc::new(new_blob_tbl_map),
             scfs,
             HashMap::new(),
+            data.lock_txn_files.clone(),
+            data.limiter.clone(),
+            data.update_counter + 1,
+            data.schema_file.clone(),
         );
         shard.set_data(new_data);
         Ok(())
@@ -316,9 +359,9 @@ impl EngineCore {
         id: u64,
         data: Bytes,
         use_direct_io: bool,
-        blob_file: bool,
-    ) -> std::io::Result<()> {
-        let local_file_name = if blob_file {
+        meta: &FileMeta,
+    ) -> Result<()> {
+        let local_file_name = if meta.is_blob_file() {
             self.local_blob_file_path(id)
         } else {
             self.local_sst_file_path(id)
@@ -328,21 +371,28 @@ impl EngineCore {
         if use_direct_io {
             let mut writer =
                 file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
-            writer.write_to_file(data.chunk(), &tmp_file_name)?;
+            writer
+                .write_to_file(data.chunk(), &tmp_file_name)
+                .table_ctx(id, "write_local_file.direct_write_tmp")?;
         } else {
-            let mut file = std::fs::File::create(&tmp_file_name)?;
+            let mut file = std::fs::File::create(&tmp_file_name)
+                .table_ctx(id, "write_local_file.create_tmp")?;
             let mut start_off = 0;
             let write_batch_size = 256 * 1024;
             while start_off < data.len() {
                 self.rate_limiter
                     .request(IoType::Compaction, IoOp::Write, write_batch_size);
                 let end_off = std::cmp::min(start_off + write_batch_size, data.len());
-                file.write_all(&data[start_off..end_off])?;
+                file.write_all(&data[start_off..end_off])
+                    .table_ctx(id, "write_local_file.write_tmp")?;
                 start_off = end_off;
             }
-            file.sync_data()?;
+            file.sync_data()
+                .table_ctx(id, "write_local_file.sync_tmp")?;
         }
         std::fs::rename(&tmp_file_name, local_file_name)
+            .table_ctx(id, "write_local_file.rename")?;
+        Ok(())
     }
 
     fn open_sstable_file(&self, id: u64) -> Result<LocalFile> {
@@ -363,6 +413,41 @@ impl EngineCore {
         )?)
     }
 
+    pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
+        if let Some(schema_file) = self.schema_files.get(&id) {
+            return Ok(schema_file.clone());
+        }
+        let local_schema_file_path = self.local_schema_file_path(id);
+        let res = fs::read(local_schema_file_path.as_path());
+        if res.is_ok() {
+            let in_mem_file = InMemFile::new(id, res.unwrap().into());
+            let schema_file = SchemaFile::open(Arc::new(in_mem_file))?;
+            return match self.schema_files.entry(id) {
+                Entry::Occupied(e) => Ok(e.get().clone()),
+                Entry::Vacant(e) => {
+                    e.insert(schema_file.clone());
+                    Ok(schema_file)
+                }
+            };
+        }
+        let opts = dfs::Options::default().with_type(FileType::Schema);
+        let data = self.fs.read_file(id, opts).await?;
+        let in_mem_file = InMemFile::new(id, data.clone());
+        let schema_file = SchemaFile::open(Arc::new(in_mem_file))?;
+        match self.schema_files.entry(id) {
+            Entry::Occupied(e) => return Ok(e.get().clone()),
+            Entry::Vacant(e) => {
+                e.insert(schema_file.clone());
+            }
+        }
+        // Only the first one will write the file to disk.
+        let tmp_file_name = self.tmp_file_path(id);
+        fs::write(&tmp_file_name, data.chunk()).table_ctx(id, "load_schema_file.write_tmp")?;
+        fs::rename(&tmp_file_name, local_schema_file_path.as_path())
+            .table_ctx(id, "load_schema_file.rename")?;
+        Ok(schema_file)
+    }
+
     pub(crate) fn local_sst_file_path(&self, file_id: u64) -> PathBuf {
         self.opts.local_dir.join(new_sst_filename(file_id))
     }
@@ -371,10 +456,31 @@ impl EngineCore {
         self.opts.local_dir.join(new_blob_filename(file_id))
     }
 
+    pub(crate) fn local_schema_file_path(&self, file_id: u64) -> PathBuf {
+        self.opts.local_dir.join(new_schema_filename(file_id))
+    }
+
     fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
             .tmp_file_id
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.opts.local_dir.join(new_tmp_filename(file_id, tmp_id))
     }
+}
+
+pub(crate) fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFileRef> {
+    let props = snap.get_properties();
+    debug_assert_eq!(props.keys.len(), props.values.len());
+    for (key, val) in props.get_keys().iter().zip(props.get_values().iter()) {
+        if key == TXN_FILE_REF {
+            let mut txn_file_refs = TxnFileRefs::new();
+            txn_file_refs.merge_from_bytes(val).unwrap();
+            return txn_file_refs
+                .take_txn_file_refs()
+                .into_iter()
+                .filter(|r| !r.lock_val_prefix.is_empty())
+                .collect::<Vec<_>>();
+        }
+    }
+    vec![]
 }

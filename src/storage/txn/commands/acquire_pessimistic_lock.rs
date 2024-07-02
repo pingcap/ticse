@@ -3,7 +3,7 @@
 // #[PerformanceCriticalPath]
 use kvproto::kvrpcpb::ExtraOp;
 use tikv_kv::Modify;
-use txn_types::{insert_old_value_if_resolved, Key, OldValues, TimeStamp, TxnExtra};
+use txn_types::{insert_old_value_if_resolved, Key, OldValues, ReqType, TimeStamp, TxnExtra};
 
 use crate::storage::{
     kv::WriteData,
@@ -144,7 +144,6 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
             }
         }
 
-        let new_acquired_locks = txn.take_new_locks();
         let modifies = txn.into_modifies();
 
         let mut res = Ok(res);
@@ -171,7 +170,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
 
         let pr = ProcessResult::PessimisticLockRes { res };
 
-        let to_be_write = make_write_data(modifies, old_values);
+        let to_be_write = make_write_data(modifies, old_values, ReqType::PessimisticLock);
 
         Ok(WriteResult {
             ctx,
@@ -180,20 +179,24 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
             pr,
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
-            new_acquired_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
         })
     }
 }
 
-pub(super) fn make_write_data(modifies: Vec<Modify>, old_values: OldValues) -> WriteData {
+pub(super) fn make_write_data(
+    modifies: Vec<Modify>,
+    old_values: OldValues,
+    req_type: ReqType,
+) -> WriteData {
     if !modifies.is_empty() {
         let extra = TxnExtra {
             old_values,
             // One pc status is unknown in AcquirePessimisticLock stage.
             one_pc: false,
-            allowed_in_flashback: false,
+            for_flashback: false,
+            req_type,
         };
         WriteData::new(modifies, extra)
     } else {

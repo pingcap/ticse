@@ -1,8 +1,8 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{marker::PhantomData, time::Duration};
+use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
-use api_version::KvFormat;
+use api_version::{api_v2::KeyspaceId, KvFormat};
 use tikv_util::time::Instant;
 use yatp::task::future::reschedule;
 
@@ -34,9 +34,8 @@ pub struct RangesScanner<T, F> {
     current_range: IntervalRange,
     working_range_begin_key: Vec<u8>,
     working_range_end_key: Vec<u8>,
-    rescheduler: RescheduleChecker,
-
     _phantom: PhantomData<F>,
+    rescheduler: RescheduleChecker,
 }
 
 // TODO: maybe it's better to make it generic to avoid directly depending
@@ -75,6 +74,66 @@ pub struct RangesScannerOptions<T> {
     pub is_scanned_range_aware: bool, // TODO: This can be const generics
 }
 
+pub struct IndexedKvPair {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    keyspace: Option<KeyspaceId>,
+    offset: usize,
+}
+
+impl IndexedKvPair {
+    pub fn from_kv_pair<F: KvFormat>((k, v): OwnedKvPair) -> Result<Self, StorageError> {
+        let (keyspace, user_key) =
+            F::strip_keyspace(&k).map_err(|e| StorageError(anyhow::Error::new(e)))?;
+        let offset = k.len() - user_key.len();
+
+        Ok(IndexedKvPair {
+            key: k,
+            value: v,
+            keyspace,
+            offset,
+        })
+    }
+
+    pub fn key(&self) -> &[u8] {
+        &self.key[self.offset..]
+    }
+
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    pub fn kv(&self) -> (&[u8], &[u8]) {
+        (self.key(), self.value())
+    }
+
+    pub fn keyspace(&self) -> Option<KeyspaceId> {
+        self.keyspace
+    }
+}
+
+impl PartialEq for IndexedKvPair {
+    fn eq(&self, other: &IndexedKvPair) -> bool {
+        self.kv() == other.kv()
+    }
+}
+
+impl PartialEq<OwnedKvPair> for IndexedKvPair {
+    fn eq(&self, other: &OwnedKvPair) -> bool {
+        self.kv() == (&other.0, &other.1)
+    }
+}
+
+impl Debug for IndexedKvPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexedKvPair")
+            .field("key", &log_wrappers::Value(self.key()))
+            .field("value", &log_wrappers::Value(self.value()))
+            .field("keyspace", &self.keyspace)
+            .finish()
+    }
+}
+
 impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
     pub fn new(
         RangesScannerOptions {
@@ -100,15 +159,15 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
             },
             working_range_begin_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
             working_range_end_key: Vec::with_capacity(KEY_BUFFER_CAPACITY),
-            rescheduler: RescheduleChecker::new(),
             _phantom: PhantomData,
+            rescheduler: RescheduleChecker::new(),
         }
     }
 
     /// Fetches next row.
     // Note: This is not implemented over `Iterator` since it can fail.
     // TODO: Change to use reference to avoid allocation and copy.
-    pub async fn next(&mut self) -> Result<Option<F::KvPair>, StorageError> {
+    pub async fn next(&mut self) -> Result<Option<IndexedKvPair>, StorageError> {
         self.next_opt(true).await
     }
 
@@ -118,7 +177,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
     pub async fn next_opt(
         &mut self,
         update_scanned_range: bool,
-    ) -> Result<Option<F::KvPair>, StorageError> {
+    ) -> Result<Option<IndexedKvPair>, StorageError> {
         loop {
             let mut force_check = true;
             let range = self.ranges_iter.next();
@@ -160,8 +219,9 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     *r += 1;
                 }
                 self.rescheduler.check_reschedule(force_check).await;
-                let kv = F::make_kv_pair(row).map_err(|e| StorageError(anyhow::Error::from(e)))?;
-                return Ok(Some(kv));
+
+                let row = IndexedKvPair::from_kv_pair::<F>(row)?;
+                return Ok(Some(row));
             } else {
                 // No more row in the range.
                 self.ranges_iter.notify_drained();
@@ -292,7 +352,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
 
 #[cfg(test)]
 mod tests {
-    use api_version::{keyspace::KvPair, ApiV1};
+    use api_version::ApiV1;
     use futures::executor::block_on;
 
     use super::*;

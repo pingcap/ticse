@@ -78,7 +78,10 @@ pub fn prewrite<S: Snapshot>(
 
     // Note that the `prev_write` may have invalid GC fence.
     let (mut prev_write, mut prev_write_loaded) = if !mutation.skip_constraint_check() {
-        (mutation.check_for_newer_version(reader)?, true)
+        (
+            mutation.check_for_newer_version(reader)?,
+            mutation.should_not_exist || txn_props.need_old_value,
+        )
     } else {
         (None, false)
     };
@@ -153,9 +156,7 @@ pub fn prewrite<S: Snapshot>(
         OldValue::Unspecified
     };
 
-    let is_new_lock = !matches!(pessimistic_action, DoPessimisticCheck) || lock_amended;
-
-    let final_min_commit_ts = mutation.write_lock(lock_status, txn, is_new_lock)?;
+    let final_min_commit_ts = mutation.write_lock(lock_status, txn)?;
 
     fail_point!("after_prewrite_one_key");
 
@@ -366,6 +367,56 @@ impl<'a> PrewriteMutation<'a> {
         &mut self,
         reader: &mut SnapshotReader<S>,
     ) -> Result<Option<(Write, TimeStamp)>> {
+        // Check if this txn rolled back for cloud_reader.
+        if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
+            if let Some((ts, write)) = cloud_reader.get_extra(&self.key, self.txn_props.start_ts) {
+                MVCC_CONFLICT_COUNTER.rolled_back.inc();
+                self.write_conflict_error(&write, ts, WriteConflictReason::SelfRolledBack)?;
+            }
+            if !self.should_not_exist && !self.txn_props.need_old_value {
+                // If old value is not needed, we can only access the newer version to check
+                // write conflict.
+                let (check_ts, conflict_reason) = match self.txn_props.kind {
+                    TransactionKind::Optimistic(_) => (
+                        self.txn_props.start_ts,
+                        Some(WriteConflictReason::Optimistic),
+                    ),
+                    TransactionKind::Pessimistic(for_update_ts) => {
+                        if self.pessimistic_action == DoConstraintCheck {
+                            (
+                                self.txn_props.start_ts,
+                                Some(WriteConflictReason::LazyUniquenessCheck),
+                            )
+                        } else {
+                            (for_update_ts, None)
+                        }
+                    }
+                };
+                if let Some((commit_ts, write)) = cloud_reader.get_newer(&self.key, check_ts)? {
+                    match conflict_reason {
+                        Some(reason) => {
+                            MVCC_CONFLICT_COUNTER.prewrite_write_conflict.inc();
+                            self.write_conflict_error(&write, commit_ts, reason)?;
+                        }
+                        None => {
+                            warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key"; 
+                            "key" => %self.key, 
+                            "start_ts" => self.txn_props.start_ts, 
+                            "for_update_ts" => check_ts,
+                            "conflicting start_ts" => write.start_ts,
+                            "conflicting commit_ts" => commit_ts);
+                            return Err(ErrorInner::PessimisticLockNotFound {
+                                start_ts: self.txn_props.start_ts,
+                                key: self.key.clone().into_raw()?,
+                            }
+                            .into());
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        }
+
         let mut seek_ts = TimeStamp::max();
         while let Some((commit_ts, write)) = reader.seek_write(&self.key, seek_ts)? {
             // If there's a write record whose commit_ts equals to our start ts, the current
@@ -450,12 +501,7 @@ impl<'a> PrewriteMutation<'a> {
         Ok(None)
     }
 
-    fn write_lock(
-        self,
-        lock_status: LockStatus,
-        txn: &mut MvccTxn,
-        is_new_lock: bool,
-    ) -> Result<TimeStamp> {
+    fn write_lock(self, lock_status: LockStatus, txn: &mut MvccTxn) -> Result<TimeStamp> {
         let mut try_one_pc = self.try_one_pc();
 
         let mut lock = Lock::new(
@@ -513,7 +559,7 @@ impl<'a> PrewriteMutation<'a> {
         if try_one_pc {
             txn.put_locks_for_1pc(self.key, lock, lock_status.has_pessimistic_lock());
         } else {
-            txn.put_lock(self.key, &lock, is_new_lock);
+            txn.put_lock(self.key, &lock);
         }
 
         final_min_commit_ts
@@ -731,6 +777,27 @@ fn amend_pessimistic_lock<S: Snapshot>(
     mutation: &mut PrewriteMutation<'_>,
     reader: &mut SnapshotReader<S>,
 ) -> Result<()> {
+    // Check if this txn rolled back for cloud_reader.
+    if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
+        if let Some((ts, _write)) =
+            cloud_reader.get_extra(&mutation.key, mutation.txn_props.start_ts)
+        {
+            warn!(
+                "prewrite failed (pessimistic lock not found)";
+                "start_ts" => ts,
+                "key" => %mutation.key
+            );
+            MVCC_CONFLICT_COUNTER
+                .pipelined_acquire_pessimistic_lock_amend_fail
+                .inc();
+            return Err(ErrorInner::PessimisticLockNotFound {
+                start_ts: ts,
+                key: mutation.key.clone().into_raw()?,
+            }
+            .into());
+        }
+    }
+
     let write = reader.seek_write(&mutation.key, TimeStamp::max())?;
     if let Some((commit_ts, write)) = write.as_ref() {
         // The invariants of pessimistic locks are:

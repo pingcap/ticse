@@ -5,12 +5,13 @@ use std::{ops::Deref, sync::Arc};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
+use kvenginepb::L0Create;
 use moka::sync::SegmentedCache;
 
 use super::*;
 use crate::{
     max_ts_by_cf,
-    table::{blobtable::BlobRef, table::Result, InnerKey, Value},
+    table::{blobtable::BlobRef, table::Result, ChecksumType, Error, InnerKey, TableExt, Value},
     LOCK_CF, NUM_CFS, WRITE_CF,
 };
 
@@ -45,16 +46,17 @@ impl Deref for L0Table {
 }
 
 impl L0Table {
+    /// Would return `None` only when `ignore_lock` is `true`.
     pub fn new(
         file: Arc<dyn File>,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let core = L0TableCore::new(file, cache, ignore_lock, encryption_key)?;
-        Ok(Self {
+        Ok(core.map(|core| Self {
             core: Arc::new(core),
-        })
+        }))
     }
 }
 
@@ -76,11 +78,16 @@ impl L0TableCore {
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let footer_off = file.size() - L0_FOOTER_SIZE as u64;
         let mut footer = L0Footer::default();
         let footer_buf = file.read(footer_off, L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
+        if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
+            return Self::new_write_cf_l0(file, cache, encryption_key);
+        } else if footer.magic != MAGIC_NUMBER {
+            return Err(Error::InvalidMagicNumber);
+        }
         let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
         let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;
         let mut cf_offs = [0u32; NUM_CFS];
@@ -113,9 +120,17 @@ impl L0TableCore {
 
             cfs[i] = Some(tbl)
         }
+
+        if cfs.iter().all(|t| t.is_none()) {
+            // All CFs are empty only when `ignore_lock` is `true` and only `LOCK_CF` has
+            // data.
+            debug_assert!(ignore_lock);
+            return Ok(None);
+        }
+
         let (smallest, biggest, max_ts) = Self::compute_smallest_biggest(&cfs);
         let total_blob_size = Self::compute_total_blob_size(&cfs);
-        Ok(Self {
+        Ok(Some(Self {
             footer,
             file,
             cfs,
@@ -125,7 +140,36 @@ impl L0TableCore {
             smallest,
             biggest,
             total_blob_size,
-        })
+        }))
+    }
+
+    fn new_write_cf_l0(
+        file: Arc<dyn File>,
+        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Option<Self>> {
+        let tbl = SsTable::new(file.clone(), cache, false, encryption_key)?;
+        let entries = tbl.entries as u64;
+        let kv_size = tbl.kv_size;
+        let mut footer = L0Footer::default();
+        footer.num_cfs = NUM_CFS as u32;
+        footer.magic = MAGIC_NUMBER_SPLIT_L0;
+        footer.version = tbl.l0_version;
+        let smallest = tbl.clone_smallest();
+        let biggest = tbl.clone_biggest();
+        let max_ts = tbl.max_ts;
+        let total_blob_size = tbl.total_blob_size();
+        Ok(Some(Self {
+            footer,
+            file,
+            cfs: [Some(tbl), None, None],
+            max_ts,
+            entries,
+            kv_size,
+            smallest,
+            biggest,
+            total_blob_size,
+        }))
     }
 
     // Return: smallest, biggest, max_ts
@@ -185,6 +229,14 @@ impl L0TableCore {
         self.entries
     }
 
+    pub fn tombs(&self) -> u64 {
+        self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.tombs as u64)
+    }
+
+    pub fn entries_write_cf(&self) -> u64 {
+        self.cfs[WRITE_CF].as_ref().map_or(0, |t| t.entries as u64)
+    }
+
     pub fn kv_size(&self) -> u64 {
         self.kv_size
     }
@@ -214,6 +266,10 @@ impl L0TableCore {
     pub fn total_blob_size(&self) -> u64 {
         self.total_blob_size
     }
+
+    pub fn is_write_cf_only(&self) -> bool {
+        self.footer.magic == MAGIC_NUMBER_SPLIT_L0
+    }
 }
 
 pub struct L0Builder {
@@ -228,11 +284,19 @@ impl L0Builder {
         fid: u64,
         block_size: usize,
         version: u64,
+        checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         let mut builders = Vec::with_capacity(4);
         for _ in 0..NUM_CFS {
-            let builder = Builder::new(fid, block_size, NO_COMPRESSION, 0, encryption_key.clone());
+            let builder = Builder::new(
+                fid,
+                block_size,
+                NO_COMPRESSION,
+                0,
+                checksum_type,
+                encryption_key.clone(),
+            );
             builders.push(builder);
         }
         Self {
@@ -254,7 +318,7 @@ impl L0Builder {
         self.count += 1;
     }
 
-    pub fn finish(&mut self) -> Bytes {
+    pub fn finish(&mut self) -> (L0Create, Bytes) {
         let mut estimated_size = 0;
         for builder in &self.builders {
             estimated_size += builder.estimated_size();
@@ -274,25 +338,30 @@ impl L0Builder {
         buf.put_u64_le(self.version);
         buf.put_u32_le(NUM_CFS as u32);
         buf.put_u32_le(MAGIC_NUMBER);
-        Bytes::from(buf)
+        let (smallest, biggest) = self.smallest_biggest();
+        let mut l0_create = L0Create::new();
+        l0_create.set_id(self.fid);
+        l0_create.set_smallest(smallest);
+        l0_create.set_biggest(biggest);
+        (l0_create, buf.into())
     }
 
-    pub fn smallest_biggest(&self) -> (Bytes, Bytes) {
-        let mut smallest_buf = BytesMut::new();
-        let mut biggest_buf = BytesMut::new();
+    fn smallest_biggest(&self) -> (Vec<u8>, Vec<u8>) {
+        let mut smallest_buf = vec![];
+        let mut biggest_buf = vec![];
         for builder in &self.builders {
             if !builder.get_smallest().is_empty()
-                && (smallest_buf.is_empty() || builder.get_smallest() < smallest_buf)
+                && (smallest_buf.is_empty() || builder.get_smallest() < smallest_buf.as_slice())
             {
                 smallest_buf.truncate(0);
                 smallest_buf.extend_from_slice(builder.get_smallest());
             }
-            if builder.get_biggest() > biggest_buf {
+            if builder.get_biggest() > biggest_buf.as_slice() {
                 biggest_buf.truncate(0);
                 biggest_buf.extend_from_slice(builder.get_biggest());
             }
         }
-        (smallest_buf.freeze(), biggest_buf.freeze())
+        (smallest_buf, biggest_buf)
     }
 
     pub fn total_blob_size(&self) -> u64 {

@@ -1,8 +1,15 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io, mem::size_of, ops::Deref, ptr, result, slice};
+use std::{
+    fmt::{Debug, Formatter},
+    iter::Iterator as StdIterator,
+    mem::size_of,
+    ops::Deref,
+    ptr, result, slice,
+};
 
 use byteorder::{ByteOrder, LittleEndian};
+use bytes::BufMut;
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -51,6 +58,64 @@ pub trait Iterator: Send {
     fn next_all_version(&mut self) {
         if !self.next_version() {
             self.next()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChecksumType {
+    None,
+    Crc32c,
+    Crc32,
+}
+
+impl Default for ChecksumType {
+    fn default() -> Self {
+        ChecksumType::Crc32c
+    }
+}
+
+impl ChecksumType {
+    pub fn value(&self) -> u8 {
+        match self {
+            ChecksumType::None => 0,
+            ChecksumType::Crc32c => 1,
+            ChecksumType::Crc32 => 2,
+        }
+    }
+
+    pub fn checksum(&self, data: &[u8]) -> u32 {
+        match self {
+            ChecksumType::None => 0,
+            ChecksumType::Crc32c => crc32c::crc32c(data),
+            ChecksumType::Crc32 => crc32fast::hash(data),
+        }
+    }
+
+    pub fn append(&self, checksum: u32, data: &[u8]) -> u32 {
+        match self {
+            ChecksumType::None => 0,
+            ChecksumType::Crc32c => crc32c::crc32c_append(checksum, data),
+            ChecksumType::Crc32 => {
+                let mut hasher = crc32fast::Hasher::new_with_initial(checksum);
+                hasher.update(data);
+                hasher.finalize()
+            }
+        }
+    }
+}
+
+impl From<u8> for ChecksumType {
+    fn from(v: u8) -> Self {
+        match v {
+            0 => ChecksumType::None,
+            1 => ChecksumType::Crc32c,
+            2 => ChecksumType::Crc32,
+            _ => {
+                error!("unknown checksum type {}", v);
+                ChecksumType::None
+            }
         }
     }
 }
@@ -223,7 +288,7 @@ impl Value {
     }
 
     #[inline(always)]
-    pub(crate) fn is_deleted(&self) -> bool {
+    pub fn is_deleted(&self) -> bool {
         is_deleted(self.meta)
     }
 
@@ -254,6 +319,9 @@ impl Value {
 
     #[inline(always)]
     pub fn get_value(&self) -> &[u8] {
+        if self.is_value_empty() {
+            return &[];
+        }
         unsafe {
             if self.blob_ptr.is_null() {
                 slice::from_raw_parts::<u8>(self.ptr.add(self.user_meta_len()), self.value_len())
@@ -338,15 +406,12 @@ pub enum Error {
     Io(String),
     #[error("EOF")]
     Eof,
+    #[error("Schema out of date: {0}")]
+    SchemaOutOfDate(String),
+    #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
+    NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
     #[error("{0}")]
     Other(String),
-}
-
-impl From<io::Error> for Error {
-    #[inline]
-    fn from(e: io::Error) -> Error {
-        Error::Io(e.to_string())
-    }
 }
 
 impl From<dfs::Error> for Error {
@@ -375,6 +440,18 @@ where
         }
     }
     i
+}
+
+pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    let key_len = LittleEndian::read_u16(prop_data) as usize;
+    prop_data = &prop_data[2..];
+    let key = &prop_data[..key_len];
+    prop_data = &prop_data[key_len..];
+    let val_len = LittleEndian::read_u32(prop_data) as usize;
+    prop_data = &prop_data[4..];
+    let val = &prop_data[..val_len];
+    let remained = &prop_data[val_len..];
+    (key, val, remained)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -431,9 +508,15 @@ pub fn new_merge_iterator<'a>(
     }
 }
 
-#[derive(Clone, Copy, PartialOrd, PartialEq, Ord, Eq, Debug)]
+#[derive(Clone, Copy, PartialOrd, PartialEq, Ord, Eq)]
 pub struct InnerKey<'a> {
     key: &'a [u8],
+}
+
+impl Debug for InnerKey<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", log_wrappers::hex_encode_upper(self.key))
+    }
 }
 
 impl<'a> InnerKey<'a> {
@@ -465,5 +548,177 @@ impl Deref for InnerKey<'_> {
 
     fn deref(&self) -> &[u8] {
         self.key
+    }
+}
+
+/// `TableExt` is used to make "table like" types (e.g. `TableCreate`,
+/// `FileMeta`, `SsTable`) comparable, and being able to check overlap with
+/// different types.
+pub trait TableExt: Sized {
+    fn smallest(&self) -> InnerKey<'_>;
+
+    fn biggest(&self) -> InnerKey<'_>;
+
+    /// Check whether the table overlaps with another one.
+    fn is_overlap_with<T: TableExt>(&self, other: &T) -> bool {
+        self.smallest() <= other.biggest() && other.smallest() <= self.biggest()
+    }
+
+    /// Find for the first one of `tables` that overlaps with the given table.
+    ///
+    /// Pass `is_sorted` to `None` if it's not sure whether `tables` is sorted
+    /// or not.
+    ///
+    /// Caller should ensure that `tables` should have no overlapped tables.
+    fn find_overlap<T: TableExt>(&self, tables: &[T], is_sorted: bool) -> Option<usize> {
+        if is_sorted {
+            let (left, right) = get_tables_in_range(tables, self.smallest(), self.biggest());
+            (left < right).then_some(left)
+        } else {
+            linear_search_overlap(self, tables)
+        }
+    }
+}
+
+fn linear_search_overlap<T1: TableExt, T2: TableExt>(t: &T1, tables: &[T2]) -> Option<usize> {
+    for (i, table) in tables.iter().enumerate() {
+        if table.is_overlap_with(t) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub fn get_tables_in_range<T: TableExt>(
+    tables: &[T],
+    start: InnerKey<'_>,
+    end: InnerKey<'_>,
+) -> (usize, usize) {
+    let left = search(tables.len(), |i| start <= tables[i].biggest());
+    let right = search(tables.len(), |i| end < tables[i].smallest());
+    (left, right)
+}
+
+impl TableExt for kvenginepb::TableCreate {
+    fn smallest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(self.get_smallest())
+    }
+
+    fn biggest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(self.get_biggest())
+    }
+}
+
+pub fn encode_val_to_outer_val_owner(v: Value, outer_val_owner: &mut Vec<u8>) -> Value {
+    outer_val_owner.resize(v.encoded_size(), 0);
+    v.encode(outer_val_owner.as_mut_slice());
+    Value::decode(outer_val_owner)
+}
+
+pub fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
+    buf.put_u16_le(key.len() as u16);
+    buf.extend_from_slice(key);
+    buf.put_u32_le(val.len() as u32);
+    buf.extend_from_slice(val);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_table_ext_is_overlap_with() {
+        let cases = vec![
+            (
+                (1, 2), // t1,
+                (3, 4), // t2
+                false,  // expected is_overlapping
+            ),
+            ((0, 0), (0, 0), true),
+            ((0, 0), (0, 5), true),
+            ((0, 0), (5, 5), false),
+            ((0, 10), (0, 0), true),
+            ((0, 10), (0, 5), true),
+            ((0, 10), (5, 5), true),
+            ((0, 10), (5, 10), true),
+            ((0, 10), (5, 20), true),
+            ((0, 10), (10, 20), true),
+            ((0, 10), (20, 20), false),
+            ((10, 10), (20, 20), false),
+        ];
+
+        for (idx, (t1, t2, expected)) in cases.into_iter().enumerate() {
+            let t1 = make_table(t1);
+            let t2 = make_table(t2);
+            assert_eq!(t1.is_overlap_with(&t2), expected, "case {}", idx);
+            assert_eq!(t2.is_overlap_with(&t1), expected, "case {}", idx);
+        }
+    }
+
+    #[test]
+    fn test_table_ext_search_overlap() {
+        let sorted_tables = vec![(1, 1), (2, 5), (10, 10), (20, 30)]
+            .into_iter()
+            .map(make_table)
+            .collect::<Vec<_>>();
+        let unsorted_tables = vec![(10, 10), (1, 1), (2, 5), (20, 30)]
+            .into_iter()
+            .map(make_table)
+            .collect::<Vec<_>>();
+        let cases = vec![
+            (
+                (0, 0), // t,
+                None,   // expect_sorted
+                None,   // expect_unsorted
+            ),
+            ((0, 1), Some(0), Some(1)),
+            ((0, 10), Some(0), Some(0)),
+            ((1, 1), Some(0), Some(1)),
+            ((1, 2), Some(0), Some(1)),
+            ((1, 10), Some(0), Some(0)),
+            ((2, 2), Some(1), Some(2)),
+            ((2, 5), Some(1), Some(2)),
+            ((2, 10), Some(1), Some(0)),
+            ((5, 5), Some(1), Some(2)),
+            ((5, 6), Some(1), Some(2)), // overlap with previous one
+            ((5, 10), Some(1), Some(0)),
+            ((6, 6), None, None),
+            ((6, 10), Some(2), Some(0)), // overlap with next one
+            ((10, 10), Some(2), Some(0)),
+            ((11, 11), None, None),
+            ((11, 20), Some(3), Some(3)),
+            ((20, 40), Some(3), Some(3)),
+            ((40, 40), None, None),
+        ];
+
+        for (idx, (t, expect_sorted, expect_unsorted)) in cases.into_iter().enumerate() {
+            let t = make_table(t);
+            assert_eq!(
+                t.find_overlap(&sorted_tables, true),
+                expect_sorted,
+                "case {}",
+                idx
+            );
+            assert_eq!(
+                t.find_overlap(&unsorted_tables, false),
+                expect_unsorted,
+                "case {}",
+                idx
+            );
+        }
+    }
+
+    fn make_table(t: (usize, usize)) -> kvenginepb::TableCreate {
+        let mut table = kvenginepb::TableCreate::default();
+        table.set_smallest(format!("{:04}", t.0).into_bytes());
+        table.set_biggest(format!("{:04}", t.1).into_bytes());
+        table
+    }
+
+    #[test]
+    fn test_inner_key_debug() {
+        let buf = vec![128, 0, 255];
+        let inner_key = InnerKey::from_inner_buf(&buf);
+        assert_eq!(format!("{:?}", inner_key), "8000FF".to_string());
     }
 }
