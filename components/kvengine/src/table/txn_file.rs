@@ -1,7 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
+use std::{borrow::Cow, cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
+use api_version::{api_v2, ApiV2, KeyMode, KvFormat};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
 use itertools::Itertools;
@@ -350,7 +351,8 @@ impl TxnChunk {
     }
 
     fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
-        let key_hash = farmhash::fingerprint64(key.as_ref());
+        let no_prefix_key = NoPrefixKey::from_inner_key(&key)?;
+        let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
         let hash_index = self.load_hash_index().unwrap();
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false);
@@ -365,7 +367,7 @@ impl TxnChunk {
             );
             if iter.key() != key {
                 // There may be hash conflict.
-                warn!("hash conflict"; "key" => ?key, "file" => self.file.id());
+                warn!("hash conflict"; "key" => ?key, "no_prefix_key" => %no_prefix_key, "file" => self.file.id());
                 iter.seek(key);
             }
             if iter.valid() && iter.key() == key {
@@ -1194,35 +1196,46 @@ pub struct TxnChunkBuilder {
     insert_count: u32,
     check_not_exist_count: u32,
     checksum_type: ChecksumType,
-    extra_key_prefix: Vec<u8>,
     encryption_key: Option<EncryptionKey>,
+
+    // `keyspace_prefix` is used to build txn file with `inner_key_offset == 0`.
+    // Note that hash index is always without prefix.
+    // TODO: remove after all keyspaces are migrated to use `inner_key_offset == 4`.
+    keyspace_prefix: Option<Vec<u8>>,
 }
 
 impl TxnChunkBuilder {
     pub fn new(
         chunk_id: u64,
         target_block_entries: usize,
-        extra_key_prefix: Vec<u8>,
         encryption_key: Option<EncryptionKey>,
+        keyspace_id: u32,
+        keyspace_inner_key_off: usize,
     ) -> Self {
+        let keyspace_prefix =
+            (keyspace_inner_key_off == 0).then(|| ApiV2::get_txn_keyspace_prefix(keyspace_id));
         Self {
             chunk_id,
             target_block_entries,
             checksum_type: ChecksumType::Crc32,
-            extra_key_prefix,
             encryption_key,
+            keyspace_prefix,
             ..Default::default()
         }
     }
 
-    pub fn add_entry(&mut self, key: &[u8], op: u8, val: &[u8]) {
-        let key_hash = farmhash::fingerprint64(key);
+    pub fn add_entry(&mut self, no_prefix_key: NoPrefixKey<'_>, op: u8, val: &[u8]) {
+        let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
+
+        let inner_key_buf = no_prefix_key.to_inner_key_buf(self.keyspace_prefix.as_deref());
+        let inner_key = InnerKey::from_inner_buf(&inner_key_buf);
+
         let block_idx = self.block_offsets.len() as u16;
         let key_idx = self.block.tmp_keys.length() as u16;
         self.hash_idx_builder
             .add_key_hash(key_hash, KeyAddr::new(block_idx, key_idx));
         self.block.tmp_ops.push(op);
-        self.block.tmp_keys.append(key);
+        self.block.tmp_keys.append(inner_key.deref());
         self.block.tmp_vals.append(val);
         if self.block.tmp_keys.length() == self.target_block_entries {
             self.finish_block();
@@ -1527,10 +1540,46 @@ impl HashIndexBuilder {
     }
 }
 
+/// The user key without keyspace prefix.
+pub struct NoPrefixKey<'a>(pub &'a [u8]);
+
+impl fmt::Display for NoPrefixKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", LogValue::key(self.0))
+    }
+}
+
+impl Deref for NoPrefixKey<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl<'a> NoPrefixKey<'a> {
+    pub fn to_inner_key_buf(&self, keyspace_prefix: Option<&[u8]>) -> Cow<[u8]> {
+        if let Some(keyspace_prefix) = keyspace_prefix {
+            Cow::Owned([keyspace_prefix, self.0].concat())
+        } else {
+            Cow::Borrowed(self.0)
+        }
+    }
+
+    pub fn from_inner_key(inner_key: &'a InnerKey<'a>) -> Option<Self> {
+        match ApiV2::parse_key_mode(inner_key.deref()) {
+            KeyMode::Txn => Some(Self(&inner_key.deref()[api_v2::KEYSPACE_PREFIX_LEN..])),
+            KeyMode::Tidb => Some(Self(inner_key.deref())),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashSet, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
+    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bstr::ByteSlice;
     use cloud_encryption::EncryptionKey;
     use proptest::prelude::*;
@@ -1542,8 +1591,8 @@ mod tests {
             txn_file::{
                 TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
             },
-            InnerKey, Iterator, SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId, TxnFileIterator,
-            OP_DELETE, OP_LOCK,
+            InnerKey, Iterator, NoPrefixKey, SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId,
+            TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
         UserMeta, GLOBAL_SHARD_END_KEY,
@@ -1627,12 +1676,12 @@ mod tests {
             assert!(iter.valid(), "{}", i);
             assert_eq!(expect_key.as_bytes(), iter.key().deref(), "{}", i);
         }
-        iter.seek(InnerKey::from_inner_buf(b"a"));
+        iter.seek(InnerKey::from_inner_buf(get_test_key("a", 0).as_bytes()));
         assert!(iter.valid());
         assert_eq!(get_test_key("batch", 0).as_bytes(), iter.key().deref());
         assert_eq!(get_test_value(0).as_bytes(), iter.get_value());
 
-        iter.seek(InnerKey::from_inner_buf(b"c"));
+        iter.seek(InnerKey::from_inner_buf(get_test_key("c", 0).as_bytes()));
         assert!(!iter.valid());
 
         iter = TxnChunkIterator::new(chunk, true);
@@ -1654,10 +1703,10 @@ mod tests {
             assert!(iter.valid());
             assert_eq!(expect_key.as_bytes(), iter.key().deref());
         }
-        iter.seek(InnerKey::from_inner_buf(b"a"));
+        iter.seek(InnerKey::from_inner_buf(get_test_key("a", 0).as_bytes()));
         assert!(!iter.valid());
 
-        iter.seek(InnerKey::from_inner_buf(b"c"));
+        iter.seek(InnerKey::from_inner_buf(get_test_key("c", 0).as_bytes()));
         assert!(iter.valid());
         assert_eq!(get_test_key("batch", 98).as_bytes(), iter.key().deref());
         assert_eq!(get_test_value(98).as_bytes(), iter.get_value());
@@ -1673,12 +1722,13 @@ mod tests {
     where
         F: Fn(usize) -> u8,
     {
-        let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned());
+        let mut chunk_builder =
+            TxnChunkBuilder::new(id, 10, enc_key.cloned(), 0, KEYSPACE_PREFIX_LEN);
         for i in (start..end).step_by(2) {
             let key = get_test_key("batch", i);
             let val = get_test_value(i);
             let op = op_fn(i);
-            chunk_builder.add_entry(key.as_bytes(), op, val.as_bytes());
+            chunk_builder.add_entry(NoPrefixKey(key.as_bytes()), op, val.as_bytes());
         }
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);
@@ -2113,6 +2163,38 @@ mod tests {
             self.seek_pos(key, false)
                 .filter(|&x| self.slice[x].key == key)
                 .map(|x| &self.slice[x])
+        }
+    }
+
+    #[test]
+    fn test_no_prefix_key() {
+        // No keyspace prefix:
+        {
+            let inner_keys = [
+                InnerKey::from_inner_buf(b"tkey1"),
+                InnerKey::from_inner_buf(b"m0n0n"),
+            ];
+            for inner_key in inner_keys {
+                let no_prefix = NoPrefixKey::from_inner_key(&inner_key).unwrap();
+                let inner_key1 = no_prefix.to_inner_key_buf(None);
+                assert_eq!(inner_key.deref(), inner_key1.as_ref());
+            }
+        }
+
+        // With keyspace prefix:
+        {
+            let inner_key = InnerKey::from_inner_buf(b"x123tkey1");
+            let no_prefix = NoPrefixKey::from_inner_key(&inner_key).unwrap();
+            let inner_key1 = no_prefix.to_inner_key_buf(Some(b"x123"));
+            assert_eq!(inner_key.deref(), inner_key1.as_ref());
+        }
+
+        // Invalid keyspace prefix:
+        {
+            for inner_key in [b"".as_bytes(), b"a", b"r123"].iter().copied() {
+                let inner_key = InnerKey::from_inner_buf(inner_key);
+                assert!(NoPrefixKey::from_inner_key(&inner_key).is_none());
+            }
         }
     }
 }

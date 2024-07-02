@@ -861,9 +861,10 @@ pub(crate) fn new_test_cache() -> Option<SegmentedCache<BlockCacheKey, Bytes>> {
     Some(SegmentedCache::new(1024, 4))
 }
 
+// Starts with `t_` as some test cases require that the key is a valid TiDB key.
 #[cfg(test)]
 pub(crate) fn get_test_key(prefix: &str, i: usize) -> String {
-    format!("{}{:04}", prefix, i)
+    format!("t_{}{:04}", prefix, i)
 }
 
 #[cfg(test)]

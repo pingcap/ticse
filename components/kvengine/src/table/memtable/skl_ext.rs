@@ -144,6 +144,7 @@ impl SkipListExt {
 mod tests {
     use std::{ops::Deref, sync::Arc};
 
+    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::Bytes;
 
     use crate::{
@@ -151,7 +152,7 @@ mod tests {
             memtable::{skl_ext::SkipListExt, SkipList, WriteBatch},
             sstable::InMemFile,
             txn_file::{TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT},
-            InnerKey,
+            InnerKey, NoPrefixKey,
         },
         UserMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
     };
@@ -181,11 +182,11 @@ mod tests {
     }
 
     fn build_txn_file_chunk_data(chunk_id: u64, keys: Vec<i32>) -> Bytes {
-        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 10, None);
+        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, KEYSPACE_PREFIX_LEN);
         for i in keys {
             let key = new_key(i);
             let val = new_val(i);
-            batch_builder.add_entry(key.as_bytes(), OP_PUT, val.as_bytes());
+            batch_builder.add_entry(NoPrefixKey(key.as_bytes()), OP_PUT, val.as_bytes());
         }
         let mut data_buf = vec![];
         batch_builder.finish(&mut data_buf);
