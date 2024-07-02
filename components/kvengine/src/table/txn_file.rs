@@ -1194,6 +1194,7 @@ pub struct TxnChunkBuilder {
     insert_count: u32,
     check_not_exist_count: u32,
     checksum_type: ChecksumType,
+    extra_key_prefix: Vec<u8>,
     encryption_key: Option<EncryptionKey>,
 }
 
@@ -1201,12 +1202,14 @@ impl TxnChunkBuilder {
     pub fn new(
         chunk_id: u64,
         target_block_entries: usize,
+        extra_key_prefix: Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         Self {
             chunk_id,
             target_block_entries,
             checksum_type: ChecksumType::Crc32,
+            extra_key_prefix,
             encryption_key,
             ..Default::default()
         }

@@ -8,6 +8,7 @@ use cloud_encryption::EncryptionKey;
 use dashmap::DashMap;
 use http::{header, Request, Response, StatusCode};
 use hyper::Body;
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use kvengine::{
     dfs,
     dfs::Dfs,
@@ -68,20 +69,16 @@ pub(crate) async fn handle_txn_chunk(
         }
     };
 
+    // TODO: remove
     if *req.method() == http::Method::GET {
         let resp = GetAvailabilityResp {
-            available: keyspace_info.available,
+            available: true,
         };
         let json = serde_json::to_string(&resp).unwrap();
         return Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
             .body(json.into())
             .unwrap());
-    } else if !keyspace_info.available {
-        return Ok(make_response(
-            StatusCode::FORBIDDEN,
-            "keyspace is not available for file based transaction",
-        ));
     }
 
     let chunk_id = match ctx.pd.get_tso().await {
@@ -97,7 +94,8 @@ pub(crate) async fn handle_txn_chunk(
         chunk_id,
         ctx.s3fs.clone(),
         req,
-        keyspace_info.encryption_key,
+        keyspace_id: u32,
+        &keyspace_info,
     )
     .await
 }
@@ -118,11 +116,21 @@ pub(crate) async fn create_txn_chunk(
     chunk_id: u64,
     dfs: Arc<dyn Dfs>,
     req: Request<Body>,
-    encryption_key: Option<EncryptionKey>,
+    keyspace_id: u32,
+    keyspace_info: &KeyspaceInfo,
 ) -> hyper::Result<Response<Body>> {
     if *req.method() != http::Method::POST {
         return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
     }
+
+    // For keyspaces with `inner_key_off == 0`, keyspace prefix should be added to the keys.
+    // As this API always gets keys without prefix.
+    let extra_key_prefix = if keyspace_info.inner_key_off == 0 {
+        ApiV2::get_txn_keyspace_prefix(keyspace_id)
+    } else {
+        vec![]
+    };
+
     let body = get_body(req).await?;
     if body.len() < 4 {
         return Ok(make_response(StatusCode::BAD_REQUEST, "body is invalid"));
@@ -133,7 +141,7 @@ pub(crate) async fn create_txn_chunk(
     if ChecksumType::Crc32.checksum(body_buf) != checksum {
         return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
     }
-    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 4096, encryption_key);
+    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 4096, extra_key_prefix, keyspace_info.encryption_key.clone());
     while !body_buf.is_empty() {
         let key_len = body_buf.get_u16_le() as usize;
         let key = &body_buf[..key_len];
@@ -164,7 +172,7 @@ pub(crate) async fn create_txn_chunk(
 
 #[derive(Clone)]
 struct KeyspaceInfo {
-    available: bool,
+    inner_key_off: usize,
     encryption_key: Option<EncryptionKey>,
 }
 
@@ -201,20 +209,13 @@ impl TxnChunkHandler {
             return Err(box_err!("keyspace range mismatch"));
         }
 
-        let available = snapshot.inner_key_off == api_v2::KEYSPACE_PREFIX_LEN as u32;
-        let encryption_key = if available {
-            get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
+        let keyspace_info = KeyspaceInfo {
+            inner_key_off: snapshot.inner_key_off as usize,
+            encryption_key: get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
                 ctx.master_key
                     .decrypt_encryption_key(&exported_key)
                     .unwrap()
-            })
-        } else {
-            None
-        };
-
-        let keyspace_info = KeyspaceInfo {
-            available,
-            encryption_key,
+            }),
         };
         self.keyspaces.insert(keyspace_id, keyspace_info.clone());
         Ok(keyspace_info)
