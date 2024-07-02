@@ -158,7 +158,7 @@ mod tests {
     };
 
     fn new_key(i: i32) -> String {
-        format!("key{:05}", i)
+        format!("t_key{:05}", i)
     }
 
     fn new_val(i: i32) -> String {

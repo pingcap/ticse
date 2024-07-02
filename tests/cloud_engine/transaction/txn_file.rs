@@ -3,13 +3,16 @@
 use std::{ops::Range, sync::Arc, thread, time::Duration};
 
 use anyhow::{self, bail};
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::{executor::block_on, future::join_all};
 use kvengine::{
-    dfs,
-    dfs::{Dfs, FileType},
-    table::txn_file::{TxnChunkBuilder, OP_PUT},
+    dfs::{self, Dfs, FileType},
+    table::{
+        txn_file::{TxnChunkBuilder, OP_PUT},
+        NoPrefixKey,
+    },
 };
 use kvproto::{
     kvrpcpb,
@@ -19,6 +22,7 @@ use kvproto::{
     },
 };
 use pd_client::PdClient;
+use rstest::rstest;
 use security::SecurityConfig;
 use test_cloud_server::{
     client,
@@ -40,8 +44,9 @@ use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_key, i_to_val, i_to_v
 const NODES_COUNT: usize = 3;
 const KEYSPACE_ID: u32 = 10;
 
-#[test]
-fn test_txn_file_commands() {
+#[rstest]
+#[case::key_off_4(KEYSPACE_PREFIX_LEN)]
+fn test_txn_file_commands(#[case] inner_key_off: usize) {
     test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
@@ -53,7 +58,7 @@ fn test_txn_file_commands() {
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
     let primary_lock = i_to_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -99,7 +104,7 @@ fn test_txn_file_commands() {
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
     let primary_lock = i_to_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -119,7 +124,7 @@ fn test_txn_file_commands() {
 
     // test resolve lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
     let primary_lock = i_to_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -139,7 +144,7 @@ fn test_txn_file_commands() {
 
     // test success 2pc.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
     let primary_lock = i_to_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -168,12 +173,12 @@ fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
     let cases = vec![
-        // size_factor, write_method, enable_encryption
-        (10, TxnWriteMethod::FileBased, false),
-        (10, TxnWriteMethod::FileBased, true),
+        // size_factor, write_method, enable_encryption, inner_key_off
+        (10, TxnWriteMethod::FileBased, false, KEYSPACE_PREFIX_LEN),
+        (10, TxnWriteMethod::FileBased, true, KEYSPACE_PREFIX_LEN),
         // Regression tests:
-        (1, TxnWriteMethod::FileBased, false),
-        (1, TxnWriteMethod::Normal, false),
+        (1, TxnWriteMethod::FileBased, false, KEYSPACE_PREFIX_LEN),
+        (1, TxnWriteMethod::Normal, false, KEYSPACE_PREFIX_LEN),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -183,9 +188,14 @@ fn test_txn_file_basic() {
         .build()
         .unwrap();
     let mut handles = Vec::with_capacity(cases.len());
-    for (size_factor, txn_write_method, enable_encryption) in cases {
+    for (size_factor, txn_write_method, enable_encryption, inner_key_off) in cases {
         handles.push(rt.spawn_blocking(move || {
-            test_txn_file_basic_impl(size_factor, txn_write_method, enable_encryption)
+            test_txn_file_basic_impl(
+                size_factor,
+                txn_write_method,
+                enable_encryption,
+                inner_key_off,
+            )
         }));
     }
     rt.block_on(join_all(handles));
@@ -195,6 +205,7 @@ fn test_txn_file_basic_impl(
     size_factor: usize,
     write_method: TxnWriteMethod,
     enable_encryption: bool,
+    _inner_key_off: usize,
 ) {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -534,10 +545,10 @@ fn test_txn_file_abnormal() {
     test_util::init_log_for_test();
 
     let cases = vec![
-        (10, true), // data_count, use_txn_file
-        (100, true),
+        (10, true, KEYSPACE_PREFIX_LEN), // data_count, use_txn_file
+        (100, true, KEYSPACE_PREFIX_LEN),
         // To verify that the behavior is the same as normal txn.
-        (100, false),
+        (100, false, KEYSPACE_PREFIX_LEN),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -548,14 +559,16 @@ fn test_txn_file_abnormal() {
         .unwrap();
     let handles = cases
         .into_iter()
-        .map(|(data_count, use_txn_file)| {
-            rt.spawn_blocking(move || test_txn_file_abnormal_impl(data_count, use_txn_file))
+        .map(|(data_count, use_txn_file, inner_key_off)| {
+            rt.spawn_blocking(move || {
+                test_txn_file_abnormal_impl(data_count, use_txn_file, inner_key_off)
+            })
         })
         .collect::<Vec<_>>();
     rt.block_on(join_all(handles));
 }
 
-fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
+fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool, _inner_key_off: usize) {
     let write_method = if use_txn_file {
         TxnWriteMethod::FileBased
     } else {
@@ -919,8 +932,9 @@ fn test_txn_file_move_down() {
     oss.shutdown();
 }
 
-#[test]
-fn test_txn_file_merge() {
+#[rstest]
+#[case::key_off_4(KEYSPACE_PREFIX_LEN)]
+fn test_txn_file_merge(#[case] inner_key_off: usize) {
     test_util::init_log_for_test();
 
     let cases = vec![
@@ -930,11 +944,11 @@ fn test_txn_file_merge() {
     ];
 
     for ranges in cases {
-        test_txn_file_merge_impl(ranges);
+        test_txn_file_merge_impl(ranges, inner_key_off);
     }
 }
 
-fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>) {
+fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, inner_key_off: usize) {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -944,7 +958,7 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>) {
     let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
 
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 500);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 500, inner_key_off);
     assert_eq!(chunk_ids.len(), 5);
     let primary_lock = i_to_key(0);
 
@@ -971,18 +985,26 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>) {
     cluster.stop();
 }
 
-fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
+fn build_txn_files(
+    dfs: &Arc<dyn Dfs>,
+    start_ts: u64,
+    start: usize,
+    end: usize,
+    inner_key_off: usize,
+) -> Vec<u64> {
     let mut chunk_ids = vec![];
     let mut chunk_id = start_ts + 1;
-    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
+    let mut txn_chunk_builder =
+        TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, inner_key_off);
     for i in start..end {
         let key = i_to_key(i);
         let val = i_to_val(i);
-        txn_chunk_builder.add_entry(&key, OP_PUT, &val);
+        txn_chunk_builder.add_entry(NoPrefixKey(&key), OP_PUT, &val);
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
             txn_chunk_builder.finish(&mut data_buf);
-            txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
+            txn_chunk_builder =
+                TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, inner_key_off);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()
                 .block_on(dfs.create(chunk_id, Bytes::from(data_buf), opts))

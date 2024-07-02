@@ -74,6 +74,10 @@ pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
     format!("xkey_{:08}", i).into_bytes()
 }
 
+pub(crate) fn _i_to_tidb_key(i: usize) -> Vec<u8> {
+    format!("t_key_{:08}", i).into_bytes()
+}
+
 pub(crate) fn i_to_val(i: usize) -> Vec<u8> {
     format!("val_{:03}", i).into_bytes().repeat(3)
 }

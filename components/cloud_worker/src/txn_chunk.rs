@@ -2,17 +2,16 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use api_version::{api_v2, api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use dashmap::DashMap;
 use http::{header, Request, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
-    dfs,
-    dfs::Dfs,
+    dfs::{self, Dfs},
     get_shard_property,
-    table::{txn_file::TxnChunkBuilder, ChecksumType, InnerKey},
+    table::{txn_file::TxnChunkBuilder, ChecksumType, NoPrefixKey},
     ENCRYPTION_KEY,
 };
 use load_data::task::get_shard_meta;
@@ -68,7 +67,7 @@ pub(crate) async fn handle_txn_chunk(
         }
     };
 
-    // TODO: remove
+    // TODO: remove this API after client-go is updated.
     if *req.method() == http::Method::GET {
         let resp = GetAvailabilityResp { available: true };
         let json = serde_json::to_string(&resp).unwrap();
@@ -87,14 +86,7 @@ pub(crate) async fn handle_txn_chunk(
             ));
         }
     };
-    create_txn_chunk(
-        chunk_id,
-        ctx.s3fs.clone(),
-        req,
-        keyspace_id: u32,
-        &keyspace_info,
-    )
-    .await
+    create_txn_chunk(chunk_id, ctx.s3fs.clone(), req, keyspace_id, &keyspace_info).await
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
@@ -144,7 +136,7 @@ pub(crate) async fn create_txn_chunk(
         let val_len = body_buf.get_u32_le() as usize;
         let val = &body_buf[..val_len];
         body_buf.advance(val_len);
-        txn_chunk_builder.add_entry(key, op, val);
+        txn_chunk_builder.add_entry(NoPrefixKey(key), op, val);
     }
     drop(body);
     let mut txn_chunk_buf = vec![];
@@ -165,7 +157,7 @@ pub(crate) async fn create_txn_chunk(
 }
 
 #[derive(Clone)]
-struct KeyspaceInfo {
+pub(crate) struct KeyspaceInfo {
     inner_key_off: usize,
     encryption_key: Option<EncryptionKey>,
 }
@@ -222,6 +214,7 @@ impl TxnChunkHandler {
 mod tests {
     use std::{ops::Deref, sync::Arc};
 
+    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::{Buf, BufMut};
     use futures::StreamExt;
     use http::Method;
@@ -234,7 +227,7 @@ mod tests {
         Iterator, UserMeta, GLOBAL_SHARD_END_KEY,
     };
 
-    use crate::txn_chunk::{create_txn_chunk, CreateTxnChunkResp};
+    use crate::txn_chunk::{create_txn_chunk, CreateTxnChunkResp, KeyspaceInfo};
 
     #[test]
     fn test_create_txn_chunk() {
@@ -257,9 +250,19 @@ mod tests {
             .method(Method::POST)
             .body(hyper::Body::from(req_body))
             .unwrap();
+        let keyspace_info = KeyspaceInfo {
+            inner_key_off: KEYSPACE_PREFIX_LEN,
+            encryption_key: None,
+        };
         let mut res = dfs
             .get_runtime()
-            .block_on(create_txn_chunk(chunk_id, dfs.clone(), req, None))
+            .block_on(create_txn_chunk(
+                chunk_id,
+                dfs.clone(),
+                req,
+                0,
+                &keyspace_info,
+            ))
             .unwrap();
         assert!(res.status().is_success());
         let body = dfs

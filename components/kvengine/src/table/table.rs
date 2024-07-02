@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt::{Debug, Formatter},
+    fmt::{self, Debug, Formatter},
     iter::Iterator as StdIterator,
     mem::size_of,
     ops::Deref,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -548,6 +548,26 @@ impl Deref for InnerKey<'_> {
 
     fn deref(&self) -> &[u8] {
         self.key
+    }
+}
+
+pub struct OwnedInnerKey {
+    inner: Bytes,
+}
+
+impl Debug for OwnedInnerKey {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", &self.inner)
+    }
+}
+
+impl OwnedInnerKey {
+    pub fn new(inner: Bytes) -> Self {
+        Self { inner }
+    }
+
+    pub fn as_ref(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.inner)
     }
 }
 
