@@ -144,7 +144,6 @@ impl SkipListExt {
 mod tests {
     use std::{ops::Deref, sync::Arc};
 
-    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::Bytes;
 
     use crate::{
@@ -182,7 +181,7 @@ mod tests {
     }
 
     fn build_txn_file_chunk_data(chunk_id: u64, keys: Vec<i32>) -> Bytes {
-        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, KEYSPACE_PREFIX_LEN);
+        let mut batch_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, true);
         for i in keys {
             let key = new_key(i);
             let val = new_val(i);

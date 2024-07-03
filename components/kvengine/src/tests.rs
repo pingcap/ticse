@@ -21,7 +21,9 @@ use kvenginepb as pb;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rand::prelude::*;
+use rstest::rstest;
 use security::SecurityManager;
+use table::test_util::InnerKeyBuilder;
 use tempfile::TempDir;
 use tikv_util::{mpsc, time::Instant};
 
@@ -48,6 +50,8 @@ macro_rules! unwrap_or_return {
         }
     };
 }
+
+const KEYSPACE_ID: u32 = 42;
 
 const DEF_BLOCK_SIZE: usize = 4 << 10;
 const DEF_MIN_BLOB_SIZE: u32 = 64;
@@ -1204,26 +1208,32 @@ fn test_l0table_ignore_lock() {
     assert!(l0table_ignore_lock.is_none());
 }
 
-#[test]
-fn test_txn_file() {
+#[rstest]
+#[case::base(None, true)]
+#[case::enc(Some(generate_encryption_key()), true)]
+#[case::disable_key_off(None, false)]
+fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    test_txn_file_impl(None);
-    test_txn_file_impl(Some(&generate_encryption_key()));
-}
-
-fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
-    let (engine, tx) = new_test_engine();
+    let enc_key = enc_key.as_ref();
+    let kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+    let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
     let chunk_id = 200;
-    build_txn_chunk(&engine, 200, 300, chunk_id, enc_key);
+    build_txn_chunk(&engine, 200, 300, chunk_id, enc_key, enable_inner_key_off);
+    let primary = kb.get_outer_key("", 0);
     let mut wb = WriteBatch::new(1, 0);
-    let txn_file_refs = make_txn_file_refs(1000, vec![chunk_id], make_lock_prefix(200), vec![]);
+    let txn_file_refs = make_txn_file_refs(
+        1000,
+        vec![chunk_id],
+        make_lock_prefix(primary.clone(), 200),
+        vec![],
+    );
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
     engine
         .txn_chunk_mgr
         .prepare(chunk_id, enc_key.cloned())
         .unwrap();
     write_data(wb, &tx);
-    verify_lock(&engine, 200, 300);
+    verify_lock(&engine, 200, 300, &kb);
 
     // rollback the txn file.
     let txn_file_refs = make_txn_file_refs(1000, vec![chunk_id], vec![], make_user_meta(1000, 0));
@@ -1236,12 +1246,19 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
 
     // concurrent txn files.
     let txn1_chunk_id = 201;
-    build_txn_chunk(&engine, 200, 300, txn1_chunk_id, enc_key);
+    build_txn_chunk(
+        &engine,
+        200,
+        300,
+        txn1_chunk_id,
+        enc_key,
+        enable_inner_key_off,
+    );
     let txn1_start_ts = 1003;
     let txn1_lock = make_txn_file_refs(
         txn1_start_ts,
         vec![txn1_chunk_id],
-        make_lock_prefix(txn1_start_ts),
+        make_lock_prefix(primary.clone(), txn1_start_ts),
         vec![],
     );
     let mut wb = WriteBatch::new(1, 0);
@@ -1252,12 +1269,19 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
         .unwrap();
     write_data(wb, &tx);
     let txn2_chunk_id = 202;
-    build_txn_chunk(&engine, 300, 400, txn2_chunk_id, enc_key);
+    build_txn_chunk(
+        &engine,
+        300,
+        400,
+        txn2_chunk_id,
+        enc_key,
+        enable_inner_key_off,
+    );
     let txn2_start_ts = 1004;
     let txn2_lock = make_txn_file_refs(
         txn2_start_ts,
         vec![txn2_chunk_id],
-        make_lock_prefix(txn2_start_ts),
+        make_lock_prefix(primary.clone(), txn2_start_ts),
         vec![],
     );
     let mut wb = WriteBatch::new(1, 0);
@@ -1267,7 +1291,7 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
         .prepare_txn_chunks(vec![txn2_chunk_id], enc_key.cloned())
         .unwrap();
     write_data(wb, &tx);
-    verify_lock(&engine, 200, 400);
+    verify_lock(&engine, 200, 400, &kb);
 
     let txn1_commit = make_txn_file_refs(
         txn1_start_ts,
@@ -1278,12 +1302,19 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn1_commit);
     write_data(wb, &tx);
-    verify_write(&engine, 200, 300);
-    verify_lock(&engine, 300, 400);
+    verify_write(&engine, 200, 300, &kb);
+    verify_lock(&engine, 300, 400, &kb);
 
     let conflict_chunk_id = 203;
     let conflict_start_ts = 999;
-    build_txn_chunk(&engine, 250, 350, conflict_chunk_id, enc_key);
+    build_txn_chunk(
+        &engine,
+        250,
+        350,
+        conflict_chunk_id,
+        enc_key,
+        enable_inner_key_off,
+    );
     engine
         .txn_chunk_mgr
         .prepare(conflict_chunk_id, enc_key.cloned())
@@ -1293,7 +1324,7 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
     let conflict_ctx = TxnCtx::new(
         vec![].into(),
-        make_lock_prefix(conflict_start_ts).into(),
+        make_lock_prefix(primary, conflict_start_ts).into(),
         conflict_start_ts,
         lower_bound,
         upper_bound,
@@ -1308,10 +1339,10 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let (key, um) = snap
         .get_txn_file_conflict_write(&conflict_txn_file)
         .unwrap();
-    assert_eq!(key, i_to_tidb_key(250).into_bytes());
+    assert_eq!(key, kb.get_outer_key("", 250));
     assert_eq!(um.start_ts, txn1_start_ts);
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
-    assert_eq!(key, i_to_tidb_key(300).into_bytes());
+    assert_eq!(key, kb.get_outer_key("", 300));
     assert_eq!(lock.ts.into_inner(), txn2_start_ts);
 
     let empty_txn_file = TxnFile::new(
@@ -1337,8 +1368,8 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
         thread::sleep(Duration::from_secs(1));
     }
     assert!(flushed);
-    verify_write(&engine, 200, 300);
-    verify_lock(&engine, 300, 400);
+    verify_write(&engine, 200, 300, &kb);
+    verify_lock(&engine, 300, 400, &kb);
 
     let txn2_commit = make_txn_file_refs(
         txn2_start_ts,
@@ -1349,7 +1380,7 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn2_commit);
     write_data(wb, &tx);
-    verify_write(&engine, 200, 400);
+    verify_write(&engine, 200, 400, &kb);
     flushed = false;
     for _ in 0..10 {
         let shard = engine.get_shard(1).unwrap();
@@ -1361,30 +1392,41 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
         thread::sleep(Duration::from_secs(1));
     }
     assert!(flushed);
-    verify_write(&engine, 200, 400);
+    verify_write(&engine, 200, 400, &kb);
 }
 
-#[test]
-fn test_txn_file_multiple() {
+#[rstest]
+#[case::base(None, true)]
+#[case::enc(Some(generate_encryption_key()), true)]
+#[case::disable_key_off(None, false)]
+fn test_txn_file_multiple(
+    #[case] enc_key: Option<EncryptionKey>,
+    #[case] enable_inner_key_off: bool,
+) {
     ::test_util::init_log_for_test();
-    test_txn_file_multiple_impl(None);
-    test_txn_file_multiple_impl(Some(&generate_encryption_key()));
-}
-
-fn test_txn_file_multiple_impl(enc_key: Option<&EncryptionKey>) {
-    let (engine, tx) = new_test_engine();
+    let enc_key = enc_key.as_ref();
+    let kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+    let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
 
     let chunks_id: Vec<u64> = (100..500).step_by(10).collect();
+    let primary = kb.get_outer_key("", 0);
     let start_ts = 2000;
     for &chunk_id in &chunks_id {
         let start = chunk_id as usize;
-        build_txn_chunk(&engine, start, start + 10, chunk_id, enc_key);
+        build_txn_chunk(
+            &engine,
+            start,
+            start + 10,
+            chunk_id,
+            enc_key,
+            enable_inner_key_off,
+        );
     }
     let mut wb = WriteBatch::new(1, 0);
     let txn_file_refs = make_txn_file_refs(
         start_ts,
         chunks_id.clone(),
-        make_lock_prefix(start_ts),
+        make_lock_prefix(primary, start_ts),
         vec![],
     );
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
@@ -1393,7 +1435,7 @@ fn test_txn_file_multiple_impl(enc_key: Option<&EncryptionKey>) {
         .prepare_txn_chunks(chunks_id.clone(), enc_key.cloned())
         .unwrap();
     write_data(wb, &tx);
-    verify_lock(&engine, 100, 500);
+    verify_lock(&engine, 100, 500, &kb);
 
     let txn4_commit = make_txn_file_refs(
         start_ts,
@@ -1404,7 +1446,7 @@ fn test_txn_file_multiple_impl(enc_key: Option<&EncryptionKey>) {
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn4_commit);
     write_data(wb, &tx);
-    verify_write(&engine, 100, 500);
+    verify_write(&engine, 100, 500, &kb);
 }
 
 fn build_txn_chunk(
@@ -1413,11 +1455,14 @@ fn build_txn_chunk(
     end: usize,
     id: u64,
     enc_key: Option<&EncryptionKey>,
+    enable_inner_key_off: bool,
 ) {
-    let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned(), 0, KEYSPACE_PREFIX_LEN);
+    let kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+    let mut chunk_builder =
+        TxnChunkBuilder::new(id, 10, enc_key.cloned(), KEYSPACE_ID, enable_inner_key_off);
     for i in start..end {
-        let key_str = i_to_tidb_key(i as i32);
-        chunk_builder.add_entry(NoPrefixKey(key_str.as_bytes()), OP_PUT, key_str.as_bytes());
+        let key = kb.get_no_prefix_key("", i);
+        chunk_builder.add_entry(NoPrefixKey(&key), OP_PUT, &key);
     }
     let mut buf = vec![];
     chunk_builder.finish(&mut buf);
@@ -1450,11 +1495,11 @@ fn make_txn_file_refs(
     txn_file_refs.write_to_bytes().unwrap()
 }
 
-fn make_lock_prefix(start_ts: u64) -> Vec<u8> {
+fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
     let min_commit_ts = start_ts + 1;
     let mut lock = txn_types::Lock::new(
         txn_types::LockType::Put,
-        b"t_key".to_vec(),
+        primary,
         start_ts.into(),
         3000,
         None,
@@ -1470,43 +1515,45 @@ fn make_user_meta(start_ts: u64, commit_ts: u64) -> Vec<u8> {
     UserMeta::new(start_ts, commit_ts).to_array().to_vec()
 }
 
-fn verify_lock(engine: &TestEngine, start: usize, end: usize) {
+fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &InnerKeyBuilder) {
     let snap = engine.get_snap_access(1).unwrap();
     for i in start..end {
-        let key = i_to_tidb_key(i as i32);
-        let item = snap.get(LOCK_CF, key.as_bytes(), 0);
+        let key = kb.get_outer_key("", i);
+        let val = kb.get_no_prefix_key("", i);
+        let item = snap.get(LOCK_CF, &key, 0);
         assert!(item.is_valid());
         let lock = txn_types::Lock::parse(item.get_value()).unwrap();
-        assert_eq!(lock.primary, b"t_key".to_vec());
+        assert_eq!(lock.primary, kb.get_outer_key("", 0));
         assert!(lock.is_txn_file);
-        assert_eq!(lock.short_value.unwrap().as_slice(), key.as_bytes());
+        assert_eq!(lock.short_value.unwrap(), val.as_slice());
     }
     let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
     it.rewind();
     let mut i = start;
     while it.valid() {
         let lock = txn_types::Lock::parse(it.val()).unwrap();
-        let key = i_to_tidb_key(i as i32);
-        assert_eq!(lock.short_value.unwrap().as_slice(), key.as_bytes());
+        let val = kb.get_no_prefix_key("", i);
+        assert_eq!(lock.short_value.unwrap(), val.as_slice());
         it.next();
         i += 1;
     }
     assert_eq!(i, end);
 }
 
-fn verify_write(engine: &TestEngine, start: usize, end: usize) {
+fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &InnerKeyBuilder) {
     let snap = engine.get_snap_access(1).unwrap();
     for i in start..end {
-        let key = i_to_tidb_key(i as i32);
-        let item = snap.get(WRITE_CF, key.as_bytes(), u64::MAX);
-        assert_eq!(item.get_value(), key.as_bytes());
+        let key = kb.get_outer_key("", i);
+        let val = kb.get_no_prefix_key("", i);
+        let item = snap.get(WRITE_CF, &key, u64::MAX);
+        assert_eq!(item.get_value(), val.as_slice());
     }
     let mut it = snap.new_iterator(WRITE_CF, false, false, None, false);
     it.rewind();
     let mut i = start;
     while it.valid() {
-        let key = i_to_tidb_key(i as i32);
-        assert_eq!(it.val(), key.as_bytes());
+        let val = kb.get_no_prefix_key("", i);
+        assert_eq!(it.val(), val.as_slice());
         it.next();
         i += 1;
     }
@@ -1539,7 +1586,7 @@ impl Deref for EngineTester {
 
 impl EngineTester {
     fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
-        let initial_cs = new_initial_cs();
+        let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
@@ -1767,14 +1814,21 @@ impl Splitter {
     }
 }
 
-fn new_initial_cs() -> pb::ChangeSet {
+fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(1);
     cs.set_shard_ver(1);
     cs.set_sequence(1);
     let mut snap = pb::Snapshot::new();
     snap.set_base_version(1);
-    snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+    if enable_inner_key_off {
+        let (start, end) = api_version::ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        snap.set_outer_start(start);
+        snap.set_outer_end(end);
+        snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+    } else {
+        snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+    }
     let props = snap.mut_properties();
     props.shard_id = 1;
     cs.set_snapshot(snap);
@@ -1818,10 +1872,6 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
     } else {
         format!("key{:0>1$}", i, 6)
     }
-}
-
-fn i_to_tidb_key(i: i32) -> String {
-    format!("t_key{:0>1$}", i, 6)
 }
 
 fn new_table(

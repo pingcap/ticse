@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use api_version::ApiV2;
+use api_version::{api_v2, ApiV2};
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use dashmap::DashMap;
@@ -126,7 +126,7 @@ pub(crate) async fn create_txn_chunk(
         4096,
         keyspace_info.encryption_key.clone(),
         keyspace_id,
-        keyspace_info.inner_key_off,
+        keyspace_info.enable_inner_key_off,
     );
     while !body_buf.is_empty() {
         let key_len = body_buf.get_u16_le() as usize;
@@ -158,7 +158,7 @@ pub(crate) async fn create_txn_chunk(
 
 #[derive(Clone)]
 pub(crate) struct KeyspaceInfo {
-    inner_key_off: usize,
+    enable_inner_key_off: bool,
     encryption_key: Option<EncryptionKey>,
 }
 
@@ -195,15 +195,20 @@ impl TxnChunkHandler {
             return Err(box_err!("keyspace range mismatch"));
         }
 
+        let enable_inner_key_off = snapshot.inner_key_off > 0;
+        if enable_inner_key_off {
+            assert_eq!(snapshot.inner_key_off, api_v2::KEYSPACE_PREFIX_LEN as u32);
+        }
+        let encryption_key =
+            get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
+                ctx.master_key
+                    .decrypt_encryption_key(&exported_key)
+                    .unwrap()
+            });
+
         let keyspace_info = KeyspaceInfo {
-            inner_key_off: snapshot.inner_key_off as usize,
-            encryption_key: get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(
-                |exported_key| {
-                    ctx.master_key
-                        .decrypt_encryption_key(&exported_key)
-                        .unwrap()
-                },
-            ),
+            enable_inner_key_off,
+            encryption_key,
         };
         self.keyspaces.insert(keyspace_id, keyspace_info.clone());
         Ok(keyspace_info)
@@ -214,7 +219,6 @@ impl TxnChunkHandler {
 mod tests {
     use std::{ops::Deref, sync::Arc};
 
-    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::{Buf, BufMut};
     use futures::StreamExt;
     use http::Method;
@@ -251,7 +255,7 @@ mod tests {
             .body(hyper::Body::from(req_body))
             .unwrap();
         let keyspace_info = KeyspaceInfo {
-            inner_key_off: KEYSPACE_PREFIX_LEN,
+            enable_inner_key_off: true,
             encryption_key: None,
         };
         let mut res = dfs

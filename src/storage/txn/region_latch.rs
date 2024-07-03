@@ -184,7 +184,7 @@ impl RegionTxnLatch {
 
 #[cfg(test)]
 mod tests {
-    use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+    use api_version::ApiV2;
     use kvengine::{
         table::{
             sstable::InMemFile, InnerKey, NoPrefixKey, TxnChunk, TxnChunkBuilder, TxnCtx,
@@ -303,8 +303,7 @@ mod tests {
     }
 
     fn make_txn_chunk(start: usize, end: usize, chunk_id: u64) -> TxnChunk {
-        let mut txn_chunk_builder =
-            TxnChunkBuilder::new(chunk_id, 10, None, 0, KEYSPACE_PREFIX_LEN);
+        let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, true);
         for i in start..end {
             let key = i_to_key(i);
             txn_chunk_builder.add_entry(NoPrefixKey(&key), OP_PUT, &key);

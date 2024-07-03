@@ -3,7 +3,6 @@
 use std::{ops::Range, sync::Arc, thread, time::Duration};
 
 use anyhow::{self, bail};
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::{executor::block_on, future::join_all};
@@ -51,11 +50,6 @@ const KEYSPACE_ID: u32 = 10;
 #[case::disable_key_off(false)]
 fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
     test_util::init_log_for_test();
-    let inner_key_off = if enable_inner_key_off {
-        KEYSPACE_PREFIX_LEN
-    } else {
-        0
-    };
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
         conf.enable_inner_key_offset = enable_inner_key_off;
     });
@@ -80,7 +74,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
@@ -155,7 +149,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
     let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -185,7 +179,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test resolve lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
     let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -215,7 +209,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test success 2pc.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
     let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -1040,11 +1034,6 @@ fn test_txn_file_merge(#[case] enable_inner_key_off: bool) {
 }
 
 fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, enable_inner_key_off: bool) {
-    let inner_key_off = if enable_inner_key_off {
-        KEYSPACE_PREFIX_LEN
-    } else {
-        0
-    };
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, mut conf| {
         conf.enable_inner_key_offset = enable_inner_key_off;
     });
@@ -1063,7 +1052,7 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, enable_inner_key_off: boo
     client.split_keyspace(KEYSPACE_ID);
 
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 500, inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 500, enable_inner_key_off);
     assert_eq!(chunk_ids.len(), 5);
 
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
@@ -1114,12 +1103,12 @@ fn build_txn_files(
     start_ts: u64,
     start: usize,
     end: usize,
-    inner_key_off: usize,
+    enable_inner_key_off: bool,
 ) -> Vec<u64> {
     let mut chunk_ids = vec![];
     let mut chunk_id = start_ts + 1;
     let mut txn_chunk_builder =
-        TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, inner_key_off);
+        TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, enable_inner_key_off);
     for i in start..end {
         let key = i_to_tidb_key(i);
         let val = i_to_val(i);
@@ -1128,7 +1117,7 @@ fn build_txn_files(
             let mut data_buf = vec![];
             txn_chunk_builder.finish(&mut data_buf);
             txn_chunk_builder =
-                TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, inner_key_off);
+                TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, enable_inner_key_off);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()
                 .block_on(dfs.create(chunk_id, Bytes::from(data_buf), opts))
