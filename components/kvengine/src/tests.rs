@@ -21,9 +21,11 @@ use kvenginepb as pb;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rand::prelude::*;
+use rstest::rstest;
 use security::SecurityManager;
 use tempfile::TempDir;
 use tikv_util::{mpsc, time::Instant};
+use util::test_util::KeyBuilder;
 
 use crate::{
     dfs::{FileType, InMemFs},
@@ -592,22 +594,23 @@ fn test_truncate_ts() {
 #[test]
 fn test_lost_tombstone_issue() {
     ::test_util::init_log_for_test();
+    let mut kb = KeyBuilder::new(KEYSPACE_ID, false, "");
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals, &mut kb),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, true, &mut saved_vals),
+        new_table(&engine, 12, 50, 150, 102, true, &mut saved_vals, &mut kb),
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 120, 200, 103, false, &mut saved_vals),
+        new_table(&engine, 13, 120, 200, 103, false, &mut saved_vals, &mut kb),
         1,
     );
     let data = ShardData::new(
@@ -644,12 +647,13 @@ fn test_lost_tombstone_issue() {
 #[test]
 fn test_read_iterator_all_versions() {
     ::test_util::init_log_for_test();
+    let mut kb = KeyBuilder::new(KEYSPACE_ID, false, "");
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let cf = 0;
 
     let mut cf_builder = ShardCfBuilder::new(cf);
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     // 0..50 has only version 101
     // 50..70 has version 101 and 102
@@ -657,15 +661,15 @@ fn test_read_iterator_all_versions() {
     // 90..100 has version 101 and 102
     // 100..150 has version 102
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals, &mut kb),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals, &mut kb),
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals, &mut kb),
         1,
     );
 
@@ -709,26 +713,24 @@ fn test_read_iterator_all_versions() {
     let mut expected_keys_iter = expected_keys.iter();
 
     while iter.valid() {
-        let key = i_to_key(expected_keys_iter.next().unwrap().to_owned(), 0);
-        assert_eq!(iter.key(), key.as_bytes());
-        assert_eq!(iter.val(), key.repeat(2).as_bytes());
+        let key = kb.i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
+        assert_eq!(iter.key(), key.as_slice());
+        assert_eq!(iter.val(), key.repeat(2).as_slice());
         iter.next();
     }
 }
 
-#[test]
-fn test_level_overlapping_tables() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    test_level_overlapping_tables_impl(false);
-    test_level_overlapping_tables_impl(true);
-}
-
-fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
+    let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "");
     let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     let table_ranges: Vec<(usize, usize)> = vec![(10, 20), (50, 100), (120, 200)];
     for (i, (start, end)) in table_ranges.into_iter().enumerate() {
@@ -741,6 +743,7 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
                 i as u64 + 100,
                 false,
                 &mut saved_vals,
+                &mut kb,
             ),
             1, // level
         );
@@ -761,10 +764,10 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
 
     let cf0 = data.get_cf(0);
     let level1 = cf0.get_level(1);
-    let get_overlapping_tables = |start: i32, end: i32| -> (usize, usize) {
+    let mut get_overlapping_tables = |start: i32, end: i32| -> (usize, usize) {
         level1.overlapping_tables_exclusive_end(
-            InnerKey::from_inner_buf(&i_to_key(start, 0).into_bytes()),
-            InnerKey::from_inner_buf(&i_to_key(end, 0).into_bytes()),
+            kb.i_to_inner_key(start).as_ref(),
+            kb.i_to_inner_key(end).as_ref(),
         )
     };
 
@@ -804,20 +807,18 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
     assert_eq!(get_overlapping_tables(200, 300), (3, 3));
 }
 
-#[test]
-fn test_get_suggest_split_key() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    test_get_suggest_split_key_impl(false);
-    test_get_suggest_split_key_impl(true);
-}
-
-fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
+    let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "");
     let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(30, 0).into_bytes(),
-        &i_to_key(600, 0).into_bytes(),
+        &kb.i_to_outer_key(30),
+        &kb.i_to_outer_key(600),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -831,11 +832,15 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
 
     let cases: Vec<(
         Vec<(usize, usize)>,
-        Vec<(i32, i32)>, // table ranges
-        Option<i32>,     // expected suggest split key,
+        Vec<(i32, i32)>,            // table ranges
+        (Option<i32>, Option<i32>), // expected suggest split key, inner key off (enable,disable)
     )> = vec![
-        (vec![], vec![(20, 50)], None),
-        (vec![], vec![(20, 50), (100, 150), (150, 180)], Some(150)),
+        (vec![], vec![(20, 50)], (None, None)),
+        (
+            vec![],
+            vec![(20, 50), (100, 150), (150, 180)],
+            (Some(150), Some(150)),
+        ),
         (
             vec![],
             vec![
@@ -845,7 +850,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (180, 300), // in range
                 (300, 400),
             ],
-            Some(180),
+            (Some(180), Some(180)),
         ),
         (
             vec![],
@@ -853,22 +858,22 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (20, 50),
                 (100, 150), // in range, key in block
             ],
-            Some(100),
+            (Some(100), Some(100)),
         ),
         (
             vec![(50, 400), (60, 460), (70, 670)], // L0 only
             vec![],
-            Some(320),
+            (Some(320), Some(270)),
         ),
         (
             vec![(70, 370)], // L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            Some(100),
+            (Some(100), Some(100)),
         ),
         (
             vec![(80, 380), (190, 570)], // more L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            Some(333),
+            (Some(333), Some(280)),
         ),
     ];
     let mut id_alloc = 1000;
@@ -882,12 +887,20 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
             } else {
                 ([0, start, 0], [0, end, 0])
             };
-            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_file = new_l0table_file(
+                &engine,
+                id,
+                begins,
+                ends,
+                id,
+                [false, false, false],
+                &mut kb,
+            );
             let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
             l0_tables.push(l0_tbl);
         }
         let mut cf_builder = ShardCfBuilder::new(idx % 2);
-        let mut saved_vals: Vec<Rc<String>> = Vec::new();
+        let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
             cf_builder.add_table(
@@ -899,6 +912,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                     100 + i as u64,
                     false,
                     &mut saved_vals,
+                    &mut kb,
                 ),
                 1,
             );
@@ -920,29 +934,32 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
         shard.set_data_opt(data, false);
 
         let key = shard.get_suggest_split_key();
+        let expect_split_key = if enable_inner_key_off {
+            expect_split_key.0
+        } else {
+            expect_split_key.1
+        };
         assert_eq!(
             key.map(|k| k.to_vec()),
-            expect_split_key.map(|i| i_to_key(i, 0).into_bytes()),
+            expect_split_key.map(|i| kb.i_to_outer_key(i)),
             "case {}",
             idx
         );
     }
 }
 
-#[test]
-fn test_get_evenly_split_keys() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    test_get_evenly_split_keys_impl(false);
-    test_get_evenly_split_keys_impl(true);
-}
-
-fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
+    let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "");
     let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(30, 0).into_bytes(),
-        &i_to_key(600, 0).into_bytes(),
+        &kb.i_to_outer_key(30),
+        &kb.i_to_outer_key(600),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -958,15 +975,16 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
         Vec<(usize, usize)>, // l0 ranges
         Vec<(i32, i32)>,     // table ranges
         usize,               // split count
-        Option<Vec<i32>>,    // expected evenly split keys,
+        (Option<Vec<i32>>, Option<Vec<i32>>), /* expected evenly split keys, inner key off
+                              * (enable,disable) */
     )> = vec![
-        (vec![], vec![(20, 50), (50, 100)], 1, None),
-        (vec![], vec![(20, 50), (50, 100)], 2, None),
+        (vec![], vec![(20, 50), (50, 100)], 1, (None, None)),
+        (vec![], vec![(20, 50), (50, 100)], 2, (None, None)),
         (
             vec![],
             vec![(0, 20), (20, 50), (100, 150), (150, 180)],
             2,
-            Some(vec![150]),
+            (Some(vec![150]), Some(vec![150])),
         ),
         (
             vec![],
@@ -978,7 +996,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             1,
-            None,
+            (None, None),
         ),
         (
             vec![],
@@ -989,7 +1007,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             2,
-            Some(vec![180]),
+            (Some(vec![180]), Some(vec![180])),
         ),
         (
             vec![],
@@ -1000,7 +1018,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             3,
-            Some(vec![150, 180]),
+            (Some(vec![150, 180]), Some(vec![150, 180])),
         ),
         (
             vec![],
@@ -1012,7 +1030,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            Some(vec![150, 180, 300]),
+            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
         ),
         (
             vec![],
@@ -1024,7 +1042,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            Some(vec![150, 180, 300]),
+            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
         ),
         (
             vec![],
@@ -1036,25 +1054,25 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            Some(vec![150, 180, 300]),
+            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
         ),
         (
             vec![(100, 400), (200, 500), (300, 600), (400, 700)], // L0 only
             vec![],
             4,
-            Some(vec![456, 556]),
+            (Some(vec![456, 556]), Some(vec![406, 506])),
         ),
         (
             vec![(100, 400), (150, 550), (300, 700), (200, 800)], // L0 only
             vec![],
             4,
-            Some(vec![400, 456, 556]),
+            (Some(vec![400, 456, 556]), Some(vec![350, 406, 506])),
         ),
         (
             vec![(100, 800), (200, 900)], // L0 + L1+
             vec![(30, 80), (80, 100), (100, 130)],
             4,
-            Some(vec![100, 356, 456]),
+            (Some(vec![100, 356, 456]), Some(vec![306, 406, 512])),
         ),
     ];
     let mut id_alloc = 1000;
@@ -1070,12 +1088,20 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             } else {
                 ([0, start, 0], [0, end, 0])
             };
-            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
+            let l0_file = new_l0table_file(
+                &engine,
+                id,
+                begins,
+                ends,
+                id,
+                [false, false, false],
+                &mut kb,
+            );
             let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
             l0_tables.push(l0_tbl);
         }
         let mut cf_builder = ShardCfBuilder::new(idx % 2);
-        let mut saved_vals: Vec<Rc<String>> = Vec::new();
+        let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
             cf_builder.add_table(
@@ -1087,6 +1113,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                     100 + i as u64,
                     false,
                     &mut saved_vals,
+                    &mut kb,
                 ),
                 1, // level
             );
@@ -1108,11 +1135,16 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
         shard.set_data_opt(data, false);
 
         let split_keys = shard.get_evenly_split_keys(split_count);
+        let expect_split_keys = if enable_inner_key_off {
+            expect_split_keys.0
+        } else {
+            expect_split_keys.1
+        };
         assert_eq!(
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
                 .into_iter()
-                .map(|i| i_to_key(i, 0).into_bytes())
+                .map(|i| kb.i_to_outer_key(i))
                 .collect::<Vec<_>>()),
             "case {}",
             idx
@@ -1123,34 +1155,35 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
 #[test]
 fn test_refresh_stats() {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine();
+    let mut kb = KeyBuilder::new(KEYSPACE_ID, true, "");
+    let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE);
     let shard = engine.get_shard(1).unwrap();
 
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
     write_cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals, &mut kb),
         2,
     );
     write_cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals, &mut kb),
         1,
     );
 
     let mut lock_cf_builder = ShardCfBuilder::new(LOCK_CF);
     lock_cf_builder.add_table(
-        new_table(&engine, 21, 50, 150, 1001, false, &mut saved_vals),
+        new_table(&engine, 21, 50, 150, 1001, false, &mut saved_vals, &mut kb),
         2,
     );
     lock_cf_builder.add_table(
-        new_table(&engine, 22, 70, 90, 1002, true, &mut saved_vals),
+        new_table(&engine, 22, 70, 90, 1002, true, &mut saved_vals, &mut kb),
         1,
     );
 
     let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
     extra_cf_builder.add_table(
-        new_table(&engine, 31, 50, 150, 150, false, &mut saved_vals),
+        new_table(&engine, 31, 50, 150, 150, false, &mut saved_vals, &mut kb),
         1,
     );
 
@@ -1186,6 +1219,7 @@ fn test_refresh_stats() {
 #[test]
 fn test_l0table_ignore_lock() {
     ::test_util::init_log_for_test();
+    let mut kb = KeyBuilder::new(KEYSPACE_ID, false, "");
     let (engine, _) = new_test_engine();
     let file = new_l0table_file(
         &engine,
@@ -1194,6 +1228,7 @@ fn test_l0table_ignore_lock() {
         [0, 100, 0],
         100,
         [false, false, false],
+        &mut kb,
     );
 
     let l0table = L0Table::new(file.clone(), None, false, None).unwrap();
@@ -1835,7 +1870,8 @@ fn new_table(
     end: usize,
     version: u64,
     del: bool,
-    saved_vals: &mut Vec<Rc<String>>,
+    saved_vals: &mut Vec<Rc<Vec<u8>>>,
+    kb: &mut KeyBuilder,
 ) -> SsTable {
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
@@ -1851,17 +1887,17 @@ fn new_table(
         None,
     );
     for i in begin..end {
-        let key = i_to_key(i as i32, 0);
+        let key = kb.i_to_inner_key(i as i32);
         let val = if del {
             table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
         } else {
-            let val = Rc::new(key.repeat(2));
+            let val = Rc::new(key.as_ref().repeat(2));
             // Save the val with Rc, make sure the val_rc stay valid during the iterator
             // liftcycle.
             saved_vals.push(val.clone());
-            table::Value::new_with_meta_version(0, version, 0, val.as_bytes())
+            table::Value::new_with_meta_version(0, version, 0, &val)
         };
-        builder.add(InnerKey::from_inner_buf(key.as_bytes()), &val, None);
+        builder.add(key.as_ref(), &val, None);
     }
     let mut data_buf = Vec::new();
     builder.finish(0, &mut data_buf);
@@ -1880,6 +1916,7 @@ fn new_l0table_file(
     end: [usize; NUM_CFS],
     version: u64,
     del: [bool; NUM_CFS],
+    kb: &mut KeyBuilder,
 ) -> Arc<dyn File> {
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
@@ -1887,13 +1924,15 @@ fn new_l0table_file(
     let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32c, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
-            let key = i_to_key(i as i32, 0);
-            let val = if del[cf] {
-                table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
+            let key = kb.i_to_inner_key(i as i32);
+            if del[cf] {
+                let val = table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[]);
+                builder.add(cf, key.as_ref(), &val, None);
             } else {
-                table::Value::new_with_meta_version(0, version, 0, key.repeat(2).as_bytes())
-            };
-            builder.add(cf, InnerKey::from_inner_buf(key.as_bytes()), &val, None);
+                let val_buf = key.as_ref().repeat(2);
+                let val = table::Value::new_with_meta_version(0, version, 0, &val_buf);
+                builder.add(cf, key.as_ref(), &val, None);
+            }
         }
     }
     let (_, data) = builder.finish();
