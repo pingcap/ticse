@@ -13,6 +13,7 @@ use std::{
     vec,
 };
 
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use file_system::IoRateLimiter;
@@ -46,6 +47,8 @@ macro_rules! unwrap_or_return {
         }
     };
 }
+
+const KEYSPACE_ID: u32 = 42;
 
 const DEF_BLOCK_SIZE: usize = 4 << 10;
 const DEF_MIN_BLOB_SIZE: u32 = 64;
@@ -1537,7 +1540,7 @@ impl Deref for EngineTester {
 
 impl EngineTester {
     fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
-        let initial_cs = new_initial_cs();
+        let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
@@ -1765,14 +1768,21 @@ impl Splitter {
     }
 }
 
-fn new_initial_cs() -> pb::ChangeSet {
+fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(1);
     cs.set_shard_ver(1);
     cs.set_sequence(1);
     let mut snap = pb::Snapshot::new();
     snap.set_base_version(1);
-    snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+    if enable_inner_key_off {
+        let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        snap.set_outer_start(start);
+        snap.set_outer_end(end);
+        snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+    } else {
+        snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+    }
     let props = snap.mut_properties();
     props.shard_id = 1;
     cs.set_snapshot(snap);
