@@ -13,7 +13,7 @@ use std::{
     vec,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use file_system::IoRateLimiter;
@@ -1822,7 +1822,7 @@ fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     let mut snap = pb::Snapshot::new();
     snap.set_base_version(1);
     if enable_inner_key_off {
-        let (start, end) = api_version::ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
         snap.set_outer_start(start);
         snap.set_outer_end(end);
         snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
