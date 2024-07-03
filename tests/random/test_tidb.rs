@@ -64,6 +64,7 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const TIDB_LOG_LEVEL: &str = "info";
 
+const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
 const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
 const TIFLASH_SERVER_COUNT: usize = 1;
 const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -143,6 +144,7 @@ fn test_random_with_tidb() {
     start_tidb.unwrap();
     start_tiflash.unwrap();
 
+    let tiflash_switch_on = env_switch(TIFLASH_SWITCH_ENV_KEY);
     let tpc_switch_on = env_switch(TPC_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
@@ -166,8 +168,7 @@ fn test_random_with_tidb() {
             tc.clone(),
             keyspace_manager.clone(),
             JEPSEN_WORKLOAD_KEYSPACE,
-            TIFLASH_SERVER_COUNT,
-            jepsen_use_txn_file,
+            tiflash_switch_on.then_some(TIFLASH_SERVER_COUNT),
         )));
     }
     runtime.block_on(futures::future::join_all(prepare_tasks));
@@ -191,6 +192,7 @@ fn test_random_with_tidb() {
             keyspace_manager,
             JEPSEN_WORKLOAD_KEYSPACE,
             jepsen_use_txn_file,
+            tiflash_switch_on,
             TEST_DURATION,
         )));
     }

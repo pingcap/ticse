@@ -69,6 +69,9 @@ while [[ $# -gt 0 ]]; do
 		MEMORY_PROFILE=1
 		RUN_ARGS+=("--memory-profile")
 		;;
+	--no-tiflash)
+		RUN_ARGS+=("--no-tiflash")
+		;;
 	--no-tpc)
 		RUN_ARGS+=("--no-tpc")
 		;;

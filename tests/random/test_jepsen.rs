@@ -55,11 +55,8 @@ pub(crate) async fn prepare_jepsen_bank(
     tc: TidbCluster,
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
-    tiflash_replicas: usize,
-    jepsen_use_txn_file: bool,
+    tiflash_replicas: Option<usize>,
 ) {
-    let use_tiflash = !jepsen_use_txn_file;
-
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
@@ -84,7 +81,7 @@ pub(crate) async fn prepare_jepsen_bank(
             padding varbinary({MAX_PADDING_SIZE}) not null default 0x0)"
         ),
     ];
-    if use_tiflash {
+    if let Some(tiflash_replicas) = tiflash_replicas {
         sqls.push(format!(
             "alter table `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` set tiflash replica {tiflash_replicas}"
         ));
@@ -99,7 +96,7 @@ pub(crate) async fn prepare_jepsen_bank(
         sqlx::query(&sql).execute(&pool).await.unwrap();
     }
 
-    if use_tiflash {
+    if tiflash_replicas.is_some() {
         wait_tiflash_replicas_available(
             &tag,
             &pool,
@@ -116,10 +113,9 @@ pub(crate) async fn run_jepsen_bank(
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     jepsen_use_txn_file: bool,
+    use_tiflash: bool,
     timeout: Duration,
 ) {
-    let use_tiflash = !jepsen_use_txn_file;
-
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
