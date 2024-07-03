@@ -20,6 +20,7 @@ use kvproto::{
         BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
         ResolveLockRequest, TxnHeartBeatRequest,
     },
+    tikvpb::TikvClient,
 };
 use pd_client::PdClient;
 use rstest::rstest;
@@ -37,29 +38,49 @@ use test_cloud_server::{
     ServerCluster,
 };
 use test_pd_client::PdWrapper;
-use tikv_util::{info, time::Instant};
+use tikv::config::TikvConfig;
+use tikv_util::{info, time::Instant, warn};
 
-use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_key, i_to_val, i_to_val_opt};
+use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val, i_to_val_opt};
 
 const NODES_COUNT: usize = 3;
 const KEYSPACE_ID: u32 = 10;
 
 #[rstest]
-#[case::key_off_4(KEYSPACE_PREFIX_LEN)]
-fn test_txn_file_commands(#[case] inner_key_off: usize) {
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    let inner_key_off = if enable_inner_key_off {
+        KEYSPACE_PREFIX_LEN
+    } else {
+        0
+    };
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
+        conf.enable_inner_key_offset = enable_inner_key_off;
+    });
     cluster.wait_region_replicated(&[], 3);
-    let mut client = cluster.new_client();
     let dfs = cluster.get_dfs().unwrap();
-    let region_id = client.get_region_id(&[]);
-    let ctx = client.new_rpc_ctx(region_id).unwrap();
-    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let mut client = cluster.new_client();
+    let mut prepare_ctx = |key: &[u8]| -> (u64, kvrpcpb::Context, TikvClient) {
+        let region_id = client.get_region_id(key);
+        let ctx = client.new_rpc_ctx(region_id).unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+        (region_id, ctx, kv_client)
+    };
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let primary_lock = gen_key(0);
+    cluster.wait_region_replicated(&primary_lock, 3);
+    let (mut region_id, mut ctx, mut kv_client) = prepare_ctx(&primary_lock);
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
-    let primary_lock = i_to_key(0);
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
@@ -68,7 +89,22 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
-    kv_client.kv_prewrite(&req).unwrap();
+    let ok = try_wait(
+        || {
+            let resp = kv_client.kv_prewrite(&req).unwrap();
+            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+            if resp.has_region_error() {
+                warn!("prewrite got region error {:?}", resp.get_region_error());
+                (region_id, ctx, kv_client) = prepare_ctx(&primary_lock);
+                req.set_context(ctx.clone());
+                false
+            } else {
+                true
+            }
+        },
+        10,
+    );
+    assert!(ok);
 
     let mut req = CheckTxnStatusRequest::new();
     req.set_context(ctx.clone());
@@ -77,6 +113,11 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_caller_start_ts(start_ts + 5);
     req.set_is_txn_file(true);
     let resp = kv_client.kv_check_txn_status(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
     let lock_info = resp.get_lock_info();
     // verify that min commit ts is pushed.
     assert_eq!(
@@ -93,6 +134,11 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_advise_lock_ttl(10000);
     req.set_is_txn_file(true);
     let resp = kv_client.kv_txn_heart_beat(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
     // verify that lock ttl is pushed.
     assert_eq!(resp.lock_ttl, 10000);
 
@@ -100,12 +146,17 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_context(ctx.clone());
     req.set_is_txn_file(true);
     req.set_start_version(start_ts);
-    kv_client.kv_batch_rollback(&req).unwrap();
+    let resp = kv_client.kv_batch_rollback(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
-    let primary_lock = i_to_key(0);
+    let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
@@ -114,18 +165,28 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
-    kv_client.kv_prewrite(&req).unwrap();
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(
+        resp.get_errors().is_empty() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     let mut req = BatchRollbackRequest::new();
     req.set_context(ctx.clone());
     req.set_is_txn_file(true);
     req.set_start_version(start_ts);
-    kv_client.kv_batch_rollback(&req).unwrap();
+    let resp = kv_client.kv_batch_rollback(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     // test resolve lock.
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
-    let primary_lock = i_to_key(0);
+    let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
@@ -134,18 +195,28 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
-    kv_client.kv_prewrite(&req).unwrap();
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(
+        resp.get_errors().is_empty() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     let mut req = ResolveLockRequest::new();
     req.set_context(ctx.clone());
     req.set_start_version(start_ts);
     req.set_is_txn_file(true);
-    kv_client.kv_resolve_lock(&req).unwrap();
+    let resp = kv_client.kv_resolve_lock(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     // test success 2pc.
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, inner_key_off);
-    let primary_lock = i_to_key(0);
+    let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
@@ -154,7 +225,12 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_lock_ttl(6000);
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
-    kv_client.kv_prewrite(&req).unwrap();
+    let resp = kv_client.kv_prewrite(&req).unwrap();
+    assert!(
+        resp.get_errors().is_empty() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     let mut req = CommitRequest::new();
     req.set_context(ctx);
@@ -162,23 +238,30 @@ fn test_txn_file_commands(#[case] inner_key_off: usize) {
     req.set_is_txn_file(true);
     let commit_ts = client.get_ts().into_inner();
     req.set_commit_version(commit_ts);
-    kv_client.kv_commit(&req).unwrap();
+    let resp = kv_client.kv_commit(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     verify_range(&mut client, 0, 300);
     cluster.stop();
 }
 
-#[test]
-fn test_txn_file_basic() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_txn_file_basic(#[case] enable_inner_key_off: bool) {
     test_util::init_log_for_test();
 
     let cases = vec![
-        // size_factor, write_method, enable_encryption, inner_key_off
-        (10, TxnWriteMethod::FileBased, false, KEYSPACE_PREFIX_LEN),
-        (10, TxnWriteMethod::FileBased, true, KEYSPACE_PREFIX_LEN),
+        // size_factor, write_method, enable_encryption
+        (10, TxnWriteMethod::FileBased, false),
+        (10, TxnWriteMethod::FileBased, true),
         // Regression tests:
-        (1, TxnWriteMethod::FileBased, false, KEYSPACE_PREFIX_LEN),
-        (1, TxnWriteMethod::Normal, false, KEYSPACE_PREFIX_LEN),
+        (1, TxnWriteMethod::FileBased, false),
+        (1, TxnWriteMethod::Normal, false),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -188,13 +271,13 @@ fn test_txn_file_basic() {
         .build()
         .unwrap();
     let mut handles = Vec::with_capacity(cases.len());
-    for (size_factor, txn_write_method, enable_encryption, inner_key_off) in cases {
+    for (size_factor, txn_write_method, enable_encryption) in cases {
         handles.push(rt.spawn_blocking(move || {
             test_txn_file_basic_impl(
                 size_factor,
                 txn_write_method,
                 enable_encryption,
-                inner_key_off,
+                enable_inner_key_off,
             )
         }));
     }
@@ -205,7 +288,7 @@ fn test_txn_file_basic_impl(
     size_factor: usize,
     write_method: TxnWriteMethod,
     enable_encryption: bool,
-    _inner_key_off: usize,
+    enable_inner_key_off: bool,
 ) {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -215,13 +298,14 @@ fn test_txn_file_basic_impl(
     info!("test_txn_file_basic";
         "size_factor" => size_factor,
         "enable_encryption" => enable_encryption,
+        "enable_inner_key_off" => enable_inner_key_off,
         "write_method" => ?write_method,
         "cluster_id" => cluster_id);
     let mut cluster = ServerCluster::new_opt(
         node_ids,
         |_, conf| {
             conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = true;
+            conf.enable_inner_key_offset = enable_inner_key_off;
         },
         pd_wrapper,
     );
@@ -352,8 +436,10 @@ fn test_txn_file_basic_impl(
     oss.shutdown();
 }
 
-#[test]
-fn test_txn_file_split_merge() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_txn_file_split_merge(#[case] enable_inner_key_off: bool) {
     test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -363,7 +449,7 @@ fn test_txn_file_split_merge() {
         node_ids,
         |_, conf| {
             conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = true;
+            conf.enable_inner_key_offset = enable_inner_key_off;
         },
         pd_wrapper,
     );
@@ -540,15 +626,17 @@ fn test_txn_file_split_merge() {
 }
 
 // Tests for abnormal processes.
-#[test]
-fn test_txn_file_abnormal() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_txn_file_abnormal(#[case] enable_inner_key_off: bool) {
     test_util::init_log_for_test();
 
     let cases = vec![
-        (10, true, KEYSPACE_PREFIX_LEN), // data_count, use_txn_file
-        (100, true, KEYSPACE_PREFIX_LEN),
+        (10, true), // data_count, use_txn_file
+        (100, true),
         // To verify that the behavior is the same as normal txn.
-        (100, false, KEYSPACE_PREFIX_LEN),
+        (100, false),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -559,16 +647,16 @@ fn test_txn_file_abnormal() {
         .unwrap();
     let handles = cases
         .into_iter()
-        .map(|(data_count, use_txn_file, inner_key_off)| {
+        .map(|(data_count, use_txn_file)| {
             rt.spawn_blocking(move || {
-                test_txn_file_abnormal_impl(data_count, use_txn_file, inner_key_off)
+                test_txn_file_abnormal_impl(data_count, use_txn_file, enable_inner_key_off)
             })
         })
         .collect::<Vec<_>>();
     rt.block_on(join_all(handles));
 }
 
-fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool, _inner_key_off: usize) {
+fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool, enable_inner_key_off: bool) {
     let write_method = if use_txn_file {
         TxnWriteMethod::FileBased
     } else {
@@ -584,7 +672,7 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool, _inner_key
         node_ids,
         |_, conf| {
             conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = true;
+            conf.enable_inner_key_offset = enable_inner_key_off;
         },
         pd_wrapper,
     );
@@ -869,8 +957,10 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool, _inner_key
     oss.shutdown();
 }
 
-#[test]
-fn test_txn_file_move_down() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_txn_file_move_down(#[case] enable_inner_key_off: bool) {
     test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -882,7 +972,7 @@ fn test_txn_file_move_down() {
         node_ids,
         |_, conf| {
             conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = true;
+            conf.enable_inner_key_offset = enable_inner_key_off;
             conf.kvengine.flush_split_l0 = true;
         },
         pd_wrapper,
@@ -933,8 +1023,9 @@ fn test_txn_file_move_down() {
 }
 
 #[rstest]
-#[case::key_off_4(KEYSPACE_PREFIX_LEN)]
-fn test_txn_file_merge(#[case] inner_key_off: usize) {
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_txn_file_merge(#[case] enable_inner_key_off: bool) {
     test_util::init_log_for_test();
 
     let cases = vec![
@@ -944,23 +1035,40 @@ fn test_txn_file_merge(#[case] inner_key_off: usize) {
     ];
 
     for ranges in cases {
-        test_txn_file_merge_impl(ranges, inner_key_off);
+        test_txn_file_merge_impl(ranges, enable_inner_key_off);
     }
 }
 
-fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, inner_key_off: usize) {
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
-    cluster.wait_region_replicated(&[], 3);
-    let mut client = cluster.new_client();
+fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, enable_inner_key_off: bool) {
+    let inner_key_off = if enable_inner_key_off {
+        KEYSPACE_PREFIX_LEN
+    } else {
+        0
+    };
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, mut conf| {
+        conf.enable_inner_key_offset = enable_inner_key_off;
+    });
     let dfs = cluster.get_dfs().unwrap();
-    let region_id = client.get_region_id(&[]);
-    let ctx = client.new_rpc_ctx(region_id).unwrap();
-    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+    cluster.wait_region_replicated(&[], 3);
+
+    let mut client = cluster.new_client();
+    let mut prepare_ctx = |key: &[u8]| -> (u64, kvrpcpb::Context, TikvClient) {
+        let region_id = client.get_region_id(key);
+        let ctx = client.new_rpc_ctx(region_id).unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+        (region_id, ctx, kv_client)
+    };
+
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
 
     let start_ts = client.get_ts().into_inner();
     let chunk_ids = build_txn_files(&dfs, start_ts, 0, 500, inner_key_off);
     assert_eq!(chunk_ids.len(), 5);
-    let primary_lock = i_to_key(0);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let primary_lock = gen_key(0);
+    let (mut region_id, mut ctx, mut kv_client) = prepare_ctx(&primary_lock);
 
     for range in ranges {
         let mut req = PrewriteRequest::new();
@@ -970,7 +1078,23 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, inner_key_off: usize) {
         req.set_lock_ttl(6000);
         req.set_start_version(start_ts);
         req.set_min_commit_ts(start_ts + 1);
-        kv_client.kv_prewrite(&req).unwrap();
+
+        let ok = try_wait(
+            || {
+                let resp = kv_client.kv_prewrite(&req).unwrap();
+                assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+                if resp.has_region_error() {
+                    warn!("prewrite got region error {:?}", resp.get_region_error());
+                    (region_id, ctx, kv_client) = prepare_ctx(&primary_lock);
+                    req.set_context(ctx.clone());
+                    false
+                } else {
+                    true
+                }
+            },
+            10,
+        );
+        assert!(ok);
     }
 
     let mut req = CommitRequest::new();
@@ -997,7 +1121,7 @@ fn build_txn_files(
     let mut txn_chunk_builder =
         TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, inner_key_off);
     for i in start..end {
-        let key = i_to_key(i);
+        let key = i_to_tidb_key(i);
         let val = i_to_val(i);
         txn_chunk_builder.add_entry(NoPrefixKey(&key), OP_PUT, &val);
         if (i + 1) % 100 == 0 {
@@ -1018,8 +1142,9 @@ fn build_txn_files(
 
 fn verify_range(client: &mut ClusterClient, start: usize, end: usize) {
     let put_time = Instant::now();
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
     for i in start..end {
-        let key = i_to_key(i);
+        let key = gen_key(i);
         let val = i_to_val(i);
         let opt = RequestOptions::default();
         client
