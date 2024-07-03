@@ -17,13 +17,31 @@ use bytes::Bytes;
 use http::{Method, Request};
 use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
-use rustls::server::AllowAnyAnonymousOrAuthenticatedClient;
+use rustls::{
+    client::{ServerCertVerified, ServerCertVerifier},
+    server::AllowAnyAnonymousOrAuthenticatedClient,
+};
 use rustls_pemfile::Item;
 use tikv_util::{box_err, debug, Either};
 
 use crate::SecurityManager;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Sync + Send>>;
+
+pub struct NoCertificateVerification {}
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::Certificate,
+        _intermediates: &[rustls::Certificate],
+        _server_name: &rustls::ServerName,
+        _scts: &mut dyn Iterator<Item = &[u8]>,
+        _ocsp: &[u8],
+        _now: std::time::SystemTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+}
 
 impl SecurityManager {
     pub fn acceptor(&self, incoming: AddrIncoming) -> Result<Either<AddrIncoming, TlsAcceptor>> {
@@ -58,6 +76,32 @@ impl SecurityManager {
             .with_incoming(incoming);
 
         Ok(acceptor)
+    }
+
+    pub fn no_verify_http_client(
+        &self,
+        client_builder: hyper::client::Builder,
+    ) -> Result<HttpClient> {
+        if self.cfg.ca_path.is_empty() {
+            Ok(HttpClient::Http(hyper::Client::new()))
+        } else {
+            let ca = load_root_store(&self.cfg.ca_path)?;
+            let mut tls_config = rustls::ClientConfig::builder()
+                .with_safe_defaults()
+                .with_root_certificates(ca)
+                .with_no_client_auth();
+
+            let mut dangerous_config = rustls::ClientConfig::dangerous(&mut tls_config);
+            dangerous_config.set_certificate_verifier(Arc::new(NoCertificateVerification {}));
+
+            let connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls_config)
+                .https_only()
+                .enable_http1()
+                .build();
+
+            Ok(HttpClient::Https(client_builder.build(connector)))
+        }
     }
 
     pub fn http_client(&self, client_builder: hyper::client::Builder) -> Result<HttpClient> {
