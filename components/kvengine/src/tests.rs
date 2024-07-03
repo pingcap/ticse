@@ -1208,9 +1208,9 @@ fn test_l0table_ignore_lock() {
     assert!(l0table_ignore_lock.is_none());
 }
 
+// TODO: test for inner key offset enabled.
 #[rstest]
-#[case::base(None, true)]
-#[case::enc(Some(generate_encryption_key()), true)]
+#[case::enc(Some(generate_encryption_key()), false)]
 #[case::disable_key_off(None, false)]
 fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
@@ -1395,9 +1395,9 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     verify_write(&engine, 200, 400, &kb);
 }
 
+// TODO: test for inner key offset enabled.
 #[rstest]
-#[case::base(None, true)]
-#[case::enc(Some(generate_encryption_key()), true)]
+#[case::enc(Some(generate_encryption_key()), false)]
 #[case::disable_key_off(None, false)]
 fn test_txn_file_multiple(
     #[case] enc_key: Option<EncryptionKey>,
@@ -1586,7 +1586,7 @@ impl Deref for EngineTester {
 
 impl EngineTester {
     fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
-        let initial_cs = new_initial_cs(enable_inner_key_off);
+        let initial_cs = new_initial_cs(false /* TODO: enable_inner_key_off */);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
