@@ -20,7 +20,8 @@ use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBat
 use fail::fail_point;
 use into_other::into_other;
 use keys::{self, enc_end_key, enc_start_key};
-use kvengine::{get_shard_property, util::TxnFileLocks, ENCRYPTION_KEY};
+use kvengine::{get_shard_property, util::TxnFileLocks, ENCRYPTION_KEY, TXN_FILE_REF};
+use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::{self, Region},
     raft_serverpb::{
@@ -663,6 +664,15 @@ where
         let inner_key_off = change_set.get_snapshot().get_inner_key_off();
         let encryption_key =
             get_shard_property(ENCRYPTION_KEY, change_set.get_snapshot().get_properties());
+        let mut txn_file_refs = TxnFileRefs::new();
+        let txn_file_ref_data =
+            get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties());
+        if txn_file_ref_data.is_some() && !txn_file_ref_data.as_ref().unwrap().is_empty() {
+            txn_file_refs
+                .merge_from_bytes(&txn_file_ref_data.unwrap())
+                .unwrap();
+        }
+        let txn_file_locks = TxnFileLocks::from_lock_txn_file_refs(&txn_file_refs);
 
         if task.raft_wb.is_none() {
             task.raft_wb = Some(self.engines.raft.log_batch(64));
@@ -691,6 +701,8 @@ where
         }
 
         write_peer_state(kv_wb, &region, PeerState::Applying, None)?;
+
+        write_peer_txn_file_locks(kv_wb, region_id, txn_file_locks).unwrap();
 
         let cs_bin = change_set.write_to_bytes().unwrap();
         kv_wb.put_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id), &cs_bin)?;

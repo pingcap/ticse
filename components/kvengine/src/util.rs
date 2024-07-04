@@ -260,6 +260,15 @@ impl TxnFileLocks {
         Self { inner: locks }
     }
 
+    pub fn from_lock_txn_file_refs(txn_file_refs: &kvenginepb::TxnFileRefs) -> Self {
+        let locks = txn_file_refs
+            .get_txn_file_refs()
+            .iter()
+            .map(|t| (t.start_ts, Bytes::from(t.lock_val_prefix.clone())))
+            .collect();
+        Self { inner: locks }
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()

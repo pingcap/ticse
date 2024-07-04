@@ -25,7 +25,7 @@ use engine_traits::{
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use getset::{Getters, MutGetters};
-use kvengine::util::TxnFileRefExt;
+use kvengine::util::{TxnFileLocks, TxnFileRefExt};
 use kvproto::{
     errorpb,
     kvrpcpb::{DiskFullOpt, ExtraOp as TxnExtraOp, LockInfo},
@@ -1116,6 +1116,8 @@ where
     pub lead_transferee: u64,
     pub unsafe_recovery_state: Option<UnsafeRecoveryState>,
     pub snapshot_recovery_state: Option<SnapshotRecoveryState>,
+
+    pub txn_file_locks: Option<TxnFileLocks>,
 }
 
 impl<EK, ER> Peer<EK, ER>
@@ -1261,6 +1263,7 @@ where
             lead_transferee: raft::INVALID_ID,
             unsafe_recovery_state: None,
             snapshot_recovery_state: None,
+            txn_file_locks: None,
         };
 
         // If this region has only one peer and I am the one, campaign directly.
@@ -3039,6 +3042,7 @@ where
         ctx: &mut PollContext<EK, ER, T>,
         entry: &Entry,
         req: &CustomRequest,
+        txn_file_locks_wb: &mut EK::WriteBatch,
     ) -> Result<()> {
         let custom_data = CustomRaftLog::new_from_data(req.get_data());
         let txn_file_ref = custom_data.get_txn_file_ref()?;
@@ -3055,7 +3059,10 @@ where
             ));
         }
         // merge txn file ref
-        let mut txn_file_locks = load_peer_txn_file_locks(&ctx.engines.kv, self.region_id);
+        if self.txn_file_locks.is_none() {
+            self.txn_file_locks = Some(load_peer_txn_file_locks(&ctx.engines.kv, self.region_id));
+        }
+        let txn_file_locks = self.txn_file_locks.as_mut().unwrap();
         if txn_file_ref.is_locked() {
             txn_file_locks.insert(txn_file_ref.start_ts, txn_file_ref.get_lock_val_prefix());
         } else {
@@ -3070,9 +3077,8 @@ where
             "{} preprocess merge txn file ref: {:?}",
             self.tag, txn_file_locks
         );
-        let mut wb = ctx.engines.kv.write_batch();
-        write_peer_txn_file_locks(&mut wb, self.region_id, txn_file_locks).unwrap();
-        wb.write()?;
+        write_peer_txn_file_locks(txn_file_locks_wb, self.region_id, txn_file_locks.clone())
+            .unwrap();
 
         Ok(())
     }
@@ -3121,13 +3127,17 @@ where
         &mut self,
         ctx: &mut PollContext<EK, ER, T>,
         entry: &Entry,
+        denied_apply_entries: &mut std::collections::HashSet<(u64, u64)>,
+        txn_file_locks_wb: &mut EK::WriteBatch,
     ) -> Option<Error> {
         let mut preprocess_err = None;
         if let Some(cmd) = get_preprocess_cmd(entry) {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if is_txn_file_ref(custom_req.get_data()) {
-                    if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
+                    if let Err(e) =
+                        self.preprocess_txn_file_ref(ctx, entry, custom_req, txn_file_locks_wb)
+                    {
                         preprocess_err = Some(e);
                     }
                 }
@@ -3136,6 +3146,7 @@ where
                 if admin.has_splits() {
                     if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd) {
                         preprocess_err = Some(e);
+                        denied_apply_entries.insert((entry.term, entry.index));
                     }
                 }
             }
@@ -3199,8 +3210,15 @@ where
 
         // Preprocess committed entries
         let mut preprocess_errors = PreprocessErrors::default();
+        let mut denied_apply_entries = std::collections::HashSet::new();
+        let mut txn_file_locks_wb = ctx.engines.kv.write_batch();
         for entry in &committed_entries {
-            if let Some(err) = self.preprocess_committed_entry(ctx, entry) {
+            if let Some(err) = self.preprocess_committed_entry(
+                ctx,
+                entry,
+                &mut denied_apply_entries,
+                &mut txn_file_locks_wb,
+            ) {
                 preprocess_errors.insert_error(entry.term, entry.index, err);
             }
         }
@@ -3248,7 +3266,19 @@ where
             );
             let commit_term = self.get_store().term(commit_index).unwrap();
 
-            let mut apply = Apply::new(
+            let denied_apply_entries = if !denied_apply_entries.is_empty() {
+                Some(Arc::new(denied_apply_entries))
+            } else {
+                None
+            };
+
+            let txn_file_locks_wb = if !txn_file_locks_wb.is_empty() {
+                Some(txn_file_locks_wb)
+            } else {
+                None
+            };
+
+            let mut apply = Apply::new_with_ext(
                 self.peer_id(),
                 self.region_id,
                 self.term(),
@@ -3257,6 +3287,8 @@ where
                 committed_entries,
                 cbs,
                 self.region_buckets.as_ref().map(|b| b.meta.clone()),
+                denied_apply_entries,
+                txn_file_locks_wb,
             );
             apply.on_schedule(&ctx.raft_metrics);
             self.mut_store()
