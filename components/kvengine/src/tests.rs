@@ -906,8 +906,8 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 new_table(
                     &engine,
                     i as u64 + 1,
-                    start as usize,
-                    end as usize,
+                    start,
+                    end,
                     100 + i as u64,
                     false,
                     &mut saved_vals,
@@ -1097,8 +1097,8 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 new_table(
                     &engine,
                     i as u64 + 1,
-                    start as usize,
-                    end as usize,
+                    start,
+                    end,
                     100 + i as u64,
                     false,
                     &mut saved_vals,
