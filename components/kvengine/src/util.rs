@@ -302,39 +302,34 @@ impl TxnFileLocks {
 
 #[cfg(test)]
 pub(crate) mod test_util {
-    use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+    use api_version::ApiV2;
     use bytes::Bytes;
 
     use crate::table::OwnedInnerKey;
 
     pub(crate) struct KeyBuilder {
         keyspace_id: u32,
+        enable_inner_key_off: bool,
         prefix: String,
-        buf: Option<Vec<u8>>,
     }
 
     impl KeyBuilder {
         // prefix: reserved to generate TiDB keys (prefix as "t_").
         pub fn new(keyspace_id: u32, enable_inner_key_off: bool, prefix: &str) -> Self {
-            let buf = (!enable_inner_key_off).then(|| ApiV2::get_txn_keyspace_prefix(keyspace_id));
             Self {
                 keyspace_id,
+                enable_inner_key_off,
                 prefix: prefix.to_string(),
-                buf,
             }
         }
 
-        pub fn i_to_inner_key(&mut self, i: i32) -> OwnedInnerKey {
-            let no_prefix_key = self.i_to_key(i);
-            let bs = if let Some(buf) = self.buf.as_mut() {
-                buf.extend_from_slice(&no_prefix_key);
-                let bs = Bytes::copy_from_slice(buf);
-                buf.truncate(KEYSPACE_PREFIX_LEN);
-                bs
+        pub fn i_to_inner_key(&self, i: i32) -> OwnedInnerKey {
+            let v = if self.enable_inner_key_off {
+                self.i_to_key(i)
             } else {
-                Bytes::from(no_prefix_key)
+                self.i_to_outer_key(i)
             };
-            OwnedInnerKey::new(bs)
+            OwnedInnerKey::new(Bytes::from(v))
         }
 
         pub fn i_to_outer_key(&self, i: i32) -> Vec<u8> {
@@ -345,8 +340,7 @@ pub(crate) mod test_util {
 
         #[inline]
         pub fn i_to_key(&self, i: i32) -> Vec<u8> {
-            let prefix = &self.prefix;
-            format!("{prefix}key{:0>1$}", i, 6).into_bytes()
+            format!("{}key{:06}", self.prefix, i).into_bytes()
         }
     }
 }

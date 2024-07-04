@@ -63,6 +63,7 @@ const TEST_ENGINE_NEW_DATA_UPDATE_COUNTER: u64 = NEW_DATA_UPDATE_COUNTER + 1;
 /// interfere with other tests.
 struct TestEngine {
     engine: Engine,
+    key_builder: KeyBuilder,
 }
 
 impl std::ops::Deref for TestEngine {
@@ -123,7 +124,14 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    (TestEngine { engine }, applier_tx)
+    let key_builder = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "");
+    (
+        TestEngine {
+            engine,
+            key_builder,
+        },
+        applier_tx,
+    )
 }
 
 #[test]
@@ -594,7 +602,6 @@ fn test_truncate_ts() {
 #[test]
 fn test_lost_tombstone_issue() {
     ::test_util::init_log_for_test();
-    let mut kb = KeyBuilder::new(KEYSPACE_ID, false, "");
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
 
@@ -602,15 +609,15 @@ fn test_lost_tombstone_issue() {
     let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals, &mut kb),
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, true, &mut saved_vals, &mut kb),
+        new_table(&engine, 12, 50, 150, 102, true, &mut saved_vals),
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 120, 200, 103, false, &mut saved_vals, &mut kb),
+        new_table(&engine, 13, 120, 200, 103, false, &mut saved_vals),
         1,
     );
     let data = ShardData::new(
@@ -647,7 +654,6 @@ fn test_lost_tombstone_issue() {
 #[test]
 fn test_read_iterator_all_versions() {
     ::test_util::init_log_for_test();
-    let mut kb = KeyBuilder::new(KEYSPACE_ID, false, "");
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
     let cf = 0;
@@ -661,15 +667,15 @@ fn test_read_iterator_all_versions() {
     // 90..100 has version 101 and 102
     // 100..150 has version 102
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals, &mut kb),
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals, &mut kb),
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals, &mut kb),
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
         1,
     );
 
@@ -713,7 +719,7 @@ fn test_read_iterator_all_versions() {
     let mut expected_keys_iter = expected_keys.iter();
 
     while iter.valid() {
-        let key = kb.i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
+        let key = engine.key_builder.i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
         assert_eq!(iter.val(), key.repeat(2).as_slice());
         iter.next();
@@ -725,7 +731,6 @@ fn test_read_iterator_all_versions() {
 #[case::disable_key_off(false)]
 fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "");
     let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
     let shard = engine.get_shard(1).unwrap();
 
@@ -743,7 +748,6 @@ fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
                 i as u64 + 100,
                 false,
                 &mut saved_vals,
-                &mut kb,
             ),
             1, // level
         );
@@ -764,10 +768,10 @@ fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
 
     let cf0 = data.get_cf(0);
     let level1 = cf0.get_level(1);
-    let mut get_overlapping_tables = |start: i32, end: i32| -> (usize, usize) {
+    let get_overlapping_tables = |start: i32, end: i32| -> (usize, usize) {
         level1.overlapping_tables_exclusive_end(
-            kb.i_to_inner_key(start).as_ref(),
-            kb.i_to_inner_key(end).as_ref(),
+            engine.key_builder.i_to_inner_key(start).as_ref(),
+            engine.key_builder.i_to_inner_key(end).as_ref(),
         )
     };
 
@@ -812,13 +816,12 @@ fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
 #[case::disable_key_off(false)]
 fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "");
     let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &kb.i_to_outer_key(30),
-        &kb.i_to_outer_key(600),
+        &engine.key_builder.i_to_outer_key(30),
+        &engine.key_builder.i_to_outer_key(600),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -887,15 +890,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
             } else {
                 ([0, start, 0], [0, end, 0])
             };
-            let l0_file = new_l0table_file(
-                &engine,
-                id,
-                begins,
-                ends,
-                id,
-                [false, false, false],
-                &mut kb,
-            );
+            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
             let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
             l0_tables.push(l0_tbl);
         }
@@ -912,7 +907,6 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                     100 + i as u64,
                     false,
                     &mut saved_vals,
-                    &mut kb,
                 ),
                 1,
             );
@@ -941,7 +935,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         };
         assert_eq!(
             key.map(|k| k.to_vec()),
-            expect_split_key.map(|i| kb.i_to_outer_key(i)),
+            expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
             "case {}",
             idx
         );
@@ -953,13 +947,12 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
 #[case::disable_key_off(false)]
 fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "");
     let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &kb.i_to_outer_key(30),
-        &kb.i_to_outer_key(600),
+        &engine.key_builder.i_to_outer_key(30),
+        &engine.key_builder.i_to_outer_key(600),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -975,8 +968,8 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         Vec<(usize, usize)>, // l0 ranges
         Vec<(i32, i32)>,     // table ranges
         usize,               // split count
-        (Option<Vec<i32>>, Option<Vec<i32>>), /* expected evenly split keys, inner key off
-                              * (enable,disable) */
+        // expected evenly split keys, inner key off (enable,disable)
+        (Option<Vec<i32>>, Option<Vec<i32>>),
     )> = vec![
         (vec![], vec![(20, 50), (50, 100)], 1, (None, None)),
         (vec![], vec![(20, 50), (50, 100)], 2, (None, None)),
@@ -1088,15 +1081,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
             } else {
                 ([0, start, 0], [0, end, 0])
             };
-            let l0_file = new_l0table_file(
-                &engine,
-                id,
-                begins,
-                ends,
-                id,
-                [false, false, false],
-                &mut kb,
-            );
+            let l0_file = new_l0table_file(&engine, id, begins, ends, id, [false, false, false]);
             let l0_tbl = L0Table::new(l0_file, None, false, None).unwrap().unwrap();
             l0_tables.push(l0_tbl);
         }
@@ -1113,7 +1098,6 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                     100 + i as u64,
                     false,
                     &mut saved_vals,
-                    &mut kb,
                 ),
                 1, // level
             );
@@ -1144,7 +1128,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
                 .into_iter()
-                .map(|i| kb.i_to_outer_key(i))
+                .map(|i| engine.key_builder.i_to_outer_key(i))
                 .collect::<Vec<_>>()),
             "case {}",
             idx
@@ -1155,7 +1139,6 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
 #[test]
 fn test_refresh_stats() {
     ::test_util::init_log_for_test();
-    let mut kb = KeyBuilder::new(KEYSPACE_ID, true, "");
     let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE);
     let shard = engine.get_shard(1).unwrap();
 
@@ -1163,27 +1146,27 @@ fn test_refresh_stats() {
 
     let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
     write_cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals, &mut kb),
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
         2,
     );
     write_cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals, &mut kb),
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
         1,
     );
 
     let mut lock_cf_builder = ShardCfBuilder::new(LOCK_CF);
     lock_cf_builder.add_table(
-        new_table(&engine, 21, 50, 150, 1001, false, &mut saved_vals, &mut kb),
+        new_table(&engine, 21, 50, 150, 1001, false, &mut saved_vals),
         2,
     );
     lock_cf_builder.add_table(
-        new_table(&engine, 22, 70, 90, 1002, true, &mut saved_vals, &mut kb),
+        new_table(&engine, 22, 70, 90, 1002, true, &mut saved_vals),
         1,
     );
 
     let mut extra_cf_builder = ShardCfBuilder::new(EXTRA_CF);
     extra_cf_builder.add_table(
-        new_table(&engine, 31, 50, 150, 150, false, &mut saved_vals, &mut kb),
+        new_table(&engine, 31, 50, 150, 150, false, &mut saved_vals),
         1,
     );
 
@@ -1219,7 +1202,6 @@ fn test_refresh_stats() {
 #[test]
 fn test_l0table_ignore_lock() {
     ::test_util::init_log_for_test();
-    let mut kb = KeyBuilder::new(KEYSPACE_ID, false, "");
     let (engine, _) = new_test_engine();
     let file = new_l0table_file(
         &engine,
@@ -1228,7 +1210,6 @@ fn test_l0table_ignore_lock() {
         [0, 100, 0],
         100,
         [false, false, false],
-        &mut kb,
     );
 
     let l0table = L0Table::new(file.clone(), None, false, None).unwrap();
@@ -1864,14 +1845,13 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
 }
 
 fn new_table(
-    engine: &Engine,
+    engine: &TestEngine,
     id: u64,
     begin: usize,
     end: usize,
     version: u64,
     del: bool,
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
-    kb: &mut KeyBuilder,
 ) -> SsTable {
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
@@ -1887,7 +1867,7 @@ fn new_table(
         None,
     );
     for i in begin..end {
-        let key = kb.i_to_inner_key(i as i32);
+        let key = engine.key_builder.i_to_inner_key(i as i32);
         let val = if del {
             table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
         } else {
@@ -1910,13 +1890,12 @@ fn new_table(
 }
 
 fn new_l0table_file(
-    engine: &Engine,
+    engine: &TestEngine,
     id: u64,
     begin: [usize; NUM_CFS],
     end: [usize; NUM_CFS],
     version: u64,
     del: [bool; NUM_CFS],
-    kb: &mut KeyBuilder,
 ) -> Arc<dyn File> {
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
@@ -1924,7 +1903,7 @@ fn new_l0table_file(
     let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32c, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
-            let key = kb.i_to_inner_key(i as i32);
+            let key = engine.key_builder.i_to_inner_key(i as i32);
             if del[cf] {
                 let val = table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[]);
                 builder.add(cf, key.as_ref(), &val, None);
