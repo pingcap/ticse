@@ -21,6 +21,7 @@ use moka::sync::SegmentedCache;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
+use txn_chunk_manager::TxnChunkManager;
 
 use crate::{
     limiter::RegionLimiter,
@@ -32,7 +33,7 @@ use crate::{
         memtable::{self, CfTable, WriteBatch},
         search,
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
-        InnerKey, TableExt, TxnFile,
+        InnerKey, TableExt, TxnChunk, TxnFile,
     },
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
@@ -148,6 +149,8 @@ pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 pub(crate) const NEW_DATA_UPDATE_COUNTER: u64 = 1;
 
+const PREPARE_TXN_FILE_POOL_SIZE: usize = 8;
+
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -258,7 +261,7 @@ impl Shard {
     ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
-        let mut _txn_file_refs: Vec<TxnFileRef> = vec![];
+        let mut txn_file_refs: Vec<TxnFileRef> = vec![];
         let mem_tbls = vec![CfTable::new()];
         // FIXME: Iterate over all memtables
         if let Some(wb) = wb {
@@ -279,10 +282,9 @@ impl Shard {
             for blob in snap.get_blob_creates() {
                 ids.insert(blob.id, BLOB_LEVEL);
             }
-            // TODO: load lock_txn_files
-            // if !ignore_lock {
-            //     _txn_file_refs = collect_snap_lock_txn_file_refs(snap);
-            // }
+            if !ignore_lock {
+                txn_file_refs = collect_snap_lock_txn_file_refs(snap);
+            }
             get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
         } else {
@@ -352,7 +354,13 @@ impl Shard {
             panic!("errors is not empty: {:?}", errors);
         }
 
-        // TODO: load lock_txn_files
+        if !txn_file_refs.is_empty() {
+            let txn_chunk_manager = TxnChunkManager::new_in_mem(dfs, PREPARE_TXN_FILE_POOL_SIZE);
+            let lock_txn_files = txn_chunk_manager
+                .load_txn_files_from_refs(cs.shard_id, cs.shard_ver, &txn_file_refs, encryption_key)
+                .unwrap();
+            cs.lock_txn_files = lock_txn_files;
+        }
 
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
         let (l0s, blob_tbls, scfs, lock_txn_files) =
