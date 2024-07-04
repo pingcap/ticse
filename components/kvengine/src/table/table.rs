@@ -10,7 +10,7 @@ use std::{
 
 use api_version::{api_v2, ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{BufMut, Bytes};
+use bytes::BufMut;
 use log_wrappers::Value as LogValue;
 use thiserror::Error;
 
@@ -554,22 +554,26 @@ impl Deref for InnerKey<'_> {
 }
 
 pub struct OwnedInnerKey {
-    inner: Bytes,
+    inner: bytes::Bytes,
 }
 
 impl Debug for OwnedInnerKey {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", &self.inner)
     }
 }
 
 impl OwnedInnerKey {
-    pub fn new(inner: Bytes) -> Self {
+    pub fn new(inner: bytes::Bytes) -> Self {
         Self { inner }
     }
 
     pub fn as_ref(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(&self.inner)
+    }
+
+    pub fn into_inner(self) -> bytes::Bytes {
+        self.inner
     }
 }
 
@@ -587,7 +591,7 @@ impl OwnedInnerKey {
 pub struct NoPrefixKey<'a>(pub &'a [u8]);
 
 impl fmt::Debug for NoPrefixKey<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", LogValue::key(self.0))
     }
 }
