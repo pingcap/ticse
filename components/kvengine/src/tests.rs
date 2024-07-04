@@ -719,7 +719,9 @@ fn test_read_iterator_all_versions() {
     let mut expected_keys_iter = expected_keys.iter();
 
     while iter.valid() {
-        let key = engine.key_builder.i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
+        let key = engine
+            .key_builder
+            .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
         assert_eq!(iter.val(), key.repeat(2).as_slice());
         iter.next();
