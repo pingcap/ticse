@@ -23,7 +23,6 @@ use protobuf::Message;
 use rand::prelude::*;
 use rstest::rstest;
 use security::SecurityManager;
-use table::test_util::InnerKeyBuilder;
 use tempfile::TempDir;
 use tikv_util::{mpsc, time::Instant};
 use util::test_util::KeyBuilder;
@@ -772,7 +771,7 @@ fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
 
     let cf0 = data.get_cf(0);
     let level1 = cf0.get_level(1);
-    let get_overlapping_tables = |start: i32, end: i32| -> (usize, usize) {
+    let get_overlapping_tables = |start: usize, end: usize| -> (usize, usize) {
         level1.overlapping_tables_exclusive_end(
             engine.key_builder.i_to_inner_key(start).as_ref(),
             engine.key_builder.i_to_inner_key(end).as_ref(),
@@ -839,8 +838,9 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
 
     let cases: Vec<(
         Vec<(usize, usize)>,
-        Vec<(i32, i32)>,            // table ranges
-        (Option<i32>, Option<i32>), // expected suggest split key, inner key off (enable,disable)
+        Vec<(usize, usize)>, // table ranges
+        // expected suggest split key, inner key off (enable,disable)
+        (Option<usize>, Option<usize>),
     )> = vec![
         (vec![], vec![(20, 50)], (None, None)),
         (
@@ -970,10 +970,10 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
 
     let cases: Vec<(
         Vec<(usize, usize)>, // l0 ranges
-        Vec<(i32, i32)>,     // table ranges
+        Vec<(usize, usize)>, // table ranges
         usize,               // split count
         // expected evenly split keys, inner key off (enable,disable)
-        (Option<Vec<i32>>, Option<Vec<i32>>),
+        (Option<Vec<usize>>, Option<Vec<usize>>),
     )> = vec![
         (vec![], vec![(20, 50), (50, 100)], 1, (None, None)),
         (vec![], vec![(20, 50), (50, 100)], 2, (None, None)),
@@ -1225,18 +1225,23 @@ fn test_l0table_ignore_lock() {
     assert!(l0table_ignore_lock.is_none());
 }
 
-// TODO: test for inner key offset enabled.
+fn new_tidb_key_builder(enable_inner_key_off: bool) -> KeyBuilder {
+    KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_")
+}
+
 #[rstest]
-#[case::enc(Some(generate_encryption_key()), false)]
+#[case::base(None, true)]
+#[case::enc(Some(generate_encryption_key()), true)]
 #[case::disable_key_off(None, false)]
+#[case::enc_disable_key_off(Some(generate_encryption_key()), false)]
 fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
     let enc_key = enc_key.as_ref();
-    let kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+    let kb = new_tidb_key_builder(enable_inner_key_off);
     let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
     let chunk_id = 200;
     build_txn_chunk(&engine, 200, 300, chunk_id, enc_key, enable_inner_key_off);
-    let primary = kb.get_outer_key("", 0);
+    let primary = kb.i_to_outer_key(0);
     let mut wb = WriteBatch::new(1, 0);
     let txn_file_refs = make_txn_file_refs(
         1000,
@@ -1356,10 +1361,10 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     let (key, um) = snap
         .get_txn_file_conflict_write(&conflict_txn_file)
         .unwrap();
-    assert_eq!(key, kb.get_outer_key("", 250));
+    assert_eq!(key, kb.i_to_outer_key(250));
     assert_eq!(um.start_ts, txn1_start_ts);
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
-    assert_eq!(key, kb.get_outer_key("", 300));
+    assert_eq!(key, kb.i_to_outer_key(300));
     assert_eq!(lock.ts.into_inner(), txn2_start_ts);
 
     let empty_txn_file = TxnFile::new(
@@ -1412,21 +1417,22 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     verify_write(&engine, 200, 400, &kb);
 }
 
-// TODO: test for inner key offset enabled.
 #[rstest]
-#[case::enc(Some(generate_encryption_key()), false)]
+#[case::base(None, true)]
+#[case::enc(Some(generate_encryption_key()), true)]
 #[case::disable_key_off(None, false)]
+#[case::enc_disable_key_off(Some(generate_encryption_key()), false)]
 fn test_txn_file_multiple(
     #[case] enc_key: Option<EncryptionKey>,
     #[case] enable_inner_key_off: bool,
 ) {
     ::test_util::init_log_for_test();
     let enc_key = enc_key.as_ref();
-    let kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+    let kb = new_tidb_key_builder(enable_inner_key_off);
     let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
 
     let chunks_id: Vec<u64> = (100..500).step_by(10).collect();
-    let primary = kb.get_outer_key("", 0);
+    let primary = kb.i_to_outer_key(0);
     let start_ts = 2000;
     for &chunk_id in &chunks_id {
         let start = chunk_id as usize;
@@ -1474,11 +1480,11 @@ fn build_txn_chunk(
     enc_key: Option<&EncryptionKey>,
     enable_inner_key_off: bool,
 ) {
-    let kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+    let kb = new_tidb_key_builder(enable_inner_key_off);
     let mut chunk_builder =
         TxnChunkBuilder::new(id, 10, enc_key.cloned(), KEYSPACE_ID, enable_inner_key_off);
     for i in start..end {
-        let key = kb.get_no_prefix_key("", i);
+        let key = kb.i_to_key(i);
         chunk_builder.add_entry(NoPrefixKey(&key), OP_PUT, &key);
     }
     let mut buf = vec![];
@@ -1532,15 +1538,15 @@ fn make_user_meta(start_ts: u64, commit_ts: u64) -> Vec<u8> {
     UserMeta::new(start_ts, commit_ts).to_array().to_vec()
 }
 
-fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &InnerKeyBuilder) {
+fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     let snap = engine.get_snap_access(1).unwrap();
     for i in start..end {
-        let key = kb.get_outer_key("", i);
-        let val = kb.get_no_prefix_key("", i);
+        let key = kb.i_to_outer_key(i);
+        let val = kb.i_to_key(i);
         let item = snap.get(LOCK_CF, &key, 0);
         assert!(item.is_valid());
         let lock = txn_types::Lock::parse(item.get_value()).unwrap();
-        assert_eq!(lock.primary, kb.get_outer_key("", 0));
+        assert_eq!(lock.primary, kb.i_to_outer_key(0));
         assert!(lock.is_txn_file);
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
     }
@@ -1549,7 +1555,7 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &InnerKeyBuild
     let mut i = start;
     while it.valid() {
         let lock = txn_types::Lock::parse(it.val()).unwrap();
-        let val = kb.get_no_prefix_key("", i);
+        let val = kb.i_to_key(i);
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
         it.next();
         i += 1;
@@ -1557,11 +1563,11 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &InnerKeyBuild
     assert_eq!(i, end);
 }
 
-fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &InnerKeyBuilder) {
+fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     let snap = engine.get_snap_access(1).unwrap();
     for i in start..end {
-        let key = kb.get_outer_key("", i);
-        let val = kb.get_no_prefix_key("", i);
+        let key = kb.i_to_outer_key(i);
+        let val = kb.i_to_key(i);
         let item = snap.get(WRITE_CF, &key, u64::MAX);
         assert_eq!(item.get_value(), val.as_slice());
     }
@@ -1569,7 +1575,7 @@ fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &InnerKeyBuil
     it.rewind();
     let mut i = start;
     while it.valid() {
-        let val = kb.get_no_prefix_key("", i);
+        let val = kb.i_to_key(i);
         assert_eq!(it.val(), val.as_slice());
         it.next();
         i += 1;
@@ -1914,7 +1920,7 @@ fn new_table(
         None,
     );
     for i in begin..end {
-        let key = engine.key_builder.i_to_inner_key(i as i32);
+        let key = engine.key_builder.i_to_inner_key(i);
         let val = if del {
             table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
         } else {
@@ -1950,7 +1956,7 @@ fn new_l0table_file(
     let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32c, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
-            let key = engine.key_builder.i_to_inner_key(i as i32);
+            let key = engine.key_builder.i_to_inner_key(i);
             if del[cf] {
                 let val = table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[]);
                 builder.add(cf, key.as_ref(), &val, None);

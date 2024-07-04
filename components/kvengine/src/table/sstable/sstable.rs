@@ -866,12 +866,6 @@ pub(crate) fn get_test_key(prefix: &str, i: usize) -> String {
     format!("{}{:04}", prefix, i)
 }
 
-// Starts with `t_` as some test cases require that the key is a valid TiDB key.
-#[cfg(test)]
-pub(crate) fn get_tidb_test_key(prefix: &str, i: usize) -> String {
-    format!("t_{}{:04}", prefix, i)
-}
-
 #[cfg(test)]
 pub(crate) fn create_sst_table(
     prefix: &str,

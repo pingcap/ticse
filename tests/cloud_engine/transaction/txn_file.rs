@@ -1092,7 +1092,12 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, enable_inner_key_off: boo
     req.set_is_txn_file(true);
     let commit_ts = client.get_ts().into_inner();
     req.set_commit_version(commit_ts);
-    kv_client.kv_commit(&req).unwrap();
+    let resp = kv_client.kv_commit(&req).unwrap();
+    assert!(
+        !resp.has_error() && !resp.has_region_error(),
+        "resp {:?}",
+        resp
+    );
 
     verify_range(&mut client, 0, 500);
     cluster.stop();

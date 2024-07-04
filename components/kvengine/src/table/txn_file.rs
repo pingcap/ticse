@@ -1555,7 +1555,6 @@ mod tests {
     use rstest::rstest;
     use txn_types::LockType;
 
-    use super::test_util::InnerKeyBuilder;
     use crate::{
         table::{
             sstable::{get_test_value, InMemFile},
@@ -1566,10 +1565,19 @@ mod tests {
             TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
+        util::test_util::KeyBuilder,
         UserMeta, GLOBAL_SHARD_END_KEY,
     };
 
     const KEYSPACE_ID: u32 = 42;
+
+    fn new_key_builder(enable_inner_key_off: bool) -> KeyBuilder {
+        KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_batch")
+    }
+
+    fn new_key_builder_prefix(enable_inner_key_off: bool, prefix: &str) -> KeyBuilder {
+        KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, &format!("t_{prefix}"))
+    }
 
     #[rstest]
     #[case::basic(None, true)]
@@ -1577,9 +1585,12 @@ mod tests {
     #[case::disable_key_off(None, false)]
     #[case::enc_disable_key_off(Some(generate_encryption_key()), false)]
     fn test_txn_chunk(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
-        use crate::table::test_util::InnerKeyBuilder;
+        let kb = new_key_builder(enable_inner_key_off);
+        let get_inner_key = |prefix: &str, i: usize| -> OwnedInnerKey {
+            let kb = new_key_builder_prefix(enable_inner_key_off, prefix);
+            kb.i_to_inner_key(i)
+        };
 
-        let mut kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
         let chunk = build_txn_chunk(
             0,
             100,
@@ -1603,19 +1614,13 @@ mod tests {
         let mut hashes = vec![1];
         let hash_idx = chunk.load_hash_index().unwrap();
         assert!(!hash_idx.any_exists(&hashes));
-        hashes.push(farmhash::fingerprint64(&kb.get_no_prefix_key("batch", 0)));
+        hashes.push(farmhash::fingerprint64(&kb.i_to_key(0)));
         assert!(hash_idx.any_exists(&hashes));
 
-        assert_eq!(
-            chunk.index.smallest(),
-            kb.get_inner_key("batch", 0).as_ref()
-        );
-        assert_eq!(
-            chunk.index.biggest(),
-            kb.get_inner_key("batch", 98).as_ref()
-        );
+        assert_eq!(chunk.index.smallest(), kb.i_to_inner_key(0).as_ref());
+        assert_eq!(chunk.index.biggest(), kb.i_to_inner_key(98).as_ref());
         for i in 0..100 {
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             let iter_opt = chunk.get_value(key.as_ref());
             if i % 2 == 0 {
                 let iter = iter_opt.unwrap();
@@ -1638,25 +1643,25 @@ mod tests {
         while iter.valid() {
             let key = iter.key();
             let val = iter.get_value();
-            assert_eq!(kb.get_inner_key("batch", i).as_ref(), key);
+            assert_eq!(kb.i_to_inner_key(i).as_ref(), key);
             assert_eq!(get_test_value(i).as_bytes(), val);
             iter.next();
             i += 2;
         }
         assert_eq!(i, 100);
         for i in 0..99 {
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             iter.seek(key.as_ref());
-            let expect_key = kb.get_inner_key("batch", i + i % 2);
+            let expect_key = kb.i_to_inner_key(i + i % 2);
             assert!(iter.valid(), "{}", i);
             assert_eq!(expect_key.as_ref(), iter.key(), "{}", i);
         }
-        iter.seek(kb.get_inner_key("a", 0).as_ref());
+        iter.seek(get_inner_key("a", 0).as_ref());
         assert!(iter.valid());
-        assert_eq!(kb.get_inner_key("batch", 0).as_ref(), iter.key());
+        assert_eq!(kb.i_to_inner_key(0).as_ref(), iter.key());
         assert_eq!(get_test_value(0).as_bytes(), iter.get_value());
 
-        iter.seek(kb.get_inner_key("c", 0).as_ref());
+        iter.seek(get_inner_key("c", 0).as_ref());
         assert!(!iter.valid());
 
         iter = TxnChunkIterator::new(chunk, true);
@@ -1665,25 +1670,25 @@ mod tests {
         while iter.valid() {
             let key = iter.key();
             let val = iter.get_value();
-            assert_eq!(kb.get_inner_key("batch", i).as_ref(), key);
+            assert_eq!(kb.i_to_inner_key(i).as_ref(), key);
             assert_eq!(get_test_value(i).as_bytes(), val);
             iter.next();
             i = i.saturating_sub(2);
         }
         assert_eq!(i, 0);
         for i in 0..100 {
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             iter.seek(key.as_ref());
-            let expect_key = kb.get_inner_key("batch", i - i % 2);
+            let expect_key = kb.i_to_inner_key(i - i % 2);
             assert!(iter.valid());
             assert_eq!(expect_key.as_ref(), iter.key());
         }
-        iter.seek(kb.get_inner_key("a", 0).as_ref());
+        iter.seek(get_inner_key("a", 0).as_ref());
         assert!(!iter.valid());
 
-        iter.seek(kb.get_inner_key("c", 0).as_ref());
+        iter.seek(get_inner_key("c", 0).as_ref());
         assert!(iter.valid());
-        assert_eq!(kb.get_inner_key("batch", 98).as_ref(), iter.key());
+        assert_eq!(kb.i_to_inner_key(98).as_ref(), iter.key());
         assert_eq!(get_test_value(98).as_bytes(), iter.get_value());
     }
 
@@ -1700,9 +1705,9 @@ mod tests {
     {
         let mut chunk_builder =
             TxnChunkBuilder::new(id, 10, enc_key.cloned(), KEYSPACE_ID, enable_inner_key_off);
-        let kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+        let kb = new_key_builder(enable_inner_key_off);
         for i in (start..end).step_by(2) {
-            let key = kb.get_no_prefix_key("batch", i);
+            let key = kb.i_to_key(i);
             let val = get_test_value(i);
             let op = op_fn(i);
             chunk_builder.add_entry(NoPrefixKey(&key), op, val.as_bytes());
@@ -1720,7 +1725,7 @@ mod tests {
     #[case::enc_disable_key_off(Some(generate_encryption_key()), false)]
     fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
         let enc_key = enc_key.as_ref();
-        let mut kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
+        let kb = new_key_builder(enable_inner_key_off);
         let op_fn = |i: usize| {
             if i < 100 {
                 OP_LOCK
@@ -1762,7 +1767,7 @@ mod tests {
 
         let mut outer_owner = vec![];
         for i in 50..300 {
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
             if i % 2 == 0 {
                 assert!(got_val.is_valid());
@@ -1778,7 +1783,7 @@ mod tests {
         iter.rewind();
         let mut i = 50;
         while iter.valid() {
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             let val = get_test_value(i);
             assert_eq!(iter.key(), key.as_ref());
             assert_eq!(iter.get_op(), op_fn(i));
@@ -1789,9 +1794,9 @@ mod tests {
         }
         assert_eq!(i, 300);
         for i in 50..300 {
-            let seek_key = kb.get_inner_key("batch", i);
+            let seek_key = kb.i_to_inner_key(i);
             iter.seek(seek_key.as_ref());
-            let expect_key = kb.get_inner_key("batch", i + i % 2);
+            let expect_key = kb.i_to_inner_key(i + i % 2);
             let expect_val = get_test_value(i + i % 2);
             if i == 299 {
                 assert!(!iter.valid());
@@ -1802,7 +1807,7 @@ mod tests {
                 let next_i = i + i % 2 + 2;
                 if next_i < 300 {
                     // next after seek.
-                    let next_key = kb.get_inner_key("batch", next_i);
+                    let next_key = kb.i_to_inner_key(next_i);
                     iter.next();
                     assert!(iter.valid());
                     assert_eq!(iter.key(), next_key.as_ref());
@@ -1815,7 +1820,7 @@ mod tests {
         let mut i = 300;
         while iter.valid() {
             i -= 2;
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             let val = get_test_value(i);
             assert_eq!(iter.key(), key.as_ref());
             assert_eq!(iter.get_op(), op_fn(i));
@@ -1825,9 +1830,9 @@ mod tests {
         }
         assert_eq!(i, 50);
         for i in 49..300 {
-            let seek_key = kb.get_inner_key("batch", i);
+            let seek_key = kb.i_to_inner_key(i);
             iter.seek(seek_key.as_ref());
-            let expect_key = kb.get_inner_key("batch", i - i % 2);
+            let expect_key = kb.i_to_inner_key(i - i % 2);
             let expect_val = get_test_value(i - i % 2);
             if i == 49 {
                 assert!(!iter.valid());
@@ -1838,7 +1843,7 @@ mod tests {
                 let next_i = i - i % 2 - 2;
                 if next_i >= 50 {
                     // next after seek.
-                    let next_key = kb.get_inner_key("batch", next_i);
+                    let next_key = kb.i_to_inner_key(next_i);
                     iter.next();
                     assert!(iter.valid());
                     assert_eq!(iter.key(), next_key.as_ref(), "{}", i);
@@ -1855,9 +1860,9 @@ mod tests {
             cnt += 1;
         }
         assert_eq!(cnt, 100);
-        let check_not_exist_start_key = kb.get_inner_key("batch", 150);
+        let check_not_exist_start_key = kb.i_to_inner_key(150);
         skip_op_iter.seek(check_not_exist_start_key.as_ref());
-        let expect_key = kb.get_inner_key("batch", 200);
+        let expect_key = kb.i_to_inner_key(200);
         assert!(skip_op_iter.valid());
         assert_eq!(skip_op_iter.key(), expect_key.as_ref());
 
@@ -1918,7 +1923,7 @@ mod tests {
             }
         };
         for i in 50..300 {
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             let (_, val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
             if i % 2 == 0 {
                 assert!(val.is_valid());
@@ -1932,7 +1937,7 @@ mod tests {
         iter.rewind();
         let mut i = 50;
         while iter.valid() {
-            let key = kb.get_inner_key("batch", i);
+            let key = kb.i_to_inner_key(i);
             assert_eq!(iter.key(), key.as_ref());
             let val = iter.value();
             let lock = txn_types::Lock::parse(val.get_value()).unwrap();
@@ -2001,9 +2006,9 @@ mod tests {
             proptest!(|(
                 (lower_bound, upper_bound, reverse, keys) in arb_bounded_args(chunks_start, chunks_end)
             )| {
-                let mut kb = InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off);
-                let lower_bound_key = kb.get_inner_key("batch", lower_bound);
-                let upper_bound_key = kb.get_inner_key("batch", upper_bound);
+                let kb = new_key_builder(enable_inner_key_off);
+                let lower_bound_key = kb.i_to_inner_key(lower_bound);
+                let upper_bound_key = kb.i_to_inner_key(upper_bound);
 
                 let id = TxnFileId::new(10, 1, 3);
                 let txn_ctx = TxnCtx::new(
@@ -2032,7 +2037,7 @@ mod tests {
 
                 let mut outer_owner = vec![];
                 for (i, key) in keys.into_iter().enumerate() {
-                    let key = kb.get_inner_key("batch", key);
+                    let key = kb.i_to_inner_key(key);
 
                     {
                         let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
@@ -2074,14 +2079,14 @@ mod tests {
     #[derive(Debug)]
     struct TxnFileRefStore {
         vec: Vec<TxnFileRefStoreItem>,
-        key_builder: InnerKeyBuilder,
+        key_builder: KeyBuilder,
     }
 
     impl TxnFileRefStore {
         pub fn new(enable_inner_key_off: bool) -> Self {
             Self {
                 vec: vec![],
-                key_builder: InnerKeyBuilder::new(KEYSPACE_ID, enable_inner_key_off),
+                key_builder: new_key_builder(enable_inner_key_off),
             }
         }
 
@@ -2092,7 +2097,7 @@ mod tests {
         {
             self.vec.reserve((end - start) / 2);
             for i in (start..end).step_by(2) {
-                let key = self.key_builder.get_inner_key("batch", i);
+                let key = self.key_builder.i_to_inner_key(i);
                 let val = get_test_value(i);
                 let op = op_fn(i);
                 self.vec.push(TxnFileRefStoreItem { key, op, val });
@@ -2162,51 +2167,6 @@ mod tests {
             self.seek_pos(key, false)
                 .filter(|&x| self.slice[x].key.as_ref() == key)
                 .map(|x| &self.slice[x])
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_util {
-    use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
-    use bytes::Bytes;
-
-    use crate::table::{sstable::get_tidb_test_key, OwnedInnerKey};
-
-    #[derive(Debug)]
-    pub(crate) struct InnerKeyBuilder {
-        keyspace_id: u32,
-        buf: Option<Vec<u8>>,
-    }
-
-    impl InnerKeyBuilder {
-        pub(crate) fn new(keyspace_id: u32, enable_inner_key_off: bool) -> Self {
-            let buf = (!enable_inner_key_off).then(|| ApiV2::get_txn_keyspace_prefix(keyspace_id));
-            Self { keyspace_id, buf }
-        }
-
-        pub(crate) fn get_inner_key(&mut self, prefix: &str, i: usize) -> OwnedInnerKey {
-            let no_prefix_key = self.get_no_prefix_key(prefix, i);
-            let bs = if let Some(buf) = self.buf.as_mut() {
-                buf.extend_from_slice(&no_prefix_key);
-                let bs = Bytes::copy_from_slice(buf);
-                buf.truncate(KEYSPACE_PREFIX_LEN);
-                bs
-            } else {
-                Bytes::from(no_prefix_key)
-            };
-            OwnedInnerKey::new(bs)
-        }
-
-        pub(crate) fn get_outer_key(&self, prefix: &str, i: usize) -> Vec<u8> {
-            let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
-            key.extend_from_slice(&self.get_no_prefix_key(prefix, i));
-            key
-        }
-
-        #[inline]
-        pub(crate) fn get_no_prefix_key(&self, prefix: &str, i: usize) -> Vec<u8> {
-            get_tidb_test_key(prefix, i).into_bytes()
         }
     }
 }
