@@ -17,7 +17,6 @@ use std::{
 
 use bitflags::bitflags;
 use bytes::Bytes;
-use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
 use crossbeam::{atomic::AtomicCell, channel::TrySendError};
 use engine_traits::{
@@ -26,14 +25,15 @@ use engine_traits::{
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use getset::{Getters, MutGetters};
+use kvengine::util::TxnFileRefExt;
 use kvproto::{
     errorpb,
     kvrpcpb::{DiskFullOpt, ExtraOp as TxnExtraOp, LockInfo},
     metapb::{self, PeerRole},
     pdpb::{self, PeerStats},
     raft_cmdpb::{
-        self, AdminCmdType, AdminResponse, CmdType, CommitMergeRequest, PutRequest, RaftCmdRequest,
-        RaftCmdResponse, Request, TransferLeaderRequest, TransferLeaderResponse,
+        self, AdminCmdType, AdminResponse, CmdType, CommitMergeRequest, CustomRequest, PutRequest,
+        RaftCmdRequest, RaftCmdResponse, Request, TransferLeaderRequest, TransferLeaderResponse,
     },
     raft_serverpb::{
         ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftApplyState, RaftMessage,
@@ -56,7 +56,7 @@ use smallvec::SmallVec;
 use tikv_alloc::trace::TraceEvent;
 use tikv_util::{
     box_err,
-    codec::number::decode_u64,
+    codec::{bytes::decode_bytes, number::decode_u64},
     debug, error, info,
     sys::disk::DiskUsage,
     time::{duration_to_sec, monotonic_raw_now, Instant as TiInstant, InstantExt},
@@ -73,7 +73,10 @@ use super::{
     cmd_resp,
     local_metrics::RaftMetrics,
     metrics::*,
-    peer_storage::{write_peer_state, CheckApplyingSnapStatus, HandleReadyResult, PeerStorage},
+    peer_storage::{
+        load_peer_txn_file_locks, write_peer_state, CheckApplyingSnapStatus, HandleReadyResult,
+        PeerStorage,
+    },
     read_queue::{ReadIndexQueue, ReadIndexRequest},
     transport::Transport,
     util::{
@@ -96,7 +99,8 @@ use crate::{
         hibernate_state::GroupState,
         memory::{needs_evict_entry_cache, MEMTRACE_RAFT_ENTRIES},
         msg::{CasualMessage, ErrorCallback, PeerMsg, RaftCommand, SignificantMsg, StoreMsg},
-        peer_storage::HandleSnapshotResult,
+        peer_storage::{write_peer_txn_file_locks, HandleSnapshotResult},
+        rlog::{is_txn_file_ref, CustomRaftLog},
         txn_ext::LocksStatus,
         util::{admin_cmd_epoch_lookup, RegionReadProgress},
         worker::{
@@ -182,11 +186,16 @@ impl<C: WriteCallback> ProposalQueue<C> {
         term: u64,
         index: u64,
         current_term: u64,
+        preprocess_errors: &mut PreprocessErrors, // `&mut` due to Error is not clonable.
     ) -> Option<Proposal<C>> {
         while let Some(p) = self.pop(term, index) {
             if p.term == term {
                 if p.index == index {
-                    return if p.cb.is_none() { None } else { Some(p) };
+                    return if p.cb.is_none() {
+                        None
+                    } else {
+                        Self::handle_preprocess_errors(p, preprocess_errors)
+                    };
                 } else {
                     panic!(
                         "[region {}] {} unexpected callback at term {}, found index {}, expected {}",
@@ -225,6 +234,19 @@ impl<C: WriteCallback> ProposalQueue<C> {
         }
     }
 
+    fn handle_preprocess_errors(
+        p: Proposal<C>,
+        preprocess_errors: &mut PreprocessErrors,
+    ) -> Option<Proposal<C>> {
+        if let Some(err) = preprocess_errors.take_error(p.term, p.index) {
+            let (resp, key_errs) = cmd_resp::new_with_key_error(err);
+            p.cb.invoke_with_response_ext(resp, key_errs);
+            None
+        } else {
+            Some(p)
+        }
+    }
+
     fn back(&self) -> Option<&Proposal<C>> {
         self.queue.back()
     }
@@ -237,8 +259,11 @@ bitflags! {
         const SYNC_LOG       = 0b0000_0001;
         const SPLIT          = 0b0000_0010;
         const PREPARE_MERGE  = 0b0000_0100;
+        const PRE_PROCESS    = 0b0000_1000;
+        // TODO: conflict with PRE_PROCESS, COMMIT_MERGE is not used.
         const COMMIT_MERGE   = 0b0000_1000;
         const ENCRYPTED      = 0b0001_0000;
+
     }
 }
 
@@ -860,6 +885,24 @@ pub enum UnsafeRecoveryState {
         demote_after_exit: bool,
     },
     Destroy(UnsafeRecoveryExecutePlanSyncer),
+}
+
+// wrap in `Option` to reduce memory usage, as in most time there should be no
+// error.
+#[derive(Default)]
+pub struct PreprocessErrors(Option<HashMap<(u64 /* term */, u64 /* index */), Error>>);
+
+impl PreprocessErrors {
+    pub fn insert_error(&mut self, term: u64, index: u64, err: Error) {
+        if self.0.is_none() {
+            self.0 = Some(HashMap::default());
+        }
+        self.0.as_mut().unwrap().insert((term, index), err);
+    }
+
+    pub fn take_error(&mut self, term: u64, index: u64) -> Option<Error> {
+        self.0.as_mut().and_then(|m| m.remove(&(term, index)))
+    }
 }
 
 #[derive(Getters, MutGetters)]
@@ -2991,6 +3034,115 @@ where
         })
     }
 
+    fn preprocess_txn_file_ref<T>(
+        &mut self,
+        ctx: &mut PollContext<EK, ER, T>,
+        entry: &Entry,
+        req: &CustomRequest,
+    ) -> Result<()> {
+        let custom_data = CustomRaftLog::new_from_data(req.get_data());
+        let txn_file_ref = custom_data.get_txn_file_ref()?;
+        let store_meta_guard = ctx.store_meta.lock().unwrap();
+        let region = store_meta_guard.regions.get(&self.region_id).unwrap();
+        if region.get_region_epoch().get_version() != txn_file_ref.shard_ver {
+            warn!("{} preprocess txn file ref: shard meta version not match", self.tag;
+                "shard_ver" => region.get_region_epoch().get_version(),
+                "txn_file_ver" => txn_file_ref.shard_ver,
+            );
+            return Err(Error::EpochNotMatch(
+                "preprocess txn file ref: version not match".to_owned(),
+                vec![region.clone()],
+            ));
+        }
+        // merge txn file ref
+        let mut txn_file_locks = load_peer_txn_file_locks(&ctx.engines.kv, self.region_id);
+        if txn_file_ref.is_locked() {
+            txn_file_locks.insert(txn_file_ref.start_ts, txn_file_ref.get_lock_val_prefix());
+        } else {
+            let existed = txn_file_locks.remove(txn_file_ref.start_ts);
+            debug_assert!(
+                existed,
+                "{} unexpected txn not existed, wb_ref {:?}, log_index {}, locks {:?}",
+                self.tag, txn_file_ref, entry.index, txn_file_locks
+            );
+        }
+        info!(
+            "{} preprocess merge txn file ref: {:?}",
+            self.tag, txn_file_locks
+        );
+        let mut wb = ctx.engines.kv.write_batch();
+        write_peer_txn_file_locks(&mut wb, self.region_id, txn_file_locks).unwrap();
+        wb.write()?;
+
+        Ok(())
+    }
+
+    fn preprocess_pending_splits<T>(
+        &mut self,
+        ctx: &mut PollContext<EK, ER, T>,
+        _entry: &Entry,
+        cmd: &RaftCmdRequest,
+    ) -> Result<()> {
+        let txn_file_locks = load_peer_txn_file_locks(&ctx.engines.kv, self.region_id);
+        if !txn_file_locks.is_empty() {
+            warn!("{} preprocess_pending_splits: txn_file_locks not empty", self.tag;
+            "txn_file_locks" => ?txn_file_locks);
+            let mut first_split_key = cmd
+                .get_admin_request()
+                .get_splits()
+                .get_requests()
+                .first()
+                .map(|r| r.get_split_key())
+                .unwrap_or_default();
+            if first_split_key.is_empty() {
+                return Err(box_err!("missing split key"));
+            }
+            let raw_split_key = decode_bytes(&mut first_split_key, false).map_err(|err| {
+                Error::Other(box_err!(
+                    "failed to decode split key: {:?}, req {:?}",
+                    err,
+                    cmd
+                ))
+            })?;
+            let key_errs = txn_file_locks
+                .get_key_errors(&raw_split_key)
+                .map_err(|err| {
+                    error!("{} preprocess_pending_splits: get txn file key errors failed", self.tag;
+                        "txn_file_locks" => ?txn_file_locks,
+                        "err" => ?err);
+                    Error::Other(box_err!("get txn file key errors failed"))
+                })?;
+            return Err(Error::KeyErrors(key_errs));
+        }
+        Ok(())
+    }
+
+    fn preprocess_committed_entry<T>(
+        &mut self,
+        ctx: &mut PollContext<EK, ER, T>,
+        entry: &Entry,
+    ) -> Option<Error> {
+        let mut preprocess_err = None;
+        if let Some(cmd) = get_preprocess_cmd(entry) {
+            if cmd.has_custom_request() {
+                let custom_req = cmd.get_custom_request();
+                if is_txn_file_ref(custom_req.get_data()) {
+                    if let Err(e) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
+                        preprocess_err = Some(e);
+                    }
+                }
+            } else {
+                let admin = cmd.get_admin_request();
+                if admin.has_splits() {
+                    if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd) {
+                        preprocess_err = Some(e);
+                    }
+                }
+            }
+        }
+        preprocess_err
+    }
+
     fn handle_raft_committed_entries<T>(
         &mut self,
         ctx: &mut PollContext<EK, ER, T>,
@@ -3044,6 +3196,15 @@ where
                 |_| {}
             );
         }
+
+        // Preprocess committed entries
+        let mut preprocess_errors = PreprocessErrors::default();
+        for entry in &committed_entries {
+            if let Some(err) = self.preprocess_committed_entry(ctx, entry) {
+                preprocess_errors.insert_error(entry.term, entry.index, err);
+            }
+        }
+
         if let Some(last_entry) = committed_entries.last() {
             self.last_applying_idx = last_entry.get_index();
             if self.last_applying_idx >= self.last_urgent_proposal_idx {
@@ -3056,8 +3217,12 @@ where
                 let cbs = committed_entries
                     .iter()
                     .filter_map(|e| {
-                        self.proposals
-                            .find_proposal(e.get_term(), e.get_index(), current_term)
+                        self.proposals.find_proposal(
+                            e.get_term(),
+                            e.get_index(),
+                            current_term,
+                            &mut preprocess_errors,
+                        )
                     })
                     .map(|mut p| {
                         if p.must_pass_epoch_check {
@@ -5560,6 +5725,19 @@ where
     pub fn post_raft_group_tick(&mut self) {
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
     }
+}
+
+pub(crate) fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
+    if entry.entry_type != eraftpb::EntryType::EntryNormal {
+        return None;
+    }
+    let pc = ProposalContext::from_bytes(&entry.context);
+    if !pc.contains(ProposalContext::PRE_PROCESS) {
+        return None;
+    }
+    let mut cmd = RaftCmdRequest::default();
+    cmd.merge_from_bytes(&entry.data).unwrap();
+    Some(cmd)
 }
 
 /// `RequestPolicy` decides how we handle a request.

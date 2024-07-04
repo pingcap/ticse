@@ -143,6 +143,9 @@ pub enum Error {
 
     #[error("peer is a witness of region {0}")]
     IsWitness(u64),
+
+    #[error("Key errors {0:?}")]
+    KeyErrors(Vec<kvproto::kvrpcpb::KeyError>),
 }
 
 pub type Result<T> = result::Result<T, Error>;
@@ -329,6 +332,7 @@ impl ErrorCodeExt for Error {
             Error::DeadlineExceeded => error_code::raftstore::DEADLINE_EXCEEDED,
             Error::PendingPrepareMerge => error_code::raftstore::PENDING_PREPARE_MERGE,
             Error::IsWitness(..) => error_code::raftstore::IS_WITNESS,
+            Error::KeyErrors(..) => error_code::raftstore::KEY_ERRORS,
 
             Error::Other(_) | Error::RegionNotRegistered { .. } => error_code::raftstore::UNKNOWN,
         }

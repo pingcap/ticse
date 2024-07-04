@@ -20,7 +20,7 @@ use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBat
 use fail::fail_point;
 use into_other::into_other;
 use keys::{self, enc_end_key, enc_start_key};
-use kvengine::{get_shard_property, ENCRYPTION_KEY};
+use kvengine::{get_shard_property, util::TxnFileLocks, ENCRYPTION_KEY};
 use kvproto::{
     metapb::{self, Region},
     raft_serverpb::{
@@ -1098,6 +1098,7 @@ where
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_inner_key_off_key(region_id)));
     // deprecated, keep the delete for stale key cleanup.
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_encryption_key_key(region_id)));
+    box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_txn_file_locks_key(region_id)));
     box_try!(
         engines
             .raft
@@ -1237,6 +1238,30 @@ pub fn write_peer_state<T: Mutable>(
     );
     kv_wb.put_msg_cf(CF_RAFT, &keys::region_state_key(region_id), &region_state)?;
     Ok(())
+}
+
+pub fn write_peer_txn_file_locks<T: Mutable>(
+    kv_wb: &mut T,
+    region_id: u64,
+    locks: TxnFileLocks,
+) -> Result<()> {
+    kv_wb.put_cf(
+        CF_RAFT,
+        &keys::region_txn_file_locks_key(region_id),
+        locks.marshall().chunk(),
+    )?;
+    Ok(())
+}
+
+pub fn load_peer_txn_file_locks<E>(kv_engine: &E, region_id: u64) -> TxnFileLocks
+where
+    E: KvEngine,
+{
+    kv_engine
+        .get_value_cf(CF_RAFT, &keys::region_txn_file_locks_key(region_id))
+        .map(|db_v| db_v.map(|v| TxnFileLocks::unmarshall(Bytes::from(v.to_vec()))))
+        .unwrap()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

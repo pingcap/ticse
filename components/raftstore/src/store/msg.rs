@@ -51,6 +51,9 @@ pub struct ReadResponse<S: Snapshot> {
 #[derive(Debug)]
 pub struct WriteResponse {
     pub response: RaftCmdResponse,
+
+    // Used for split_region only.
+    pub key_errors: Option<Vec<kvproto::kvrpcpb::KeyError>>,
 }
 
 // Peer's internal stat, for test purpose only
@@ -160,7 +163,10 @@ where
                 cb(resp);
             }
             Callback::Write { cb, .. } => {
-                let resp = WriteResponse { response: resp };
+                let resp = WriteResponse {
+                    response: resp,
+                    key_errors: None,
+                };
                 cb(resp);
             }
             #[cfg(any(test, feature = "testexport"))]
@@ -228,6 +234,11 @@ pub trait WriteCallback: ErrorCallback {
         Self: 'a;
     fn write_trackers_mut(&mut self) -> Self::TimeTrackerListMut<'_>;
     fn set_result(self, result: Self::Response);
+    fn invoke_with_response_ext(
+        self,
+        resp: RaftCmdResponse,
+        key_errs: Option<Vec<kvproto::kvrpcpb::KeyError>>,
+    );
 }
 
 pub trait ErrorCallback: Send {
@@ -300,6 +311,33 @@ impl<S: Snapshot> WriteCallback for Callback<S> {
     fn set_result(self, result: Self::Response) {
         self.invoke_with_response(result);
     }
+
+    fn invoke_with_response_ext(
+        self,
+        resp: RaftCmdResponse,
+        key_errs: Option<Vec<kvproto::kvrpcpb::KeyError>>,
+    ) {
+        match self {
+            Callback::None => (),
+            Callback::Read { cb, .. } => {
+                let resp = ReadResponse {
+                    response: resp,
+                    snapshot: None,
+                    txn_extra_op: TxnExtraOp::Noop,
+                };
+                cb(resp);
+            }
+            Callback::Write { cb, .. } => {
+                let resp = WriteResponse {
+                    response: resp,
+                    key_errors: key_errs,
+                };
+                cb(resp);
+            }
+            #[cfg(any(test, feature = "testexport"))]
+            Callback::Test { .. } => (),
+        }
+    }
 }
 
 impl<C> WriteCallback for Vec<C>
@@ -340,6 +378,14 @@ where
         for c in self {
             c.set_result(result.clone());
         }
+    }
+
+    fn invoke_with_response_ext(
+        self,
+        resp: RaftCmdResponse,
+        key_errs: Option<Vec<kvproto::kvrpcpb::KeyError>>,
+    ) {
+        unimplemented!("not supported for Vec<C>");
     }
 }
 

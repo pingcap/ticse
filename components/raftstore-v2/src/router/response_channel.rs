@@ -530,6 +530,14 @@ impl WriteCallback for CmdResChannel {
     fn set_result(self, res: RaftCmdResponse) {
         self.set_result(res);
     }
+
+    fn invoke_with_response_ext(
+        self,
+        _resp: RaftCmdResponse,
+        _key_errs: Option<Vec<kvproto::kvrpcpb::KeyError>>,
+    ) {
+        unimplemented!("not implemented");
+    }
 }
 
 /// Response for Read.
