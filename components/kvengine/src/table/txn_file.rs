@@ -2,6 +2,7 @@
 
 use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
 use itertools::Itertools;
@@ -14,7 +15,7 @@ use crate::{
     table::{
         encode_val_to_outer_val_owner, search,
         sstable::{key_diff_idx, BlockCacheKey, EntrySlice, File, TtlCache},
-        ChecksumType, Error, InnerKey, Iterator, Result, Value,
+        ChecksumType, Error, InnerKey, Iterator, NoPrefixKey, Result, Value,
     },
     UserMeta, USER_META_SIZE,
 };
@@ -350,22 +351,24 @@ impl TxnChunk {
     }
 
     fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
-        let key_hash = farmhash::fingerprint64(key.as_ref());
+        let no_prefix_key = NoPrefixKey::from_inner_key(&key)?;
+        let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
         let hash_index = self.load_hash_index().unwrap();
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false);
             iter.locate_key(key_addr);
             debug_assert!(
                 iter.valid(),
-                "txn chunk: {:?}, iter: {:?}, key: {:?}, addr: {:?}",
+                "txn chunk: {:?}, iter: {:?}, key: {:?}, no_prefix_key: {:?}, addr: {:?}",
                 self,
                 iter,
                 key,
+                no_prefix_key,
                 key_addr,
             );
             if iter.key() != key {
                 // There may be hash conflict.
-                warn!("hash conflict"; "key" => ?key, "file" => self.file.id());
+                warn!("hash conflict"; "iter.key" => ?iter.key(), "key" => ?key, "no_prefix_key" => ?no_prefix_key, "file" => self.file.id());
                 iter.seek(key);
             }
             if iter.valid() && iter.key() == key {
@@ -1195,6 +1198,10 @@ pub struct TxnChunkBuilder {
     check_not_exist_count: u32,
     checksum_type: ChecksumType,
     encryption_key: Option<EncryptionKey>,
+
+    // `entry_key_buf` is used to build txn chunks for keyspaces with inner key offset disabled.
+    // Note that hash index is ALWAYS without prefix.
+    entry_key_buf: Option<Vec<u8>>,
 }
 
 impl TxnChunkBuilder {
@@ -1202,18 +1209,32 @@ impl TxnChunkBuilder {
         chunk_id: u64,
         target_block_entries: usize,
         encryption_key: Option<EncryptionKey>,
+        keyspace_id: u32,
+        enable_inner_key_off: bool,
     ) -> Self {
+        let entry_key_buf =
+            (!enable_inner_key_off).then(|| ApiV2::get_txn_keyspace_prefix(keyspace_id));
         Self {
             chunk_id,
             target_block_entries,
             checksum_type: ChecksumType::Crc32,
             encryption_key,
+            entry_key_buf,
             ..Default::default()
         }
     }
 
-    pub fn add_entry(&mut self, key: &[u8], op: u8, val: &[u8]) {
-        let key_hash = farmhash::fingerprint64(key);
+    pub fn add_entry(&mut self, no_prefix_key: NoPrefixKey<'_>, op: u8, val: &[u8]) {
+        let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
+
+        let key = if let Some(entry_key_buf) = self.entry_key_buf.as_mut() {
+            entry_key_buf.truncate(KEYSPACE_PREFIX_LEN);
+            entry_key_buf.extend_from_slice(no_prefix_key.deref());
+            entry_key_buf.as_slice()
+        } else {
+            no_prefix_key.deref()
+        };
+
         let block_idx = self.block_offsets.len() as u16;
         let key_idx = self.block.tmp_keys.length() as u16;
         self.hash_idx_builder
@@ -1539,12 +1560,14 @@ mod tests {
             txn_file::{
                 TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
             },
-            InnerKey, Iterator, SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId, TxnFileIterator,
-            OP_DELETE, OP_LOCK,
+            InnerKey, Iterator, NoPrefixKey, SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId,
+            TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
         UserMeta, GLOBAL_SHARD_END_KEY,
     };
+
+    const KEYSPACE_ID: u32 = 42;
 
     #[test]
     fn test_txn_chunk() {
@@ -1670,12 +1693,12 @@ mod tests {
     where
         F: Fn(usize) -> u8,
     {
-        let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned());
+        let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned(), KEYSPACE_ID, true);
         for i in (start..end).step_by(2) {
             let key = get_test_key("batch", i);
             let val = get_test_value(i);
             let op = op_fn(i);
-            chunk_builder.add_entry(key.as_bytes(), op, val.as_bytes());
+            chunk_builder.add_entry(NoPrefixKey(key.as_bytes()), op, val.as_bytes());
         }
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);

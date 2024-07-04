@@ -33,7 +33,8 @@ use crate::{
     table::{
         memtable::CfTable,
         sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
-        ChecksumType, InnerKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, BIT_DELETE, OP_PUT,
+        ChecksumType, InnerKey, NoPrefixKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+        BIT_DELETE, OP_PUT,
     },
     *,
 };
@@ -1433,10 +1434,10 @@ fn build_txn_chunk(
     id: u64,
     enc_key: Option<&EncryptionKey>,
 ) {
-    let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned());
+    let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned(), KEYSPACE_ID, true);
     for i in start..end {
         let key_str = i_to_key(i as i32, 0);
-        chunk_builder.add_entry(key_str.as_bytes(), OP_PUT, key_str.as_bytes());
+        chunk_builder.add_entry(NoPrefixKey(key_str.as_bytes()), OP_PUT, key_str.as_bytes());
     }
     let mut buf = vec![];
     chunk_builder.finish(&mut buf);
