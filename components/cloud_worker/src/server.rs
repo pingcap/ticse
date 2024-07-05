@@ -23,6 +23,7 @@ use kvengine::{
     dfs,
     dfs::{CacheFs, S3Fs},
     table::{sstable::BlockCacheKey, ChecksumType},
+    txn_chunk_manager::TxnChunkManager,
     SnapAccess,
 };
 use pd_client::PdClient;
@@ -43,7 +44,7 @@ use tikv_util::{
     time::InstantExt,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
-use kvengine::txn_chunk_manager::TxnChunkManager;
+
 use crate::{
     cop_limiter::CopLimiter,
     load_data::{self, LoadDataManager},

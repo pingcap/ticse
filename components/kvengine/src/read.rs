@@ -13,11 +13,13 @@ use std::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
+use kvenginepb::TxnFileRef;
 use moka::sync::SegmentedCache;
 use protobuf::Message;
-use kvenginepb::TxnFileRef;
-use tikv_util::box_try;
-use tikv_util::codec::number::{U32_SIZE, U64_SIZE, U8_SIZE};
+use tikv_util::{
+    box_try,
+    codec::number::{U32_SIZE, U64_SIZE, U8_SIZE},
+};
 use txn_types::Lock;
 
 use crate::{
@@ -28,14 +30,13 @@ use crate::{
             ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarTableReader, Schema,
         },
-        memtable::{Hint, SkipList, WriteBatch},
+        memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
         table, InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
     },
+    txn_chunk_manager::TxnChunkManager,
     *,
 };
-use crate::table::memtable::CfTable;
-use crate::txn_chunk_manager::TxnChunkManager;
 
 /// Mem data format V1: format_ver,data
 const MEM_DATA_FORMAT_V1: u32 = 1;
@@ -131,15 +132,23 @@ impl SnapAccess {
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         let core = Arc::new(
-            SnapAccessCore::from_change_set(dfs, change_set, mem_tbls, true, master_key, block_cache, txn_chunk_manager)
-                .await,
+            SnapAccessCore::from_change_set(
+                dfs,
+                change_set,
+                mem_tbls,
+                true,
+                master_key,
+                block_cache,
+                txn_chunk_manager,
+            )
+            .await,
         );
         Self { core }
     }
 
     pub async fn construct_snapshot<'a>(
         dfs: Arc<dyn dfs::Dfs>,
-        mut mem_table_data: &[u8],
+        mem_table_data: &[u8],
         snapshot: &[u8],
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
@@ -160,7 +169,10 @@ impl SnapAccess {
         .await)
     }
 
-    async fn construct_memtables(mut mem_table_data: &[u8], inner_key_off: usize) -> Result<MemTablesWithPendingTxnFiles> {
+    async fn construct_memtables(
+        mut mem_table_data: &[u8],
+        inner_key_off: usize,
+    ) -> Result<MemTablesWithPendingTxnFiles> {
         if mem_table_data.is_empty() {
             return Ok(MemTablesWithPendingTxnFiles::default());
         }
@@ -180,7 +192,11 @@ impl SnapAccess {
         }
     }
 
-    fn construct_skip_list(mut skl_data: &[u8], inner_key_off: usize, mem_tbl: &mut CfTable) -> Result<()> {
+    fn construct_skip_list(
+        skl_data: &[u8],
+        inner_key_off: usize,
+        mem_tbl: &mut CfTable,
+    ) -> Result<()> {
         let mut wb = WriteBatch::new();
 
         let rows: Vec<table::Row> = bincode::deserialize(skl_data).map_err(|e| {
@@ -195,7 +211,10 @@ impl SnapAccess {
         Ok(())
     }
 
-    async fn construct_memtables_format_v2(mut mem_data: &[u8], inner_key_off: usize) -> Result<MemTablesWithPendingTxnFiles> {
+    async fn construct_memtables_format_v2(
+        mut mem_data: &[u8],
+        inner_key_off: usize,
+    ) -> Result<MemTablesWithPendingTxnFiles> {
         let count = mem_data.get_u32_le();
         let mut mem_tbls = vec![];
         let mut pending_txn_file_idxes = vec![];
@@ -227,7 +246,12 @@ impl SnapAccess {
                     pending_txn_file_idxes.push(mem_tbls.len() - 1);
                     pending_txn_file_refs.push(txn_file_ref);
                 }
-                _ => return Err(Error::RemoteRead(format!("unknown mem table type {}", mem_tbl_type))),
+                _ => {
+                    return Err(Error::RemoteRead(format!(
+                        "unknown mem table type {}",
+                        mem_tbl_type
+                    )));
+                }
             }
         }
 
@@ -299,8 +323,16 @@ impl SnapAccessCore {
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
-        let shard =
-            Shard::from_change_set(dfs, change_set, mem_tbls, ignore_lock, master_key, block_cache, txn_chunk_manager).await;
+        let shard = Shard::from_change_set(
+            dfs,
+            change_set,
+            mem_tbls,
+            ignore_lock,
+            master_key,
+            block_cache,
+            txn_chunk_manager,
+        )
+        .await;
         Self::new(&shard)
     }
 

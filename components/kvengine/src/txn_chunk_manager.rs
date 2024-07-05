@@ -17,13 +17,12 @@ use crate::{
     error::IoContext,
     table,
     table::{
-        sstable::{BlockCacheKey, LocalFile},
+        sstable::{BlockCacheKey, InMemFile, LocalFile},
         txn_file::TxnChunk,
         TxnCtx, TxnFile, TxnFileId,
     },
     Error, Result,
 };
-use crate::table::sstable::InMemFile;
 
 const READ_DFS_CONCURRENCY: usize = 4;
 
@@ -70,7 +69,8 @@ impl Deref for TxnChunkManager {
 }
 
 // Memory based if `local_path` is None.
-// TODO: unify the process of file-based & memory-based to eliminate duplicated codes.
+// TODO: unify the process of file-based & memory-based to eliminate duplicated
+// codes.
 pub struct TxnChunkManagerCore {
     local_path: Option<PathBuf>,
     dfs: Arc<dyn Dfs>,
@@ -156,7 +156,7 @@ impl TxnChunkManagerCore {
 
     pub fn prepare_txn_chunks(
         &self,
-        mut txn_chunks_id: Vec<u64>,
+        txn_chunks_id: Vec<u64>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         block_on(self.prepare_txn_chunks_async(txn_chunks_id, encryption_key))
@@ -204,12 +204,14 @@ impl TxnChunkManagerCore {
             msg_count += 1;
 
             if msg_count >= READ_DFS_CONCURRENCY {
-                self.recv_txn_chunk_file_data(&mut rx, encryption_key.clone()).await?;
+                self.recv_txn_chunk_file_data(&mut rx, encryption_key.clone())
+                    .await?;
                 msg_count -= 1;
             }
         }
         for _ in 0..msg_count {
-            self.recv_txn_chunk_file_data(&mut rx, encryption_key.clone()).await?;
+            self.recv_txn_chunk_file_data(&mut rx, encryption_key.clone())
+                .await?;
         }
         Ok(())
     }
@@ -293,7 +295,10 @@ impl TxnChunkManagerCore {
     }
 
     fn local_file_path(&self, txn_chunk_id: u64) -> PathBuf {
-        self.local_path.as_ref().unwrap().join(format!("{:016x}.txn", txn_chunk_id))
+        self.local_path
+            .as_ref()
+            .unwrap()
+            .join(format!("{:016x}.txn", txn_chunk_id))
     }
 
     // `encryption_key` is required only when `is_prepared` is false.
@@ -346,7 +351,12 @@ impl TxnChunkManagerCore {
         txn_file_refs: &[kvenginepb::TxnFileRef],
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<TxnFile>> {
-        block_on(self.load_txn_files_from_refs_async(shard_id, shard_ver, txn_file_refs, encryption_key))
+        block_on(self.load_txn_files_from_refs_async(
+            shard_id,
+            shard_ver,
+            txn_file_refs,
+            encryption_key,
+        ))
     }
 
     pub async fn load_txn_files_from_refs_async(
@@ -361,10 +371,13 @@ impl TxnChunkManagerCore {
             .flat_map(|txn_file_ref| txn_file_ref.chunk_ids.iter())
             .copied()
             .collect::<Vec<_>>();
-        self.prepare_txn_chunks_async(txn_chunks_id, encryption_key).await?;
+        self.prepare_txn_chunks_async(txn_chunks_id, encryption_key)
+            .await?;
         let mut txn_files = Vec::with_capacity(txn_file_refs.len());
         for txn_file_ref in txn_file_refs {
-            let txn_file = self.load_txn_file_from_ref_async(shard_id, shard_ver, txn_file_ref, true, None).await?;
+            let txn_file = self
+                .load_txn_file_from_ref_async(shard_id, shard_ver, txn_file_ref, true, None)
+                .await?;
             txn_files.push(txn_file);
         }
         Ok(txn_files)
@@ -399,8 +412,12 @@ mod tests {
             .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
             .max_capacity(1024 * 1024u64)
             .build();
-        let txn_chunk_manager =
-            TxnChunkManager::new(Some(tmp_dir.path().to_path_buf()), dfs.clone(), Some(cache.clone()), 2);
+        let txn_chunk_manager = TxnChunkManager::new(
+            Some(tmp_dir.path().to_path_buf()),
+            dfs.clone(),
+            Some(cache.clone()),
+            2,
+        );
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         for chunk_id in 1u64..=3 {
@@ -423,7 +440,8 @@ mod tests {
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
         // After process restart, the remained txn chunks are all loaded.
-        let txn_chunk_manager = TxnChunkManager::new(Some(tmp_dir.path().to_path_buf()), dfs, Some(cache), 2);
+        let txn_chunk_manager =
+            TxnChunkManager::new(Some(tmp_dir.path().to_path_buf()), dfs, Some(cache), 2);
         assert!(txn_chunk_manager.get(1).is_none());
         assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
     }

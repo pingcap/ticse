@@ -17,6 +17,7 @@ use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
+    txn_chunk_manager::TxnChunkManager,
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
 };
 use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
@@ -26,7 +27,6 @@ use native_br::{
     restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
-use kvengine::txn_chunk_manager::TxnChunkManager;
 use schema::schema::{DbInfo, STATE_PUBLIC};
 use security::SecurityConfig;
 use tidb_query_datatype::codec::{
@@ -126,7 +126,8 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let master_key = s3fs
         .get_runtime()
         .block_on(config.security.new_master_key());
-    let txn_chunk_manager = TxnChunkManager::new(None, s3fs.clone(), None, config.txn_file_worker_pool_size);
+    let txn_chunk_manager =
+        TxnChunkManager::new(None, s3fs.clone(), None, config.txn_file_worker_pool_size);
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];

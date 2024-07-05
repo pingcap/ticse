@@ -34,10 +34,10 @@ use crate::{
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
         InnerKey, TableExt, TxnFile,
     },
+    txn_chunk_manager::TxnChunkManager,
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
-use crate::txn_chunk_manager::TxnChunkManager;
 
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
@@ -270,7 +270,7 @@ impl Shard {
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-        txn_chunk_manager: TxnChunkManager,
+        _txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();

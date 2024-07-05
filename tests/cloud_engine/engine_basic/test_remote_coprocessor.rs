@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use cloud_encryption::MasterKey;
 use codec::prelude::NumberEncoder;
-use kvengine::{table::table::Row, SnapAccess};
+use kvengine::{table::table::Row, txn_chunk_manager::TxnChunkManager, SnapAccess};
 use kvproto::{
     coprocessor::{self as coppb, Request},
     kvrpcpb::{ApiVersion, Context},
@@ -27,7 +27,7 @@ use tidb_query_datatype::{
 use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{config::ReadableSize, info, quota_limiter::QuotaLimiter};
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
-use kvengine::txn_chunk_manager::TxnChunkManager;
+
 use crate::alloc_node_id;
 
 #[cfg(test)]

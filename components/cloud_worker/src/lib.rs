@@ -27,6 +27,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     table::ChecksumType,
+    txn_chunk_manager::TxnChunkManager,
     BLOCK_CACHE_KEY_SIZE,
 };
 use kvproto::metapb::Store;
@@ -43,7 +44,6 @@ use tikv_util::{
     time::Instant,
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
-use kvengine::txn_chunk_manager::TxnChunkManager;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
@@ -210,7 +210,12 @@ fn start_server(
     let txn_chunk_handler = Arc::new(TxnChunkHandler::default());
 
     let cop_limiter = CopLimiter::new(config.cop_limiter.clone());
-    let txn_chunk_manager = TxnChunkManager::new(None, s3fs.clone(), block_cache.clone(), config.txn_file_worker_pool_size);
+    let txn_chunk_manager = TxnChunkManager::new(
+        None,
+        s3fs.clone(),
+        block_cache.clone(),
+        config.txn_file_worker_pool_size,
+    );
 
     let ctx = Arc::new(server::Context {
         compression_lvl,
