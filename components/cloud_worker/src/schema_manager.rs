@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     ops::Deref,
     path::{Path, PathBuf},
@@ -635,10 +635,10 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
             }
         }
     }
-    let ti_pk_col_ids: HashSet<i64> = ti_pk_cols.iter().map(|c| c.id).collect();
+    let pk_col_ids: Vec<i64> = ti_pk_cols.iter().map(|c| c.id).collect();
     let pk_cols = convert_column_infos_to_tipb(&ti_pk_cols, ti.pk_is_handle);
     let mut columns = convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle);
-    columns.retain(|c| !ti_pk_col_ids.contains(&c.get_column_id()));
+    columns.retain(|c| !pk_col_ids.contains(&c.get_column_id()));
     if !ti.pk_is_handle {
         // make sure the common handle columns are ordered by offset.
         columns.extend_from_slice(&pk_cols);
@@ -656,6 +656,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
         version_column: new_version_column_info(),
         txn_id_column: Some(new_txn_id_column_info()),
         columns,
+        pk_col_ids,
     }
 }
 
@@ -949,6 +950,7 @@ mod tests {
                 version_column: new_version_column_info(),
                 txn_id_column: None,
                 columns: vec![new_int_handle_column_info()],
+                pk_col_ids: vec![],
             };
             schemas.push(schema);
         }
@@ -960,6 +962,7 @@ mod tests {
             version_column: new_version_column_info(),
             txn_id_column: None,
             columns: vec![new_int_handle_column_info()],
+            pk_col_ids: vec![],
         });
         let schema_file_data = build_schema_file(1234, 201, schemas);
         write_schema_file_to_local(dir.path(), 1234, 1001, Bytes::from(schema_file_data)).unwrap();

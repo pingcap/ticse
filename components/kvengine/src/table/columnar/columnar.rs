@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
-use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use crate::table::{
@@ -31,11 +31,22 @@ pub struct Schema {
     pub version_column: ColumnInfo,
     pub txn_id_column: Option<ColumnInfo>,
     pub columns: Vec<ColumnInfo>,
+    pub pk_col_ids: Vec<i64>,
 }
 
 impl Schema {
     pub fn is_common_handle(&self) -> bool {
         get_fixed_size(&self.handle_column) == 0
+    }
+
+    pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
+        if let Some(c) = self.columns.iter().find(|c| c.get_column_id() == id) {
+            return Some(c);
+        }
+        if self.handle_column.get_column_id() == id {
+            return Some(&self.handle_column);
+        }
+        None
     }
 }
 
@@ -112,6 +123,7 @@ pub(crate) struct TableMeta {
     pub(crate) version_column: Arc<ColumnMeta>,
     pub(crate) txn_id_column: Arc<ColumnMeta>,
     pub(crate) columns: HashMap<i32, Arc<ColumnMeta>>,
+    pub(crate) pk_col_ids: Vec<i64>,
 }
 
 impl TableMeta {
@@ -124,9 +136,13 @@ impl TableMeta {
         let (txn_id_column, remained) = ColumnMeta::parse(buf);
         buf = remained;
         let mut columns = HashMap::default();
+        let mut pk_col_ids = vec![];
         for _ in 0..(num_cols - 3) {
             let (col, remained) = ColumnMeta::parse(buf);
             buf = remained;
+            if get_primary_key(&col.col_info) {
+                pk_col_ids.push(col.col_info.get_column_id());
+            }
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
         let mut uncompressed_buf = vec![];
@@ -151,6 +167,7 @@ impl TableMeta {
             version_column: Arc::new(version_column),
             txn_id_column: Arc::new(txn_id_column),
             columns,
+            pk_col_ids,
         }
     }
 }
@@ -588,6 +605,10 @@ impl ColumnBuffer {
         self.nullable
     }
 
+    pub fn get_fixed_size(&self) -> usize {
+        self.fixed_size
+    }
+
     pub(crate) fn append(
         &mut self,
         other: &ColumnBuffer,
@@ -800,15 +821,15 @@ pub(crate) fn can_build_min_max(col_info: &ColumnInfo) -> bool {
 }
 
 pub(crate) fn get_nullable(col_info: &ColumnInfo) -> bool {
-    col_info.get_flag() as u32 & FieldTypeFlag::NOT_NULL.bits() == 0
+    !col_info.flag().contains(FieldTypeFlag::NOT_NULL)
 }
 
 pub(crate) fn get_unsigned(col_info: &ColumnInfo) -> bool {
-    col_info.get_flag() as u32 & FieldTypeFlag::UNSIGNED.bits() == 1
+    col_info.flag().contains(FieldTypeFlag::UNSIGNED)
 }
 
 pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
-    col_info.get_flag() as u32 & FieldTypeFlag::PRIMARY_KEY.bits() == 1
+    col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
 pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut Vec<u8>) {

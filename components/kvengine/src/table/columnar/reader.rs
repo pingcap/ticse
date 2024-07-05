@@ -79,6 +79,7 @@ impl ColumnarTableReader {
             version_column: table_meta.version_column.col_info.clone(),
             txn_id_column: need_txn_id.then(|| table_meta.txn_id_column.col_info.clone()),
             columns,
+            pk_col_ids: table_meta.pk_col_ids.clone(),
         };
         let handle_column_id = schema.handle_column.get_column_id();
         schema
@@ -154,6 +155,15 @@ impl ColumnarReader for ColumnarTableReader {
         }
         for (i, col) in self.columns_readers.iter_mut().enumerate() {
             col.read(&mut block.columns[i], limit)?;
+            let read_col = &block.columns[i];
+            // if read_col.fixed_size == 0 {
+            let length = read_col.data_buf.len().min(16);
+            info!(
+                "read col data buf {:?} col_id {}",
+                &read_col.data_buf[..length],
+                read_col.col_id
+            );
+            // }
         }
         Ok(read_row)
     }
@@ -718,7 +728,6 @@ pub struct ColumnarRowTableReader {
     check_schema: bool,
     keyspace_id: u32,
     max_col_id: i32,
-    pk_col_ids: Vec<i64>,
 }
 
 impl ColumnarRowTableReader {
@@ -742,12 +751,6 @@ impl ColumnarRowTableReader {
             .map(|col| col.get_column_id())
             .max()
             .unwrap_or_default() as i32;
-        let pk_col_ids: Vec<i64> = schema
-            .columns
-            .iter()
-            .filter(|col| get_primary_key(col))
-            .map(|col| col.get_column_id())
-            .collect();
         ColumnarRowTableReader {
             keyspace_id,
             schema,
@@ -757,7 +760,6 @@ impl ColumnarRowTableReader {
             is_int_handle,
             check_schema,
             max_col_id,
-            pk_col_ids,
         }
     }
 
@@ -788,7 +790,7 @@ impl ColumnarRowTableReader {
                 // get value from common handle
                 let mut common_handle =
                     block.handles.get_not_null_value(block.handles.length() - 1);
-                for &pk_col_id in &self.pk_col_ids {
+                for &pk_col_id in &self.schema.pk_col_ids {
                     let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
                     if pk_col_id == col_id {
                         Self::push_col_buf_with_datum(col_buf, col_info, datum);

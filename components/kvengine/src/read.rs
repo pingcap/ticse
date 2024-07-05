@@ -984,6 +984,7 @@ impl SnapAccessCore {
             version_column: table_schema.version_column.clone(),
             txn_id_column: None,
             columns: columns.to_vec(),
+            pk_col_ids: table_schema.pk_col_ids.clone(),
         };
         schema
             .columns

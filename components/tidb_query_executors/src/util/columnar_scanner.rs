@@ -21,7 +21,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
     EvalType, FieldTypeTp,
 };
-use tikv_util::{buffer_vec::BufferVec, info};
+use tikv_util::buffer_vec::BufferVec;
 use tipb::ColumnInfo;
 
 pub struct ColumnarScanner {
@@ -73,7 +73,7 @@ impl ColumnarScanner {
                     (self.block.get_handle_buf(), &schema.handle_column)
                 } else {
                     (
-                        &self.block.get_columns()[i],
+                        &self.block.get_columns()[output_off as usize],
                         &schema.columns[output_off as usize],
                     )
                 };
@@ -240,9 +240,5 @@ pub fn build_columnar_scanner(
         };
         reader.set_int_handle_range(start_handle, end_handle).ok()?;
     }
-    info!(
-        "build_columnar_scanner, key_ranges: {:?}, column_info: {:?}, start_ts: {}",
-        key_ranges, column_info, start_ts
-    );
     Some(ColumnarScanner::new(reader, output_offsets))
 }
