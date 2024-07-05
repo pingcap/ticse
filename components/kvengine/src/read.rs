@@ -13,6 +13,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use moka::sync::SegmentedCache;
 use protobuf::Message;
+use txn_chunk_manager::TxnChunkManager;
 use txn_types::Lock;
 
 use crate::{
@@ -91,6 +92,7 @@ impl SnapAccess {
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        txn_chunk_mgr: Option<TxnChunkManager>,
     ) -> Self {
         let core = Arc::new(
             SnapAccessCore::from_change_set(
@@ -100,6 +102,7 @@ impl SnapAccess {
                 ignore_lock,
                 master_key,
                 block_cache,
+                txn_chunk_mgr,
             )
             .await,
         );
@@ -115,8 +118,16 @@ impl SnapAccess {
     ) -> Self {
         let wb = if wb.is_empty() { None } else { Some(wb) };
         let core = Arc::new(
-            SnapAccessCore::from_change_set(dfs, change_set, wb, true, master_key, block_cache)
-                .await,
+            SnapAccessCore::from_change_set(
+                dfs,
+                change_set,
+                wb,
+                true,
+                master_key,
+                block_cache,
+                None,
+            )
+            .await,
         );
         Self { core }
     }
@@ -213,9 +224,18 @@ impl SnapAccessCore {
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        txn_chunk_mgr: Option<TxnChunkManager>,
     ) -> Self {
-        let shard =
-            Shard::from_change_set(dfs, change_set, wb, ignore_lock, master_key, block_cache).await;
+        let shard = Shard::from_change_set(
+            dfs,
+            change_set,
+            wb,
+            ignore_lock,
+            master_key,
+            block_cache,
+            txn_chunk_mgr,
+        )
+        .await;
         Self::new(&shard)
     }
 

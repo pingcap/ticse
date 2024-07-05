@@ -35,7 +35,7 @@ use raftstore::{
         local_metrics::RaftMetrics,
         metrics::{APPLY_TASK_WAIT_TIME_HISTOGRAM, APPLY_TIME_HISTOGRAM},
         msg::ErrorCallback,
-        util, Config, PreprocessErrors, Transport, WriteCallback,
+        util, Config, Transport, WriteCallback,
     },
     Error, Result,
 };
@@ -270,12 +270,7 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
         let queue = self.proposals_mut();
         if !queue.is_empty() {
             for e in committed_entries {
-                let mut proposal = queue.find_proposal(
-                    e.term,
-                    e.index,
-                    current_term,
-                    &mut PreprocessErrors::default(),
-                );
+                let mut proposal = queue.find_proposal(e.term, e.index, current_term);
                 if let Some(p) = &mut proposal && p.must_pass_epoch_check {
                     // In this case the apply can be guaranteed to be successful. Invoke the
                     // on_committed callback if necessary.

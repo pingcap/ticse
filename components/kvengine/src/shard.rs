@@ -33,7 +33,7 @@ use crate::{
         memtable::{self, CfTable, WriteBatch},
         search,
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
-        InnerKey, TableExt, TxnChunk, TxnFile,
+        InnerKey, TableExt, TxnFile,
     },
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
@@ -149,8 +149,6 @@ pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
 pub(crate) const NEW_DATA_UPDATE_COUNTER: u64 = 1;
 
-const PREPARE_TXN_FILE_POOL_SIZE: usize = 8;
-
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -258,6 +256,7 @@ impl Shard {
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        txn_chunk_mgr: Option<TxnChunkManager>,
     ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -355,8 +354,10 @@ impl Shard {
         }
 
         if !txn_file_refs.is_empty() {
-            let txn_chunk_manager = TxnChunkManager::new_in_mem(dfs, PREPARE_TXN_FILE_POOL_SIZE);
-            let lock_txn_files = txn_chunk_manager
+            assert!(txn_chunk_mgr.is_some());
+            let lock_txn_files = txn_chunk_mgr
+                .as_ref()
+                .unwrap()
                 .load_txn_files_from_refs(cs.shard_id, cs.shard_ver, &txn_file_refs, encryption_key)
                 .unwrap();
             cs.lock_txn_files = lock_txn_files;

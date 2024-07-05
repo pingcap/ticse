@@ -10,7 +10,10 @@ use byteorder::{ByteOrder, LittleEndian};
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use engine_traits::CF_RAFT;
-use kvengine::{dfs::Dfs, table::is_deleted, IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY};
+use kvengine::{
+    dfs::Dfs, table::is_deleted, txn_chunk_manager::TxnChunkManager, IdVer, Shard, SnapAccess,
+    GLOBAL_SHARD_END_KEY,
+};
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use tikv_util::{
@@ -30,17 +33,20 @@ use crate::{
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
 
+const TXN_CHUNK_MANAGER_POOL_SIZE: usize = 8;
 #[derive(Clone)]
 pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
     shard_map: Arc<DashMap<(IdVer, u64), Arc<Shard>>>,
+    txn_chunk_mgr: TxnChunkManager,
 }
 
 impl CloudHelper {
     pub fn new(dfs: Arc<dyn Dfs>) -> Self {
         Self {
-            dfs,
+            dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
+            txn_chunk_mgr: TxnChunkManager::new_in_mem(dfs, TXN_CHUNK_MANAGER_POOL_SIZE),
         }
     }
 }
@@ -85,6 +91,7 @@ impl CloudHelper {
                 false,
                 &master_key.unwrap(),
                 None,
+                Some(self.txn_chunk_mgr.clone()),
             ));
             let arc_shard = Arc::new(shard);
             arc_shard

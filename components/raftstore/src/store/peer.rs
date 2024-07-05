@@ -186,16 +186,11 @@ impl<C: WriteCallback> ProposalQueue<C> {
         term: u64,
         index: u64,
         current_term: u64,
-        preprocess_errors: &mut PreprocessErrors, // `&mut` due to Error is not clonable.
     ) -> Option<Proposal<C>> {
         while let Some(p) = self.pop(term, index) {
             if p.term == term {
                 if p.index == index {
-                    return if p.cb.is_none() {
-                        None
-                    } else {
-                        Self::handle_preprocess_errors(p, preprocess_errors)
-                    };
+                    return if p.cb.is_none() { None } else { Some(p) };
                 } else {
                     panic!(
                         "[region {}] {} unexpected callback at term {}, found index {}, expected {}",
@@ -231,19 +226,6 @@ impl<C: WriteCallback> ProposalQueue<C> {
         if self.queue.capacity() > SHRINK_CACHE_CAPACITY && self.queue.len() < SHRINK_CACHE_CAPACITY
         {
             self.queue.shrink_to_fit();
-        }
-    }
-
-    fn handle_preprocess_errors(
-        p: Proposal<C>,
-        preprocess_errors: &mut PreprocessErrors,
-    ) -> Option<Proposal<C>> {
-        if let Some(err) = preprocess_errors.take_error(p.term, p.index) {
-            let (resp, key_errs) = cmd_resp::new_with_key_error(err);
-            p.cb.invoke_with_response_ext(resp, key_errs);
-            None
-        } else {
-            Some(p)
         }
     }
 
@@ -885,24 +867,6 @@ pub enum UnsafeRecoveryState {
         demote_after_exit: bool,
     },
     Destroy(UnsafeRecoveryExecutePlanSyncer),
-}
-
-// wrap in `Option` to reduce memory usage, as in most time there should be no
-// error.
-#[derive(Default)]
-pub struct PreprocessErrors(Option<HashMap<(u64 /* term */, u64 /* index */), Error>>);
-
-impl PreprocessErrors {
-    pub fn insert_error(&mut self, term: u64, index: u64, err: Error) {
-        if self.0.is_none() {
-            self.0 = Some(HashMap::default());
-        }
-        self.0.as_mut().unwrap().insert((term, index), err);
-    }
-
-    pub fn take_error(&mut self, term: u64, index: u64) -> Option<Error> {
-        self.0.as_mut().and_then(|m| m.remove(&(term, index)))
-    }
 }
 
 #[derive(Getters, MutGetters)]
@@ -3085,11 +3049,11 @@ where
 
     fn preprocess_pending_splits<T>(
         &mut self,
-        ctx: &mut PollContext<EK, ER, T>,
+        _ctx: &mut PollContext<EK, ER, T>,
         _entry: &Entry,
         cmd: &RaftCmdRequest,
     ) -> Result<()> {
-        let txn_file_locks = load_peer_txn_file_locks(&ctx.engines.kv, self.region_id);
+        let txn_file_locks = self.txn_file_locks.as_ref().unwrap();
         if !txn_file_locks.is_empty() {
             warn!("{} preprocess_pending_splits: txn_file_locks not empty", self.tag;
             "txn_file_locks" => ?txn_file_locks);
@@ -3209,17 +3173,16 @@ where
         }
 
         // Preprocess committed entries
-        let mut preprocess_errors = PreprocessErrors::default();
         let mut denied_apply_entries = std::collections::HashSet::new();
         let mut txn_file_locks_wb = ctx.engines.kv.write_batch();
         for entry in &committed_entries {
-            if let Some(err) = self.preprocess_committed_entry(
+            if let Some(_err) = self.preprocess_committed_entry(
                 ctx,
                 entry,
                 &mut denied_apply_entries,
                 &mut txn_file_locks_wb,
             ) {
-                preprocess_errors.insert_error(entry.term, entry.index, err);
+                // Ignore this error
             }
         }
 
@@ -3235,12 +3198,8 @@ where
                 let cbs = committed_entries
                     .iter()
                     .filter_map(|e| {
-                        self.proposals.find_proposal(
-                            e.get_term(),
-                            e.get_index(),
-                            current_term,
-                            &mut preprocess_errors,
-                        )
+                        self.proposals
+                            .find_proposal(e.get_term(), e.get_index(), current_term)
                     })
                     .map(|mut p| {
                         if p.must_pass_epoch_check {
