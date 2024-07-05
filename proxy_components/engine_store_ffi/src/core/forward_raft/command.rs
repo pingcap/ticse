@@ -5,7 +5,7 @@ use api_version::{ApiV2, KeyMode, KvFormat};
 use cloud_encryption::EncryptionKey;
 use engine_traits::Peekable;
 use kvengine::{
-    table::{InnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator},
+    table::{InnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_LOCK},
     Iterator, UserMeta,
 };
 use kvenginepb::TxnFileRef;
@@ -709,8 +709,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             region_id, start_ts
         );
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
-        let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, true, true);
+        let mut iter = TxnFileIterator::new(txn_file.clone(), false);
         let inner_key_off = self.get_region_inner_key_off(region_id);
         let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = self.get_region_range(region_id);
@@ -730,6 +729,11 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 continue;
             }
             let encoded_lock_key = Key::from_raw(&get_outer_key(key_prefix, &key)).into_encoded();
+            if iter.get_op() == OP_LOCK {
+                Self::del_lock(write_cmds, encoded_lock_key);
+                iter.next();
+                continue;
+            }
             let value = val.get_value();
             let write_type = if value.is_empty() {
                 txn_types::WriteType::Delete
