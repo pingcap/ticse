@@ -256,6 +256,8 @@ where
     entry_storage: EntryStorage<EK, ER>,
 
     pub tag: String,
+
+    pub txn_file_locks: TxnFileLocks,
 }
 
 impl<EK: KvEngine, ER: RaftEngine> Deref for PeerStorage<EK, ER> {
@@ -368,6 +370,8 @@ where
             raftlog_fetch_scheduler,
         )?;
 
+        let txn_file_locks = load_peer_txn_file_locks(&engines.kv, region.get_id());
+
         Ok(PeerStorage {
             engines,
             peer_id,
@@ -379,6 +383,7 @@ where
             snap_tried_cnt: RefCell::new(0),
             tag,
             entry_storage,
+            txn_file_locks,
         })
     }
 
@@ -414,6 +419,11 @@ where
     pub fn set_region(&mut self, region: metapb::Region) {
         self.peer = find_peer_by_id(&region, self.peer_id).cloned();
         self.region = region;
+    }
+
+    #[inline]
+    pub fn mut_txn_file_locks(&mut self) -> &mut TxnFileLocks {
+        &mut self.txn_file_locks
     }
 
     #[inline]
@@ -672,7 +682,7 @@ where
                 .merge_from_bytes(&txn_file_ref_data.unwrap())
                 .unwrap();
         }
-        let txn_file_locks = TxnFileLocks::from_lock_txn_file_refs(&txn_file_refs);
+        self.txn_file_locks = TxnFileLocks::from_lock_txn_file_refs(&txn_file_refs);
 
         if task.raft_wb.is_none() {
             task.raft_wb = Some(self.engines.raft.log_batch(64));
@@ -702,7 +712,7 @@ where
 
         write_peer_state(kv_wb, &region, PeerState::Applying, None)?;
 
-        write_peer_txn_file_locks(kv_wb, region_id, txn_file_locks).unwrap();
+        write_peer_txn_file_locks(kv_wb, region_id, self.txn_file_locks.clone()).unwrap();
 
         let cs_bin = change_set.write_to_bytes().unwrap();
         kv_wb.put_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id), &cs_bin)?;

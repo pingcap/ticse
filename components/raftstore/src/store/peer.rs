@@ -1080,8 +1080,6 @@ where
     pub lead_transferee: u64,
     pub unsafe_recovery_state: Option<UnsafeRecoveryState>,
     pub snapshot_recovery_state: Option<SnapshotRecoveryState>,
-
-    pub txn_file_locks: Option<TxnFileLocks>,
 }
 
 impl<EK, ER> Peer<EK, ER>
@@ -1227,7 +1225,6 @@ where
             lead_transferee: raft::INVALID_ID,
             unsafe_recovery_state: None,
             snapshot_recovery_state: None,
-            txn_file_locks: None,
         };
 
         // If this region has only one peer and I am the one, campaign directly.
@@ -3023,10 +3020,7 @@ where
             ));
         }
         // merge txn file ref
-        if self.txn_file_locks.is_none() {
-            self.txn_file_locks = Some(load_peer_txn_file_locks(&ctx.engines.kv, self.region_id));
-        }
-        let txn_file_locks = self.txn_file_locks.as_mut().unwrap();
+        let txn_file_locks = self.raft_group.mut_store().mut_txn_file_locks();
         if txn_file_ref.is_locked() {
             txn_file_locks.insert(txn_file_ref.start_ts, txn_file_ref.get_lock_val_prefix());
         } else {
@@ -3053,7 +3047,7 @@ where
         _entry: &Entry,
         cmd: &RaftCmdRequest,
     ) -> Result<()> {
-        let txn_file_locks = self.txn_file_locks.as_ref().unwrap();
+        let txn_file_locks = &self.raft_group.store().txn_file_locks;
         if !txn_file_locks.is_empty() {
             warn!("{} preprocess_pending_splits: txn_file_locks not empty", self.tag;
             "txn_file_locks" => ?txn_file_locks);
