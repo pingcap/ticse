@@ -7,6 +7,7 @@ use std::sync::{
 
 use cloud_encryption::MasterKey;
 use encryption::DataKeyManager;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use pd_client::{PdClient, RpcClient};
 use tikv_util::lru::LruCache;
 
@@ -40,13 +41,14 @@ impl RaftStoreProxy {
         master_key: Option<MasterKey>,
         proxy_config_str: String,
         pd_client: Option<Arc<RpcClient>>,
+        txn_chunk_mgr: TxnChunkManager,
     ) -> Self {
         RaftStoreProxy {
             status,
             key_manager,
             read_index_client,
             raftstore_proxy_engine: RwLock::new(raftstore_proxy_engine),
-            cloud_helper: CloudHelper::new(dfs),
+            cloud_helper: CloudHelper::new(dfs, txn_chunk_mgr),
             master_key,
             proxy_config_str,
             pd_client,

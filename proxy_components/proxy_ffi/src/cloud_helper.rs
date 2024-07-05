@@ -33,7 +33,6 @@ use crate::{
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
 
-const TXN_CHUNK_MANAGER_POOL_SIZE: usize = 8;
 #[derive(Clone)]
 pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
@@ -42,11 +41,11 @@ pub struct CloudHelper {
 }
 
 impl CloudHelper {
-    pub fn new(dfs: Arc<dyn Dfs>) -> Self {
+    pub fn new(dfs: Arc<dyn Dfs>, txn_chunk_mgr: TxnChunkManager) -> Self {
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
-            txn_chunk_mgr: TxnChunkManager::new_in_mem(dfs, TXN_CHUNK_MANAGER_POOL_SIZE),
+            txn_chunk_mgr,
         }
     }
 }

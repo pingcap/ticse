@@ -151,6 +151,11 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
 
     let master_key = runtime.block_on(security_config.new_master_key());
 
+    let txn_chunk_mgr = TxnChunkManager::new_in_mem(
+        tikv.dfs.clone(),
+        tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
+    );
+
     let proxy_config_str = serde_json::to_string(&tikv.proxy_config).unwrap_or_default();
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
@@ -164,6 +169,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         Some(master_key.clone()),
         proxy_config_str,
         Some(tikv.pd_client.clone()),
+        txn_chunk_mgr.clone(),
     );
 
     let proxy_ref = &proxy;
@@ -208,7 +214,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
             engine_store_ffi::ffi::RaftStoreProxyEngine::from_tiflash_engine(engines.kv.clone()),
         );
     }
-    let server_config = tikv.init_servers::<F>();
+    let server_config = tikv.init_servers::<F>(txn_chunk_mgr);
     tikv.register_services();
     tikv.init_metrics_flusher(fetcher, engines_info);
     tikv.init_storage_stats_task(engines);
@@ -278,6 +284,11 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
     let tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
     let runtime = tikv.dfs.get_runtime();
 
+    let txn_chunk_mgr = TxnChunkManager::new_in_mem(
+        tikv.dfs.clone(),
+        tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
+    );
+
     let master_key = runtime.block_on(security_config.new_master_key());
     let mut proxy = RaftStoreProxy::new(
         AtomicU8::new(RaftProxyStatus::Idle as u8),
@@ -288,6 +299,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         Some(master_key),
         proxy_config_str,
         Some(tikv.pd_client.clone()),
+        txn_chunk_mgr,
     );
 
     let proxy_ref = &proxy;
@@ -979,7 +991,10 @@ impl<ER: RaftEngine> TiKvServer<ER> {
         gc_worker
     }
 
-    fn init_servers<F: KvFormat>(&mut self) -> Arc<VersionTrack<ServerConfig>> {
+    fn init_servers<F: KvFormat>(
+        &mut self,
+        txn_chunk_mgr: TxnChunkManager,
+    ) -> Arc<VersionTrack<ServerConfig>> {
         let flow_controller = Arc::new(FlowController::Singleton(EngineFlowController::new(
             &self.config.storage.flow_control,
             self.engines.as_ref().unwrap().engine.kv_engine().unwrap(),
@@ -1363,28 +1378,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
             pd_endpoints: self.config.pd.endpoints.clone(),
             snap_handle_pool_size: self.proxy_config.raft_store.snap_handle_pool_size,
         };
-        let dfs_conf = &self.config.dfs;
-        let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
-            || dfs_conf.s3_endpoint == "local"
-        {
-            let local_path = PathBuf::from(&self.config.storage.data_dir).join(Path::new("local"));
-            Arc::new(kvengine::dfs::LocalFs::new(&local_path))
-        } else if dfs_conf.s3_endpoint == "memory" {
-            Arc::new(kvengine::dfs::InMemFs::new())
-        } else {
-            Arc::new(kvengine::dfs::S3Fs::new(
-                dfs_conf.prefix.clone(),
-                dfs_conf.s3_endpoint.clone(),
-                dfs_conf.s3_key_id.clone(),
-                dfs_conf.s3_secret_key.clone(),
-                dfs_conf.s3_region.clone(),
-                dfs_conf.s3_bucket.clone(),
-            ))
-        };
-        let txn_chunk_mgr = TxnChunkManager::new_in_mem(
-            dfs,
-            self.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
-        );
+
         let tiflash_ob = engine_store_ffi::observer::TiFlashObserver::new(
             node.id(),
             self.engines.as_ref().unwrap().engines.kv.clone(),
