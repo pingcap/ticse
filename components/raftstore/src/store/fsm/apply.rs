@@ -2801,6 +2801,8 @@ where
             |_| { unreachable!() }
         );
 
+        self.validate_denied_apply(ctx)?;
+
         PEER_ADMIN_CMD_COUNTER.prepare_merge.all.inc();
 
         let prepare_merge = req.get_prepare_merge();
