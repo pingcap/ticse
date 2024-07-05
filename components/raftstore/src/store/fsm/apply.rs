@@ -26,7 +26,7 @@ use batch_system::{
     BasicMailbox, BatchRouter, BatchSystem, Config as BatchSystemConfig, Fsm, HandleResult,
     HandlerBuilder, PollHandler, Priority,
 };
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use collections::{HashMap, HashMapEntry, HashSet};
 use crossbeam::channel::{TryRecvError, TrySendError};
@@ -92,7 +92,7 @@ use crate::{
         metrics::*,
         msg::{Callback, ErrorCallback, PeerMsg, ReadResponse, SignificantMsg},
         peer::Peer,
-        peer_storage::{write_initial_apply_state, write_peer_state},
+        peer_storage::{load_peer_txn_file_locks, write_initial_apply_state, write_peer_state},
         rlog,
         util::{
             self, admin_cmd_epoch_lookup, check_flashback_state, check_req_region_epoch,
@@ -1049,6 +1049,10 @@ where
     #[derivative(Debug = "ignore")]
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
+
+    denied_apply_entries: Option<Arc<std::collections::HashSet<(u64, u64)>>>,
+    #[derivative(Debug = "ignore")]
+    txn_file_locks_wb: Option<EK::WriteBatch>,
 }
 
 impl<EK> ApplyDelegate<EK>
@@ -1085,6 +1089,8 @@ where
             unfinished_write_seqno: vec![],
             encryption_key: None,
             decryption_buf: vec![],
+            denied_apply_entries: None,
+            txn_file_locks_wb: None,
         }
     }
 
@@ -1442,7 +1448,12 @@ where
         if should_write {
             // An observer shall prevent a write_apply_state here by not return true
             // when `post_exec`.
-            self.write_apply_state(apply_ctx.kv_wb_mut());
+            let wb = apply_ctx.kv_wb_mut();
+            if self.txn_file_locks_wb.is_some() {
+                let txn_file_locks_wb = self.txn_file_locks_wb.take().unwrap();
+                wb.merge(txn_file_locks_wb).unwrap();
+            }
+            self.write_apply_state(wb);
             apply_ctx.commit(self);
         }
         exec_result
@@ -2558,6 +2569,19 @@ where
         self.exec_batch_split(ctx, &admin_req)
     }
 
+    fn validate_denied_apply(&mut self, ctx: &ApplyContext<EK>) -> Result<()> {
+        if let Some(denied) = self.denied_apply_entries.as_ref() {
+            if denied.contains(&(ctx.exec_log_term, ctx.exec_log_index)) {
+                return Err(box_err!(
+                    "region_id: {} peer_id: {} txn file locks exists, batch_split denied",
+                    self.region_id(),
+                    self.id()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn exec_batch_split(
         &mut self,
         ctx: &mut ApplyContext<EK>,
@@ -2574,6 +2598,8 @@ where
 
         let mut derived = self.region.clone();
         validate_batch_split(req, &derived)?;
+
+        self.validate_denied_apply(ctx)?;
 
         let split_reqs = req.get_splits();
         let mut keys: VecDeque<_> = split_reqs
@@ -3467,7 +3493,7 @@ pub fn compact_raft_log(
     Ok(())
 }
 
-pub struct Apply<C> {
+pub struct Apply<C, EK: KvEngine> {
     pub peer_id: u64,
     pub region_id: u64,
     pub term: u64,
@@ -3477,9 +3503,11 @@ pub struct Apply<C> {
     pub entries_size: usize,
     pub cbs: Vec<Proposal<C>>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
+    pub denied_apply_entries: Option<Arc<std::collections::HashSet<(u64, u64)>>>,
+    pub txn_file_locks_wb: Option<EK::WriteBatch>,
 }
 
-impl<C: WriteCallback> Apply<C> {
+impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
     pub(crate) fn new(
         peer_id: u64,
         region_id: u64,
@@ -3489,7 +3517,7 @@ impl<C: WriteCallback> Apply<C> {
         entries: Vec<Entry>,
         cbs: Vec<Proposal<C>>,
         buckets: Option<Arc<BucketMeta>>,
-    ) -> Apply<C> {
+    ) -> Apply<C, EK> {
         let mut entries_size = 0;
         for e in &entries {
             entries_size += bytes_capacity(&e.data) + bytes_capacity(&e.context);
@@ -3505,6 +3533,40 @@ impl<C: WriteCallback> Apply<C> {
             entries_size,
             cbs,
             bucket_meta: buckets,
+            denied_apply_entries: None,
+            txn_file_locks_wb: None,
+        }
+    }
+
+    pub(crate) fn new_with_ext(
+        peer_id: u64,
+        region_id: u64,
+        term: u64,
+        commit_index: u64,
+        commit_term: u64,
+        entries: Vec<Entry>,
+        cbs: Vec<Proposal<C>>,
+        buckets: Option<Arc<BucketMeta>>,
+        denied_apply_entries: Option<Arc<std::collections::HashSet<(u64, u64)>>>,
+        txn_file_locks_wb: Option<EK::WriteBatch>,
+    ) -> Apply<C, EK> {
+        let mut entries_size = 0;
+        for e in &entries {
+            entries_size += bytes_capacity(&e.data) + bytes_capacity(&e.context);
+        }
+        let cached_entries = CachedEntries::new(entries);
+        Apply {
+            peer_id,
+            region_id,
+            term,
+            commit_index,
+            commit_term,
+            entries: smallvec![cached_entries],
+            entries_size,
+            cbs,
+            bucket_meta: buckets,
+            denied_apply_entries,
+            txn_file_locks_wb,
         }
     }
 
@@ -3521,7 +3583,7 @@ impl<C: WriteCallback> Apply<C> {
         }
     }
 
-    fn try_batch(&mut self, other: &mut Apply<C>) -> bool {
+    fn try_batch(&mut self, other: &mut Apply<C, EK>) -> bool {
         assert_eq!(self.region_id, other.region_id);
         assert_eq!(self.peer_id, other.peer_id);
         if self.entries_size + other.entries_size <= MAX_APPLY_BATCH_SIZE {
@@ -3750,7 +3812,7 @@ where
 {
     Apply {
         start: Instant,
-        apply: Apply<Callback<EK::Snapshot>>,
+        apply: Apply<Callback<EK::Snapshot>, EK>,
     },
     Registration(Registration),
     LogsUpToDate(CatchUpLogs),
@@ -3797,7 +3859,7 @@ impl<EK> Msg<EK>
 where
     EK: KvEngine,
 {
-    pub fn apply(apply: Apply<Callback<EK::Snapshot>>) -> Msg<EK> {
+    pub fn apply(apply: Apply<Callback<EK::Snapshot>, EK>) -> Msg<EK> {
         Msg::Apply {
             start: Instant::now(),
             apply,
@@ -3949,7 +4011,7 @@ where
     fn handle_apply(
         &mut self,
         apply_ctx: &mut ApplyContext<EK>,
-        mut apply: Apply<Callback<EK::Snapshot>>,
+        mut apply: Apply<Callback<EK::Snapshot>, EK>,
     ) {
         if apply_ctx.timer.is_none() {
             apply_ctx.timer = Some(Instant::now_coarse());
@@ -4015,6 +4077,8 @@ where
         }
         self.delegate.apply_state.set_commit_index(cur_state.0);
         self.delegate.apply_state.set_commit_term(cur_state.1);
+        self.delegate.denied_apply_entries = apply.denied_apply_entries.clone();
+        self.delegate.txn_file_locks_wb = apply.txn_file_locks_wb;
 
         self.append_proposal(apply.cbs.drain(..));
         // If there is any apply task, we change this fsm to normal-priority.
@@ -5307,13 +5371,13 @@ mod tests {
         }
     }
 
-    fn apply<C: WriteCallback>(
+    fn apply<C: WriteCallback, EK: KvEngine>(
         peer_id: u64,
         region_id: u64,
         term: u64,
         entries: Vec<Entry>,
         cbs: Vec<Proposal<C>>,
-    ) -> Apply<C> {
+    ) -> Apply<C, EK> {
         let (commit_index, commit_term) = entries
             .last()
             .map(|e| (e.get_index(), e.get_term()))

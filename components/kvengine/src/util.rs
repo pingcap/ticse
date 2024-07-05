@@ -133,6 +133,31 @@ impl PropertiesHelper {
     }
 }
 
+pub trait TxnFileRefExt {
+    fn is_locked(&self) -> bool;
+    fn is_commit_or_rollback(&self) -> bool {
+        !self.is_locked()
+    }
+    fn get_commit_or_rollback(&self) -> (bool /* is_commit */, bool /* is_rollback */);
+}
+
+impl TxnFileRefExt for kvenginepb::TxnFileRef {
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.get_user_meta().is_empty()
+    }
+
+    fn get_commit_or_rollback(&self) -> (bool, bool) {
+        if self.is_locked() {
+            (false, false)
+        } else {
+            let user_meta = UserMeta::from_slice(&self.user_meta);
+            let is_rollback = user_meta.is_rollback();
+            (!is_rollback, is_rollback)
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TxnFileRefPropertyHelper {
     txn_file_refs: kvenginepb::TxnFileRefs,
@@ -232,6 +257,15 @@ impl TxnFileLocks {
             let lock = buf.split_to(lock_len);
             locks.insert(start_ts, lock);
         }
+        Self { inner: locks }
+    }
+
+    pub fn from_lock_txn_file_refs(txn_file_refs: &kvenginepb::TxnFileRefs) -> Self {
+        let locks = txn_file_refs
+            .get_txn_file_refs()
+            .iter()
+            .map(|t| (t.start_ts, Bytes::from(t.lock_val_prefix.clone())))
+            .collect();
         Self { inner: locks }
     }
 

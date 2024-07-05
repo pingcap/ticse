@@ -307,6 +307,10 @@ pub fn is_engine_meta_log(data: &[u8]) -> bool {
     data[0] == TYPE_ENGINE_META
 }
 
+pub fn is_txn_file_ref(data: &[u8]) -> bool {
+    data[0] == TYPE_TXN_FILE_REF
+}
+
 #[test]
 fn test_custom_log() {
     let mut builder = CustomBuilder::new();
