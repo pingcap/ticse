@@ -593,7 +593,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 self.txn_file_commit(write_cmds, region_id, txn_file, start_ts, &um, keyspace_id);
             }
         } else {
-            self.txn_file_prewrite(write_cmds, region_id, txn_file, start_ts);
+            self.txn_file_prewrite(write_cmds, region_id, txn_file, start_ts, keyspace_id);
         }
     }
 
@@ -603,6 +603,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         region_id: u64,
         txn_file: TxnFile,
         start_ts: u64,
+        keyspace_id: u32,
     ) {
         info!(
             "txn_file_prewrite, region_id: {} start_ts: {}",
@@ -622,13 +623,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 return;
             }
         }
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let inner_key_off = self.get_region_inner_key_off(region_id);
+        let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = self.get_region_range(region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start, inner_key_off),
             InnerKey::from_outer_end_key(&outer_end, inner_key_off),
         );
-        let keyspace_prefix = ApiV2::get_keyspace_prefix(primary).unwrap();
         let txn_file_iter = TxnFileIterator::new(txn_file, false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
         iter.seek(inner_start);
@@ -644,7 +646,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
             Self::put_lock(
                 write_cmds,
-                &get_outer_key(keyspace_prefix, &key),
+                &get_outer_key(key_prefix, &key),
                 &lock.to_bytes(),
             );
             iter.next();
@@ -667,6 +669,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
         let inner_key_off = self.get_region_inner_key_off(region_id);
+        let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = self.get_region_range(region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start, inner_key_off),
@@ -683,7 +686,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            Self::del_lock(write_cmds, get_outer_key(&keyspace_prefix, &key));
+            Self::del_lock(write_cmds, get_outer_key(key_prefix, &key));
             iter.next();
         }
         let chunk_ids = txn_file.chunk_ids();
@@ -709,6 +712,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, true, true);
         let inner_key_off = self.get_region_inner_key_off(region_id);
+        let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = self.get_region_range(region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start, inner_key_off),
@@ -725,15 +729,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            let encoded_lock_key =
-                Key::from_raw(&get_outer_key(&keyspace_prefix, &key)).into_encoded();
+            let encoded_lock_key = Key::from_raw(&get_outer_key(key_prefix, &key)).into_encoded();
             let value = val.get_value();
             let write_type = if value.is_empty() {
                 txn_types::WriteType::Delete
             } else {
                 txn_types::WriteType::Put
             };
-            let write_key = Key::from_raw(&get_outer_key(&keyspace_prefix, &key))
+            let write_key = Key::from_raw(&get_outer_key(key_prefix, &key))
                 .append_ts(user_meta.commit_ts.into())
                 .into_encoded();
             let write =
@@ -755,6 +758,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     }
 }
 
-fn get_outer_key(keyspace_prefix: &[u8], key: &InnerKey<'_>) -> Vec<u8> {
-    [keyspace_prefix, &key.deref()].concat()
+fn get_outer_key(key_prefix: &[u8], key: &InnerKey<'_>) -> Vec<u8> {
+    [key_prefix, &key.deref()].concat()
 }
