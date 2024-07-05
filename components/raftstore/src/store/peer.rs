@@ -3122,7 +3122,7 @@ where
                         denied_apply_entries.insert((entry.term, entry.index));
                     }
                 } else if admin.has_prepare_merge() {
-                    if let Err(e) = self.preprocess_prepare_merge(ctx, entry, &cmd) {
+                    if let Err(_) = self.preprocess_prepare_merge(ctx, entry, &cmd) {
                         denied_apply_entries.insert((entry.term, entry.index));
                     }
                 }
