@@ -59,6 +59,7 @@ impl CfTable {
         }
     }
 
+    #[must_use]
     pub fn add_write_cf_txn_files(&self, txn_file: TxnFile) -> Self {
         let mut tbls = self.core.tbls.clone();
         tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_file(txn_file);

@@ -128,7 +128,9 @@ impl TxnChunkManagerCore {
         self.worker_pool.handle()
     }
 
-    // Use for file-based ONLY.
+    // For file-based ONLY.
+    // TODO: async
+    // TODO: memory-based
     pub fn prepare(&self, txn_chunk_id: u64, encryption_key: Option<EncryptionKey>) -> Result<()> {
         let local_path = self.local_path.as_ref().unwrap();
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();

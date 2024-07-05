@@ -61,7 +61,7 @@ pub struct CheckTableArgs {
     pub keyspace_id: u32,
     #[clap(long, default_value_t = 0)]
     pub timestamp: u64,
-    #[clap(long, default_value_t = 2)]
+    #[clap(long, default_value_t = 4)]
     pub txn_file_worker_pool_size: usize,
 }
 

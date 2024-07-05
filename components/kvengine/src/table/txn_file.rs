@@ -246,13 +246,25 @@ impl TxnFile {
         Ok(())
     }
 
-    pub fn to_txn_file_ref(&self) -> kvenginepb::TxnFileRef {
+    pub fn to_txn_file_ref(
+        &self,
+        ranges: Option<&[(InnerKey<'_>, InnerKey<'_>)]>,
+    ) -> Option<kvenginepb::TxnFileRef> {
+        let chunk_ids = if let Some(ranges) = ranges {
+            self.chunk_ids_in_ranges(ranges)
+        } else {
+            self.chunk_ids()
+        };
+        if chunk_ids.is_empty() {
+            return None;
+        }
+
         let mut txn_file_ref = kvenginepb::TxnFileRef::default();
         txn_file_ref.set_start_ts(self.id.start_ts);
         txn_file_ref.set_shard_ver(self.id.shard_ver);
         self.txn_ctx.to_txn_file_ref(&mut txn_file_ref);
-        txn_file_ref.set_chunk_ids(self.chunk_ids());
-        txn_file_ref
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        Some(txn_file_ref)
     }
 }
 
@@ -315,6 +327,14 @@ impl TxnFileInner {
 
     pub fn chunk_ids(&self) -> Vec<u64> {
         self.chunks.iter().map(|chunk| chunk.id()).collect()
+    }
+
+    pub fn chunk_ids_in_ranges(&self, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) -> Vec<u64> {
+        self.chunks
+            .iter()
+            .filter(|chunk| ranges.iter().any(|range| chunk.in_range(*range)))
+            .map(|chunk| chunk.id())
+            .collect()
     }
 
     pub fn size(&self) -> usize {
@@ -390,6 +410,10 @@ impl TxnChunk {
             }
         }
         None
+    }
+
+    pub fn in_range(&self, range: (InnerKey<'_>, InnerKey<'_>)) -> bool {
+        self.index.smallest() < range.1 && range.0 <= self.index.biggest()
     }
 }
 

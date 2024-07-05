@@ -266,7 +266,7 @@ impl Shard {
     pub async fn from_change_set(
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
-        mem_tbls: MemTablesWithPendingTxnFiles,
+        mut mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
@@ -275,8 +275,6 @@ impl Shard {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mut _txn_file_refs: Vec<TxnFileRef> = vec![];
-        // FIXME: Iterate over all memtables
-        let mut mem_tbls = mem_tbls.resolve();
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         } else {

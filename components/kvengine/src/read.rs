@@ -112,7 +112,7 @@ impl SnapAccess {
             SnapAccessCore::from_change_set(
                 dfs,
                 change_set,
-                MemTablesWithPendingTxnFiles::default(),
+                vec![],
                 ignore_lock,
                 master_key,
                 block_cache,
@@ -126,7 +126,7 @@ impl SnapAccess {
     async fn from_change_set_and_memtable_data(
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
-        mem_tbls: MemTablesWithPendingTxnFiles,
+        mem_tbls: Vec<CfTable>,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         txn_chunk_manager: TxnChunkManager,
@@ -156,8 +156,27 @@ impl SnapAccess {
     ) -> Result<Self> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
-        let inner_key_off = change_set.get_snapshot().get_inner_key_off() as usize;
-        let mem_tbls = Self::construct_memtables(mem_table_data, inner_key_off).await?;
+        if !change_set.has_snapshot() {
+            error!("no snapshot in change set: {:?}", change_set);
+            return Err(Error::RemoteRead("no snapshot in change set".to_string()));
+        }
+
+        let snap = change_set.get_snapshot();
+        let inner_key_off = snap.get_inner_key_off() as usize;
+        let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
+            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+
+        let shard_id = change_set.shard_id;
+        let shard_ver = change_set.shard_ver;
+        let mem_tbls = Self::construct_memtables(
+            shard_id,
+            shard_ver,
+            mem_table_data,
+            inner_key_off,
+            txn_chunk_manager.clone(),
+            encryption_key,
+        )
+        .await?;
         Ok(Self::from_change_set_and_memtable_data(
             dfs,
             change_set,
@@ -170,20 +189,32 @@ impl SnapAccess {
     }
 
     async fn construct_memtables(
+        shard_id: u64,
+        shard_ver: u64,
         mut mem_table_data: &[u8],
         inner_key_off: usize,
-    ) -> Result<MemTablesWithPendingTxnFiles> {
+        txn_chunk_manager: TxnChunkManager,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<CfTable>> {
         if mem_table_data.is_empty() {
-            return Ok(MemTablesWithPendingTxnFiles::default());
+            return Ok(vec![]);
         }
 
         let format_version = mem_table_data.get_u32_le();
         if format_version == MEM_DATA_FORMAT_V1 {
             let mut mem_tbl = CfTable::new();
             Self::construct_skip_list(mem_table_data, inner_key_off, &mut mem_tbl)?;
-            Ok(MemTablesWithPendingTxnFiles::from_mem_tables(vec![mem_tbl]))
+            Ok(vec![mem_tbl])
         } else if format_version == MEM_DATA_FORMAT_V2 {
-            Self::construct_memtables_format_v2(mem_table_data, inner_key_off).await
+            Self::construct_memtables_format_v2(
+                shard_id,
+                shard_ver,
+                mem_table_data,
+                inner_key_off,
+                txn_chunk_manager,
+                encryption_key,
+            )
+            .await
         } else {
             Err(Error::RemoteRead(format!(
                 "unsupported mem data format {}",
@@ -198,7 +229,6 @@ impl SnapAccess {
         mem_tbl: &mut CfTable,
     ) -> Result<()> {
         let mut wb = WriteBatch::new();
-
         let rows: Vec<table::Row> = bincode::deserialize(skl_data).map_err(|e| {
             Error::RemoteRead(format!("failed to deserialize mem table data: {}", e))
         })?;
@@ -206,15 +236,18 @@ impl SnapAccess {
             let key = InnerKey::from_outer_key(&row.key, inner_key_off);
             wb.put(key, 0, &row.user_meta.to_array(), 0, &row.value);
         }
-
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         Ok(())
     }
 
     async fn construct_memtables_format_v2(
+        shard_id: u64,
+        shard_ver: u64,
         mut mem_data: &[u8],
         inner_key_off: usize,
-    ) -> Result<MemTablesWithPendingTxnFiles> {
+        txn_chunk_manager: TxnChunkManager,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<CfTable>> {
         let count = mem_data.get_u32_le();
         let mut mem_tbls = vec![];
         let mut pending_txn_file_idxes = vec![];
@@ -223,28 +256,32 @@ impl SnapAccess {
             let mem_tbl_type = mem_data.get_u8();
             match mem_tbl_type {
                 MEM_TABLE_SKIP_LIST_TYPE_ID => {
-                    if mem_tbls.is_empty() {
-                        mem_tbls.push(CfTable::new());
-                    }
-                    let mem_tbl = mem_tbls.last_mut().unwrap();
-
-                    debug_assert!(mem_tbl.get_cf(WRITE_CF).get_skl().is_empty());
                     let mem_size = mem_data.get_u64_le() as usize;
-                    let skl_data = &mem_data[..mem_size];
-                    mem_data.advance(mem_size);
-                    Self::construct_skip_list(skl_data, inner_key_off, mem_tbl)?;
+                    if mem_size > 0 {
+                        let skl_data = &mem_data[..mem_size];
+                        mem_data.advance(mem_size);
+
+                        if mem_tbls.is_empty() {
+                            mem_tbls.push(CfTable::new());
+                        }
+                        let mem_tbl = mem_tbls.last_mut().unwrap();
+                        debug_assert!(mem_tbl.get_cf(WRITE_CF).get_skl().is_empty());
+
+                        Self::construct_skip_list(skl_data, inner_key_off, mem_tbl)?;
+                    }
                 }
                 MEM_TABLE_TXN_FILE_TYPE_ID => {
                     mem_tbls.push(CfTable::new());
-
                     let msg_len = mem_data.get_u32_le() as usize;
-                    let msg_data = &mem_data[..msg_len];
-                    mem_data.advance(msg_len);
-                    let mut txn_file_ref = TxnFileRef::default();
-                    box_try!(txn_file_ref.merge_from_bytes(msg_data));
+                    if msg_len > 0 {
+                        let msg_data = &mem_data[..msg_len];
+                        mem_data.advance(msg_len);
+                        let mut txn_file_ref = TxnFileRef::default();
+                        box_try!(txn_file_ref.merge_from_bytes(msg_data));
 
-                    pending_txn_file_idxes.push(mem_tbls.len() - 1);
-                    pending_txn_file_refs.push(txn_file_ref);
+                        pending_txn_file_idxes.push(mem_tbls.len() - 1);
+                        pending_txn_file_refs.push(txn_file_ref);
+                    }
                 }
                 _ => {
                     return Err(Error::RemoteRead(format!(
@@ -255,11 +292,14 @@ impl SnapAccess {
             }
         }
 
-        let mem_tbls = MemTablesWithPendingTxnFiles {
+        let mem_tbls_pending = MemTablesWithPendingTxnFiles {
             mem_tbls,
             pending_txn_file_refs,
             pending_txn_file_idxes,
         };
+        let mem_tbls = mem_tbls_pending
+            .resolve(shard_id, shard_ver, txn_chunk_manager, encryption_key)
+            .await?;
         Ok(mem_tbls)
     }
 }
@@ -317,7 +357,7 @@ impl SnapAccessCore {
     pub async fn from_change_set(
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
-        mem_tbls: MemTablesWithPendingTxnFiles,
+        mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
@@ -850,6 +890,7 @@ impl SnapAccessCore {
         let mem_tbls = self.get_mem_tables_group_by_type(WRITE_CF);
 
         if mem_tbls.len() == 1 {
+            // For backward compatible.
             // TODO: remove after all tikv-workers are upgraded.
             if let MemTableInnerType::SkipLists(skls) = &mem_tbls[0] {
                 mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
@@ -874,7 +915,7 @@ impl SnapAccessCore {
                     self.build_skl_data(ranges, start_ts, skl_iters, &mut mem_data, true);
                 }
                 MemTableInnerType::TxnFile(txn_file) => {
-                    self.build_txn_file_data(&txn_file, &mut mem_data);
+                    self.build_txn_file_data(&txn_file, ranges, &mut mem_data);
                 }
             }
         }
@@ -935,13 +976,33 @@ impl SnapAccessCore {
         bincode::serialize_into(mem_data, &rows).unwrap();
     }
 
-    fn build_txn_file_data(&self, txn_file: &TxnFile, mem_data: &mut Vec<u8>) {
-        let txn_file_ref = txn_file.to_txn_file_ref();
-        let msg_len = txn_file_ref.compute_size();
-        mem_data.reserve(U8_SIZE /* type id */ + U32_SIZE /* msg_len */ + msg_len as usize);
-        mem_data.put_u8(MEM_TABLE_TXN_FILE_TYPE_ID);
-        mem_data.put_u32_le(msg_len);
-        txn_file_ref.write_to_vec(mem_data).unwrap();
+    fn build_txn_file_data(
+        &self,
+        txn_file: &TxnFile,
+        ranges: &[(Bytes, Bytes)],
+        mem_data: &mut Vec<u8>,
+    ) {
+        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = ranges
+            .iter()
+            .map(|range| {
+                (
+                    InnerKey::from_outer_key(&range.0, self.data.inner_key_off),
+                    InnerKey::from_outer_key(&range.1, self.data.inner_key_off),
+                )
+            })
+            .collect();
+        if let Some(txn_file_ref) = txn_file.to_txn_file_ref(Some(&inner_ranges)) {
+            let msg_len = txn_file_ref.compute_size();
+            mem_data.reserve(U8_SIZE /* type id */ + U32_SIZE /* msg_len */ + msg_len as usize);
+            mem_data.put_u8(MEM_TABLE_TXN_FILE_TYPE_ID);
+            mem_data.put_u32_le(msg_len);
+            txn_file_ref.write_to_vec(mem_data).unwrap();
+        } else {
+            // A placeholder to indicate switching mem table on unmarshal.
+            mem_data.reserve(U8_SIZE /* type id */ + U32_SIZE /* msg_len */);
+            mem_data.put_u8(MEM_TABLE_TXN_FILE_TYPE_ID);
+            mem_data.put_u32_le(0);
+        }
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
@@ -1201,7 +1262,10 @@ impl SnapAccessCore {
                 }
                 mem_tbls.push(MemTableInnerType::TxnFile(txn_file));
             }
-            skls.push(skl_ext.get_skl());
+            let skl = skl_ext.get_skl();
+            if !skl.is_empty() {
+                skls.push(skl);
+            }
         }
         if !skls.is_empty() {
             mem_tbls.push(MemTableInnerType::SkipLists(skls))
@@ -1438,25 +1502,36 @@ enum MemTableInnerType {
 const MEM_TABLE_SKIP_LIST_TYPE_ID: u8 = 0;
 const MEM_TABLE_TXN_FILE_TYPE_ID: u8 = 1;
 
-#[derive(Default)]
 pub struct MemTablesWithPendingTxnFiles {
-    pub mem_tbls: Vec<CfTable>,
+    mem_tbls: Vec<CfTable>,
     pending_txn_file_refs: Vec<TxnFileRef>,
     // The mapping of txn file ref to position in `mem_tbls`.
     pending_txn_file_idxes: Vec<usize>,
 }
 
 impl MemTablesWithPendingTxnFiles {
-    fn from_mem_tables(mem_tbls: Vec<CfTable>) -> Self {
-        Self {
-            mem_tbls,
-            pending_txn_file_refs: vec![],
-            pending_txn_file_idxes: vec![],
+    async fn resolve(
+        mut self,
+        shard_id: u64,
+        shard_ver: u64,
+        txn_chunk_manager: TxnChunkManager,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<CfTable>> {
+        let txn_files = txn_chunk_manager
+            .load_txn_files_from_refs_async(
+                shard_id,
+                shard_ver,
+                &self.pending_txn_file_refs,
+                encryption_key,
+            )
+            .await?;
+        for (txn_file, idx) in txn_files
+            .into_iter()
+            .zip(self.pending_txn_file_idxes.into_iter())
+        {
+            self.mem_tbls[idx] = self.mem_tbls[idx].add_write_cf_txn_files(txn_file);
         }
-    }
-
-    pub fn resolve(self) -> Vec<CfTable> {
-        self.mem_tbls
+        Ok(self.mem_tbls)
     }
 }
 
