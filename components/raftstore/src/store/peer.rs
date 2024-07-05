@@ -3081,6 +3081,21 @@ where
         Ok(())
     }
 
+    fn preprocess_prepare_merge<T>(
+        &mut self,
+        _ctx: &mut PollContext<EK, ER, T>,
+        _entry: &Entry,
+        cmd: &RaftCmdRequest,
+    ) -> Result<()> {
+        let txn_file_locks = &self.raft_group.store().txn_file_locks;
+        if !txn_file_locks.is_empty() {
+            warn!("{} preprocess_prepare_merge: txn_file_locks not empty", self.tag;
+            "txn_file_locks" => ?txn_file_locks);
+            return Err(Error::Other(box_err!("txn file locks not empty")));
+        }
+        Ok(())
+    }
+
     fn preprocess_committed_entry<T>(
         &mut self,
         ctx: &mut PollContext<EK, ER, T>,
@@ -3104,6 +3119,10 @@ where
                 if admin.has_splits() {
                     if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd) {
                         preprocess_err = Some(e);
+                        denied_apply_entries.insert((entry.term, entry.index));
+                    }
+                } else if admin.has_prepare_merge() {
+                    if let Err(e) = self.preprocess_prepare_merge(ctx, entry, &cmd) {
                         denied_apply_entries.insert((entry.term, entry.index));
                     }
                 }
