@@ -26,6 +26,7 @@ use native_br::{
     restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use schema::schema::{DbInfo, STATE_PUBLIC};
 use security::SecurityConfig;
 use tidb_query_datatype::codec::{
@@ -60,6 +61,8 @@ pub struct CheckTableArgs {
     pub keyspace_id: u32,
     #[clap(long, default_value_t = 0)]
     pub timestamp: u64,
+    #[clap(long, default_value_t = 2)]
+    pub txn_file_worker_pool_size: usize,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -75,6 +78,7 @@ pub struct CheckTableConfig {
     pub skip_keyspace_ids: Vec<u32>,
     pub timestamp: u64,
     pub all: bool,
+    pub txn_file_worker_pool_size: usize,
 }
 
 impl CheckTableConfig {
@@ -97,6 +101,7 @@ impl CheckTableConfig {
         if args.timestamp != 0 {
             config.timestamp = args.timestamp;
         }
+        config.txn_file_worker_pool_size = args.txn_file_worker_pool_size;
         config.dfs.override_from_env();
         config.security.master_key.override_from_env();
         if config.data_dir.is_empty() {
@@ -121,6 +126,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let master_key = s3fs
         .get_runtime()
         .block_on(config.security.new_master_key());
+    let txn_chunk_manager = TxnChunkManager::new(None, s3fs.clone(), None, config.txn_file_worker_pool_size);
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];
@@ -178,6 +184,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
             shards,
             s3fs.clone(),
             master_key.clone(),
+            txn_chunk_manager.clone(),
         ));
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
@@ -441,6 +448,7 @@ pub(crate) struct BackupReader {
     s3fs: Arc<S3Fs>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
     master_key: MasterKey,
+    txn_chunk_manager: TxnChunkManager,
 }
 
 impl BackupReader {
@@ -450,6 +458,7 @@ impl BackupReader {
         metas: Vec<ShardMeta>,
         s3fs: Arc<S3Fs>,
         master_key: MasterKey,
+        txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         Self {
             ts,
@@ -458,6 +467,7 @@ impl BackupReader {
             s3fs,
             snap_cache: Arc::new(Mutex::new(None)),
             master_key,
+            txn_chunk_manager,
         }
     }
 
@@ -526,6 +536,7 @@ impl BackupReader {
             false,
             &self.master_key,
             None,
+            self.txn_chunk_manager.clone(),
         ));
         let mut guard = self.snap_cache.lock().unwrap();
         *guard = Some(snap.clone());

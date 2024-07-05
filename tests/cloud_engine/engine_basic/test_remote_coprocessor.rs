@@ -27,7 +27,7 @@ use tidb_query_datatype::{
 use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{config::ReadableSize, info, quota_limiter::QuotaLimiter};
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
-
+use kvengine::txn_chunk_manager::TxnChunkManager;
 use crate::alloc_node_id;
 
 #[cfg(test)]
@@ -2132,6 +2132,7 @@ struct DagTest<'a> {
     cluster: ServerCluster,
     pub client: ClusterClient,
     master_key: MasterKey,
+    txn_chunk_manager: TxnChunkManager,
 }
 
 #[cfg(test)]
@@ -2151,12 +2152,14 @@ impl<'a> DagTest<'a> {
         let mut client = cluster.new_client();
         client.split_keyspace(1);
         let master_key = cluster.get_kvengine(node_id).get_master_key();
+        let txn_chunk_manager = TxnChunkManager::new(None, cluster.get_dfs().unwrap(), None, 2);
 
         Self {
             table,
             cluster,
             client,
             master_key,
+            txn_chunk_manager,
         }
     }
 
@@ -2336,6 +2339,7 @@ impl<'a> DagTest<'a> {
                 &snapshot.cs,
                 &self.master_key,
                 None,
+                self.txn_chunk_manager.clone(),
             )
             .await
             .unwrap();

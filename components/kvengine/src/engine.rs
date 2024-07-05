@@ -115,9 +115,9 @@ impl Engine {
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
         let txn_chunk_mgr = TxnChunkManager::new(
-            opts.local_dir.join("txn"),
+            Some(opts.local_dir.join("txn")),
             fs.clone(),
-            cache.clone(),
+            Some(cache.clone()),
             opts.txn_file_worker_pool_size,
         );
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;

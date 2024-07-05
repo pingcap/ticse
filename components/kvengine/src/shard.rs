@@ -29,7 +29,7 @@ use crate::{
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, SchemaFile},
         get_tables_in_range,
-        memtable::{self, CfTable, WriteBatch},
+        memtable::{self, CfTable},
         search,
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
         InnerKey, TableExt, TxnFile,
@@ -37,6 +37,7 @@ use crate::{
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
+use crate::txn_chunk_manager::TxnChunkManager;
 
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
@@ -265,19 +266,20 @@ impl Shard {
     pub async fn from_change_set(
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
-        wb: Option<&mut WriteBatch>,
+        mem_tbls: MemTablesWithPendingTxnFiles,
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mut _txn_file_refs: Vec<TxnFileRef> = vec![];
-        let mem_tbls = vec![CfTable::new()];
         // FIXME: Iterate over all memtables
-        if let Some(wb) = wb {
-            let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
-            mem_tbl.put_batch(wb, None, WRITE_CF);
+        let mut mem_tbls = mem_tbls.resolve();
+        if mem_tbls.is_empty() {
+            mem_tbls.push(CfTable::new());
+        } else {
             // Insert a dummy record, that should be ignored, so that we
             // don't have to fiddle too much with the code below.
             ids.insert(0, 0);
