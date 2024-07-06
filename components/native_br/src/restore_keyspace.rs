@@ -1360,15 +1360,17 @@ impl BackupCluster {
         let mut preprocess_ref = preprocessor.as_ref();
 
         // Get raft logs.
-        let low_idx = old_shard.raft_state.get_last_preprocessed_index() + 1;
+        // let low_idx = old_shard.raft_state.get_last_preprocessed_index() + 1;
+        let low_idx = preprocess_ref.shard_meta.as_ref().unwrap().data_sequence + 1;
         let high_idx = old_shard.raft_state.get_commit() + 1;
         info!(
-            "Keyspace {} shard {} preprocess Raft log [{}, {}), raft_state {:?}",
+            "Keyspace {} shard {} preprocess Raft log [{}, {}), raft_state {:?}, preprocessed_index {}",
             self.tag(),
             old_shard.tag(),
             low_idx,
             high_idx,
             preprocess_ref.raft_state,
+            old_shard.raft_state.get_last_preprocessed_index(),
         );
 
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
