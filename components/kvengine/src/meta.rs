@@ -42,18 +42,18 @@ pub struct ShardMeta {
     pub columnar_snap_version: u64,
     pub unconverted_l0s: Vec<u64>,
 
-    /// The following are memory-based fields.
+    /// The following are memory-based field(s).
     ///
     /// Recover process:
     ///
     /// * On restart: recover from shard after kvengine is recovered. See
-    ///   `recover_from_kv`.
+    ///   `ShardMeta::recover_from_kv`.
     ///
-    /// * On recover from snapshot: replay raft logs from snapshot index
-    ///   (instead of meta.seq).
+    /// * On restore from snapshot: replay raft logs from snapshot index
+    ///   (instead of meta.seq). See `PeerStorage::restore_snapshot`.
     ///
     /// * On restore from backup: replay raft logs from applied index (instead
-    ///   of preprocessed index).
+    ///   of preprocessed index). See `BackupCluster::preprocess_shard`.
     pub(crate) txn_file_locks: TxnFileLocks,
 }
 
@@ -120,7 +120,7 @@ impl ShardMeta {
                 self.recover_txn_file_locks_from_kv(&shard);
             }
             Err(err) => {
-                warn!("{} failed to get shard", self.tag(); "err" => ?err);
+                warn!("{} recover_from_kv: failed to get shard", self.tag(); "err" => ?err);
             }
         }
     }
