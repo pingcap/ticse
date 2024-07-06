@@ -1357,7 +1357,6 @@ impl BackupCluster {
         old_shard: &mut BackupShard,
     ) -> Result<bool /* has_new_peer */> {
         let mut preprocessor = PeerPreprocessor::new(rf_engine, old_shard);
-        let mut preprocess_ref = preprocessor.as_ref();
 
         // Get raft logs.
         let low_idx = preprocessor.preprocessed_index + 1;
@@ -1368,7 +1367,7 @@ impl BackupCluster {
             old_shard.tag(),
             low_idx,
             high_idx,
-            preprocess_ref.raft_state,
+            preprocessor.raft_state,
         );
 
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
@@ -1408,6 +1407,7 @@ impl BackupCluster {
         };
 
         // Preprocess
+        let mut preprocess_ref = preprocessor.as_ref();
         for entry in &entries {
             preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
         }
