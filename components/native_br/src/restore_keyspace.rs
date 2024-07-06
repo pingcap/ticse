@@ -2311,7 +2311,8 @@ impl PeerPreprocessor {
             .has_merge_state()
             .then(|| region_state.take_merge_state());
         Self {
-            preprocessed_index: shard.raft_state.get_last_preprocessed_index(),
+            // preprocessed_index: shard.raft_state.get_last_preprocessed_index(),
+            preprocessed_index: shard.meta.data_sequence,
             region,
             preprocessed_region: None,
             peer,
