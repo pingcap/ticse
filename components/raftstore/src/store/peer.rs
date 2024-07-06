@@ -3000,25 +3000,13 @@ where
 
     fn preprocess_txn_file_ref<T>(
         &mut self,
-        ctx: &mut PollContext<EK, ER, T>,
+        _ctx: &mut PollContext<EK, ER, T>,
         entry: &Entry,
         req: &CustomRequest,
         txn_file_locks_wb: &mut EK::WriteBatch,
     ) -> Result<()> {
         let custom_data = CustomRaftLog::new_from_data(req.get_data());
         let txn_file_ref = custom_data.get_txn_file_ref()?;
-        let store_meta_guard = ctx.store_meta.lock().unwrap();
-        let region = store_meta_guard.regions.get(&self.region_id).unwrap();
-        if region.get_region_epoch().get_version() != txn_file_ref.shard_ver {
-            warn!("{} preprocess txn file ref: shard meta version not match", self.tag;
-                "shard_ver" => region.get_region_epoch().get_version(),
-                "txn_file_ver" => txn_file_ref.shard_ver,
-            );
-            return Err(Error::EpochNotMatch(
-                "preprocess txn file ref: version not match".to_owned(),
-                vec![region.clone()],
-            ));
-        }
         // merge txn file ref
         let txn_file_locks = self.raft_group.mut_store().mut_txn_file_locks();
         if txn_file_ref.is_locked() {
@@ -3085,7 +3073,7 @@ where
         &mut self,
         _ctx: &mut PollContext<EK, ER, T>,
         _entry: &Entry,
-        cmd: &RaftCmdRequest,
+        _cmd: &RaftCmdRequest,
     ) -> Result<()> {
         let txn_file_locks = &self.raft_group.store().txn_file_locks;
         if !txn_file_locks.is_empty() {
