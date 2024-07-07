@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::PathBuf,
-    process::{self, Command},
+    process::{self, Command, Stdio},
     sync::Arc,
     time::Duration,
 };
@@ -106,6 +106,9 @@ impl TiFlashServers {
         let mut cmd = Command::new(&self.bin_path);
         cmd.arg("server")
             .arg(format!("--config-file={}", config_file.display()));
+        // Drop stdout & stderr as TiFlash will duplicate logs to them even if log file
+        // is specified.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
         info!("start tiflash"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
         let old = self.servers.insert(idx, child);
