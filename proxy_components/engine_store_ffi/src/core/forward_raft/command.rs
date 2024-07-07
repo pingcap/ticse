@@ -686,7 +686,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            Self::del_lock(write_cmds, get_outer_key(key_prefix, &key));
+            let encoded_lock_key = Key::from_raw(&get_outer_key(key_prefix, &key)).into_encoded();
+            Self::del_lock(write_cmds, encoded_lock_key);
             iter.next();
         }
         let chunk_ids = txn_file.chunk_ids();
@@ -728,7 +729,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            let encoded_lock_key = Key::from_raw(&get_outer_key(key_prefix, &key)).into_encoded();
+            let outer_key = get_outer_key(key_prefix, &key);
+            let encoded_lock_key = Key::from_raw(&outer_key).into_encoded();
             if iter.get_op() == OP_LOCK {
                 Self::del_lock(write_cmds, encoded_lock_key);
                 iter.next();
@@ -740,7 +742,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             } else {
                 txn_types::WriteType::Put
             };
-            let write_key = Key::from_raw(&get_outer_key(key_prefix, &key))
+            let write_key = Key::from_raw(&outer_key)
                 .append_ts(user_meta.commit_ts.into())
                 .into_encoded();
             let write =
