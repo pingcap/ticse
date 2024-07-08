@@ -3590,6 +3590,13 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
     fn try_batch(&mut self, other: &mut Apply<C, EK>) -> bool {
         assert_eq!(self.region_id, other.region_id);
         assert_eq!(self.peer_id, other.peer_id);
+        if (other.txn_file_locks_wb.is_some()
+            && !other.txn_file_locks_wb.as_ref().unwrap().is_empty())
+            || (other.denied_apply_entries.is_some()
+                && !other.denied_apply_entries.as_ref().unwrap().is_empty())
+        {
+            return false;
+        }
         if self.entries_size + other.entries_size <= MAX_APPLY_BATCH_SIZE {
             if other.bucket_meta.is_some() {
                 self.bucket_meta = other.bucket_meta.take();
@@ -3608,32 +3615,6 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
 
             self.cbs.append(&mut other.cbs);
 
-            if self.txn_file_locks_wb.is_none() {
-                self.txn_file_locks_wb = other.txn_file_locks_wb.take();
-            } else {
-                if other.txn_file_locks_wb.is_some() {
-                    self.txn_file_locks_wb
-                        .as_mut()
-                        .unwrap()
-                        .merge(other.txn_file_locks_wb.take().unwrap())
-                        .unwrap();
-                }
-            }
-
-            if self.denied_apply_entries.is_none() {
-                self.denied_apply_entries = other.denied_apply_entries.take();
-            } else {
-                if other.denied_apply_entries.is_some() {
-                    let merged_denied = self
-                        .denied_apply_entries
-                        .take()
-                        .unwrap()
-                        .union(other.denied_apply_entries.as_ref().unwrap())
-                        .cloned()
-                        .collect();
-                    self.denied_apply_entries = Some(Arc::new(merged_denied));
-                }
-            }
             true
         } else {
             false
