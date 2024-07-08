@@ -47,7 +47,7 @@ pub struct ShardMeta {
     /// Recover process:
     ///
     /// * On restart: recover from shard after kvengine is recovered. See
-    ///   `ShardMeta::recover_from_kv`.
+    ///   `ShardMeta::recover_txn_file_locks_from_kv`.
     ///
     /// * On restore from snapshot: replay raft logs from snapshot index
     ///   (instead of meta.seq). See `PeerStorage::restore_snapshot`.
@@ -114,13 +114,13 @@ impl ShardMeta {
         meta
     }
 
-    pub fn recover_from_kv(&mut self, kv: &Engine) {
+    pub fn recover_txn_file_locks_from_kv(&mut self, kv: &Engine) {
         match kv.get_shard_with_ver(self.id, self.ver) {
             Ok(shard) => {
-                self.recover_txn_file_locks_from_kv(&shard);
+                self.recover_txn_file_locks_from_shard(&shard);
             }
             Err(err) => {
-                warn!("{} recover_from_kv: failed to get shard", self.tag(); "err" => ?err);
+                warn!("{} recover_txn_file_locks_from_kv: failed to get shard", self.tag(); "err" => ?err);
             }
         }
     }
@@ -1062,12 +1062,12 @@ impl ShardMeta {
         &self.txn_file_locks
     }
 
-    pub fn recover_txn_file_locks_from_kv(&mut self, shard: &Shard) {
+    pub fn recover_txn_file_locks_from_shard(&mut self, shard: &Shard) {
         self.txn_file_locks = TxnFileLocks::from_lock_txn_files(
             shard.get_write_sequence(),
             shard.get_data().get_lock_txn_files(),
         );
-        info!("{} recover txn file locks from kv", self.tag(); "locks" => ?self.txn_file_locks);
+        info!("{} recover txn file locks from shard", self.tag(); "locks" => ?self.txn_file_locks);
     }
 }
 
