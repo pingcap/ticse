@@ -1733,6 +1733,40 @@ mod tests {
         assert_eq!(get_test_value(98).as_bytes(), iter.get_value());
     }
 
+    #[rstest]
+    #[case::enable_key_off(true)]
+    #[case::disable_key_off(false)]
+    fn test_txn_chunk_in_range(#[case] enable_inner_key_off: bool) {
+        let kb = new_key_builder(enable_inner_key_off);
+        let chunk = build_txn_chunk(10, 100, 1, |_| OP_PUT, None, enable_inner_key_off);
+
+        let cases: Vec<(
+            usize, // range start
+            usize, // range end
+            bool,  // expected in range
+        )> = vec![
+            (0, 1, false),
+            (0, 10, false),
+            (0, 50, true),
+            (0, 100, true),
+            (0, 200, true),
+            (10, 50, true),
+            (10, 100, true),
+            (10, 200, true),
+            (50, 100, true),
+            (50, 200, true),
+            (100, 200, false),
+        ];
+        for (start, end, expected) in cases {
+            let start_key = kb.i_to_inner_key(start);
+            let end_key = kb.i_to_inner_key(end);
+            assert_eq!(
+                chunk.in_range((start_key.as_ref(), end_key.as_ref())),
+                expected
+            );
+        }
+    }
+
     fn build_txn_chunk<F>(
         start: usize,
         end: usize,
@@ -1985,6 +2019,52 @@ mod tests {
             check_lock(&lock, i);
             i += 2;
             iter.next();
+        }
+    }
+
+    #[rstest]
+    #[case::enable_key_off(true)]
+    #[case::disable_key_off(false)]
+    fn test_txn_file_in_ranges(#[case] enable_inner_key_off: bool) {
+        let kb = new_key_builder(enable_inner_key_off);
+        let chunk_1 = build_txn_chunk(50, 100, 1, |_| OP_PUT, None, enable_inner_key_off);
+        let chunk_2 = build_txn_chunk(100, 150, 2, |_| OP_PUT, None, enable_inner_key_off);
+        let chunk_5 = build_txn_chunk(250, 300, 5, |_| OP_PUT, None, enable_inner_key_off);
+        let id = TxnFileId::new(10, 1, 3);
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_ctx = TxnCtx::new(
+            UserMeta::new(3, 5).to_array().to_vec().into(),
+            Default::default(),
+            3,
+            lower_bound,
+            upper_bound,
+        );
+        // test get
+        let txn_file = TxnFile::new(id, vec![chunk_1, chunk_2, chunk_5], txn_ctx).unwrap();
+
+        let cases: Vec<(
+            Vec<(usize /* start */, usize /* end */)>, // range
+            Vec<u64>,                                  // chunks id in ranges
+        )> = vec![
+            (vec![(0, 100)], vec![1]),
+            (vec![(100, 250)], vec![2]),
+            (vec![(275, 325)], vec![5]),
+            (vec![(75, 275)], vec![1, 2, 5]),
+            (vec![(0, 400)], vec![1, 2, 5]),
+            (vec![(0, 50), (150, 250), (300, 400)], vec![]),
+        ];
+
+        for (ranges, expect_ids) in cases {
+            let owned_ranges = ranges
+                .into_iter()
+                .map(|(start, end)| (kb.i_to_inner_key(start), kb.i_to_inner_key(end)))
+                .collect::<Vec<_>>();
+            let ranges = owned_ranges
+                .iter()
+                .map(|(start, end)| (start.as_ref(), end.as_ref()))
+                .collect::<Vec<_>>();
+            assert_eq!(txn_file.chunk_ids_in_ranges(&ranges), expect_ids);
         }
     }
 
