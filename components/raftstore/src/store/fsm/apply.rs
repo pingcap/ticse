@@ -2573,9 +2573,11 @@ where
         if let Some(denied) = self.denied_apply_entries.as_ref() {
             if denied.contains(&(ctx.exec_log_term, ctx.exec_log_index)) {
                 return Err(box_err!(
-                    "region_id: {} peer_id: {} txn file locks exists, batch_split denied",
+                    "region_id: {} peer_id: {} term: {} index:{} txn file locks exists, batch_split or prepare_merge denied",
                     self.region_id(),
-                    self.id()
+                    self.id(),
+                    ctx.exec_log_term,
+                    ctx.exec_log_index
                 ));
             }
         }
@@ -3605,6 +3607,33 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
             self.entries_size += other.entries_size;
 
             self.cbs.append(&mut other.cbs);
+
+            if self.txn_file_locks_wb.is_none() {
+                self.txn_file_locks_wb = other.txn_file_locks_wb.take();
+            } else {
+                if other.txn_file_locks_wb.is_some() {
+                    self.txn_file_locks_wb
+                        .as_mut()
+                        .unwrap()
+                        .merge(other.txn_file_locks_wb.take().unwrap())
+                        .unwrap();
+                }
+            }
+
+            if self.denied_apply_entries.is_none() {
+                self.denied_apply_entries = other.denied_apply_entries.take();
+            } else {
+                if other.denied_apply_entries.is_some() {
+                    let merged_denied = self
+                        .denied_apply_entries
+                        .take()
+                        .unwrap()
+                        .union(other.denied_apply_entries.as_ref().unwrap())
+                        .cloned()
+                        .collect();
+                    self.denied_apply_entries = Some(Arc::new(merged_denied));
+                }
+            }
             true
         } else {
             false
