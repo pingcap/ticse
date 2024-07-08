@@ -61,8 +61,6 @@ pub struct CheckTableArgs {
     pub keyspace_id: u32,
     #[clap(long, default_value_t = 0)]
     pub timestamp: u64,
-    #[clap(long, default_value_t = 4)]
-    pub txn_file_worker_pool_size: usize,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -78,7 +76,6 @@ pub struct CheckTableConfig {
     pub skip_keyspace_ids: Vec<u32>,
     pub timestamp: u64,
     pub all: bool,
-    pub txn_file_worker_pool_size: usize,
 }
 
 impl CheckTableConfig {
@@ -101,7 +98,6 @@ impl CheckTableConfig {
         if args.timestamp != 0 {
             config.timestamp = args.timestamp;
         }
-        config.txn_file_worker_pool_size = args.txn_file_worker_pool_size;
         config.dfs.override_from_env();
         config.security.master_key.override_from_env();
         if config.data_dir.is_empty() {
@@ -126,8 +122,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let master_key = s3fs
         .get_runtime()
         .block_on(config.security.new_master_key());
-    let txn_chunk_manager =
-        TxnChunkManager::new(None, s3fs.clone(), None, config.txn_file_worker_pool_size);
+    let txn_chunk_manager = TxnChunkManager::new(None, s3fs.clone(), None, None);
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];

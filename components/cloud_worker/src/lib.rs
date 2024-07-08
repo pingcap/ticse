@@ -210,12 +210,11 @@ fn start_server(
     let txn_chunk_handler = Arc::new(TxnChunkHandler::default());
 
     let cop_limiter = CopLimiter::new(config.cop_limiter.clone());
-    let txn_chunk_manager = TxnChunkManager::new(
-        None,
-        s3fs.clone(),
-        block_cache.clone(),
-        config.txn_file_worker_pool_size,
-    );
+
+    // Note: if we create `TxnChunkManager` with worker pool, it should be dropped
+    // OUTSIDE the scope of `ServerFuture`. Otherwise, we will meet the panic of
+    // dropping tokio runtime in async context.
+    let txn_chunk_manager = TxnChunkManager::new(None, s3fs.clone(), block_cache.clone(), None);
 
     let ctx = Arc::new(server::Context {
         compression_lvl,
@@ -230,7 +229,7 @@ fn start_server(
         quota_limiter: Arc::new(QuotaLimiter::default()),
         block_cache,
         cop_limiter,
-        txn_chunk_manager,
+        txn_chunk_manager: txn_chunk_manager.clone(),
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -520,7 +519,6 @@ pub struct Config {
     pub checksum_type: ChecksumType,
     pub cop_limiter: CopLimiterConfig,
     pub schema_manager: SchemaManagerConfig,
-    pub txn_file_worker_pool_size: usize,
 }
 
 impl Default for Config {
@@ -547,7 +545,6 @@ impl Default for Config {
             checksum_type: ChecksumType::Crc32c,
             cop_limiter: CopLimiterConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
-            txn_file_worker_pool_size: 4,
         }
     }
 }

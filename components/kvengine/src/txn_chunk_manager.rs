@@ -36,16 +36,18 @@ impl TxnChunkManager {
         local_path: Option<PathBuf>,
         dfs: Arc<dyn Dfs>,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-        worker_pool_size: usize,
+        worker_pool_size: Option<usize>,
     ) -> Self {
         info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
-        let worker_pool = tokio::runtime::Builder::new_multi_thread()
+        let worker_pool = worker_pool_size.map(|pool_size| {
+            tokio::runtime::Builder::new_multi_thread()
             .thread_name("txn-chunk-worker")
             .worker_threads(1) // currently not used.
-            .max_blocking_threads(worker_pool_size)
+            .max_blocking_threads(pool_size)
             .enable_all()
             .build()
-            .unwrap();
+            .unwrap()
+        });
         let manager = Self {
             core: Arc::new(TxnChunkManagerCore {
                 local_path,
@@ -76,7 +78,8 @@ pub struct TxnChunkManagerCore {
     dfs: Arc<dyn Dfs>,
     txn_chunks: DashMap<u64, TxnChunkEntry>,
     cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-    worker_pool: tokio::runtime::Runtime,
+    // `worker_pool` is used for tikv-server only.
+    worker_pool: Option<tokio::runtime::Runtime>,
 }
 
 #[derive(Clone)]
@@ -99,7 +102,7 @@ impl TxnChunkManagerCore {
         }
         let local_path = self.local_path.as_ref().unwrap();
         if !local_path.exists() {
-            fs::create_dir_all(&local_path).ctx("txn_chunk_mgr.init.create_dir")?;
+            fs::create_dir_all(local_path).ctx("txn_chunk_mgr.init.create_dir")?;
         }
         if local_path.is_dir() {
             let read_dir = fs::read_dir(local_path).ctx("txn_chunk_mgr.init.read_dir")?;
@@ -124,8 +127,9 @@ impl TxnChunkManagerCore {
         Ok(())
     }
 
+    // Used for tikv-server only.
     pub fn worker_pool(&self) -> &tokio::runtime::Handle {
-        self.worker_pool.handle()
+        self.worker_pool.as_ref().unwrap().handle()
     }
 
     // For file-based ONLY.
@@ -418,7 +422,7 @@ mod tests {
             Some(tmp_dir.path().to_path_buf()),
             dfs.clone(),
             Some(cache.clone()),
-            2,
+            Some(2),
         );
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
@@ -442,8 +446,12 @@ mod tests {
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
         // After process restart, the remained txn chunks are all loaded.
-        let txn_chunk_manager =
-            TxnChunkManager::new(Some(tmp_dir.path().to_path_buf()), dfs, Some(cache), 2);
+        let txn_chunk_manager = TxnChunkManager::new(
+            Some(tmp_dir.path().to_path_buf()),
+            dfs,
+            Some(cache),
+            Some(2),
+        );
         assert!(txn_chunk_manager.get(1).is_none());
         assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
     }

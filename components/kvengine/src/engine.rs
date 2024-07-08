@@ -118,7 +118,7 @@ impl Engine {
             Some(opts.local_dir.join("txn")),
             fs.clone(),
             Some(cache.clone()),
-            opts.txn_file_worker_pool_size,
+            Some(opts.txn_file_worker_pool_size),
         );
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
         let core = EngineCore {
