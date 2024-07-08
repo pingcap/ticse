@@ -3032,12 +3032,12 @@ where
     fn preprocess_pending_splits<T>(
         &mut self,
         _ctx: &mut PollContext<EK, ER, T>,
-        _entry: &Entry,
+        entry: &Entry,
         cmd: &RaftCmdRequest,
     ) -> Result<()> {
         let txn_file_locks = &self.raft_group.store().txn_file_locks;
         if !txn_file_locks.is_empty() {
-            warn!("{} preprocess_pending_splits: txn_file_locks not empty", self.tag;
+            warn!("{} preprocess_pending_splits: txn_file_locks not empty, index: {} term: {}", self.tag, entry.index, entry.term;
             "txn_file_locks" => ?txn_file_locks);
             let mut first_split_key = cmd
                 .get_admin_request()

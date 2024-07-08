@@ -2573,9 +2573,11 @@ where
         if let Some(denied) = self.denied_apply_entries.as_ref() {
             if denied.contains(&(ctx.exec_log_term, ctx.exec_log_index)) {
                 return Err(box_err!(
-                    "region_id: {} peer_id: {} txn file locks exists, batch_split denied",
+                    "region_id: {} peer_id: {} term: {} index:{} txn file locks exists, batch_split or prepare_merge denied",
                     self.region_id(),
-                    self.id()
+                    self.id(),
+                    ctx.exec_log_term,
+                    ctx.exec_log_index
                 ));
             }
         }
@@ -3588,6 +3590,13 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
     fn try_batch(&mut self, other: &mut Apply<C, EK>) -> bool {
         assert_eq!(self.region_id, other.region_id);
         assert_eq!(self.peer_id, other.peer_id);
+        if (other.txn_file_locks_wb.is_some()
+            && !other.txn_file_locks_wb.as_ref().unwrap().is_empty())
+            || (other.denied_apply_entries.is_some()
+                && !other.denied_apply_entries.as_ref().unwrap().is_empty())
+        {
+            return false;
+        }
         if self.entries_size + other.entries_size <= MAX_APPLY_BATCH_SIZE {
             if other.bucket_meta.is_some() {
                 self.bucket_meta = other.bucket_meta.take();
@@ -3605,6 +3614,7 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
             self.entries_size += other.entries_size;
 
             self.cbs.append(&mut other.cbs);
+
             true
         } else {
             false
