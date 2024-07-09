@@ -57,20 +57,24 @@ use crate::{
 
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
 const RG_CONFIG_PATH: &str = "resource_group/controller";
+const DEFAULT_TXN_CHUNK_WORKER_POOL_SIZE: usize = 4;
 
 struct ServerFuture {
     http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,
     _grpc_server: Option<RemoteCopServer>,
+    txn_chunk_manager: TxnChunkManager,
 }
 
 impl ServerFuture {
     pub fn new(
         http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,
         grpc_server: Option<RemoteCopServer>,
+        txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         ServerFuture {
             http_server,
             _grpc_server: grpc_server,
+            txn_chunk_manager,
         }
     }
 }
@@ -94,6 +98,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     );
 
     let server = start_server(config, config_file_path, thread_pool.clone(), pd);
+    let _holder = server.txn_chunk_manager.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
@@ -109,7 +114,7 @@ fn start_server(
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
-) -> Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin> {
+) -> ServerFuture {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_config.prefix,
@@ -214,7 +219,12 @@ fn start_server(
     // Note: if we create `TxnChunkManager` with worker pool, it should be dropped
     // OUTSIDE the scope of `ServerFuture`. Otherwise, we will meet the panic of
     // dropping tokio runtime in async context.
-    let txn_chunk_manager = TxnChunkManager::new(None, s3fs.clone(), block_cache.clone(), None);
+    let txn_chunk_manager = TxnChunkManager::new(
+        None,
+        s3fs.clone(),
+        block_cache.clone(),
+        config.txn_chunk_worker_pool_size,
+    );
 
     let ctx = Arc::new(server::Context {
         compression_lvl,
@@ -287,7 +297,7 @@ fn start_server(
         }
     });
 
-    Box::new(ServerFuture::new(server, cop_server_opt))
+    ServerFuture::new(server, cop_server_opt, txn_chunk_manager)
 }
 
 pub struct CloudWorker {
@@ -336,6 +346,7 @@ impl CloudWorker {
             self.thread_pool.clone(),
             self.pd.clone(),
         );
+        let _holder = server.txn_chunk_manager.clone();
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
 
@@ -519,6 +530,7 @@ pub struct Config {
     pub checksum_type: ChecksumType,
     pub cop_limiter: CopLimiterConfig,
     pub schema_manager: SchemaManagerConfig,
+    pub txn_chunk_worker_pool_size: usize,
 }
 
 impl Default for Config {
@@ -545,6 +557,7 @@ impl Default for Config {
             checksum_type: ChecksumType::Crc32c,
             cop_limiter: CopLimiterConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
+            txn_chunk_worker_pool_size: DEFAULT_TXN_CHUNK_WORKER_POOL_SIZE,
         }
     }
 }

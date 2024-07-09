@@ -32,24 +32,20 @@ pub struct TxnChunkManager {
 }
 
 impl TxnChunkManager {
-    // Note: if worker pool is created, `TxnChunkManager` must be dropped in a sync
-    // context.
     pub fn new(
         local_path: Option<PathBuf>,
         dfs: Arc<dyn Dfs>,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-        worker_pool_size: Option<usize>,
+        worker_pool_size: usize,
     ) -> Self {
         info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
-        let worker_pool = worker_pool_size.map(|pool_size| {
-            tokio::runtime::Builder::new_multi_thread()
+        let worker_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("txn-chunk-worker")
             .worker_threads(1) // currently not used.
-            .max_blocking_threads(pool_size)
+            .max_blocking_threads(worker_pool_size)
             .enable_all()
             .build()
-            .unwrap()
-        });
+            .unwrap();
         let manager = Self {
             core: Arc::new(TxnChunkManagerCore {
                 local_path,
@@ -80,8 +76,7 @@ pub struct TxnChunkManagerCore {
     dfs: Arc<dyn Dfs>,
     txn_chunks: DashMap<u64, TxnChunkEntry>,
     cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-    // `worker_pool` is used for tikv-server only.
-    worker_pool: Option<tokio::runtime::Runtime>,
+    worker_pool: tokio::runtime::Runtime,
 }
 
 #[derive(Clone)]
@@ -129,9 +124,8 @@ impl TxnChunkManagerCore {
         Ok(())
     }
 
-    // Used for tikv-server only.
     pub fn worker_pool(&self) -> &tokio::runtime::Handle {
-        self.worker_pool.as_ref().unwrap().handle()
+        self.worker_pool.handle()
     }
 
     pub fn prepare(
@@ -139,16 +133,8 @@ impl TxnChunkManagerCore {
         txn_chunk_id: u64,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
-        block_on(self.prepare_async(txn_chunk_id, encryption_key))
-    }
-
-    pub async fn prepare_async(
-        &self,
-        txn_chunk_id: u64,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<TxnChunk> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
-        let mut guard = entry.chunk_data.write().await;
+        let mut guard = block_on(entry.chunk_data.write());
         if let Some(txn_chunk) = guard.as_ref() {
             return Ok(txn_chunk.clone());
         }
@@ -163,11 +149,9 @@ impl TxnChunkManagerCore {
             }
         }
 
+        let runtime = self.dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-        let file_data = {
-            let _enter = self.dfs.get_runtime().enter();
-            self.dfs.read_file(txn_chunk_id, opts).await?
-        };
+        let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
 
         let txn_chunk = if let Some(local_path) = self.local_path.as_ref() {
             let file_name = txn_chunk_id.to_string();
@@ -188,14 +172,6 @@ impl TxnChunkManagerCore {
 
     pub fn prepare_txn_chunks(
         &self,
-        txn_chunks_id: Vec<u64>,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<()> {
-        block_on(self.prepare_txn_chunks_async(txn_chunks_id, encryption_key))
-    }
-
-    pub async fn prepare_txn_chunks_async(
-        &self,
         mut txn_chunks_id: Vec<u64>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
@@ -203,12 +179,12 @@ impl TxnChunkManagerCore {
         txn_chunks_id.sort();
         info!("prepare txn chunks: {:?}", txn_chunks_id);
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel(READ_DFS_CONCURRENCY);
+        let (tx, rx) = tikv_util::mpsc::bounded(READ_DFS_CONCURRENCY);
         let runtime = self.dfs.get_runtime();
         let mut msg_count: usize = 0;
         for chunk_id in txn_chunks_id {
             let entry = self.txn_chunks.entry(chunk_id).or_default().clone();
-            let mut guard = entry.chunk_data.write_owned().await;
+            let mut guard = block_on(entry.chunk_data.write_owned());
             if guard.is_some() {
                 continue;
             }
@@ -228,7 +204,7 @@ impl TxnChunkManagerCore {
             runtime.spawn(async move {
                 let opts = dfs::Options::default().with_type(FileType::TxnChunk);
                 let file_data = dfs.read_file(chunk_id, opts).await;
-                if let Err(err) = tx.send((chunk_id, file_data, guard)).await {
+                if let Err(err) = tx.send((chunk_id, file_data, guard)) {
                     // Error should happen only when prepare_txn_chunks exit with error.
                     warn!("prepare_txn_chunks: send error: {:?}", err; "chunk_id" => chunk_id);
                 }
@@ -236,28 +212,26 @@ impl TxnChunkManagerCore {
             msg_count += 1;
 
             if msg_count >= READ_DFS_CONCURRENCY {
-                self.recv_txn_chunk_file_data(&mut rx, encryption_key.clone())
-                    .await?;
+                self.recv_txn_chunk_file_data(&rx, encryption_key.clone())?;
                 msg_count -= 1;
             }
         }
         for _ in 0..msg_count {
-            self.recv_txn_chunk_file_data(&mut rx, encryption_key.clone())
-                .await?;
+            self.recv_txn_chunk_file_data(&rx, encryption_key.clone())?;
         }
         Ok(())
     }
 
-    async fn recv_txn_chunk_file_data(
+    fn recv_txn_chunk_file_data(
         &self,
-        rx: &mut tokio::sync::mpsc::Receiver<(
+        rx: &tikv_util::mpsc::Receiver<(
             u64,
             crate::dfs::Result<Bytes>,
             OwnedRwLockWriteGuard<Option<TxnChunk>>,
         )>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (chunk_id, file_data, mut guard) = rx.recv().await.unwrap();
+        let (chunk_id, file_data, mut guard) = rx.recv().unwrap();
         let file_data = file_data.map_err(|err| -> Error {
             box_err!("read_txn_chunk failed: {:?}, chunk_id {}", err, chunk_id)
         })?;
@@ -312,12 +286,8 @@ impl TxnChunkManagerCore {
     }
 
     pub fn get(&self, txn_chunk_id: u64) -> Option<TxnChunk> {
-        block_on(self.get_async(txn_chunk_id))
-    }
-
-    pub async fn get_async(&self, txn_chunk_id: u64) -> Option<TxnChunk> {
         let entry = self.txn_chunks.get(&txn_chunk_id)?.clone();
-        let guard = entry.chunk_data.read().await;
+        let guard = block_on(entry.chunk_data.read());
         guard.clone()
     }
 
@@ -342,30 +312,12 @@ impl TxnChunkManagerCore {
         is_prepared: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnFile> {
-        block_on(self.load_txn_file_from_ref_async(
-            shard_id,
-            shard_ver,
-            txn_file_ref,
-            is_prepared,
-            encryption_key,
-        ))
-    }
-
-    // `encryption_key` is required only when `is_prepared` is false.
-    pub async fn load_txn_file_from_ref_async(
-        &self,
-        shard_id: u64,
-        shard_ver: u64,
-        txn_file_ref: &kvenginepb::TxnFileRef,
-        is_prepared: bool,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<TxnFile> {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
             if !is_prepared {
-                self.prepare_async(chunk_id, encryption_key.clone()).await?;
+                self.prepare(chunk_id, encryption_key.clone())?;
             }
-            let txn_chunk = self.get_async(chunk_id).await.ok_or_else(|| -> Error {
+            let txn_chunk = self.get(chunk_id).ok_or_else(|| -> Error {
                 box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
             })?;
             chunks.push(txn_chunk);
@@ -382,36 +334,18 @@ impl TxnChunkManagerCore {
         txn_file_refs: &[kvenginepb::TxnFileRef],
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<TxnFile>> {
-        block_on(self.load_txn_files_from_refs_async(
-            shard_id,
-            shard_ver,
-            txn_file_refs,
-            encryption_key,
-        ))
-    }
-
-    pub async fn load_txn_files_from_refs_async(
-        &self,
-        shard_id: u64,
-        shard_ver: u64,
-        txn_file_refs: &[kvenginepb::TxnFileRef],
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<Vec<TxnFile>> {
         let txn_chunks_id = txn_file_refs
             .iter()
             .flat_map(|txn_file_ref| txn_file_ref.chunk_ids.iter())
             .copied()
             .collect::<Vec<_>>();
-        self.prepare_txn_chunks_async(txn_chunks_id, encryption_key)
-            .await?;
-        let mut txn_files = Vec::with_capacity(txn_file_refs.len());
-        for txn_file_ref in txn_file_refs {
-            let txn_file = self
-                .load_txn_file_from_ref_async(shard_id, shard_ver, txn_file_ref, true, None)
-                .await?;
-            txn_files.push(txn_file);
-        }
-        Ok(txn_files)
+        self.prepare_txn_chunks(txn_chunks_id, encryption_key)?;
+        txn_file_refs
+            .iter()
+            .map(|txn_file_ref| {
+                self.load_txn_file_from_ref(shard_id, shard_ver, txn_file_ref, true, None)
+            })
+            .collect()
     }
 }
 
@@ -447,7 +381,7 @@ mod tests {
             Some(tmp_dir.path().to_path_buf()),
             dfs.clone(),
             Some(cache.clone()),
-            Some(2),
+            2,
         );
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
@@ -471,12 +405,8 @@ mod tests {
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
         // After process restart, the remained txn chunks are all loaded.
-        let txn_chunk_manager = TxnChunkManager::new(
-            Some(tmp_dir.path().to_path_buf()),
-            dfs,
-            Some(cache),
-            Some(2),
-        );
+        let txn_chunk_manager =
+            TxnChunkManager::new(Some(tmp_dir.path().to_path_buf()), dfs, Some(cache), 2);
         assert!(txn_chunk_manager.get(1).is_none());
         assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
     }

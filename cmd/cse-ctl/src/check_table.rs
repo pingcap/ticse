@@ -45,6 +45,8 @@ use txn_types::KvPair;
 
 use crate::check_table::Handle::{Common, Int};
 
+const TXN_CHUNK_WORKER_POOL_SIZE: usize = 2;
+
 #[derive(Args)]
 pub struct CheckTableArgs {
     /// The path of the config file.
@@ -122,7 +124,8 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     let master_key = s3fs
         .get_runtime()
         .block_on(config.security.new_master_key());
-    let txn_chunk_manager = TxnChunkManager::new(None, s3fs.clone(), None, None);
+    let txn_chunk_manager =
+        TxnChunkManager::new(None, s3fs.clone(), None, TXN_CHUNK_WORKER_POOL_SIZE);
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];

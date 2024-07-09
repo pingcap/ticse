@@ -1517,14 +1517,20 @@ impl MemTablesWithPendingTxnFiles {
         txn_chunk_manager: TxnChunkManager,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<CfTable>> {
-        let txn_files = txn_chunk_manager
-            .load_txn_files_from_refs_async(
-                shard_id,
-                shard_ver,
-                &self.pending_txn_file_refs,
-                encryption_key,
-            )
-            .await?;
+        let worker_pool = txn_chunk_manager.worker_pool();
+        let txn_chunk_manager = txn_chunk_manager.clone();
+        let pending_txn_file_refs = mem::take(&mut self.pending_txn_file_refs);
+        let txn_files = worker_pool
+            .spawn_blocking(move || {
+                txn_chunk_manager.load_txn_files_from_refs(
+                    shard_id,
+                    shard_ver,
+                    &pending_txn_file_refs,
+                    encryption_key,
+                )
+            })
+            .await
+            .unwrap()?;
         for (txn_file, idx) in txn_files
             .into_iter()
             .zip(self.pending_txn_file_idxes.into_iter())
