@@ -1543,12 +1543,30 @@ impl MemTablesWithPendingTxnFiles {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, iter::Iterator};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        iter::Iterator,
+        ops,
+        ops::Deref,
+        sync::Arc,
+    };
 
+    use bytes::Bytes;
+    use cloud_encryption::MasterKey;
     use kvenginepb::TableCreate;
+    use proptest::prelude::*;
 
-    use super::*;
-    use crate::table::{memtable::CfTable, sstable::build_test_table_with_kvs};
+    use crate::{
+        apply::create_snapshot_tables,
+        limiter::RegionLimiter,
+        shard::{ShardData, NEW_DATA_UPDATE_COUNTER},
+        table,
+        table::{memtable::CfTable, sstable::build_test_table_with_kvs, InnerKey, OwnedInnerKey},
+        util::test_util::KeyBuilder,
+        ChangeSet, Shard, ShardRange, UserMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
+    };
+
+    const KEYSPACE_ID: u32 = 42;
 
     #[test]
     fn test_estimated_range_blocks_size() {
@@ -1654,5 +1672,121 @@ mod tests {
         ]);
         // each range on each level access one block.
         assert_eq!(blocks_size, 42172);
+    }
+
+    #[derive(Debug, Clone)]
+    enum MemTableOp {
+        WriteBatch(Vec<usize>, bool /* switch */),
+        WriteTxnFile(Vec<usize>),
+    }
+
+    #[derive(Default, Debug)]
+    struct RefStore {
+        inner: BTreeMap<Bytes, String>,
+    }
+
+    impl ops::Deref for RefStore {
+        type Target = BTreeMap<Bytes, String>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
+    }
+
+    impl RefStore {
+        fn put(&mut self, key: OwnedInnerKey, val: String) {
+            self.inner.insert(key.into_inner(), val);
+        }
+
+        fn get_value(&self, key: InnerKey<'_>) -> Option<&String> {
+            self.inner.get(key.deref())
+        }
+    }
+
+    fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
+        prop_oneof![
+            (
+                prop::collection::vec(0..100usize, 1..20usize),
+                any::<bool>()
+            )
+                .prop_map(|(batch, switch)| MemTableOp::WriteBatch(batch, switch)),
+            prop::collection::vec(0..100usize, 1..10usize).prop_map(MemTableOp::WriteTxnFile),
+        ]
+    }
+
+    prop_compose! {
+        fn arb_mem_table_ops(size: usize)
+            (ops in prop::collection::vec(mem_table_op_strategy(), 1..size))
+            -> Vec<MemTableOp> {
+            ops
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn test_serde_mem_tables(ops in arb_mem_table_ops(10)) {
+            let (mem_tbls, ref_store) = make_mem_tables(ops);
+            println!("ref_store: {:?}", ref_store);
+
+            verify_mem_tables(&mem_tbls, &ref_store);
+
+        }
+    }
+
+    fn make_mem_tables(ops: Vec<MemTableOp>) -> (Vec<CfTable>, RefStore) {
+        let kb = KeyBuilder::new(KEYSPACE_ID, true, "t_");
+        let mut mem_tbls = vec![CfTable::new()];
+        let mut ref_store = RefStore::default();
+        let mut wb = crate::table::memtable::WriteBatch::new();
+
+        let switch_mem_table = |mem_tbls: &mut Vec<CfTable>| {
+            let mut new_mem_tbls = Vec::with_capacity(mem_tbls.len() + 1);
+            new_mem_tbls.push(CfTable::new());
+            new_mem_tbls.append(mem_tbls);
+            *mem_tbls = new_mem_tbls;
+        };
+
+        for (idx, op) in ops.into_iter().enumerate() {
+            match op {
+                MemTableOp::WriteBatch(is, switch) => {
+                    let user_meta = UserMeta::new(idx as u64 * 100, (idx as u64 + 1) * 100);
+                    for i in is {
+                        let key = kb.i_to_inner_key(i);
+                        let val = kb.i_to_val(i);
+                        wb.put(key.as_ref(), 0, &user_meta.to_array(), 0, val.as_bytes());
+                        ref_store.put(key, val);
+                    }
+                    let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
+                    mem_tbl.put_batch(&mut wb, None, WRITE_CF);
+                    wb.reset();
+
+                    if switch {
+                        switch_mem_table(&mut mem_tbls);
+                    }
+                }
+                MemTableOp::WriteTxnFile(tbl_ids) => {}
+            }
+        }
+        (mem_tbls, ref_store)
+    }
+
+    fn verify_mem_tables(mem_tbls: &[CfTable], ref_store: &RefStore) {
+        let mem_iters = mem_tbls
+            .iter()
+            .map(|m| m.get_cf(WRITE_CF).new_iterator(false))
+            .collect();
+        let mut iter = table::new_merge_iterator(mem_iters, false);
+        let mut count = 0;
+        iter.rewind();
+        while iter.valid() {
+            count += 1;
+            let expect = ref_store.get_value(iter.key());
+            assert!(expect.is_some());
+            let val = iter.value();
+            assert_eq!(val.get_value(), expect.unwrap().as_bytes());
+
+            iter.next();
+        }
+        assert_eq!(count, ref_store.len());
     }
 }

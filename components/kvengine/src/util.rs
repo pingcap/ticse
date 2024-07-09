@@ -342,6 +342,11 @@ pub mod test_util {
         pub fn i_to_key(&self, i: usize) -> Vec<u8> {
             format!("{}key{:06}", self.prefix, i).into_bytes()
         }
+
+        #[inline]
+        pub fn i_to_val(&self, i: usize) -> String {
+            format!("val{:06}", i)
+        }
     }
 }
 
