@@ -3,6 +3,7 @@
 // #[PerformanceCriticalPath]
 use std::{
     cell::RefCell,
+    convert::TryInto,
     error,
     ops::{Deref, DerefMut},
     sync::{
@@ -20,7 +21,7 @@ use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBat
 use fail::fail_point;
 use into_other::into_other;
 use keys::{self, enc_end_key, enc_start_key};
-use kvengine::{get_shard_property, util::TxnFileLocks, ENCRYPTION_KEY, TXN_FILE_REF};
+use kvengine::{get_shard_property, util::TxnFileLocks, ShardMeta, ENCRYPTION_KEY, TXN_FILE_REF};
 use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::{self, Region},
@@ -258,6 +259,7 @@ where
     pub tag: String,
 
     pub txn_file_locks: TxnFileLocks,
+    pub shard_ver: u64, // shard_ver is 0 if the region shard_ver meta key not exists.
 }
 
 impl<EK: KvEngine, ER: RaftEngine> Deref for PeerStorage<EK, ER> {
@@ -371,6 +373,7 @@ where
         )?;
 
         let txn_file_locks = load_peer_txn_file_locks(&engines.kv, region.get_id());
+        let shard_ver = load_peer_region_meta_version(&engines.kv, region.get_id());
 
         Ok(PeerStorage {
             engines,
@@ -384,6 +387,7 @@ where
             tag,
             entry_storage,
             txn_file_locks,
+            shard_ver,
         })
     }
 
@@ -672,6 +676,7 @@ where
 
         assert!(change_set.has_snapshot());
         let inner_key_off = change_set.get_snapshot().get_inner_key_off();
+        let shard_ver = change_set.get_shard_ver();
         let encryption_key =
             get_shard_property(ENCRYPTION_KEY, change_set.get_snapshot().get_properties());
         let mut txn_file_refs = TxnFileRefs::new();
@@ -683,6 +688,7 @@ where
                 .unwrap();
         }
         self.txn_file_locks = TxnFileLocks::from_lock_txn_file_refs(&txn_file_refs);
+        self.shard_ver = shard_ver;
 
         if task.raft_wb.is_none() {
             task.raft_wb = Some(self.engines.raft.log_batch(64));
@@ -711,8 +717,8 @@ where
         }
 
         write_peer_state(kv_wb, &region, PeerState::Applying, None)?;
-
-        write_peer_txn_file_locks(kv_wb, region_id, self.txn_file_locks.clone()).unwrap();
+        write_peer_txn_file_locks(kv_wb, region_id, self.txn_file_locks.clone())?;
+        write_peer_region_meta_version(kv_wb, region_id, shard_ver)?;
 
         let cs_bin = change_set.write_to_bytes().unwrap();
         kv_wb.put_cf(CF_RAFT, &keys::snapshot_change_set_key(region_id), &cs_bin)?;
@@ -1121,6 +1127,7 @@ where
     // deprecated, keep the delete for stale key cleanup.
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_encryption_key_key(region_id)));
     box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_txn_file_locks_key(region_id)));
+    box_try!(kv_wb.delete_cf(CF_RAFT, &keys::region_meta_version_key(region_id)));
     box_try!(
         engines
             .raft
@@ -1282,6 +1289,30 @@ where
     kv_engine
         .get_value_cf(CF_RAFT, &keys::region_txn_file_locks_key(region_id))
         .map(|db_v| db_v.map(|v| TxnFileLocks::unmarshall(Bytes::from(v.to_vec()))))
+        .unwrap()
+        .unwrap_or_default()
+}
+
+pub fn write_peer_region_meta_version<T: Mutable>(
+    kv_wb: &mut T,
+    region_id: u64,
+    version: u64,
+) -> Result<()> {
+    kv_wb.put_cf(
+        CF_RAFT,
+        &keys::region_meta_version_key(region_id),
+        &version.to_be_bytes(),
+    )?;
+    Ok(())
+}
+
+pub fn load_peer_region_meta_version<E>(kv_engine: &E, region_id: u64) -> u64
+where
+    E: KvEngine,
+{
+    kv_engine
+        .get_value_cf(CF_RAFT, &keys::region_meta_version_key(region_id))
+        .map(|v| v.map(|data| u64::from_be_bytes(data[0..8].try_into().unwrap())))
         .unwrap()
         .unwrap_or_default()
 }

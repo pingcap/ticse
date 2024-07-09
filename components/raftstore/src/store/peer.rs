@@ -25,7 +25,7 @@ use engine_traits::{
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use getset::{Getters, MutGetters};
-use kvengine::util::{TxnFileLocks, TxnFileRefExt};
+use kvengine::util::TxnFileRefExt;
 use kvproto::{
     errorpb,
     kvrpcpb::{DiskFullOpt, ExtraOp as TxnExtraOp, LockInfo},
@@ -73,11 +73,9 @@ use super::{
     cmd_resp,
     local_metrics::RaftMetrics,
     metrics::*,
-    peer_storage::{
-        load_peer_txn_file_locks, write_peer_state, CheckApplyingSnapStatus, HandleReadyResult,
-        PeerStorage,
-    },
+    peer_storage::{write_peer_state, CheckApplyingSnapStatus, HandleReadyResult, PeerStorage},
     read_queue::{ReadIndexQueue, ReadIndexRequest},
+    rlog::is_engine_meta_log,
     transport::Transport,
     util::{
         self, check_req_region_epoch, is_initial_msg, AdminCmdEpochState, ChangePeerI,
@@ -98,8 +96,10 @@ use crate::{
         },
         hibernate_state::GroupState,
         memory::{needs_evict_entry_cache, MEMTRACE_RAFT_ENTRIES},
-        msg::{CasualMessage, ErrorCallback, PeerMsg, RaftCommand, SignificantMsg, StoreMsg},
-        peer_storage::{write_peer_txn_file_locks, HandleSnapshotResult},
+        msg::{ErrorCallback, PeerMsg, RaftCommand, SignificantMsg, StoreMsg},
+        peer_storage::{
+            write_peer_region_meta_version, write_peer_txn_file_locks, HandleSnapshotResult,
+        },
         rlog::{is_txn_file_ref, CustomRaftLog},
         txn_ext::LocksStatus,
         util::{admin_cmd_epoch_lookup, RegionReadProgress},
@@ -1593,6 +1593,16 @@ where
         self.get_store().region()
     }
 
+    #[inline]
+    pub fn shard_ver(&self) -> u64 {
+        self.raft_group.store().shard_ver
+    }
+
+    #[inline]
+    pub fn set_shard_ver(&mut self, ver: u64) {
+        self.raft_group.mut_store().shard_ver = ver
+    }
+
     /// Check whether the peer can be hibernated.
     ///
     /// This should be used with `check_after_tick` to get a correct conclusion.
@@ -3003,12 +3013,23 @@ where
         _ctx: &mut PollContext<EK, ER, T>,
         entry: &Entry,
         req: &CustomRequest,
-        txn_file_locks_wb: &mut EK::WriteBatch,
+        preprocess_wb: &mut EK::WriteBatch,
     ) -> Result<()> {
         let custom_data = CustomRaftLog::new_from_data(req.get_data());
         let txn_file_ref = custom_data.get_txn_file_ref()?;
+        let ps = self.raft_group.mut_store();
+        if txn_file_ref.shard_ver != ps.shard_ver && ps.shard_ver > 0 {
+            warn!(
+                "{} preprocess_txn_file_ref: version not match, txn_file_ref shard_ver {}, region meta shard_ver {}",
+                self.tag, txn_file_ref.shard_ver, ps.shard_ver
+            );
+            return Err(Error::Other(box_err!(format!(
+                "preprocess_txn_file_ref: version not match, txn_file_ref shard_ver {}, region meta shard_ver {}",
+                txn_file_ref.shard_ver, ps.shard_ver
+            ))));
+        }
         // merge txn file ref
-        let txn_file_locks = self.raft_group.mut_store().mut_txn_file_locks();
+        let txn_file_locks = ps.mut_txn_file_locks();
         if txn_file_ref.is_locked() {
             txn_file_locks.insert(txn_file_ref.start_ts, txn_file_ref.get_lock_val_prefix());
         } else {
@@ -3023,8 +3044,7 @@ where
             "{} preprocess merge txn file ref: {:?}",
             self.tag, txn_file_locks
         );
-        write_peer_txn_file_locks(txn_file_locks_wb, self.region_id, txn_file_locks.clone())
-            .unwrap();
+        write_peer_txn_file_locks(preprocess_wb, self.region_id, txn_file_locks.clone()).unwrap();
 
         Ok(())
     }
@@ -3034,6 +3054,7 @@ where
         _ctx: &mut PollContext<EK, ER, T>,
         entry: &Entry,
         cmd: &RaftCmdRequest,
+        preprocess_wb: &mut EK::WriteBatch,
     ) -> Result<()> {
         let txn_file_locks = &self.raft_group.store().txn_file_locks;
         if !txn_file_locks.is_empty() {
@@ -3066,6 +3087,17 @@ where
                 })?;
             return Err(Error::KeyErrors(key_errs));
         }
+        let shard_ver = self.shard_ver();
+        let splits = cmd.get_admin_request().get_splits();
+        let requests = splits.get_requests();
+        if shard_ver > 0 {
+            let new_ver = shard_ver + requests.len() as u64;
+            self.set_shard_ver(new_ver);
+            for req in requests {
+                let region_id = req.get_new_region_id();
+                write_peer_region_meta_version(preprocess_wb, region_id, new_ver)?;
+            }
+        }
         Ok(())
     }
 
@@ -3073,7 +3105,8 @@ where
         &mut self,
         _ctx: &mut PollContext<EK, ER, T>,
         _entry: &Entry,
-        _cmd: &RaftCmdRequest,
+        _req: &RaftCmdRequest,
+        preprocess_wb: &mut EK::WriteBatch,
     ) -> Result<()> {
         let txn_file_locks = &self.raft_group.store().txn_file_locks;
         if !txn_file_locks.is_empty() {
@@ -3081,7 +3114,67 @@ where
             "txn_file_locks" => ?txn_file_locks);
             return Err(Error::Other(box_err!("txn file locks not empty")));
         }
+        if self.shard_ver() > 0 {
+            let new_ver = self.shard_ver() + 1;
+            self.set_shard_ver(new_ver);
+            write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver)?;
+        }
         Ok(())
+    }
+
+    fn preprocess_rollback_merge<T>(
+        &mut self,
+        _ctx: &mut PollContext<EK, ER, T>,
+        _entry: &Entry,
+        _req: &RaftCmdRequest,
+        preprocess_wb: &mut EK::WriteBatch,
+    ) {
+        if self.shard_ver() == 0 {
+            return;
+        }
+        let new_ver = self.shard_ver() + 1;
+        self.set_shard_ver(new_ver);
+        write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver).unwrap();
+    }
+
+    fn preprocess_commit_merge<T>(
+        &mut self,
+        _ctx: &mut PollContext<EK, ER, T>,
+        _entry: &Entry,
+        req: &RaftCmdRequest,
+        preprocess_wb: &mut EK::WriteBatch,
+    ) {
+        if self.shard_ver() == 0 {
+            return;
+        }
+        let commit_merge = req.get_admin_request().get_commit_merge();
+        let source_region = commit_merge.get_source();
+        let new_ver = std::cmp::max(
+            self.shard_ver(),
+            source_region.get_region_epoch().get_version(),
+        ) + 1;
+        self.set_shard_ver(new_ver);
+        write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver).unwrap();
+    }
+
+    fn preprocess_change_set<T>(
+        &mut self,
+        _ctx: &mut PollContext<EK, ER, T>,
+        _entry: &Entry,
+        req: &CustomRequest,
+        preprocess_wb: &mut EK::WriteBatch,
+    ) {
+        let custom_log = CustomRaftLog::new_from_data(req.get_data());
+        let mut cs = custom_log.get_change_set().unwrap();
+        // 1. If the peer is created and applying ingest files without snapshot, the
+        // shard_ver will be 0, we set it when preprocessing the engine meta log.
+        // 2. If the peer is created without the shard_ver meta key persisted, we set it
+        // here.
+        if self.shard_ver() == 0 {
+            self.set_shard_ver(cs.get_shard_ver());
+            write_peer_region_meta_version(preprocess_wb, self.region_id, cs.get_shard_ver())
+                .unwrap();
+        }
     }
 
     fn preprocess_committed_entry<T>(
@@ -3089,7 +3182,7 @@ where
         ctx: &mut PollContext<EK, ER, T>,
         entry: &Entry,
         denied_apply_entries: &mut std::collections::HashSet<(u64, u64)>,
-        txn_file_locks_wb: &mut EK::WriteBatch,
+        preprocess_wb: &mut EK::WriteBatch,
     ) -> Option<Error> {
         let mut preprocess_err = None;
         if let Some(cmd) = get_preprocess_cmd(entry) {
@@ -3097,22 +3190,30 @@ where
                 let custom_req = cmd.get_custom_request();
                 if is_txn_file_ref(custom_req.get_data()) {
                     if let Err(e) =
-                        self.preprocess_txn_file_ref(ctx, entry, custom_req, txn_file_locks_wb)
+                        self.preprocess_txn_file_ref(ctx, entry, custom_req, preprocess_wb)
                     {
                         preprocess_err = Some(e);
+                        denied_apply_entries.insert((entry.term, entry.index));
                     }
+                } else if is_engine_meta_log(custom_req.get_data()) {
+                    self.preprocess_change_set(ctx, entry, custom_req, preprocess_wb);
                 }
             } else {
                 let admin = cmd.get_admin_request();
                 if admin.has_splits() {
-                    if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd) {
+                    if let Err(e) = self.preprocess_pending_splits(ctx, entry, &cmd, preprocess_wb)
+                    {
                         preprocess_err = Some(e);
                         denied_apply_entries.insert((entry.term, entry.index));
                     }
                 } else if admin.has_prepare_merge() {
-                    if let Err(_) = self.preprocess_prepare_merge(ctx, entry, &cmd) {
+                    if let Err(_) = self.preprocess_prepare_merge(ctx, entry, &cmd, preprocess_wb) {
                         denied_apply_entries.insert((entry.term, entry.index));
                     }
+                } else if admin.has_rollback_merge() {
+                    self.preprocess_rollback_merge(ctx, entry, &cmd, preprocess_wb);
+                } else if admin.has_commit_merge() {
+                    self.preprocess_commit_merge(ctx, entry, &cmd, preprocess_wb);
                 }
             }
         }
@@ -3175,13 +3276,13 @@ where
 
         // Preprocess committed entries
         let mut denied_apply_entries = std::collections::HashSet::new();
-        let mut txn_file_locks_wb = ctx.engines.kv.write_batch();
+        let mut preprocess_wb = ctx.engines.kv.write_batch();
         for entry in &committed_entries {
             if let Some(_err) = self.preprocess_committed_entry(
                 ctx,
                 entry,
                 &mut denied_apply_entries,
-                &mut txn_file_locks_wb,
+                &mut preprocess_wb,
             ) {
                 // Ignore this error
             }
@@ -3232,8 +3333,8 @@ where
                 None
             };
 
-            let txn_file_locks_wb = if !txn_file_locks_wb.is_empty() {
-                Some(txn_file_locks_wb)
+            let preprocess_wb = if !preprocess_wb.is_empty() {
+                Some(preprocess_wb)
             } else {
                 None
             };
@@ -3248,7 +3349,7 @@ where
                 cbs,
                 self.region_buckets.as_ref().map(|b| b.meta.clone()),
                 denied_apply_entries,
-                txn_file_locks_wb,
+                preprocess_wb,
             );
             apply.on_schedule(&ctx.raft_metrics);
             self.mut_store()

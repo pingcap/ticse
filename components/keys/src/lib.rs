@@ -59,6 +59,7 @@ pub const SNAPSHOT_CHANGE_SET_SUFFIX: u8 = 0x05;
 pub const REGION_INNER_KEY_OFF_SUFFIX: u8 = 0x06; // deprecated
 pub const REGION_ENCRYPTION_KEY_SUFFIX: u8 = 0x07; // deprecated
 pub const REGION_TXN_FILE_LOCKS_SUFFIX: u8 = 0x08;
+pub const REGION_META_VERSION_SUFFIX: u8 = 0x09;
 
 // Keyspace meta key suffix after the local prefix.
 pub const KEYSPACE_INNER_KEY_OFF_SUFFIX: u8 = 0x01;
@@ -137,6 +138,10 @@ pub fn region_encryption_key_key(region_id: u64) -> [u8; 11] {
 
 pub fn region_txn_file_locks_key(region_id: u64) -> [u8; 11] {
     make_region_prefix(region_id, REGION_TXN_FILE_LOCKS_SUFFIX)
+}
+
+pub fn region_meta_version_key(region_id: u64) -> [u8; 11] {
+    make_region_prefix(region_id, REGION_META_VERSION_SUFFIX)
 }
 
 pub fn keyspace_inner_key_off_key(keyspace_id: u32) -> [u8; 7] {
