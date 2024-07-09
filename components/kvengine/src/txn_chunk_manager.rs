@@ -32,6 +32,8 @@ pub struct TxnChunkManager {
 }
 
 impl TxnChunkManager {
+    // Note: if worker pool is created, `TxnChunkManager` must be dropped in a sync
+    // context.
     pub fn new(
         local_path: Option<PathBuf>,
         dfs: Arc<dyn Dfs>,
@@ -97,30 +99,30 @@ impl Default for TxnChunkEntry {
 
 impl TxnChunkManagerCore {
     fn init(&self) -> Result<()> {
-        if self.local_path.is_none() {
-            return Ok(());
-        }
-        let local_path = self.local_path.as_ref().unwrap();
-        if !local_path.exists() {
-            fs::create_dir_all(local_path).ctx("txn_chunk_mgr.init.create_dir")?;
-        }
-        if local_path.is_dir() {
-            let read_dir = fs::read_dir(local_path).ctx("txn_chunk_mgr.init.read_dir")?;
-            for entry in read_dir.flatten() {
-                let file_name = entry.file_name();
-                if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
-                    // We don't have the encryption key here, we can do nothing but skip the
-                    // encrypted files.
-                    // As the number of encrypted files is expected to be small, this should be
-                    // fine.
-                    let txn_chunk = match self.load_txn_chunk(txn_file_id, entry.path(), None) {
-                        Ok(txn_chunk) => txn_chunk,
-                        Err(Error::TableError(table::Error::NeedEncryptionKey { .. })) => continue,
-                        Err(err) => return Err(err),
-                    };
-                    let files_entry = self.txn_chunks.entry(txn_file_id).or_default().clone();
-                    let mut guard = block_on(files_entry.chunk_data.write());
-                    *guard = Some(txn_chunk)
+        if let Some(local_path) = self.local_path.as_ref() {
+            if !local_path.exists() {
+                fs::create_dir_all(local_path).ctx("txn_chunk_mgr.init.create_dir")?;
+            }
+            if local_path.is_dir() {
+                let read_dir = fs::read_dir(local_path).ctx("txn_chunk_mgr.init.read_dir")?;
+                for entry in read_dir.flatten() {
+                    let file_name = entry.file_name();
+                    if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
+                        // We don't have the encryption key here, we can do nothing but skip the
+                        // encrypted files.
+                        // As the number of encrypted files is expected to be small, this should be
+                        // fine.
+                        let txn_chunk = match self.load_txn_chunk(txn_file_id, entry.path(), None) {
+                            Ok(txn_chunk) => txn_chunk,
+                            Err(Error::TableError(table::Error::NeedEncryptionKey { .. })) => {
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let files_entry = self.txn_chunks.entry(txn_file_id).or_default().clone();
+                        let mut guard = block_on(files_entry.chunk_data.write());
+                        *guard = Some(txn_chunk)
+                    }
                 }
             }
         }
@@ -132,32 +134,56 @@ impl TxnChunkManagerCore {
         self.worker_pool.as_ref().unwrap().handle()
     }
 
-    // For file-based ONLY.
-    // TODO: async
-    // TODO: memory-based
-    pub fn prepare(&self, txn_chunk_id: u64, encryption_key: Option<EncryptionKey>) -> Result<()> {
-        let local_path = self.local_path.as_ref().unwrap();
+    pub fn prepare(
+        &self,
+        txn_chunk_id: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<TxnChunk> {
+        block_on(self.prepare_async(txn_chunk_id, encryption_key))
+    }
+
+    pub async fn prepare_async(
+        &self,
+        txn_chunk_id: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<TxnChunk> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
-        let mut guard = block_on(entry.chunk_data.write());
-        if guard.is_some() {
-            return Ok(());
+        let mut guard = entry.chunk_data.write().await;
+        if let Some(txn_chunk) = guard.as_ref() {
+            return Ok(txn_chunk.clone());
         }
-        let local_file_path = self.local_file_path(txn_chunk_id);
-        if !local_file_path.exists() {
+
+        if self.local_path.is_some() {
+            let local_file_path = self.local_file_path(txn_chunk_id);
+            if local_file_path.exists() {
+                let txn_chunk =
+                    self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
+                *guard = Some(txn_chunk.clone());
+                return Ok(txn_chunk);
+            }
+        }
+
+        let opts = dfs::Options::default().with_type(FileType::TxnChunk);
+        let file_data = {
+            let _enter = self.dfs.get_runtime().enter();
+            self.dfs.read_file(txn_chunk_id, opts).await?
+        };
+
+        let txn_chunk = if let Some(local_path) = self.local_path.as_ref() {
             let file_name = txn_chunk_id.to_string();
-            let runtime = self.dfs.get_runtime();
-            let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-            let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
             let txn_file_tmp_path = local_path.join(format!("{}.tmp", file_name));
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
             let local_file_path = self.local_file_path(txn_chunk_id);
-            fs::rename(&txn_file_tmp_path, local_file_path)
+            fs::rename(&txn_file_tmp_path, &local_file_path)
                 .table_ctx(txn_chunk_id, "txn_chunk.prepare.rename")?;
-        }
-        let txn_chunk = self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
-        *guard = Some(txn_chunk);
-        Ok(())
+            self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
+        } else {
+            let file = InMemFile::new(txn_chunk_id, file_data);
+            TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
+        };
+        *guard = Some(txn_chunk.clone());
+        return Ok(txn_chunk);
     }
 
     pub fn prepare_txn_chunks(
@@ -337,8 +363,7 @@ impl TxnChunkManagerCore {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
             if !is_prepared {
-                // TODO: support async prepare.
-                self.prepare(chunk_id, encryption_key.clone())?;
+                self.prepare_async(chunk_id, encryption_key.clone()).await?;
             }
             let txn_chunk = self.get_async(chunk_id).await.ok_or_else(|| -> Error {
                 box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)

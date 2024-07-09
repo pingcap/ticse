@@ -14,6 +14,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRef;
+use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
 use protobuf::Message;
 use tikv_util::{
@@ -40,7 +41,7 @@ use crate::{
 
 /// Mem data format V1: format_ver,data
 const MEM_DATA_FORMAT_V1: u32 = 1;
-/// Mem data format V2: format_ver,count,type,length,data,type,length,data,...
+/// Mem data format V2: format_ver,count,type,length,data[,type,length,data...]
 const MEM_DATA_FORMAT_V2: u32 = 2;
 
 pub struct Item<'a> {
@@ -273,15 +274,13 @@ impl SnapAccess {
                 MEM_TABLE_TXN_FILE_TYPE_ID => {
                     mem_tbls.push(CfTable::new());
                     let msg_len = mem_data.get_u32_le() as usize;
-                    if msg_len > 0 {
-                        let msg_data = &mem_data[..msg_len];
-                        mem_data.advance(msg_len);
-                        let mut txn_file_ref = TxnFileRef::default();
-                        box_try!(txn_file_ref.merge_from_bytes(msg_data));
+                    let msg_data = &mem_data[..msg_len];
+                    mem_data.advance(msg_len);
+                    let mut txn_file_ref = TxnFileRef::default();
+                    box_try!(txn_file_ref.merge_from_bytes(msg_data));
 
-                        pending_txn_file_idxes.push(mem_tbls.len() - 1);
-                        pending_txn_file_refs.push(txn_file_ref);
-                    }
+                    pending_txn_file_idxes.push(mem_tbls.len() - 1);
+                    pending_txn_file_refs.push(txn_file_ref);
                 }
                 _ => {
                     return Err(Error::RemoteRead(format!(
@@ -291,6 +290,11 @@ impl SnapAccess {
                 }
             }
         }
+        debug_assert!(
+            mem_data.is_empty(),
+            "mem_data: {:?}",
+            LogValue::value(mem_data)
+        );
 
         let mem_tbls_pending = MemTablesWithPendingTxnFiles {
             mem_tbls,
@@ -886,8 +890,18 @@ impl SnapAccessCore {
     }
 
     pub fn build_mem_data(&self, ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = ranges
+            .iter()
+            .map(|range| {
+                (
+                    InnerKey::from_outer_key(&range.0, self.data.inner_key_off),
+                    InnerKey::from_outer_key(&range.1, self.data.inner_key_off),
+                )
+            })
+            .collect();
+
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */ + U32_SIZE /* count */);
-        let mem_tbls = self.get_mem_tables_group_by_type(WRITE_CF);
+        let mem_tbls = self.get_mem_tables_group_by_type(WRITE_CF, &inner_ranges);
 
         if mem_tbls.len() == 1 {
             // For backward compatible.
@@ -914,8 +928,8 @@ impl SnapAccessCore {
                         .collect();
                     self.build_skl_data(ranges, start_ts, skl_iters, &mut mem_data, true);
                 }
-                MemTableInnerType::TxnFile(txn_file) => {
-                    self.build_txn_file_data(&txn_file, ranges, &mut mem_data);
+                MemTableInnerType::TxnFileRef(txn_file_ref) => {
+                    self.build_txn_file_data(&txn_file_ref, &mut mem_data);
                 }
             }
         }
@@ -976,33 +990,41 @@ impl SnapAccessCore {
         bincode::serialize_into(mem_data, &rows).unwrap();
     }
 
-    fn build_txn_file_data(
+    fn build_txn_file_data(&self, txn_file_ref: &TxnFileRef, mem_data: &mut Vec<u8>) {
+        let msg_len = txn_file_ref.compute_size();
+        mem_data.reserve(U8_SIZE /* type id */ + U32_SIZE /* msg_len */ + msg_len as usize);
+        mem_data.put_u8(MEM_TABLE_TXN_FILE_TYPE_ID);
+        mem_data.put_u32_le(msg_len);
+        txn_file_ref.write_to_vec(mem_data).unwrap();
+    }
+
+    fn get_mem_tables_group_by_type(
         &self,
-        txn_file: &TxnFile,
-        ranges: &[(Bytes, Bytes)],
-        mem_data: &mut Vec<u8>,
-    ) {
-        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = ranges
-            .iter()
-            .map(|range| {
-                (
-                    InnerKey::from_outer_key(&range.0, self.data.inner_key_off),
-                    InnerKey::from_outer_key(&range.1, self.data.inner_key_off),
-                )
-            })
-            .collect();
-        if let Some(txn_file_ref) = txn_file.to_txn_file_ref(Some(&inner_ranges)) {
-            let msg_len = txn_file_ref.compute_size();
-            mem_data.reserve(U8_SIZE /* type id */ + U32_SIZE /* msg_len */ + msg_len as usize);
-            mem_data.put_u8(MEM_TABLE_TXN_FILE_TYPE_ID);
-            mem_data.put_u32_le(msg_len);
-            txn_file_ref.write_to_vec(mem_data).unwrap();
-        } else {
-            // A placeholder to indicate switching mem table on unmarshal.
-            mem_data.reserve(U8_SIZE /* type id */ + U32_SIZE /* msg_len */);
-            mem_data.put_u8(MEM_TABLE_TXN_FILE_TYPE_ID);
-            mem_data.put_u32_le(0);
+        cf: usize,
+        ranges: &[(InnerKey<'_>, InnerKey<'_>)],
+    ) -> Vec<MemTableInnerType> {
+        let mut mem_tbls = Vec::new();
+        let mut skls = Vec::new();
+        for mem_tbl in &self.data.mem_tbls {
+            let skl_ext = mem_tbl.get_cf(cf);
+            if let Some(txn_file_ref) = skl_ext
+                .get_txn_file()
+                .and_then(|txn_file| txn_file.to_txn_file_ref(Some(ranges)))
+            {
+                if !skls.is_empty() {
+                    mem_tbls.push(MemTableInnerType::SkipLists(mem::take(&mut skls)))
+                }
+                mem_tbls.push(MemTableInnerType::TxnFileRef(txn_file_ref));
+            }
+            let skl = skl_ext.get_skl();
+            if !skl.is_empty() {
+                skls.push(skl);
+            }
         }
+        if !skls.is_empty() {
+            mem_tbls.push(MemTableInnerType::SkipLists(skls))
+        }
+        mem_tbls
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
@@ -1250,28 +1272,6 @@ impl SnapAccessCore {
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), schema, read_ts);
         Some(mvcc_reader)
     }
-
-    fn get_mem_tables_group_by_type(&self, cf: usize) -> Vec<MemTableInnerType> {
-        let mut mem_tbls = Vec::new();
-        let mut skls = Vec::new();
-        for mem_tbl in &self.data.mem_tbls {
-            let skl_ext = mem_tbl.get_cf(cf);
-            if let Some(txn_file) = skl_ext.get_txn_file() {
-                if !skls.is_empty() {
-                    mem_tbls.push(MemTableInnerType::SkipLists(mem::take(&mut skls)))
-                }
-                mem_tbls.push(MemTableInnerType::TxnFile(txn_file));
-            }
-            let skl = skl_ext.get_skl();
-            if !skl.is_empty() {
-                skls.push(skl);
-            }
-        }
-        if !skls.is_empty() {
-            mem_tbls.push(MemTableInnerType::SkipLists(skls))
-        }
-        mem_tbls
-    }
 }
 
 pub struct Iterator {
@@ -1496,7 +1496,7 @@ impl Iterator {
 
 enum MemTableInnerType {
     SkipLists(Vec<SkipList>),
-    TxnFile(TxnFile),
+    TxnFileRef(TxnFileRef),
 }
 
 const MEM_TABLE_SKIP_LIST_TYPE_ID: u8 = 0;

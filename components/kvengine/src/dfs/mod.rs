@@ -6,15 +6,13 @@ mod s3;
 
 use std::{
     fmt::Debug,
-    io,
-    io::{BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
     result,
     sync::{
-        atomic,
-        atomic::{AtomicBool, AtomicU64},
-        Arc, Mutex,
+        atomic::{self, AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc,
     },
     time::Duration,
 };
@@ -55,6 +53,7 @@ pub trait Dfs: Sync + Send {
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
 
     /// set read/write delay for test.
+    #[cfg(any(test, feature = "testexport"))]
     fn set_delay(&self, _delay: Duration) {}
 }
 
@@ -64,7 +63,8 @@ pub struct InMemFs {
     files: dashmap::DashMap<u64, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
-    delay: Arc<Mutex<Duration>>,
+    #[allow(dead_code)]
+    delay_ms: Arc<AtomicU32>,
 }
 
 impl Default for InMemFs {
@@ -83,21 +83,23 @@ impl InMemFs {
                 .enable_all()
                 .build()
                 .unwrap(),
-            delay: Arc::new(Mutex::new(Duration::default())),
+            delay_ms: Default::default(),
         }
     }
 
-    fn get_delay(&self) -> Duration {
-        let guard = self.delay.lock().unwrap();
-        *guard
+    #[cfg(any(test, feature = "testexport"))]
+    async fn do_delay(&self) {
+        let delay_ms = self.delay_ms.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
     }
 }
 
 #[async_trait]
 impl Dfs for InMemFs {
     async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
-        let delay = self.get_delay();
-        tokio::time::sleep(delay).await;
+        #[cfg(any(test, feature = "testexport"))]
+        self.do_delay().await;
+
         if let Some(file) = self.files.get(&file_id).as_deref() {
             return Ok(file.clone());
         }
@@ -105,8 +107,9 @@ impl Dfs for InMemFs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
-        let delay = self.get_delay();
-        tokio::time::sleep(delay).await;
+        #[cfg(any(test, feature = "testexport"))]
+        self.do_delay().await;
+
         self.files.insert(file_id, data);
         Ok(())
     }
@@ -136,9 +139,10 @@ impl Dfs for InMemFs {
         &self.runtime
     }
 
+    #[cfg(any(test, feature = "testexport"))]
     fn set_delay(&self, delay: Duration) {
-        let mut guard = self.delay.lock().unwrap();
-        *guard = delay;
+        self.delay_ms
+            .store(delay.as_millis() as u32, Ordering::Release);
     }
 }
 
