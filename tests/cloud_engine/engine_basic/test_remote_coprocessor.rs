@@ -2152,7 +2152,7 @@ impl<'a> DagTest<'a> {
         let mut client = cluster.new_client();
         client.split_keyspace(1);
         let master_key = cluster.get_kvengine(node_id).get_master_key();
-        let txn_chunk_manager = TxnChunkManager::new(None, cluster.get_dfs().unwrap(), None, None);
+        let txn_chunk_manager = TxnChunkManager::new(None, cluster.get_dfs().unwrap(), None, 2);
 
         Self {
             table,

@@ -62,19 +62,16 @@ const DEFAULT_TXN_CHUNK_WORKER_POOL_SIZE: usize = 4;
 struct ServerFuture {
     http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,
     _grpc_server: Option<RemoteCopServer>,
-    txn_chunk_manager: TxnChunkManager,
 }
 
 impl ServerFuture {
     pub fn new(
         http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,
         grpc_server: Option<RemoteCopServer>,
-        txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         ServerFuture {
             http_server,
             _grpc_server: grpc_server,
-            txn_chunk_manager,
         }
     }
 }
@@ -87,6 +84,14 @@ impl Future for ServerFuture {
     }
 }
 
+// `ContextHolder` is used to hold some objects (which create tokio runtime
+// inside) cannot be dropped in async context.
+#[allow(dead_code)]
+struct ContextHolder {
+    txn_chunk_manager: TxnChunkManager,
+    s3fs: Arc<S3Fs>,
+}
+
 pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -97,8 +102,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .unwrap(),
     );
 
-    let server = start_server(config, config_file_path, thread_pool.clone(), pd);
-    let _holder = server.txn_chunk_manager.clone();
+    let (server, _holder) = start_server(config, config_file_path, thread_pool.clone(), pd);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
@@ -114,7 +118,7 @@ fn start_server(
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
-) -> ServerFuture {
+) -> (ServerFuture, ContextHolder) {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
         dfs_config.prefix,
@@ -263,6 +267,7 @@ fn start_server(
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
+        let s3fs = s3fs.clone();
         std::thread::spawn(move || {
             loop {
                 register_compactor_to_all_stores(
@@ -297,7 +302,11 @@ fn start_server(
         }
     });
 
-    ServerFuture::new(server, cop_server_opt, txn_chunk_manager)
+    let ctx_holder = ContextHolder {
+        txn_chunk_manager,
+        s3fs,
+    };
+    (ServerFuture::new(server, cop_server_opt), ctx_holder)
 }
 
 pub struct CloudWorker {
@@ -308,6 +317,8 @@ pub struct CloudWorker {
 
     svc_handle: Option<JoinHandle<()>>,
     notify: Arc<tokio::sync::Notify>,
+
+    _ctx_holder: Option<ContextHolder>,
 }
 
 impl CloudWorker {
@@ -332,6 +343,7 @@ impl CloudWorker {
             pd,
             svc_handle: None,
             notify: Arc::new(tokio::sync::Notify::new()),
+            _ctx_holder: None,
         }
     }
 
@@ -340,13 +352,13 @@ impl CloudWorker {
     }
 
     pub fn start(&mut self) {
-        let server = start_server(
+        let (server, ctx_holder) = start_server(
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
             self.pd.clone(),
         );
-        let _holder = server.txn_chunk_manager.clone();
+        self._ctx_holder = Some(ctx_holder);
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
 

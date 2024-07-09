@@ -167,7 +167,7 @@ impl TxnChunkManagerCore {
             TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?
         };
         *guard = Some(txn_chunk.clone());
-        return Ok(txn_chunk);
+        Ok(txn_chunk)
     }
 
     pub fn prepare_txn_chunks(
