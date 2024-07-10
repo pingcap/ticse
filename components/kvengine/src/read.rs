@@ -889,8 +889,8 @@ impl SnapAccessCore {
         (key, cs.write_to_bytes().unwrap())
     }
 
-    pub fn build_mem_data(&self, ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
-        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = ranges
+    pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
+        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = outer_ranges
             .iter()
             .map(|range| {
                 (
@@ -912,7 +912,7 @@ impl SnapAccessCore {
                     .iter()
                     .map(|skl| Box::new(skl.new_iterator(false)) as _)
                     .collect();
-                self.build_skl_data(ranges, start_ts, skl_iters, &mut mem_data, false);
+                self.build_skl_data(outer_ranges, start_ts, skl_iters, &mut mem_data, false);
                 return mem_data;
             }
         }
@@ -926,7 +926,7 @@ impl SnapAccessCore {
                         .iter()
                         .map(|skl| Box::new(skl.new_iterator(false)) as _)
                         .collect();
-                    self.build_skl_data(ranges, start_ts, skl_iters, &mut mem_data, true);
+                    self.build_skl_data(outer_ranges, start_ts, skl_iters, &mut mem_data, true);
                 }
                 MemTableInnerType::TxnFileRef(txn_file_ref) => {
                     self.build_txn_file_data(&txn_file_ref, &mut mem_data);
@@ -1551,19 +1551,32 @@ mod tests {
         sync::Arc,
     };
 
-    use bytes::Bytes;
+    use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+    use bytes::{Buf, Bytes};
     use cloud_encryption::MasterKey;
+    use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
+    use protobuf::Message;
 
     use crate::{
         apply::create_snapshot_tables,
+        dfs,
+        dfs::{Dfs, InMemFs},
         limiter::RegionLimiter,
+        read::MEM_DATA_FORMAT_V1,
         shard::{ShardData, NEW_DATA_UPDATE_COUNTER},
         table,
-        table::{memtable::CfTable, sstable::build_test_table_with_kvs, InnerKey, OwnedInnerKey},
+        table::{
+            memtable::CfTable,
+            sstable::{build_test_table_with_kvs, InMemFile},
+            InnerKey, NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
+            TxnFileId, OP_PUT,
+        },
+        txn_chunk_manager::TxnChunkManager,
         util::test_util::KeyBuilder,
-        ChangeSet, Shard, ShardRange, UserMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
+        ChangeSet, Shard, ShardDataBuilder, ShardRange, SnapAccess, UserMeta, GLOBAL_SHARD_END_KEY,
+        WRITE_CF,
     };
 
     const KEYSPACE_ID: u32 = 42;
@@ -1674,6 +1687,114 @@ mod tests {
         assert_eq!(blocks_size, 42172);
     }
 
+    const MAX_I: usize = 100;
+
+    fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
+        prop_oneof![
+            (prop::collection::vec(0..MAX_I, 1..20usize), any::<bool>())
+                .prop_map(|(batch, switch)| MemTableOp::WriteBatch(batch, switch)),
+            prop::collection::vec(0..MAX_I, 1..20usize).prop_map(MemTableOp::WriteTxnFile),
+        ]
+    }
+
+    prop_compose! {
+        fn arb_mem_table_ops(size: usize)
+            (ops in prop::collection::vec(mem_table_op_strategy(), 1..size))
+            -> Vec<MemTableOp> {
+            ops
+        }
+    }
+
+    // [10, 20, 30, 40, 50] -> [(10, 20), (30, 40)]
+    fn query_ranges() -> impl Strategy<Value = Vec<(usize, usize)>> {
+        prop::collection::vec(0..MAX_I, 0..10usize).prop_map(|mut is| -> Vec<(usize, usize)> {
+            is.sort();
+            is.dedup();
+            let ranges = is
+                .chunks_exact(2)
+                .map(|chunk| (chunk[0], chunk[1]))
+                .collect::<Vec<_>>();
+            if ranges.is_empty() {
+                vec![(0, MAX_I)]
+            } else {
+                ranges
+            }
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn test_serde_mem_tables(ops in arb_mem_table_ops(10), ranges in query_ranges()) {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _enter = runtime.enter();
+
+            let engine_id = 1;
+            let shard_id = 1;
+            let shard_ver = 10;
+
+            let kb = KeyBuilder::new(KEYSPACE_ID, true, "t_");
+            let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
+            let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), None, 2);
+
+            let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(_)));
+            let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone());
+            println!("ref_store: {:?}", ref_store);
+            verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
+
+            let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+            let range = ShardRange::new(&outer_start, &outer_end, KEYSPACE_PREFIX_LEN);
+            let opt = Arc::new(crate::options::Options::default());
+            let master_key = MasterKey::new(&[1u8; 32]);
+
+            let inner_ranges = ranges.iter().map(|&(start, end)| {
+                (kb.i_to_inner_key(start), kb.i_to_inner_key(end))
+            }).collect::<Vec<_>>();
+            let outer_ranges = ranges.into_iter().map(|(start, end)| {
+                (Bytes::from(kb.i_to_outer_key(start)), Bytes::from(kb.i_to_outer_key(end)))
+            }).collect::<Vec<_>>();
+
+            let mem_bin = {
+                let props = kvenginepb::Properties {
+                    shard_id,
+                    ..Default::default()
+                };
+                let shard = Shard::new(
+                    engine_id,
+                    &props,
+                    shard_ver,
+                    range,
+                    opt,
+                    &master_key,
+                );
+                let data = ShardDataBuilder::new(shard.range.clone()).mem_tbls(mem_tbls).build();
+                shard.set_data(data);
+                let snap_access = shard.new_snap_access();
+
+                snap_access.build_mem_data(&outer_ranges, u64::MAX)
+            };
+            if !has_txn_file {
+                let format_ver = mem_bin.as_slice().get_u32_le();
+                prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V1);
+            }
+
+            // println!("mem_bin: {:?}", log_wrappers::hex_encode_upper(&mem_bin));
+
+            let mut snap_pb = kvenginepb::Snapshot::default();
+            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+            let mut cs = kvenginepb::ChangeSet::default();
+            cs.set_shard_id(shard_id);
+            cs.set_shard_ver(shard_ver);
+            cs.set_snapshot(snap_pb);
+            let snap_bin = cs.write_to_bytes().unwrap();
+            let remote_snap = block_on(SnapAccess::construct_snapshot(dfs, &mem_bin, &snap_bin, &master_key, None, txn_chunk_manager)).unwrap();
+
+            let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
+            let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
+            println!("ref_store_in_ranges: {:?}", ref_store_in_ranges);
+            verify_mem_tables(remote_snap.data.mem_tbls.as_slice(), &ref_store_in_ranges, &inner_ranges)?;
+        }
+    }
+
     #[derive(Debug, Clone)]
     enum MemTableOp {
         WriteBatch(Vec<usize>, bool /* switch */),
@@ -1701,43 +1822,29 @@ mod tests {
         fn get_value(&self, key: InnerKey<'_>) -> Option<&String> {
             self.inner.get(key.deref())
         }
-    }
 
-    fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
-        prop_oneof![
-            (
-                prop::collection::vec(0..100usize, 1..20usize),
-                any::<bool>()
-            )
-                .prop_map(|(batch, switch)| MemTableOp::WriteBatch(batch, switch)),
-            prop::collection::vec(0..100usize, 1..10usize).prop_map(MemTableOp::WriteTxnFile),
-        ]
-    }
-
-    prop_compose! {
-        fn arb_mem_table_ops(size: usize)
-            (ops in prop::collection::vec(mem_table_op_strategy(), 1..size))
-            -> Vec<MemTableOp> {
-            ops
+        fn new_in_ranges(&self, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) -> Self {
+            let mut new_store = RefStore::default();
+            for &(start, end) in ranges {
+                let start = Bytes::copy_from_slice(start.deref());
+                let end = Bytes::copy_from_slice(end.deref());
+                for (k, v) in self.inner.range::<Bytes, _>(&start..&end) {
+                    new_store.inner.insert(k.clone(), v.clone());
+                }
+            }
+            new_store
         }
     }
 
-    proptest! {
-        #[test]
-        fn test_serde_mem_tables(ops in arb_mem_table_ops(10)) {
-            let (mem_tbls, ref_store) = make_mem_tables(ops);
-            println!("ref_store: {:?}", ref_store);
-
-            verify_mem_tables(&mem_tbls, &ref_store);
-
-        }
-    }
-
-    fn make_mem_tables(ops: Vec<MemTableOp>) -> (Vec<CfTable>, RefStore) {
-        let kb = KeyBuilder::new(KEYSPACE_ID, true, "t_");
+    fn make_mem_tables(
+        ops: Vec<MemTableOp>,
+        kb: &KeyBuilder,
+        dfs: Arc<dyn Dfs>,
+    ) -> (Vec<CfTable>, RefStore) {
         let mut mem_tbls = vec![CfTable::new()];
         let mut ref_store = RefStore::default();
         let mut wb = crate::table::memtable::WriteBatch::new();
+        let mut txn_chunk_id = 1000;
 
         let switch_mem_table = |mem_tbls: &mut Vec<CfTable>| {
             let mut new_mem_tbls = Vec::with_capacity(mem_tbls.len() + 1);
@@ -1747,9 +1854,12 @@ mod tests {
         };
 
         for (idx, op) in ops.into_iter().enumerate() {
+            let start_ts = idx as u64 * 100;
+            let commit_ts = (idx as u64 + 1) * 100;
+            let user_meta = UserMeta::new(start_ts, commit_ts);
+
             match op {
                 MemTableOp::WriteBatch(is, switch) => {
-                    let user_meta = UserMeta::new(idx as u64 * 100, (idx as u64 + 1) * 100);
                     for i in is {
                         let key = kb.i_to_inner_key(i);
                         let val = kb.i_to_val(i);
@@ -1764,29 +1874,75 @@ mod tests {
                         switch_mem_table(&mut mem_tbls);
                     }
                 }
-                MemTableOp::WriteTxnFile(tbl_ids) => {}
+                MemTableOp::WriteTxnFile(mut is) => {
+                    is.sort();
+                    is.dedup();
+                    let mut txn_chunks = vec![];
+                    for chunk in is.chunks(3) {
+                        txn_chunk_id += 1;
+                        let mut builder =
+                            TxnChunkBuilder::new(txn_chunk_id, 10, None, KEYSPACE_ID, true);
+                        for &i in chunk {
+                            let key = kb.i_to_inner_key(i);
+                            let val = kb.i_to_val(i);
+                            builder.add_entry(NoPrefixKey(&kb.i_to_key(i)), OP_PUT, val.as_bytes());
+                            ref_store.put(key, val);
+                        }
+                        let mut chunk_data = vec![];
+                        builder.finish(&mut chunk_data);
+
+                        let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
+                        block_on(dfs.create(txn_chunk_id, chunk_data.clone().into(), opts))
+                            .unwrap();
+
+                        let chunk_file = Arc::new(InMemFile::new(txn_chunk_id, chunk_data.into()));
+                        let txn_chunk = TxnChunk::new(chunk_file, None, None).unwrap();
+                        txn_chunks.push(txn_chunk);
+                    }
+
+                    let id = TxnFileId::new(1, 1, start_ts);
+                    let lower_bound = InnerKey::from_inner_buf(b"");
+                    let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+                    let txn_ctx = TxnCtx::new(
+                        user_meta.to_array().to_vec().into(),
+                        Default::default(),
+                        start_ts,
+                        lower_bound,
+                        upper_bound,
+                    );
+                    let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
+                    mem_tbls[0] = mem_tbls[0].add_write_cf_txn_files(txn_file);
+                    switch_mem_table(&mut mem_tbls);
+                }
             }
         }
         (mem_tbls, ref_store)
     }
 
-    fn verify_mem_tables(mem_tbls: &[CfTable], ref_store: &RefStore) {
+    fn verify_mem_tables(
+        mem_tbls: &[CfTable],
+        ref_store: &RefStore,
+        ranges: &[(InnerKey<'_>, InnerKey<'_>)],
+    ) -> std::result::Result<(), TestCaseError> {
         let mem_iters = mem_tbls
             .iter()
             .map(|m| m.get_cf(WRITE_CF).new_iterator(false))
             .collect();
         let mut iter = table::new_merge_iterator(mem_iters, false);
         let mut count = 0;
-        iter.rewind();
-        while iter.valid() {
-            count += 1;
-            let expect = ref_store.get_value(iter.key());
-            assert!(expect.is_some());
-            let val = iter.value();
-            assert_eq!(val.get_value(), expect.unwrap().as_bytes());
+        for &(start, end) in ranges {
+            iter.seek(start);
+            while iter.valid() && iter.key() < end {
+                count += 1;
+                let expect = ref_store.get_value(iter.key());
+                prop_assert!(expect.is_some(), "key: {:?}", iter.key());
+                let val = iter.value();
+                prop_assert_eq!(val.get_value(), expect.unwrap().as_bytes());
 
-            iter.next();
+                iter.next();
+            }
         }
-        assert_eq!(count, ref_store.len());
+        prop_assert_eq!(count, ref_store.len());
+        Ok(())
     }
 }

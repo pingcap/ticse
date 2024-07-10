@@ -1348,6 +1348,54 @@ impl ShardDataCore {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ShardDataBuilder {
+    range: ShardRange,
+    mem_tbls: Vec<memtable::CfTable>,
+    l0_tbls: Vec<L0Table>,
+    blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
+    cfs: Option<[ShardCf; 3]>,
+    unloaded_tbls: HashMap<u64, FileMeta>,
+    lock_txn_files: Vec<TxnFile>,
+    limiter: Option<RegionLimiter>,
+    update_counter: Option<u64>,
+    schema_file: Option<SchemaFile>,
+    col_levels: Option<ColumnarLevels>,
+}
+
+#[cfg(test)]
+impl ShardDataBuilder {
+    pub fn new(range: ShardRange) -> Self {
+        Self {
+            range,
+            ..Default::default()
+        }
+    }
+
+    pub fn build(self) -> ShardData {
+        ShardData::new(
+            self.range,
+            self.mem_tbls,
+            self.l0_tbls,
+            self.blob_tbl_map,
+            self.cfs
+                .unwrap_or_else(|| [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]),
+            self.unloaded_tbls,
+            self.lock_txn_files,
+            self.limiter.unwrap_or_else(|| RegionLimiter::dummy()),
+            self.update_counter.unwrap_or(1),
+            self.schema_file,
+            self.col_levels.unwrap_or_else(|| ColumnarLevels::new()),
+        )
+    }
+
+    pub fn mem_tbls(mut self, mem_tbls: Vec<CfTable>) -> Self {
+        self.mem_tbls = mem_tbls;
+        self
+    }
+}
+
 pub fn store_u64(ptr: &AtomicU64, val: u64) {
     ptr.store(val, Release);
 }
