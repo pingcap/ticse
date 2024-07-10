@@ -147,6 +147,10 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         self.reader.seek_write(key, ts)
     }
 
+    pub fn print_lock_cf(&self) {
+        self.cloud_reader.as_ref().unwrap().print_lock_cf();
+    }
+
     #[inline(always)]
     pub fn load_data(&mut self, key: &Key, write: Write) -> Result<Value> {
         if self.cloud_reader.is_some() {

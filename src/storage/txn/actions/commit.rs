@@ -75,6 +75,10 @@ pub fn commit<S: Snapshot>(
                         "start_ts" => reader.start_ts,
                         "commit_ts" => commit_ts,
                     );
+
+                    // Debug:
+                    reader.print_lock_cf();
+
                     Err(ErrorInner::TxnLockNotFound {
                         start_ts: reader.start_ts,
                         commit_ts,

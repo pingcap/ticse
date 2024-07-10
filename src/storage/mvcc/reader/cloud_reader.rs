@@ -247,6 +247,10 @@ impl CloudReader {
         Ok((locks, false))
     }
 
+    pub fn print_lock_cf(&self) {
+        self.snapshot.print_lock_cf();
+    }
+
     pub fn get_newer(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
         let item = self.snapshot.get_newer(WRITE_CF, &raw_key, ts.into_inner());

@@ -108,6 +108,9 @@ pub fn check_txn_status_missing_lock(
         TxnCommitRecord::OverlappedRollback { .. } => Ok(TxnStatus::RolledBack),
         TxnCommitRecord::None { overlapped_write } => {
             if MissingLockAction::ReturnError == action {
+                // Debug:
+                reader.print_lock_cf();
+
                 return Err(ErrorInner::TxnNotFound {
                     start_ts: reader.start_ts,
                     key: primary_key.into_raw()?,
