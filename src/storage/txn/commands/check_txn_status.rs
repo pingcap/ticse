@@ -100,9 +100,6 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for CheckTxnStatus {
             .into()
         ));
 
-        // TODO: remove
-        reader.print_lock_cf();
-
         let (txn_status, released) = match reader.load_lock(&self.primary_key)? {
             Some(lock) if lock.ts == self.lock_ts => check_txn_status_lock_exists(
                 &mut txn,

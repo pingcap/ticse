@@ -1350,12 +1350,13 @@ impl ShardDataCore {
 
     pub fn print_lock_cf(&self, shard_tag: &ShardTag) {
         let mut locks: Vec<(String, Bytes, Option<txn_types::Lock>)> = vec![];
+
         for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
             let tag = format!("tf{}", idx);
             let mut lock = match txn_types::Lock::parse(txn_file.get_lock_val_prefix()) {
                 Ok(l) => Some(l),
                 Err(e) => {
-                    error!("{} parse lock error: {:?}", tag, e);
+                    error!("{} print_lock_cf: parse lock error: {:?}", tag, e);
                     continue;
                 }
             };
@@ -1368,6 +1369,7 @@ impl ShardDataCore {
                     Bytes::copy_from_slice(iter.key().deref()),
                     lock.take(),
                 ));
+                iter.next();
             }
         }
 
@@ -1382,7 +1384,7 @@ impl ShardDataCore {
                     let lock = match Lock::parse(val.get_value()) {
                         Ok(l) => Some(l),
                         Err(e) => {
-                            error!("{} parse lock error: {:?}", tag, e);
+                            error!("{} print_lock_cf: parse lock error: {:?}", tag, e);
                             None
                         }
                     };
@@ -1414,7 +1416,7 @@ impl ShardDataCore {
             }
         }
 
-        info!("{} locks: {:?}", shard_tag, locks);
+        info!("{} print_lock_cf: {:?}", shard_tag, locks; "range" => ?self.range);
     }
 }
 
