@@ -819,6 +819,10 @@ fn amend_pessimistic_lock<S: Snapshot>(
                 "commit_ts" => *commit_ts,
                 "key" => %mutation.key
             );
+
+            // Debug:
+            reader.print_lock_cf();
+
             MVCC_CONFLICT_COUNTER
                 .pipelined_acquire_pessimistic_lock_amend_fail
                 .inc();

@@ -443,6 +443,10 @@ impl SnapAccessCore {
         items
     }
 
+    pub fn print_lock_cf(&self) {
+        self.data.print_lock_cf(&self.tag);
+    }
+
     pub fn set_managed_ts(&mut self, managed_ts: u64) {
         self.managed_ts = managed_ts;
     }
