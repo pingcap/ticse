@@ -156,6 +156,10 @@ impl Engine {
             props,
         );
         mem_table.set_properties(props);
+
+        if shard.is_active() {
+            data.print_lock_cf(&shard.tag());
+        }
     }
 
     pub fn write(&self, wb: &mut WriteBatch) -> u64 {

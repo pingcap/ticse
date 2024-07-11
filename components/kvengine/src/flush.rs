@@ -12,6 +12,7 @@ use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::{L0Create, SchemaMeta};
+use table::sstable::{InMemFile, L0Table};
 use tikv_util::{
     info, mpsc,
     time::{monotonic_raw_now, timespec_to_ns},
@@ -282,13 +283,42 @@ impl Engine {
         }
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;
-        for m in &flush.mem_tbls {
+        let mut locks = vec![];
+        for (idx, m) in flush.mem_tbls.iter().enumerate() {
+            {
+                let mut iter = m.get_cf(LOCK_CF).new_iterator(false);
+                let mut m_locks = Self::get_locks(format!("m{idx}"), iter.as_mut());
+                locks.append(&mut m_locks);
+            }
+
             let results = self.build_l0_tables(m, &task);
             for (l0_create, data) in results {
-                self.persist_table(l0_create, data, tx.clone(), task.id_ver);
+                let fid = l0_create.get_id();
+                self.persist_table(l0_create, data.clone(), tx.clone(), task.id_ver);
                 send_cnt += 1;
+
+                {
+                    let file = InMemFile::new(fid, data);
+                    let l0 = L0Table::new(
+                        std::sync::Arc::new(file),
+                        None,
+                        false,
+                        task.encryption_key.clone(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    if let Some(tbl) = &l0.get_cf(LOCK_CF) {
+                        let mut iter = tbl.new_iterator(false, false);
+                        let mut l0_locks =
+                            Self::get_locks(format!("l0.{}.{}", idx, fid), iter.as_mut());
+                        locks.append(&mut l0_locks);
+                    }
+                }
             }
         }
+
+        info!("{} flush_initial:print_lock_cf: {:?}", tag, locks);
+
         let mut errs = vec![];
         for _ in 0..send_cnt {
             match rx.recv().unwrap() {
@@ -307,6 +337,32 @@ impl Engine {
             return Ok(cs);
         }
         Err(errs.pop().unwrap())
+    }
+
+    fn get_locks(
+        tag: String,
+        iter: &mut dyn table::Iterator,
+    ) -> Vec<(String, Bytes, Option<txn_types::Lock>)> {
+        let mut locks = vec![];
+        iter.rewind();
+        while iter.valid() {
+            let key = Bytes::copy_from_slice(iter.key().deref());
+            let val = iter.value();
+            if val.is_deleted() {
+                locks.push((tag.clone(), key, None));
+            } else {
+                let lock = match txn_types::Lock::parse(val.get_value()) {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        error!("{} print_lock_cf: parse lock error: {:?}", tag, e);
+                        None
+                    }
+                };
+                locks.push((tag.clone(), key, lock));
+            }
+            iter.next_all_version();
+        }
+        locks
     }
 
     pub(crate) fn build_l0_tables(&self, m: &CfTable, task: &FlushTask) -> Vec<(L0Create, Bytes)> {
