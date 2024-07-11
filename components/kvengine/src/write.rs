@@ -158,7 +158,9 @@ impl Engine {
         mem_table.set_properties(props);
 
         if shard.is_active() {
-            data.print_lock_cf(&shard.tag());
+            let mut iter = mem_table.get_cf(LOCK_CF).new_iterator(false);
+            let locks = Self::get_locks("m".to_string(), iter.as_mut());
+            info!("{} switch:print_lock_cf: {:?}", shard.tag(), locks);
         }
     }
 
