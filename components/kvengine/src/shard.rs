@@ -4,7 +4,7 @@ use std::{
     cmp,
     collections::HashMap,
     fmt,
-    iter::Iterator as StdIterator,
+    iter::Iterator,
     ops::Deref,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
@@ -17,12 +17,10 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
-use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
-use txn_types::Lock;
 
 use crate::{
     limiter::RegionLimiter,
@@ -34,7 +32,7 @@ use crate::{
         memtable::{self, CfTable, WriteBatch},
         search,
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
-        InnerKey, Iterator, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
+        InnerKey, TableExt, TxnFile,
     },
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
@@ -457,11 +455,7 @@ impl Shard {
     }
 
     pub(crate) fn merge_del_prefix(&self, val: &[u8]) {
-        info!(
-            "{} Shard::merge_del_prefix: {}",
-            self.tag(),
-            LogValue::value(val)
-        );
+        info!("{} Shard::merge_del_prefix: {:?}", self.tag(), val);
         let mut pending_ops = self.pending_ops.write().unwrap();
         let mut del_prefixes = (*pending_ops.del_prefixes).merge_prefix(val);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
@@ -469,11 +463,7 @@ impl Shard {
     }
 
     pub(crate) fn set_del_prefixes(&self, val: &[u8]) {
-        info!(
-            "{} Shard::set_del_prefixes: {}",
-            self.tag(),
-            LogValue::value(val)
-        );
+        info!("{} Shard::set_del_prefixes: {:?}", self.tag(), val);
         let mut pending_ops = self.pending_ops.write().unwrap();
         if val.is_empty() {
             pending_ops.del_prefixes =
@@ -1356,77 +1346,6 @@ impl ShardDataCore {
         let mem_table_size = self.get_mem_table_size();
         self.limiter.update_usage(tag, mem_table_size);
     }
-
-    pub fn print_lock_cf(&self, shard_tag: &ShardTag) {
-        let mut locks: Vec<(String, Bytes, Option<txn_types::Lock>)> = vec![];
-
-        for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
-            let tag = format!("tf{}", idx);
-            let mut lock = match txn_types::Lock::parse(txn_file.get_lock_val_prefix()) {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    error!("{} print_lock_cf: parse lock error: {:?}", tag, e);
-                    continue;
-                }
-            };
-            let iter = TxnFileIterator::new(txn_file.clone(), false);
-            let mut iter = SkipOpTxnFileIterator::new(iter, false, true);
-            iter.rewind();
-            while iter.valid() {
-                locks.push((
-                    tag.clone(),
-                    Bytes::copy_from_slice(iter.key().deref()),
-                    lock.take(),
-                ));
-                iter.next();
-            }
-        }
-
-        let mut get_locks = |tag: String, iter: &mut dyn table::Iterator| {
-            iter.rewind();
-            while iter.valid() {
-                let key = Bytes::copy_from_slice(iter.key().deref());
-                let val = iter.value();
-                if val.is_deleted() {
-                    locks.push((tag.clone(), key, None));
-                } else {
-                    let lock = match Lock::parse(val.get_value()) {
-                        Ok(l) => Some(l),
-                        Err(e) => {
-                            error!("{} print_lock_cf: parse lock error: {:?}", tag, e);
-                            None
-                        }
-                    };
-                    locks.push((tag.clone(), key, lock));
-                }
-                iter.next_all_version();
-            }
-        };
-
-        for (idx, mem_tbl) in self.mem_tbls.iter().enumerate() {
-            let tag = format!("m{idx}");
-            let mut iter = mem_tbl.get_cf(LOCK_CF).new_iterator(false);
-            get_locks(tag, iter.as_mut());
-        }
-
-        for (idx, l0) in self.l0_tbls.iter().enumerate() {
-            if let Some(tbl) = &l0.get_cf(LOCK_CF) {
-                let tag = format!("l0.{idx}");
-                let mut iter = tbl.new_iterator(false, false);
-                get_locks(tag, iter.as_mut());
-            }
-        }
-
-        for lh in self.get_cf(LOCK_CF).levels.as_slice() {
-            for (idx, tbl) in lh.tables.iter().enumerate() {
-                let tag = format!("l{}.{}", lh.level, idx);
-                let mut iter = tbl.new_iterator(false, false);
-                get_locks(tag, iter.as_mut());
-            }
-        }
-
-        info!("{} print_lock_cf: {:?}", shard_tag, locks; "range" => ?self.range);
-    }
 }
 
 pub fn store_u64(ptr: &AtomicU64, val: u64) {
@@ -1916,7 +1835,7 @@ impl DeletePrefixes {
     #[must_use]
     fn merge_prefixes<'a, S: AsRef<[u8]> + 'a>(
         &self,
-        sorted_prefixes: impl StdIterator<Item = S>,
+        sorted_prefixes: impl Iterator<Item = S>,
     ) -> Self {
         let mut new_prefixes = Vec::with_capacity(self.prefixes.len());
 
@@ -2055,9 +1974,7 @@ impl DeletePrefixes {
         })
     }
 
-    pub(crate) fn inner_delete_ranges(
-        &self,
-    ) -> impl StdIterator<Item = (InnerKey<'_>, InnerKey<'_>)> {
+    pub(crate) fn inner_delete_ranges(&self) -> impl Iterator<Item = (InnerKey<'_>, InnerKey<'_>)> {
         let inner_key_off = self.inner_key_off;
         self.prefixes
             .iter()

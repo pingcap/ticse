@@ -156,12 +156,6 @@ impl Engine {
             props,
         );
         mem_table.set_properties(props);
-
-        if shard.is_active() {
-            let mut iter = mem_table.get_cf(LOCK_CF).new_iterator(false);
-            let locks = Self::get_locks("m".to_string(), iter.as_mut());
-            info!("{} switch:print_lock_cf: {:?}", shard.tag(), locks);
-        }
     }
 
     pub fn write(&self, wb: &mut WriteBatch) -> u64 {

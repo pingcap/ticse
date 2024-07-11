@@ -488,10 +488,6 @@ impl TxnFileCommand {
                 });
             }
         }
-
-        // Debug:
-        snap_access.print_lock_cf();
-
         Err(ErrorInner::TxnLockNotFound {
             start_ts: self.ts(),
             commit_ts,

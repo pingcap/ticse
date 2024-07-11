@@ -641,7 +641,6 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
-        let tag = self.tag();
         if self.inner_key_offset.is_none() {
             self.inner_key_offset = Some(
                 ctx.engine
@@ -664,17 +663,14 @@ impl Applier {
         match cl.get_type() {
             TYPE_PREWRITE => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
-                self.trace_lock(&tag, "prewrite", k);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
             }),
             TYPE_PESSIMISTIC_LOCK => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
-                self.trace_lock(&tag, "pess_lock", k);
             }),
             TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
-                self.trace_lock(&tag, "commit", k);
             }),
             TYPE_ONE_PC => cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
                 self.record_write_stat(k, v);
@@ -687,19 +683,14 @@ impl Applier {
                 }
                 if del_lock {
                     wb.delete(mvcc::LOCK_CF, k, 0);
-                    self.trace_lock(&tag, "1pc", k);
                 }
             }),
             TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
                 self.rollback(wb, k, start_ts, del_lock);
-                if del_lock {
-                    self.trace_lock(&tag, "rollback", k);
-                }
             }),
             TYPE_PESSIMISTIC_ROLLBACK => {
                 cl.iterate_del_lock(|k| {
                     wb.delete(mvcc::LOCK_CF, k, 0);
-                    self.trace_lock(&tag, "pess_rollback", k);
                 });
             }
             TYPE_ENGINE_META => {
@@ -709,16 +700,8 @@ impl Applier {
                 }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                TYPE_COMMIT => {
-                    self.commit_lock(engine, wb, k, ts, log_index);
-                    self.trace_lock(&tag, "resolve_commit", k);
-                }
-                TYPE_ROLLBACK => {
-                    self.rollback(wb, k, ts, del_lock);
-                    if del_lock {
-                        self.trace_lock(&tag, "resolve_rollback", k);
-                    }
-                }
+                TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
+                TYPE_ROLLBACK => self.rollback(wb, k, ts, del_lock),
                 _ => unreachable!("unexpected custom log type: {:?}", tp),
             }),
             TYPE_SWITCH_MEM_TABLE => {
@@ -1861,18 +1844,6 @@ impl Applier {
         // Will resume after `apply_restore_shard`. See `apply_prepared_change_set`.
         self.paused_apply_queue
             .pause(cs.sequence, &format!("{} restore_shard", self.tag()));
-    }
-
-    #[inline(always)]
-    fn trace_lock(&self, tag: &PeerTag, label: &str, key: &[u8]) {
-        if self.is_leader() {
-            info!(
-                "{} trace::{} {:?}",
-                tag,
-                label,
-                log_wrappers::hex_encode_upper(key)
-            );
-        }
     }
 }
 
