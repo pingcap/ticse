@@ -695,7 +695,14 @@ impl SkipListCore {
                 }
             }
         } else {
-            node_addr = h.next[0];
+            // Even the recomputeHeight is 0, we still need to check match or we would
+            // delete a different key.
+            if !h.next[0].is_null() {
+                let node = deref(self.arena.get_node(h.next[0]));
+                if self.arena.get_key(node).eq(key) {
+                    node_addr = h.next[0];
+                }
+            }
         }
         if node_addr.is_null() {
             return false;
