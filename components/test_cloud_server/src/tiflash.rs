@@ -31,6 +31,12 @@ pub struct TiFlashServers {
     servers: DashMap<u16 /* idx */, process::Child>,
 }
 
+impl Drop for TiFlashServers {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 impl TiFlashServers {
     pub fn new(bin_path: PathBuf, data_path: PathBuf, security_mgr: Arc<SecurityManager>) -> Self {
         Self {
