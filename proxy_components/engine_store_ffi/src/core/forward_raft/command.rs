@@ -5,7 +5,7 @@ use api_version::{ApiV2, KeyMode, KvFormat};
 use cloud_encryption::EncryptionKey;
 use engine_traits::Peekable;
 use kvengine::{
-    table::{InnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator},
+    table::{InnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_LOCK},
     Iterator, UserMeta,
 };
 use kvenginepb::TxnFileRef;
@@ -333,10 +333,10 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         k: &[u8],
         commit_ts: u64,
     ) {
-        let lock_key = Key::from_raw(k).into_encoded();
+        let encoded_lock_key = Key::from_raw(k).into_encoded();
         let lock_bin = self
             .engine_store_server_helper
-            .get_lock_by_key(region_id, &lock_key);
+            .get_lock_by_key(region_id, &encoded_lock_key);
         if lock_bin.is_empty() {
             warn!(
                 "get empty lock, region id {} key {:?}, commit ts {}, log index {}",
@@ -345,6 +345,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             return;
         }
         let mut lock = txn_types::Lock::parse(&lock_bin).unwrap();
+        let lock_key = Key::from_raw(k);
         if lock.lock_type == LockType::Lock || lock.lock_type == LockType::Pessimistic {
             Self::del_lock(write_cmds, lock_key);
             return;
@@ -376,9 +377,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         ));
     }
 
-    fn del_lock(write_cmds: &mut Vec<WriteCmd>, encoded_lock_key: Vec<u8>) {
+    fn del_lock(write_cmds: &mut Vec<WriteCmd>, lock_key: Key) {
         write_cmds.push(WriteCmd::new(
-            encoded_lock_key,
+            lock_key.into_encoded(),
             vec![],
             WriteCmdType::Del,
             ColumnFamilyType::Lock,
@@ -440,18 +441,18 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                         ColumnFamilyType::Write,
                     ));
                     if del_lock {
-                        Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                        Self::del_lock(&mut write_cmds, Key::from_raw(k));
                     }
                 })
             }
             rlog::TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
                 if del_lock {
-                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                    Self::del_lock(&mut write_cmds, Key::from_raw(k));
                 }
             }),
             rlog::TYPE_PESSIMISTIC_ROLLBACK => {
                 cl.iterate_del_lock(|k| {
-                    Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                    Self::del_lock(&mut write_cmds, Key::from_raw(k));
                 });
             }
             rlog::TYPE_ENGINE_META => {
@@ -472,7 +473,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 rlog::TYPE_COMMIT => self.commit_lock(region_id, &mut write_cmds, index, k, ts),
                 rlog::TYPE_ROLLBACK => {
                     if del_lock {
-                        Self::del_lock(&mut write_cmds, Key::from_raw(k).into_encoded());
+                        Self::del_lock(&mut write_cmds, Key::from_raw(k));
                     }
                 }
                 _ => unreachable!("unexpected custom log type: {:?}", tp),
@@ -686,7 +687,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            Self::del_lock(write_cmds, get_outer_key(key_prefix, &key));
+            Self::del_lock(write_cmds, Key::from_raw(&get_outer_key(key_prefix, &key)));
             iter.next();
         }
         let chunk_ids = txn_file.chunk_ids();
@@ -709,8 +710,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             region_id, start_ts
         );
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
-        let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, true, true);
+        let mut iter = TxnFileIterator::new(txn_file.clone(), false);
         let inner_key_off = self.get_region_inner_key_off(region_id);
         let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = self.get_region_range(region_id);
@@ -729,14 +729,20 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            let encoded_lock_key = Key::from_raw(&get_outer_key(key_prefix, &key)).into_encoded();
+            let outer_key = get_outer_key(key_prefix, &key);
+            let lock_key = Key::from_raw(&outer_key);
+            if iter.get_op() == OP_LOCK {
+                Self::del_lock(write_cmds, lock_key);
+                iter.next();
+                continue;
+            }
             let value = val.get_value();
             let write_type = if value.is_empty() {
                 txn_types::WriteType::Delete
             } else {
                 txn_types::WriteType::Put
             };
-            let write_key = Key::from_raw(&get_outer_key(key_prefix, &key))
+            let write_key = Key::from_raw(&outer_key)
                 .append_ts(user_meta.commit_ts.into())
                 .into_encoded();
             let write =
@@ -748,7 +754,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 WriteCmdType::Put,
                 ColumnFamilyType::Write,
             ));
-            Self::del_lock(write_cmds, encoded_lock_key);
+            Self::del_lock(write_cmds, lock_key);
             iter.next();
         }
         let chunk_ids = txn_file.chunk_ids();

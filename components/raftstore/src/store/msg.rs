@@ -382,8 +382,8 @@ where
 
     fn invoke_with_response_ext(
         self,
-        resp: RaftCmdResponse,
-        key_errs: Option<Vec<kvproto::kvrpcpb::KeyError>>,
+        _resp: RaftCmdResponse,
+        _key_errs: Option<Vec<kvproto::kvrpcpb::KeyError>>,
     ) {
         unimplemented!("not supported for Vec<C>");
     }

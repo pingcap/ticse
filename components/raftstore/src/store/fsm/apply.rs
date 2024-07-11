@@ -1052,7 +1052,7 @@ where
 
     denied_apply_entries: Option<Arc<std::collections::HashSet<(u64, u64)>>>,
     #[derivative(Debug = "ignore")]
-    txn_file_locks_wb: Option<EK::WriteBatch>,
+    preprocess_wb: Option<EK::WriteBatch>,
 }
 
 impl<EK> ApplyDelegate<EK>
@@ -1090,7 +1090,7 @@ where
             encryption_key: None,
             decryption_buf: vec![],
             denied_apply_entries: None,
-            txn_file_locks_wb: None,
+            preprocess_wb: None,
         }
     }
 
@@ -1449,9 +1449,9 @@ where
             // An observer shall prevent a write_apply_state here by not return true
             // when `post_exec`.
             let wb = apply_ctx.kv_wb_mut();
-            if self.txn_file_locks_wb.is_some() {
-                let txn_file_locks_wb = self.txn_file_locks_wb.take().unwrap();
-                wb.merge(txn_file_locks_wb).unwrap();
+            if self.preprocess_wb.is_some() {
+                let preprocess_wb = self.preprocess_wb.take().unwrap();
+                wb.merge(preprocess_wb).unwrap();
             }
             self.write_apply_state(wb);
             apply_ctx.commit(self);
@@ -1840,6 +1840,9 @@ where
                 self.metrics.written_keys += 1;
                 self.metrics.written_bytes += (k.len() + v.len()) as u64;
             }),
+            rlog::TYPE_TXN_FILE_REF => {
+                self.validate_denied_apply(ctx, "txn_file_ref shard_ver not match")?;
+            }
             _ => {}
         }
 
@@ -2569,15 +2572,16 @@ where
         self.exec_batch_split(ctx, &admin_req)
     }
 
-    fn validate_denied_apply(&mut self, ctx: &ApplyContext<EK>) -> Result<()> {
+    fn validate_denied_apply(&mut self, ctx: &ApplyContext<EK>, reason: &str) -> Result<()> {
         if let Some(denied) = self.denied_apply_entries.as_ref() {
             if denied.contains(&(ctx.exec_log_term, ctx.exec_log_index)) {
                 return Err(box_err!(
-                    "region_id: {} peer_id: {} term: {} index:{} txn file locks exists, batch_split or prepare_merge denied",
+                    "region_id: {} peer_id: {} term: {} index:{} {}, apply denied",
                     self.region_id(),
                     self.id(),
                     ctx.exec_log_term,
-                    ctx.exec_log_index
+                    ctx.exec_log_index,
+                    reason
                 ));
             }
         }
@@ -2601,7 +2605,7 @@ where
         let mut derived = self.region.clone();
         validate_batch_split(req, &derived)?;
 
-        self.validate_denied_apply(ctx)?;
+        self.validate_denied_apply(ctx, "txn_file_locks not empty")?;
 
         let split_reqs = req.get_splits();
         let mut keys: VecDeque<_> = split_reqs
@@ -2803,7 +2807,7 @@ where
             |_| { unreachable!() }
         );
 
-        self.validate_denied_apply(ctx)?;
+        self.validate_denied_apply(ctx, "txn_file_locks not empty")?;
 
         PEER_ADMIN_CMD_COUNTER.prepare_merge.all.inc();
 
@@ -3508,7 +3512,7 @@ pub struct Apply<C, EK: KvEngine> {
     pub cbs: Vec<Proposal<C>>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
     pub denied_apply_entries: Option<Arc<std::collections::HashSet<(u64, u64)>>>,
-    pub txn_file_locks_wb: Option<EK::WriteBatch>,
+    pub preprocess_wb: Option<EK::WriteBatch>,
 }
 
 impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
@@ -3538,7 +3542,7 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
             cbs,
             bucket_meta: buckets,
             denied_apply_entries: None,
-            txn_file_locks_wb: None,
+            preprocess_wb: None,
         }
     }
 
@@ -3552,7 +3556,7 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
         cbs: Vec<Proposal<C>>,
         buckets: Option<Arc<BucketMeta>>,
         denied_apply_entries: Option<Arc<std::collections::HashSet<(u64, u64)>>>,
-        txn_file_locks_wb: Option<EK::WriteBatch>,
+        preprocess_wb: Option<EK::WriteBatch>,
     ) -> Apply<C, EK> {
         let mut entries_size = 0;
         for e in &entries {
@@ -3570,7 +3574,7 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
             cbs,
             bucket_meta: buckets,
             denied_apply_entries,
-            txn_file_locks_wb,
+            preprocess_wb,
         }
     }
 
@@ -3590,8 +3594,7 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
     fn try_batch(&mut self, other: &mut Apply<C, EK>) -> bool {
         assert_eq!(self.region_id, other.region_id);
         assert_eq!(self.peer_id, other.peer_id);
-        if (other.txn_file_locks_wb.is_some()
-            && !other.txn_file_locks_wb.as_ref().unwrap().is_empty())
+        if (other.preprocess_wb.is_some() && !other.preprocess_wb.as_ref().unwrap().is_empty())
             || (other.denied_apply_entries.is_some()
                 && !other.denied_apply_entries.as_ref().unwrap().is_empty())
         {
@@ -3614,7 +3617,6 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
             self.entries_size += other.entries_size;
 
             self.cbs.append(&mut other.cbs);
-
             true
         } else {
             false
@@ -4090,7 +4092,7 @@ where
         self.delegate.apply_state.set_commit_index(cur_state.0);
         self.delegate.apply_state.set_commit_term(cur_state.1);
         self.delegate.denied_apply_entries = apply.denied_apply_entries.clone();
-        self.delegate.txn_file_locks_wb = apply.txn_file_locks_wb;
+        self.delegate.preprocess_wb = apply.preprocess_wb;
 
         self.append_proposal(apply.cbs.drain(..));
         // If there is any apply task, we change this fsm to normal-priority.
