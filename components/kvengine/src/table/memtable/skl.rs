@@ -262,11 +262,11 @@ impl SkipListCore {
         self.height.load(Acquire) as usize
     }
 
-    pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+    pub fn put_batch(&self, batch: &WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
         self.put_batch_impl(batch, snap, cf);
     }
 
-    fn put_batch_impl(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+    fn put_batch_impl(&self, batch: &WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
         let mut hint = self.hint.lock().unwrap();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;

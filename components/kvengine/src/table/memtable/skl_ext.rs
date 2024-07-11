@@ -1,16 +1,20 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::ops::Deref;
+use std::{
+    collections::HashMap,
+    ops::Deref,
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     table::{
-        encode_val_to_outer_val_owner,
+        encode_val_to_outer_val_owner, is_deleted,
         memtable::{Hint, SkipList, WriteBatch},
         new_merge_iterator,
         txn_file::{SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_LOCK},
         InnerKey, Value,
     },
-    Iterator, SnapAccess,
+    Engine, Iterator, SnapAccess, LOCK_CF,
 };
 
 /// SkipListExt integrates txn files with SkipList, committed TxnFiles are added
@@ -21,6 +25,7 @@ use crate::{
 pub struct SkipListExt {
     skl: SkipList,
     txn_file: Option<TxnFile>,
+    pub ref_store: Arc<Mutex<HashMap<Vec<u8>, bool /* is_deleted */>>>,
 }
 
 impl SkipListExt {
@@ -28,6 +33,7 @@ impl SkipListExt {
         Self {
             skl,
             txn_file: None,
+            ref_store: Default::default(),
         }
     }
 
@@ -41,6 +47,7 @@ impl SkipListExt {
         Self {
             skl: self.skl.clone(),
             txn_file: Some(txn_file),
+            ref_store: self.ref_store.clone(),
         }
     }
 
@@ -52,8 +59,31 @@ impl SkipListExt {
         self.size() == 0
     }
 
-    pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+    pub fn put_batch(&self, batch: &WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
         self.skl.put_batch(batch, snap, cf);
+
+        if cf == LOCK_CF {
+            let mut ref_store = self.ref_store.lock().unwrap();
+            for i in 0..batch.entries.len() {
+                let entry = &batch.entries[i];
+                let key = entry.key(&batch.buf);
+                ref_store.insert(key.to_vec(), is_deleted(entry.meta));
+            }
+
+            for (k, &is_deleted) in ref_store.iter() {
+                let v = self.skl.get(k.as_slice(), u64::MAX);
+                if !is_deleted && v.is_valid() || is_deleted && v.is_deleted() {
+                    continue;
+                }
+
+                let mut iter = self.skl.new_iterator(false);
+                let locks = Engine::get_locks("m".to_string(), &mut iter);
+                panic!(
+                    "skl verify failed, key {:?}, is_deleted {}, val {:?}, locks {:?}",
+                    k, is_deleted, v, locks
+                );
+            }
+        }
     }
 
     pub fn new_iterator(&self, reverse: bool) -> Box<dyn Iterator> {

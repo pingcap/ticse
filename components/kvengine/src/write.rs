@@ -119,6 +119,13 @@ impl Engine {
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1553.
     pub fn switch_mem_table(&self, shard: &Shard, version: u64, force: bool) {
         let data = shard.get_data();
+
+        {
+            for mem_tbl in &data.mem_tbls {
+                mem_tbl.get_cf(LOCK_CF).ref_store.lock().unwrap().clear();
+            }
+        }
+
         let mem_table = data.get_writable_mem_table();
         if !force && mem_table.size() == 0 {
             return;
