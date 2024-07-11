@@ -139,6 +139,14 @@ impl Engine {
             m.size(),
             max_ts,
         );
+
+        let mut locks = vec![];
+        {
+            let mut iter = m.get_cf(LOCK_CF).new_iterator(false);
+            let mut m_locks = Self::get_locks("m".to_string(), iter.as_mut());
+            locks.append(&mut m_locks);
+        }
+
         let flush = cs.mut_flush();
         flush.set_version(flush_version);
         flush.set_max_ts(max_ts);
@@ -163,8 +171,28 @@ impl Engine {
         let num_l0s = results.len();
         let (tx, rx) = mpsc::bounded(num_l0s);
         for (l0_create, data) in results {
-            self.persist_table(l0_create, data, tx.clone(), task.id_ver);
+            let fid = l0_create.get_id();
+            self.persist_table(l0_create, data.clone(), tx.clone(), task.id_ver);
+
+            {
+                let file = InMemFile::new(fid, data);
+                let l0 = L0Table::new(
+                    std::sync::Arc::new(file),
+                    None,
+                    false,
+                    task.encryption_key.clone(),
+                )
+                .unwrap()
+                .unwrap();
+                if let Some(tbl) = &l0.get_cf(LOCK_CF) {
+                    let mut iter = tbl.new_iterator(false, false);
+                    let mut l0_locks = Self::get_locks(format!("l0.{}", fid), iter.as_mut());
+                    locks.append(&mut l0_locks);
+                }
+            }
         }
+        info!("{} flush:print_lock_cf: {:?}", tag, locks; "version" => flush_version);
+
         let mut errs = vec![];
         for _ in 0..num_l0s {
             match rx.recv().unwrap() {
@@ -206,8 +234,8 @@ impl Engine {
         initial_flush.set_base_version(flush.base_version);
         initial_flush.set_data_sequence(flush.data_sequence);
         initial_flush.set_max_ts(flush.max_ts);
+        let flush_version = flush.base_version + flush.data_sequence;
         if let Some(props) = flush.properties {
-            let flush_version = flush.base_version + flush.data_sequence;
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
@@ -316,8 +344,7 @@ impl Engine {
                 }
             }
         }
-
-        info!("{} flush_initial:print_lock_cf: {:?}", tag, locks);
+        info!("{} flush_initial:print_lock_cf: {:?}", tag, locks; "version" => flush_version);
 
         let mut errs = vec![];
         for _ in 0..send_cnt {
@@ -339,7 +366,7 @@ impl Engine {
         Err(errs.pop().unwrap())
     }
 
-    fn get_locks(
+    pub(crate) fn get_locks(
         tag: String,
         iter: &mut dyn table::Iterator,
     ) -> Vec<(String, Bytes, Option<txn_types::Lock>)> {
