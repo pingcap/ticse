@@ -22,6 +22,8 @@
 FROM amazonlinux:2022.0.20220504.1 as prepare
 WORKDIR /tikv
 
+RUN yum install -y findutils
+
 # This step will always ruin the cache
 # There isn't a way with docker to wildcard COPY and preserve the directory structure
 COPY . .
@@ -35,8 +37,7 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
 
 FROM amazonlinux:2022.0.20220504.1 as builder
 
-RUN yum clean all && \
-  yum makecache
+RUN yum clean all && yum makecache
 
 RUN yum install -y \
   make glibc-devel gcc patch \
@@ -70,7 +71,6 @@ RUN rustup self update \
 # For cargo
 COPY scripts ./scripts
 COPY etc ./etc
-COPY Cargo.toml ./Cargo.toml
 COPY Cargo.lock ./Cargo.lock
 
 COPY --from=prepare /output/ ./
@@ -81,8 +81,6 @@ COPY Makefile ./
 COPY cmd/ ./cmd/
 COPY components/ ./components/
 COPY src/ ./src/
-COPY fuzz/ ./fuzz/
-COPY tests/ ./tests/
 
 # Build binaries now
 ARG GIT_FALLBACK="Unknown (no git or not git repo)"
