@@ -305,7 +305,7 @@ mod tests {
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
-            pk_col_ids: vec![4],
+            pk_col_ids: vec![],
         };
         let schema_2 = Schema {
             table_id: 20,
@@ -313,7 +313,7 @@ mod tests {
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
-            pk_col_ids: vec![3],
+            pk_col_ids: vec![],
         };
         let schemas = vec![schema_1, schema_2];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
