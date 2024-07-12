@@ -44,7 +44,7 @@ use profile::{
     activate_heap_profile, deactivate_heap_profile, jeprof_heap_profile, list_heap_profiles,
     read_file, start_one_cpu_profile, start_one_heap_profile,
 };
-use raftstore::store::{transport::CasualRouter, CasualMessage};
+use raftstore::store::{transport::CasualRouter, CasualMessage, SignificantRouter};
 use regex::Regex;
 use security::{self, SecurityConfig};
 use serde_json::Value;
@@ -505,7 +505,7 @@ where
 impl<E, R> StatusServer<E, R>
 where
     E: KvEngine,
-    R: 'static + Send + CasualRouter<E> + Clone,
+    R: 'static + Send + CasualRouter<E> + SignificantRouter<E> + Clone,
 {
     pub async fn dump_region_meta(req: Request<Body>, router: R) -> hyper::Result<Response<Body>> {
         lazy_static! {
