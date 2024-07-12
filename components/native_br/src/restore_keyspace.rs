@@ -444,7 +444,7 @@ pub fn restore_keyspace(
     }
 
     reporter.report_step(RestoreStep::RetainSstFiles);
-    let files = cluster.get_all_shard_files();
+    let files = cluster.get_all_shard_files(None);
     match retain_sst_files(files, &s3fs) {
         Err(e) => {
             return Err(box_err!(
@@ -1206,9 +1206,14 @@ impl BackupCluster {
     }
 
     // Should be called after load_shard.
-    pub fn get_all_shard_files(&self) -> Vec<u64> {
+    pub fn get_all_shard_files(&self, skip_shards: Option<HashSet<u64>>) -> Vec<u64> {
         let mut files = vec![];
         for shard in self.shards.values() {
+            if let Some(skip_shards) = &skip_shards {
+                if skip_shards.contains(&shard.region_id) {
+                    continue;
+                }
+            }
             files.append(&mut shard.meta.all_file_keys());
         }
         files
@@ -1217,7 +1222,7 @@ impl BackupCluster {
     // Should be called after load_shard and before setup_kv_engine.
     pub fn check_all_shard_files(&self) -> Result<()> {
         if let Some(archive_reader) = &self.archive_reader {
-            let files = self.get_all_shard_files();
+            let files = self.get_all_shard_files(None);
             let not_found_files = get_not_found_files(&self.dfs, files)?;
             archive_reader.restore_files(not_found_files)?;
         }
@@ -1357,10 +1362,9 @@ impl BackupCluster {
         old_shard: &mut BackupShard,
     ) -> Result<bool /* has_new_peer */> {
         let mut preprocessor = PeerPreprocessor::new(rf_engine, old_shard);
-        let mut preprocess_ref = preprocessor.as_ref();
 
         // Get raft logs.
-        let low_idx = old_shard.raft_state.get_last_preprocessed_index() + 1;
+        let low_idx = preprocessor.preprocessed_index + 1;
         let high_idx = old_shard.raft_state.get_commit() + 1;
         info!(
             "Keyspace {} shard {} preprocess Raft log [{}, {}), raft_state {:?}",
@@ -1368,7 +1372,7 @@ impl BackupCluster {
             old_shard.tag(),
             low_idx,
             high_idx,
-            preprocess_ref.raft_state,
+            preprocessor.raft_state,
         );
 
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
@@ -1408,6 +1412,7 @@ impl BackupCluster {
         };
 
         // Preprocess
+        let mut preprocess_ref = preprocessor.as_ref();
         for entry in &entries {
             preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
         }
@@ -2308,8 +2313,14 @@ impl PeerPreprocessor {
         let merge_state = region_state
             .has_merge_state()
             .then(|| region_state.take_merge_state());
+
+        // Set `preprocessed_index` to the `data_sequence` to replay from last flush and
+        // restore memory-based fields of `ShardMeta`.
+        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1680.
+        let preprocessed_index = shard.meta.data_sequence;
+
         Self {
-            preprocessed_index: shard.raft_state.get_last_preprocessed_index(),
+            preprocessed_index,
             region,
             preprocessed_region: None,
             peer,
