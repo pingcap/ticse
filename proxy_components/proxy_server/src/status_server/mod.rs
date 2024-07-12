@@ -148,7 +148,7 @@ where
             .enable_all()
             .worker_threads(status_thread_pool_size)
             .thread_name("status-server")
-            .after_start_wrapper(|| debug!("Status server started"))
+            .after_start_wrapper(|| debug!("Proxy's Status server started"))
             .before_stop_wrapper(|| debug!("stopping status server"))
             .build()?;
 
@@ -582,6 +582,35 @@ where
         }
     }
 
+    pub async fn unsafe_destroy_region(
+        req: Request<Body>,
+        router: R,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let region_id = query_pairs
+            .get("region_id")
+            .map(|str| u64::from_str(str).unwrap_or_default())
+            .unwrap_or_default();
+        if region_id == 0 {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "region is is missing",
+            ));
+        }
+        let force = query_pairs.get("force").map(|x| x.as_ref()) == Some("true");
+        let syncer =
+            raftstore::store::UnsafeRecoveryExecutePlanSyncer::new_no_report(region_id, force);
+        let msg = raftstore::store::msg::SignificantMsg::UnsafeRecoveryDestroy(syncer.clone());
+        if let Err(err) = router.significant_send(region_id, msg) {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("error {:?}", err),
+            ));
+        }
+        return Ok(make_response(StatusCode::OK, ""));
+    }
+    
     pub async fn handle_http_request(
         req: Request<Body>,
         engine_store_server_helper: &'static EngineStoreServerHelper,
