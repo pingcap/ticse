@@ -399,7 +399,7 @@ mod tests {
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
-            pk_col_ids: vec![4],
+            pk_col_ids: vec![],
         };
         let schema_2 = Schema {
             table_id: 20,
