@@ -1561,19 +1561,12 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
-        dfs,
-        dfs::{Dfs, InMemFs},
+        dfs::{self, Dfs, InMemFs},
         limiter::RegionLimiter,
         read::MEM_DATA_FORMAT_V1,
         shard::{ShardData, NEW_DATA_UPDATE_COUNTER},
-        table,
-        table::{
-            memtable::CfTable,
-            sstable::{build_test_table_with_kvs, InMemFile},
-            InnerKey, NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
-            TxnFileId, OP_PUT,
-        },
-        txn_chunk_manager::TxnChunkManager,
+        table::{self, memtable::CfTable, sstable::{build_test_table_with_kvs, InMemFile}, InnerKey, NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT},
+        txn_chunk_manager::{with_pool_size, TxnChunkManager},
         util::test_util::KeyBuilder,
         ChangeSet, Shard, ShardDataBuilder, ShardRange, SnapAccess, UserMeta, GLOBAL_SHARD_END_KEY,
         WRITE_CF,
