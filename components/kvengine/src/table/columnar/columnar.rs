@@ -572,15 +572,7 @@ impl ColumnBuffer {
         if self.nullable && self.nulls[idx] == 1 {
             return None;
         }
-        if self.fixed_size == 0 {
-            let start = self.offsets[idx] as usize;
-            let end = self.offsets[idx + 1] as usize;
-            Some(&self.data_buf[start..end])
-        } else {
-            let start = idx * self.fixed_size;
-            let end = (idx + 1) * self.fixed_size;
-            Some(&self.data_buf[start..end])
-        }
+        Some(self.get_not_null_value(idx))
     }
 
     #[inline]

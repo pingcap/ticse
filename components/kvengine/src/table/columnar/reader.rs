@@ -155,15 +155,6 @@ impl ColumnarReader for ColumnarTableReader {
         }
         for (i, col) in self.columns_readers.iter_mut().enumerate() {
             col.read(&mut block.columns[i], limit)?;
-            let read_col = &block.columns[i];
-            // if read_col.fixed_size == 0 {
-            let length = read_col.data_buf.len().min(16);
-            info!(
-                "read col data buf {:?} col_id {}",
-                &read_col.data_buf[..length],
-                read_col.col_id
-            );
-            // }
         }
         Ok(read_row)
     }
