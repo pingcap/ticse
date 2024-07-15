@@ -36,16 +36,9 @@ impl TxnChunkManager {
         local_path: Option<PathBuf>,
         dfs: Arc<dyn Dfs>,
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-        worker_pool_size: usize,
+        worker_pool: WorkerPool,
     ) -> Self {
-        info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
-        let worker_pool = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("txn-chunk-worker")
-            .worker_threads(1) // currently not used.
-            .max_blocking_threads(worker_pool_size)
-            .enable_all()
-            .build()
-            .unwrap();
+        info!("create txn chunk manager"; "worker_pool" => ?worker_pool);
         let manager = Self {
             core: Arc::new(TxnChunkManagerCore {
                 local_path,
@@ -68,6 +61,40 @@ impl Deref for TxnChunkManager {
     }
 }
 
+// If `TxnChunkManager` will be hold in an async context, create worker pool
+// outside and pass the handle to create it. Otherwise, it will panic when the
+// runtime is dropped in the async context.
+#[derive(Debug)]
+pub enum WorkerPool {
+    Pool(tokio::runtime::Runtime),
+    Handle(tokio::runtime::Handle),
+}
+
+impl WorkerPool {
+    pub fn handle(&self) -> &tokio::runtime::Handle {
+        match self {
+            WorkerPool::Pool(pool) => pool.handle(),
+            WorkerPool::Handle(handle) => handle,
+        }
+    }
+}
+
+pub fn with_pool_size(pool_size: usize) -> WorkerPool {
+    WorkerPool::Pool(
+        tokio::runtime::Builder::new_multi_thread()
+            .thread_name("txn-chunk-worker")
+            .worker_threads(1) // currently not used.
+            .max_blocking_threads(pool_size)
+            .enable_all()
+            .build()
+            .unwrap(),
+    )
+}
+
+pub fn with_pool_handle(handle: tokio::runtime::Handle) -> WorkerPool {
+    WorkerPool::Handle(handle)
+}
+
 // Memory based if `local_path` is None.
 // TODO: unify the process of file-based & memory-based to eliminate duplicated
 // codes.
@@ -76,7 +103,7 @@ pub struct TxnChunkManagerCore {
     dfs: Arc<dyn Dfs>,
     txn_chunks: DashMap<u64, TxnChunkEntry>,
     cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-    worker_pool: tokio::runtime::Runtime,
+    worker_pool: WorkerPool,
 }
 
 #[derive(Clone)]
@@ -381,7 +408,7 @@ mod tests {
             Some(tmp_dir.path().to_path_buf()),
             dfs.clone(),
             Some(cache.clone()),
-            2,
+            with_pool_size(2),
         );
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
@@ -405,8 +432,12 @@ mod tests {
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
         // After process restart, the remained txn chunks are all loaded.
-        let txn_chunk_manager =
-            TxnChunkManager::new(Some(tmp_dir.path().to_path_buf()), dfs, Some(cache), 2);
+        let txn_chunk_manager = TxnChunkManager::new(
+            Some(tmp_dir.path().to_path_buf()),
+            dfs,
+            Some(cache),
+            with_pool_size(2),
+        );
         assert!(txn_chunk_manager.get(1).is_none());
         assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
     }

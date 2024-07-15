@@ -27,7 +27,7 @@ use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     table::ChecksumType,
-    txn_chunk_manager::TxnChunkManager,
+    txn_chunk_manager::{with_pool_handle, TxnChunkManager},
     BLOCK_CACHE_KEY_SIZE,
 };
 use kvproto::metapb::Store;
@@ -227,7 +227,7 @@ fn start_server(
         None,
         s3fs.clone(),
         block_cache.clone(),
-        config.txn_chunk_worker_pool_size,
+        with_pool_handle(thread_pool.handle().clone()),
     );
 
     let ctx = Arc::new(server::Context {
@@ -310,6 +310,8 @@ fn start_server(
 }
 
 pub struct CloudWorker {
+    _ctx_holder: Option<ContextHolder>,
+
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<Runtime>,
@@ -317,8 +319,6 @@ pub struct CloudWorker {
 
     svc_handle: Option<JoinHandle<()>>,
     notify: Arc<tokio::sync::Notify>,
-
-    _ctx_holder: Option<ContextHolder>,
 }
 
 impl CloudWorker {

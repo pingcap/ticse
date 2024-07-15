@@ -1734,7 +1734,7 @@ mod tests {
 
             let kb = KeyBuilder::new(KEYSPACE_ID, true, "t_");
             let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
-            let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), None, 2);
+            let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), None, with_pool_size(2));
 
             let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(_)));
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone());

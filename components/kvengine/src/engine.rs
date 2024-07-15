@@ -26,6 +26,7 @@ use moka::sync::SegmentedCache;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper};
+use txn_chunk_manager::with_pool_size;
 
 use crate::{
     apply::ChangeSet,
@@ -118,7 +119,7 @@ impl Engine {
             Some(opts.local_dir.join("txn")),
             fs.clone(),
             Some(cache.clone()),
-            opts.txn_file_worker_pool_size,
+            with_pool_size(opts.txn_file_worker_pool_size),
         );
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
         let core = EngineCore {
