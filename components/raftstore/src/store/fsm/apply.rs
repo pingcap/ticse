@@ -1228,8 +1228,8 @@ where
         keyspace_id
     }
 
-    // For backward compatibility, try get region encryption_key first. If not
-    // exist, get from keyspace encryption_key.
+    // For backward compatibility, try get keyspace encryption_key first. If not
+    // exist, get from region encryption_key.
     fn get_region_encryption_key(engine: &EK, region_id: u64) -> Option<EncryptionKey> {
         let master_key = engine.get_master_key().unwrap();
         let keyspace_id = Self::get_keyspace_id(engine, region_id);
