@@ -1553,7 +1553,7 @@ mod tests {
 
     use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::MasterKey;
+    use cloud_encryption::{EncryptionKey, MasterKey};
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -1565,11 +1565,17 @@ mod tests {
         limiter::RegionLimiter,
         read::MEM_DATA_FORMAT_V1,
         shard::{ShardData, NEW_DATA_UPDATE_COUNTER},
-        table::{self, memtable::CfTable, sstable::{build_test_table_with_kvs, InMemFile}, InnerKey, NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_PUT},
+        table::{
+            self,
+            memtable::CfTable,
+            sstable::{build_test_table_with_kvs, InMemFile},
+            InnerKey, NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
+            TxnFileId, OP_PUT,
+        },
         txn_chunk_manager::{with_pool_size, TxnChunkManager},
         util::test_util::KeyBuilder,
-        ChangeSet, Shard, ShardDataBuilder, ShardRange, SnapAccess, UserMeta, GLOBAL_SHARD_END_KEY,
-        WRITE_CF,
+        ChangeSet, Shard, ShardDataBuilder, ShardRange, SnapAccess, UserMeta, ENCRYPTION_KEY,
+        GLOBAL_SHARD_END_KEY, WRITE_CF,
     };
 
     const KEYSPACE_ID: u32 = 42;
@@ -1717,7 +1723,12 @@ mod tests {
 
     proptest! {
         #[test]
-        fn test_serde_mem_tables(ops in arb_mem_table_ops(10), ranges in query_ranges()) {
+        fn test_serde_mem_tables(
+            ops in arb_mem_table_ops(10),
+            ranges in query_ranges(),
+            enable_enc in any::<bool>(),
+            enable_inner_key_off in any::<bool>(),
+        ) {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _enter = runtime.enter();
 
@@ -1725,19 +1736,21 @@ mod tests {
             let shard_id = 1;
             let shard_ver = 10;
 
-            let kb = KeyBuilder::new(KEYSPACE_ID, true, "t_");
+            let kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
             let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
             let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), None, with_pool_size(2));
 
+            let master_key = MasterKey::new(&[1u8; 32]);
+            let enc_key = enable_enc.then(||master_key.generate_encryption_key());
+
             let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(_)));
-            let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone());
+            let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             println!("ref_store: {:?}", ref_store);
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
             let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
-            let range = ShardRange::new(&outer_start, &outer_end, KEYSPACE_PREFIX_LEN);
+            let range = ShardRange::new(&outer_start, &outer_end, KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize);
             let opt = Arc::new(crate::options::Options::default());
-            let master_key = MasterKey::new(&[1u8; 32]);
 
             let inner_ranges = ranges.iter().map(|&(start, end)| {
                 (kb.i_to_inner_key(start), kb.i_to_inner_key(end))
@@ -1747,10 +1760,14 @@ mod tests {
             }).collect::<Vec<_>>();
 
             let mem_bin = {
-                let props = kvenginepb::Properties {
+                let mut props = kvenginepb::Properties {
                     shard_id,
                     ..Default::default()
                 };
+                if let Some(enc_key) = &enc_key {
+                    props.mut_keys().push(ENCRYPTION_KEY.to_string());
+                    props.mut_values().push(enc_key.export());
+                }
                 let shard = Shard::new(
                     engine_id,
                     &props,
@@ -1773,7 +1790,12 @@ mod tests {
             // println!("mem_bin: {:?}", log_wrappers::hex_encode_upper(&mem_bin));
 
             let mut snap_pb = kvenginepb::Snapshot::default();
-            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);
+            let props = snap_pb.mut_properties();
+            if let Some(enc_key) = &enc_key {
+                props.mut_keys().push(ENCRYPTION_KEY.to_string());
+                props.mut_values().push(enc_key.export());
+            }
             let mut cs = kvenginepb::ChangeSet::default();
             cs.set_shard_id(shard_id);
             cs.set_shard_ver(shard_ver);
@@ -1833,6 +1855,7 @@ mod tests {
         ops: Vec<MemTableOp>,
         kb: &KeyBuilder,
         dfs: Arc<dyn Dfs>,
+        enc_key: Option<&EncryptionKey>,
     ) -> (Vec<CfTable>, RefStore) {
         let mut mem_tbls = vec![CfTable::new()];
         let mut ref_store = RefStore::default();
@@ -1873,8 +1896,13 @@ mod tests {
                     let mut txn_chunks = vec![];
                     for chunk in is.chunks(3) {
                         txn_chunk_id += 1;
-                        let mut builder =
-                            TxnChunkBuilder::new(txn_chunk_id, 10, None, KEYSPACE_ID, true);
+                        let mut builder = TxnChunkBuilder::new(
+                            txn_chunk_id,
+                            10,
+                            enc_key.cloned(),
+                            KEYSPACE_ID,
+                            kb.get_enable_inner_key_off(),
+                        );
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(i);
@@ -1889,7 +1917,7 @@ mod tests {
                             .unwrap();
 
                         let chunk_file = Arc::new(InMemFile::new(txn_chunk_id, chunk_data.into()));
-                        let txn_chunk = TxnChunk::new(chunk_file, None, None).unwrap();
+                        let txn_chunk = TxnChunk::new(chunk_file, None, enc_key.cloned()).unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 

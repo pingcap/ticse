@@ -347,6 +347,10 @@ pub mod test_util {
         pub fn i_to_val(&self, i: usize) -> String {
             format!("val{:06}", i)
         }
+
+        pub fn get_enable_inner_key_off(&self) -> bool {
+            self.enable_inner_key_off
+        }
     }
 }
 
