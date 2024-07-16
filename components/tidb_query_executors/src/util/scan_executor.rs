@@ -136,6 +136,10 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
         // Not drained
         Ok(false)
     }
+
+    pub fn is_columnar(&self) -> bool {
+        self.columnar_scanner.is_some()
+    }
 }
 
 /// Extracts `FieldType` from `ColumnInfo`.

@@ -134,6 +134,8 @@ fn test_coprocessor() {
             .to_vec();
         let mut req = kvproto::coprocessor::Request::new();
         req.set_tp(REQ_TYPE_DAG);
+        // the paging size will be ignored.
+        req.set_paging_size(3);
         let ts = client.get_ts().into_inner();
         req.set_start_ts(ts);
         req.set_data(dag.write_to_bytes().unwrap());
