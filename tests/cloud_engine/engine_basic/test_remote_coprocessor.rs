@@ -4,7 +4,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use cloud_encryption::MasterKey;
 use codec::prelude::NumberEncoder;
-use kvengine::{table::table::Row, txn_chunk_manager::TxnChunkManager, SnapAccess};
+use kvengine::{
+    table::table::Row,
+    txn_chunk_manager::{with_pool_size, TxnChunkManager},
+    SnapAccess,
+};
 use kvproto::{
     coprocessor::{self as coppb, Request},
     kvrpcpb::{ApiVersion, Context},

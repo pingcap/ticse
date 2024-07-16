@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     result,
     sync::{
-        atomic::{self, AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{self, AtomicBool, AtomicU32, AtomicU64},
         Arc,
     },
     time::Duration,
@@ -89,7 +89,7 @@ impl InMemFs {
 
     #[cfg(any(test, feature = "testexport"))]
     async fn do_delay(&self) {
-        let delay_ms = self.delay_ms.load(Ordering::Acquire);
+        let delay_ms = self.delay_ms.load(atomic::Ordering::Acquire);
         tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
     }
 }
@@ -142,7 +142,7 @@ impl Dfs for InMemFs {
     #[cfg(any(test, feature = "testexport"))]
     fn set_delay(&self, delay: Duration) {
         self.delay_ms
-            .store(delay.as_millis() as u32, Ordering::Release);
+            .store(delay.as_millis() as u32, atomic::Ordering::Release);
     }
 }
 

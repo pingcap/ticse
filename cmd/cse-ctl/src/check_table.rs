@@ -17,7 +17,7 @@ use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
-    txn_chunk_manager::TxnChunkManager,
+    txn_chunk_manager::{with_pool_size, TxnChunkManager},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
 };
 use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
