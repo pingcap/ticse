@@ -1230,20 +1230,27 @@ where
 
     // For backward compatibility, try get keyspace encryption_key first. If not
     // exist, get from region encryption_key.
-    fn get_region_encryption_key(engine: &EK, region_id: u64) -> Option<EncryptionKey> {
+    fn get_region_encryption_key(engine: &EK, region_id: u64) -> EncryptionKey {
         let master_key = engine.get_master_key().unwrap();
         let keyspace_id = Self::get_keyspace_id(engine, region_id);
         let keyspace_encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
         engine
             .get_value_cf(CF_RAFT, &keyspace_encryption_key)
-            .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
-            .unwrap_or_else(|_| {
-                let region_encryption_key = keys::region_encryption_key_key(region_id);
-                engine
-                    .get_value_cf(CF_RAFT, &region_encryption_key)
-                    .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
-                    .unwrap_or_default()
-            })
+            .unwrap()
+            .map_or_else(
+                || {
+                    let region_encryption_key = keys::region_encryption_key_key(region_id);
+                    engine
+                        .get_value_cf(CF_RAFT, &region_encryption_key)
+                        .unwrap()
+                        .map(|k| master_key.decrypt_encryption_key(&k).unwrap())
+                        .expect(&format!(
+                            "encryption_key is not found for region: {}",
+                            region_id
+                        ))
+                },
+                |k| master_key.decrypt_encryption_key(&k).unwrap(),
+            )
     }
 
     fn parse_cmd(&mut self, entry: &eraftpb::Entry, ctx: &ApplyContext<EK>) -> RaftCmdRequest {
@@ -1257,12 +1264,9 @@ where
             if self.encryption_key.is_none() {
                 // fetch encryption key from kv_engine
                 let engine = &ctx.engine;
-                self.encryption_key = Self::get_region_encryption_key(engine, region_id)
+                self.encryption_key = Some(Self::get_region_encryption_key(engine, region_id))
             }
-            let encryption_key = self.encryption_key.as_ref().expect(&format!(
-                "encryption_key is not found for region: {}",
-                region_id
-            ));
+            let encryption_key = self.encryption_key.as_ref().unwrap();
             let key_ver = data.get_u32();
             self.decryption_buf.truncate(0);
             encryption_key.decrypt(
