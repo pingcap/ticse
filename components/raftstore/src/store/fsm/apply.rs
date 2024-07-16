@@ -1232,15 +1232,15 @@ where
     // exist, get from keyspace encryption_key.
     fn get_region_encryption_key(engine: &EK, region_id: u64) -> Option<EncryptionKey> {
         let master_key = engine.get_master_key().unwrap();
-        let region_encryption_key = keys::region_encryption_key_key(region_id);
+        let keyspace_id = Self::get_keyspace_id(engine, region_id);
+        let keyspace_encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
         engine
-            .get_value_cf(CF_RAFT, &region_encryption_key)
+            .get_value_cf(CF_RAFT, &keyspace_encryption_key)
             .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
             .unwrap_or_else(|_| {
-                let keyspace_id = Self::get_keyspace_id(engine, region_id);
-                let keyspace_encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
+                let region_encryption_key = keys::region_encryption_key_key(region_id);
                 engine
-                    .get_value_cf(CF_RAFT, &keyspace_encryption_key)
+                    .get_value_cf(CF_RAFT, &region_encryption_key)
                     .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
                     .unwrap_or_default()
             })
