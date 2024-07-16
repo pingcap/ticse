@@ -1259,7 +1259,10 @@ where
                 let engine = &ctx.engine;
                 self.encryption_key = Self::get_region_encryption_key(engine, region_id)
             }
-            let encryption_key = self.encryption_key.as_ref().unwrap();
+            let encryption_key = self.encryption_key.as_ref().expect(&format!(
+                "encryption_key is not found for region: {}",
+                region_id
+            ));
             let key_ver = data.get_u32();
             self.decryption_buf.truncate(0);
             encryption_key.decrypt(
