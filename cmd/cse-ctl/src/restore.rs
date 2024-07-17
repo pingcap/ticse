@@ -6,9 +6,8 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Args, Subcommand};
 use kvengine::dfs::{Dfs, S3Fs};
 use native_br::{
-    common::{create_pd_client, now},
-    restore,
-    restore::{restore_pd, restore_tikv, RestoreConfig},
+    common::{create_pd_client, now, step_to_stdout},
+    restore::{self, restore_pd, restore_tikv, RestoreConfig},
     restore_keyspace::{
         restore_keyspace_with_cfg, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
     },
@@ -141,6 +140,7 @@ pub fn execute_restore_command(cmd: RestoreCommand) {
 
 fn execute_restore_tikv(args: RestoreTikvArgs) {
     let config = get_restore_tikv_config_from_args(&args);
+    step_to_stdout();
     restore_tikv(
         &config,
         args.name,
@@ -152,6 +152,7 @@ fn execute_restore_tikv(args: RestoreTikvArgs) {
 
 fn execute_restore_pd(args: RestorePdArgs) {
     let config = get_restore_pd_config_from_args(&args);
+    step_to_stdout();
     restore_pd(config, args.name);
 }
 
@@ -175,6 +176,7 @@ fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
         }
     }
 
+    step_to_stdout();
     match execute_restore_keyspace_impl(&args, config) {
         Ok(_) => {
             step!(
