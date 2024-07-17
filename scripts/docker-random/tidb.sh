@@ -8,6 +8,8 @@ set -xeuo pipefail
 CONCURRENCY=4
 CPU=4
 MEMORY=8g
+declare -a MAKE_BIN_ARGS
+MAKE_BIN_ARGS=()
 
 WORKDIR="/data/nvme1n1/$LOGNAME/random"
 
@@ -29,6 +31,9 @@ while [ $# -gt 0 ]; do
         MEMORY="$2"
         shift
         ;;
+    --debug)
+        MAKE_BIN_ARGS+=("--debug")
+        ;;
     *)
         echo "Usage: $0 --work-dir <WORKDIR> --concurrency <CONCURRENCY> --cpu <CPU> --memory <MEMORY>"
         exit 1
@@ -46,7 +51,7 @@ cd "$CWD" || exit 1
 
 git pull
 git merge origin/cloud-engine --signoff --no-edit
-./make-bin.sh
+./make-bin.sh "${MAKE_BIN_ARGS[@]}"
 
 mkdir -p "$WORKDIR"
 
