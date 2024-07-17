@@ -16,7 +16,7 @@ use native_br::{
         archive_with_cfg, ArchiveConfig, ArchiveReader, DEFAULT_MAX_ARCHIVE_FILE_SIZE,
         LOAD_FILE_CONCURRENCY,
     },
-    common::{step_to_stdout, INCREMENTAL_BACKUP_FOLDER_FORMAT},
+    common::INCREMENTAL_BACKUP_FOLDER_FORMAT,
 };
 use tikv_util::{config::ReadableDuration, info};
 
@@ -68,7 +68,6 @@ pub struct ArchiveArgs {
 pub fn execute_archive(args: ArchiveArgs) {
     let config: ArchiveConfig = get_archive_config_from_args(&args);
     info!("Begin archive with config {:?}", config);
-    step_to_stdout();
     if let Err(e) = archive_with_cfg(config) {
         panic!("failed to archive cluster backup, err {:?}", e)
     }
