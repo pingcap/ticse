@@ -11,7 +11,8 @@ use std::{
     path::{Path, PathBuf},
     result,
     sync::{
-        atomic::{self, AtomicBool, AtomicU32, AtomicU64},
+        atomic,
+        atomic::{AtomicBool, AtomicU64},
         Arc,
     },
     time::Duration,
@@ -51,10 +52,6 @@ pub trait Dfs: Sync + Send {
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
-
-    /// set read/write delay for test.
-    #[cfg(any(test, feature = "testexport"))]
-    fn set_delay(&self, _delay: Duration) {}
 }
 
 const REMOVE_DELAY: Duration = Duration::from_secs(90);
@@ -63,8 +60,6 @@ pub struct InMemFs {
     files: dashmap::DashMap<u64, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
-    #[allow(dead_code)]
-    delay_ms: Arc<AtomicU32>,
 }
 
 impl Default for InMemFs {
@@ -83,23 +78,13 @@ impl InMemFs {
                 .enable_all()
                 .build()
                 .unwrap(),
-            delay_ms: Default::default(),
         }
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    async fn do_delay(&self) {
-        let delay_ms = self.delay_ms.load(atomic::Ordering::Acquire);
-        tokio::time::sleep(Duration::from_millis(delay_ms as u64)).await;
     }
 }
 
 #[async_trait]
 impl Dfs for InMemFs {
     async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
-        #[cfg(any(test, feature = "testexport"))]
-        self.do_delay().await;
-
         if let Some(file) = self.files.get(&file_id).as_deref() {
             return Ok(file.clone());
         }
@@ -107,9 +92,6 @@ impl Dfs for InMemFs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
-        #[cfg(any(test, feature = "testexport"))]
-        self.do_delay().await;
-
         self.files.insert(file_id, data);
         Ok(())
     }
@@ -137,12 +119,6 @@ impl Dfs for InMemFs {
 
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    fn set_delay(&self, delay: Duration) {
-        self.delay_ms
-            .store(delay.as_millis() as u32, atomic::Ordering::Release);
     }
 }
 

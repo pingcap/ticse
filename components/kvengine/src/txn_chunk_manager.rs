@@ -166,8 +166,7 @@ impl TxnChunkManagerCore {
             return Ok(txn_chunk.clone());
         }
 
-        if self.local_path.is_some() {
-            let local_file_path = self.local_file_path(txn_chunk_id);
+        if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
             if local_file_path.exists() {
                 let txn_chunk =
                     self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?;
@@ -185,7 +184,7 @@ impl TxnChunkManagerCore {
             let txn_file_tmp_path = local_path.join(format!("{}.tmp", file_name));
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
-            let local_file_path = self.local_file_path(txn_chunk_id);
+            let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
             fs::rename(&txn_file_tmp_path, &local_file_path)
                 .table_ctx(txn_chunk_id, "txn_chunk.prepare.rename")?;
             self.load_txn_chunk(txn_chunk_id, local_file_path, encryption_key)?
@@ -216,8 +215,7 @@ impl TxnChunkManagerCore {
                 continue;
             }
 
-            if self.local_path.is_some() {
-                let local_file_path = self.local_file_path(chunk_id);
+            if let Some(local_file_path) = self.local_file_path(chunk_id) {
                 if local_file_path.exists() {
                     let txn_chunk =
                         self.load_txn_chunk(chunk_id, local_file_path, encryption_key.clone())?;
@@ -263,14 +261,13 @@ impl TxnChunkManagerCore {
             box_err!("read_txn_chunk failed: {:?}, chunk_id {}", err, chunk_id)
         })?;
         let txn_chunk = if let Some(local_path) = self.local_path.as_ref() {
-            let local_file_path = self.local_file_path(chunk_id);
+            let local_file_path = self.local_file_path(chunk_id).unwrap();
             if !local_file_path.exists() {
                 let file_name = chunk_id.to_string();
                 let txn_file_tmp_path = local_path.join(format!("{}.tmp", file_name));
                 fs::write(&txn_file_tmp_path, file_data.chunk())
                     .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
-                let local_file_path = self.local_file_path(chunk_id);
-                fs::rename(&txn_file_tmp_path, local_file_path)
+                fs::rename(&txn_file_tmp_path, &local_file_path)
                     .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.rename")?;
             }
             self.load_txn_chunk(chunk_id, local_file_path, encryption_key)?
@@ -319,15 +316,18 @@ impl TxnChunkManagerCore {
     }
 
     pub fn remove(&self, txn_chunk_id: u64) -> bool {
-        let _ = fs::remove_file(self.local_file_path(txn_chunk_id));
+        if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
+            let _ = fs::remove_file(local_file_path);
+        }
         self.txn_chunks.remove(&txn_chunk_id).is_some()
     }
 
-    fn local_file_path(&self, txn_chunk_id: u64) -> PathBuf {
-        self.local_path
-            .as_ref()
-            .unwrap()
-            .join(format!("{:016x}.txn", txn_chunk_id))
+    fn local_file_path(&self, txn_chunk_id: u64) -> Option<PathBuf> {
+        Some(
+            self.local_path
+                .as_ref()?
+                .join(format!("{:016x}.txn", txn_chunk_id)),
+        )
     }
 
     // `encryption_key` is required only when `is_prepared` is false.
@@ -387,6 +387,7 @@ pub fn parse_txn_chunk_id(txn_chunk_name: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use tempfile::TempDir;
 
     use super::*;
@@ -396,23 +397,25 @@ mod tests {
         BLOCK_CACHE_KEY_SIZE,
     };
 
-    #[test]
-    fn test_txn_chunk_manager() {
-        let tmp_dir = TempDir::new().unwrap();
+    #[rstest]
+    #[case(Some(TempDir::new().unwrap()))]
+    #[case::in_mem(None)]
+    fn test_txn_chunk_manager(#[case] tmp_dir: Option<TempDir>) {
+        let local_path = tmp_dir.as_ref().map(|dir| dir.path().to_path_buf());
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
         let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
             .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
             .max_capacity(1024 * 1024u64)
             .build();
         let txn_chunk_manager = TxnChunkManager::new(
-            Some(tmp_dir.path().to_path_buf()),
+            local_path.clone(),
             dfs.clone(),
             Some(cache.clone()),
             with_pool_size(2),
         );
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-        for chunk_id in 1u64..=3 {
+        for chunk_id in 1u64..=6 {
             let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, true);
             for i in 0..100 {
                 let key = format!("{:02}/{:02}", chunk_id, i);
@@ -424,21 +427,28 @@ mod tests {
                 .block_on(dfs.create(chunk_id, buf.into(), opts))
                 .unwrap();
         }
+
         for chunk_id in 1u64..=3 {
             txn_chunk_manager.prepare(chunk_id, None).unwrap();
             assert!(txn_chunk_manager.get(chunk_id).is_some());
         }
+        txn_chunk_manager
+            .prepare_txn_chunks(vec![4, 5, 6], None)
+            .unwrap();
+        assert!(txn_chunk_manager.all_chunks_exists(&[4, 5, 6]));
+
         txn_chunk_manager.remove(1);
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
-        // After process restart, the remained txn chunks are all loaded.
-        let txn_chunk_manager = TxnChunkManager::new(
-            Some(tmp_dir.path().to_path_buf()),
-            dfs,
-            Some(cache),
-            with_pool_size(2),
-        );
-        assert!(txn_chunk_manager.get(1).is_none());
-        assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
+
+        let txn_chunk_manager =
+            TxnChunkManager::new(local_path.clone(), dfs, Some(cache), with_pool_size(2));
+        if local_path.is_some() {
+            // After process restart, the remained txn chunks are all loaded.
+            assert!(txn_chunk_manager.get(1).is_none());
+            assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
+        } else {
+            assert!(!txn_chunk_manager.all_chunks_exists(&[2, 3]));
+        }
     }
 }
