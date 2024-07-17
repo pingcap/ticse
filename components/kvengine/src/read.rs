@@ -1760,7 +1760,6 @@ mod tests {
 
             let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(_)));
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
-            println!("ref_store: {:?}", ref_store);
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
             let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
@@ -1774,6 +1773,7 @@ mod tests {
                 (Bytes::from(kb.i_to_outer_key(start)), Bytes::from(kb.i_to_outer_key(end)))
             }).collect::<Vec<_>>();
 
+            // Serialize
             let mem_bin = {
                 let mut props = kvenginepb::Properties {
                     shard_id,
@@ -1802,8 +1802,7 @@ mod tests {
                 prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V1);
             }
 
-            // println!("mem_bin: {:?}", log_wrappers::hex_encode_upper(&mem_bin));
-
+            // Deserialize
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);
             let props = snap_pb.mut_properties();
@@ -1820,7 +1819,6 @@ mod tests {
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
-            println!("ref_store_in_ranges: {:?}", ref_store_in_ranges);
             verify_mem_tables(remote_snap.data.mem_tbls.as_slice(), &ref_store_in_ranges, &inner_ranges)?;
         }
     }

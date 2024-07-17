@@ -277,10 +277,6 @@ impl Shard {
         let mut _txn_file_refs: Vec<TxnFileRef> = vec![];
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
-        } else {
-            // Insert a dummy record, that should be ignored, so that we
-            // don't have to fiddle too much with the code below.
-            ids.insert(0, FileMeta::default());
         }
         let encryption_key = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
