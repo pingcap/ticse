@@ -17,6 +17,7 @@ use std::{
 use api_version::{ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use cloud_encryption::EncryptionKey;
 use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBatch, CF_RAFT};
 use fail::fail_point;
 use into_other::into_other;
@@ -39,6 +40,7 @@ use tikv_util::{
     box_err, box_try, debug, defer, error, info, store::find_peer_by_id, time::Instant, warn,
     worker::Scheduler,
 };
+use txn_types::Key;
 
 use super::{metrics::*, worker::RegionTask, SnapEntry, SnapKey, SnapManager};
 use crate::{
@@ -1315,6 +1317,84 @@ where
         .map(|v| v.map(|data| u64::from_be_bytes(data[0..8].try_into().unwrap())))
         .unwrap()
         .unwrap_or_default()
+}
+
+pub fn get_keyspace_id<EK: KvEngine>(engine: &EK, region_id: u64) -> u32 {
+    let region_state_key = keys::region_state_key(region_id);
+    let mut state = RegionLocalState::default();
+    engine
+        .get_value_cf(CF_RAFT, &region_state_key)
+        .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
+        .unwrap_or_default();
+
+    let enc_outer_start = state.get_region().get_start_key().to_vec();
+    let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+    let keyspace_id = if ApiV2::parse_key_mode(&outer_start) == KeyMode::Txn {
+        ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start))
+    } else {
+        0
+    };
+    keyspace_id
+}
+
+// For backward compatibility, try get keyspace encryption_key first. If not
+// exist, get from region encryption_key.
+pub fn get_region_encryption_key<EK: KvEngine>(
+    engine: &EK,
+    region_id: u64,
+) -> Option<EncryptionKey> {
+    let master_key = engine.get_master_key().unwrap();
+    let keyspace_id = get_keyspace_id(engine, region_id);
+    let keyspace_encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
+    engine
+        .get_value_cf(CF_RAFT, &keyspace_encryption_key)
+        .unwrap()
+        .map_or_else(
+            || {
+                let region_encryption_key = keys::region_encryption_key_key(region_id);
+                engine
+                    .get_value_cf(CF_RAFT, &region_encryption_key)
+                    .unwrap()
+                    .map(|k| master_key.decrypt_encryption_key(&k).unwrap())
+            },
+            |k| Some(master_key.decrypt_encryption_key(&k).unwrap()),
+        )
+}
+
+// For backward compatibility, try get keyspace inner_key first. If not exist,
+// get from region inner_key.
+pub fn get_region_inner_key_off<EK: KvEngine>(engine: &EK, region_id: u64) -> usize {
+    let keyspace_id = get_keyspace_id(engine, region_id);
+    let keyspace_inner_key = keys::keyspace_inner_key_off_key(keyspace_id);
+    engine
+        .get_value_cf(CF_RAFT, &keyspace_inner_key)
+        .unwrap()
+        .map_or_else(
+            || {
+                let region_inner_key = keys::region_inner_key_off_key(region_id);
+                engine
+                    .get_value_cf(CF_RAFT, &region_inner_key)
+                    .unwrap()
+                    .map(|k| u32::from_be_bytes(k[0..4].try_into().unwrap()) as usize)
+                    .unwrap_or_default()
+            },
+            |k| u32::from_be_bytes(k[0..4].try_into().unwrap()) as usize,
+        )
+}
+
+pub fn get_region_range<EK: KvEngine>(engine: &EK, region_id: u64) -> (Vec<u8>, Vec<u8>) {
+    let region_state_key = keys::region_state_key(region_id);
+    let mut state = RegionLocalState::default();
+    engine
+        .get_value_cf(CF_RAFT, &region_state_key)
+        .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
+        .unwrap_or_default();
+
+    let enc_outer_start = state.get_region().get_start_key().to_vec();
+    let enc_outer_end = state.get_region().get_end_key().to_vec();
+    let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
+    let outer_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
+    (outer_start, outer_end)
 }
 
 #[cfg(test)]

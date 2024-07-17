@@ -90,7 +90,7 @@ use crate::{
         peer_storage,
         transport::Transport,
         util,
-        util::{get_keyspace_id, is_initial_msg, Blacklist, RegionReadProgressRegistry},
+        util::{is_initial_msg, Blacklist, RegionReadProgressRegistry},
         worker::{
             AutoSplitController, CleanupRunner, CleanupSstRunner, CleanupSstTask, CleanupTask,
             CompactRunner, CompactTask, ConsistencyCheckRunner, ConsistencyCheckTask,

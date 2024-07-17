@@ -93,7 +93,10 @@ use crate::{
         metrics::*,
         msg::{Callback, ErrorCallback, PeerMsg, ReadResponse, SignificantMsg},
         peer::Peer,
-        peer_storage::{load_peer_txn_file_locks, write_initial_apply_state, write_peer_state},
+        peer_storage::{
+            get_region_encryption_key, load_peer_txn_file_locks, write_initial_apply_state,
+            write_peer_state,
+        },
         rlog,
         util::{
             self, admin_cmd_epoch_lookup, check_flashback_state, check_req_region_epoch,
@@ -1210,49 +1213,6 @@ where
         }
     }
 
-    fn get_keyspace_id(engine: &EK, region_id: u64) -> u32 {
-        let region_state_key = keys::region_state_key(region_id);
-        let mut state = RegionLocalState::default();
-        engine
-            .get_value_cf(CF_RAFT, &region_state_key)
-            .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
-            .unwrap_or_default();
-
-        let enc_outer_start = state.get_region().get_start_key().to_vec();
-        let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
-        let keyspace_id = if ApiV2::parse_key_mode(&outer_start) == KeyMode::Txn {
-            ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start))
-        } else {
-            0
-        };
-        keyspace_id
-    }
-
-    // For backward compatibility, try get keyspace encryption_key first. If not
-    // exist, get from region encryption_key.
-    fn get_region_encryption_key(engine: &EK, region_id: u64) -> EncryptionKey {
-        let master_key = engine.get_master_key().unwrap();
-        let keyspace_id = Self::get_keyspace_id(engine, region_id);
-        let keyspace_encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
-        engine
-            .get_value_cf(CF_RAFT, &keyspace_encryption_key)
-            .unwrap()
-            .map_or_else(
-                || {
-                    let region_encryption_key = keys::region_encryption_key_key(region_id);
-                    engine
-                        .get_value_cf(CF_RAFT, &region_encryption_key)
-                        .unwrap()
-                        .map(|k| master_key.decrypt_encryption_key(&k).unwrap())
-                        .expect(&format!(
-                            "encryption_key is not found for region: {}",
-                            region_id
-                        ))
-                },
-                |k| master_key.decrypt_encryption_key(&k).unwrap(),
-            )
-    }
-
     fn parse_cmd(&mut self, entry: &eraftpb::Entry, ctx: &ApplyContext<EK>) -> RaftCmdRequest {
         let mut data = entry.get_data();
         let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
@@ -1264,9 +1224,12 @@ where
             if self.encryption_key.is_none() {
                 // fetch encryption key from kv_engine
                 let engine = &ctx.engine;
-                self.encryption_key = Some(Self::get_region_encryption_key(engine, region_id))
+                self.encryption_key = get_region_encryption_key(engine, region_id)
             }
-            let encryption_key = self.encryption_key.as_ref().unwrap();
+            let encryption_key = self.encryption_key.as_ref().expect(&format!(
+                "encryption_key is not found for region: {}",
+                region_id
+            ));
             let key_ver = data.get_u32();
             self.decryption_buf.truncate(0);
             encryption_key.decrypt(
