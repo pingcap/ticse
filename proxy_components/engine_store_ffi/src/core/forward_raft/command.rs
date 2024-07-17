@@ -10,7 +10,12 @@ use kvengine::{
 };
 use kvenginepb::TxnFileRef;
 use kvproto::raft_serverpb::RaftTruncatedState;
-use raftstore::coprocessor::ObserverContext;
+use raftstore::{
+    coprocessor::ObserverContext,
+    store::peer_storage::{
+        get_keyspace_id, get_region_encryption_key, get_region_inner_key_off, get_region_range,
+    },
+};
 use txn_types::TimeStamp;
 
 use crate::core::{common::*, ProxyForwarder};
@@ -512,70 +517,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         !self.maybe_fast_path_tick(&msg)
     }
 
-    fn get_region_encryption_key(&self, keyspace_id: u32) -> Option<EncryptionKey> {
-        let master_key = self.engine.get_master_key().unwrap();
-        let encryption_key = keys::keyspace_encryption_key_key(keyspace_id);
-        self.engine
-            .get_value_cf(CF_RAFT, &encryption_key)
-            .map(|k| k.map(|data| master_key.decrypt_encryption_key(&data).unwrap()))
-            .unwrap_or_default()
-    }
-
-    fn get_keyspace_id(&self, region_id: u64) -> u32 {
-        let region_state_key = keys::region_state_key(region_id);
-        let mut state = RegionLocalState::default();
-        self.engine
-            .get_value_cf(CF_RAFT, &region_state_key)
-            .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
-            .unwrap_or_default();
-
-        let enc_outer_start = state.get_region().get_start_key().to_vec();
-        let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
-        let keyspace_id = if ApiV2::parse_key_mode(&outer_start) == KeyMode::Txn {
-            ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&outer_start))
-        } else {
-            0
-        };
-        keyspace_id
-    }
-
-    fn get_region_range(&self, region_id: u64) -> (Vec<u8>, Vec<u8>) {
-        let region_state_key = keys::region_state_key(region_id);
-        let mut state = RegionLocalState::default();
-        self.engine
-            .get_value_cf(CF_RAFT, &region_state_key)
-            .map(|k| k.map(|s| state.merge_from_bytes(&s).unwrap()))
-            .unwrap_or_default();
-
-        let enc_outer_start = state.get_region().get_start_key().to_vec();
-        let enc_outer_end = state.get_region().get_end_key().to_vec();
-        let outer_start = Key::from_encoded_slice(&enc_outer_start).to_raw().unwrap();
-        let outer_end = Key::from_encoded_slice(&enc_outer_end).to_raw().unwrap();
-        (outer_start, outer_end)
-    }
-
-    fn get_region_inner_key_off(&self, region_id: u64) -> usize {
-        let keyspace_id = self.get_keyspace_id(region_id);
-        let keyspace_inner_key = keys::keyspace_inner_key_off_key(keyspace_id);
-        let inner_key_off = self
-            .engine
-            .get_value_cf(CF_RAFT, &keyspace_inner_key)
-            .map(|k| {
-                k.map(|s| u32::from_be_bytes(s[0..4].try_into().unwrap()) as usize)
-                    .unwrap()
-            })
-            .unwrap_or_default();
-        inner_key_off
-    }
-
     fn exec_txn_file_ref(
         &self,
         write_cmds: &mut Vec<WriteCmd>,
         region_id: u64,
         txn_file_ref: TxnFileRef,
     ) {
-        let keyspace_id = self.get_keyspace_id(region_id);
-        let encryption_key = self.get_region_encryption_key(keyspace_id);
+        let keyspace_id = get_keyspace_id(&self.engine, region_id);
+        let encryption_key = get_region_encryption_key(&self.engine, region_id);
         let shard_ver = txn_file_ref.shard_ver;
         let start_ts = txn_file_ref.start_ts;
         info!(
@@ -625,9 +574,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
         }
         let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        let inner_key_off = self.get_region_inner_key_off(region_id);
+        let inner_key_off = get_region_inner_key_off(&self.engine, region_id);
         let key_prefix = &keyspace_prefix[..inner_key_off];
-        let (outer_start, outer_end) = self.get_region_range(region_id);
+        let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start, inner_key_off),
             InnerKey::from_outer_end_key(&outer_end, inner_key_off),
@@ -669,9 +618,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
-        let inner_key_off = self.get_region_inner_key_off(region_id);
+        let inner_key_off = get_region_inner_key_off(&self.engine, region_id);
         let key_prefix = &keyspace_prefix[..inner_key_off];
-        let (outer_start, outer_end) = self.get_region_range(region_id);
+        let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start, inner_key_off),
             InnerKey::from_outer_end_key(&outer_end, inner_key_off),
@@ -711,9 +660,9 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         );
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let mut iter = TxnFileIterator::new(txn_file.clone(), false);
-        let inner_key_off = self.get_region_inner_key_off(region_id);
+        let inner_key_off = get_region_inner_key_off(&self.engine, region_id);
         let key_prefix = &keyspace_prefix[..inner_key_off];
-        let (outer_start, outer_end) = self.get_region_range(region_id);
+        let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start, inner_key_off),
             InnerKey::from_outer_end_key(&outer_end, inner_key_off),
