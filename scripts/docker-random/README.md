@@ -116,5 +116,4 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
     ./docker-stop-random.sh
     ```
 
-   Note that the `--test` argument must be the same with the values when
-   running `docker-run-random.sh`.
+   Note that the `--test` argument must be the same with the values when running `docker-run-random.sh`.
