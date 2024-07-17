@@ -112,7 +112,7 @@ fn test_random_with_tidb() {
                 TIDB_HEALTHY_TIMEOUT,
                 TIDB_LOG_LEVEL,
             )
-                .await
+            .await
         })
     };
     let start_tiflash = {
