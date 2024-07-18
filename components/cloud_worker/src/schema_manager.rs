@@ -412,8 +412,9 @@ impl SchemaManager {
                     // reset to 0 after restoration. In this case, we should remove the old
                     // schema file and try to rebuild it in next loop.
                     if let Some((_, files)) = self.meta_file.remove_keyspace(keyspace_id) {
-                        let file_ids = files.iter().map(|f| f.0).collect();
-                        remove_schema_file_from_local(&self.config.dir, keyspace_id, file_ids);
+                        let file_ids: Vec<u64> = files.iter().map(|f| f.0).collect();
+                        remove_schema_file_from_local(&self.config.dir, keyspace_id, &file_ids)
+                            .unwrap();
                     }
                     continue;
                 }
