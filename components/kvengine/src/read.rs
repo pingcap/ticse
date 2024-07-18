@@ -250,38 +250,39 @@ impl SnapAccess {
         txn_chunk_manager: TxnChunkManager,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<CfTable>> {
-        let count = mem_data.get_u32_le();
         let mut mem_tbls = vec![];
-        let mut pending_txn_file_idxes = vec![];
         let mut pending_txn_file_refs = vec![];
+        // Position mapping from `pending_txn_file_refs` -> `mem_tbls`.
+        let mut pending_txn_file_idxes = vec![];
+
+        let count = mem_data.get_u32_le();
         for _ in 0..count {
             let mem_tbl_type = mem_data.get_u8();
             match mem_tbl_type {
                 MEM_TABLE_SKIP_LIST_TYPE_ID => {
                     let mem_size = mem_data.get_u64_le() as usize;
-                    if mem_size > 0 {
-                        let skl_data = &mem_data[..mem_size];
-                        mem_data.advance(mem_size);
+                    let skl_data = &mem_data[..mem_size];
+                    mem_data.advance(mem_size);
 
-                        if mem_tbls.is_empty() {
-                            mem_tbls.push(CfTable::new());
-                        }
-                        let mem_tbl = mem_tbls.last_mut().unwrap();
-                        debug_assert!(mem_tbl.get_cf(WRITE_CF).get_skl().is_empty());
-
-                        Self::construct_skip_list(skl_data, inner_key_off, mem_tbl)?;
+                    if mem_tbls.is_empty() {
+                        mem_tbls.push(CfTable::new());
                     }
+                    let mem_tbl = mem_tbls.last_mut().unwrap();
+                    debug_assert!(mem_tbl.get_cf(WRITE_CF).get_skl().is_empty());
+
+                    Self::construct_skip_list(skl_data, inner_key_off, mem_tbl)?;
                 }
                 MEM_TABLE_TXN_FILE_TYPE_ID => {
                     mem_tbls.push(CfTable::new());
+
                     let msg_len = mem_data.get_u32_le() as usize;
                     let msg_data = &mem_data[..msg_len];
                     mem_data.advance(msg_len);
+
                     let mut txn_file_ref = TxnFileRef::default();
                     box_try!(txn_file_ref.merge_from_bytes(msg_data));
-
-                    pending_txn_file_idxes.push(mem_tbls.len() - 1);
                     pending_txn_file_refs.push(txn_file_ref);
+                    pending_txn_file_idxes.push(mem_tbls.len() - 1);
                 }
                 _ => {
                     return Err(Error::RemoteRead(format!(
@@ -903,6 +904,7 @@ impl SnapAccessCore {
 
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */ + U32_SIZE /* count */);
         let mem_tbls = self.get_mem_tables_group_by_type(WRITE_CF, &inner_ranges);
+        debug_assert!(!mem_tbls.is_empty());
 
         if mem_tbls.len() == 1 {
             // For backward compatible.
@@ -1024,6 +1026,10 @@ impl SnapAccessCore {
         }
         if !skls.is_empty() {
             mem_tbls.push(MemTableInnerType::SkipLists(skls))
+        }
+
+        if mem_tbls.is_empty() {
+            mem_tbls.push(MemTableInnerType::SkipLists(vec![]));
         }
         mem_tbls
     }
@@ -1520,7 +1526,7 @@ const MEM_TABLE_TXN_FILE_TYPE_ID: u8 = 1;
 pub struct MemTablesWithPendingTxnFiles {
     mem_tbls: Vec<CfTable>,
     pending_txn_file_refs: Vec<TxnFileRef>,
-    // The mapping of txn file ref to position in `mem_tbls`.
+    // Position mapping from `pending_txn_file_refs` -> `mem_tbls`.
     pending_txn_file_idxes: Vec<usize>,
 }
 
@@ -1561,7 +1567,6 @@ mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
         iter::Iterator,
-        ops,
         ops::Deref,
         sync::Arc,
     };
@@ -1705,15 +1710,15 @@ mod tests {
 
     fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
         prop_oneof![
-            (prop::collection::vec(0..MAX_I, 1..20usize), any::<bool>())
+            (prop::collection::vec(1..MAX_I, 0..=20usize), any::<bool>())
                 .prop_map(|(batch, switch)| MemTableOp::WriteBatch(batch, switch)),
-            prop::collection::vec(0..MAX_I, 1..20usize).prop_map(MemTableOp::WriteTxnFile),
+            prop::collection::vec(1..MAX_I, 0..=20usize).prop_map(MemTableOp::WriteTxnFile),
         ]
     }
 
     prop_compose! {
         fn arb_mem_table_ops(size: usize)
-            (ops in prop::collection::vec(mem_table_op_strategy(), 1..size))
+            (ops in prop::collection::vec(mem_table_op_strategy(), 0..=size))
             -> Vec<MemTableOp> {
             ops
         }
@@ -1721,12 +1726,11 @@ mod tests {
 
     // [10, 20, 30, 40, 50] -> [(10, 20), (30, 40)]
     fn query_ranges() -> impl Strategy<Value = Vec<(usize, usize)>> {
-        prop::collection::vec(0..MAX_I, 0..10usize).prop_map(|mut is| -> Vec<(usize, usize)> {
+        prop::collection::vec(0..MAX_I + 1, 0..=10usize).prop_map(|mut is| -> Vec<(usize, usize)> {
             is.sort();
-            is.dedup();
             let ranges = is
                 .chunks_exact(2)
-                .map(|chunk| (chunk[0], chunk[1]))
+                .filter_map(|chunk| (chunk[0] != chunk[1]).then_some((chunk[0], chunk[1])))
                 .collect::<Vec<_>>();
             if ranges.is_empty() {
                 vec![(0, MAX_I)]
@@ -1758,7 +1762,10 @@ mod tests {
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
 
-            let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(_)));
+            let has_txn_file = ops.iter().any(|op| match op {
+                MemTableOp::WriteTxnFile(is) if !is.is_empty() => true,
+                _ => false,
+            });
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
@@ -1834,14 +1841,6 @@ mod tests {
         inner: BTreeMap<Bytes, String>,
     }
 
-    impl ops::Deref for RefStore {
-        type Target = BTreeMap<Bytes, String>;
-
-        fn deref(&self) -> &Self::Target {
-            &self.inner
-        }
-    }
-
     impl RefStore {
         fn put(&mut self, key: OwnedInnerKey, val: String) {
             self.inner.insert(key.into_inner(), val);
@@ -1862,6 +1861,10 @@ mod tests {
             }
             new_store
         }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
     }
 
     fn make_mem_tables(
@@ -1873,7 +1876,7 @@ mod tests {
         let mut mem_tbls = vec![CfTable::new()];
         let mut ref_store = RefStore::default();
         let mut wb = crate::table::memtable::WriteBatch::new();
-        let mut txn_chunk_id = 1000;
+        let mut next_txn_chunk_id = 1000;
 
         let switch_mem_table = |mem_tbls: &mut Vec<CfTable>| {
             let mut new_mem_tbls = Vec::with_capacity(mem_tbls.len() + 1);
@@ -1908,9 +1911,9 @@ mod tests {
                     is.dedup();
                     let mut txn_chunks = vec![];
                     for chunk in is.chunks(3) {
-                        txn_chunk_id += 1;
+                        next_txn_chunk_id += 1;
                         let mut builder = TxnChunkBuilder::new(
-                            txn_chunk_id,
+                            next_txn_chunk_id,
                             10,
                             enc_key.cloned(),
                             KEYSPACE_ID,
@@ -1926,27 +1929,29 @@ mod tests {
                         builder.finish(&mut chunk_data);
 
                         let opts = dfs::Options::default().with_type(dfs::FileType::TxnChunk);
-                        block_on(dfs.create(txn_chunk_id, chunk_data.clone().into(), opts))
+                        block_on(dfs.create(next_txn_chunk_id, chunk_data.clone().into(), opts))
                             .unwrap();
 
-                        let chunk_file = Arc::new(InMemFile::new(txn_chunk_id, chunk_data.into()));
+                        let chunk_file = Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
                         let txn_chunk = TxnChunk::new(chunk_file, None, enc_key.cloned()).unwrap();
                         txn_chunks.push(txn_chunk);
                     }
 
-                    let id = TxnFileId::new(1, 1, start_ts);
-                    let lower_bound = InnerKey::from_inner_buf(b"");
-                    let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
-                    let txn_ctx = TxnCtx::new(
-                        user_meta.to_array().to_vec().into(),
-                        Default::default(),
-                        start_ts,
-                        lower_bound,
-                        upper_bound,
-                    );
-                    let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
-                    mem_tbls[0] = mem_tbls[0].add_write_cf_txn_files(txn_file);
-                    switch_mem_table(&mut mem_tbls);
+                    if !txn_chunks.is_empty() {
+                        let id = TxnFileId::new(1, 1, start_ts);
+                        let lower_bound = InnerKey::from_inner_buf(b"");
+                        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+                        let txn_ctx = TxnCtx::new(
+                            user_meta.to_array().to_vec().into(),
+                            Default::default(),
+                            start_ts,
+                            lower_bound,
+                            upper_bound,
+                        );
+                        let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
+                        mem_tbls[0] = mem_tbls[0].add_write_cf_txn_files(txn_file);
+                        switch_mem_table(&mut mem_tbls);
+                    }
                 }
             }
         }
