@@ -1762,10 +1762,7 @@ mod tests {
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
 
-            let has_txn_file = ops.iter().any(|op| match op {
-                MemTableOp::WriteTxnFile(is) if !is.is_empty() => true,
-                _ => false,
-            });
+            let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(is) if !is.is_empty()));
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
