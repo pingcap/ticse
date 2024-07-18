@@ -535,8 +535,8 @@ async fn prepare_tpcc(
                 tpc.prepare(TPCC_THREADS).await.unwrap();
                 tpc.check().await.unwrap();
 
-                // Use txn file during preparation only.
-                // As using optimistic transaction for TPC-C will meet lots of write conflicts.
+                // Use txn file during preparation only. As using optimistic transaction for
+                // TPC-C will meet lots of write conflicts.
                 if use_txn_file {
                     let sql = "SET GLOBAL tidb_txn_mode = 'pessimistic'";
                     info!("{} executing sql", tag; "sql" => &sql);
