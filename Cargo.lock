@@ -8016,6 +8016,7 @@ dependencies = [
  "futures 0.3.28",
  "grpcio",
  "grpcio-health",
+ "hex 0.4.2",
  "http",
  "hyper",
  "keys",
