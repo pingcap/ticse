@@ -15,16 +15,16 @@ MAKE_BIN_ARGS=""
 GIT_UPDATE=1
 
 show_help() {
-  echo "Usage: $0 [OPTIONS]"
-  echo "OPTIONS:"
-  echo "  --work-dir DIR                  Set the work directory"
-  echo "  --concurrency NUM               Set the concurrency"
-  echo "  --cpu NUM                       Set the CPU"
-  echo "  --memory NUM                    Set the memory"
-  echo "  --memory-profile                Enable memory profile"
-  echo "  --make-bin \"[MAKE OPTIONS]\"     make-bin.sh arguments"
-  echo "  --git-no-update                 Do not update git"
-  echo "  -- [RUN OPTIONS]                docker-run-random.sh arguments"
+    echo "Usage: $0 [OPTIONS]"
+    echo "OPTIONS:"
+    echo "  --work-dir DIR                  Set the work directory"
+    echo "  --concurrency NUM               Set the concurrency"
+    echo "  --cpu NUM                       Set the CPU"
+    echo "  --memory NUM                    Set the memory"
+    echo "  --memory-profile                Enable memory profile"
+    echo "  --make-bin \"[MAKE OPTIONS]\"     make-bin.sh arguments"
+    echo "  --git-no-update                 Do not update git"
+    echo "  -- [RUN OPTIONS]                docker-run-random.sh arguments"
 }
 
 while [ $# -gt 0 ]; do
@@ -58,6 +58,10 @@ while [ $# -gt 0 ]; do
     --)
         shift
         break
+        ;;
+    --help)
+        show_help
+        exit 0
         ;;
     *)
         show_help
