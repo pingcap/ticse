@@ -1932,7 +1932,8 @@ mod tests {
                         block_on(dfs.create(next_txn_chunk_id, chunk_data.clone().into(), opts))
                             .unwrap();
 
-                        let chunk_file = Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
+                        let chunk_file =
+                            Arc::new(InMemFile::new(next_txn_chunk_id, chunk_data.into()));
                         let txn_chunk = TxnChunk::new(chunk_file, None, enc_key.cloned()).unwrap();
                         txn_chunks.push(txn_chunk);
                     }
