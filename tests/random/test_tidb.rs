@@ -540,7 +540,7 @@ async fn prepare_tpcc(
                 if use_txn_file {
                     let sql = "SET GLOBAL tidb_txn_mode = 'pessimistic'";
                     info!("{} executing sql", tag; "sql" => &sql);
-                    sqlx::query(&sql).execute(&pool).await.unwrap();
+                    sqlx::query(sql).execute(&pool).await.unwrap();
                 }
             }
         };
