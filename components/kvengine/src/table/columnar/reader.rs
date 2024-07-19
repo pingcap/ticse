@@ -928,6 +928,10 @@ impl ColumnarReader for ColumnarRowTableReader {
                 };
                 txn_id_col.push_value(&txn_id.to_le_bytes());
             }
+            // TODO: support blob value.
+            if value.is_blob_ref() {
+                return Err(table::Error::Other(format!("blob value is not supported")));
+            }
             let row_value = value.get_value();
             let is_deleted = row_value.is_empty();
             block.versions.push_version(version, is_deleted);
