@@ -16,6 +16,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use http::StatusCode;
 use hyper::Client;
+use itertools::{Either, Itertools};
 use kvenginepb::{self as pb, TableDelete};
 use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
@@ -3408,7 +3409,7 @@ fn compact_columnar_l0_files(
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(0, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts);
     }
     let mut errors = vec![];
     for _ in 0..cnt {
@@ -3426,11 +3427,123 @@ fn compact_columnar_l0_files(
 }
 
 fn compact_columnar_l1_files(
-    _ctx: &CompactionCtx,
-    _columnar_compaction: &ColumnarCompaction,
-    _allocate_id: &mut dyn FnMut() -> u64,
+    ctx: &CompactionCtx,
+    columnar_compaction: &ColumnarCompaction,
+    allocate_id: &mut dyn FnMut() -> u64,
 ) -> Result<pb::ColumnarCompaction> {
-    unimplemented!()
+    let mut ret = pb::ColumnarCompaction::default();
+    let fs = &ctx.dfs;
+    let schema_file_data = load_table_files(
+        &[columnar_compaction.schema_file_id],
+        fs.clone(),
+        dfs::Options::default().with_type(FileType::Schema),
+        ctx.local_dir.as_ref(),
+        false,
+    )?
+    .pop()
+    .unwrap();
+    let schema_file = SchemaFile::open(schema_file_data)?;
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let tbl_changes = ret.mut_columnar_change();
+    let (l1_col_file_ids, l2_col_file_ids): (Vec<u64>, Vec<u64>) = columnar_compaction
+        .source_columnar_files
+        .iter()
+        .partition_map(|f| {
+            if f.0 == 1 {
+                Either::Left(f.1)
+            } else if f.0 == 2 {
+                Either::Right(f.1)
+            } else {
+                panic!("invalid file level {}", f.0);
+            }
+        });
+    let l1_tbl_files = load_table_files(
+        &l1_col_file_ids,
+        fs.clone(),
+        opts,
+        ctx.local_dir.as_ref(),
+        false,
+    )?;
+    if l1_tbl_files.is_empty() {
+        return Ok(ret);
+    }
+    let l1_tbls = files_to_columnar_tables(l1_tbl_files);
+    let smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
+    let biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
+    for tbl in &l1_tbls {
+        let mut tbl_delete = pb::TableDelete::default();
+        tbl_delete.set_id(tbl.get_file().id());
+        tbl_delete.set_level(1);
+        tbl_changes.mut_table_deletes().push(tbl_delete);
+    }
+
+    let l2_tbl_files = load_table_files(
+        &l2_col_file_ids,
+        fs.clone(),
+        opts,
+        ctx.local_dir.as_ref(),
+        false,
+    )?;
+    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files);
+    l2_tbls.retain(|t| t.get_smallest() >= smallest && t.get_biggest() <= biggest);
+    for tbl in &l2_tbls {
+        let mut tbl_delete = pb::TableDelete::default();
+        tbl_delete.set_id(tbl.get_file().id());
+        tbl_delete.set_level(2);
+        tbl_changes.mut_table_deletes().push(tbl_delete);
+    }
+
+    let overlap_tables = schema_file.overlap_tables(smallest, biggest);
+    if overlap_tables.is_empty() {
+        return Ok(ret);
+    }
+    let mut file_builder = ColumnarFileBuilder::new(allocate_id(), None);
+    let (tx, rx) = mpsc::bounded(ctx.req.file_ids.len());
+    let mut cnt = 0;
+    for table_id in overlap_tables {
+        let schema = schema_file.get_table(table_id).unwrap();
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for columnar_file in &l1_tbls {
+            let reader =
+                ColumnarTableReader::new(columnar_file, table_id, schema.columns.clone(), false);
+            readers.push(Box::new(reader));
+        }
+        for columnar_file in &l2_tbls {
+            let reader =
+                ColumnarTableReader::new(columnar_file, table_id, schema.columns.clone(), false);
+            readers.push(Box::new(reader));
+        }
+        let mut merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        compact_table_for_columnar(
+            ctx,
+            &mut merge_reader,
+            &mut file_builder,
+            schema,
+            2,
+            &mut cnt,
+            tx.clone(),
+            &columnar_compaction.columnar_config,
+            allocate_id,
+        )?;
+    }
+    if file_builder.num_tables() > 0 {
+        cnt += 1;
+        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts);
+    }
+    let mut errors = vec![];
+    for _ in 0..cnt {
+        match rx.recv().unwrap() {
+            Err(err) => errors.push(err),
+            Ok(tbl_create) => {
+                tbl_changes.mut_table_creates().push(tbl_create);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+
+    Ok(ret)
 }
 
 pub(crate) enum CompactMsg {
