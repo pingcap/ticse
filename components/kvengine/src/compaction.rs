@@ -23,7 +23,7 @@ use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
 use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
-use tikv_util::mpsc::{self, Sender};
+use tikv_util::mpsc;
 
 use crate::{
     dfs,
@@ -565,9 +565,15 @@ impl Engine {
             Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).transpose(),
             Some(CompactionPriority::TrimOverBound) => self.trim_over_bound(&shard).transpose(),
             Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard),
-            Some(CompactionPriority::ColumnarL0 { .. }) => None,
-            Some(CompactionPriority::ColumnarL1Plus { .. }) => None,
-            Some(CompactionPriority::ColumnarMajor { .. }) => None,
+            Some(CompactionPriority::ColumnarL0 { .. }) => {
+                self.trigger_columnar_l0_compaction(&shard)
+            }
+            Some(CompactionPriority::ColumnarL1 { .. }) => {
+                self.trigger_columnar_l1_compaction(&shard)
+            }
+            Some(CompactionPriority::ColumnarMajor { .. }) => {
+                self.trigger_columnar_major_compaction(&shard)
+            }
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
                 store_bool(&shard.compacting, false);
@@ -1446,7 +1452,6 @@ impl Engine {
                 bt_config.map_or(usize::MAX, |bt_config| bt_config.max_blob_table_size),
                 sst_config.max_table_size,
             );
-        // TODO: calculate the number of files for columnar.
         self.set_alloc_ids_for_request(
             &mut req,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
@@ -1532,10 +1537,10 @@ impl Engine {
     pub(crate) fn trigger_columnar_l1_compaction(
         &self,
         shard: &Shard,
-        level: usize,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
+        let level = 1;
         let l1_tbls = &data.col_levels.levels[1].files;
         if l1_tbls.is_empty() {
             info!(
@@ -1602,7 +1607,7 @@ impl Engine {
         let snap_version = shard.get_snap_version();
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         let columnar_compaction = ColumnarCompaction {
-            level: 1,
+            level,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             snap_version,
             source_row_files: vec![],
@@ -1636,7 +1641,7 @@ pub(crate) enum CompactionPriority {
     TrimOverBound,
     L0ToColumnar,
     ColumnarL0 { score: f64 },
-    ColumnarL1Plus { score: f64, level: usize },
+    ColumnarL1 { score: f64 },
     ColumnarMajor { score: f64 },
 }
 
@@ -1651,7 +1656,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => f64::MAX,
             CompactionPriority::L0ToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
-            CompactionPriority::ColumnarL1Plus { score, .. } => *score,
+            CompactionPriority::ColumnarL1 { score } => *score,
             CompactionPriority::ColumnarMajor { score } => *score,
         }
     }
@@ -1666,7 +1671,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => -1,
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
-            CompactionPriority::ColumnarL1Plus { level, .. } => *level as isize,
+            CompactionPriority::ColumnarL1 { .. } => 1,
             CompactionPriority::ColumnarMajor { .. } => -1,
         }
     }
@@ -1681,7 +1686,7 @@ impl CompactionPriority {
             CompactionPriority::TrimOverBound => -1,
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
-            CompactionPriority::ColumnarL1Plus { .. } => -1,
+            CompactionPriority::ColumnarL1 { .. } => -1,
             CompactionPriority::ColumnarMajor { .. } => -1,
         }
     }
@@ -3010,7 +3015,7 @@ fn compact_table_for_columnar(
     merge_reader.seek(&[])?;
     let mut res = merge_reader.read(&mut block, columnar_config.pack_max_row_count)?;
     let mut row_count = 0;
-    let mut tbl_builder = ColumnarTableBuilder::new(schema.clone(), columnar_config.clone(), false);
+    let mut tbl_builder = ColumnarTableBuilder::new(schema.clone(), *columnar_config, false);
     let mut block_offset = 0;
     while res > 0 {
         row_count += res;
@@ -3023,8 +3028,7 @@ fn compact_table_for_columnar(
                 *cnt += 1;
                 persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
                 file_builder.reset(allocate_id());
-                tbl_builder =
-                    ColumnarTableBuilder::new(schema.clone(), columnar_config.clone(), false);
+                tbl_builder = ColumnarTableBuilder::new(schema.clone(), *columnar_config, false);
             }
         } else {
             block.reset();

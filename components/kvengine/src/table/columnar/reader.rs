@@ -930,7 +930,9 @@ impl ColumnarReader for ColumnarRowTableReader {
             }
             // TODO: support blob value.
             if value.is_blob_ref() {
-                return Err(table::Error::Other(format!("blob value is not supported")));
+                return Err(table::Error::Other(
+                    "blob value is not supported".to_string(),
+                ));
             }
             let row_value = value.get_value();
             let is_deleted = row_value.is_empty();

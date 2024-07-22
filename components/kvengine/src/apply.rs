@@ -232,6 +232,8 @@ impl EngineCore {
         {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, &cs);
+            } else if cs.has_columnar_compaction() {
+                self.apply_columnar_compaction(&shard, &cs);
             } else if cs.has_destroy_range() {
                 self.apply_destroy_range(&shard, &cs);
             } else if cs.has_truncate_ts() {

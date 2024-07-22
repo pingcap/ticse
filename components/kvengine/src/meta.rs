@@ -227,6 +227,10 @@ impl ShardMeta {
             self.apply_compaction(cs.get_compaction());
             return;
         }
+        if cs.has_columnar_compaction() {
+            self.apply_columnar_compaction(cs.get_columnar_compaction());
+            return;
+        }
         if cs.has_destroy_range() {
             self.apply_destroy_range(cs);
             return;

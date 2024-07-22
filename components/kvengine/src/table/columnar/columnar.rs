@@ -437,6 +437,10 @@ impl ColumnarFile {
     pub fn get_l0_version(&self) -> Option<u64> {
         self.core.l0_version
     }
+
+    pub fn size(&self) -> u64 {
+        self.core.file.size()
+    }
 }
 
 struct ColumnarFileCore {
