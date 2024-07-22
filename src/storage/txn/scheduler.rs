@@ -1803,7 +1803,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                         .get(tag)
                                         .prepare
                                         .observe(prepare_dur.as_secs_f64());
-                                    info!("prepare txn file chunks";
+                                    debug!("prepare txn file chunks";
                                         "region_id" => region_id,
                                         "cid" => cid,
                                         "chunks_id" => ?chunks_id,

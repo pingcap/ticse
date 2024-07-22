@@ -321,7 +321,7 @@ impl Engine {
             TxnFileRefPropertyHelper::from_property(shard.get_property(TXN_FILE_REF)).unwrap();
         let (is_commit, is_rollback) = prop.merge_txn_file_ref(&tag, &wb_ref);
         shard.properties.set(TXN_FILE_REF, &prop.marshall());
-        info!("{} merge txn file ref", tag; "wb_ref" => ?wb_ref, "prop" => ?prop);
+        debug!("{} merge txn file ref", tag; "wb_ref" => ?wb_ref, "prop" => ?prop);
         (is_commit, is_rollback)
     }
 
