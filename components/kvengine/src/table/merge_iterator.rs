@@ -56,10 +56,17 @@ impl Iterator for MergeIterator<'_> {
         if !self.bigger.valid {
             return false;
         }
-        debug_assert!(self.smaller.ver > self.bigger.ver);
         if self.smaller.ver < self.bigger.ver {
             return false;
         }
+        debug_assert!(
+            self.smaller.ver != self.bigger.ver,
+            "smaller {:?}:{}, bigger {:?}:{}",
+            self.smaller.iter.key(),
+            self.smaller.ver,
+            self.bigger.iter.key(),
+            self.bigger.ver
+        );
         if self.smaller.ver == self.bigger.ver {
             // have duplicated key in the two iterators.
             if self.bigger.iter.next_version() {
