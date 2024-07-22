@@ -678,7 +678,8 @@ impl TxnFileCommand {
             Err(err @ mvcc::Error(box ErrorInner::TxnLockNotFound { .. })) => {
                 // If the lock is not found, it means the transaction is already committed or
                 // rollbacked by others. We can safely ignore it.
-                info!("process_resolve_txn_lock: txn lock not found"; "err" => ?err, "start_ts" => self.ts());
+                // TODO: use "info" level after the `start_ts = 0` issue is addressed.
+                debug!("process_resolve_txn_lock: txn lock not found"; "err" => ?err, "start_ts" => self.ts());
                 Ok(ProcessResult::Res)
             }
             Err(err) => Err(err),
