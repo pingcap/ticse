@@ -184,10 +184,15 @@ impl EngineCore {
                 &lock_txn_file_refs,
                 encryption_key.clone(),
             )?;
+            let chunks_id = cs
+                .lock_txn_files
+                .iter()
+                .map(|x| x.chunk_ids())
+                .flatten()
+                .collect::<Vec<_>>();
             info!(
                 "{} is preparing change set, load lock txn files", tag;
-                "lock_txn_files" => ?cs.lock_txn_files,
-                "encryption_key" => ?encryption_key,
+                "lock_txn_files" => ?chunks_id,
             );
         }
         cs.schema_file = schema_file;
