@@ -548,7 +548,7 @@ impl EngineCore {
                 if properties.is_none() {
                     // To persist properties of first mem-table.
                     properties = Some(mem_tbl.get_properties().unwrap_or_default());
-                    info!("{} trigger_initial_flush with properties", shard.tag();
+                    debug!("{} trigger_initial_flush with properties", shard.tag();
                         "props" => ?properties,
                         "data_seq" => data_sequence,
                         "base_ver" => base_version);

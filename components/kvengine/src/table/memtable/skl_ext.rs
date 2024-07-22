@@ -32,7 +32,7 @@ impl SkipListExt {
     }
 
     pub fn add_txn_file(&self, txn_file: TxnFile) -> Self {
-        info!(
+        debug!(
             "add txn_file id: {:?}, smallest: {:?}, biggest: {:?}",
             txn_file.id(),
             txn_file.smallest(),

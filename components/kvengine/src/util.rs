@@ -1,5 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::fmt;
+
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
@@ -234,6 +236,17 @@ pub struct TxnFileLocks {
     // Log index on changed. Only used for (debug) assert that seq is increasing.
     seq: u64,
     inner: HashMap<u64 /* txn start_ts */, Bytes /* lock_val_prefix */>,
+}
+
+impl fmt::Display for TxnFileLocks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TxnFileLocks: seq: {}, locks: {:?}",
+            self.seq,
+            self.inner.keys().collect::<Vec<_>>()
+        )
+    }
 }
 
 impl TxnFileLocks {
