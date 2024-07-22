@@ -142,15 +142,16 @@ impl LockResolver {
         // Note: get a new SnapAccess for scan locks.
         let shard = self.en.get_shard(shard_id).unwrap();
         let snap = shard.new_snap_access();
-        let mut reader = CloudReader::new(snap, false);
+        let mut reader = CloudReader::new(snap.clone(), false);
         let start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
         let (kv_pairs, _) = reader.scan_locks(Some(&start), Some(&end), |_| true, 10)?;
         assert!(
             kv_pairs.is_empty(),
-            "{} has more locks to resolve: {:?}",
+            "{} has more locks to resolve: {:?}, {:?}",
             self.tag,
-            kv_pairs
+            kv_pairs,
+            snap.print_locks_info(),
         );
 
         Ok((normal_locks_cnt, txn_file_locks_cnt))

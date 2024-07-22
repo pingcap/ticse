@@ -56,6 +56,7 @@ impl Iterator for MergeIterator<'_> {
         if !self.bigger.valid {
             return false;
         }
+        debug_assert!(self.smaller.ver > self.bigger.ver);
         if self.smaller.ver < self.bigger.ver {
             return false;
         }
@@ -123,6 +124,7 @@ impl<'a> MergeIterator<'a> {
             match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
                 Equal => {
                     self.same_key = true;
+                    debug_assert!(self.smaller.ver != self.bigger.ver);
                     if self.smaller.ver < self.bigger.ver {
                         self.swap();
                     }

@@ -474,6 +474,7 @@ pub fn apply_custom_log_in_recover(
     let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
+    info!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, &custom)?;
     Ok(())
 }

@@ -1022,6 +1022,10 @@ impl SnapAccessCore {
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
     }
+
+    pub fn print_locks_info(&self) {
+        self.data.print_lock_cf(&self.tag);
+    }
 }
 
 pub struct Iterator {
