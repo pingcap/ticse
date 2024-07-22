@@ -182,13 +182,12 @@ impl EngineCore {
                 cs.shard_id,
                 cs.shard_ver,
                 &lock_txn_file_refs,
-                encryption_key.clone(),
+                encryption_key,
             )?;
             let chunks_id = cs
                 .lock_txn_files
                 .iter()
-                .map(|x| x.chunk_ids())
-                .flatten()
+                .flat_map(|x| x.chunk_ids())
                 .collect::<Vec<_>>();
             info!(
                 "{} is preparing change set, load lock txn files", tag;
