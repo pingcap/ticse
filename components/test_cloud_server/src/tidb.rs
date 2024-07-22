@@ -13,6 +13,8 @@ use std::{
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
+use kvengine::dfs::DFSConfig;
+use kvproto::metapb;
 use pd_client::{
     pd_control::{PdControl, PdScheduleConfig},
     PdClient,
@@ -22,7 +24,9 @@ use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tikv_util::{box_err, config::ReadableDuration, info, warn};
 
-use crate::try_wait_result_async;
+use crate::{tiflash::TiFlashServers, try_wait, try_wait_result_async};
+
+const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
@@ -373,15 +377,28 @@ impl TidbServers {
         }
     }
 
-    pub fn start(&self, idx: u16, pd_endpoints: &[String], log_level: &str) {
+    pub fn start(
+        &self,
+        idx: u16,
+        pd_endpoints: &[String],
+        log_level: &str,
+        options: StartTidbOptions,
+    ) {
         let pd_endpoints = pd_endpoints.join(",");
         let log_file = self.data_path.join(format!("tidb-{idx}.log"));
         let slow_log_file = self.data_path.join(format!("tidb-slow-{idx}.log"));
 
         let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
-        let config = TidbConfig {
+        let mut config = TidbConfig {
             keyspace_name: keyspace_name_by_idx(idx),
+            ..Default::default()
         };
+        if let Some(txn_file_min_mutation_size) = options.txn_file_min_mutation_size {
+            config.tikv_client.txn_chunk_writer_addr = options.tikv_worker_addr;
+            config.tikv_client.txn_chunk_writer_concurrency = TXN_CHUNK_WRITER_CONCURRENCY;
+            config.tikv_client.txn_chunk_max_size = options.txn_chunk_max_size;
+            config.tikv_client.txn_file_min_mutation_size = txn_file_min_mutation_size;
+        }
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
@@ -479,11 +496,13 @@ impl TidbCluster {
         tidb_bin: PathBuf,
         tidb_port_base: u16,
         tidb_status_port_base: u16,
+        tiflash_bin: PathBuf,
         pre_alloc_keyspaces: u16,
         security_conf: &SecurityConfig,
     ) -> Self {
         check_binary("pd_server", &pd_bin);
         check_binary("tidb-server", &tidb_bin);
+        check_binary("tiflash", &tiflash_bin);
 
         let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
         let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
@@ -502,13 +521,15 @@ impl TidbCluster {
             base_path.path().to_owned(),
             tidb_port_base,
             tidb_status_port_base,
-            security_mgr,
+            security_mgr.clone(),
         );
+        let tiflash = TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr);
 
         let inner = TidbClusterCore {
             _data_path: base_path,
             pd,
             tidb,
+            tiflash,
         };
 
         Self {
@@ -525,11 +546,19 @@ impl TidbCluster {
     }
 }
 
+#[derive(Default, Clone)]
+pub struct StartTidbOptions {
+    pub tikv_worker_addr: String,
+    pub txn_chunk_max_size: u64,
+    pub txn_file_min_mutation_size: Option<u64>,
+}
+
 pub struct TidbClusterCore {
     _data_path: TempDir,
 
     pub pd: PdServers,
     pub tidb: TidbServers,
+    pub tiflash: TiFlashServers,
 }
 
 impl TidbClusterCore {
@@ -539,13 +568,52 @@ impl TidbClusterCore {
         self.pd.must_healthy(timeout).await;
     }
 
-    pub async fn start_tidb(&self, count: u16, timeout: Duration, log_level: &str) {
+    pub async fn start_tidb(
+        &self,
+        count: u16,
+        timeout: Duration,
+        log_level: &str,
+        options: StartTidbOptions,
+    ) {
         let pd_endpoints = self.pd.endpoints();
         // Start from 1 as keyspace 0 is reserved.
         for idx in 1..=count {
-            self.tidb.start(idx, &pd_endpoints, log_level);
+            self.tidb
+                .start(idx, &pd_endpoints, log_level, options.clone());
         }
         self.tidb.must_all_healthy(timeout).await;
+    }
+
+    pub fn start_tiflash(&self, count: u16, dfs: &DFSConfig, timeout: Duration) {
+        let pd_endpoints = self.pd.endpoints();
+        for idx in 0..count {
+            self.tiflash.start(idx, dfs.clone(), &pd_endpoints);
+        }
+        block_on(self.tiflash.must_all_healthy(timeout));
+        self.wait_tiflash_up(count, timeout);
+    }
+
+    pub fn wait_tiflash_up(&self, count: u16, timeout: Duration) {
+        let pd_client = self.pd.get_client();
+        let is_up_tiflash = |s: &metapb::Store| {
+            s.get_state() == metapb::StoreState::Up
+                && s.get_labels().iter().any(|l| {
+                    l.key.to_lowercase() == "engine" && l.value.to_lowercase() == "tiflash"
+                })
+        };
+        let ok = try_wait(
+            || {
+                let up_count = pd_client
+                    .get_all_stores(true)
+                    .unwrap()
+                    .into_iter()
+                    .filter(is_up_tiflash)
+                    .count();
+                up_count == count as usize
+            },
+            timeout.as_secs() as usize,
+        );
+        assert!(ok, "stores: {:?}", pd_client.get_all_stores(true).unwrap());
     }
 }
 
@@ -616,6 +684,16 @@ struct TsoSvcStatus {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
+    tikv_client: TikvClientConfig,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct TikvClientConfig {
+    txn_chunk_writer_addr: String,
+    txn_chunk_writer_concurrency: u64,
+    txn_chunk_max_size: u64,
+    txn_file_min_mutation_size: u64,
 }
 
 const TIDB_HEALTH_PATH: &str = "health";
@@ -672,7 +750,11 @@ fn get_idx_from_keyspace_name(name: &str) -> u16 {
 /// Check binaries by running with "-V".
 fn check_binary(name: &str, bin_path: &Path) {
     let mut cmd = Command::new(bin_path);
-    cmd.arg("-V");
+    if name == "tiflash" {
+        cmd.arg("--version");
+    } else {
+        cmd.arg("-V");
+    }
     let output = cmd.output().unwrap_or_else(|e| {
         panic!("check_binary {} at {:?} failed: {:?}", name, bin_path, e);
     });

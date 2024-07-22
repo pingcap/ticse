@@ -2,6 +2,7 @@
 
 mod test_all;
 mod test_drop_table;
+mod test_jepsen;
 mod test_load_data;
 mod test_native_br;
 mod test_tidb;
@@ -67,6 +68,8 @@ lazy_static::lazy_static! {
     pub static ref MANUAL_MAJOR_COMPACT_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref GC_ADVANCE_SAFE_POINT_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TPCC_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref JEPSEN_BANK_TXN_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref JEPSEN_BANK_TXN_RETRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
@@ -653,4 +656,12 @@ pub(crate) fn new_security_config() -> SecurityConfig {
     conf.master_key.vendor = "test".to_string();
     conf.master_key.key_id = "random".to_string();
     conf
+}
+
+// Switch acquired from env variable, `0` for false, `>0` for true.
+pub(crate) fn env_switch(env_key: &str) -> bool {
+    std::env::var(env_key)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1)
+        > 0
 }

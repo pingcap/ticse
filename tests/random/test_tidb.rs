@@ -25,7 +25,11 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::*;
+use crate::{
+    test_jepsen::*,
+    test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
+    *,
+};
 
 const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
@@ -39,6 +43,9 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
+
+const TIKV_WORKERS_COUNT: usize = 2;
+const TIKV_WORKERS_THREADS_COUNT: usize = 2;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -55,14 +62,25 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const TIDB_LOG_LEVEL: &str = "info";
 
+const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
+const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
+const TIFLASH_SERVER_COUNT: usize = 1;
+const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
+
+const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
+const TPC_USE_TXN_FILE_RATIO: f64 = 0.5;
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
-const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(10);
+const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
+const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
+const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
+
+const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset
 
@@ -99,29 +117,92 @@ fn test_random_with_tidb() {
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
-    runtime.block_on(tc.start_tidb(
-        INITIAL_KEYSPACE_COUNT as u16,
-        TIDB_HEALTHY_TIMEOUT,
-        TIDB_LOG_LEVEL,
-    ));
-    runtime.block_on(prepare_tpcc(
-        tc.clone(),
-        keyspace_manager.clone(),
-        &tpc_bin,
-        &keyspace_manager.get_all_keyspaces(),
-    ));
+    let start_tidb = {
+        let tc = tc.clone();
+        let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
+        runtime.spawn(async move {
+            tc.start_tidb(
+                INITIAL_KEYSPACE_COUNT as u16,
+                TIDB_HEALTHY_TIMEOUT,
+                TIDB_LOG_LEVEL,
+                StartTidbOptions {
+                    tikv_worker_addr,
+                    txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
+                    txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
+                },
+            )
+            .await
+        })
+    };
+    let start_tiflash = {
+        let tc = tc.clone();
+        runtime.spawn_blocking(move || {
+            tc.start_tiflash(
+                TIFLASH_SERVER_COUNT as u16,
+                &dfs_config,
+                TIFLASH_HEALTHY_TIMEOUT,
+            );
+        })
+    };
+    let (start_tidb, start_tiflash) =
+        runtime.block_on(async move { futures::join!(start_tidb, start_tiflash) });
+    start_tidb.unwrap();
+    start_tiflash.unwrap();
 
-    let mut async_handles = vec![];
-    for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
-        async_handles.push(spawn_tpcc(
+    let tiflash_switch_on = env_switch(TIFLASH_SWITCH_ENV_KEY);
+    let tpc_switch_on = env_switch(TPC_WORKLOAD_SWITCH_ENV_KEY);
+    let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
+    let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
+
+    let mut rng = thread_rng();
+    let tpc_use_txn_file = rng.gen_bool(TPC_USE_TXN_FILE_RATIO);
+
+    let mut prepare_tasks = vec![];
+    if tpc_switch_on {
+        let all_keyspaces = keyspace_manager.get_all_keyspaces();
+        prepare_tasks.push(runtime.spawn(prepare_tpcc(
             tc.clone(),
             keyspace_manager.clone(),
-            &tpc_bin,
-            tpc_idx,
-            TPCC_RUN_DURATION,
-            TEST_DURATION,
-        ));
+            tpc_bin.clone(),
+            all_keyspaces,
+            tpc_use_txn_file,
+        )));
     }
+    if jepsen_switch_on {
+        prepare_tasks.push(runtime.spawn(prepare_jepsen_bank(
+            tc.clone(),
+            keyspace_manager.clone(),
+            JEPSEN_WORKLOAD_KEYSPACE,
+            tiflash_switch_on.then_some(TIFLASH_SERVER_COUNT),
+        )));
+    }
+    runtime.block_on(futures::future::join_all(prepare_tasks));
+
+    let mut async_handles = vec![];
+    if tpc_switch_on {
+        for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+            async_handles.push(spawn_tpcc(
+                tc.clone(),
+                keyspace_manager.clone(),
+                &tpc_bin,
+                tpc_idx,
+                TPCC_RUN_DURATION,
+                TEST_DURATION,
+            ));
+        }
+    }
+    if jepsen_switch_on {
+        async_handles.push(runtime.spawn(run_jepsen_bank(
+            tc.clone(),
+            keyspace_manager,
+            JEPSEN_WORKLOAD_KEYSPACE,
+            jepsen_use_txn_file,
+            tiflash_switch_on,
+            TEST_DURATION,
+        )));
+    }
+
+    assert!(!async_handles.is_empty(), "no workload to run");
     async_handles.push(spawn_restart_tso_svc(
         tc.clone(),
         Duration::from_secs(10),
@@ -146,11 +227,13 @@ fn test_random_with_tidb() {
         info!("stop TiDB and schedulers");
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+        tc.tiflash.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tidb.stop_all(); // To stop background tasks.
+        tc.tiflash.stop_all();
         stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
-        verify_cluster(&mut cluster).await;
+        verify_cluster(&mut cluster, tpc_switch_on, jepsen_switch_on).await;
     });
 
     // Stop cluster.
@@ -172,9 +255,11 @@ fn test_random_with_tidb() {
     let total_manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
     let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
     let total_tpcc_txns = TPCC_COUNTER.load(Ordering::SeqCst);
+    let total_jepsen_bank = JEPSEN_BANK_TXN_COUNTER.load(Ordering::SeqCst);
+    let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -190,6 +275,8 @@ fn test_random_with_tidb() {
         total_manual_major_compact,
         total_gc_resolved_locks,
         total_tpcc_txns,
+        total_jepsen_bank,
+        total_jepsen_bank_retry,
     );
 
     tc.pd.stop_all();
@@ -208,6 +295,8 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
     let tidb_status_port_base = std::env::var(TIDB_STATUS_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(TIDB_STATUS_PORT_DEFAULT);
+
+    let tiflash_bin = std::env::var(TIFLASH_BIN_ENV_KEY).expect("env TIFLASH_BIN is not set");
 
     let max_merge_region_size = REGION_SIZE.div(5);
     let max_merge_region_keys = max_merge_region_size.0 / 100; // Assume 100 bytes per key, about 2000 keys.
@@ -234,6 +323,7 @@ fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
         PathBuf::from(tidb_bin),
         tidb_port_base,
         tidb_status_port_base,
+        PathBuf::from(tiflash_bin),
         INITIAL_KEYSPACE_COUNT as u16,
         security_config,
     );
@@ -260,6 +350,7 @@ fn prepare_cluster(
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
+        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(1);
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
         conf.rfengine.target_file_size = ReadableSize::mb(8);
@@ -278,7 +369,8 @@ fn prepare_cluster(
         Some(tc) => PdWrapper::new_real(tc.pd.endpoints(), security_conf),
         None => PdWrapper::new_test(1, security_conf, None),
     };
-    let cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
+    let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
+    cluster.start_tikv_workers(TIKV_WORKERS_COUNT, TIKV_WORKERS_THREADS_COUNT, true);
     cluster.wait_region_replicated(&[], 3);
 
     let mut keyspaces: Vec<u32> = vec![];
@@ -385,7 +477,7 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
-async fn verify_cluster(cluster: &mut ServerCluster) {
+async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen_switch_on: bool) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -416,20 +508,26 @@ async fn verify_cluster(cluster: &mut ServerCluster) {
     )
     .expect("check_buckets failed");
 
-    check_tpc();
+    if tpc_switch_on {
+        check_tpc();
+    }
+    if jepsen_switch_on {
+        check_jepsen();
+    }
 }
 
 async fn prepare_tpcc(
     tc: TidbCluster,
     keyspace_manager: KeyspaceManager,
-    tpc_bin: &str,
-    keyspace_ids: &[u32],
+    tpc_bin: String,
+    keyspace_ids: Vec<u32>,
+    use_txn_file: bool,
 ) {
     let mut handles = Vec::with_capacity(TPCC_WORKLOAD_CONCURRENCY);
     for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
         let tc = tc.clone();
         let keyspace_manager = keyspace_manager.clone();
-        let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
+        let tpc_bin = PathBuf::from_str(&tpc_bin).unwrap();
         let keyspace_ids = keyspace_ids.to_vec();
         let task = async move {
             let db = db_name_by_tpc_idx(tpc_idx);
@@ -443,7 +541,7 @@ async fn prepare_tpcc(
                 let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
                 let params = tc.tidb.conn_params(tidb_idx);
 
-                let mut tpc = Tpc::new(tag, tpc_bin.clone());
+                let mut tpc = Tpc::new(tag.clone(), tpc_bin.clone());
                 tpc.tpcc()
                     .host(&params.host)
                     .port(params.port)
@@ -454,12 +552,30 @@ async fn prepare_tpcc(
                     .max_procs(TPCC_MAX_PROCS);
 
                 let conn_string = params.conn_string("test");
-                let sql = format!("CREATE DATABASE IF NOT EXISTS `{}`", db);
                 let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
-                sqlx::query(&sql).execute(&pool).await.unwrap();
+
+                info!("{} prepare_tpcc", tag; "use_txn_file" => use_txn_file);
+
+                let mut sqls = vec![format!("CREATE DATABASE IF NOT EXISTS `{}`", db)];
+                if use_txn_file {
+                    sqls.push("SET GLOBAL tidb_txn_mode = 'optimistic'".to_string());
+                    sqls.push("SET GLOBAL tidb_enable_txn_file = 'ON'".to_string());
+                }
+                for sql in sqls {
+                    info!("{} executing sql", tag; "sql" => &sql);
+                    sqlx::query(&sql).execute(&pool).await.unwrap();
+                }
 
                 tpc.prepare(TPCC_THREADS).await.unwrap();
                 tpc.check().await.unwrap();
+
+                // Use txn file during preparation only. As using optimistic transaction for
+                // TPC-C will meet lots of write conflicts.
+                if use_txn_file {
+                    let sql = "SET GLOBAL tidb_txn_mode = 'pessimistic'";
+                    info!("{} executing sql", tag; "sql" => &sql);
+                    sqlx::query(sql).execute(&pool).await.unwrap();
+                }
             }
         };
         handles.push(tokio::spawn(task));
@@ -550,6 +666,17 @@ fn check_tpc() {
         tpc_txns >= 100,
         "TPC-C transactions are too few: {}",
         tpc_txns
+    );
+}
+
+fn check_jepsen() {
+    let jepsen_txns = JEPSEN_BANK_TXN_COUNTER.load(Ordering::Relaxed);
+    let threshold = 100;
+    assert!(
+        jepsen_txns >= threshold,
+        "Jepsen transactions are too few: {}, threshold: {}",
+        jepsen_txns,
+        threshold
     );
 }
 
