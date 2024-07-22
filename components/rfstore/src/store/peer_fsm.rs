@@ -1401,7 +1401,7 @@ impl<'a> PeerMsgHandler<'a> {
             if shard_meta.has_txn_file_locks() {
                 info!("prepare split: txn file locks exist, retry later";
                     "tag" => self.peer.tag(),
-                    "txn_file_locks" => ?shard_meta.txn_file_locks(),
+                    "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
                 let raw_key =
                     decode_bytes(&mut split_keys.first().unwrap().as_slice(), false).unwrap();
@@ -2114,7 +2114,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let tag = self.peer.tag();
                     info!("{} fail to schedule merge: source region has txn file locks", tag;
                         "target" => ?expect_region,
-                        "txn_file_locks" => ?source_meta.txn_file_locks(),
+                        "txn_file_locks" => %source_meta.txn_file_locks(),
                     );
                     return Err(box_err!(
                         "{}: {}",
