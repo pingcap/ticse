@@ -31,7 +31,7 @@ use crate::{
     stats::{execute_stats, StatsArgs},
     truncate_ts::{execute_truncate_ts, TruncateTsArgs},
     txn_file::{
-        execute_resolve_txn_file_lock, execute_show_txn_chunk, ResolveTxnFileLockArgs,
+        execute_rollback_txn_file_lock, execute_show_txn_chunk, RollbackTxnFileLockArgs,
         ShowTxnChunkArgs,
     },
     unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
@@ -70,8 +70,8 @@ fn main() {
         Show(args) => {
             execute_show(args);
         }
-        ResolveTxnFileLock(args) => {
-            execute_resolve_txn_file_lock(args);
+        RollbackTxnFileLock(args) => {
+            execute_rollback_txn_file_lock(args);
         }
     }
 }
@@ -135,8 +135,8 @@ pub enum Commands {
     CheckTable(CheckTableArgs),
     /// Show some information.
     Show(ShowArgs),
-    /// Force resolve txn file lock.
-    ResolveTxnFileLock(ResolveTxnFileLockArgs),
+    /// Force rollback txn file lock.
+    RollbackTxnFileLock(RollbackTxnFileLockArgs),
 }
 
 #[derive(Args)]

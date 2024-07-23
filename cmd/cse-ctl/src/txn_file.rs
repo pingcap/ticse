@@ -18,7 +18,8 @@ use kvproto::{
 use log_wrappers::Value;
 use native_br::common::create_pd_client;
 use pd_client::PdClient;
-use security::{SecurityConfig, SecurityManager};
+use security::{SecurityConfig};
+use crate::restore::warning_prompt;
 
 #[derive(Args)]
 pub struct ShowTxnChunkArgs {
@@ -118,19 +119,24 @@ pub(crate) fn print_txn_chunk(txn_chunk: &TxnChunk, indent: usize) {
 }
 
 #[derive(Args)]
-pub struct ResolveTxnFileLockArgs {
+pub struct RollbackTxnFileLockArgs {
     // Endpoint address of PD.
     #[clap(long)]
     pub pd: String,
     /// The region id of the txn file lock.
-    #[clap(lone)]
+    #[clap(long)]
     pub region_id: u64,
     /// The start timestamp of the txn file lock.
     #[clap(long)]
     pub start_ts: u64,
 }
 
-pub(crate) fn execute_resolve_txn_file_lock(args: ResolveTxnFileLockArgs) {
+pub(crate) fn execute_rollback_txn_file_lock(args: RollbackTxnFileLockArgs) {
+    println!("Rollback txn file lock, region_id {}, start_ts {}", args.region_id, args.start_ts);
+    if !warning_prompt("WARNING: the transaction must not be committed", "YES") {
+        return;
+    }
+
     let security_conf = SecurityConfig::default();
     let pd_conf = pd_client::Config {
         endpoints: vec![args.pd],
