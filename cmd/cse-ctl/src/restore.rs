@@ -379,7 +379,7 @@ fn show_keyspace(ks: &KeyspaceMeta, indent: usize) {
     }
 }
 
-fn warning_prompt(message: &str, expected: &str) -> bool {
+pub(crate) fn warning_prompt(message: &str, expected: &str) -> bool {
     println!("{}", message);
     println!("Type \"{}\" to continue, anything else to exit", expected);
     let mut answer = String::new();
