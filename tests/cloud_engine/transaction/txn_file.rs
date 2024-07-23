@@ -3,6 +3,7 @@
 use std::{ops::Range, sync::Arc, thread, time::Duration};
 
 use anyhow::{self, bail};
+use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::{executor::block_on, future::join_all};
@@ -17,7 +18,7 @@ use kvproto::{
     kvrpcpb,
     kvrpcpb::{
         BatchRollbackRequest, CheckTxnStatusRequest, CommitRequest, PrewriteRequest,
-        ResolveLockRequest, TxnHeartBeatRequest,
+        ResolveLockRequest, ScanLockRequest, TxnHeartBeatRequest,
     },
     tikvpb::TikvClient,
 };
@@ -484,6 +485,14 @@ fn test_txn_file_split_merge(#[case] enable_inner_key_off: bool) {
     cluster.start_tikv_workers(1, 2, false);
     cluster.wait_region_replicated(&[], 3);
 
+    let mut client = cluster.new_client();
+    let mut prepare_ctx = |key: &[u8]| -> (u64, kvrpcpb::Context, TikvClient) {
+        let region_id = client.get_region_id(key);
+        let ctx = client.new_rpc_ctx(region_id).unwrap();
+        let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+        (region_id, ctx, kv_client)
+    };
+
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -626,6 +635,7 @@ fn test_txn_file_split_merge(#[case] enable_inner_key_off: bool) {
     assert!(!ok, "source region having locks merged");
 
     // Succeed to merge when target region has locks
+    // [, 80), [80, 100), or [,50), [50,80), [80, 100)
     let ok = client.try_merge_and_wait(&gen_key(0), &gen_key(45), 5);
     assert!(ok, "source region having no lock not merged");
 
@@ -644,8 +654,52 @@ fn test_txn_file_split_merge(#[case] enable_inner_key_off: bool) {
         .unwrap();
 
     // Succeed to merge:
-    client.try_merge_and_wait(&gen_key(50), &gen_key(100), 5);
+    let ok = client.try_merge_and_wait(&gen_key(50), &gen_key(80), 5);
     assert!(ok, "region having no lock not merged");
+
+    // Test region with no key.
+    {
+        let mut key0 = gen_key(200);
+        key0.extend_from_slice(b"0");
+        client.try_split(&key0, 5).unwrap();
+
+        let mut key1 = gen_key(200);
+        key1.extend_from_slice(b"1");
+        client.try_split(&key1, 5).unwrap();
+
+        client
+            .try_put_kv(
+                200..202,
+                &gen_key,
+                i_to_val_opt("value5_", 3),
+                MutateOptions {
+                    commit_action: CommitAction::NoCommit,
+                    write_method: TxnWriteMethod::FileBased,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let (_region_id, ctx, kv_client) = prepare_ctx(&key0);
+        let (range_start, range_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        let mut req = ScanLockRequest::new();
+        req.set_context(ctx);
+        req.set_max_version(u64::MAX);
+        req.set_start_key(range_start);
+        req.set_end_key(range_end);
+        req.set_limit(10);
+        let mut resp = kv_client.kv_scan_lock(&req).unwrap();
+        assert!(
+            !resp.has_error() && !resp.has_region_error(),
+            "resp {:?}",
+            resp
+        );
+        let locks = resp.take_locks().into_vec();
+        assert!(locks.is_empty(), "locks {:?}", locks);
+
+        let ok = client.try_merge_and_wait(&key0, &key1, 5);
+        assert!(!ok);
+    }
 
     // Verify:
     client.verify_data_with_ref_store();
