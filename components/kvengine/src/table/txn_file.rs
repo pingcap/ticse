@@ -1551,9 +1551,7 @@ mod tests {
 
     use bstr::ByteSlice;
     use cloud_encryption::EncryptionKey;
-    use kvenginepb::{TxnFileRef, TxnFileRefs};
     use proptest::prelude::*;
-    use protobuf::Message;
     use rstest::rstest;
     use txn_types::LockType;
 
@@ -2170,15 +2168,5 @@ mod tests {
                 .filter(|&x| self.slice[x].key.as_ref() == key)
                 .map(|x| &self.slice[x])
         }
-    }
-
-    #[test]
-    fn some_test() {
-        let bin_str = "0AB8020884809080C1FBD7A106109180D0FDC5FBD7A10618C8A9D0192A38505278000DA27480000000000005E25F698000000000000001038000000482F7579B038000000AB7C2D21684809080C1FBD7A1069DBD015430E6A1023A6A78000DA27480000000000005E45F698000000000000008038000000007142CF90150756C6C52657175FF6573744576656E74FF0000000000000000F701636C6F7365640000FD0419AFB7265C000000038000000024C6F73803800000000000000003800000098DAEADA7427378000DA27480000000000005E45F69800000000000000A0380000000000000000150756C6C52657175FF6573744576656E74FF0000000000000000F701636C6F7365640000FD04198CE2B86400000003800000000000077D0380000000000000000380000000000000000380000005065F5705";
-        let bytes = hex::decode(bin_str).unwrap();
-        println!("{:?}", bytes);
-        let mut txn_file_ref = TxnFileRefs::new();
-        txn_file_ref.merge_from_bytes(&bytes).unwrap();
-        println!("{:?}", txn_file_ref);
     }
 }
