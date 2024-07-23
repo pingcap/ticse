@@ -151,6 +151,9 @@ pub(crate) fn execute_rollback_txn_file_lock(args: RollbackTxnFileLockArgs) {
         .unwrap()
         .unwrap();
 
+    println!("region: {:?}", region);
+    println!("leader: {:?}", leader);
+
     let store = pd_client.get_store(leader.store_id).unwrap();
     let env = Arc::new(EnvBuilder::new().cq_count(1).build());
     let channel = ChannelBuilder::new(env).connect(store.get_address());
