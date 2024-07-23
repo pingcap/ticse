@@ -3,12 +3,22 @@
 use std::{ops::Deref, path::PathBuf, sync::Arc};
 
 use clap::Args;
+use futures::executor::block_on;
+use grpcio::{ChannelBuilder, EnvBuilder};
 use kvengine::{
     dfs,
     dfs::{DFSConfig, Dfs, S3Fs},
     table::{sstable::InMemFile, TxnChunk, TxnChunkIterator},
 };
+use kvproto::{
+    kvrpcpb,
+    kvrpcpb::{ResolveLockRequest, TxnInfo},
+    tikvpb::TikvClient,
+};
 use log_wrappers::Value;
+use native_br::common::create_pd_client;
+use pd_client::PdClient;
+use security::{SecurityConfig, SecurityManager};
 
 #[derive(Args)]
 pub struct ShowTxnChunkArgs {
@@ -105,4 +115,55 @@ pub(crate) fn print_txn_chunk(txn_chunk: &TxnChunk, indent: usize) {
         indent,
         log_wrappers::hex_encode_upper(chunk_index.biggest().deref())
     );
+}
+
+#[derive(Args)]
+pub struct ResolveTxnFileLockArgs {
+    // Endpoint address of PD.
+    #[clap(long)]
+    pub pd: String,
+    /// The region id of the txn file lock.
+    #[clap(lone)]
+    pub region_id: u64,
+    /// The start timestamp of the txn file lock.
+    #[clap(long)]
+    pub start_ts: u64,
+}
+
+pub(crate) fn execute_resolve_txn_file_lock(args: ResolveTxnFileLockArgs) {
+    let security_conf = SecurityConfig::default();
+    let pd_conf = pd_client::Config {
+        endpoints: vec![args.pd],
+        ..Default::default()
+    };
+    let pd_client = Arc::new(create_pd_client(&security_conf, &pd_conf));
+    let (region, leader) = block_on(pd_client.get_region_leader_by_id(args.region_id))
+        .unwrap()
+        .unwrap();
+
+    let store = pd_client.get_store(leader.store_id).unwrap();
+    let env = Arc::new(EnvBuilder::new().cq_count(1).build());
+    let channel = ChannelBuilder::new(env).connect(store.get_address());
+
+    let mut ctx = kvrpcpb::Context::new();
+    ctx.set_api_version(kvrpcpb::ApiVersion::V2);
+    ctx.set_region_id(args.region_id);
+    ctx.set_region_epoch(region.get_region_epoch().clone());
+    ctx.set_peer(leader.clone());
+
+    let txn_info = TxnInfo {
+        txn: args.start_ts,
+        status: 0,
+        is_txn_file: true,
+        ..Default::default()
+    };
+
+    let mut req = ResolveLockRequest::new();
+    req.set_context(ctx);
+    req.set_txn_infos(vec![txn_info].into());
+
+    let client = TikvClient::new(channel);
+    let resp = client.kv_resolve_lock(&req).unwrap();
+    println!("response: {:?}", resp);
+    assert!(!resp.has_error() && !resp.has_region_error());
 }

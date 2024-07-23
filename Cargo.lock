@@ -1760,6 +1760,7 @@ dependencies = [
  "engine_traits",
  "farmhash",
  "futures 0.3.28",
+ "grpcio",
  "hex 0.4.2",
  "http",
  "hyper",

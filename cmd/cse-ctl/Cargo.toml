@@ -14,6 +14,7 @@ cloud_encryption = { workspace = true }
 engine_traits = { workspace = true }
 farmhash = "1.1.5"
 futures = "0.3"
+grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
 hex = "0.4"
 http = "0.2.8"
 hyper = "0.14"
