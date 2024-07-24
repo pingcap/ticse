@@ -220,7 +220,7 @@ impl TxnFile {
             lhs.chunks
                 .clone()
                 .into_iter()
-                .merge_join_by(rhs.chunks.clone().into_iter(), |m, n| {
+                .merge_join_by(rhs.chunks.clone(), |m, n| {
                     if m.id() == n.id() {
                         cmp::Ordering::Equal
                     } else {
