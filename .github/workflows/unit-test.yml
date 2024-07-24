@@ -20,6 +20,7 @@ jobs:
       RUST_BACKTRACE: "1"
       LOG_LEVEL: INFO
       EXTRA_CARGO_ARGS: --no-run
+      CARGO_UNSTABLE_SPARSE_REGISTRY: true
     steps:
       - uses: actions/checkout@v3
         with:
@@ -40,10 +41,6 @@ jobs:
         run: |
           mkdir -vp ${CARGO_HOME:-$HOME/.cargo}
           cat << EOF | tee ${CARGO_HOME:-$HOME/.cargo}/config.toml
-          [registries.crates-io]
-          protocol = "sparse"
-          [unstable]
-          sparse-registry = true
           [source.crates-io]
           replace-with = 'aliyun'
           [source.aliyun]
