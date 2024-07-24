@@ -43,7 +43,8 @@ jobs:
           replace-with = 'mirror'
           [source.mirror]
           registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
-          EOF  
+          EOF
+          cargo +nightly -Z sparse-registry update
       - name: Run tests
         env:
           CARGO_INCREMENTAL: "0"

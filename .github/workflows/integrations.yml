@@ -42,6 +42,7 @@ jobs:
           [source.mirror]
           registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
           EOF
+          cargo +nightly -Z sparse-registry update
       - name: Run integrations tests
         env:
           CARGO_INCREMENTAL: "0"
