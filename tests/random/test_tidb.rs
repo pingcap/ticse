@@ -31,6 +31,9 @@ use crate::{
     *,
 };
 
+const LOG_MAX_SIZE_MB: u64 = 300;
+const LOG_MAX_BACKUPS: usize = 10;
+
 const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
 // size to 256kb.
@@ -42,7 +45,7 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
-const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
+const TEST_DURATION: Duration = Duration::from_secs(15 * 60); // Test for longer than 10m (GC lifetime) to cover GC logics.
 
 const TIKV_WORKERS_COUNT: usize = 2;
 const TIKV_WORKERS_THREADS_COUNT: usize = 2;
@@ -86,7 +89,8 @@ const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key o
 
 #[test]
 fn test_random_with_tidb() {
-    let _logger_guard = test_util::init_log_for_test_async();
+    // let _logger_guard = test_util::init_log_for_test_async();
+    init_logger();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -258,7 +262,7 @@ fn test_random_with_tidb() {
     let total_jepsen_bank = JEPSEN_BANK_TXN_COUNTER.load(Ordering::SeqCst);
     let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
-    info!(
+    println!(
         "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
         total_write_count,
         total_keyspace_count,
@@ -280,6 +284,24 @@ fn test_random_with_tidb() {
     );
 
     tc.pd.stop_all();
+}
+
+fn init_logger() {
+    let filename = std::env::temp_dir().join("tikv.log");
+    let log_config = tikv::config::LogConfig {
+        file: tikv::config::File {
+            filename: filename.to_str().unwrap().to_owned(),
+            max_size: LOG_MAX_SIZE_MB,
+            max_backups: LOG_MAX_BACKUPS,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tikv_config = TikvConfig {
+        log: log_config,
+        ..Default::default()
+    };
+    cloud_server::setup::initial_logger(&tikv_config);
 }
 
 fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
