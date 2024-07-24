@@ -62,7 +62,7 @@ impl KeyspaceManagerCore {
         assert_eq!(keyspace_ids.len(), keyspace_names.len());
         for (&keyspace_id, keyspace_name) in keyspace_ids.iter().zip(keyspace_names.into_iter()) {
             match self.keyspaces.entry(keyspace_id) {
-                Entry::Occupied(_) => panic!("duplicated keyspace {}", keyspace_id),
+                Entry::Occupied(_) => panic!("duplicated keyspace {keyspace_id}"),
                 Entry::Vacant(entry) => {
                     entry.insert(KeyspaceMeta::new(keyspace_name, inner_key_off, table_count));
                 }

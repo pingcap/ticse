@@ -38,7 +38,7 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         Event_oneof_event::Error(e) => panic!("{:?}", e),
         other => panic!("unknown event {:?}", other),
@@ -97,9 +97,9 @@ fn test_observe_duplicate_cmd_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 2, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
             let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         Event_oneof_event::Error(e) => panic!("{:?}", e),
         other => panic!("unknown event {:?}", other),
@@ -194,7 +194,7 @@ fn test_delayed_change_cmd() {
                 Event_oneof_event::Entries(es) => {
                     assert!(es.entries.len() == 1, "{:?}", es);
                     let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                    assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
                 }
                 other => panic!("unknown event {:?}", other),
             }

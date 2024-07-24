@@ -158,10 +158,10 @@ impl From<Error> for import_sstpb::Error {
                 import_err.set_message(msg.clone());
                 import_err.set_server_is_busy(errorpb::ServerIsBusy::default());
                 err.set_store_error(import_err);
-                err.set_message(format!("{}", e));
+                err.set_message(format!("{e}"));
             }
             _ => {
-                err.set_message(format!("{}", e));
+                err.set_message(format!("{e}"));
             }
         }
 

@@ -315,26 +315,25 @@ impl Display for PdTask {
                 hb_task.replication_status
             ),
             PdTask::StoreHeartbeat { ref stats, .. } => {
-                write!(f, "store heartbeat stats: {:?}", stats)
+                write!(f, "store heartbeat stats: {stats:?}")
             }
-            PdTask::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
+            PdTask::ReportBatchSplit { ref regions } => write!(f, "report split {regions:?}"),
             PdTask::ValidatePeer {
                 ref region,
                 ref peer,
-            } => write!(f, "validate peer {:?} with region {:?}", peer, region),
+            } => write!(f, "validate peer {peer:?} with region {region:?}"),
             PdTask::ReadStats { ref read_stats } => {
-                write!(f, "get the read statistics {:?}", read_stats)
+                write!(f, "get the read statistics {read_stats:?}")
             }
             PdTask::WriteStats { ref write_stats } => {
-                write!(f, "get the write statistics {:?}", write_stats)
+                write!(f, "get the write statistics {write_stats:?}")
             }
             PdTask::DestroyPeer { ref region_id } => {
-                write!(f, "destroy peer of region {}", region_id)
+                write!(f, "destroy peer of region {region_id}")
             }
             PdTask::UpdateMaxTimestamp { region_id, .. } => write!(
                 f,
-                "update the max timestamp for region {} in the concurrency manager",
-                region_id
+                "update the max timestamp for region {region_id} in the concurrency manager"
             ),
             PdTask::UpdateSafeTs => write!(f, "update safe ts"),
             PdTask::SyncRegion { start, end, .. } => {
@@ -346,10 +345,10 @@ impl Display for PdTask {
                 )
             }
             PdTask::SyncRegionById { region_id, .. } => {
-                write!(f, "sync region by id: {}", region_id)
+                write!(f, "sync region by id: {region_id}")
             }
             PdTask::RoleChanged { region_id, role } => {
-                write!(f, "region {} change role to {:?}", region_id, role)
+                write!(f, "region {region_id} change role to {role:?}")
             }
         }
     }

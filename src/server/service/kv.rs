@@ -524,7 +524,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             let mut resp = UnsafeDestroyRangeResponse::default();
             // Region error is impossible here.
             if let Err(e) = res {
-                resp.set_error(format!("{}", e));
+                resp.set_error(format!("{e}"));
             }
             sink.success(resp).await?;
             let elapsed = begin_instant.saturating_elapsed();
@@ -612,7 +612,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         ctx.spawn(async move {
             let status = match res.await {
                 Err(e) => {
-                    let msg = format!("{:?}", e);
+                    let msg = format!("{e:?}");
                     error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
                     RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
                 }
@@ -660,7 +660,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             let status = match res.await {
                 Err(e) => {
                     fail_point!("on_batch_raft_stream_drop_by_err");
-                    let msg = format!("{:?}", e);
+                    let msg = format!("{e:?}");
                     error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
                     RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
                 }
@@ -681,7 +681,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
     ) {
         let task = SnapTask::Recv { stream, sink };
         if let Err(e) = self.snap_scheduler.schedule(task) {
-            let err_msg = format!("{}", e);
+            let err_msg = format!("{e}");
             let sink = match e.into_inner() {
                 SnapTask::Recv { sink, .. } => sink,
                 _ => unreachable!(),
@@ -741,10 +741,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
                             "region_id" => region_id,
                             "resp" => ?regions
                         );
-                        resp.mut_region_error().set_message(format!(
-                            "Internal Error: invalid response: {:?}",
-                            regions
-                        ));
+                        resp.mut_region_error()
+                            .set_message(format!("Internal Error: invalid response: {regions:?}"));
                     } else {
                         if regions.len() == 2 {
                             resp.set_left(regions[0].clone());
@@ -759,7 +757,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
                         resp.set_region_error(err)
                     } else {
                         resp.mut_region_error()
-                            .set_message(format!("failed to split: {:?}", err));
+                            .set_message(format!("failed to split: {err:?}"));
                     }
                 }
             }
@@ -910,7 +908,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let task = async move {
             check_leader_scheduler
                 .schedule(CheckLeaderTask::CheckLeader { leaders, cb })
-                .map_err(|e| Error::Other(format!("{}", e).into()))?;
+                .map_err(|e| Error::Other(format!("{e}").into()))?;
             let regions = resp.await?;
             let mut resp = CheckLeaderResponse::default();
             resp.set_ts(ts);
@@ -947,7 +945,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let task = async move {
             check_leader_scheduler
                 .schedule(CheckLeaderTask::GetStoreTs { key_range, cb })
-                .map_err(|e| Error::Other(format!("{}", e).into()))?;
+                .map_err(|e| Error::Other(format!("{e}").into()))?;
             let store_safe_ts = resp.await?;
             let mut resp = StoreSafeTsResponse::default();
             resp.set_safe_ts(store_safe_ts);
@@ -1424,7 +1422,7 @@ fn future_delete_range<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
         } else if let Err(e) = v {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1457,7 +1455,7 @@ fn future_prepare_flashback_to_version<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(e) = extract_region_error(&res) {
             resp.set_region_error(e);
         } else if let Err(e) = res {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1491,7 +1489,7 @@ fn future_flashback_to_version<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&res) {
             resp.set_region_error(err);
         } else if let Err(e) = res {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1512,7 +1510,7 @@ fn future_raw_get<E: Engine, L: LockManager, F: KvFormat>(
             match v {
                 Ok(Some(val)) => resp.set_value(val),
                 Ok(None) => resp.set_not_found(true),
-                Err(e) => resp.set_error(format!("{}", e)),
+                Err(e) => resp.set_error(format!("{e}")),
             }
         }
         Ok(resp)
@@ -1572,7 +1570,7 @@ fn future_raw_put<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
         } else if let Err(e) = v {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1621,7 +1619,7 @@ fn future_raw_batch_put<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
         } else if let Err(e) = v {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1648,7 +1646,7 @@ fn future_raw_delete<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
         } else if let Err(e) = v {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1677,7 +1675,7 @@ fn future_raw_batch_delete<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
         } else if let Err(e) = v {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1761,7 +1759,7 @@ fn future_raw_delete_range<E: Engine, L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
         } else if let Err(e) = v {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1782,7 +1780,7 @@ fn future_raw_get_key_ttl<E: Engine, L: LockManager, F: KvFormat>(
             match v {
                 Ok(Some(ttl)) => resp.set_ttl(ttl),
                 Ok(None) => resp.set_not_found(true),
-                Err(e) => resp.set_error(format!("{}", e)),
+                Err(e) => resp.set_error(format!("{e}")),
             }
         }
         Ok(resp)
@@ -1826,7 +1824,7 @@ fn future_raw_compare_and_swap<E: Engine, L: LockManager, F: KvFormat>(
                     }
                     resp.set_succeed(succeed);
                 }
-                Err(e) => resp.set_error(format!("{}", e)),
+                Err(e) => resp.set_error(format!("{e}")),
             }
         }
         Ok(resp)
@@ -1854,7 +1852,7 @@ fn future_raw_checksum<E: Engine, L: LockManager, F: KvFormat>(
                     resp.set_total_kvs(kvs);
                     resp.set_total_bytes(bytes);
                 }
-                Err(e) => resp.set_error(format!("{}", e)),
+                Err(e) => resp.set_error(format!("{e}")),
             }
         }
         Ok(resp)
@@ -2054,7 +2052,7 @@ txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, Ch
 txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp) {
     match v {
         Ok(mvcc) => resp.set_info(mvcc.into_proto()),
-        Err(e) => resp.set_error(format!("{}", e)),
+        Err(e) => resp.set_error(format!("{e}")),
     }
 });
 txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp) {
@@ -2066,7 +2064,7 @@ txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGe
         Ok(None) => {
             resp.set_info(Default::default());
         }
-        Err(e) => resp.set_error(format!("{}", e)),
+        Err(e) => resp.set_error(format!("{e}")),
     }
 });
 

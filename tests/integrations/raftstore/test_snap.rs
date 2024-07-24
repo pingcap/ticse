@@ -40,7 +40,7 @@ fn test_huge_snapshot<T: Simulator>(cluster: &mut Cluster<T>, max_snapshot_file_
     let first_value = vec![0; 10240];
     // at least 4m data
     for i in 0..400 {
-        let key = format!("{:03}", i);
+        let key = format!("{i:03}");
         cluster.must_put(key.as_bytes(), &first_value);
     }
     let first_key: &[u8] = b"000";
@@ -69,7 +69,7 @@ fn test_huge_snapshot<T: Simulator>(cluster: &mut Cluster<T>, max_snapshot_file_
     let mut i = 400;
     loop {
         i += 1;
-        let key = format!("{:03}", i);
+        let key = format!("{i:03}");
         cluster.must_put(key.as_bytes(), &first_value);
         if stale.load(Ordering::Relaxed) {
             break;
@@ -285,8 +285,8 @@ fn test_cf_snapshot<T: Simulator>(cluster: &mut Cluster<T>) {
 
     // Write some data to trigger snapshot.
     for i in 100..110 {
-        let key = format!("k{}", i);
-        let value = format!("v{}", i);
+        let key = format!("k{i}");
+        let value = format!("v{i}");
         cluster.must_put_cf(cf, key.as_bytes(), value.as_bytes());
     }
 
@@ -544,13 +544,13 @@ fn test_gen_during_heavy_recv() {
     // 1M random value to ensure the region snapshot is large enough.
     cluster.must_put(b"key-0000", b"value");
     for i in 1..1024 {
-        let key = format!("key-{:04}", i).into_bytes();
+        let key = format!("key-{i:04}").into_bytes();
         cluster.must_put(&key, &random_long_vec(1024));
     }
     // Another 1M random value because the region will split later.
     cluster.must_put(b"zzz-0000", b"value");
     for i in 1..1024 {
-        let key = format!("zzz-{:04}", i).into_bytes();
+        let key = format!("zzz-{i:04}").into_bytes();
         cluster.must_put(&key, &random_long_vec(1024));
     }
 
@@ -590,7 +590,7 @@ fn test_gen_during_heavy_recv() {
     let th = std::thread::spawn(move || {
         loop {
             for suffix in &[".meta", "_default.sst"] {
-                let f = format!("gen_{}_{}_{}{}", r2, snap_term, snap_index, suffix);
+                let f = format!("gen_{r2}_{snap_term}_{snap_index}{suffix}");
                 let mut src = PathBuf::from(&snap_dir);
                 src.push(&f);
 
@@ -649,7 +649,7 @@ fn send_a_large_snapshot(
             .unwrap()
             .await
             .map(|_| ())
-            .map_err(|e| format!("{:?}", e))
+            .map_err(|e| format!("{e:?}"))
     })
 }
 

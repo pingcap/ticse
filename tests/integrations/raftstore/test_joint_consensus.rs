@@ -460,7 +460,7 @@ fn test_leader_down_in_joint_state() {
 
     // Peer from both configuration can become leader
     for leader_id in &[3, 4] {
-        let (k, v) = (format!("k{}", leader_id), format!("v{}", leader_id));
+        let (k, v) = (format!("k{leader_id}"), format!("v{leader_id}"));
         cluster.must_transfer_leader(region_id, new_peer(*leader_id, *leader_id));
         cluster.must_put(k.as_bytes(), v.as_bytes());
 

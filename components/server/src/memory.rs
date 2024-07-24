@@ -20,7 +20,7 @@ impl MemoryTraceManager {
                 let sub_trace = provider.sub_trace(id);
                 let sub_trace_name = sub_trace.name();
                 MEM_TRACE_SUM_GAUGE
-                    .with_label_values(&[&format!("{}-{}", provider_name, sub_trace_name)])
+                    .with_label_values(&[&format!("{provider_name}-{sub_trace_name}")])
                     .set(sub_trace.sum() as i64)
             }
 

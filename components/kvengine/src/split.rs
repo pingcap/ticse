@@ -69,8 +69,8 @@ impl Engine {
                 debug!(
                     "engine split";
                     "shard_id" => old_shard.id,
-                    "start_key" => format!("{:?}", start_key),
-                    "end_key" => format!("{:?}", end_key),
+                    "start_key" => format!("{start_key:?}"),
+                    "end_key" => format!("{end_key:?}"),
                     "inner_key_off" => old_shard.inner_key_off
                 );
                 ShardRange::new(start_key, end_key, old_shard.inner_key_off)
@@ -598,7 +598,7 @@ mod tests {
             cases.into_iter().enumerate()
         {
             let res = need_clear_region_data_on_merge(source_outer_start, target_outer_start);
-            assert_eq!(res, expected, "case {}", idx);
+            assert_eq!(res, expected, "case {idx}");
         }
     }
 }

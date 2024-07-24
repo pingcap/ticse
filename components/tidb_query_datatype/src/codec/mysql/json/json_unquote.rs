@@ -114,11 +114,7 @@ mod tests {
             let d = decode_escaped_unicode(escaped);
             assert!(d.is_ok(), "#{} expect ok but got err {:?}", i, d);
             let got = d.unwrap();
-            assert_eq!(
-                got, expected,
-                "#{} expect {:?} but got {:?}",
-                i, expected, got
-            );
+            assert_eq!(got, expected, "#{i} expect {expected:?} but got {got:?}");
         }
     }
 
@@ -147,11 +143,7 @@ mod tests {
                 assert!(r.is_ok(), "#{} expect unquote ok but got err {:?}", i, r);
                 let got = r.unwrap();
                 let expected = String::from(expected.unwrap());
-                assert_eq!(
-                    got, expected,
-                    "#{} expect {:?} but got {:?}",
-                    i, expected, got
-                );
+                assert_eq!(got, expected, "#{i} expect {expected:?} but got {got:?}");
             } else {
                 assert!(r.is_err(), "#{} expected error but got {:?}", i, r);
             }
@@ -171,11 +163,7 @@ mod tests {
             let r = j.as_ref().unquote();
             assert!(r.is_ok(), "#{} expect unquote ok but got err {:?}", i, r);
             let got = r.unwrap();
-            assert_eq!(
-                got, expected,
-                "#{} expect {:?} but got {:?}",
-                i, expected, got
-            );
+            assert_eq!(got, expected, "#{i} expect {expected:?} but got {got:?}");
         }
     }
 

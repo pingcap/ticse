@@ -49,7 +49,7 @@ impl SimpleIterator {
         let mut rng = rand::thread_rng();
         for i in 0..100 {
             last_offs.push(keys.len());
-            let key = Bytes::from(format!("key{:03}", i));
+            let key = Bytes::from(format!("key{i:03}"));
             for j in (min_ver..=max_ver).rev() {
                 keys.push(key.clone());
                 let val = Value::encode_buf(0, &[], j, key.chunk());
@@ -424,7 +424,7 @@ mod tests {
 
     #[cfg(test)]
     pub(crate) fn get_blob_test_value(n: usize) -> String {
-        format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa - {}", n)
+        format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa - {n}")
     }
 
     #[cfg(test)]

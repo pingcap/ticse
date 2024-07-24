@@ -102,7 +102,7 @@ impl TestRouter {
                 Err(TrySendError::Full(_)) => thread::sleep(Duration::from_millis(10)),
             }
         }
-        panic!("unable to flush {}", region_id);
+        panic!("unable to flush {region_id}");
     }
 
     pub fn wait_applied_to_current_term(&self, region_id: u64, timeout: Duration) {
@@ -123,10 +123,7 @@ impl TestRouter {
             thread::sleep(Duration::from_millis(10));
             now = Instant::now();
         }
-        panic!(
-            "region {} is not applied to current term, {:?}",
-            region_id, res
-        );
+        panic!("region {region_id} is not applied to current term, {res:?}");
     }
 
     pub fn new_request_for(&self, region_id: u64) -> RaftCmdRequest {

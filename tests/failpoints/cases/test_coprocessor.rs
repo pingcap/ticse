@@ -414,7 +414,6 @@ fn test_read_index_lock_checking_on_follower() {
     assert_eq!(
         &lock.into_lock_info(locked_key.to_vec()),
         resp.get_locked(),
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 }

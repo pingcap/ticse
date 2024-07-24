@@ -136,7 +136,7 @@ where
 
         let text = profiles
             .into_iter()
-            .map(|(f, ct)| format!("{}\t\t{}", f, ct))
+            .map(|(f, ct)| format!("{f}\t\t{ct}"))
             .collect::<Vec<_>>()
             .join("\n")
             .into_bytes();
@@ -294,14 +294,13 @@ where
                         make_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             format!(
-                                "config changed, but failed to persist change due to err: {:?}",
-                                e
+                                "config changed, but failed to persist change due to err: {e:?}"
                             ),
                         )
                     } else {
                         make_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("failed to update, error: {:?}", e),
+                            format!("failed to update, error: {e:?}"),
                         )
                     }
                 }
@@ -313,7 +312,7 @@ where
             },
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to decode, error: {:?}", e),
+                format!("failed to decode, error: {e:?}"),
             ),
         })
     }
@@ -325,7 +324,7 @@ where
         match cfg_controller.update_from_toml_file() {
             Err(e) => Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to update, error: {:?}", e),
+                format!("failed to update, error: {e:?}"),
             )),
             Ok(_) => {
                 let mut resp = Response::default();
@@ -447,7 +446,7 @@ where
             Err(err) => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid region id: {}", err),
+                    format!("invalid region id: {err}"),
                 ));
             }
         };
@@ -462,12 +461,12 @@ where
         ) {
             Ok(_) => (),
             Err(raftstore::Error::RegionNotFound(_)) => {
-                return not_found(format!("region({}) not found", id));
+                return not_found(format!("region({id}) not found"));
             }
             Err(err) => {
                 return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("channel pending or disconnect: {}", err),
+                    format!("channel pending or disconnect: {err}"),
                 ));
             }
         }
@@ -487,7 +486,7 @@ where
             Err(err) => {
                 return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("fails to json: {}", err),
+                    format!("fails to json: {err}"),
                 ));
             }
         };
@@ -498,7 +497,7 @@ where
             Ok(resp) => Ok(resp),
             Err(err) => Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("fails to build response: {}", err),
+                format!("fails to build response: {err}"),
             )),
         }
     }
@@ -809,7 +808,7 @@ where
 async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Response<Body>> {
     let path = req.uri().path().to_owned();
     let method = req.method().to_owned();
-    let fail_path = format!("{}/", FAIL_POINTS_REQUEST_PATH);
+    let fail_path = format!("{FAIL_POINTS_REQUEST_PATH}/");
     let fail_path_has_sub_path: bool = path.starts_with(&fail_path);
 
     match (method, fail_path_has_sub_path) {
@@ -843,7 +842,7 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
                     .body(e.into())
                     .unwrap());
             }
-            let body = format!("Added fail point with name: {}, actions: {}", name, actions);
+            let body = format!("Added fail point with name: {name}, actions: {actions}");
             Ok(Response::new(body.into()))
         }
         (Method::DELETE, true) => {
@@ -856,7 +855,7 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
             };
 
             fail::remove(name);
-            let body = format!("Deleted fail point with name: {}", name);
+            let body = format!("Deleted fail point with name: {name}");
             Ok(Response::new(body.into()))
         }
         (Method::GET, _) => {
@@ -873,7 +872,7 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
             // From here path is either /fail or /fail/, return lists of fail points
             let list: Vec<String> = fail::list()
                 .into_iter()
-                .map(move |(name, actions)| format!("{}={}", name, actions))
+                .map(move |(name, actions)| format!("{name}={actions}"))
                 .collect();
             let list = list.join("\n");
             Ok(Response::new(list.into()))
@@ -909,8 +908,8 @@ fn decode_json(
         let mut dst = std::collections::HashMap::new();
         for (k, v) in map.into_iter() {
             let v = match v {
-                Value::Bool(v) => format!("{}", v),
-                Value::Number(v) => format!("{}", v),
+                Value::Bool(v) => format!("{v}"),
+                Value::Number(v) => format!("{v}"),
                 Value::String(v) => v,
                 Value::Array(_) => return Err("array type are not supported".to_owned().into()),
                 _ => return Err("wrong format".to_owned().into()),
@@ -1090,7 +1089,7 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK);
             let list: Vec<String> = fail::list()
                 .into_iter()
-                .map(move |(name, actions)| format!("{}={}", name, actions))
+                .map(move |(name, actions)| format!("{name}={actions}"))
                 .collect();
             assert_eq!(list.len(), 1);
             let list = list.join(";");
@@ -1113,7 +1112,7 @@ mod tests {
 
             let list: Vec<String> = fail::list()
                 .into_iter()
-                .map(move |(name, actions)| format!("{}={}", name, actions))
+                .map(move |(name, actions)| format!("{name}={actions}"))
                 .collect();
             assert_eq!(2, list.len());
             let list = list.join(";");
@@ -1161,7 +1160,7 @@ mod tests {
 
             let list: Vec<String> = fail::list()
                 .into_iter()
-                .map(move |(name, actions)| format!("{}={}", name, actions))
+                .map(move |(name, actions)| format!("{name}={actions}"))
                 .collect();
             assert_eq!(1, list.len());
             let list = list.join(";");

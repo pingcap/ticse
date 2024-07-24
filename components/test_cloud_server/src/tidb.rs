@@ -114,7 +114,7 @@ impl PdServers {
         if matches!(self.mode, PdServerMode::MicroServices { .. }) {
             cmd.arg("services").arg("api");
         }
-        cmd.arg(format!("--name=pd-{}", idx))
+        cmd.arg(format!("--name=pd-{idx}"))
             .arg(format!("--data-dir={}", data_dir.display()))
             .arg(format!("--log-file={}", log_file.display()))
             .arg(format!(
@@ -125,12 +125,12 @@ impl PdServers {
                 "--peer-urls=http://127.0.0.1:{}",
                 self.peer_port(idx)
             ))
-            .arg(format!("--initial-cluster={}", initial_cluster))
+            .arg(format!("--initial-cluster={initial_cluster}"))
             .arg(format!("--config={}", config_file.display()));
         info!("start pd-server"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
         let old = self.servers.insert(idx, child);
-        assert!(old.is_none(), "pd-{} already started (but dead ?)", idx);
+        assert!(old.is_none(), "pd-{idx} already started (but dead ?)");
     }
 
     fn start_single_tso_service(&self, idx: u16) {
@@ -154,7 +154,7 @@ impl PdServers {
         info!("start pd-server tso"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
         let old = self.tso_svcs.insert(idx, child);
-        assert!(old.is_none(), "pd-tso-{} already started (but dead ?)", idx);
+        assert!(old.is_none(), "pd-tso-{idx} already started (but dead ?)");
     }
 
     pub fn client_port(&self, idx: u16) -> u16 {
@@ -199,7 +199,7 @@ impl PdServers {
                         Ok(health) if health => Ok(()),
                         Ok(_) => Err("PD unhealthy".to_string()),
                         Err(e) => {
-                            let err = Err(format!("check PD healthy failed: {:?}", e));
+                            let err = Err(format!("check PD healthy failed: {e:?}"));
                             info!("{:?}", err);
                             err
                         }
@@ -209,7 +209,7 @@ impl PdServers {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|e| panic!("wait PD healthy timeout: {:?}", e));
+        .unwrap_or_else(|e| panic!("wait PD healthy timeout: {e:?}"));
 
         let pd_client = Arc::new(self.get_client_async().await);
         try_wait_result_async(
@@ -222,7 +222,7 @@ impl PdServers {
                             Ok(())
                         }
                         Err(e) => {
-                            let err = Err(format!("get_tso failed: {:?}", e));
+                            let err = Err(format!("get_tso failed: {e:?}"));
                             info!("{:?}", err);
                             err
                         }
@@ -232,7 +232,7 @@ impl PdServers {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|e| panic!("wait PD get_tso timeout: {:?}", e));
+        .unwrap_or_else(|e| panic!("wait PD get_tso timeout: {e:?}"));
         info!("PD is ready");
     }
 
@@ -261,14 +261,14 @@ impl PdServers {
         cfg.validate().unwrap();
         pd_client::RpcClient::new_async(&cfg, Some(env), mgr)
             .await
-            .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e))
+            .unwrap_or_else(|e| panic!("failed to create rpc client: {e:?}"))
     }
 
     pub fn stop(&self, idx: u16, children: &DashMap<u16, process::Child>) {
         let (_, mut child) = children.remove(&idx).unwrap();
         // TODO: gracefully stop by SIGINT
         child.kill().unwrap_or_else(|err| {
-            panic!("pd-{} has exited unexpectedly: {}", idx, err);
+            panic!("pd-{idx} has exited unexpectedly: {err}");
         });
     }
 
@@ -308,7 +308,7 @@ impl PdServers {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|e| panic!("wait PD TSO healthy timeout: {:?}", e));
+        .unwrap_or_else(|e| panic!("wait PD TSO healthy timeout: {e:?}"));
         info!("PD TSO service is ready"; "idx" => idx);
     }
 
@@ -403,11 +403,11 @@ impl TidbServers {
         fs::write(&config_file, toml).unwrap();
 
         let mut cmd = Command::new(&self.bin_path);
-        cmd.arg(format!("-L={}", log_level))
+        cmd.arg(format!("-L={log_level}"))
             .arg("--store=tikv")
             .arg("--host=127.0.0.1")
             .arg("--status-host=127.0.0.1")
-            .arg(format!("--path={}", pd_endpoints))
+            .arg(format!("--path={pd_endpoints}"))
             .arg(format!("-P={}", self.port(idx)))
             .arg(format!("--status={}", self.status_port(idx)))
             .arg(format!("--log-file={}", log_file.display()))
@@ -416,7 +416,7 @@ impl TidbServers {
         info!("start tidb-server"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
         let old = self.children.insert(idx, child);
-        assert!(old.is_none(), "tidb-{} already started", idx);
+        assert!(old.is_none(), "tidb-{idx} already started");
     }
 
     pub fn get_tidb_control(&self, idx: u16) -> TidbControl {
@@ -433,7 +433,7 @@ impl TidbServers {
                     match tidb_ctl.health().await {
                         Ok(_) => Ok(()),
                         Err(e) => {
-                            let err = Err(format!("check TiDB healthy failed: {:?}", e));
+                            let err = Err(format!("check TiDB healthy failed: {e:?}"));
                             info!("{:?}", err);
                             err
                         }
@@ -443,7 +443,7 @@ impl TidbServers {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|e| panic!("wait TiDB-{} healthy timeout: {:?}", idx, e));
+        .unwrap_or_else(|e| panic!("wait TiDB-{idx} healthy timeout: {e:?}"));
         info!("TiDB-{idx} is ready");
     }
 
@@ -458,7 +458,7 @@ impl TidbServers {
         let (_, mut child) = self.children.remove(&idx).unwrap();
         // TODO: gracefully kill by SIGINT
         child.kill().unwrap_or_else(|err| {
-            panic!("tidb-{} has exited unexpectedly: {}", idx, err);
+            panic!("tidb-{idx} has exited unexpectedly: {err}");
         })
     }
 
@@ -756,13 +756,11 @@ fn check_binary(name: &str, bin_path: &Path) {
         cmd.arg("-V");
     }
     let output = cmd.output().unwrap_or_else(|e| {
-        panic!("check_binary {} at {:?} failed: {:?}", name, bin_path, e);
+        panic!("check_binary {name} at {bin_path:?} failed: {e:?}");
     });
     assert!(
         output.status.success(),
-        "{} --version failed: {:?}",
-        name,
-        output
+        "{name} --version failed: {output:?}"
     );
     info!(
         "{} version {}",

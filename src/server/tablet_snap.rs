@@ -289,7 +289,7 @@ fn recv_snap<R: RaftExtension + 'static>(
         match recv_task.await {
             Ok(()) => sink.success(Done::default()).await.map_err(Error::from),
             Err(e) => {
-                let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", e));
+                let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{e:?}"));
                 sink.fail(status).await.map_err(Error::from)
             }
         }

@@ -164,7 +164,7 @@ fn update(fields: &Punctuated<Field, Comma>, crate_name: &Ident) -> Result<Token
             continue;
         }
         let name = field.ident.as_ref().unwrap();
-        let name_lit = LitStr::new(&format!("{}", name), name.span());
+        let name_lit = LitStr::new(&format!("{name}"), name.span());
         let f = if submodule {
             quote! {
                 if let Some(#crate_name::ConfigValue::Module(v)) = #incoming.remove(#name_lit) {
@@ -208,7 +208,7 @@ fn diff(fields: &Punctuated<Field, Comma>, crate_name: &Ident) -> Result<TokenSt
             continue;
         }
         let name = field.ident.as_ref().unwrap();
-        let name_lit = LitStr::new(&format!("{}", name), name.span());
+        let name_lit = LitStr::new(&format!("{name}"), name.span());
         let f = if submodule {
             quote! {
                 {
@@ -256,7 +256,7 @@ fn typed(fields: &Punctuated<Field, Comma>, crate_name: &Ident) -> Result<TokenS
             continue;
         }
         let name = field.ident.as_ref().unwrap();
-        let name_lit = LitStr::new(&format!("{}", name), name.span());
+        let name_lit = LitStr::new(&format!("{name}"), name.span());
         let f = if submodule {
             quote! {
                 {
@@ -330,15 +330,11 @@ fn is_option_type(ty: &Type) -> bool {
     // TODO store (with lazy static) the vec of string
     // TODO maybe optimization, reverse the order of segments
     fn extract_option_segment(path: &Path) -> Option<&PathSegment> {
-        let idents_of_path = path
-            .segments
-            .iter()
-            .into_iter()
-            .fold(String::new(), |mut acc, v| {
-                acc.push_str(&v.ident.to_string());
-                acc.push('|');
-                acc
-            });
+        let idents_of_path = path.segments.iter().fold(String::new(), |mut acc, v| {
+            acc.push_str(&v.ident.to_string());
+            acc.push('|');
+            acc
+        });
         vec!["Option|", "std|option|Option|", "core|option|Option|"]
             .into_iter()
             .find(|s| idents_of_path == *s)

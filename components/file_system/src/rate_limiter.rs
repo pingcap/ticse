@@ -58,8 +58,7 @@ impl FromStr for IoRateLimitMode {
             "read-only" => Ok(IoRateLimitMode::ReadOnly),
             "all-io" => Ok(IoRateLimitMode::AllIo),
             s => Err(format!(
-                "expect: write-only, read-only or all-io, got: {:?}",
-                s
+                "expect: write-only, read-only or all-io, got: {s:?}"
             )),
         }
     }

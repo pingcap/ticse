@@ -21,7 +21,7 @@ pub fn init_task(
     start_ts: u64,
     commit_ts: u64,
 ) -> (LoadTaskScheduler, std::thread::JoinHandle<()>) {
-    let task_id = format!("load_data_{}", start_ts);
+    let task_id = format!("load_data_{start_ts}");
     let task_ctx = TaskContext {
         task_id,
         start_ts,

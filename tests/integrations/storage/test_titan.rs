@@ -41,19 +41,13 @@ fn test_turnoff_titan() {
     let size = 5;
     for i in 0..size {
         cluster
-            .put(
-                format!("k{:02}0", i).as_bytes(),
-                format!("v{}", i).as_bytes(),
-            )
+            .put(format!("k{i:02}0").as_bytes(), format!("v{i}").as_bytes())
             .unwrap();
     }
     cluster.must_flush_cf(CF_DEFAULT, true);
     for i in 0..size {
         cluster
-            .put(
-                format!("k{:02}1", i).as_bytes(),
-                format!("v{}", i).as_bytes(),
-            )
+            .put(format!("k{i:02}1").as_bytes(), format!("v{i}").as_bytes())
             .unwrap();
     }
     cluster.must_flush_cf(CF_DEFAULT, true);

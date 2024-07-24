@@ -489,7 +489,7 @@ fn test_stale_read_during_merging_2() {
     cluster.run();
 
     for i in 0..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v");
     }
 
     let region = pd_client.get_region(b"k1").unwrap();

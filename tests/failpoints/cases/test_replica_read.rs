@@ -721,8 +721,7 @@ fn test_read_index_lock_checking_on_follower() {
     assert_eq!(
         &lock.into_lock_info(b"k1".to_vec()),
         resp.get_responses()[0].get_read_index().get_locked(),
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 }
 

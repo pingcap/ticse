@@ -1509,7 +1509,7 @@ pub mod tests {
                 SkipPessimisticCheck,
             )
             .unwrap();
-            assert_eq!(&old_value, expected_value, "key: {}", key);
+            assert_eq!(&old_value, expected_value, "key: {key}");
         }
     }
 
@@ -1851,7 +1851,6 @@ pub mod tests {
             // At most 12 ops per-case.
             let ops_count = rg.gen::<u8>() % 12;
             let ops = (0..ops_count)
-                .into_iter()
                 .enumerate()
                 .map(|(i, _)| {
                     if i == 0 {
@@ -1913,7 +1912,7 @@ pub mod tests {
             for test in &tests {
                 match test(snapshot.clone(), start_ts) {
                     Ok(old_value) => {
-                        assert_eq!(old_value, expect, "seed: {} ops: {:?}", seed, ops);
+                        assert_eq!(old_value, expect, "seed: {seed} ops: {ops:?}");
                     }
                     Err(e) => {
                         panic!("error: {:?} seed: {} ops: {:?}", e, seed, ops);

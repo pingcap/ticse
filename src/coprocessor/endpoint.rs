@@ -605,8 +605,7 @@ impl<E: Engine> Endpoint<E> {
                 let store_id = req.get_context().get_peer().get_store_id();
                 return async move {
                     make_error_response(Error::OverloadProtection(format!(
-                        "{:?} on store {}",
-                        stats, store_id
+                        "{stats:?} on store {store_id}"
                     )))
                     .into()
                 }
@@ -1118,7 +1117,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 .unwrap(),
             )
         }
-        tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
+        tp => return Err(Error::Other(format!("unsupported tp {tp}"))),
     };
     let mut resp = handler.handle_request().await?;
 

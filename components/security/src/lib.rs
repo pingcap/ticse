@@ -53,7 +53,7 @@ fn check_key_file(tag: &str, path: &str) -> Result<Option<File>, Box<dyn Error>>
         return Ok(None);
     }
     match File::open(path) {
-        Err(e) => Err(format!("failed to open {} to load {}: {:?}", path, tag, e).into()),
+        Err(e) => Err(format!("failed to open {path} to load {tag}: {e:?}").into()),
         Ok(f) => Ok(Some(f)),
     }
 }
@@ -66,7 +66,7 @@ fn load_key(tag: &str, path: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         None => return Ok(vec![]),
         Some(mut f) => {
             if let Err(e) = f.read_to_end(&mut key) {
-                return Err(format!("failed to load {} from path {}: {:?}", tag, path, e).into());
+                return Err(format!("failed to load {tag} from path {path}: {e:?}").into());
             }
         }
     }
@@ -299,7 +299,7 @@ fn check_common_name(
             if match_peer_names(cert_allowed_cn, peer_cn) {
                 Ok(())
             } else {
-                Err(format!("x509_common_name from peer is {}", peer_cn))
+                Err(format!("x509_common_name from peer is {peer_cn}"))
             }
         } else {
             Err("x509_common_name doesn't exist".to_owned())

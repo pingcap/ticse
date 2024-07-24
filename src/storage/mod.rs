@@ -1838,7 +1838,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             key_ranges.push(build_key_range(k.as_encoded(), k.as_encoded(), false));
                             (k, v)
                         })
-                        .filter(|&(_, ref v)| !(v.is_ok() && v.as_ref().unwrap().is_none()))
+                        .filter(|(_, v)| !(v.is_ok() && v.as_ref().unwrap().is_none()))
                         .map(|(k, v)| match v {
                             Ok(v) => {
                                 let (user_key, _) = F::decode_raw_key_owned(k, false).unwrap();
@@ -3328,9 +3328,7 @@ pub mod test_util {
             assert_eq!(
                 res.0.len(),
                 pessimistic_lock_res.0.len(),
-                "pessimistic lock result length not match, expected: {:?}, got: {:?}",
-                pessimistic_lock_res,
-                res
+                "pessimistic lock result length not match, expected: {pessimistic_lock_res:?}, got: {res:?}"
             );
             for (expected, got) in pessimistic_lock_res.0.iter().zip(res.0.iter()) {
                 assert!(
@@ -3547,9 +3545,7 @@ pub mod test_util {
         assert_eq!(
             locks.len(),
             expected_locks.len(),
-            "lock count not match, expected: {:?}; got: {:?}",
-            expected_locks,
-            locks
+            "lock count not match, expected: {expected_locks:?}; got: {locks:?}"
         );
         for (lock_info, (expected_key, expected_op, expected_start_ts, expected_for_update_ts)) in
             locks.into_iter().zip(expected_locks.iter())
@@ -5046,13 +5042,13 @@ mod tests {
         // Add (FLASHBACK_BATCH_SIZE * 2) lock records.
         for i in 1..=FLASHBACK_BATCH_SIZE * 2 {
             let start_ts = *ts.incr();
-            let key = Key::from_raw(format!("k{}", i).as_bytes());
+            let key = Key::from_raw(format!("k{i}").as_bytes());
             storage
                 .sched_txn_command(
                     commands::Prewrite::with_defaults(
                         vec![Mutation::make_put(
                             key.clone(),
-                            format!("v@{}", i).as_bytes().to_vec(),
+                            format!("v@{i}").as_bytes().to_vec(),
                         )],
                         key.to_raw().unwrap(),
                         start_ts,
@@ -5075,8 +5071,8 @@ mod tests {
         for i in FLASHBACK_BATCH_SIZE * 2 + 1..=FLASHBACK_BATCH_SIZE * 4 {
             let start_ts = *ts.incr();
             let commit_ts = *ts.incr();
-            let key = Key::from_raw(format!("k{}", i).as_bytes());
-            let value = format!("v@{}", i).as_bytes().to_vec();
+            let key = Key::from_raw(format!("k{i}").as_bytes());
+            let value = format!("v@{i}").as_bytes().to_vec();
             storage
                 .sched_txn_command(
                     commands::Prewrite::with_defaults(
@@ -5122,7 +5118,7 @@ mod tests {
                 Key::from_raw(b"z"),
             );
             for i in 1..=FLASHBACK_BATCH_SIZE * 4 {
-                let key = Key::from_raw(format!("k{}", i).as_bytes());
+                let key = Key::from_raw(format!("k{i}").as_bytes());
                 expect_none(
                     block_on(storage.get(Context::default(), key, *ts.incr()))
                         .unwrap()
@@ -5453,7 +5449,7 @@ mod tests {
         ];
 
         // Write key-value pairs one by one
-        for &(ref key, ref value) in &test_data {
+        for (key, value) in &test_data {
             storage
                 .raw_put(
                     ctx.clone(),
@@ -5512,7 +5508,7 @@ mod tests {
         let mut total_bytes: u64 = 0;
         let mut is_first = true;
         // Write key-value pairs one by one
-        for &(ref key, ref value) in &test_data {
+        for (key, value) in &test_data {
             storage
                 .raw_put(
                     ctx.clone(),
@@ -5954,7 +5950,7 @@ mod tests {
         ];
 
         // Write key-value pairs one by one
-        for &(ref key, ref value) in &test_data {
+        for (key, value) in &test_data {
             storage
                 .raw_put(
                     ctx.clone(),
@@ -5969,7 +5965,7 @@ mod tests {
         }
 
         // Verify pairs in a batch
-        let keys = test_data.iter().map(|&(ref k, _)| k.clone()).collect();
+        let keys = test_data.iter().map(|(k, _)| k.clone()).collect();
         let results = test_data.into_iter().map(|(k, v)| Some((k, v))).collect();
         expect_multi_values(
             results,
@@ -6001,7 +5997,7 @@ mod tests {
         ];
 
         // Write key-value pairs one by one
-        for &(ref key, ref value) in &test_data {
+        for (key, value) in &test_data {
             storage
                 .raw_put(
                     ctx.clone(),
@@ -6019,7 +6015,7 @@ mod tests {
         let mut ids = vec![];
         let cmds = test_data
             .iter()
-            .map(|&(ref k, _)| {
+            .map(|(k, _)| {
                 let mut req = RawGetRequest::default();
                 req.set_context(ctx.clone());
                 req.set_key(k.clone());
@@ -6090,10 +6086,10 @@ mod tests {
         rx.recv().unwrap();
 
         // Verify pairs exist
-        let keys = test_data.iter().map(|&(ref k, _)| k.clone()).collect();
+        let keys = test_data.iter().map(|(k, _)| k.clone()).collect();
         let results = test_data
             .iter()
-            .map(|&(ref k, ref v)| Some((k.clone(), v.clone())))
+            .map(|(k, v)| Some((k.clone(), v.clone())))
             .collect();
         expect_multi_values(
             results,
@@ -6221,7 +6217,7 @@ mod tests {
         // Scan pairs with key only
         let mut results: Vec<Option<KvPair>> = test_data
             .iter()
-            .map(|&(ref k, _)| Some((k.clone(), vec![])))
+            .map(|(k, _)| Some((k.clone(), vec![])))
             .collect();
         expect_multi_values(
             results.clone(),
@@ -6618,7 +6614,7 @@ mod tests {
         rx.recv().unwrap();
 
         // Verify pairs exist
-        let keys = test_data.iter().map(|&(ref k, _)| k.clone()).collect();
+        let keys = test_data.iter().map(|(k, _)| k.clone()).collect();
         let results = test_data.into_iter().map(|(k, v)| Some((k, v))).collect();
         expect_multi_values(
             results,
@@ -7430,7 +7426,7 @@ mod tests {
                 let mut mutations = vec![];
                 for i in 0..scanned_locks {
                     mutations.push(Mutation::make_put(
-                        Key::from_raw(format!("tx{:08}", i).as_bytes()),
+                        Key::from_raw(format!("tx{i:08}").as_bytes()),
                         b"foo".to_vec(),
                     ));
                 }
@@ -10240,7 +10236,7 @@ mod tests {
             );
             if let Some(err) = err {
                 assert!(res.is_err(), "case {}", i);
-                assert_eq!(res.unwrap_err().error_code(), err, "case {}", i);
+                assert_eq!(res.unwrap_err().error_code(), err, "case {i}");
             } else {
                 assert!(res.is_ok(), "case {} {:?}", i, res);
             }

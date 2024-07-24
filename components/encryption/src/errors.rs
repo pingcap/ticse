@@ -66,7 +66,7 @@ impl From<Error> for IoError {
     fn from(err: Error) -> IoError {
         match err {
             Error::Io(e) => e,
-            other => IoError::new(ErrorKind::Other, format!("{}", other)),
+            other => IoError::new(ErrorKind::Other, format!("{other}")),
         }
     }
 }

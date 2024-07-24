@@ -65,7 +65,7 @@ impl Service {
         let mut members = Vec::with_capacity(eps.len());
         for (i, ep) in eps.iter().enumerate() {
             let mut m = Member::default();
-            m.set_name(format!("pd{}", i));
+            m.set_name(format!("pd{i}"));
             m.set_member_id(100 + i as u64);
             m.set_client_urls(vec![ep.to_owned()].into());
             m.set_peer_urls(vec![ep.to_owned()].into());
@@ -212,7 +212,7 @@ impl PdMocker for Service {
         let mut header = self.header();
         let mut err = Error::default();
         err.set_type(ErrorType::Unknown);
-        err.set_message(format!("region not found {:?}", key));
+        err.set_message(format!("region not found {key:?}"));
         header.set_error(err);
         resp.set_header(header);
         Some(Ok(resp))

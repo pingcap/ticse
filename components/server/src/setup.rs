@@ -44,7 +44,7 @@ fn rename_by_timestamp(path: &Path) -> io::Result<PathBuf> {
     let mut new_path = path.parent().unwrap().to_path_buf();
     let mut new_fname = path.file_stem().unwrap().to_os_string();
     let dt = Local::now().format("%Y-%m-%dT%H-%M-%S%.3f");
-    new_fname.push(format!("-{}", dt));
+    new_fname.push(format!("-{dt}"));
     if let Some(ext) = path.extension() {
         new_fname.push(".");
         new_fname.push(ext);

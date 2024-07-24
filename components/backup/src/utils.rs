@@ -650,8 +650,8 @@ pub mod tests {
                 dispatch_api_version!(api_ver, API::encode_raw_value_owned(raw_value));
             let (is_valid, ttl_expired) =
                 codec.is_valid_raw_value(&key, &encoded_value, 20).unwrap();
-            assert_eq!(is_valid, expect_valid, "case {}", idx);
-            assert_eq!(ttl_expired, expect_ttl_expire, "case {}", idx);
+            assert_eq!(is_valid, expect_valid, "case {idx}");
+            assert_eq!(ttl_expired, expect_ttl_expire, "case {idx}");
         }
     }
 }

@@ -222,26 +222,26 @@ fn test_cdc_scan_continues_after_region_split_impl<F: KvFormat>() {
     fail::cfg("cdc_after_incremental_scan_blocks_regional_errors", "off").unwrap();
 
     let events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events[0].event.as_ref().unwrap() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 2, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.start_ts, start_ts1.into_inner(), "{:?}", es);
-            assert_eq!(e.commit_ts, commit_ts1.into_inner(), "{:?}", es);
-            assert_eq!(e.key, b"xkey1", "{:?}", es);
-            assert_eq!(e.value, b"value", "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
+            assert_eq!(e.start_ts, start_ts1.into_inner(), "{es:?}");
+            assert_eq!(e.commit_ts, commit_ts1.into_inner(), "{es:?}");
+            assert_eq!(e.key, b"xkey1", "{es:?}");
+            assert_eq!(e.value, b"value", "{es:?}");
 
             let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unexpected event {:?}", other),
     }
 
     let event = receive_event(true);
     if let Some(resolved_event) = event.resolved_ts.as_ref() {
-        assert_eq!(resolved_event.regions, &[1], "{:?}", resolved_event);
+        assert_eq!(resolved_event.regions, &[1], "{resolved_event:?}");
         assert!(
             resolved_event.ts >= commit_ts1.into_inner(),
             "resolved_event: {:?}, commit_ts1: {:?}",
@@ -359,7 +359,7 @@ fn test_cdc_observed_before_incremental_scan_snapshot() {
     thread::sleep(Duration::from_secs(1));
 
     for version in 0..10 {
-        let key = format!("key-{:0>6}", version);
+        let key = format!("key-{version:0>6}");
         let start_ts = get_tso(&suite.cluster.pd_client);
         lead_client.must_kv_prewrite(
             vec![new_mutation(Op::Put, key.as_bytes(), b"value")],
@@ -480,7 +480,7 @@ fn test_cdc_rawkv_resolved_ts() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         });

@@ -311,13 +311,13 @@ impl std::fmt::Display for VectorFloat32Ref<'_> {
 
 impl std::fmt::Debug for VectorFloat32Ref<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
 impl ToString for VectorFloat32Ref<'_> {
     fn to_string(&self) -> String {
-        format!("{}", self)
+        format!("{self}")
     }
 }
 

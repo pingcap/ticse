@@ -84,13 +84,13 @@ fn test_stale_resolver_impl<F: KvFormat>() {
         match event.event.unwrap() {
             Event_oneof_event::Entries(es) => match es.entries.len() {
                 1 => {
-                    assert_eq!(es.entries[0].get_type(), EventLogType::Commit, "{:?}", es);
+                    assert_eq!(es.entries[0].get_type(), EventLogType::Commit, "{es:?}");
                 }
                 2 => {
                     let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Prewrite, "{:?}", es);
+                    assert_eq!(e.get_type(), EventLogType::Prewrite, "{es:?}");
                     let e = &es.entries[1];
-                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                    assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
                 }
                 _ => panic!("{:?}", es),
             },
@@ -107,13 +107,13 @@ fn test_stale_resolver_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => match es.entries.len() {
                 1 => {
                     let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Commit, "{:?}", es);
+                    assert_eq!(e.get_type(), EventLogType::Commit, "{es:?}");
                 }
                 2 => {
                     let e = &es.entries[0];
-                    assert_eq!(e.get_type(), EventLogType::Prewrite, "{:?}", es);
+                    assert_eq!(e.get_type(), EventLogType::Prewrite, "{es:?}");
                     let e = &es.entries[1];
-                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                    assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
                 }
                 _ => {
                     panic!("unexpected event length {:?}", es);

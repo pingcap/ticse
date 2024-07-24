@@ -175,7 +175,7 @@ impl std::fmt::Debug for Write {
                     .as_ref()
                     .map(|x| &x[..])
                     .map(log_wrappers::Value::value)
-                    .map(|x| format!("{:?}", x))
+                    .map(|x| format!("{x:?}"))
                     .unwrap_or_else(|| "None".to_owned()),
             )
             .field("has_overlapped_rollback", &self.has_overlapped_rollback)
@@ -510,21 +510,18 @@ mod tests {
                 let wt = WriteType::from_lock_type(lock_type).unwrap();
                 assert_eq!(
                     wt, write_type,
-                    "#{}, expect from_lock_type({:?}) returns {:?}, but got {:?}",
-                    i, lock_type, write_type, wt
+                    "#{i}, expect from_lock_type({lock_type:?}) returns {write_type:?}, but got {wt:?}"
                 );
             }
             let f = write_type.to_u8();
             assert_eq!(
                 f, flag,
-                "#{}, expect {:?}.to_u8() returns {:?}, but got {:?}",
-                i, write_type, flag, f
+                "#{i}, expect {write_type:?}.to_u8() returns {flag:?}, but got {f:?}"
             );
             let wt = WriteType::from_u8(flag).unwrap();
             assert_eq!(
                 wt, write_type,
-                "#{}, expect from_u8({:?}) returns {:?}, but got {:?}",
-                i, flag, write_type, wt
+                "#{i}, expect from_u8({flag:?}) returns {write_type:?}, but got {wt:?}"
             );
         }
     }
@@ -558,7 +555,7 @@ mod tests {
             let w = WriteRef::parse(&v[..])
                 .unwrap_or_else(|e| panic!("#{} parse() err: {:?}", i, e))
                 .to_owned();
-            assert_eq!(w, write, "#{} expect {:?}, but got {:?}", i, write, w);
+            assert_eq!(w, write, "#{i} expect {write:?}, but got {w:?}");
             assert_eq!(Write::parse_type(&v).unwrap(), w.write_type);
         }
 

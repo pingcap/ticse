@@ -824,7 +824,7 @@ impl std::fmt::Display for TxnFileCommand {
 
 impl std::fmt::Debug for TxnFileCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 

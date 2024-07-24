@@ -209,7 +209,7 @@ mod softlimit_test {
             for idx in 0.. {
                 let thread_usage = rand::thread_rng().gen_range(50..100).min(remain);
                 remain -= thread_usage;
-                result.push((format!("worker-{}", idx), thread_usage));
+                result.push((format!("worker-{idx}"), thread_usage));
                 if remain == 0 {
                     break;
                 }

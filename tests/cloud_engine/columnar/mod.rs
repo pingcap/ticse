@@ -258,7 +258,7 @@ fn gen_row_val(ctx: &Mutex<EvalContext>, i: usize) -> Vec<u8> {
 
 fn gen_str_val(i: usize) -> Vec<u8> {
     let repeat = 1 + i % 16;
-    format!("abc_{}", i).repeat(repeat).into_bytes()
+    format!("abc_{i}").repeat(repeat).into_bytes()
 }
 
 fn build_schemas(table_ids: Vec<i64>) -> Vec<Schema> {
@@ -289,8 +289,7 @@ async fn send_schema_file_request(status_addr: &str, keyspace_id: u32, schema_fi
     let request = hyper::http::Request::builder()
         .method(http::method::Method::POST)
         .uri(format!(
-            "http://{}/schema_file?keyspace_id={}&file_id={}",
-            status_addr, keyspace_id, schema_file_id
+            "http://{status_addr}/schema_file?keyspace_id={keyspace_id}&file_id={schema_file_id}"
         ))
         .body(Body::empty())
         .unwrap();
@@ -304,7 +303,7 @@ async fn create_keyspace_and_split_tables(
     keyspace_id: u32,
 ) -> Vec<i64> {
     let km = cluster.keyspace_manager();
-    km.create_single_keyspace(keyspace_id, format!("ks{}", keyspace_id), 4, 4, false)
+    km.create_single_keyspace(keyspace_id, format!("ks{keyspace_id}"), 4, 4, false)
         .await;
     let keyspace_split_keys = get_keyspace_split_keys(keyspace_id);
     let pd_client = cluster.get_pd_client();

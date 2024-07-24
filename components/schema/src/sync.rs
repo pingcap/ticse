@@ -185,8 +185,8 @@ fn schema_diff_key(keyspace_id: u32, ver: i64) -> Vec<u8> {
 
 fn schema_data_key(keyspace_id: u32, db_id: i64, table_id: i64) -> Vec<u8> {
     let mut key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-    let enc_db_key = encode_bytes(format!("DB:{}", db_id).as_bytes());
-    let enc_table_key = encode_bytes(format!("Table:{}", table_id).as_bytes());
+    let enc_db_key = encode_bytes(format!("DB:{db_id}").as_bytes());
+    let enc_table_key = encode_bytes(format!("Table:{table_id}").as_bytes());
     key.reserve(enc_db_key.len() + enc_table_key.len() + 1);
     key.push(TIDB_META_KEY_PREFIX);
     key.extend_from_slice(&enc_db_key);

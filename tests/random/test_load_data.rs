@@ -166,7 +166,7 @@ fn do_load_data(
         data_count,
         data_batch_size,
         generate_key,
-        generate_random_string(format!("ingest-{}-", commit_ts)),
+        generate_random_string(format!("ingest-{commit_ts}-")),
         generate_row_id,
         LOAD_DATA_TIMEOUT,
         |_| 0,

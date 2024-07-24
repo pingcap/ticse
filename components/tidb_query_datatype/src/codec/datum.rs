@@ -137,17 +137,17 @@ impl Display for Datum {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match *self {
             Datum::Null => write!(f, "NULL"),
-            Datum::I64(i) => write!(f, "I64({})", i),
-            Datum::U64(u) => write!(f, "U64({})", u),
-            Datum::F64(v) => write!(f, "F64({})", v),
-            Datum::Dur(ref d) => write!(f, "Dur({})", d),
+            Datum::I64(i) => write!(f, "I64({i})"),
+            Datum::U64(u) => write!(f, "U64({u})"),
+            Datum::F64(v) => write!(f, "F64({v})"),
+            Datum::Dur(ref d) => write!(f, "Dur({d})"),
             Datum::Bytes(ref bs) => write!(f, "Bytes(\"{}\")", escape(bs)),
-            Datum::Dec(ref d) => write!(f, "Dec({})", d),
-            Datum::Time(t) => write!(f, "Time({})", t),
-            Datum::Json(ref j) => write!(f, "Json({})", j),
-            Datum::VectorFloat32(ref v) => write!(f, "VectorFloat32({})", v),
-            Datum::Enum(ref e) => write!(f, "Enum({})", e),
-            Datum::Set(ref s) => write!(f, "Set({})", s),
+            Datum::Dec(ref d) => write!(f, "Dec({d})"),
+            Datum::Time(t) => write!(f, "Time({t})"),
+            Datum::Json(ref j) => write!(f, "Json({j})"),
+            Datum::VectorFloat32(ref v) => write!(f, "VectorFloat32({v})"),
+            Datum::Enum(ref e) => write!(f, "Enum({e})"),
+            Datum::Set(ref s) => write!(f, "Set({s})"),
             Datum::Min => write!(f, "MIN"),
             Datum::Max => write!(f, "MAX"),
         }
@@ -156,7 +156,7 @@ impl Display for Datum {
 
 impl Debug for Datum {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
@@ -402,13 +402,13 @@ impl Datum {
     /// `to_string` returns a string representation of the datum.
     pub fn to_string(&self) -> Result<String> {
         let s = match *self {
-            Datum::I64(i) => format!("{}", i),
-            Datum::U64(u) => format!("{}", u),
-            Datum::F64(f) => format!("{}", f),
+            Datum::I64(i) => format!("{i}"),
+            Datum::U64(u) => format!("{u}"),
+            Datum::F64(f) => format!("{f}"),
             Datum::Bytes(ref bs) => String::from_utf8(bs.to_vec())?,
-            Datum::Time(t) => format!("{}", t),
-            Datum::Dur(ref d) => format!("{}", d),
-            Datum::Dec(ref d) => format!("{}", d),
+            Datum::Time(t) => format!("{t}"),
+            Datum::Dur(ref d) => format!("{d}"),
+            Datum::Dec(ref d) => format!("{d}"),
             Datum::Json(ref d) => d.to_string(),
             Datum::Enum(ref e) => e.to_string(),
             Datum::Set(ref s) => s.to_string(),
@@ -676,7 +676,7 @@ impl Datum {
                     Datum::F64(res)
                 }
             }
-            (&Datum::Dec(ref l), &Datum::Dec(ref r)) => {
+            (Datum::Dec(l), Datum::Dec(r)) => {
                 let dec: Result<Decimal> = (l + r).into();
                 return dec.map(Datum::Dec);
             }
@@ -708,7 +708,7 @@ impl Datum {
             }
             (&Datum::U64(l), &Datum::U64(r)) => l.checked_sub(r).into(),
             (&Datum::F64(l), &Datum::F64(r)) => return Ok(Datum::F64(l - r)),
-            (&Datum::Dec(ref l), &Datum::Dec(ref r)) => {
+            (Datum::Dec(l), Datum::Dec(r)) => {
                 let dec: Result<Decimal> = (l - r).into();
                 return dec.map(Datum::Dec);
             }
@@ -732,7 +732,7 @@ impl Datum {
             }
             (&Datum::U64(l), &Datum::U64(r)) => l.checked_mul(r).into(),
             (&Datum::F64(l), &Datum::F64(r)) => return Ok(Datum::F64(l * r)),
-            (&Datum::Dec(ref l), &Datum::Dec(ref r)) => return Ok(Datum::Dec((l * r).unwrap())),
+            (Datum::Dec(l), Datum::Dec(r)) => return Ok(Datum::Dec((l * r).unwrap())),
             (l, r) => return Err(invalid_type!("{} can't multiply {}", l, r)),
         };
 
@@ -1199,7 +1199,7 @@ mod tests {
             | (&Datum::Null, &Datum::Null)
             | (&Datum::Time(_), &Datum::Time(_))
             | (&Datum::Json(_), &Datum::Json(_)) => true,
-            (&Datum::Dec(ref d1), &Datum::Dec(ref d2)) => d1.prec_and_frac() == d2.prec_and_frac(),
+            (Datum::Dec(d1), Datum::Dec(d2)) => d1.prec_and_frac() == d2.prec_and_frac(),
             _ => false,
         }
     }
@@ -1802,8 +1802,8 @@ mod tests {
                     panic!("{:?} should be {:?} to {:?} when encoded", lhs, ret, rhs);
                 }
 
-                let lhs_str = format!("{:?}", lhs);
-                let rhs_str = format!("{:?}", rhs);
+                let lhs_str = format!("{lhs:?}");
+                let rhs_str = format!("{rhs:?}");
                 if ret == Ordering::Equal {
                     assert_eq!(lhs_str, rhs_str);
                 }

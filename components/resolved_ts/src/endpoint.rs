@@ -112,8 +112,7 @@ impl ObserveRegion {
                             // and key range (i.e. `CompactLog`, `ComputeHash`) we may not need to
                             // return error
                             return Err(format!(
-                                "region met admin command {:?} while initializing resolver",
-                                req_type
+                                "region met admin command {req_type:?} while initializing resolver"
                             ));
                         }
                         ChangeLog::Rows { rows, index } => {
@@ -385,7 +384,7 @@ where
                     .schedule(Task::ReRegisterRegion {
                         region_id,
                         observe_id,
-                        cause: format!("met error while handle scan task {:?}", e),
+                        cause: format!("met error while handle scan task {e:?}"),
                     })
                     .unwrap_or_else(|schedule_err| warn!("schedule re-register task failed"; "err" => ?schedule_err, "re-register cause" => ?e));
                 RTS_SCAN_TASKS.with_label_values(&["abort"]).inc();
@@ -555,7 +554,7 @@ where
     }
 
     fn handle_advance_resolved_ts(&self, leader_resolver: LeadershipResolver) {
-        let regions = self.regions.keys().into_iter().copied().collect();
+        let regions = self.regions.keys().copied().collect();
         self.advance_worker.advance_ts_for_regions(
             regions,
             leader_resolver,
@@ -683,7 +682,7 @@ impl fmt::Debug for Task {
 
 impl fmt::Display for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self)
+        write!(f, "{self:?}")
     }
 }
 

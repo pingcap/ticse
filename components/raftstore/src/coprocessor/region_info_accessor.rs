@@ -136,12 +136,12 @@ pub enum RegionInfoQuery {
 impl Display for RegionInfoQuery {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            RegionInfoQuery::RaftStoreEvent(e) => write!(f, "RaftStoreEvent({:?})", e),
+            RegionInfoQuery::RaftStoreEvent(e) => write!(f, "RaftStoreEvent({e:?})"),
             RegionInfoQuery::SeekRegion { from, .. } => {
                 write!(f, "SeekRegion(from: {})", log_wrappers::Value::key(from))
             }
             RegionInfoQuery::FindRegionById { region_id, .. } => {
-                write!(f, "FindRegionById(region_id: {})", region_id)
+                write!(f, "FindRegionById(region_id: {region_id})")
             }
             RegionInfoQuery::GetRegionsInRange {
                 start_key, end_key, ..
@@ -427,9 +427,7 @@ impl RegionCollector {
             assert_ne!(
                 region.get_region_epoch().get_version(),
                 current_region.get_region_epoch().get_version(),
-                "region:{:?}, current_region:{:?}",
-                region,
-                current_region,
+                "region:{region:?}, current_region:{current_region:?}",
             );
             // Remove it since it's a out-of-date region info.
             if clear_regions_in_range {

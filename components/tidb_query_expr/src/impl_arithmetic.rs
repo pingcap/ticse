@@ -44,7 +44,7 @@ impl ArithmeticOp for IntIntPlus {
 
     fn calc(lhs: &Int, rhs: &Int) -> Result<Option<Int>> {
         lhs.checked_add(*rhs)
-            .ok_or_else(|| Error::overflow("BIGINT", format!("({} + {})", lhs, rhs)).into())
+            .ok_or_else(|| Error::overflow("BIGINT", format!("({lhs} + {rhs})")).into())
             .map(Some)
     }
 }
@@ -61,7 +61,7 @@ impl ArithmeticOp for IntUintPlus {
         } else {
             (*rhs as u64).checked_sub(lhs.overflowing_neg().0 as u64)
         };
-        res.ok_or_else(|| Error::overflow("BIGINT UNSIGNED", format!("({} + {})", lhs, rhs)).into())
+        res.ok_or_else(|| Error::overflow("BIGINT UNSIGNED", format!("({lhs} + {rhs})")).into())
             .map(|v| Some(v as i64))
     }
 }
@@ -86,9 +86,7 @@ impl ArithmeticOp for UintUintPlus {
     fn calc(lhs: &Int, rhs: &Int) -> Result<Option<Int>> {
         (*lhs as u64)
             .checked_add(*rhs as u64)
-            .ok_or_else(|| {
-                Error::overflow("BIGINT UNSIGNED", format!("({} + {})", lhs, rhs)).into()
-            })
+            .ok_or_else(|| Error::overflow("BIGINT UNSIGNED", format!("({lhs} + {rhs})")).into())
             .map(|v| Some(v as i64))
     }
 }
@@ -102,7 +100,7 @@ impl ArithmeticOp for RealPlus {
     fn calc(lhs: &Real, rhs: &Real) -> Result<Option<Real>> {
         let res = *lhs + *rhs;
         if !res.is_finite() {
-            return Err(Error::overflow("DOUBLE", format!("({} + {})", lhs, rhs)).into());
+            return Err(Error::overflow("DOUBLE", format!("({lhs} + {rhs})")).into());
         }
         Ok(Some(res))
     }
@@ -128,7 +126,7 @@ impl ArithmeticOp for IntIntMinus {
 
     fn calc(lhs: &Int, rhs: &Int) -> Result<Option<Int>> {
         lhs.checked_sub(*rhs)
-            .ok_or_else(|| Error::overflow("BIGINT", format!("({} - {})", lhs, rhs)).into())
+            .ok_or_else(|| Error::overflow("BIGINT", format!("({lhs} - {rhs})")).into())
             .map(Some)
     }
 }
@@ -143,10 +141,10 @@ impl ArithmeticOp for IntUintMinus {
         if *lhs >= 0 {
             (*lhs as u64)
                 .checked_sub(*rhs as u64)
-                .ok_or_else(|| Error::overflow("BIGINT", format!("({} - {})", lhs, rhs)).into())
+                .ok_or_else(|| Error::overflow("BIGINT", format!("({lhs} - {rhs})")).into())
                 .map(|v| Some(v as i64))
         } else {
-            Err(Error::overflow("BIGINT", format!("({} - {})", lhs, rhs)).into())
+            Err(Error::overflow("BIGINT", format!("({lhs} - {rhs})")).into())
         }
     }
 }
@@ -163,7 +161,7 @@ impl ArithmeticOp for UintIntMinus {
         } else {
             (*lhs as u64).checked_add(rhs.overflowing_neg().0 as u64)
         };
-        res.ok_or_else(|| Error::overflow("BIGINT", format!("({} - {})", lhs, rhs)).into())
+        res.ok_or_else(|| Error::overflow("BIGINT", format!("({lhs} - {rhs})")).into())
             .map(|v| Some(v as i64))
     }
 }
@@ -177,9 +175,7 @@ impl ArithmeticOp for UintUintMinus {
     fn calc(lhs: &Int, rhs: &Int) -> Result<Option<Int>> {
         (*lhs as u64)
             .checked_sub(*rhs as u64)
-            .ok_or_else(|| {
-                Error::overflow("BIGINT UNSIGNED", format!("({} - {})", lhs, rhs)).into()
-            })
+            .ok_or_else(|| Error::overflow("BIGINT UNSIGNED", format!("({lhs} - {rhs})")).into())
             .map(|v| Some(v as i64))
     }
 }
@@ -193,7 +189,7 @@ impl ArithmeticOp for RealMinus {
     fn calc(lhs: &Real, rhs: &Real) -> Result<Option<Real>> {
         let res = *lhs - *rhs;
         if !res.is_finite() {
-            return Err(Error::overflow("DOUBLE", format!("({} - {})", lhs, rhs)).into());
+            return Err(Error::overflow("DOUBLE", format!("({lhs} - {rhs})")).into());
         }
         Ok(Some(res))
     }
@@ -301,7 +297,7 @@ impl ArithmeticOpWithCtx for DecimalMod {
             value
                 .into_result_with_overflow_err(
                     ctx,
-                    Error::overflow("DECIMAL", format!("({} % {})", lhs, rhs)),
+                    Error::overflow("DECIMAL", format!("({lhs} % {rhs})")),
                 )
                 .map(Some)
         } else {
@@ -330,7 +326,7 @@ impl ArithmeticOp for RealMultiply {
     fn calc(lhs: &Real, rhs: &Real) -> Result<Option<Real>> {
         let res = *lhs * *rhs;
         if res.is_infinite() {
-            Err(Error::overflow("REAL", format!("({} * {})", lhs, rhs)).into())
+            Err(Error::overflow("REAL", format!("({lhs} * {rhs})")).into())
         } else {
             Ok(Some(res))
         }
@@ -344,7 +340,7 @@ impl ArithmeticOp for IntIntMultiply {
     type T = Int;
     fn calc(lhs: &Int, rhs: &Int) -> Result<Option<Int>> {
         lhs.checked_mul(*rhs)
-            .ok_or_else(|| Error::overflow("BIGINT", format!("({} * {})", lhs, rhs)).into())
+            .ok_or_else(|| Error::overflow("BIGINT", format!("({lhs} * {rhs})")).into())
             .map(Some)
     }
 }
@@ -360,7 +356,7 @@ impl ArithmeticOp for IntUintMultiply {
         } else {
             None
         }
-        .ok_or_else(|| Error::overflow("BIGINT UNSIGNED", format!("({} * {})", lhs, rhs)).into())
+        .ok_or_else(|| Error::overflow("BIGINT UNSIGNED", format!("({lhs} * {rhs})")).into())
         .map(Some)
     }
 }
@@ -383,9 +379,7 @@ impl ArithmeticOp for UintUintMultiply {
     fn calc(lhs: &Int, rhs: &Int) -> Result<Option<Int>> {
         (*lhs as u64)
             .checked_mul(*rhs as u64)
-            .ok_or_else(|| {
-                Error::overflow("BIGINT UNSIGNED", format!("({} * {})", lhs, rhs)).into()
-            })
+            .ok_or_else(|| Error::overflow("BIGINT UNSIGNED", format!("({lhs} * {rhs})")).into())
             .map(|v| Some(v as i64))
     }
 }
@@ -458,7 +452,7 @@ fn int_divide_decimal(ctx: &mut EvalContext, lhs: &Decimal, rhs: &Decimal) -> Re
             result
                 .into_result_with_overflow_err(
                     ctx,
-                    Error::overflow("BIGINT", format!("({} / {})", lhs, rhs)),
+                    Error::overflow("BIGINT", format!("({lhs} / {rhs})")),
                 )
                 .map(Some)?
         })
@@ -477,7 +471,7 @@ impl ArithmeticOpWithCtx for DecimalDivide {
             value
                 .into_result_with_overflow_err(
                     ctx,
-                    Error::overflow("DECIMAL", format!("({} / {})", lhs, rhs)),
+                    Error::overflow("DECIMAL", format!("({lhs} / {rhs})")),
                 )
                 .map(Some)
         } else {
@@ -498,7 +492,7 @@ impl ArithmeticOpWithCtx for RealDivide {
         } else {
             let result = *lhs / *rhs;
             if result.is_infinite() {
-                ctx.handle_overflow_err(Error::overflow("DOUBLE", format!("{} / {}", lhs, rhs)))
+                ctx.handle_overflow_err(Error::overflow("DOUBLE", format!("{lhs} / {rhs}")))
                     .map(|_| None)?
             } else {
                 Some(result)
@@ -558,7 +552,7 @@ mod tests {
                 .push_param_with_field_type(rhs, rhs_field_type)
                 .evaluate(ScalarFuncSig::PlusInt)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -588,7 +582,7 @@ mod tests {
                 assert!(output.is_err())
             } else {
                 let output = output.unwrap();
-                assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+                assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
             }
         }
     }
@@ -603,7 +597,7 @@ mod tests {
                 .push_param(rhs.parse::<Decimal>().ok())
                 .evaluate(ScalarFuncSig::PlusDecimal)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -651,7 +645,7 @@ mod tests {
                 assert!(output.is_err())
             } else {
                 let output = output.unwrap();
-                assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+                assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
             }
         }
     }
@@ -687,7 +681,7 @@ mod tests {
                 assert!(output.is_err())
             } else {
                 let output = output.unwrap();
-                assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+                assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
             }
         }
     }
@@ -702,7 +696,7 @@ mod tests {
                 .push_param(rhs.parse::<Decimal>().ok())
                 .evaluate(ScalarFuncSig::MinusDecimal)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -730,7 +724,7 @@ mod tests {
                 .push_param(rhs)
                 .evaluate(ScalarFuncSig::ModInt)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -775,7 +769,7 @@ mod tests {
                 .push_param_with_field_type(rhs, rhs_field_type)
                 .evaluate(ScalarFuncSig::ModInt)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -813,7 +807,7 @@ mod tests {
                 .push_param(rhs)
                 .evaluate(ScalarFuncSig::ModReal)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -848,7 +842,7 @@ mod tests {
                 .push_param(rhs.parse::<Decimal>().ok())
                 .evaluate(ScalarFuncSig::ModDecimal)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -862,7 +856,7 @@ mod tests {
                 .push_param(rhs.parse::<Decimal>().ok())
                 .evaluate(ScalarFuncSig::MultiplyDecimal)
                 .unwrap();
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -911,7 +905,7 @@ mod tests {
                 .evaluate(ScalarFuncSig::IntDivideInt)
                 .unwrap();
 
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -971,7 +965,7 @@ mod tests {
                 .evaluate(ScalarFuncSig::IntDivideDecimal)
                 .unwrap();
 
-            assert_eq!(output, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(output, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -1172,7 +1166,7 @@ mod tests {
 
             let expected = expected.map(|s| Decimal::from_str(s).unwrap());
 
-            assert_eq!(actual, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(actual, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
     }
 
@@ -1193,7 +1187,7 @@ mod tests {
                 .evaluate(ScalarFuncSig::DivideReal)
                 .unwrap();
 
-            assert_eq!(actual, expected, "lhs={:?}, rhs={:?}", lhs, rhs);
+            assert_eq!(actual, expected, "lhs={lhs:?}, rhs={rhs:?}");
         }
 
         let overflow = vec![(f64::MAX, 0.0001)];

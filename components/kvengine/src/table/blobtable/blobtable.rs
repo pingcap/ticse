@@ -144,7 +144,7 @@ impl BlobTable {
         if checksum != got_checksum {
             return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
         }
-        return match self.footer.compression_type {
+        match self.footer.compression_type {
             NO_COMPRESSION => Ok(false), // in place decoding
             LZ4_COMPRESSION => {
                 decompressed_buf.resize(original_len as usize, 0);
@@ -168,7 +168,7 @@ impl BlobTable {
                 Ok(true)
             },
             _ => panic!("unknown compression type {}", self.footer.compression_type),
-        };
+        }
     }
 
     pub fn id(&self) -> u64 {
@@ -321,7 +321,7 @@ mod tests {
         let meta: u8 = 0;
 
         for i in 0..128 {
-            let key = format!("key_{:03}", i);
+            let key = format!("key_{i:03}");
             let blob = get_blob_text(64, &mut rng);
             let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
             let value = Value::decode(encoded.as_slice());
@@ -347,8 +347,8 @@ mod tests {
         let mut builder = super::BlobTableBuilder::new(1, sstable::builder::NO_COMPRESSION, 0, 0);
         let mut offsets = Vec::new();
         for i in 0..100 {
-            let key_str = format!("key_{:03}", i);
-            let val_str = format!("val_{:03}", i);
+            let key_str = format!("key_{i:03}");
+            let val_str = format!("val_{i:03}");
             let val_buf = Value::encode_buf(b'A', &[0], 0, val_str.as_bytes());
             let blob_ref = builder.add(
                 InnerKey::from_inner_buf(key_str.as_bytes()),
@@ -361,7 +361,7 @@ mod tests {
         let blob_tables: HashMap<u64, BlobTable> = [(1, table)].into();
         let mut prefetcher = super::BlobPrefetcher::new(Arc::new(blob_tables), 1000);
         for i in 0..100 {
-            let expected_val = format!("val_{:03}", i);
+            let expected_val = format!("val_{i:03}");
             let val = prefetcher.get(&offsets[i]).unwrap();
             assert_eq!(val, expected_val.as_bytes());
         }

@@ -143,7 +143,7 @@ impl EvalConfig {
                 self.tz = tz;
                 Ok(self)
             }
-            None => Err(Error::invalid_timezone(format!("offset {}s", offset_sec))),
+            None => Err(Error::invalid_timezone(format!("offset {offset_sec}s"))),
         }
     }
 

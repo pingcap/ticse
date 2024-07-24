@@ -391,7 +391,7 @@ where
 
             if let Err(e) = importer.remove_dir(req.get_prefix()) {
                 let mut import_err = kvproto::import_sstpb::Error::default();
-                import_err.set_message(format!("failed to remove directory: {}", e));
+                import_err.set_message(format!("failed to remove directory: {e}"));
                 resp.set_error(import_err);
             }
             sst_importer::metrics::IMPORTER_APPLY_DURATION

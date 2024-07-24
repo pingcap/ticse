@@ -342,8 +342,8 @@ fn test_flashback_for_apply_snapshot() {
 
     // Write some data to trigger snapshot.
     for i in 100..110 {
-        let key = format!("k{}", i);
-        let value = format!("v{}", i);
+        let key = format!("k{i}");
+        let value = format!("v{i}");
         cluster.must_put_cf("write", key.as_bytes(), value.as_bytes());
     }
 

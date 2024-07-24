@@ -507,8 +507,7 @@ fn test_read_index_stale_in_suspect_lease() {
     assert_eq!(
         resp.get_responses()[0].get_get().get_value(),
         b"v2",
-        "{:?}",
-        resp
+        "{resp:?}"
     );
     let old_leader = cluster.leader_of_region(r1.get_id()).unwrap();
 

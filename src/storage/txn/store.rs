@@ -712,7 +712,7 @@ mod tests {
         fn new(key_num: u64) -> TestStore {
             let mut engine = TestEngineBuilder::new().build().unwrap();
             let keys: Vec<String> = (START_ID..START_ID + key_num)
-                .map(|i| format!("{}{}", KEY_PREFIX, i))
+                .map(|i| format!("{KEY_PREFIX}{i}"))
                 .collect();
             let ctx = Context::default();
             let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -728,7 +728,7 @@ mod tests {
 
         #[inline]
         fn init_data(&mut self) {
-            let primary_key = format!("{}{}", KEY_PREFIX, START_ID);
+            let primary_key = format!("{KEY_PREFIX}{START_ID}");
             let pk = primary_key.as_bytes();
 
             // do prewrite.
@@ -922,7 +922,7 @@ mod tests {
         let key_num = 100;
         let store = TestStore::new(key_num);
         let snapshot_store = store.store();
-        let key = format!("{}{}", KEY_PREFIX, START_ID);
+        let key = format!("{KEY_PREFIX}{START_ID}");
         let start_key = Key::from_raw(key.as_bytes());
         let mut scanner = snapshot_store
             .scanner(false, false, false, Some(start_key), None)
@@ -936,7 +936,7 @@ mod tests {
             .iter()
             .map(|k| Some((k.clone().into_bytes(), k.clone().into_bytes())))
             .collect();
-        assert_eq!(result, expect, "expect {:?}, but got {:?}", expect, result);
+        assert_eq!(result, expect, "expect {expect:?}, but got {result:?}");
     }
 
     #[test]
@@ -962,7 +962,7 @@ mod tests {
             .collect();
         expect.reverse();
 
-        assert_eq!(result, expect, "expect {:?}, but got {:?}", expect, result);
+        assert_eq!(result, expect, "expect {expect:?}, but got {result:?}");
     }
 
     #[test]

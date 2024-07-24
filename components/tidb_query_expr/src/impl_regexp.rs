@@ -15,7 +15,7 @@ const INSTR_MATCH_IDX: usize = 5;
 const REPLACE_MATCH_IDX: usize = 5;
 
 fn invalid_pos_error(pos: i64, count: usize) -> Error {
-    Error::regexp_error(format!("Invalid pos: {} in regexp, count: {}", pos, count))
+    Error::regexp_error(format!("Invalid pos: {pos} in regexp, count: {count}"))
 }
 
 fn is_valid_match_type(m: char) -> bool {
@@ -32,7 +32,7 @@ fn get_match_type<C: Collator>(match_type: &[u8]) -> Result<String> {
 
     for m in match_type.chars() {
         if !is_valid_match_type(m) {
-            let err = format!("Invalid match type: {} in regexp", m);
+            let err = format!("Invalid match type: {m} in regexp");
             return Err(Error::regexp_error(err).into());
         }
         if m == 'c' {
@@ -61,13 +61,13 @@ fn build_regexp<C: Collator>(pattern: &[u8], match_type: &[u8]) -> Result<Regex>
 
     let pattern = String::from_utf8(pattern.to_vec())?;
     let pattern_with_tp = if !match_type.is_empty() {
-        format!("(?{}){}", match_type, pattern)
+        format!("(?{match_type}){pattern}")
     } else {
         pattern
     };
 
     Regex::new(&pattern_with_tp)
-        .map_err(|e| Error::regexp_error(format!("Invalid regexp pattern: {:?}", e)).into())
+        .map_err(|e| Error::regexp_error(format!("Invalid regexp pattern: {e:?}")).into())
 }
 
 fn build_regexp_from_args<C: Collator>(
@@ -253,7 +253,7 @@ pub fn regexp_instr<C: Collator>(
         };
 
         if return_option != 0 && return_option != 1 {
-            let err = format!("Invalid regexp return option: {}", return_option);
+            let err = format!("Invalid regexp return option: {return_option}");
             return Err(Error::regexp_error(err).into());
         }
     };
@@ -634,10 +634,7 @@ mod tests {
                     assert_eq!(
                         v[0],
                         expected.map(|e| e.as_bytes().to_vec()),
-                        "{:?} {:?} {:?}",
-                        expr,
-                        pattern,
-                        pos
+                        "{expr:?} {pattern:?} {pos:?}"
                     );
                 }
                 Err(e) => {
@@ -969,7 +966,7 @@ mod tests {
                     assert!(val.is_vector());
                     let v = val.vector_value().unwrap().as_ref().to_int_vec();
                     assert_eq!(v.len(), 1);
-                    assert_eq!(v[0], expected, "{:?} {:?} {:?}", expr, pattern, pos);
+                    assert_eq!(v[0], expected, "{expr:?} {pattern:?} {pos:?}");
                 }
                 Err(e) => {
                     assert!(error, "val has error {:?}", e);
@@ -1269,10 +1266,7 @@ mod tests {
                     assert_eq!(
                         v[0],
                         expected.map(|e| e.as_bytes().to_vec()),
-                        "{:?} {:?} {:?}",
-                        expr,
-                        pattern,
-                        replace,
+                        "{expr:?} {pattern:?} {replace:?}",
                     );
                 }
                 Err(e) => {

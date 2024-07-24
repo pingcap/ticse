@@ -65,7 +65,7 @@ pub(crate) fn spawn_txn_file_write(
 
                 let gen_key = |i| {
                     let mut user_key = i_to_key(i);
-                    user_key.extend_from_slice(format!("{:02}", thread_idx).as_bytes());
+                    user_key.extend_from_slice(format!("{thread_idx:02}").as_bytes());
                     keyspace::make_key(keyspace_id, table_id, &user_key)
                 };
                 let ref_store = keyspace_manager
@@ -78,7 +78,7 @@ pub(crate) fn spawn_txn_file_write(
                         .try_put_kv(
                             i..(i + 10),
                             gen_key,
-                            generate_random_string(format!("txnf-{}-", start_ts)),
+                            generate_random_string(format!("txnf-{start_ts}-")),
                             MutateOptions {
                                 start_ts: Some(start_ts),
                                 commit_action: CommitAction::AsyncCommitSecondaryKeys(

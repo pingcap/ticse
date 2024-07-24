@@ -289,6 +289,7 @@ mod tests {
 
     use super::*;
 
+    #[allow(clippy::let_underscore_future)]
     fn spawn_and_wait<S: Stream + Send + 'static>(
         rx_builder: impl FnOnce() -> S,
     ) -> (Runtime, Arc<AtomicUsize>) {

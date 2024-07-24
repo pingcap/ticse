@@ -582,7 +582,7 @@ impl Duration {
 
         if hour > MAX_HOUR_PART || minute > MAX_MINUTE_PART || second > MAX_SECOND_PART {
             return Err(Error::Eval(
-                format!("Truncated incorrect time value: '{}'", n),
+                format!("Truncated incorrect time value: '{n}'"),
                 ERR_TRUNCATE_WRONG_VALUE,
             ));
         }
@@ -971,7 +971,7 @@ mod tests {
         for (input, fsp, exp) in cases {
             let t = Duration::parse(&mut EvalContext::default(), input, fsp).unwrap();
             let dec: Decimal = t.convert(&mut ctx).unwrap();
-            let res = format!("{}", dec);
+            let res = format!("{dec}");
             assert_eq!(exp, res);
         }
         let cases = vec![
@@ -990,8 +990,7 @@ mod tests {
             assert_eq!(
                 get,
                 expect.as_bytes().convert(&mut ctx).unwrap(),
-                "convert duration {} to decimal",
-                s
+                "convert duration {s} to decimal"
             );
         }
     }
@@ -1038,7 +1037,7 @@ mod tests {
                 .unwrap()
                 .round_frac(fsp)
                 .unwrap();
-            let res = format!("{}", t);
+            let res = format!("{t}");
             assert_eq!(exp, res);
         }
     }
@@ -1230,10 +1229,8 @@ mod tests {
             } else {
                 format!("{:?}", &r)
             };
-            let log = format!(
-                "input: {}, fsp: {}, expect: {}, output: {}",
-                input, fsp, expect_str, result_str
-            );
+            let log =
+                format!("input: {input}, fsp: {fsp}, expect: {expect_str}, output: {result_str}");
 
             assert_eq!(r.is_ok(), expect.is_ok(), "{}", log.as_str());
             if let Ok(r) = r {

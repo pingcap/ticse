@@ -145,7 +145,7 @@ impl ObjectStorageWorker {
                         key, epoch_id, file_off
                     );
                 }
-                None => return Err(Error::Other(format!("parse wal chunk key {} failed", key))),
+                None => return Err(Error::Other(format!("parse wal chunk key {key} failed"))),
             },
         }
 
@@ -532,7 +532,7 @@ impl ChunkHeader {
         let version = ChunkVersion::from(buf.get_u32_le());
         if version != ChunkVersion::V1 {
             return Err(Error::Corruption {
-                msg: format!("chunk version mismatch: version {:?}", version),
+                msg: format!("chunk version mismatch: version {version:?}"),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),

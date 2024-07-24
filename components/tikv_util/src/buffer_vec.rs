@@ -418,15 +418,15 @@ mod tests {
     #[test]
     fn test_basic() {
         let mut v = BufferVec::new();
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
         assert!(v.is_empty());
 
         v.pop();
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
         assert!(v.is_empty());
 
         v.shift(0);
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
         assert!(v.is_empty());
 
         v.push([0xAA, 0x0, 0xB]);
@@ -434,59 +434,59 @@ mod tests {
         assert_eq!(v.total_len(), 3);
         assert!(!v.is_empty());
         assert_eq!(v[0], [0xAA, 0x0, 0xB]);
-        assert_eq!(format!("{:?}", v), "[AA000B]");
+        assert_eq!(format!("{v:?}"), "[AA000B]");
 
         v.truncate(1);
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 3);
         assert!(!v.is_empty());
         assert_eq!(v[0], [0xAA, 0x0, 0xB]);
-        assert_eq!(format!("{:?}", v), "[AA000B]");
+        assert_eq!(format!("{v:?}"), "[AA000B]");
 
         v.truncate(2);
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 3);
         assert!(!v.is_empty());
         assert_eq!(v[0], [0xAA, 0x0, 0xB]);
-        assert_eq!(format!("{:?}", v), "[AA000B]");
+        assert_eq!(format!("{v:?}"), "[AA000B]");
 
         v.shift(0);
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 3);
         assert!(!v.is_empty());
         assert_eq!(v[0], [0xAA, 0x0, 0xB]);
-        assert_eq!(format!("{:?}", v), "[AA000B]");
+        assert_eq!(format!("{v:?}"), "[AA000B]");
 
         v.pop();
         assert_eq!(v.len(), 0);
         assert_eq!(v.total_len(), 0);
         assert!(v.is_empty());
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.truncate(1);
         assert_eq!(v.len(), 0);
         assert_eq!(v.total_len(), 0);
         assert!(v.is_empty());
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.pop();
         assert_eq!(v.len(), 0);
         assert_eq!(v.total_len(), 0);
         assert!(v.is_empty());
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.push([0xCA, 0xB]);
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 2);
         assert!(!v.is_empty());
         assert_eq!(v[0], [0xCA, 0xB]);
-        assert_eq!(format!("{:?}", v), "[CA0B]");
+        assert_eq!(format!("{v:?}"), "[CA0B]");
 
         v.shift(1);
         assert_eq!(v.len(), 0);
         assert_eq!(v.total_len(), 0);
         assert!(v.is_empty());
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.push([0xCA, 0xB]);
         v.push([]);
@@ -494,14 +494,14 @@ mod tests {
         assert_eq!(v.total_len(), 2);
         assert!(!v.is_empty());
         assert!(v[1].is_empty()); // To avoid "cannot infer type" bug..
-        assert_eq!(format!("{:?}", v), "[CA0B, null]");
+        assert_eq!(format!("{v:?}"), "[CA0B, null]");
 
         v.pop();
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 2);
         assert!(!v.is_empty());
         assert_eq!(v[0], [0xCA, 0xB]);
-        assert_eq!(format!("{:?}", v), "[CA0B]");
+        assert_eq!(format!("{v:?}"), "[CA0B]");
 
         v.push([]);
         v.push([]);
@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(v[0], [0xCA, 0xB]);
         assert!(v[1].is_empty());
         assert!(v[2].is_empty());
-        assert_eq!(format!("{:?}", v), "[CA0B, null, null]");
+        assert_eq!(format!("{v:?}"), "[CA0B, null, null]");
 
         v.push([0xC]);
         assert_eq!(v.len(), 4);
@@ -521,7 +521,7 @@ mod tests {
         assert!(v[1].is_empty());
         assert!(v[2].is_empty());
         assert_eq!(v[3], [0xC]);
-        assert_eq!(format!("{:?}", v), "[CA0B, null, null, 0C]");
+        assert_eq!(format!("{v:?}"), "[CA0B, null, null, 0C]");
 
         v.pop();
         assert_eq!(v.len(), 3);
@@ -530,7 +530,7 @@ mod tests {
         assert_eq!(v[0], [0xCA, 0xB]);
         assert!(v[1].is_empty());
         assert!(v[2].is_empty());
-        assert_eq!(format!("{:?}", v), "[CA0B, null, null]");
+        assert_eq!(format!("{v:?}"), "[CA0B, null, null]");
 
         v.shift(1);
         assert_eq!(v.len(), 2);
@@ -538,7 +538,7 @@ mod tests {
         assert!(!v.is_empty());
         assert!(v[0].is_empty());
         assert!(v[1].is_empty());
-        assert_eq!(format!("{:?}", v), "[null, null]");
+        assert_eq!(format!("{v:?}"), "[null, null]");
 
         v.push([0xAC, 0xBB, 0x00]);
         assert_eq!(v.len(), 3);
@@ -547,11 +547,11 @@ mod tests {
         assert!(v[0].is_empty());
         assert!(v[1].is_empty());
         assert_eq!(v[2], [0xAC, 0xBB, 0x00]);
-        assert_eq!(format!("{:?}", v), "[null, null, ACBB00]");
+        assert_eq!(format!("{v:?}"), "[null, null, ACBB00]");
 
         v.shift(0);
         assert!(!v.is_empty());
-        assert_eq!(format!("{:?}", v), "[null, null, ACBB00]");
+        assert_eq!(format!("{v:?}"), "[null, null, ACBB00]");
 
         v.shift(1);
         assert_eq!(v.len(), 2);
@@ -559,7 +559,7 @@ mod tests {
         assert!(!v.is_empty());
         assert!(v[0].is_empty());
         assert_eq!(v[1], [0xAC, 0xBB, 0x00]);
-        assert_eq!(format!("{:?}", v), "[null, ACBB00]");
+        assert_eq!(format!("{v:?}"), "[null, ACBB00]");
 
         v.push([]);
         assert_eq!(v.len(), 3);
@@ -568,27 +568,27 @@ mod tests {
         assert!(v[0].is_empty());
         assert_eq!(v[1], [0xAC, 0xBB, 0x00]);
         assert!(v[2].is_empty());
-        assert_eq!(format!("{:?}", v), "[null, ACBB00, null]");
+        assert_eq!(format!("{v:?}"), "[null, ACBB00, null]");
 
         v.shift(2);
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 0);
         assert!(!v.is_empty());
         assert!(v[0].is_empty());
-        assert_eq!(format!("{:?}", v), "[null]");
+        assert_eq!(format!("{v:?}"), "[null]");
 
         v.shift(0);
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 0);
         assert!(!v.is_empty());
         assert!(v[0].is_empty());
-        assert_eq!(format!("{:?}", v), "[null]");
+        assert_eq!(format!("{v:?}"), "[null]");
 
         v.shift(2);
         assert_eq!(v.len(), 0);
         assert_eq!(v.total_len(), 0);
         assert!(v.is_empty());
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.push([0xA]);
         v.push([0xB]);
@@ -599,32 +599,32 @@ mod tests {
         assert_eq!(v.len(), 6);
         assert_eq!(v.total_len(), 5);
         assert!(!v.is_empty());
-        assert_eq!(format!("{:?}", v), "[0A, 0B, 0C, 0D0E, null, null]");
+        assert_eq!(format!("{v:?}"), "[0A, 0B, 0C, 0D0E, null, null]");
 
         v.truncate(5);
         assert_eq!(v.len(), 5);
         assert_eq!(v.total_len(), 5);
         assert!(!v.is_empty());
-        assert_eq!(format!("{:?}", v), "[0A, 0B, 0C, 0D0E, null]");
+        assert_eq!(format!("{v:?}"), "[0A, 0B, 0C, 0D0E, null]");
 
         v.shift(4);
         assert_eq!(v.len(), 1);
         assert_eq!(v.total_len(), 0);
         assert!(!v.is_empty());
-        assert_eq!(format!("{:?}", v), "[null]");
+        assert_eq!(format!("{v:?}"), "[null]");
 
         v.concat_extend(&[vec![0xAC, 0xBB, 0x00], vec![], vec![0xCC]]);
         assert_eq!(v.len(), 2);
         assert_eq!(v.total_len(), 4);
         assert!(!v.is_empty());
-        assert_eq!(format!("{:?}", v), "[null, ACBB00CC]");
+        assert_eq!(format!("{v:?}"), "[null, ACBB00CC]");
 
         let t: Vec<Vec<u8>> = Vec::new();
         v.concat_extend(t);
         assert_eq!(v.len(), 3);
         assert_eq!(v.total_len(), 4);
         assert!(!v.is_empty());
-        assert_eq!(format!("{:?}", v), "[null, ACBB00CC, null]");
+        assert_eq!(format!("{v:?}"), "[null, ACBB00CC, null]");
     }
 
     #[test]
@@ -643,42 +643,42 @@ mod tests {
         v3.copy_from(&v2);
         assert_eq!(v3.len(), 6);
         assert_eq!(v3.total_len(), 4);
-        assert_eq!(format!("{:?}", v3), "[null, AABB0C, null, 00, null, null]");
+        assert_eq!(format!("{v3:?}"), "[null, AABB0C, null, 00, null, null]");
 
         v3.truncate(3);
         assert_eq!(v3.len(), 3);
         assert_eq!(v3.total_len(), 3);
-        assert_eq!(format!("{:?}", v3), "[null, AABB0C, null]");
+        assert_eq!(format!("{v3:?}"), "[null, AABB0C, null]");
 
         v3.push([]);
         v3.push([0x00]);
         assert_eq!(v3.len(), 5);
         assert_eq!(v3.total_len(), 4);
-        assert_eq!(format!("{:?}", v3), "[null, AABB0C, null, null, 00]");
+        assert_eq!(format!("{v3:?}"), "[null, AABB0C, null, null, 00]");
 
         let mut v3 = v2.clone();
         v3.copy_from(&v1);
         assert_eq!(v3.len(), 6);
         assert_eq!(v3.total_len(), 4);
-        assert_eq!(format!("{:?}", v3), "[null, null, null, AABB0C, null, 00]");
+        assert_eq!(format!("{v3:?}"), "[null, null, null, AABB0C, null, 00]");
 
         v3.pop();
         v3.shift(0);
         assert_eq!(v3.len(), 5);
         assert_eq!(v3.total_len(), 3);
-        assert_eq!(format!("{:?}", v3), "[null, null, null, AABB0C, null]");
+        assert_eq!(format!("{v3:?}"), "[null, null, null, AABB0C, null]");
 
         let mut v3 = v2;
         v3.shift(2);
         v3.copy_from(&v1);
         assert_eq!(v3.len(), 4);
         assert_eq!(v3.total_len(), 4);
-        assert_eq!(format!("{:?}", v3), "[null, AABB0C, null, 00]");
+        assert_eq!(format!("{v3:?}"), "[null, AABB0C, null, 00]");
 
         v3.shift(4);
         assert_eq!(v3.len(), 0);
         assert_eq!(v3.total_len(), 0);
-        assert_eq!(format!("{:?}", v3), "[]");
+        assert_eq!(format!("{v3:?}"), "[]");
 
         let mut v1 = BufferVec::new();
         v1.push([]);
@@ -692,152 +692,152 @@ mod tests {
         v3.copy_n_from(&v1, 0);
         assert_eq!(v3.len(), 2);
         assert_eq!(v3.total_len(), 2);
-        assert_eq!(format!("{:?}", v3), "[0C00, null]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null]");
 
         v3.push([0xAA]);
         assert_eq!(v3.len(), 3);
         assert_eq!(v3.total_len(), 3);
-        assert_eq!(format!("{:?}", v3), "[0C00, null, AA]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null, AA]");
 
         let mut v3 = v2.clone();
         v3.copy_n_from(&v1, 1);
         assert_eq!(v3.len(), 3);
         assert_eq!(v3.total_len(), 2);
-        assert_eq!(format!("{:?}", v3), "[0C00, null, null]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null, null]");
 
         v3.push([0xAA]);
         assert_eq!(v3.len(), 4);
         assert_eq!(v3.total_len(), 3);
-        assert_eq!(format!("{:?}", v3), "[0C00, null, null, AA]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null, null, AA]");
 
         v3.extend([0xAA, 0xAB, 0xCC]);
         assert_eq!(v3.len(), 5);
         assert_eq!(v3.total_len(), 6);
-        assert_eq!(format!("{:?}", v3), "[0C00, null, null, AA, AAABCC]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null, null, AA, AAABCC]");
 
         // False positive: https://github.com/rust-lang/rust-clippy/issues/9111
         #[allow(clippy::needless_borrow)]
         v3.extend(&[]);
         assert_eq!(v3.len(), 6);
         assert_eq!(v3.total_len(), 6);
-        assert_eq!(format!("{:?}", v3), "[0C00, null, null, AA, AAABCC, null]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null, null, AA, AAABCC, null]");
 
         let mut v3 = v1.clone();
         v3.copy_n_from(&v2, 1);
         assert_eq!(v3.len(), 3);
         assert_eq!(v3.total_len(), 5);
-        assert_eq!(format!("{:?}", v3), "[null, AABB0C, 0C00]");
+        assert_eq!(format!("{v3:?}"), "[null, AABB0C, 0C00]");
 
         v3.pop();
         assert_eq!(v3.len(), 2);
         assert_eq!(v3.total_len(), 3);
-        assert_eq!(format!("{:?}", v3), "[null, AABB0C]");
+        assert_eq!(format!("{v3:?}"), "[null, AABB0C]");
 
         let mut v3 = v1;
         v3.copy_n_from(&v2, 2);
         assert_eq!(v3.len(), 4);
         assert_eq!(v3.total_len(), 5);
-        assert_eq!(format!("{:?}", v3), "[null, AABB0C, 0C00, null]");
+        assert_eq!(format!("{v3:?}"), "[null, AABB0C, 0C00, null]");
 
         v3.shift(2);
         assert_eq!(v3.len(), 2);
         assert_eq!(v3.total_len(), 2);
-        assert_eq!(format!("{:?}", v3), "[0C00, null]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null]");
 
         v3.copy_n_from(&v2, 5);
         assert_eq!(v3.len(), 4);
         assert_eq!(v3.total_len(), 4);
-        assert_eq!(format!("{:?}", v3), "[0C00, null, 0C00, null]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null, 0C00, null]");
 
         v3.pop();
         assert_eq!(v3.len(), 3);
         assert_eq!(v3.total_len(), 4);
-        assert_eq!(format!("{:?}", v3), "[0C00, null, 0C00]");
+        assert_eq!(format!("{v3:?}"), "[0C00, null, 0C00]");
     }
 
     #[test]
     fn test_retain() {
         let mut v = BufferVec::new();
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.retain_by_array(&[]);
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.push([]);
-        assert_eq!(format!("{:?}", v), "[null]");
+        assert_eq!(format!("{v:?}"), "[null]");
 
         v.retain_by_array(&[true]);
-        assert_eq!(format!("{:?}", v), "[null]");
+        assert_eq!(format!("{v:?}"), "[null]");
 
         v.retain_by_array(&[false]);
-        assert_eq!(format!("{:?}", v), "[]");
+        assert_eq!(format!("{v:?}"), "[]");
 
         v.push([0xAA, 0x00]);
         v.push([]);
-        assert_eq!(format!("{:?}", v), "[AA00, null]");
+        assert_eq!(format!("{v:?}"), "[AA00, null]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[true, true]);
-        assert_eq!(format!("{:?}", v2), "[AA00, null]");
+        assert_eq!(format!("{v2:?}"), "[AA00, null]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[true, false]);
-        assert_eq!(format!("{:?}", v2), "[AA00]");
+        assert_eq!(format!("{v2:?}"), "[AA00]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[false, true]);
-        assert_eq!(format!("{:?}", v2), "[null]");
+        assert_eq!(format!("{v2:?}"), "[null]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[false, false]);
-        assert_eq!(format!("{:?}", v2), "[]");
+        assert_eq!(format!("{v2:?}"), "[]");
 
         v.push([]);
         v.push([0xBB, 0x00, 0xA0]);
-        assert_eq!(format!("{:?}", v), "[AA00, null, null, BB00A0]");
+        assert_eq!(format!("{v:?}"), "[AA00, null, null, BB00A0]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[true, true, false, true]);
-        assert_eq!(format!("{:?}", v2), "[AA00, null, BB00A0]");
+        assert_eq!(format!("{v2:?}"), "[AA00, null, BB00A0]");
 
         v2.copy_n_from(&v, 2);
-        assert_eq!(format!("{:?}", v2), "[AA00, null, BB00A0, AA00, null]");
+        assert_eq!(format!("{v2:?}"), "[AA00, null, BB00A0, AA00, null]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[true, false, false, true]);
-        assert_eq!(format!("{:?}", v2), "[AA00, BB00A0]");
+        assert_eq!(format!("{v2:?}"), "[AA00, BB00A0]");
 
         v2.shift(1);
-        assert_eq!(format!("{:?}", v2), "[BB00A0]");
+        assert_eq!(format!("{v2:?}"), "[BB00A0]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[false, false, true, true]);
-        assert_eq!(format!("{:?}", v2), "[null, BB00A0]");
+        assert_eq!(format!("{v2:?}"), "[null, BB00A0]");
 
         v2.push([]);
-        assert_eq!(format!("{:?}", v2), "[null, BB00A0, null]");
+        assert_eq!(format!("{v2:?}"), "[null, BB00A0, null]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[true, true, true, false]);
-        assert_eq!(format!("{:?}", v2), "[AA00, null, null]");
+        assert_eq!(format!("{v2:?}"), "[AA00, null, null]");
 
         v2.shift(2);
-        assert_eq!(format!("{:?}", v2), "[null]");
+        assert_eq!(format!("{v2:?}"), "[null]");
 
         let mut v2 = v.clone();
         v2.retain_by_array(&[false, true, true, false]);
-        assert_eq!(format!("{:?}", v2), "[null, null]");
+        assert_eq!(format!("{v2:?}"), "[null, null]");
 
         v2.pop();
         v2.copy_from(&v);
-        assert_eq!(format!("{:?}", v2), "[null, AA00, null, null, BB00A0]");
+        assert_eq!(format!("{v2:?}"), "[null, AA00, null, null, BB00A0]");
 
         let mut v2 = v;
         v2.retain_by_array(&[false, false, false, true]);
-        assert_eq!(format!("{:?}", v2), "[BB00A0]");
+        assert_eq!(format!("{v2:?}"), "[BB00A0]");
 
         v2.pop();
-        assert_eq!(format!("{:?}", v2), "[]");
+        assert_eq!(format!("{v2:?}"), "[]");
     }
 
     #[test]

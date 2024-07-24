@@ -490,7 +490,7 @@ impl<C: PdClient + 'static> BatchTsoProvider<C> {
             )
             .await
             .map_err(|err| -> RenewError {
-                let e: Box<dyn error::Error + Sync + Send> = format!("{}", err).into();
+                let e: Box<dyn error::Error + Sync + Send> = format!("{err}").into();
                 e.into()
             });
 
@@ -726,7 +726,7 @@ pub mod tests {
                 renew_parameter,
                 need_flush,
             );
-            assert_eq!(new_size, expected, "case {}", i);
+            assert_eq!(new_size, expected, "case {i}");
         }
     }
 
@@ -874,7 +874,7 @@ pub mod tests {
 
         pd_cli.set_tso(100.into());
         let ts = block_on(provider.async_get_ts()).unwrap();
-        assert_eq!(ts, 101.into(), "ts: {:?}", ts);
+        assert_eq!(ts, 101.into(), "ts: {ts:?}");
     }
 
     #[test]

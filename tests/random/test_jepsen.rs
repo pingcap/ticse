@@ -65,7 +65,7 @@ pub(crate) async fn prepare_jepsen_bank(
         .get_keyspace_meta(keyspace_id)
         .unwrap()
         .name();
-    let tag = format!("bank-{}[{}]", keyspace_id, keyspace_name);
+    let tag = format!("bank-{keyspace_id}[{keyspace_name}]");
     let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
     let params = tc.tidb.conn_params(tidb_idx);
 
@@ -133,7 +133,7 @@ pub(crate) async fn run_jepsen_bank(
     for tid in 0..JEPSEN_BANK_WORKLOAD_CONCURRENCY {
         let pool = pool.clone();
         let handle = tokio::spawn(async move {
-            let tag = format!("bank-{}-{}", keyspace_id, tid);
+            let tag = format!("bank-{keyspace_id}-{tid}");
 
             let mut padding = [0u8; MAX_PADDING_SIZE];
             let start_time = Instant::now();
@@ -233,7 +233,7 @@ async fn bank_transfer(
             }
             Err(err) => {
                 error!("{} bank_transfer: execute failed", tag; "sql" => sql, "err" => ?err);
-                return Err(err).with_context(|| format!("bank_transfer: sql: {}", sql));
+                return Err(err).with_context(|| format!("bank_transfer: sql: {sql}"));
             }
         }
     }

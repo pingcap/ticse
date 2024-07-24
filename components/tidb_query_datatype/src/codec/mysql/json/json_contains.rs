@@ -96,11 +96,7 @@ mod tests {
             let value: Json = value.unwrap();
 
             let got = j.as_ref().json_contains(value.as_ref()).unwrap();
-            assert_eq!(
-                got, expected,
-                "#{} expect {:?}, but got {:?}",
-                i, expected, got
-            );
+            assert_eq!(got, expected, "#{i} expect {expected:?}, but got {got:?}");
         }
     }
 }

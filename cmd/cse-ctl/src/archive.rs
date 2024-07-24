@@ -69,7 +69,7 @@ pub fn execute_archive(args: ArchiveArgs) {
     let config: ArchiveConfig = get_archive_config_from_args(&args);
     info!("Begin archive with config {:?}", config);
     if let Err(e) = archive_with_cfg(config) {
-        panic!("failed to archive cluster backup, err {:?}", e)
+        panic!("failed to archive cluster backup, err {e:?}")
     }
 }
 

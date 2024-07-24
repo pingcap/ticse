@@ -179,7 +179,7 @@ impl ImportFile {
         let crc32 = self.digest.clone().finalize();
         let expect = self.meta.get_crc32();
         if crc32 != expect {
-            let reason = format!("crc32 {}, expect {}", crc32, expect);
+            let reason = format!("crc32 {crc32}, expect {expect}");
             return Err(Error::FileCorrupted(self.path.temp.clone(), reason));
         }
         Ok(())
@@ -502,7 +502,7 @@ mod test {
         meta.mut_region_epoch().set_version(3);
 
         let path = sst_meta_to_path(&meta).unwrap();
-        let expected_path = format!("{}_1_2_3_default.sst", uuid);
+        let expected_path = format!("{uuid}_1_2_3_default.sst");
         assert_eq!(path.to_str().unwrap(), &expected_path);
 
         let new_meta = path_to_sst_meta(path).unwrap();

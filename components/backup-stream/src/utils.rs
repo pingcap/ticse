@@ -653,8 +653,7 @@ pub async fn compression_writer_dispatcher(
         CompressionType::Unknown => Ok(Box::pin(NoneCompressionWriter::new(inner))),
         CompressionType::Zstd => Ok(Box::pin(ZstdCompressionWriter::new(inner))),
         _ => Err(Error::Other(box_err!(format!(
-            "the compression type is unimplemented, compression type id {:?}",
-            compression_type
+            "the compression type is unimplemented, compression type id {compression_type:?}"
         )))),
     }
 }
@@ -854,7 +853,7 @@ mod test {
                     });
                 }
                 block_on(tokio::time::timeout(Duration::from_secs(20), wg.wait())).unwrap();
-                assert_eq!(cnt.load(Ordering::SeqCst), 0, "{:?}@{}", c, i);
+                assert_eq!(cnt.load(Ordering::SeqCst), 0, "{c:?}@{i}");
             }
         }
 
@@ -906,7 +905,7 @@ mod test {
             engine_rocks::util::new_engine(p.path().to_str().unwrap(), &[CF_DEFAULT]).unwrap();
         let mut wb = engine.write_batch();
         for i in 0..100 {
-            wb.put_cf(CF_DEFAULT, format!("hello{}", i).as_bytes(), b"world")
+            wb.put_cf(CF_DEFAULT, format!("hello{i}").as_bytes(), b"world")
                 .unwrap();
         }
         let mut wopt = WriteOptions::new();
@@ -956,7 +955,7 @@ mod test {
         let mut files_path = Vec::new();
         let mut expect_content = String::new();
         for i in 0..files_num {
-            let path = dir.path().join(format!("f{}", i));
+            let path = dir.path().join(format!("f{i}"));
             let mut file = File::create(&path).await.unwrap();
             let content = format!("{i}_{i}_{i}_{i}_{i}\n{i}{i}{i}{i}\n").repeat(10);
             file.write_all(content.as_bytes()).await.unwrap();

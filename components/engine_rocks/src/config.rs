@@ -366,10 +366,7 @@ impl FromStr for BlobRunMode {
             "normal" => Ok(BlobRunMode::Normal),
             "read-only" => Ok(BlobRunMode::ReadOnly),
             "fallback" => Ok(BlobRunMode::Fallback),
-            m => Err(format!(
-                "expect: normal, read-only or fallback, got: {:?}",
-                m
-            )),
+            m => Err(format!("expect: normal, read-only or fallback, got: {m:?}")),
         }
     }
 }

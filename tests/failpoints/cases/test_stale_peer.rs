@@ -153,7 +153,7 @@ fn test_stale_peer_destroy_when_apply_snapshot() {
     cluster.add_send_filter(IsolationFilterFactory::new(3));
 
     for i in 2..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     let region_apply_snap_fp = "region_apply_snap";
@@ -308,7 +308,7 @@ fn test_destroy_clean_up_logs_with_unfinished_log_gc() {
 
     let state = cluster.truncated_state(1, 3);
     for i in 0..30 {
-        let b = format!("k{}", i).into_bytes();
+        let b = format!("k{i}").into_bytes();
         cluster.must_put(&b, &b);
     }
     must_get_equal(&cluster.get_engine(3), b"k29", b"k29");

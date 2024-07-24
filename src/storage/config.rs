@@ -128,8 +128,7 @@ impl Config {
         if self.scheduler_worker_pool_size == 0 || self.scheduler_worker_pool_size > max_pool_size {
             return Err(
                 format!(
-                    "storage.scheduler_worker_pool_size should be greater than 0 and less than or equal to {}",
-                    max_pool_size
+                    "storage.scheduler_worker_pool_size should be greater than 0 and less than or equal to {max_pool_size}"
                 ).into()
             );
         }

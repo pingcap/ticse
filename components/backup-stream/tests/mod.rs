@@ -257,7 +257,7 @@ impl Suite {
 
     fn start_br_stream_on(&mut self, id: u64) -> LazyWorker<Task> {
         let cluster = &mut self.cluster;
-        let worker = LazyWorker::new(format!("br-{}", id));
+        let worker = LazyWorker::new(format!("br-{id}"));
         let mut s = cluster.sim.wl();
 
         let ob = BackupStreamObserver::new(worker.scheduler());
@@ -283,7 +283,7 @@ impl Suite {
                 let stream = cli
                     .subscribe_flush_event(&{
                         let mut r = SubscribeFlushEventRequest::default();
-                        r.set_client_id(format!("test-{}", id));
+                        r.set_client_id(format!("test-{id}"));
                         r
                     })
                     .unwrap_or_else(|err| panic!("failed to subscribe on {} because {}", id, err));
@@ -309,9 +309,9 @@ impl Suite {
         let mut server = builder.bind("127.0.0.1", 0).build().unwrap();
         server.start();
         let (_, port) = server.bind_addrs().next().unwrap();
-        let addr = format!("127.0.0.1:{}", port);
+        let addr = format!("127.0.0.1:{port}");
         let channel = ChannelBuilder::new(self.env.clone()).connect(&addr);
-        println!("connecting channel to {} for store {}", addr, id);
+        println!("connecting channel to {addr} for store {id}");
         let client = LogBackupClient::new(channel);
         self.servers.push(server);
         client
@@ -513,7 +513,7 @@ impl Suite {
         let meta_map = self.load_metadata_for_write_records(path);
         for entry in WalkDir::new(path) {
             let entry = entry.unwrap();
-            println!("checking: {:?}", entry);
+            println!("checking: {entry:?}");
             if entry.file_type().is_file()
                 && entry
                     .file_name()
@@ -1029,7 +1029,7 @@ mod test {
 
         assert!(
             safepoints.iter().any(|sp| {
-                sp.service.contains(&format!("{}", victim)) && sp.safe_point == checkpoint - 1
+                sp.service.contains(&format!("{victim}")) && sp.safe_point == checkpoint - 1
             }),
             "{:?}",
             safepoints
@@ -1266,7 +1266,7 @@ mod test {
 
         items.sort_by(|x, y| x.start_key.cmp(&y.start_key));
 
-        println!("{:?}", items);
+        println!("{items:?}");
         assert_eq!(items.len(), 10);
 
         assert_eq!(items.first().unwrap().start_key, Vec::<u8>::default());

@@ -600,20 +600,17 @@ mod tests {
             let lt = LockType::from_mutation(&mutation).unwrap();
             assert_eq!(
                 lt, lock_type,
-                "#{}, expect from_mutation({:?}) returns {:?}, but got {:?}",
-                i, mutation, lock_type, lt
+                "#{i}, expect from_mutation({mutation:?}) returns {lock_type:?}, but got {lt:?}"
             );
             let f = lock_type.to_u8();
             assert_eq!(
                 f, flag,
-                "#{}, expect {:?}.to_u8() returns {:?}, but got {:?}",
-                i, lock_type, flag, f
+                "#{i}, expect {lock_type:?}.to_u8() returns {flag:?}, but got {f:?}"
             );
             let lt = LockType::from_u8(flag).unwrap();
             assert_eq!(
                 lt, lock_type,
-                "#{}, expect from_u8({:?}) returns {:?}, but got {:?})",
-                i, flag, lock_type, lt
+                "#{i}, expect from_u8({flag:?}) returns {lock_type:?}, but got {lt:?})"
             );
         }
     }
@@ -805,7 +802,7 @@ mod tests {
         for (i, lock) in locks.drain(..).enumerate() {
             let v = lock.to_bytes();
             let l = Lock::parse(&v[..]).unwrap_or_else(|e| panic!("#{} parse() err: {:?}", i, e));
-            assert_eq!(l, lock, "#{} expect {:?}, but got {:?}", i, lock, l);
+            assert_eq!(l, lock, "#{i} expect {lock:?}, but got {l:?}");
             assert!(lock.pre_allocate_size() >= v.len());
         }
 
@@ -1049,7 +1046,7 @@ mod tests {
         .set_last_change(80.into(), 4);
 
         assert_eq!(
-            format!("{:?}", lock),
+            format!("{lock:?}"),
             "Lock { lock_type: Put, primary_key: 706B, start_ts: TimeStamp(100), ttl: 3, \
             short_value: 73686F72745F76616C7565, for_update_ts: TimeStamp(101), txn_size: 10, \
             min_commit_ts: TimeStamp(127), use_async_commit: true, \
@@ -1058,7 +1055,7 @@ mod tests {
             last_change_ts: TimeStamp(80), versions_to_last_change: 4, txn_source: 0 }"
         );
         log_wrappers::set_redact_info_log(true);
-        let redact_result = format!("{:?}", lock);
+        let redact_result = format!("{lock:?}");
         log_wrappers::set_redact_info_log(false);
         assert_eq!(
             redact_result,
@@ -1071,14 +1068,14 @@ mod tests {
         lock.short_value = None;
         lock.secondaries = Vec::default();
         assert_eq!(
-            format!("{:?}", lock),
+            format!("{lock:?}"),
             "Lock { lock_type: Put, primary_key: 706B, start_ts: TimeStamp(100), ttl: 3, short_value: , \
             for_update_ts: TimeStamp(101), txn_size: 10, min_commit_ts: TimeStamp(127), \
             use_async_commit: true, secondaries: [], rollback_ts: [], last_change_ts: TimeStamp(80), \
             versions_to_last_change: 4, txn_source: 0 }"
         );
         log_wrappers::set_redact_info_log(true);
-        let redact_result = format!("{:?}", lock);
+        let redact_result = format!("{lock:?}");
         log_wrappers::set_redact_info_log(false);
         assert_eq!(
             redact_result,
@@ -1133,13 +1130,13 @@ mod tests {
             versions_to_last_change: 2,
         };
         assert_eq!(
-            format!("{:?}", pessimistic_lock),
+            format!("{pessimistic_lock:?}"),
             "PessimisticLock { primary_key: 7072696D617279, start_ts: TimeStamp(5), ttl: 1000, \
             for_update_ts: TimeStamp(10), min_commit_ts: TimeStamp(20), last_change_ts: TimeStamp(8), \
             versions_to_last_change: 2 }"
         );
         log_wrappers::set_redact_info_log(true);
-        let redact_result = format!("{:?}", pessimistic_lock);
+        let redact_result = format!("{pessimistic_lock:?}");
         log_wrappers::set_redact_info_log(false);
         assert_eq!(
             redact_result,

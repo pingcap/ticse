@@ -142,7 +142,7 @@ impl TestSuiteBuilder {
         // Hack! node id are generated from 1..count+1.
         for id in 1..=count as u64 {
             // Create and run cdc endpoints.
-            let worker = LazyWorker::new(format!("cdc-{}", id));
+            let worker = LazyWorker::new(format!("cdc-{id}"));
             let mut sim = cluster.sim.wl();
 
             // Register cdc service to gRPC server.

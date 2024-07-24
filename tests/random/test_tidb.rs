@@ -537,7 +537,7 @@ async fn prepare_tpcc(
                     .get_keyspace_meta(keyspace_id)
                     .unwrap()
                     .name();
-                let tag = format!("tpcc-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
+                let tag = format!("tpcc-{keyspace_id}[{keyspace_name}]-{tpc_idx}");
                 let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
                 let params = tc.tidb.conn_params(tidb_idx);
 
@@ -556,7 +556,7 @@ async fn prepare_tpcc(
 
                 info!("{} prepare_tpcc", tag; "use_txn_file" => use_txn_file);
 
-                let mut sqls = vec![format!("CREATE DATABASE IF NOT EXISTS `{}`", db)];
+                let mut sqls = vec![format!("CREATE DATABASE IF NOT EXISTS `{db}`")];
                 if use_txn_file {
                     sqls.push("SET GLOBAL tidb_txn_mode = 'optimistic'".to_string());
                     sqls.push("SET GLOBAL tidb_enable_txn_file = 'ON'".to_string());
@@ -618,7 +618,7 @@ fn spawn_tpcc(
                 }
                 let _guard = guard.unwrap();
 
-                let tag = format!("tpcc-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
+                let tag = format!("tpcc-{keyspace_id}[{keyspace_name}]-{tpc_idx}");
                 let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
                 let params = tc.tidb.conn_params(tidb_idx);
 

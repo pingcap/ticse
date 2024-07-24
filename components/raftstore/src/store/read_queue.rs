@@ -554,13 +554,13 @@ mod tests {
         assert_eq!(queue.ready_cnt, 85);
 
         for i in 0..78 {
-            assert_eq!(queue.reads[i].read_index.unwrap(), 40, "#{} failed", i);
+            assert_eq!(queue.reads[i].read_index.unwrap(), 40, "#{i} failed");
         }
         for i in 78..83 {
-            assert_eq!(queue.reads[i].read_index.unwrap(), 70, "#{} failed", i);
+            assert_eq!(queue.reads[i].read_index.unwrap(), 70, "#{i} failed");
         }
         for i in 84..85 {
-            assert_eq!(queue.reads[i].read_index.unwrap(), 100, "#{} failed", i);
+            assert_eq!(queue.reads[i].read_index.unwrap(), 100, "#{i} failed");
         }
 
         queue.clear_all(None);

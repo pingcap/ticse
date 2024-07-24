@@ -530,7 +530,7 @@ mod tests {
         must_prewrite_put(
             &mut engine,
             b"foo1",
-            &format!("foo1{}", suffix).into_bytes(),
+            &format!("foo1{suffix}").into_bytes(),
             b"foo1",
             2,
         );
@@ -538,14 +538,14 @@ mod tests {
         must_prewrite_put(
             &mut engine,
             b"foo2",
-            &format!("foo2{}", suffix).into_bytes(),
+            &format!("foo2{suffix}").into_bytes(),
             b"foo2",
             4,
         );
         must_prewrite_put(
             &mut engine,
             b"bar",
-            &format!("bar{}", suffix).into_bytes(),
+            &format!("bar{suffix}").into_bytes(),
             b"foo2",
             4,
         );
@@ -556,7 +556,7 @@ mod tests {
         must_prewrite_put(
             &mut engine,
             b"box",
-            &format!("box{}", suffix).into_bytes(),
+            &format!("box{suffix}").into_bytes(),
             b"box",
             8,
         );
@@ -574,7 +574,7 @@ mod tests {
         must_prewrite_put(
             &mut engine,
             b"zz",
-            &format!("zz{}", suffix).into_bytes(),
+            &format!("zz{suffix}").into_bytes(),
             b"zz",
             102,
         );
@@ -594,7 +594,7 @@ mod tests {
         must_prewrite_put(
             &mut engine,
             b"foo1",
-            &format!("foo1{}", suffix).into_bytes(),
+            &format!("foo1{suffix}").into_bytes(),
             b"foo1",
             2,
         );
@@ -605,7 +605,7 @@ mod tests {
         must_prewrite_put(
             &mut engine,
             b"foo2",
-            &format!("foo2{}", suffix).into_bytes(),
+            &format!("foo2{suffix}").into_bytes(),
             b"foo2",
             4,
         );
@@ -1275,7 +1275,7 @@ mod tests {
         let k = b"k";
 
         // Write enough LOCK recrods
-        for start_ts in (1..30).into_iter().step_by(2) {
+        for start_ts in (1..30).step_by(2) {
             must_prewrite_lock(&mut engine, k, k, start_ts);
             must_commit(&mut engine, k, start_ts, start_ts + 1);
         }

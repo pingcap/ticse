@@ -40,7 +40,7 @@ impl LocalStorage {
 
     fn tmp_path(&self, path: &Path) -> PathBuf {
         let uid: u64 = rand::thread_rng().gen();
-        let tmp_suffix = format!("{}{:016x}", LOCAL_STORAGE_TMP_FILE_SUFFIX, uid);
+        let tmp_suffix = format!("{LOCAL_STORAGE_TMP_FILE_SUFFIX}{uid:016x}");
         // Save tmp files in base directory.
         self.base.join(path).with_extension(tmp_suffix)
     }

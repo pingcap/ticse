@@ -28,16 +28,16 @@ pub enum ConfigValue {
 impl Display for ConfigValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            ConfigValue::Duration(v) => write!(f, "{}ms", v),
-            ConfigValue::Size(v) => write!(f, "{}b", v),
-            ConfigValue::U64(v) => write!(f, "{}", v),
-            ConfigValue::F64(v) => write!(f, "{}", v),
-            ConfigValue::I32(v) => write!(f, "{}", v),
-            ConfigValue::U32(v) => write!(f, "{}", v),
-            ConfigValue::Usize(v) => write!(f, "{}", v),
-            ConfigValue::Bool(v) => write!(f, "{}", v),
-            ConfigValue::String(v) => write!(f, "{}", v),
-            ConfigValue::Module(v) => write!(f, "{:?}", v),
+            ConfigValue::Duration(v) => write!(f, "{v}ms"),
+            ConfigValue::Size(v) => write!(f, "{v}b"),
+            ConfigValue::U64(v) => write!(f, "{v}"),
+            ConfigValue::F64(v) => write!(f, "{v}"),
+            ConfigValue::I32(v) => write!(f, "{v}"),
+            ConfigValue::U32(v) => write!(f, "{v}"),
+            ConfigValue::Usize(v) => write!(f, "{v}"),
+            ConfigValue::Bool(v) => write!(f, "{v}"),
+            ConfigValue::String(v) => write!(f, "{v}"),
+            ConfigValue::Module(v) => write!(f, "{v:?}"),
             ConfigValue::Skip => write!(f, "ConfigValue::Skip"),
             ConfigValue::None => write!(f, ""),
         }
@@ -46,7 +46,7 @@ impl Display for ConfigValue {
 
 impl Debug for ConfigValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
@@ -313,7 +313,7 @@ mod tests {
 
     impl From<TestEnum> for ConfigValue {
         fn from(v: TestEnum) -> ConfigValue {
-            ConfigValue::String(format!("{}", v))
+            ConfigValue::String(format!("{v}"))
         }
     }
 
@@ -324,7 +324,7 @@ mod tests {
                 match s.as_str() {
                     "first" => Ok(Self::First),
                     "second" => Ok(Self::Second),
-                    s => Err(format!("invalid config value: {}", s)),
+                    s => Err(format!("invalid config value: {s}")),
                 }
             } else {
                 panic!("expect ConfigValue::String, got: {:?}", v);

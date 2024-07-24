@@ -186,7 +186,7 @@ fn test_backup_huge_range_and_import() {
 
     // Only leader can handle backup.
     // ... But the response may be split into two parts (when meeting huge region).
-    assert_eq!(resps1.len(), 2, "{:?}", resps1);
+    assert_eq!(resps1.len(), 2, "{resps1:?}");
     let mut files1 = resps1
         .iter()
         .flat_map(|x| x.files.iter())
@@ -491,6 +491,7 @@ fn test_backup_raw_meta() {
     }
 }
 
+#[allow(clippy::permissions_set_readonly_false)]
 #[test]
 fn test_invalid_external_storage() {
     let mut suite = TestSuite::new(1, 144 * 1024 * 1024, ApiVersion::V1);

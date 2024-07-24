@@ -308,6 +308,6 @@ fn test_handle_conf_change_when_apply_fsm_resume_pending_state() {
     pd_client.must_add_peer(r1, new_peer(3, 4));
 
     for i in 0..10 {
-        cluster.must_put(format!("kk{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("kk{i}").as_bytes(), b"v1");
     }
 }

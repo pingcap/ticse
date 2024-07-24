@@ -129,10 +129,10 @@ pub enum ErrorInner {
 
     #[error(
         "Request range exceeds bound, request range:[{}, {}), physical bound:[{}, {})",
-        .start.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{:?}", x)).unwrap_or_else(|| "(none)".to_owned()),
-        .end.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{:?}", x)).unwrap_or_else(|| "(none)".to_owned()),
-        .lower_bound.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{:?}", x)).unwrap_or_else(|| "(none)".to_owned()),
-        .upper_bound.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{:?}", x)).unwrap_or_else(|| "(none)".to_owned())
+        .start.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{x:?}")).unwrap_or_else(|| "(none)".to_owned()),
+        .end.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{x:?}")).unwrap_or_else(|| "(none)".to_owned()),
+        .lower_bound.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{x:?}")).unwrap_or_else(|| "(none)".to_owned()),
+        .upper_bound.as_ref().map(|x| &x[..]).map(log_wrappers::Value::key).map(|x| format!("{x:?}")).unwrap_or_else(|| "(none)".to_owned())
     )]
     InvalidReqRange {
         start: Option<Vec<u8>>,

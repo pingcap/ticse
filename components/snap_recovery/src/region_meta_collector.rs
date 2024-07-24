@@ -104,7 +104,7 @@ impl<ER: RaftEngine> CollectWorker<ER> {
         );
 
         match (raft_state, apply_state, region_state) {
-            (None, None, None) => Err(Error::NotFound(format!("info for region {}", region_id))),
+            (None, None, None) => Err(Error::NotFound(format!("info for region {region_id}"))),
             (raft_state, apply_state, region_state) => {
                 Ok(LocalRegion::new(raft_state, apply_state, region_state))
             }
@@ -137,10 +137,10 @@ impl<ER: RaftEngine> CollectWorker<ER> {
             }
 
             region_state.raft_local_state.as_ref().ok_or_else(|| {
-                Error::Other(format!("No RaftLocalState found for region {}", region_id).into())
+                Error::Other(format!("No RaftLocalState found for region {region_id}").into())
             })?;
             region_state.raft_apply_state.as_ref().ok_or_else(|| {
-                Error::Other(format!("No RaftApplyState found for region {}", region_id).into())
+                Error::Other(format!("No RaftApplyState found for region {region_id}").into())
             })?;
 
             // send to br

@@ -89,10 +89,9 @@ impl SubscriptionManager {
                         match self.subscribers.remove(&c) {
                             Some(mut sub) => {
                                 info!("client is gone, removing subscription"; "id" => %c);
-                                sub.close().await.report_if_err(format_args!(
-                                    "during removing subscription {}",
-                                    c
-                                ))
+                                sub.close()
+                                    .await
+                                    .report_if_err(format_args!("during removing subscription {c}"))
                             }
                             None => {
                                 warn!("BUG: the subscriber has been removed before we are going to remove it."; "id" => %c);
@@ -277,7 +276,7 @@ fn not_leader(r: u64) -> PbError {
     nl.set_region_id(r);
     err.set_not_leader(nl);
     err.set_message(
-        format!("the region {} isn't in the region_manager of log backup, maybe not leader or not flushed yet.", r));
+        format!("the region {r} isn't in the region_manager of log backup, maybe not leader or not flushed yet."));
     err
 }
 
@@ -286,8 +285,7 @@ fn epoch_not_match(id: u64, sent: u64, real: u64) -> PbError {
     let en = EpochNotMatch::new();
     err.set_epoch_not_match(en);
     err.set_message(format!(
-        "the region {} has recorded version {}, but you sent {}",
-        id, real, sent,
+        "the region {id} has recorded version {real}, but you sent {sent}",
     ));
     err
 }
@@ -550,7 +548,7 @@ mod tests {
         let r = flush_observer.after(&task, rts).await;
         assert_eq!(r.is_ok(), true);
 
-        let serivce_id = format!("backup-stream-{}-{}", task, store_id);
+        let serivce_id = format!("backup-stream-{task}-{store_id}");
         let r = pd_cli.get_service_safe_point(serivce_id).unwrap();
         assert_eq!(r.into_inner(), rts - 1);
     }

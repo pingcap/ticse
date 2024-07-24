@@ -340,7 +340,7 @@ impl LeadershipResolver {
                 defer!(PENDING_CHECK_LEADER_REQ_COUNT.dec());
                 let client = get_tikv_client(to_store, pd_client, security_mgr, env, tikv_clients)
                     .await
-                    .map_err(|e| (to_store, e.retryable(), format!("[get tikv client] {}", e)))?;
+                    .map_err(|e| (to_store, e.retryable(), format!("[get tikv client] {e}")))?;
 
                 // Set min_ts in the request.
                 req.set_ts(min_ts.into_inner());
@@ -366,16 +366,16 @@ impl LeadershipResolver {
                         // Some stores like TiFlash don't implement it.
                         return Ok((to_store, CheckLeaderResponse::default()));
                     }
-                    Err(e) => return Err((to_store, true, format!("[rpc create failed]{}", e))),
+                    Err(e) => return Err((to_store, true, format!("[rpc create failed]{e}"))),
                 };
 
                 PENDING_CHECK_LEADER_REQ_SENT_COUNT.inc();
                 defer!(PENDING_CHECK_LEADER_REQ_SENT_COUNT.dec());
                 let timeout = Duration::from_millis(DEFAULT_CHECK_LEADER_TIMEOUT_MILLISECONDS);
                 let resp = tokio::time::timeout(timeout, rpc)
-                    .map_err(|e| (to_store, true, format!("[timeout] {}", e)))
+                    .map_err(|e| (to_store, true, format!("[timeout] {e}")))
                     .await?
-                    .map_err(|e| (to_store, true, format!("[rpc failed] {}", e)))?;
+                    .map_err(|e| (to_store, true, format!("[rpc failed] {e}")))?;
                 Ok((to_store, resp))
             }
             .boxed();

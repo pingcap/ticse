@@ -330,7 +330,7 @@ impl RpcClient {
                 if store.get_state() != metapb::StoreState::Tombstone {
                     Ok((store, resp.take_stats()))
                 } else {
-                    Err(Error::StoreTombstone(format!("{:?}", store)))
+                    Err(Error::StoreTombstone(format!("{store:?}")))
                 }
             }) as PdFuture<_>
         };
@@ -624,7 +624,7 @@ impl PdClient for RpcClient {
         if store.get_state() != metapb::StoreState::Tombstone {
             Ok(store)
         } else {
-            Err(Error::StoreTombstone(format!("{:?}", store)))
+            Err(Error::StoreTombstone(format!("{store:?}")))
         }
     }
 

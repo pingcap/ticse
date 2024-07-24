@@ -42,7 +42,7 @@ impl std::fmt::Debug for Resolver {
                     .map(|k| format!("{}", log_wrappers::Value::key(k)))
                     .collect::<Vec<_>>()
             ));
-            dt.field(&format_args!("far_lock_ts={:?}", ts));
+            dt.field(&format_args!("far_lock_ts={ts:?}"));
         }
 
         dt.finish()
@@ -268,7 +268,7 @@ mod tests {
                     }
                     Event::Unlock(key) => resolver.untrack_lock(&key.into_raw().unwrap(), None),
                     Event::Resolve(min_ts, expect) => {
-                        assert_eq!(resolver.resolve(min_ts.into()), expect.into(), "case {}", i)
+                        assert_eq!(resolver.resolve(min_ts.into()), expect.into(), "case {i}")
                     }
                 }
             }

@@ -167,7 +167,7 @@ impl RecoverHandler {
         if admin_req.has_change_peer() {
             applier
                 .exec_change_peer(ctx, admin_req)
-                .map_err(|x| kvengine::Error::ErrOpen(format!("{}", x)))?;
+                .map_err(|x| kvengine::Error::ErrOpen(format!("{x}")))?;
         }
         Ok(())
     }
@@ -200,13 +200,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                 let stats = self.rf_engine.get_peer_stats(peer_id);
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
                 let err_msg = format!(
-                    "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    tag,
-                    e,
-                    stats,
-                    truncated_state,
-                    low_idx,
-                    high_idx
+                    "{tag} entries unavailable err: {e:?}, stats {stats:?}, truncated_state: {truncated_state:?}, low: {low_idx}, high {high_idx}"
                 );
                 kvengine::Error::ErrOpen(err_msg)
             })?;

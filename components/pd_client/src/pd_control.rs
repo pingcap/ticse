@@ -69,12 +69,12 @@ impl PdControl {
     }
 
     pub async fn get_store_regions(&self, store_id: u64) -> Result<RegionsInfo> {
-        let query = format!("{}/{}", PD_REGIONS_STORE_PATH, store_id);
+        let query = format!("{PD_REGIONS_STORE_PATH}/{store_id}");
         self.client.get(query).await
     }
 
     pub async fn get_keyspace_by_name(&self, keyspace_name: &str) -> Result<KeyspaceMeta> {
-        let query = format!("{PD_KEYSPACE_PATH}/{}", keyspace_name);
+        let query = format!("{PD_KEYSPACE_PATH}/{keyspace_name}");
         self.client.get(query).await
     }
 

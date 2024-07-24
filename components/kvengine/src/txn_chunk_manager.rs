@@ -181,7 +181,7 @@ impl TxnChunkManagerCore {
 
         let txn_chunk = if let Some(local_path) = self.local_path.as_ref() {
             let file_name = txn_chunk_id.to_string();
-            let txn_file_tmp_path = local_path.join(format!("{}.tmp", file_name));
+            let txn_file_tmp_path = local_path.join(format!("{file_name}.tmp"));
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(txn_chunk_id, "txn_chunk_mgr.prepare.write_tmp")?;
             let local_file_path = self.local_file_path(txn_chunk_id).unwrap();
@@ -264,7 +264,7 @@ impl TxnChunkManagerCore {
             let local_file_path = self.local_file_path(chunk_id).unwrap();
             if !local_file_path.exists() {
                 let file_name = chunk_id.to_string();
-                let txn_file_tmp_path = local_path.join(format!("{}.tmp", file_name));
+                let txn_file_tmp_path = local_path.join(format!("{file_name}.tmp"));
                 fs::write(&txn_file_tmp_path, file_data.chunk())
                     .table_ctx(chunk_id, "txn_chunk_mgr.recv_chunk.write_tmp")?;
                 fs::rename(&txn_file_tmp_path, &local_file_path)
@@ -326,7 +326,7 @@ impl TxnChunkManagerCore {
         Some(
             self.local_path
                 .as_ref()?
-                .join(format!("{:016x}.txn", txn_chunk_id)),
+                .join(format!("{txn_chunk_id:016x}.txn")),
         )
     }
 
@@ -418,7 +418,7 @@ mod tests {
         for chunk_id in 1u64..=6 {
             let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, true);
             for i in 0..100 {
-                let key = format!("{:02}/{:02}", chunk_id, i);
+                let key = format!("{chunk_id:02}/{i:02}");
                 chunk_builder.add_entry(NoPrefixKey(key.as_bytes()), OP_PUT, key.as_bytes());
             }
             let mut buf = vec![];

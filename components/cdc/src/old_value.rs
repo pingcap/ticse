@@ -520,7 +520,7 @@ mod tests {
         let value = || vec![b'v'; 1024];
 
         for i in 0..100 {
-            let key = format!("key-{:0>3}", i).into_bytes();
+            let key = format!("key-{i:0>3}").into_bytes();
             must_prewrite_put(&mut engine, &key, &value(), &key, 100);
             must_commit(&mut engine, &key, 100, 101);
             must_prewrite_put(&mut engine, &key, &value(), &key, 200);
@@ -542,7 +542,7 @@ mod tests {
         for &use_default_cursor in &[true, false] {
             let mut stats = Default::default();
             for i in 0..30 {
-                let raw_key = format!("key-{:0>3}", i).into_bytes();
+                let raw_key = format!("key-{i:0>3}").into_bytes();
                 let key = Key::from_raw(&raw_key).append_ts(150.into());
                 let ld = load_default(use_default_cursor);
                 let v = near_seek_old_value(&key, &mut cursor, ld, &mut stats).unwrap();
@@ -561,7 +561,7 @@ mod tests {
             }
 
             for i in 60..100 {
-                let raw_key = format!("key-{:0>3}", i).into_bytes();
+                let raw_key = format!("key-{i:0>3}").into_bytes();
                 let key = Key::from_raw(&raw_key).append_ts(150.into());
                 let ld = load_default(use_default_cursor);
                 let v = near_seek_old_value(&key, &mut cursor, ld, &mut stats).unwrap();
@@ -591,7 +591,7 @@ mod tests {
 
         // Key must start with `z` to pass `TsFilter`'s check.
         for i in 0..4 {
-            let key = format!("zkey-{:0>3}", i).into_bytes();
+            let key = format!("zkey-{i:0>3}").into_bytes();
             must_prewrite_put(&mut engine, &key, b"value", &key, 100);
             must_commit(&mut engine, &key, 100, 101);
             kv_engine.flush_cf(CF_WRITE, true).unwrap();

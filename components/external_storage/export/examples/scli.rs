@@ -118,7 +118,7 @@ fn create_s3_storage(opt: &Opt) -> Result<StorageBackend> {
         let ini = Ini::load_from_file(credential_file).map_err(|e| {
             Error::new(
                 ErrorKind::Other,
-                format!("Failed to parse credential file as ini: {}", e),
+                format!("Failed to parse credential file as ini: {e}"),
             )
         })?;
         let props = ini
@@ -186,7 +186,7 @@ fn create_azure_storage(opt: &Opt) -> Result<StorageBackend> {
         let ini = Ini::load_from_file(credential_file).map_err(|e| {
             Error::new(
                 ErrorKind::Other,
-                format!("Failed to parse credential file as ini: {}", e),
+                format!("Failed to parse credential file as ini: {e}"),
             )
         })?;
         let props = ini
@@ -261,7 +261,7 @@ fn main() {
             println!("done");
         }
         Err(e) => {
-            println!("error: {:?}", e);
+            println!("error: {e:?}");
         }
     }
 }

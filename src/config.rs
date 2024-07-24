@@ -1233,8 +1233,7 @@ impl DbConfig {
         let limit = SysQuota::cpu_cores_quota() as i32 * 10;
         if self.max_background_jobs <= 0 || self.max_background_jobs > limit {
             return Err(format!(
-                "max_background_jobs should be greater than 0 and less than or equal to {:?}",
-                limit,
+                "max_background_jobs should be greater than 0 and less than or equal to {limit:?}",
             )
             .into());
         }
@@ -1249,8 +1248,7 @@ impl DbConfig {
         }
         if self.max_background_flushes <= 0 || self.max_background_flushes > limit {
             return Err(format!(
-                "max_background_flushes should be greater than 0 and less than or equal to {:?}",
-                limit,
+                "max_background_flushes should be greater than 0 and less than or equal to {limit:?}",
             )
             .into());
         }
@@ -1704,7 +1702,7 @@ impl<T: TabletAccessor<RocksEngine>> DbConfigManger<T> {
 
 impl<T: TabletAccessor<RocksEngine> + Send + Sync> ConfigManager for DbConfigManger<T> {
     fn dispatch(&mut self, change: ConfigChange) -> Result<(), Box<dyn Error>> {
-        let change_str = format!("{:?}", change);
+        let change_str = format!("{change:?}");
         let mut change: Vec<(String, ConfigValue)> = change.into_iter().collect();
         let cf_config = change.drain_filter(|(name, _)| name.ends_with("cf"));
         for (cf_name, cf_change) in cf_config {
@@ -1805,7 +1803,7 @@ fn config_value_to_string(config_change: Vec<(String, ConfigValue)>) -> Vec<(Str
                     Some(s.0.to_string())
                 }
                 ConfigValue::Module(_) => unreachable!(),
-                v => Some(format!("{}", v)),
+                v => Some(format!("{v}")),
             };
             v.map(|v| (name, v))
         })
@@ -1872,8 +1870,7 @@ impl UnifiedReadPoolConfig {
         );
         if self.max_thread_count > limit {
             return Err(format!(
-                "readpool.unified.max-thread-count should be smaller than {}",
-                limit
+                "readpool.unified.max-thread-count should be smaller than {limit}"
             )
             .into());
         }
@@ -2743,7 +2740,7 @@ impl TryFrom<ConfigValue> for LogLevel {
         if let ConfigValue::String(s) = value {
             get_level_by_string(&s)
                 .map(LogLevel)
-                .ok_or_else(|| format!("invalid log level: '{}'", s))
+                .ok_or_else(|| format!("invalid log level: '{s}'"))
         } else {
             panic!("expect ConfigValue::String, found: {:?}", value)
         }
@@ -2890,7 +2887,7 @@ impl QuotaConfig {
         const MAX_DELAY_DURATION: ReadableDuration = ReadableDuration::micros(u64::MAX / 1000);
 
         if self.max_delay_duration > MAX_DELAY_DURATION {
-            return Err(format!("quota.max-delay-duration must <= {}", MAX_DELAY_DURATION).into());
+            return Err(format!("quota.max-delay-duration must <= {MAX_DELAY_DURATION}").into());
         }
 
         Ok(())
@@ -3172,11 +3169,10 @@ impl TikvConfig {
                 tikv_util::config::check_data_dir_empty(titandb_path.to_str().unwrap(), "blob")
             {
                 return Err(format!(
-                    "check: titandb-data-dir-empty; err: \"{}\"; \
+                    "check: titandb-data-dir-empty; err: \"{e}\"; \
                      hint: You have disabled titan when its data directory is not empty. \
                      To properly shutdown titan, please enter fallback blob-run-mode and \
-                     wait till titandb files are all safely ingested.",
-                    e
+                     wait till titandb files are all safely ingested."
                 )
                 .into());
             }
@@ -3310,8 +3306,7 @@ impl TikvConfig {
             if memory_usage_limit.0 > total {
                 // Explicitly exceeds system memory capacity is not allowed.
                 return Err(format!(
-                    "memory_usage_limit is greater than system memory capacity {}",
-                    total
+                    "memory_usage_limit is greater than system memory capacity {total}"
                 )
                 .into());
             }
@@ -3875,10 +3870,8 @@ fn to_config_change(change: HashMap<String, String>) -> CfgResult<ConfigChange> 
     ) -> CfgResult<()> {
         if let Some(field) = fields.pop() {
             return match typed.get(&field) {
-                None => Err(format!("unexpect fields: {}", field).into()),
-                Some(ConfigValue::Skip) => {
-                    Err(format!("config {} can not be changed", field).into())
-                }
+                None => Err(format!("unexpect fields: {field}").into()),
+                Some(ConfigValue::Skip) => Err(format!("config {field} can not be changed").into()),
                 Some(ConfigValue::Module(m)) => {
                     if let ConfigValue::Module(n_dst) = dst
                         .entry(field)
@@ -3891,7 +3884,7 @@ fn to_config_change(change: HashMap<String, String>) -> CfgResult<ConfigChange> 
                 Some(v) => {
                     if fields.is_empty() {
                         return match to_change_value(&value, v) {
-                            Err(_) => Err(format!("failed to parse: {}", value).into()),
+                            Err(_) => Err(format!("failed to parse: {value}").into()),
                             Ok(v) => {
                                 dst.insert(field, v);
                                 Ok(())
@@ -3942,14 +3935,14 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
             match typed.get(&field) {
                 None | Some(ConfigValue::Skip) => Err(Box::new(IoError::new(
                     ErrorKind::Other,
-                    format!("failed to get field: {}", field),
+                    format!("failed to get field: {field}"),
                 ))),
                 Some(ConfigValue::Module(m)) => helper(fields, m),
                 Some(c) => {
                     if !fields.is_empty() {
                         return Err(Box::new(IoError::new(
                             ErrorKind::Other,
-                            format!("unexpect fields: {:?}", fields),
+                            format!("unexpect fields: {fields:?}"),
                         )));
                     }
                     match c {
@@ -3958,7 +3951,7 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
                         | ConfigValue::String(_) => Ok(true),
                         ConfigValue::None => Err(Box::new(IoError::new(
                             ErrorKind::Other,
-                            format!("unexpect none field: {:?}", c),
+                            format!("unexpect none field: {c:?}"),
                         ))),
                         _ => Ok(false),
                     }
@@ -3981,7 +3974,7 @@ fn to_toml_encode(change: HashMap<String, String>) -> CfgResult<HashMap<String, 
             .rev()
             .collect();
         if helper(fields, &TIKVCONFIG_TYPED)? {
-            dst.insert(name.replace('_', "-"), format!("\"{}\"", value));
+            dst.insert(name.replace('_', "-"), format!("\"{value}\""));
         } else {
             dst.insert(name.replace('_', "-"), value);
         }
@@ -4451,7 +4444,7 @@ mod tests {
                 v: deserialized.into(),
             };
             let res_string = toml::to_string(&holder).unwrap();
-            let exp_string = format!("v = \"{}\"\n", serialized);
+            let exp_string = format!("v = \"{serialized}\"\n");
             assert_eq!(res_string, exp_string);
             let res_value: LevelHolder = toml::from_str(&exp_string).unwrap();
             assert_eq!(res_value.v, deserialized.into());
@@ -4459,14 +4452,14 @@ mod tests {
 
         let compatibility_cases = vec![("warning", Level::Warning), ("critical", Level::Critical)];
         for (serialized, deserialized) in compatibility_cases {
-            let variant_string = format!("v = \"{}\"\n", serialized);
+            let variant_string = format!("v = \"{serialized}\"\n");
             let res_value: LevelHolder = toml::from_str(&variant_string).unwrap();
             assert_eq!(res_value.v, deserialized.into());
         }
 
         let illegal_cases = vec!["foobar", ""];
         for case in illegal_cases {
-            let string = format!("v = \"{}\"\n", case);
+            let string = format!("v = \"{case}\"\n");
             toml::from_str::<LevelHolder>(&string).unwrap_err();
         }
     }
@@ -4957,7 +4950,7 @@ mod tests {
                 .pool
                 .get_pool_size();
             let res = cfg_controller
-                .update_config("storage.scheduler-worker-pool-size", &format!("{}", size));
+                .update_config("storage.scheduler-worker-pool-size", &format!("{size}"));
             let (expected_size, expected_size_high) = if ok {
                 res.unwrap();
                 (size, std::cmp::max(size / 2, 1))

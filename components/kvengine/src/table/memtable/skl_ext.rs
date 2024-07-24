@@ -161,7 +161,7 @@ mod tests {
     const KEYSPACE_ID: u32 = 42;
 
     fn new_val(i: usize) -> String {
-        format!("val{:05}", i)
+        format!("val{i:05}")
     }
 
     fn write_skl_write_cf(

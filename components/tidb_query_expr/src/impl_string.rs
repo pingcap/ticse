@@ -40,13 +40,13 @@ fn get_utf8_byte_index(s: &str, char_idx: usize) -> usize {
 #[rpn_fn(writer)]
 #[inline]
 pub fn bin(num: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    Ok(writer.write(Some(Bytes::from(format!("{:b}", num)))))
+    Ok(writer.write(Some(Bytes::from(format!("{num:b}")))))
 }
 
 #[rpn_fn(writer)]
 #[inline]
 pub fn oct_int(num: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    Ok(writer.write(Some(Bytes::from(format!("{:o}", num)))))
+    Ok(writer.write(Some(Bytes::from(format!("{num:o}")))))
 }
 
 #[rpn_fn(writer)]
@@ -63,13 +63,13 @@ pub fn oct_string(s: BytesRef, writer: BytesWriter) -> Result<BytesGuard> {
     if let Some(&c) = trimmed.next() {
         if c == b'-' {
             negative = true;
-        } else if (b'0'..=b'9').contains(&c) {
+        } else if c.is_ascii_digit() {
             r = Some(u64::from(c) - u64::from(b'0'));
         } else if c != b'+' {
             return Ok(writer.write(Some(b"0".to_vec())));
         }
 
-        for c in trimmed.take_while(|&c| (b'0'..=b'9').contains(c)) {
+        for c in trimmed.take_while(|&c| c.is_ascii_digit()) {
             r = r
                 .and_then(|r| r.checked_mul(10))
                 .and_then(|r| r.checked_add(u64::from(*c - b'0')));
@@ -228,7 +228,7 @@ pub fn reverse_utf8(arg: BytesRef, writer: BytesWriter) -> Result<BytesGuard> {
 #[rpn_fn(writer)]
 #[inline]
 pub fn hex_int_arg(arg: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    Ok(writer.write(Some(format!("{:X}", arg).into_bytes())))
+    Ok(writer.write(Some(format!("{arg:X}").into_bytes())))
 }
 
 #[rpn_fn(writer)]
@@ -879,7 +879,7 @@ impl TrimDirection {
 }
 
 #[inline]
-fn trim<'a, 'b>(string: &'a [u8], pattern: &'b [u8], direction: TrimDirection) -> &'a [u8] {
+fn trim<'a>(string: &'a [u8], pattern: &[u8], direction: TrimDirection) -> &'a [u8] {
     if pattern.is_empty() {
         return string;
     }

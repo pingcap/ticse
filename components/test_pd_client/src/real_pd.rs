@@ -151,7 +151,7 @@ impl PdWrapper {
         let endpoints = server.as_ref().map(|s| {
             s.bind_addrs()
                 .into_iter()
-                .map(|(host, port)| format!("{}:{}", host, port))
+                .map(|(host, port)| format!("{host}:{port}"))
                 .collect::<Vec<_>>()
         });
         Self::Test(TestPd {

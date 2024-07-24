@@ -52,7 +52,7 @@ mod tests {
                 r2.mut_peers().push(new_learner_peer(store_id, peer_id));
             }
             let res = region_on_same_stores(&r1, &r2);
-            assert_eq!(res, exp, "{:?} vs {:?}", r1, r2);
+            assert_eq!(res, exp, "{r1:?} vs {r2:?}");
         }
     }
 
@@ -79,11 +79,7 @@ mod tests {
             }
 
             let res = region_on_stores(&region, &target_stores);
-            assert_eq!(
-                res, exp,
-                "region {:?} exists on {:?}",
-                region, target_stores
-            );
+            assert_eq!(res, exp, "region {region:?} exists on {target_stores:?}");
         }
     }
 }

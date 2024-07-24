@@ -99,16 +99,13 @@ pub fn enter_snap_recovery_mode(config: &mut TikvConfig) {
 // update the cluster_id and bootcluster in pd before tikv startup
 pub fn start_recovery(config: TikvConfig, cluster_id: u64, pd_client: Arc<dyn PdClient>) {
     let local_engine_service = create_local_engine_service(&config)
-        .unwrap_or_else(|e| panic!("create a local engine reader failure, error is {}", e));
+        .unwrap_or_else(|e| panic!("create a local engine reader failure, error is {e}"));
 
     local_engine_service.set_cluster_id(cluster_id);
     info!("update cluster id {} from pd in recovery mode", cluster_id);
-    let store_id = local_engine_service.get_store_id().unwrap_or_else(|e| {
-        panic!(
-            "can not found the store id from boot storage, error is {:?}",
-            e
-        )
-    });
+    let store_id = local_engine_service
+        .get_store_id()
+        .unwrap_or_else(|e| panic!("can not found the store id from boot storage, error is {e:?}"));
 
     let server_config = Arc::new(VersionTrack::new(config.server.clone()));
     let _ = bootcluster(
@@ -168,10 +165,10 @@ fn bootcluster(
     // init a region to boot pd cluster.·
     let region_id = pd_client
         .alloc_id()
-        .unwrap_or_else(|e| panic!("get allocate id for region failure, error is {:?}", e));
+        .unwrap_or_else(|e| panic!("get allocate id for region failure, error is {e:?}"));
     let peer_id = pd_client
         .alloc_id()
-        .unwrap_or_else(|e| panic!("get allocate id for peer failure, error is {:?}", e));
+        .unwrap_or_else(|e| panic!("get allocate id for peer failure, error is {e:?}"));
     debug!(
         "alloc first peer id for first region";
         "peer_id" => peer_id,
@@ -242,7 +239,7 @@ impl<ER: RaftEngine> LocalEngineService for LocalEngines<ER> {
             .kv
             .get_msg::<StoreIdent>(keys::STORE_IDENT_KEY)
             .unwrap_or_else(|e| {
-                panic!("there is not ident in store, error is {:?}", e);
+                panic!("there is not ident in store, error is {e:?}");
             });
 
         if res.is_none() {
@@ -265,7 +262,7 @@ impl<ER: RaftEngine> LocalEngineService for LocalEngines<ER> {
             .engines
             .kv
             .get_msg::<StoreIdent>(keys::STORE_IDENT_KEY)
-            .unwrap_or_else(|e| panic!("get store id failure, error is {:?}", e));
+            .unwrap_or_else(|e| panic!("get store id failure, error is {e:?}"));
 
         let ident = res.unwrap();
 
@@ -300,11 +297,11 @@ pub fn create_local_engine_service(
     // init env for init kv db and raft engine
     let key_manager =
         data_key_manager_from_config(&config.security.encryption, &config.storage.data_dir)
-            .map_err(|e| format!("init encryption manager: {}", e))?
+            .map_err(|e| format!("init encryption manager: {e}"))?
             .map(Arc::new);
     let env = config
         .build_shared_rocks_env(key_manager.clone(), None)
-        .map_err(|e| format!("build shared rocks env: {}", e))?;
+        .map_err(|e| format!("build shared rocks env: {e}"))?;
     let block_cache = config.storage.block_cache.build_shared_cache();
 
     // init rocksdb / kv db
@@ -315,7 +312,7 @@ pub fn create_local_engine_service(
         .build_cf_opts(&block_cache, None, config.storage.api_version());
     let db_path = config
         .infer_kv_engine_path(None)
-        .map_err(|e| format!("infer kvdb path: {}", e))?;
+        .map_err(|e| format!("infer kvdb path: {e}"))?;
     let mut kv_db = match new_engine_opt(&db_path, db_opts, cf_opts) {
         Ok(db) => db,
         Err(e) => handle_engine_error(e),
@@ -332,7 +329,7 @@ pub fn create_local_engine_service(
         let raft_db_cf_opts = config.raftdb.build_cf_opts(&block_cache);
         let raft_path = config
             .infer_raft_db_path(None)
-            .map_err(|e| format!("infer raftdb path: {}", e))?;
+            .map_err(|e| format!("infer raftdb path: {e}"))?;
         let mut raft_db = match new_engine_opt(&raft_path, raft_db_opts, raft_db_cf_opts) {
             Ok(db) => db,
             Err(e) => handle_engine_error(e),

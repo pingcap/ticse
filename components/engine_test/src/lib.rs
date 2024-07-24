@@ -344,7 +344,7 @@ pub mod kv {
         fn tablet_path_with_prefix(&self, prefix: &str, id: u64, suffix: u64) -> PathBuf {
             self.inner
                 .root_path
-                .join(format!("tablets/{}{}_{}", prefix, id, suffix))
+                .join(format!("tablets/{prefix}{id}_{suffix}"))
         }
 
         #[inline]

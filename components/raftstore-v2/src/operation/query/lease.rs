@@ -202,7 +202,7 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
                 applied_term: self.entry_storage().applied_term(),
                 leader_lease: None,
                 last_valid_ts: Timespec::new(0, 0),
-                tag: format!("[region {}] {}", region_id, peer_id),
+                tag: format!("[region {region_id}] {peer_id}"),
                 read_progress: self.read_progress().clone(),
                 pending_remove: false,
                 bucket_meta: None,

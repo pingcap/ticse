@@ -25,7 +25,7 @@ fn init_db_with_sst_files(db: &RocksEngine, level: i32, n: u8) {
 fn check_db_files_at_level(db: &RocksEngine, level: i32, num_files: u64) {
     for cf_name in &[CF_DEFAULT, CF_LOCK] {
         let handle = db.as_inner().cf_handle(cf_name).unwrap();
-        let name = format!("rocksdb.num-files-at-level{}", level);
+        let name = format!("rocksdb.num-files-at-level{level}");
         let value = db.as_inner().get_property_int_cf(handle, &name).unwrap();
         if value != num_files {
             panic!(

@@ -51,6 +51,6 @@ fn test_rfstore_latency() {
 fn i_to_key(i: usize) -> Vec<u8> {
     let keyspace = i % 100 + 1;
     let mut key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace as u32);
-    key.extend_from_slice(format!("key_{:05}", i).as_bytes());
+    key.extend_from_slice(format!("key_{i:05}").as_bytes());
     key
 }

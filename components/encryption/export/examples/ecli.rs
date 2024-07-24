@@ -127,7 +127,7 @@ fn main() {
             println!("done");
         }
         Err(e) => {
-            println!("error: {}", e);
+            println!("error: {e}");
         }
     }
 }

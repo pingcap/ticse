@@ -45,7 +45,7 @@ pub fn format_size(size: u64) -> String {
     } else if size > STORAGE_SIZE_KB {
         format!("{:.1} KB", size / STORAGE_SIZE_KB)
     } else {
-        format!("{:.0} B", size)
+        format!("{size:.0} B")
     }
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn execute_stats(arg: StatsArgs) {
         Ok(())
     };
     if let Err(err) = stats() {
-        panic!("execute stats error: {:?}", err);
+        panic!("execute stats error: {err:?}");
     }
 }
 

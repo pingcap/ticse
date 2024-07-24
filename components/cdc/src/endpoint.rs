@@ -576,9 +576,7 @@ impl<T: 'static + RaftStoreRouter<E>, E: KvEngine> Endpoint<T, E> {
                 assert_eq!(
                     need_remove,
                     oid.is_some(),
-                    "unsubscribe region {} failed, ObserveId {:?}",
-                    region_id,
-                    observe_id
+                    "unsubscribe region {region_id} failed, ObserveId {observe_id:?}"
                 );
             }
             Deregister::Conn(conn_id) => {

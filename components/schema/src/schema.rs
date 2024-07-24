@@ -286,31 +286,27 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Optio
             {
                 default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                        "Invalid unsigned integer: {:?}",
-                        e
+                        "Invalid unsigned integer: {e:?}"
                     ))
                 })
             } else {
                 default.parse::<i64>().map(|v| Datum::I64(v)).map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                        "Invalid signed integer: {:?}",
-                        e
+                        "Invalid signed integer: {e:?}"
                     ))
                 })
             }
         }
         FieldTypeTp::Year => default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
             tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                "Invalid signed integer: {:?}",
-                e
+                "Invalid signed integer: {e:?}"
             ))
         }),
 
         FieldTypeTp::Float | FieldTypeTp::Double => {
             default.parse::<f64>().map(|v| Datum::F64(v)).map_err(|e| {
                 tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                    "Invalid float number: {:?}",
-                    e
+                    "Invalid float number: {e:?}"
                 ))
             })
         }
@@ -330,8 +326,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Optio
                 .map(|t| Datum::Time(t))
                 .map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                        "Invalid datetime: {:?}",
-                        e
+                        "Invalid datetime: {e:?}"
                     ))
                 })
             } else if x == "0000-00-00 00:00:00" {
@@ -344,8 +339,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Optio
                 .map(|t| Datum::Time(t))
                 .map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                        "Invalid datetime: {:?}",
-                        e
+                        "Invalid datetime: {e:?}"
                     ))
                 })
             } else {
@@ -359,8 +353,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Optio
                 .map(|t| Datum::Time(t))
                 .map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                        "Invalid datetime: {:?}",
-                        e
+                        "Invalid datetime: {e:?}"
                     ))
                 })
             }

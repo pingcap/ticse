@@ -480,8 +480,7 @@ fn must_get_error_recovery_in_progress<T: Simulator>(
             region_id: region.get_id(),
             ..Default::default()
         },
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 }
 
@@ -509,7 +508,7 @@ fn test_witness_leader_down() {
     // the other follower is isolated
     cluster.add_send_filter(IsolationFilterFactory::new(3));
     for i in 1..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), format!("v{}", i).as_bytes());
+        cluster.must_put(format!("k{i}").as_bytes(), format!("v{i}").as_bytes());
     }
     // the leader is down
     cluster.stop_node(1);

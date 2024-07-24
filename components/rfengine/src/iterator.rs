@@ -156,7 +156,7 @@ impl WalIterator {
         }
         if length > MAX_BATCH_SIZE {
             return Err(Error::Corruption {
-                msg: format!("length mismatch: length {}", length),
+                msg: format!("length mismatch: length {length}"),
                 epoch_id,
                 offset: self.offset,
                 data: header_array.to_vec(),
@@ -182,8 +182,7 @@ impl WalIterator {
             );
             return Err(Error::Corruption {
                 msg: format!(
-                    "checksum mismatch: header.checksum {:x}, batch.checksum {:x}",
-                    checksum, actual_checksum
+                    "checksum mismatch: header.checksum {checksum:x}, batch.checksum {actual_checksum:x}"
                 ),
                 epoch_id,
                 offset: self.offset,

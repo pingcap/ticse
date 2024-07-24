@@ -195,8 +195,8 @@ fn test_transfer_leader_during_snapshot<T: Simulator>(cluster: &mut Cluster<T>) 
     pd_client.must_add_peer(r1, new_peer(2, 2));
 
     for i in 0..1024 {
-        let key = format!("{:01024}", i);
-        let value = format!("{:01024}", i);
+        let key = format!("{i:01024}");
+        let value = format!("{i:01024}");
         cluster.must_put(key.as_bytes(), value.as_bytes());
     }
 

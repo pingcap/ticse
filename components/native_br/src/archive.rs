@@ -205,8 +205,7 @@ pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
     let end_archive_date = (chrono::Utc::now() - start_archive_duration).date_naive();
     if expiration_date >= end_archive_date {
         return Err(Error::ArchiveError(format!(
-            "start archive duration is invalid. expiration_date {}, start_archive_duration {}",
-            expiration_date, start_archive_duration
+            "start archive duration is invalid. expiration_date {expiration_date}, start_archive_duration {start_archive_duration}"
         )));
     }
     let begin_archive_date = expiration_date
@@ -358,8 +357,7 @@ fn archive_backup_files(
     let (backups, _) = runtime.block_on(get_daily_incremental_backups(&s3fs, &backup_date, 1))?;
     if backups.is_empty() {
         return Err(Error::ArchiveError(format!(
-            "failed to get first backup meta on {}",
-            backup_date,
+            "failed to get first backup meta on {backup_date}",
         )));
     }
     let back_file = backups.first().unwrap();
@@ -578,8 +576,7 @@ pub fn get_cluster_backup_file_and_meta(
     let mut cluster_backup = ClusterBackupMeta::new();
     cluster_backup.merge_from_bytes(&data).map_err(|e| {
         dfs::Error::Other(format!(
-            "Incorrect encoded data from s3 {}, err {}",
-            backup_key, e
+            "Incorrect encoded data from s3 {backup_key}, err {e}"
         ))
     })?;
     info!(
@@ -647,8 +644,7 @@ pub fn get_latest_archive_date(s3fs: &S3Fs, start_date: &chrono::NaiveDate) -> R
         })?;
     if indexes.is_empty() {
         return Err(Error::ArchiveError(format!(
-            "No archives have been found since that day {}",
-            start_date
+            "No archives have been found since that day {start_date}"
         )));
     }
     let latest_archive_date = NaiveDate::parse_from_str(
@@ -679,8 +675,7 @@ pub fn get_archive_index(s3fs: &S3Fs, date: String) -> Result<(ArchiveIndex, Byt
         })?;
     let archive_index = ArchiveIndex::unmarshal(&data).map_err(|e| {
         dfs::Error::Other(format!(
-            "Incorrect archive index data from s3 {}, err {}",
-            index_key, e
+            "Incorrect archive index data from s3 {index_key}, err {e}"
         ))
     })?;
     Ok((archive_index, data))
@@ -699,8 +694,7 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
         start_off: archive_addr.object_addr.offset,
         end_off: Some(archive_addr.object_addr.offset + archive_addr.object_addr.length),
     };
-    return s3fs
-        .get_object(package_key.clone(), package_key, opts)
+    s3fs.get_object(package_key.clone(), package_key, opts)
         .await
         .map_err(|e| {
             error!(
@@ -709,7 +703,7 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
                 e.to_string()
             );
             Error::DfsError(e)
-        });
+        })
 }
 
 pub fn get_archived_wals(
@@ -750,7 +744,7 @@ pub fn get_archived_wals(
         }
     }
     if !errs.is_empty() {
-        return Err(Error::ArchiveError(format!("{:?}", errs)));
+        return Err(Error::ArchiveError(format!("{errs:?}")));
     }
     wal_chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut last_wal = (0, vec![]);
@@ -788,7 +782,7 @@ pub fn get_not_found_files(s3fs: &S3Fs, file_ids: Vec<u64>) -> Result<Vec<u64>> 
         let tx = result_tx.clone();
         s3fs.get_runtime().spawn(async move {
             let res = dfs
-                .exist(dfs.file_key(file_id, FileType::Sst), format!("{}", file_id))
+                .exist(dfs.file_key(file_id, FileType::Sst), format!("{file_id}"))
                 .await;
             let _ = tx.send(res.map(|exist| (file_id, exist)));
         });
@@ -1058,8 +1052,7 @@ impl ArchiveIndex {
             ARCHIVE_INDEX_FORMAT_V1 => ArchiveIndex::unmarshal_v1(buf),
             ARCHIVE_INDEX_FORMAT_V2 => ArchiveIndex::unmarshal_v2(buf),
             _ => Err(Error::ArchiveError(format!(
-                "archive version is not match, got {}, expect {} or {}",
-                version, ARCHIVE_INDEX_FORMAT_V1, ARCHIVE_INDEX_FORMAT_V2
+                "archive version is not match, got {version}, expect {ARCHIVE_INDEX_FORMAT_V1} or {ARCHIVE_INDEX_FORMAT_V2}"
             ))),
         }
     }
@@ -1293,8 +1286,7 @@ impl ArchiveReader {
         ))?;
         if index_keys.is_empty() {
             return Err(Error::ArchiveError(format!(
-                "failed to get archive reader on {}",
-                start_date,
+                "failed to get archive reader on {start_date}",
             )));
         }
         let mut meta_archive_address: Option<ArchiveAddress> = None;
@@ -1353,10 +1345,10 @@ impl ArchiveReader {
                     Ok(cluster_backup_meta)
                 });
         }
-        return Err(Error::ArchiveError(format!(
+        Err(Error::ArchiveError(format!(
             "failed to find archive meta file on {}",
             self.start_date
-        )));
+        )))
     }
 
     pub fn get_store_wal_rlog_meta(&self, store_id: u64) -> Result<StoreMeta> {
@@ -1413,10 +1405,9 @@ impl ArchiveReader {
                     e
                 });
         }
-        return Err(Error::ArchiveError(format!(
-            "failed to find archive file {}",
-            file_id,
-        )));
+        Err(Error::ArchiveError(format!(
+            "failed to find archive file {file_id}",
+        )))
     }
 
     pub fn restore_file(&self, file_id: u64) -> Result<()> {
@@ -1442,8 +1433,7 @@ impl ArchiveReader {
                 archive_addrs.push((file_id, archive_addr));
             } else {
                 return Err(Error::ArchiveError(format!(
-                    "failed to find archive file {}",
-                    file_id,
+                    "failed to find archive file {file_id}",
                 )));
             }
         }
@@ -1510,14 +1500,11 @@ pub fn archive_format_date(date: &chrono::NaiveDate) -> String {
 }
 
 pub fn archive_index_key(prefix: String, date: String) -> String {
-    format!("{}/archive/index/{}.idx", prefix, date)
+    format!("{prefix}/archive/index/{date}.idx")
 }
 
 pub fn archive_package_key(prefix: String, date: String, package_id: u32) -> String {
-    format!(
-        "{}/archive/package/{}/{:08x}.pack",
-        prefix, date, package_id
-    )
+    format!("{prefix}/archive/package/{date}/{package_id:08x}.pack")
 }
 
 pub fn parse_index_date(index_key: &str) -> String {
@@ -1597,11 +1584,11 @@ mod tests {
             store_backup_meta.set_store_id(store_id);
             store_backup_meta.set_epoch(snap_epoch);
             let snap_meta = Bytes::from(store_backup_meta.write_to_bytes().unwrap());
-            let snap_rlog = Bytes::from(format!("store:{}", store_id));
+            let snap_rlog = Bytes::from(format!("store:{store_id}"));
             let wal_epoch = get_wal_epoch(store_id);
             let wals = vec![(
                 wal_epoch,
-                vec![Bytes::from(format!("wal_epoch:{}", wal_epoch))],
+                vec![Bytes::from(format!("wal_epoch:{wal_epoch}"))],
             )];
             let store_wal_rlog_files =
                 StoreWalRlog::new(store_id, snap_epoch, snap_meta, snap_rlog, wals);

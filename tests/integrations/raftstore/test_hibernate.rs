@@ -148,7 +148,7 @@ fn test_prompt_learner() {
     let idx = cluster.truncated_state(1, 1).get_index();
     // Trigger a log compaction.
     for i in 0..cluster.cfg.raft_store.raft_log_gc_count_limit() * 2 {
-        cluster.must_put(format!("k{}", i).as_bytes(), format!("v{}", i).as_bytes());
+        cluster.must_put(format!("k{i}").as_bytes(), format!("v{i}").as_bytes());
     }
     cluster.wait_log_truncated(1, 1, idx + 1);
     // Wait till leader peer goes to sleep again.
@@ -255,7 +255,7 @@ fn test_split_delay() {
     let idx = cluster.truncated_state(1, 1).get_index();
     // Trigger a log compaction.
     for i in 0..cluster.cfg.raft_store.raft_log_gc_count_limit() * 2 {
-        cluster.must_put(format!("k{}", i).as_bytes(), format!("v{}", i).as_bytes());
+        cluster.must_put(format!("k{i}").as_bytes(), format!("v{i}").as_bytes());
     }
     let region = cluster.get_region(b"k1");
     cluster.must_split(&region, b"k3");

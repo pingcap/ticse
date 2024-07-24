@@ -95,13 +95,13 @@ impl StringNonEmpty {
     }
 
     pub fn required_field(s: String, field: &str) -> io::Result<Self> {
-        Self::required_msg(s, &format!("field {}", field))
+        Self::required_msg(s, &format!("field {field}"))
     }
 
     pub fn required_field2(s1: String, s2: String, field: &str) -> io::Result<Self> {
         match Self::opt2(s1, s2) {
             Some(sne) => Ok(sne),
-            None => Err(Self::error_required(&format!("field {}", field))),
+            None => Err(Self::error_required(&format!("field {field}"))),
         }
     }
 
@@ -109,7 +109,7 @@ impl StringNonEmpty {
         if !s.is_empty() {
             Ok(Self(s))
         } else {
-            Err(Self::error_required(&format!("Empty {}", msg)))
+            Err(Self::error_required(&format!("Empty {msg}")))
         }
     }
 
@@ -172,7 +172,7 @@ impl BucketConf {
             Ok(u)
         } else {
             let mut u = url::Url::parse(&format!("{}://{}", &scheme, &self.bucket))
-                .map_err(|e| format!("{}", e))?;
+                .map_err(|e| format!("{e}"))?;
             u.set_path(&path);
             Ok(u)
         }

@@ -17,7 +17,7 @@ fn test_compact_log<T: Simulator>(cluster: &mut Cluster<T>) {
     }
 
     for i in 1..1000 {
-        let (k, v) = (format!("key{}", i), format!("value{}", i));
+        let (k, v) = (format!("key{i}"), format!("value{i}"));
         let key = k.as_bytes();
         let value = v.as_bytes();
         cluster.must_put(key, value);

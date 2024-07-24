@@ -144,8 +144,8 @@ impl ShardMeta {
             debug!(
                 "engine new_split";
                 "shard_id" => id,
-                "start_key" => format!("{:?}", start),
-                "end_key" => format!("{:?}", end),
+                "start_key" => format!("{start:?}"),
+                "end_key" => format!("{end:?}"),
                 "inner_key_off" => parent.range.inner_key_off
             );
             ShardRange::new(start, end, parent.range.inner_key_off)
@@ -1283,8 +1283,7 @@ mod tests {
                 assert_eq!(
                     meta.is_duplicated_compaction(&mut comp),
                     is_duplicated,
-                    "case {}",
-                    idx
+                    "case {idx}"
                 );
 
                 meta.apply_compaction(&comp);
@@ -1347,9 +1346,7 @@ mod tests {
                     assert_eq!(
                         meta.is_duplicated_change_set(&mut cs),
                         is_duplicated,
-                        "case {} cs {:?}",
-                        idx,
-                        cs,
+                        "case {idx} cs {cs:?}",
                     );
 
                     meta.apply_change_set(&cs);
@@ -1410,23 +1407,16 @@ mod tests {
             let biggest_buf = [biggest];
             let biggest = InnerKey::from_inner_buf(&biggest_buf);
 
-            assert_eq!(
-                meta.overlap_table(smallest, biggest),
-                overlap,
-                "case {}",
-                idx
-            );
+            assert_eq!(meta.overlap_table(smallest, biggest), overlap, "case {idx}");
             assert_eq!(
                 meta.entirely_over_bound_table(smallest, biggest),
                 entirely_over_bound,
-                "case {}",
-                idx
+                "case {idx}"
             );
             assert_eq!(
                 meta.partially_over_bound_table(smallest, biggest),
                 partially_over_bound,
-                "case {}",
-                idx
+                "case {idx}"
             );
         }
     }
@@ -1471,7 +1461,7 @@ mod tests {
         }
 
         {
-            let files = (1..=7).into_iter().map(|id| (id, FileMeta::default()));
+            let files = (1..=7).map(|id| (id, FileMeta::default()));
             let meta = ShardMeta {
                 files: HashMap::from_iter(files),
                 ..Default::default()
@@ -1483,7 +1473,7 @@ mod tests {
         }
 
         {
-            let files = (1..=7).into_iter().map(|id| (id, FileMeta::default()));
+            let files = (1..=7).map(|id| (id, FileMeta::default()));
             let meta = ShardMeta {
                 files: HashMap::from_iter(files),
                 ..Default::default()
@@ -1546,7 +1536,7 @@ mod tests {
         for (idx, (existed_files, expected)) in cases.into_iter().enumerate() {
             let meta = make_meta(&existed_files);
             let overlap = meta.check_overlap_for_load_data(&ingest_files);
-            assert_eq!(overlap, expected, "case {}", idx);
+            assert_eq!(overlap, expected, "case {idx}");
         }
     }
 }

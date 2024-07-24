@@ -339,7 +339,7 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
             write_conflict.set_reason(reason.to_owned());
             key_error.set_conflict(write_conflict);
             // for compatibility with older versions.
-            key_error.set_retryable(format!("{:?}", err));
+            key_error.set_retryable(format!("{err:?}"));
         }
         Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
             box MvccErrorInner::AlreadyExist { key },
@@ -353,7 +353,7 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
             box MvccErrorInner::TxnLockNotFound { .. },
         ))))) => {
             warn!("txn conflicts"; "err" => ?err);
-            key_error.set_retryable(format!("{:?}", err));
+            key_error.set_retryable(format!("{err:?}"));
         }
         Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
             box MvccErrorInner::TxnNotFound { start_ts, key },
@@ -421,7 +421,7 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
         }
         _ => {
             error!(?*err; "txn aborts");
-            key_error.set_abort(format!("{:?}", err));
+            key_error.set_abort(format!("{err:?}"));
         }
     }
     key_error
@@ -536,7 +536,7 @@ mod test {
         write_conflict.set_primary(primary);
         write_conflict.set_reason(WriteConflictReason::LazyUniquenessCheck);
         expect.set_conflict(write_conflict);
-        expect.set_retryable(format!("{:?}", case));
+        expect.set_retryable(format!("{case:?}"));
 
         let got = extract_key_error(&case);
         assert_eq!(got, expect);

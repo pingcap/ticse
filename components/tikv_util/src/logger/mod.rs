@@ -391,7 +391,7 @@ where
             }
             decorator.start_msg()?;
             let msg = format!("{}", record.msg());
-            write!(decorator, "{}", msg)?;
+            write!(decorator, "{msg}")?;
             if !msg.ends_with('\n') {
                 writeln!(decorator)?;
             }
@@ -673,7 +673,7 @@ impl<'a> slog::Serializer for Serializer<'a> {
         write!(self.decorator, "=")?;
 
         // Write value
-        let value = format!("{}", val);
+        let value = format!("{val}");
         self.decorator.start_value()?;
         formatter::write_escaped_str(self.decorator, &value)?;
         self.decorator.reset()?;

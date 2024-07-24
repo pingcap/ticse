@@ -38,7 +38,7 @@ fn test_cdc_basic_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         }
@@ -68,7 +68,7 @@ fn test_cdc_basic_impl<F: KvFormat>() {
     mutation.value = v.into_bytes();
     suite.must_kv_prewrite(1, vec![mutation], k.clone().into_bytes(), start_ts);
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(entries) => {
             assert_eq!(entries.entries.len(), 1);
@@ -95,7 +95,7 @@ fn test_cdc_basic_impl<F: KvFormat>() {
     suite.must_kv_commit(1, vec![k.into_bytes()], start_ts, commit_ts);
     let mut event = receive_event(false);
     let mut events = event.take_events();
-    assert_eq!(events.len(), 1, "{:?}", event);
+    assert_eq!(events.len(), 1, "{event:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(entries) => {
             assert_eq!(entries.entries.len(), 1);
@@ -136,7 +136,7 @@ fn test_cdc_basic_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -202,7 +202,7 @@ fn test_cdc_rawkv_basic() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         }
@@ -225,7 +225,7 @@ fn test_cdc_rawkv_basic() {
     let (k, v) = (b"rkey1".to_vec(), b"value".to_vec());
     suite.must_kv_put(1, k, v);
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
 
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(entries) => {
@@ -239,7 +239,7 @@ fn test_cdc_rawkv_basic() {
     let (k, v) = (b"r\0".to_vec(), b"value".to_vec());
     suite.must_kv_put(1, k, v);
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
 
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(entries) => {
@@ -272,7 +272,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -320,7 +320,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_not_leader(), "{:?}", err);
-            assert_eq!(*err.get_not_leader().get_leader(), peer, "{:?}", err);
+            assert_eq!(*err.get_not_leader().get_leader(), peer, "{err:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -354,7 +354,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_not_leader(), "{:?}", err);
-            assert_eq!(*err.get_not_leader().get_leader(), peer, "{:?}", err);
+            assert_eq!(*err.get_not_leader().get_leader(), peer, "{err:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -411,7 +411,7 @@ fn test_cdc_cluster_id_mismatch_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -441,7 +441,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -472,7 +472,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         Event_oneof_event::Error(err) => {
             assert!(err.has_epoch_not_match(), "{:?}", err);
@@ -521,23 +521,23 @@ fn test_cdc_scan_impl<F: KvFormat>() {
     if events.len() == 1 {
         events.extend(receive_event(false).events.into_iter());
     }
-    assert_eq!(events.len(), 2, "{:?}", events);
+    assert_eq!(events.len(), 2, "{events:?}");
     match events.remove(0).event.unwrap() {
         // Batch size is set to 2.
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 2, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Prewrite, "{:?}", es);
-            assert_eq!(e.start_ts, start_ts2.into_inner(), "{:?}", es);
-            assert_eq!(e.commit_ts, 0, "{:?}", es);
-            assert_eq!(e.key, k, "{:?}", es);
-            assert_eq!(e.value, v, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Prewrite, "{es:?}");
+            assert_eq!(e.start_ts, start_ts2.into_inner(), "{es:?}");
+            assert_eq!(e.commit_ts, 0, "{es:?}");
+            assert_eq!(e.key, k, "{es:?}");
+            assert_eq!(e.value, v, "{es:?}");
             let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.start_ts, start_ts1.into_inner(), "{:?}", es);
-            assert_eq!(e.commit_ts, commit_ts1.into_inner(), "{:?}", es);
-            assert_eq!(e.key, k, "{:?}", es);
-            assert_eq!(e.value, v, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
+            assert_eq!(e.start_ts, start_ts1.into_inner(), "{es:?}");
+            assert_eq!(e.commit_ts, commit_ts1.into_inner(), "{es:?}");
+            assert_eq!(e.key, k, "{es:?}");
+            assert_eq!(e.value, v, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -546,7 +546,7 @@ fn test_cdc_scan_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -573,35 +573,35 @@ fn test_cdc_scan_impl<F: KvFormat>() {
     if events.len() == 1 {
         events.extend(receive_event(false).events.to_vec());
     }
-    assert_eq!(events.len(), 2, "{:?}", events);
+    assert_eq!(events.len(), 2, "{events:?}");
     match events.remove(0).event.unwrap() {
         // Batch size is set to 2.
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 2, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Prewrite, "{:?}", es);
-            assert_eq!(e.get_op_type(), EventRowOpType::Delete, "{:?}", es);
-            assert_eq!(e.start_ts, start_ts3.into_inner(), "{:?}", es);
-            assert_eq!(e.commit_ts, 0, "{:?}", es);
-            assert_eq!(e.key, k, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Prewrite, "{es:?}");
+            assert_eq!(e.get_op_type(), EventRowOpType::Delete, "{es:?}");
+            assert_eq!(e.start_ts, start_ts3.into_inner(), "{es:?}");
+            assert_eq!(e.commit_ts, 0, "{es:?}");
+            assert_eq!(e.key, k, "{es:?}");
             assert!(e.value.is_empty(), "{:?}", es);
             let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.get_op_type(), EventRowOpType::Put, "{:?}", es);
-            assert_eq!(e.start_ts, start_ts2.into_inner(), "{:?}", es);
-            assert_eq!(e.commit_ts, commit_ts2.into_inner(), "{:?}", es);
-            assert_eq!(e.key, k, "{:?}", es);
-            assert_eq!(e.value, v, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
+            assert_eq!(e.get_op_type(), EventRowOpType::Put, "{es:?}");
+            assert_eq!(e.start_ts, start_ts2.into_inner(), "{es:?}");
+            assert_eq!(e.commit_ts, commit_ts2.into_inner(), "{es:?}");
+            assert_eq!(e.key, k, "{es:?}");
+            assert_eq!(e.value, v, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         // Then it outputs Initialized event.
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -640,21 +640,21 @@ fn test_cdc_rawkv_scan() {
     if events.len() == 1 {
         events.extend(receive_event(false).events.into_iter());
     }
-    assert_eq!(events.len(), 2, "{:?}", events);
+    assert_eq!(events.len(), 2, "{events:?}");
 
     match events.remove(0).event.unwrap() {
         // Batch size is set to 3.
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 2, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.key, k3, "{:?}", es);
-            assert_eq!(e.value, v3, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
+            assert_eq!(e.key, k3, "{es:?}");
+            assert_eq!(e.value, v3, "{es:?}");
 
             let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.key, k4, "{:?}", es);
-            assert_eq!(e.value, v4, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
+            assert_eq!(e.key, k4, "{es:?}");
+            assert_eq!(e.value, v4, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -664,7 +664,7 @@ fn test_cdc_rawkv_scan() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -694,7 +694,7 @@ fn test_cdc_tso_failure_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -743,7 +743,7 @@ fn test_region_split() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -769,7 +769,7 @@ fn test_region_split() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -785,7 +785,7 @@ fn test_region_split() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -836,7 +836,7 @@ fn test_duplicate_subscribe_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -906,7 +906,7 @@ fn test_cdc_batch_size_limit_impl<F: KvFormat>() {
             other => panic!("unknown event {:?}", other),
         }
     }
-    assert_eq!(entries.len(), 2, "{:?}", entries);
+    assert_eq!(entries.len(), 2, "{entries:?}");
     let e = &entries[0];
     assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", e.get_type());
     assert_eq!(e.key, b"xk2", "{:?}", e.key);
@@ -933,7 +933,7 @@ fn test_cdc_batch_size_limit_impl<F: KvFormat>() {
     suite.must_kv_prewrite(1, vec![m3, m4], k3, start_ts);
 
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(es) => {
             assert_eq!(es.entries.len(), 2);
@@ -1047,18 +1047,17 @@ fn test_old_value_basic_impl<F: KvFormat>() {
                             if row.get_start_ts() == ts3.into_inner()
                                 || row.get_start_ts() == ts4.into_inner()
                             {
-                                assert_eq!(row.get_old_value(), b"v1", "{:?}", row);
+                                assert_eq!(row.get_old_value(), b"v1", "{row:?}");
                                 event_count += 1;
                             } else if row.get_start_ts() == ts8.into_inner() {
                                 assert_eq!(
                                     row.get_old_value(),
                                     vec![b'3'; 5120].as_slice(),
-                                    "{:?}",
-                                    row
+                                    "{row:?}"
                                 );
                                 event_count += 1;
                             } else if row.get_start_ts() == ts9.into_inner() {
-                                assert_eq!(row.get_old_value(), b"v6", "{:?}", row);
+                                assert_eq!(row.get_old_value(), b"v6", "{row:?}");
                                 event_count += 1;
                             }
                         }
@@ -1254,7 +1253,7 @@ fn test_cdc_resolve_ts_checking_concurrency_manager_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -1329,7 +1328,7 @@ fn test_cdc_1pc_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         }
@@ -1864,22 +1863,22 @@ fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
     if events.len() == 1 {
         events.extend(receive_event(false).events.into_iter());
     }
-    assert_eq!(events.len(), 2, "{:?}", events);
+    assert_eq!(events.len(), 2, "{events:?}");
     match events.remove(0).event.unwrap() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 2, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.start_ts, start_ts2.into_inner(), "{:?}", es);
-            assert_eq!(e.commit_ts, commit_ts2.into_inner(), "{:?}", es);
-            assert_eq!(e.key, key.to_vec(), "{:?}", es);
-            assert_eq!(e.value, v2.to_vec(), "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
+            assert_eq!(e.start_ts, start_ts2.into_inner(), "{es:?}");
+            assert_eq!(e.commit_ts, commit_ts2.into_inner(), "{es:?}");
+            assert_eq!(e.key, key.to_vec(), "{es:?}");
+            assert_eq!(e.value, v2.to_vec(), "{es:?}");
             let e = &es.entries[1];
-            assert_eq!(e.get_type(), EventLogType::Committed, "{:?}", es);
-            assert_eq!(e.start_ts, start_ts1.into_inner(), "{:?}", es);
-            assert_eq!(e.commit_ts, commit_ts1.into_inner(), "{:?}", es);
-            assert_eq!(e.key, key.to_vec(), "{:?}", es);
-            assert_eq!(e.value, v1.to_vec(), "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Committed, "{es:?}");
+            assert_eq!(e.start_ts, start_ts1.into_inner(), "{es:?}");
+            assert_eq!(e.commit_ts, commit_ts1.into_inner(), "{es:?}");
+            assert_eq!(e.key, key.to_vec(), "{es:?}");
+            assert_eq!(e.value, v1.to_vec(), "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -1887,7 +1886,7 @@ fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -1914,7 +1913,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         });
@@ -1980,7 +1979,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Rollback, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Rollback, "{es:?}");
                 assert_eq!(e.get_start_ts(), commit_ts1.into_inner());
                 assert_eq!(e.get_commit_ts(), 0);
             }
@@ -2005,7 +2004,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Rollback, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Rollback, "{es:?}");
                 assert_eq!(e.get_start_ts(), commit_ts2.into_inner());
                 assert_eq!(e.get_commit_ts(), 0);
             }
@@ -2030,7 +2029,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Prewrite, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Prewrite, "{es:?}");
                 assert_eq!(e.get_start_ts(), start_ts3.into_inner());
             }
             other => panic!("unknown event {:?}", other),
@@ -2059,7 +2058,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Rollback, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Rollback, "{es:?}");
                 assert_eq!(e.get_start_ts(), commit_ts3.into_inner());
                 assert_eq!(e.get_commit_ts(), 0);
             }
@@ -2076,7 +2075,7 @@ fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Commit, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Commit, "{es:?}");
                 assert_eq!(e.get_start_ts(), start_ts3.into_inner());
                 assert_eq!(e.get_commit_ts(), commit_ts3.into_inner());
                 assert_eq!(e.get_value(), v3);
@@ -2507,7 +2506,7 @@ fn test_flashback() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         }
@@ -2517,8 +2516,8 @@ fn test_flashback() {
     let start_ts = block_on(suite.cluster.pd_client.get_tso()).unwrap();
     for i in 0..2 {
         let (k, v) = (
-            format!("key{}", i).as_bytes().to_vec(),
-            format!("value{}", i).as_bytes().to_vec(),
+            format!("key{i}").as_bytes().to_vec(),
+            format!("value{i}").as_bytes().to_vec(),
         );
         // Prewrite
         let start_ts1 = block_on(suite.cluster.pd_client.get_tso()).unwrap();

@@ -383,8 +383,7 @@ mod tests {
             assert_eq!(
                 schema_file.overlap(&case.start_key, &case.end_key, keyspace_id),
                 case.overlap,
-                "{:?}",
-                case
+                "{case:?}"
             );
         }
     }

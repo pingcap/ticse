@@ -35,7 +35,7 @@ impl std::fmt::Debug for EncryptionKey {
                 &self
                     .export()
                     .iter()
-                    .map(|&num| format!("{:02X}", num))
+                    .map(|&num| format!("{num:02X}"))
                     .collect::<String>(),
             )
             .finish()

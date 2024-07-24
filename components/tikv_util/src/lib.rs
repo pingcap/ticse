@@ -160,7 +160,7 @@ pub fn get_current_region() -> u64 {
 pub const PANIC_REGION_FILE_PREFIX: &str = "panic_region_";
 
 pub fn panic_region_file_path<P: AsRef<Path>>(data_dir: P, region_id: u64) -> PathBuf {
-    let file_name = format!("{}{}", PANIC_REGION_FILE_PREFIX, region_id);
+    let file_name = format!("{PANIC_REGION_FILE_PREFIX}{region_id}");
     data_dir.as_ref().join(file_name)
 }
 
@@ -574,7 +574,7 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
             "thread_name" => name,
             "current_region" => current_region,
             "location" => loc.unwrap_or_else(|| "<unknown>".to_owned()),
-            "backtrace" => format_args!("{:?}", bt),
+            "backtrace" => format_args!("{bt:?}"),
         );
 
         // There might be remaining logs in the async logger.
@@ -649,13 +649,13 @@ pub fn run_and_wait_child_process(child: impl Fn()) -> Result<i32, String> {
     match unsafe { fork() } {
         Ok(ForkResult::Parent { .. }) => match wait().unwrap() {
             WaitStatus::Exited(_, status) => Ok(status),
-            v => Err(format!("{:?}", v)),
+            v => Err(format!("{v:?}")),
         },
         Ok(ForkResult::Child) => {
             child();
             std::process::exit(0);
         }
-        Err(e) => Err(format!("Fork failed: {}", e)),
+        Err(e) => Err(format!("Fork failed: {e}")),
     }
 }
 
@@ -870,11 +870,7 @@ mod tests {
                         res.extend_from_slice(p1);
                         res.extend_from_slice(p2);
                         let exp: Vec<_> = (low..high).collect();
-                        assert_eq!(
-                            res, exp,
-                            "[{}, {}) in {:?} with first: {}",
-                            low, high, v, first
-                        );
+                        assert_eq!(res, exp, "[{low}, {high}) in {v:?} with first: {first}");
                     }
                 }
             }

@@ -76,9 +76,7 @@ fn task_matches(expected: &[StreamTask], real: &[StreamTask]) {
     assert_eq!(
         expected.len(),
         real.len(),
-        "task not match: {:?} vs {:?}",
-        expected,
-        real
+        "task not match: {expected:?} vs {real:?}"
     );
     let name_set =
         HashSet::<_, RandomState>::from_iter(expected.iter().map(|t| t.info.name.clone()));

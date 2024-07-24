@@ -97,7 +97,7 @@ pub(crate) async fn handle_backup(
                     Err(e) => {
                         return Ok(make_response(
                             StatusCode::BAD_REQUEST,
-                            format!("max count is invalid {:?}", e),
+                            format!("max count is invalid {e:?}"),
                         ));
                     }
                 }
@@ -121,7 +121,7 @@ pub(crate) async fn handle_backup(
                         .inc();
                     Ok(make_response(
                         StatusCode::NOT_FOUND,
-                        format!("Backups not found: {:?}", e),
+                        format!("Backups not found: {e:?}"),
                     ))
                 }
             }
@@ -185,8 +185,7 @@ async fn get_backup_from_query(
                 < MIN_PITR_INTERVAL_GAP_SECONDS
             {
                 return Err(Error::CheckError(format!(
-                    "Future time {:?} is not supported",
-                    ts
+                    "Future time {ts:?} is not supported"
                 )));
             }
             match manager.get_next_backup_after_ts(&utc_time).await? {
@@ -246,7 +245,7 @@ pub(crate) async fn handle_restore_keyspace(
     let source_keyspace = source_keyspace.unwrap().to_string();
     let target_keyspace = target_keyspace.unwrap().to_string();
 
-    let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
+    let keyspace_tag = format!("{source_keyspace}->{target_keyspace}");
 
     match *req.method() {
         Method::GET => {
@@ -363,7 +362,7 @@ pub(crate) async fn handle_restore_keyspace(
                     );
                     Ok(make_response(
                         StatusCode::NOT_FOUND,
-                        format!("Restore task not found: {}", restore_id),
+                        format!("Restore task not found: {restore_id}"),
                     ))
                 }
                 Err(err) => {
@@ -400,7 +399,7 @@ fn handle_restore_status(
         }
         Ok(None) => Ok(make_response(
             StatusCode::NOT_FOUND,
-            format!("Restore task not found: {}", restore_id),
+            format!("Restore task not found: {restore_id}"),
         )),
         Err(err) => {
             error!(
@@ -674,7 +673,7 @@ impl BrContext {
                 }
                 task.restore_bytes = restore_bytes;
                 task.state = new_state;
-                task.error = err.map(|err| format!("{:?}", err)).unwrap_or_default();
+                task.error = err.map(|err| format!("{err:?}")).unwrap_or_default();
 
                 if task.state.is_final() {
                     task.end = Some(Utc::now());
@@ -1094,7 +1093,7 @@ mod tests {
                         .context
                         .change_restore_state(
                             restore_id as u64,
-                            &format!("ks{}", restore_id),
+                            &format!("ks{restore_id}"),
                             RestoreType::Normal,
                             state,
                             None,

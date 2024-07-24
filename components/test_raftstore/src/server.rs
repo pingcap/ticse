@@ -557,7 +557,7 @@ impl ServerCluster {
         }
         let mut server = server.unwrap();
         let addr = server.listening_addr();
-        cfg.server.addr = format!("{}", addr);
+        cfg.server.addr = format!("{addr}");
         let trans = server.transport();
         let simulate_trans = SimulateTransport::new(trans);
         let max_grpc_thread_count = cfg.server.grpc_concurrency;
@@ -632,7 +632,7 @@ impl ServerCluster {
                 rsmeter_cleanup,
             },
         );
-        self.addrs.insert(node_id, format!("{}", addr));
+        self.addrs.insert(node_id, format!("{addr}"));
         self.concurrency_managers
             .insert(node_id, concurrency_manager);
 

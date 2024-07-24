@@ -478,7 +478,7 @@ mod tests {
             if is_valid {
                 let expected = Key::from_encoded(bytes.clone()).append_ts(ts.into());
                 ApiV2::append_ts_on_encoded_bytes(&mut bytes, ts.into());
-                assert_eq!(&bytes, expected.as_encoded(), "case {}", idx);
+                assert_eq!(&bytes, expected.as_encoded(), "case {idx}");
             } else {
                 let r = panic_hook::recover_safe(|| {
                     ApiV2::append_ts_on_encoded_bytes(&mut bytes, ts.into());
@@ -519,9 +519,9 @@ mod tests {
                 ApiV2::decode_raw_key_owned(Key::from_encoded(key_with_ts.clone()), true).unwrap();
             let decoded_ts2 = ApiV2::decode_ts_from(&key_with_ts).unwrap();
 
-            assert_eq!(key, decoded_key, "case {}", idx);
-            assert_eq!(ts, decoded_ts1.unwrap(), "case {}", idx);
-            assert_eq!(ts, decoded_ts2, "case {}", idx);
+            assert_eq!(key, decoded_key, "case {idx}");
+            assert_eq!(ts, decoded_ts1.unwrap(), "case {idx}");
+            assert_eq!(ts, decoded_ts2, "case {idx}");
         }
     }
 
@@ -569,12 +569,7 @@ mod tests {
         ];
 
         for (i, (id, start, end)) in test_cases.into_iter().enumerate() {
-            assert_eq!(
-                ApiV2::get_txn_keyspace_range(id),
-                (start, end),
-                "case {}",
-                i
-            );
+            assert_eq!(ApiV2::get_txn_keyspace_range(id), (start, end), "case {i}");
         }
     }
 
@@ -592,12 +587,7 @@ mod tests {
         ];
 
         for (i, (start, end, is_whole)) in test_cases.into_iter().enumerate() {
-            assert_eq!(
-                is_whole_keyspace_range(&start, &end),
-                is_whole,
-                "case {}",
-                i
-            );
+            assert_eq!(is_whole_keyspace_range(&start, &end), is_whole, "case {i}");
         }
     }
 
@@ -624,8 +614,7 @@ mod tests {
             assert_eq!(
                 ApiV2::is_belongs_to_same_keyspace(&start, &end),
                 is_same,
-                "case {}",
-                i
+                "case {i}"
             );
         }
     }

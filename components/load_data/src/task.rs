@@ -1283,12 +1283,7 @@ impl LoadTaskWorker {
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
             assert!(
                 !group_ssts.is_empty(),
-                "raw start {:?}, raw end {:?}, inner start {:?}, inner end {:?}, ssts {:?}",
-                raw_start_key,
-                raw_end_key,
-                inner_start_key,
-                inner_end_key,
-                sst_metas
+                "raw start {raw_start_key:?}, raw end {raw_end_key:?}, inner start {inner_start_key:?}, inner end {inner_end_key:?}, ssts {sst_metas:?}"
             );
             self.ingest_group(group_ssts)?;
         }
@@ -1435,13 +1430,13 @@ impl LoadTaskWorker {
     }
 
     fn file_path(&self, file_idx: usize) -> PathBuf {
-        self.task_dir.join(format!("kv_pairs_{}", file_idx))
+        self.task_dir.join(format!("kv_pairs_{file_idx}"))
     }
 
     fn init_task_dir(&mut self) {
         if !self.task_dir.is_dir() {
             if let Err(err) = fs::create_dir(&self.task_dir) {
-                self.scheduler.cancel(format!("{:?}", err))
+                self.scheduler.cancel(format!("{err:?}"))
             }
         } else {
             if !self.config.enable_check_point {
@@ -1458,7 +1453,7 @@ impl LoadTaskWorker {
                 if let Err(err) =
                     self.set_inner_key_off_and_encryption_key(check_point_ctx.get_first_key())
                 {
-                    self.scheduler.cancel(format!("{:?}", err))
+                    self.scheduler.cancel(format!("{err:?}"))
                 }
                 self.recover_readers(check_point_ctx);
             }
@@ -1816,13 +1811,11 @@ fn verify_regions_boundary(
     let last_region = regions.last().unwrap();
     if first_region.get_region().get_start_key() > start_key {
         return Err(Error::RegionsIntegrityError(format!(
-            "unexpected start key of first region: {:?}, start_key: {:?}",
-            first_region, start_key
+            "unexpected start key of first region: {first_region:?}, start_key: {start_key:?}"
         )));
     } else if last_region.get_region().get_end_key() < end_key {
         return Err(Error::RegionsIntegrityError(format!(
-            "unexpected end key of last region: {:?}, end_key: {:?}",
-            last_region, end_key
+            "unexpected end key of last region: {last_region:?}, end_key: {end_key:?}"
         )));
     }
 
@@ -1844,7 +1837,7 @@ mod tests {
 
     #[test]
     fn test_verify_regions_boundary() {
-        let make_key = |key: u64| -> Vec<u8> { format!("k{:02}", key).into_bytes() };
+        let make_key = |key: u64| -> Vec<u8> { format!("k{key:02}").into_bytes() };
         let make_region = |start: u64, end: u64| -> pdpb::Region {
             let mut region = metapb::Region::default();
             region.set_start_key(make_key(start));
@@ -1873,7 +1866,7 @@ mod tests {
         ];
         for (idx, (regions, start, end, expect_is_ok)) in cases.into_iter().enumerate() {
             let res = verify_regions_boundary(&make_key(start), &make_key(end), regions);
-            assert_eq!(res.is_ok(), expect_is_ok, "case {}: {:?}", idx, res);
+            assert_eq!(res.is_ok(), expect_is_ok, "case {idx}: {res:?}");
         }
     }
 }

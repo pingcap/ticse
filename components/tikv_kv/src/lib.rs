@@ -990,7 +990,7 @@ pub mod tests {
         // Insert many key-values between 'x' and 'z' then near_seek will fallback to
         // seek.
         for i in 0..super::SEEK_BOUND {
-            let key = format!("y{}", i);
+            let key = format!("y{i}");
             must_put(engine, key.as_bytes(), b"3");
         }
         let snapshot = engine.snapshot(Default::default()).unwrap();
@@ -1005,7 +1005,7 @@ pub mod tests {
         must_delete(engine, b"x");
         must_delete(engine, b"z");
         for i in 0..super::SEEK_BOUND {
-            let key = format!("y{}", i);
+            let key = format!("y{i}");
             must_delete(engine, key.as_bytes());
         }
     }
@@ -1105,7 +1105,7 @@ pub mod tests {
             if seek_mode != SeekMode::Normal {
                 i = SEEK_BOUND as usize * 30 - 1 - i;
             }
-            let key = format!("key_{:03}", i);
+            let key = format!("key_{i:03}");
             let seek_key = Key::from_raw(key.as_bytes());
             let exp_kv = if i <= 100 {
                 match seek_mode {
@@ -1130,10 +1130,7 @@ pub mod tests {
                     ))
                 }
             } else if seek_mode != SeekMode::Normal {
-                Some((
-                    format!("key_{:03}", limit),
-                    format!("value_{:03}", limit / 2),
-                ))
+                Some((format!("key_{limit:03}"), format!("value_{:03}", limit / 2)))
             } else {
                 None
             };
@@ -1158,7 +1155,7 @@ pub mod tests {
     pub fn test_linear<E: Engine>(engine: &mut E) {
         for i in 50..50 + SEEK_BOUND * 10 {
             let key = format!("key_{}", i * 2);
-            let value = format!("value_{}", i);
+            let value = format!("value_{i}");
             must_put(engine, key.as_bytes(), value.as_bytes());
         }
         let snapshot = engine.snapshot(Default::default()).unwrap();

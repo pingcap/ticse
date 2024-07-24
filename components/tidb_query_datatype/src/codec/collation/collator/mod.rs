@@ -200,21 +200,18 @@ mod tests {
 
                 assert_eq!(
                     cmp, expected[*order_in_expected],
-                    "when comparing {:?} and {:?} by {:?}",
-                    sa, sb, collation
+                    "when comparing {sa:?} and {sb:?} by {collation:?}"
                 );
 
                 if expected[*order_in_expected] == Ordering::Equal {
                     assert_eq!(
                         ha, hb,
-                        "when comparing the hash of {:?} and {:?} by {:?}, which should be equal",
-                        sa, sb, collation
+                        "when comparing the hash of {sa:?} and {sb:?} by {collation:?}, which should be equal"
                     );
                 } else {
                     assert_ne!(
                         ha, hb,
-                        "when comparing the hash of {:?} and {:?} by {:?}, which should not be equal",
-                        sa, sb, collation
+                        "when comparing the hash of {sa:?} and {sb:?} by {collation:?}, which should not be equal"
                     );
                 }
             }
@@ -360,8 +357,7 @@ mod tests {
                 };
                 assert_eq!(
                     code, expected[*order_in_expected],
-                    "when testing {} by {:?}",
-                    s, collation
+                    "when testing {s} by {collation:?}"
                 );
             }
         }
@@ -402,19 +398,17 @@ mod tests {
             let ha = eval_hash(sa.as_slice());
             let hb = eval_hash(sb.as_slice());
 
-            assert_eq!(cmp, od, "when comparing {:?} and {:?}", sa, sb);
+            assert_eq!(cmp, od, "when comparing {sa:?} and {sb:?}");
 
             if od == Ordering::Equal {
                 assert_eq!(
                     ha, hb,
-                    "when comparing the hash of {:?} and {:?}, which should be equal",
-                    sa, sb
+                    "when comparing the hash of {sa:?} and {sb:?}, which should be equal"
                 );
             } else {
                 assert_ne!(
                     ha, hb,
-                    "when comparing the hash of {:?} and {:?}, which should not be equal",
-                    sa, sb
+                    "when comparing the hash of {sa:?} and {sb:?}, which should not be equal"
                 );
             }
         }

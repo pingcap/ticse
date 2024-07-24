@@ -66,16 +66,12 @@ pub trait Iterator: Send {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub enum ChecksumType {
     None,
+    #[default]
     Crc32c,
     Crc32,
-}
-
-impl Default for ChecksumType {
-    fn default() -> Self {
-        ChecksumType::Crc32c
-    }
 }
 
 impl ChecksumType {
@@ -713,8 +709,8 @@ mod tests {
         for (idx, (t1, t2, expected)) in cases.into_iter().enumerate() {
             let t1 = make_table(t1);
             let t2 = make_table(t2);
-            assert_eq!(t1.is_overlap_with(&t2), expected, "case {}", idx);
-            assert_eq!(t2.is_overlap_with(&t1), expected, "case {}", idx);
+            assert_eq!(t1.is_overlap_with(&t2), expected, "case {idx}");
+            assert_eq!(t2.is_overlap_with(&t1), expected, "case {idx}");
         }
     }
 
@@ -759,14 +755,12 @@ mod tests {
             assert_eq!(
                 t.find_overlap(&sorted_tables, true),
                 expect_sorted,
-                "case {}",
-                idx
+                "case {idx}"
             );
             assert_eq!(
                 t.find_overlap(&unsorted_tables, false),
                 expect_unsorted,
-                "case {}",
-                idx
+                "case {idx}"
             );
         }
     }
@@ -782,7 +776,7 @@ mod tests {
     fn test_inner_key_debug() {
         let buf = vec![128, 0, 255];
         let inner_key = InnerKey::from_inner_buf(&buf);
-        assert_eq!(format!("{:?}", inner_key), "8000FF".to_string());
+        assert_eq!(format!("{inner_key:?}"), "8000FF".to_string());
     }
 
     #[test]

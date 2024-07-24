@@ -185,8 +185,7 @@ impl RfEngineCore {
             if checksum != actual_checksum {
                 return Err(Error::Corruption {
                     msg: format!(
-                        "checksum mismatch: header.checksum {:x}, log_data.checksum {:x}",
-                        checksum, actual_checksum
+                        "checksum mismatch: header.checksum {checksum:x}, log_data.checksum {actual_checksum:x}"
                     ),
                     epoch_id: 0,
                     offset: start_off as u64,

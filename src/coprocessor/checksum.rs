@@ -62,7 +62,7 @@ impl<S: Snapshot> ChecksumContext<S> {
                 snap.get_kvengine_snap().unwrap(),
                 true,
             );
-            remote_req.key = format!("checksum:{}", key);
+            remote_req.key = format!("checksum:{key}");
             remote_req.req_body = req_body;
             ctx
         });
@@ -147,7 +147,7 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
                 )
             })
             .unwrap_or_default();
-        let tag = format!("is remote {}{}", is_remote, remote_tag);
+        let tag = format!("is remote {is_remote}{remote_tag}");
         let ret = if let Some(remote_ctx) = &self.remote_ctx {
             remote_handle_request(
                 "checksum".to_string(),

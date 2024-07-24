@@ -40,11 +40,11 @@ fn test_engine_auto_switch() {
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("x123key_{:05}", i).into_bytes()
+    format!("x123key_{i:05}").into_bytes()
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:05}", i).into_bytes().repeat(100)
+    format!("val_{i:05}").into_bytes().repeat(100)
 }
 
 #[test]

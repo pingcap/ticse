@@ -40,7 +40,7 @@ fn test_compact_lock_cf<T: Simulator>(cluster: &mut Cluster<T>) {
     // Write 40 bytes, not reach lock_cf_compact_bytes_threshold, so there is no
     // compaction.
     for i in 0..5 {
-        let (k, v) = (format!("k{}", i), format!("value{}", i));
+        let (k, v) = (format!("k{i}"), format!("value{i}"));
         cluster.must_put_cf(CF_LOCK, k.as_bytes(), v.as_bytes());
     }
     // Generate one sst, if there are datas only in one memtable, no compactions
@@ -50,7 +50,7 @@ fn test_compact_lock_cf<T: Simulator>(cluster: &mut Cluster<T>) {
     // Write more 40 bytes, still not reach lock_cf_compact_bytes_threshold,
     // so there is no compaction.
     for i in 5..10 {
-        let (k, v) = (format!("k{}", i), format!("value{}", i));
+        let (k, v) = (format!("k{i}"), format!("value{i}"));
         cluster.must_put_cf(CF_LOCK, k.as_bytes(), v.as_bytes());
     }
     // Generate another sst.
@@ -58,7 +58,7 @@ fn test_compact_lock_cf<T: Simulator>(cluster: &mut Cluster<T>) {
 
     // Write more 50 bytes, reach lock_cf_compact_bytes_threshold.
     for i in 10..15 {
-        let (k, v) = (format!("k{}", i), format!("value{}", i));
+        let (k, v) = (format!("k{i}"), format!("value{i}"));
         cluster.must_put_cf(CF_LOCK, k.as_bytes(), v.as_bytes());
     }
     flush_then_check(cluster, interval, true);

@@ -1831,10 +1831,7 @@ mod tests {
         expect: &R,
         result: &Result<Option<R>>,
     ) -> String {
-        format!(
-            "input: {}, expect: {:?}, output: {:?}",
-            input, expect, result
-        )
+        format!("input: {input}, expect: {expect:?}, output: {result:?}")
     }
 
     fn check_overflow(ctx: &EvalContext, overflow: bool, log: &str) {
@@ -1856,7 +1853,7 @@ mod tests {
                 "log: {}, warnings: {:?}",
                 log, ctx.warnings.warnings
             );
-            assert_eq!(ctx.warnings.warnings[0].get_code(), x, "{}", log);
+            assert_eq!(ctx.warnings.warnings[0].get_code(), x, "{log}");
         }
     }
 
@@ -1867,7 +1864,7 @@ mod tests {
             assert!(expect.is_none(), "{}", log);
         } else {
             let res = res.as_ref().unwrap();
-            assert_eq!(res, expect.unwrap(), "{}", log);
+            assert_eq!(res, expect.unwrap(), "{log}");
         }
     }
 
@@ -2260,8 +2257,7 @@ mod tests {
             let result = cast_enum_as_json(&args, &extra, Some(input));
             let result_str = result.as_ref().map(|x| x.as_ref().map(|x| x.to_string()));
             let log = format!(
-                "input: {}, parse_to_json: {}, expect: {:?}, result: {:?}",
-                input, parse_to_json, expect, result_str
+                "input: {input}, parse_to_json: {parse_to_json}, expect: {expect:?}, result: {result_str:?}"
             );
             check_result(Some(&expect), &result, log.as_str());
         }
@@ -2516,10 +2512,7 @@ mod tests {
             assert_eq!(
                 output.unwrap(),
                 expected,
-                "input:{:?}, expected:{:?}, cond:{:?}",
-                input,
-                expected,
-                cond,
+                "input:{input:?}, expected:{expected:?}, cond:{cond:?}",
             );
             let mut got_warnings = ctx
                 .warnings
@@ -2532,10 +2525,7 @@ mod tests {
             assert_eq!(
                 ctx.warnings.warning_cnt,
                 err_code.len(),
-                "input:{:?}, expected:{:?}, warnings:{:?}",
-                input,
-                expected,
-                got_warnings,
+                "input:{input:?}, expected:{expected:?}, warnings:{got_warnings:?}",
             );
             assert_eq!(got_warnings, err_code);
         }
@@ -2567,7 +2557,7 @@ mod tests {
 
             if let Some(exp) = expected {
                 assert!(output.is_ok(), "input: {:?}", input);
-                assert_eq!(output.unwrap().unwrap(), exp, "input={:?}", input);
+                assert_eq!(output.unwrap().unwrap(), exp, "input={input:?}");
             } else {
                 output.unwrap_err();
             }
@@ -3296,10 +3286,7 @@ mod tests {
             let metadata = make_metadata(in_union);
             let r = cast_signed_int_as_unsigned_real(&metadata, Some(&input));
             let r = r.map(|x| x.map(|x| x.into_inner()));
-            let log = format!(
-                "input: {}, expect: {}, in_union: {}",
-                input, expect, in_union
-            );
+            let log = format!("input: {input}, expect: {expect}, in_union: {in_union}");
             check_result(Some(&expect), &r, log.as_str());
         }
     }
@@ -3374,10 +3361,7 @@ mod tests {
             let metadata = make_metadata(in_union);
             let r = cast_real_as_unsigned_real(&metadata, Some(Real::new(input).as_ref().unwrap()));
             let r = r.map(|x| x.map(|x| x.into_inner()));
-            let log = format!(
-                "input: {}, expect: {}, in_union: {}",
-                input, expect, in_union
-            );
+            let log = format!("input: {input}, expect: {expect}, in_union: {in_union}");
             check_result(Some(&expect), &r, log.as_str());
         }
     }
@@ -3657,8 +3641,7 @@ mod tests {
             got_warnings.sort_unstable();
             assert_eq!(
                 ctx.warnings.warning_cnt, warning_cnt,
-                "input:{:?}, expected:{:?}, flen:{:?}, decimal:{:?}, truncated:{:?}, overflow:{:?}, in_union:{:?}, warnings:{:?}",
-                input, expected, flen, decimal, truncated, overflow, in_union, got_warnings,
+                "input:{input:?}, expected:{expected:?}, flen:{flen:?}, decimal:{decimal:?}, truncated:{truncated:?}, overflow:{overflow:?}, in_union:{in_union:?}, warnings:{got_warnings:?}",
             );
             assert_eq!(got_warnings, warnings);
         }
@@ -3770,8 +3753,7 @@ mod tests {
                 assert_eq!(
                     ctx.warnings.warnings[idx].get_code(),
                     *err,
-                    "input: {:?}",
-                    input
+                    "input: {input:?}"
                 );
             }
         }
@@ -3899,8 +3881,7 @@ mod tests {
             let r = cast_decimal_as_unsigned_real(&mut ctx, &metadata, Some(&input));
             let r = r.map(|x| x.map(|x| x.into_inner()));
             let log = format!(
-                "input: {}, expect: {}, in_union: {}, expect_overflow: {}, result: {:?}",
-                input, expect, in_union, overflow, r
+                "input: {input}, expect: {expect}, in_union: {in_union}, expect_overflow: {overflow}, result: {r:?}"
             );
             check_result(Some(&expect), &r, log.as_str());
             check_overflow(&ctx, overflow, log.as_str());
@@ -6210,8 +6191,7 @@ mod tests {
                     let result: Option<Duration> = result.unwrap().into();
                     assert_eq!(
                         result, expected,
-                        "input:{:?}, expected:{:?}, got:{:?}",
-                        input, expected, result,
+                        "input:{input:?}, expected:{expected:?}, got:{result:?}",
                     );
                 }
                 Err(_) => {
@@ -6618,8 +6598,7 @@ mod tests {
             let result = cast_time_as_duration(&mut ctx, &extra, Some(&input_time));
             let result_str = result.as_ref().map(|x| x.as_ref().map(|x| x.to_string()));
             let log = format!(
-                "input: {}, fsp: {}, expect_fsp: {}, expect: {}, output: {:?}",
-                s, fsp, expect_fsp, expect, result_str,
+                "input: {s}, fsp: {fsp}, expect_fsp: {expect_fsp}, expect: {expect}, output: {result_str:?}",
             );
             check_result(Some(&expect_time), &result, log.as_str());
         }
@@ -6654,8 +6633,7 @@ mod tests {
 
             let result_str = r.as_ref().map(|x| x.map(|x| x.to_string()));
             let log = format!(
-                "input: {}, input_fsp: {}, output_fsp: {}, expect: {}, output: {:?}",
-                input, input_fsp, output_fsp, expect, result_str
+                "input: {input}, input_fsp: {input_fsp}, output_fsp: {output_fsp}, expect: {expect}, output: {result_str:?}"
             );
             check_result(Some(&expect), &r, log.as_str());
         }
@@ -6698,7 +6676,7 @@ mod tests {
         test_as_duration_helper(
             cs_ref,
             |x| x.unquote().unwrap(),
-            |x| format!("{:?}", x),
+            |x| format!("{x:?}"),
             cast_json_as_duration,
             "cast_json_as_duration",
         );
@@ -6744,7 +6722,7 @@ mod tests {
                 let extra = make_extra(&rft);
                 let _result = cast_json_as_duration(&mut ctx, &extra, Some(val.as_ref()));
 
-                let log = format!("input: {:?} should truncate wrong value", val,);
+                let log = format!("input: {val:?} should truncate wrong value",);
                 check_warning(&ctx, Some(ERR_TRUNCATE_WRONG_VALUE), log.as_str());
             }
         }
@@ -7056,8 +7034,7 @@ mod tests {
             let result = cast_string_as_json(&args, &extra, Some(&input.clone().into_bytes()));
             let result_str = result.as_ref().map(|x| x.as_ref().map(|x| x.to_string()));
             let log = format!(
-                "input: {}, parse_to_json: {}, expect: {:?}, result: {:?}",
-                input, parse_to_json, expect, result_str
+                "input: {input}, parse_to_json: {parse_to_json}, expect: {expect:?}, result: {result_str:?}"
             );
             check_result(Some(&expect), &result, log.as_str());
         }
@@ -7163,7 +7140,7 @@ mod tests {
                 &expect,
                 result_str
             );
-            assert_eq!(input.get_time_type(), time_type, "{}", log);
+            assert_eq!(input.get_time_type(), time_type, "{log}");
             check_result(Some(&expect), &result, log.as_str());
         }
     }

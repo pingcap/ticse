@@ -1209,7 +1209,7 @@ mod tests {
                 continue;
             }
             // Check the split key.
-            assert_eq!(split_infos.len(), split_keys.len(), "mode: {:?}", mode);
+            assert_eq!(split_infos.len(), split_keys.len(), "mode: {mode:?}");
             for obtain in &split_infos {
                 let mut equal = false;
                 for expect in &split_keys {
@@ -1244,7 +1244,7 @@ mod tests {
             if (i + 1) % hub.cfg.detect_times != 0 {
                 continue;
             }
-            assert_eq!(split_infos.len(), 1, "mode: {:?}", mode);
+            assert_eq!(split_infos.len(), 1, "mode: {mode:?}");
             // Check the split key range.
             let split_info = &split_infos[0];
             assert!(split_info.split_key.is_none(), "mode: {:?}", mode);
@@ -1255,14 +1255,12 @@ mod tests {
                     .unwrap()
                     .cmp(&start_key.to_vec()),
                 Ordering::Equal,
-                "mode: {:?}",
-                mode
+                "mode: {mode:?}"
             );
             assert_eq!(
                 split_info.end_key.as_ref().unwrap().cmp(&end_key.to_vec()),
                 Ordering::Equal,
-                "mode: {:?}",
-                mode
+                "mode: {mode:?}"
             );
         }
     }
@@ -1774,23 +1772,16 @@ mod tests {
             );
             let region_cpu_map =
                 auto_split_controller.collect_cpu_stats(vec![Arc::new(raw_records)]);
-            assert_eq!(
-                region_cpu_map.len(),
-                1,
-                "test_collect_cpu_stats case: {}",
-                i
-            );
+            assert_eq!(region_cpu_map.len(), 1, "test_collect_cpu_stats case: {i}");
             assert_eq!(
                 region_cpu_map.get(&1).unwrap().0,
                 (test_case.0 + test_case.1 + test_case.2 + test_case.3) as f64 / 100.0,
-                "test_collect_cpu_stats case: {}",
-                i
+                "test_collect_cpu_stats case: {i}"
             );
             assert_eq!(
                 region_cpu_map.get(&1).unwrap().1,
                 test_case.4,
-                "test_collect_cpu_stats case: {}",
-                i
+                "test_collect_cpu_stats case: {i}"
             );
         }
     }

@@ -24,7 +24,7 @@ pub use self::sst_service::ImportSstService;
 
 pub fn make_rpc_error<E: Debug>(err: E) -> RpcStatus {
     // FIXME: Just spewing debug error formatting here seems pretty unfriendly
-    RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", err))
+    RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{err:?}"))
 }
 
 #[macro_export]

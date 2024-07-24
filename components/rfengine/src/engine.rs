@@ -789,7 +789,7 @@ pub fn find_latest_snapshot(
     };
     Ok(snapshot.map(|snap| {
         snap.key
-            .strip_prefix(&format!("{}/", prefix))
+            .strip_prefix(&format!("{prefix}/"))
             .unwrap()
             .to_owned()
     }))
@@ -924,7 +924,7 @@ fn open_wal_files(dir: &Path) -> Result<()> {
 }
 
 fn wal_file_path(dir: &Path, idx: usize) -> PathBuf {
-    dir.join(format!("{}.wal", idx))
+    dir.join(format!("{idx}.wal"))
 }
 
 fn all_wal_files_exists(dir: &Path) -> bool {
@@ -1677,7 +1677,7 @@ mod tests {
         };
         check_file_exists(tmp_dir.path());
 
-        let file_contents: Vec<String> = (0..4).map(|i| format!("wal {}", i)).collect();
+        let file_contents: Vec<String> = (0..4).map(|i| format!("wal {i}")).collect();
         let write_files = |path: &Path| {
             for idx in 0..4 {
                 let wal_file_path = wal_file_path(path, idx);

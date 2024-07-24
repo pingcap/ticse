@@ -232,7 +232,7 @@ fn test_read_hibernated_region() {
     let mut has_extra_message = false;
     for msg in std::mem::take(&mut *store2_sent_msgs.lock().unwrap()) {
         let to_store = msg.get_to_peer().get_store_id();
-        assert_ne!(to_store, 0, "{:?}", msg);
+        assert_ne!(to_store, 0, "{msg:?}");
         if to_store == 3 && msg.has_extra_msg() {
             has_extra_message = true;
         }
@@ -424,7 +424,7 @@ fn test_split_isolation() {
     // Trigger a log compaction, so the left region ['', 'k2'] cannot created
     // through split cmd.
     for i in 2..cluster.cfg.raft_store.raft_log_gc_count_limit() * 2 {
-        cluster.must_put(format!("k{}", i).as_bytes(), format!("v{}", i).as_bytes());
+        cluster.must_put(format!("k{i}").as_bytes(), format!("v{i}").as_bytes());
     }
     cluster.wait_log_truncated(1, 1, idx + 1);
     // Wait till leader peer goes to sleep again.
@@ -491,7 +491,7 @@ fn test_read_local_after_snapshpot_replace_peer() {
     // trigger leader send snapshot to peer 3
     cluster.add_send_filter(IsolationFilterFactory::new(3));
     for i in 0..12 {
-        cluster.must_put(format!("k2{}", i).as_bytes(), b"v2");
+        cluster.must_put(format!("k2{i}").as_bytes(), b"v2");
     }
     cluster.clear_send_filters();
     // wait peer 3 apply snapshot and replace the `ReadDelegate` on `StoreMeta`

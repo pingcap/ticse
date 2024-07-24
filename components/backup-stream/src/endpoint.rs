@@ -240,7 +240,7 @@ where
                     Result::Ok(())
                 };
                 if let Err(err_report) = err_fut.await {
-                    err_report.report(format_args!("failed to upload error {}", err_report));
+                    err_report.report(format_args!("failed to upload error {err_report}"));
                     // Let's retry reporting after 5s.
                     tokio::task::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -645,7 +645,7 @@ where
                 info!("backup stream task not existed"; "task" => %task_name);
             }
             Err(err) => {
-                err.report(format!("failed to resume backup stream task {}", task_name));
+                err.report(format!("failed to resume backup stream task {task_name}"));
                 let sched = self.scheduler.clone();
                 tokio::task::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1116,7 +1116,7 @@ impl fmt::Debug for Task {
 
 impl fmt::Display for Task {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self)
+        write!(f, "{self:?}")
     }
 }
 

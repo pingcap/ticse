@@ -1872,7 +1872,7 @@ impl<'a> ConvertTo<Decimal> for JsonRef<'a> {
 fn first_non_digit(bs: &[u8], start_idx: usize) -> usize {
     bs.iter()
         .skip(start_idx)
-        .position(|c| !(b'0'..=b'9').contains(c))
+        .position(|c| !c.is_ascii_digit())
         .map_or_else(|| bs.len(), |s| s + start_idx)
 }
 
@@ -2429,7 +2429,7 @@ mod tests {
 
         for (num, exp) in cases {
             let dec: Decimal = num.into();
-            let dec_str = format!("{}", dec);
+            let dec_str = format!("{dec}");
             assert_eq!(dec_str, exp);
         }
     }
@@ -2444,7 +2444,7 @@ mod tests {
 
         for (num, exp) in cases {
             let dec: Decimal = num.into();
-            let dec_str = format!("{}", dec);
+            let dec_str = format!("{dec}");
             assert_eq!(dec_str, exp);
         }
     }
@@ -2589,7 +2589,7 @@ mod tests {
         let mut ctx = EvalContext::default();
         for (dec_str, exp) in cases {
             let dec = dec_str.parse::<Decimal>().unwrap();
-            let res = format!("{}", dec);
+            let res = format!("{dec}");
             assert_eq!(res, dec_str);
 
             let f: f64 = dec.convert(&mut ctx).unwrap();
@@ -3576,12 +3576,12 @@ mod tests {
         for (pos, neg) in cases {
             let pos_dec: Decimal = pos.parse().unwrap();
             let res = -pos_dec;
-            assert_eq!(format!("{}", res), neg);
+            assert_eq!(format!("{res}"), neg);
             assert!((&pos_dec + &res).is_zero());
 
             let neg_dec: Decimal = neg.parse().unwrap();
             let res = -neg_dec;
-            assert_eq!(format!("{}", res), pos);
+            assert_eq!(format!("{res}"), pos);
             assert!((&neg_dec + &res).is_zero());
         }
 
@@ -3693,7 +3693,7 @@ mod tests {
         let mut ctx = EvalContext::default();
         for (s, expect) in cases {
             let got: Decimal = s.convert(&mut ctx).unwrap();
-            assert_eq!(got, expect, "from {:?}, expect: {} got: {}", s, expect, got);
+            assert_eq!(got, expect, "from {s:?}, expect: {expect} got: {got}");
         }
 
         // OVERFLOWING
@@ -3706,7 +3706,7 @@ mod tests {
         let mut ctx = EvalContext::new(Arc::new(EvalConfig::from_flag(Flag::OVERFLOW_AS_WARNING)));
         let val: Decimal = big.as_bytes().convert(&mut ctx).unwrap();
         let max = max_decimal(WORD_BUF_LEN * DIGITS_PER_WORD, 0);
-        assert_eq!(val, max, "expect: {}, got: {}", val, max);
+        assert_eq!(val, max, "expect: {val}, got: {max}");
         assert_eq!(ctx.warnings.warning_cnt, 1);
         assert_eq!(ctx.warnings.warnings[0].get_code(), ERR_DATA_OUT_OF_RANGE);
     }

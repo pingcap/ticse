@@ -819,7 +819,7 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                panic!("{:?}", last_err);
+                panic!("{last_err:?}");
             }
 
             return Ok(resp);
@@ -1035,10 +1035,7 @@ impl ClusterClient {
         }
 
         check_regions_boundary(raw_start, raw_end, false, &raw_regions).unwrap_or_else(|err| {
-            panic!(
-                "check_regions_boundary, err {:?}, regions {:?}",
-                err, raw_regions
-            )
+            panic!("check_regions_boundary, err {err:?}, regions {raw_regions:?}")
         });
         Ok(raw_regions)
     }
@@ -1607,11 +1604,11 @@ impl ClusterClient {
             let other_err = resp.get_other_error();
 
             if !other_err.is_empty() {
-                panic!("unexpected error {:?}", other_err);
+                panic!("unexpected error {other_err:?}");
             } else if resp.has_region_error() {
                 let region_err = resp.get_region_error();
 
-                store_id_errors.push((store_id, format!("{:?}", region_err)));
+                store_id_errors.push((store_id, format!("{region_err:?}")));
 
                 if self.handle_retryable_error(&tag, region_err) {
                     continue;
@@ -1620,16 +1617,13 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                panic!("unexpected error {:?}", region_err);
+                panic!("unexpected error {region_err:?}");
             }
 
             return Ok((resp.take_mem_table_data(), resp.take_snapshot(), ctx));
         }
 
-        panic!(
-            "region {} failed to get memtable snapshot: {:?}",
-            region_id, store_id_errors
-        );
+        panic!("region {region_id} failed to get memtable snapshot: {store_id_errors:?}");
     }
 
     pub fn get_key_version_opt(
@@ -1667,7 +1661,7 @@ impl ClusterClient {
             let mut resp = result.unwrap();
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
-                store_id_errors.push((store_id, format!("{:?}", region_err)));
+                store_id_errors.push((store_id, format!("{region_err:?}")));
                 if self.handle_retryable_error(&tag, region_err) {
                     continue;
                 }
@@ -1902,7 +1896,7 @@ impl ClusterTxnClient {
 
         // Not found in db.
         if ref_cnt != db_cnt {
-            assert!(ref_cnt > db_cnt, "ref_cnt: {}, db_cnt: {}", ref_cnt, db_cnt);
+            assert!(ref_cnt > db_cnt, "ref_cnt: {ref_cnt}, db_cnt: {db_cnt}");
             let mut diff_cnt = 0;
             for (key, ref_val) in ref_store.iter() {
                 if ref_val.is_none() {
@@ -1986,7 +1980,7 @@ impl ClusterTxnClient {
                     return Err(err);
                 }
                 Err(elapsed) => {
-                    let err_msg = format!("{} kv_scan timeout: {:?}", tag, elapsed);
+                    let err_msg = format!("{tag} kv_scan timeout: {elapsed:?}");
                     error!("{}", err_msg);
                     return Err(tikv_client::Error::StringError(err_msg));
                 }
@@ -2155,8 +2149,7 @@ impl ClusterTxnClient {
         );
         assert!(
             res.is_err(),
-            "verify_key_value should fail, verify error: {:?}",
-            err
+            "verify_key_value should fail, verify error: {err:?}"
         );
         error!("verify_key_value error: {:?}", res.unwrap_err());
     }

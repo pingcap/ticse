@@ -1144,8 +1144,7 @@ fn test_index_aggr_first() {
 
         assert_eq!(
             &*result_encoded, &*expected_encoded,
-            "exp: {:?}, got: {:?}",
-            expected_datum, row
+            "exp: {expected_datum:?}, got: {row:?}"
         );
         assert_eq!(&*result_encoded, &*expected_encoded);
         row_count += 1;

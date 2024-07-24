@@ -97,8 +97,8 @@ impl<S> Task<S> {
 impl<S> Display for Task<S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match *self {
-            Task::Gen { region_id, .. } => write!(f, "Snap gen for {}", region_id),
-            Task::Apply { region_id, .. } => write!(f, "Snap apply for {}", region_id),
+            Task::Gen { region_id, .. } => write!(f, "Snap gen for {region_id}"),
+            Task::Apply { region_id, .. } => write!(f, "Snap apply for {region_id}"),
             Task::Destroy {
                 region_id,
                 ref start_key,
@@ -178,7 +178,7 @@ impl PendingDeleteRanges {
     ) -> Vec<(u64, Vec<u8>, Vec<u8>, u64)> {
         let ranges = self.find_overlap_ranges(start_key, end_key);
 
-        for &(_, ref s_key, ..) in &ranges {
+        for (_, s_key, ..) in &ranges {
             self.ranges.remove(s_key).unwrap();
         }
         ranges

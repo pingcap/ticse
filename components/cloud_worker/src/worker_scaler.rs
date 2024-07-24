@@ -434,7 +434,7 @@ impl WorkerScaler {
         pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
-        let request_cpu = format!("{}", num_cores);
+        let request_cpu = format!("{num_cores}");
         let request_memory = format!("{}Gi", num_cores * 2.0);
         let limit_cpu = format!("{}", num_cores * 2.0);
         let limit_memory = format!("{}Gi", num_cores * 4.0);
@@ -477,7 +477,7 @@ impl WorkerScaler {
         pvc_template_spec.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
-                    "storage": format!("{}Gi", storage_size_gb)
+                    "storage": format!("{storage_size_gb}Gi")
                 }
             }))
             .unwrap(),
@@ -493,8 +493,7 @@ impl WorkerScaler {
         loop {
             if start.saturating_elapsed() > timeout {
                 return Err(kube::Error::Service(box_err!(format!(
-                    "wait worker {} ready timeout",
-                    pod_name
+                    "wait worker {pod_name} ready timeout"
                 ))));
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -686,7 +685,7 @@ impl WorkerScaler {
                     .collect(),
                 ),
                 ports: Some(vec![ServicePort {
-                    name: Some(format!("{}-port", name)),
+                    name: Some(format!("{name}-port")),
                     port,
                     protocol: Some(NETWORK_PROTOCOL.to_string()),
                     target_port: Some(IntOrString::Int(port)),
@@ -733,19 +732,19 @@ fn parse_task_id_by_pvc_name(pvc_name: &str, pvc_template_name: &str) -> String 
 }
 
 fn new_worker_sts_name(task_id: &str) -> String {
-    format!("load-data-worker-{}", task_id)
+    format!("load-data-worker-{task_id}")
 }
 
 fn new_worker_svc_name(task_id: &str) -> String {
-    format!("load-data-worker-{}-service", task_id)
+    format!("load-data-worker-{task_id}-service")
 }
 
 fn new_worker_pod_name(task_id: &str) -> String {
-    format!("load-data-worker-{}-0", task_id)
+    format!("load-data-worker-{task_id}-0")
 }
 
 fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
-    format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
+    format!("{pvc_template_name}-load-data-worker-{task_id}-0")
 }
 
 async fn get_proc_output(mut attached: AttachedProcess) -> String {

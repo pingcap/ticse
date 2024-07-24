@@ -91,7 +91,7 @@ impl Endpoint {
 
         // Check whether the found plugin satisfies the version constraint.
         let version_req = VersionReq::parse(&req.copr_version_req)
-            .map_err(|e| CoprocessorError::Other(format!("{}", e)))?;
+            .map_err(|e| CoprocessorError::Other(format!("{e}")))?;
         let plugin_version = plugin.version();
 
         if !version_req.matches(plugin_version) {
@@ -116,7 +116,7 @@ impl Endpoint {
             if let Some(region_err) = extract_region_error(&err) {
                 CoprocessorError::RegionError(region_err)
             } else {
-                CoprocessorError::Other(format!("{}", err))
+                CoprocessorError::Other(format!("{err}"))
             }
         })
     }

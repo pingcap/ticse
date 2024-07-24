@@ -230,7 +230,7 @@ pub(crate) fn spawn_restore_keyspace(
             };
             let backup_name = backup.backup_name().to_string();
             let backup_meta = get_cluster_backup_meta(&s3fs, backup_name.clone());
-            let tag = format!("{}->{}[{}]", source_keyspace, target_keyspace, backup_name);
+            let tag = format!("{source_keyspace}->{target_keyspace}[{backup_name}]");
 
             let mut config = restore_config.clone();
             config.timeout_fetch_wal = if config.tolerate_err > backup_meta.tolerated_err as usize {

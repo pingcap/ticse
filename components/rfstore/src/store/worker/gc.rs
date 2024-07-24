@@ -160,7 +160,7 @@ impl GcRunner {
                 self.importer.delete(sst_meta)?;
                 let mut uuid = String::new();
                 for &b in sst_meta.get_uuid() {
-                    write!(uuid, "{:X}", b).expect("Unable to write");
+                    write!(uuid, "{b:X}").expect("Unable to write");
                 }
                 info!(
                     "{} gc runner delete sst uuid {} file {:?} timeout {:?}",

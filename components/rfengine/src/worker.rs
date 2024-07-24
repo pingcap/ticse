@@ -403,7 +403,7 @@ impl Worker {
         match self.backup_raft_log_files(&manifest, &mut backup_meta, true) {
             Ok(obj) => objects.push(obj),
             Err(e) => {
-                return Err(Error::Other(format!("backup raft log failed {:?}", e)));
+                return Err(Error::Other(format!("backup raft log failed {e:?}")));
             }
         }
         // manifest epoch id already increased by 1.
@@ -438,7 +438,7 @@ impl Worker {
             Err(e) => {
                 return Self::backup_callback(
                     task,
-                    Err(format!("backup wal failed {:?}", e)),
+                    Err(format!("backup wal failed {e:?}")),
                     "full_fail",
                     ob_start_time,
                 );
@@ -450,7 +450,7 @@ impl Worker {
             Err(e) => {
                 return Self::backup_callback(
                     task,
-                    Err(format!("backup raft log failed {:?}", e)),
+                    Err(format!("backup raft log failed {e:?}")),
                     "full_fail",
                     ob_start_time,
                 );
@@ -635,7 +635,7 @@ impl Worker {
             Err(e) => {
                 return Self::backup_callback(
                     task,
-                    Err(format!("Backup WAL failed {:?}", e)),
+                    Err(format!("Backup WAL failed {e:?}")),
                     "incr_fail",
                     ob_start_time,
                 );
@@ -731,10 +731,7 @@ impl RlogHeader {
         let magic_number = buf.get_u64_le();
         if magic_number != RLOG_MAGIC_NUMBER {
             return Err(Error::Corruption {
-                msg: format!(
-                    "rlog magic number mismatch: magic_number {:x}",
-                    magic_number
-                ),
+                msg: format!("rlog magic number mismatch: magic_number {magic_number:x}"),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -743,7 +740,7 @@ impl RlogHeader {
         let version = buf.get_u64_le();
         if version != RlogVersion::V1 as u64 {
             return Err(Error::Corruption {
-                msg: format!("rlog version mismatch: version {}", version),
+                msg: format!("rlog version mismatch: version {version}"),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),
@@ -759,7 +756,7 @@ impl RlogHeader {
 
 pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     let idx = epoch_to_idx(epoch_id);
-    dir.join(format!("{}.wal", idx))
+    dir.join(format!("{idx}.wal"))
 }
 
 fn dump_wal_chunk(dir: &Path, epoch_id: u32, start_off: u64, end_off: u64) -> Result<Bytes> {

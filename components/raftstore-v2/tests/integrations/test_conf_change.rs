@@ -25,7 +25,7 @@ fn test_simple_change() {
     let new_peer = new_learner_peer(store_id, 10);
     admin_req.mut_change_peer().set_peer(new_peer.clone());
     let resp = router0.command(2, req.clone()).unwrap();
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert!(!resp.get_header().has_error(), "{resp:?}");
     let epoch = req.get_header().get_region_epoch();
     let new_conf_ver = epoch.get_conf_ver() + 1;
     let leader_peer = req.get_header().get_peer().clone();
@@ -43,7 +43,7 @@ fn test_simple_change() {
     let meta = router1
         .must_query_debug_info(2, Duration::from_secs(3))
         .unwrap();
-    assert_eq!(meta.raft_status.id, 10, "{:?}", meta);
+    assert_eq!(meta.raft_status.id, 10, "{meta:?}");
     assert_eq!(meta.region_state.epoch.version, epoch.get_version());
     assert_eq!(meta.region_state.epoch.conf_ver, new_conf_ver);
     assert_eq!(
@@ -90,7 +90,7 @@ fn test_simple_change() {
         .mut_change_peer()
         .set_change_type(ConfChangeType::RemoveNode);
     let resp = router0.command(2, req.clone()).unwrap();
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert!(!resp.get_header().has_error(), "{resp:?}");
     let epoch = req.get_header().get_region_epoch();
     let new_conf_ver = epoch.get_conf_ver() + 1;
     let leader_peer = req.get_header().get_peer().clone();

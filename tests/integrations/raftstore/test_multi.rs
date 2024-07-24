@@ -726,10 +726,7 @@ fn test_consistency_check<T: Simulator>(cluster: &mut Cluster<T>) {
     cluster.run();
 
     for i in 0..300 {
-        cluster.must_put(
-            format!("k{:06}", i).as_bytes(),
-            format!("k{:06}", i).as_bytes(),
-        );
+        cluster.must_put(format!("k{i:06}").as_bytes(), format!("k{i:06}").as_bytes());
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -802,7 +799,7 @@ fn test_node_catch_up_logs() {
     must_get_equal(&cluster.get_engine(3), b"k1", b"v1");
     cluster.stop_node(3);
     for i in 0..10 {
-        let v = format!("{:04}", i);
+        let v = format!("{i:04}");
         cluster.async_put(v.as_bytes(), v.as_bytes()).unwrap();
     }
     must_get_equal(&cluster.get_engine(1), b"0009", b"0009");

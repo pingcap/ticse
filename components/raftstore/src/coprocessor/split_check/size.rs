@@ -478,7 +478,7 @@ pub mod tests {
 
         // so split key will be [z0006]
         for i in 0..7 {
-            let s = keys::data_key(format!("{:04}", i).as_bytes());
+            let s = keys::data_key(format!("{i:04}").as_bytes());
             engine.put_cf(data_cf, &s, &s).unwrap();
         }
 
@@ -497,7 +497,7 @@ pub mod tests {
         }
 
         for i in 7..11 {
-            let s = keys::data_key(format!("{:04}", i).as_bytes());
+            let s = keys::data_key(format!("{i:04}").as_bytes());
             engine.put_cf(data_cf, &s, &s).unwrap();
         }
 
@@ -515,7 +515,7 @@ pub mod tests {
 
         // so split keys will be [z0006, z0012]
         for i in 11..19 {
-            let s = keys::data_key(format!("{:04}", i).as_bytes());
+            let s = keys::data_key(format!("{i:04}").as_bytes());
             engine.put_cf(data_cf, &s, &s).unwrap();
         }
         engine.flush_cf(data_cf, true).unwrap();
@@ -530,7 +530,7 @@ pub mod tests {
         // for test batch_split_limit
         // so split kets will be [z0006, z0012, z0018, z0024, z0030]
         for i in 19..41 {
-            let s = keys::data_key(format!("{:04}", i).as_bytes());
+            let s = keys::data_key(format!("{i:04}").as_bytes());
             engine.put_cf(data_cf, &s, &s).unwrap();
         }
         engine.flush_cf(data_cf, true).unwrap();
@@ -619,7 +619,7 @@ pub mod tests {
             // if not mvcc, kv size is (6+1)*2 = 14, given bucket size is 3000, expect each
             // bucket has about 210 keys if mvcc, kv size is about 18*2 = 36, expect each
             // bucket has about 80 keys
-            let s = key_gen(format!("{:04}00", i).as_bytes(), mvcc, i.into());
+            let s = key_gen(format!("{i:04}00").as_bytes(), mvcc, i.into());
             engine.put_cf(data_cf, &s, &s).unwrap();
             if i % 10 == 0 && i > 0 {
                 engine.flush_cf(data_cf, true).unwrap();
@@ -650,7 +650,7 @@ pub mod tests {
             // kv size is (6+1)*2 = 14, given bucket size is 3000, expect each bucket has
             // about 210 keys if mvcc, kv size is about 18*2 = 36, expect each bucket has
             // about 80 keys
-            let s = key_gen(format!("{:06}", i).as_bytes(), mvcc, i.into());
+            let s = key_gen(format!("{i:06}").as_bytes(), mvcc, i.into());
             engine.put_cf(data_cf, &s, &s).unwrap();
             if i % 10 == 0 {
                 engine.flush_cf(data_cf, true).unwrap();
@@ -741,7 +741,7 @@ pub mod tests {
         region.mut_region_epoch().set_version(2);
         region.mut_region_epoch().set_conf_ver(5);
         for i in 0..20 {
-            let s = keys::data_key(format!("{:04}00", i).as_bytes());
+            let s = keys::data_key(format!("{i:04}00").as_bytes());
             engine.put_cf(CF_WRITE, &s, &s).unwrap();
         }
 
@@ -802,7 +802,7 @@ pub mod tests {
 
         for cf in LARGE_CFS {
             for i in 0..7 {
-                let s = keys::data_key(format!("{:04}", i).as_bytes());
+                let s = keys::data_key(format!("{i:04}").as_bytes());
                 engine.put_cf(cf, &s, &s).unwrap();
             }
             engine.flush_cf(cf, true).unwrap();
@@ -839,7 +839,7 @@ pub mod tests {
 
         // Flush a sst of CF_LOCK with range properties.
         for i in 7..15 {
-            let s = keys::data_key(format!("{:04}", i).as_bytes());
+            let s = keys::data_key(format!("{i:04}").as_bytes());
             engine.put_cf(CF_LOCK, &s, &s).unwrap();
         }
         engine.flush_cf(CF_LOCK, true).unwrap();
@@ -922,7 +922,7 @@ pub mod tests {
         let mut big_value = Vec::with_capacity(256);
         big_value.extend(iter::repeat(b'v').take(256));
         for i in 0..100 {
-            let k = format!("key_{:03}", i).into_bytes();
+            let k = format!("key_{i:03}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(CF_DEFAULT, &k, &big_value).unwrap();
             engine.flush_cf(CF_DEFAULT, true).unwrap();
@@ -950,7 +950,7 @@ pub mod tests {
         big_value.extend(iter::repeat(b'v').take(256));
 
         for i in 0..4 {
-            let k = format!("key_{:03}", i).into_bytes();
+            let k = format!("key_{i:03}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(data_cf, &k, &big_value).unwrap();
             // Flush for every key so that we can know the exact middle key.
@@ -972,7 +972,7 @@ pub mod tests {
             true
         );
         for i in 4..5 {
-            let k = format!("key_{:03}", i).into_bytes();
+            let k = format!("key_{i:03}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(data_cf, &k, &big_value).unwrap();
             // Flush for every key so that we can know the exact middle key.
@@ -991,7 +991,7 @@ pub mod tests {
         assert_eq!(split_keys, vec![b"key_002".to_vec()]);
 
         for i in 5..10 {
-            let k = format!("key_{:03}", i).into_bytes();
+            let k = format!("key_{i:03}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(data_cf, &k, &big_value).unwrap();
             // Flush for every key so that we can know the exact middle key.
@@ -1010,7 +1010,7 @@ pub mod tests {
         assert_eq!(split_keys, vec![b"key_003".to_vec(), b"key_006".to_vec()]);
 
         for i in 10..20 {
-            let k = format!("key_{:03}", i).into_bytes();
+            let k = format!("key_{i:03}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(data_cf, &k, &big_value).unwrap();
             // Flush for every key so that we can know the exact middle key.
@@ -1090,8 +1090,8 @@ pub mod tests {
 
         let mut cf_size = 0;
         for i in 0..100 {
-            let k1 = keys::data_key(format!("k1{}", i).as_bytes());
-            let k2 = keys::data_key(format!("k9{}", i).as_bytes());
+            let k1 = keys::data_key(format!("k1{i}").as_bytes());
+            let k2 = keys::data_key(format!("k9{i}").as_bytes());
             let v = vec![0; 4096];
             cf_size += k1.len() + k2.len() + v.len() * 2;
             db.put_cf(CF_DEFAULT, &k1, &v).unwrap();
@@ -1127,8 +1127,8 @@ pub mod tests {
         for i in 0..10 {
             let v = vec![0; 4096];
             for j in 10000 * i..10000 * (i + 1) {
-                let k1 = keys::data_key(format!("k1{:0100}", j).as_bytes());
-                let k2 = keys::data_key(format!("k9{:0100}", j).as_bytes());
+                let k1 = keys::data_key(format!("k1{j:0100}").as_bytes());
+                let k2 = keys::data_key(format!("k9{j:0100}").as_bytes());
                 cf_size += k1.len() + k2.len() + v.len() * 2;
                 db.put_cf(CF_DEFAULT, &k1, &v).unwrap();
                 db.put_cf(CF_DEFAULT, &k2, &v).unwrap();

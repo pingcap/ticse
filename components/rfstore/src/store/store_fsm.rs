@@ -212,7 +212,7 @@ impl RaftBatchSystem {
 
         for (i, apply_receiver) in apply_receivers.drain(..).enumerate() {
             let thread_name = if i < apply_pool_size {
-                format!("apply_{}", i)
+                format!("apply_{i}")
             } else {
                 format!("follower_apply_{}", i - apply_pool_size)
             };
@@ -1905,7 +1905,7 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let tag = peer_fsm.peer.tag();
-        debug_assert_eq!(region.get_region_epoch().get_version(), ver, "{}", tag);
+        debug_assert_eq!(region.get_region_epoch().get_version(), ver, "{tag}");
 
         region.mut_region_epoch().set_version(ver + 1);
         info!(

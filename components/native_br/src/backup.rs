@@ -139,8 +139,7 @@ pub fn execute_incremental_backup(
                         Ok((_, meta)) => cluster_backup_meta = Some(meta),
                         Err(e) => {
                             return Err(Error::BackupError(format!(
-                                "Full backup still fail {:?}",
-                                e
+                                "Full backup still fail {e:?}"
                             )));
                         }
                     }
@@ -493,8 +492,7 @@ fn check_backup_meta_consistency(backup_meta: &ClusterBackupMeta, stores: &[Stor
         Ok(())
     } else {
         Err(Error::TopoChanged(format!(
-            "Check backup meta fails, have no meta for store: {:?}",
-            remain_stores
+            "Check backup meta fails, have no meta for store: {remain_stores:?}"
         )))
     }
 }
@@ -526,7 +524,7 @@ async fn backup_pd_keyspace_meta(
     // replica. So all placement rules are created inner, backup all of them.
     for (path, prefixed) in PD_KEY_SPACE_META_PATH {
         let prefix = if prefixed {
-            format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned()
+            format!("/pd/{cluster_id}/{path}").as_bytes().to_owned()
         } else {
             path.as_bytes().to_owned()
         };
@@ -859,7 +857,7 @@ mod tests {
             assert_eq!(objects.len(), 2);
             assert_eq!(
                 objects.last().unwrap().key,
-                format!("{}/backup/check_table", prefix)
+                format!("{prefix}/backup/check_table")
             );
 
             let _ = get_latest_backup_meta(&s3fs, CLUSTER_ID_INCREMENTAL)

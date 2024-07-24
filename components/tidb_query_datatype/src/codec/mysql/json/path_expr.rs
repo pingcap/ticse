@@ -576,11 +576,7 @@ mod tests {
                     assert!(r.is_ok(), "#{} expect parse ok but got err {:?}", i, r);
                     let got = r.unwrap();
                     let expected = expected.unwrap();
-                    assert_eq!(
-                        got, expected,
-                        "#{} expect {:?} but got {:?}",
-                        i, expected, got
-                    );
+                    assert_eq!(got, expected, "#{i} expect {expected:?} but got {got:?}");
                 }
             }
         }
@@ -599,7 +595,7 @@ mod tests {
             assert!(r.is_ok(), "#{} expect parse ok but got err {:?}", i, r);
             let e = r.unwrap();
             let b = e.contains_any_asterisk();
-            assert_eq!(b, expected, "#{} expect {:?} but got {:?}", i, expected, b);
+            assert_eq!(b, expected, "#{i} expect {expected:?} but got {b:?}");
         }
     }
 
@@ -617,7 +613,7 @@ mod tests {
             assert!(r.is_ok(), "#{} expect parse ok but got err {:?}", i, r);
             let e = r.unwrap();
             let b = e.contains_any_range();
-            assert_eq!(b, expected, "#{} expect {:?} but got {:?}", i, expected, b);
+            assert_eq!(b, expected, "#{i} expect {expected:?} but got {b:?}");
         }
     }
 }

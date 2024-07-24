@@ -32,7 +32,7 @@ pub fn test_enable() {
 
     // | Address |
     // |   o     |
-    test_suite.cfg_receiver_address(format!("127.0.0.1:{}", port));
+    test_suite.cfg_receiver_address(format!("127.0.0.1:{port}"));
     let res = test_suite.block_receive_one();
     assert!(res.contains_key("req-1"));
     assert!(res.contains_key("req-2"));
@@ -46,7 +46,7 @@ pub fn test_enable() {
 
     // | Address |
     // |   o     |
-    test_suite.cfg_receiver_address(format!("127.0.0.1:{}", port));
+    test_suite.cfg_receiver_address(format!("127.0.0.1:{port}"));
     let res = test_suite.block_receive_one();
     assert!(res.contains_key("req-1"));
     assert!(res.contains_key("req-2"));
@@ -56,7 +56,7 @@ pub fn test_enable() {
 pub fn test_report_interval() {
     let port = alloc_port();
     let mut test_suite = TestSuite::new(resource_metering::Config {
-        receiver_address: format!("127.0.0.1:{}", port),
+        receiver_address: format!("127.0.0.1:{port}"),
         report_receiver_interval: ReadableDuration::secs(3),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),
@@ -96,7 +96,7 @@ pub fn test_report_interval() {
 pub fn test_max_resource_groups() {
     let port = alloc_port();
     let mut test_suite = TestSuite::new(resource_metering::Config {
-        receiver_address: format!("127.0.0.1:{}", port),
+        receiver_address: format!("127.0.0.1:{port}"),
         report_receiver_interval: ReadableDuration::secs(4),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(2),
@@ -109,7 +109,7 @@ pub fn test_max_resource_groups() {
         .take(6)
         .flatten()
         .chain(4..=5)
-        .map(|n| format!("req-{}", n))
+        .map(|n| format!("req-{n}"))
         .collect::<Vec<_>>();
     wl.shuffle(&mut rand::thread_rng());
     test_suite.setup_workload(wl);
@@ -139,7 +139,7 @@ pub fn test_max_resource_groups() {
 pub fn test_precision() {
     let port = alloc_port();
     let mut test_suite = TestSuite::new(resource_metering::Config {
-        receiver_address: format!("127.0.0.1:{}", port),
+        receiver_address: format!("127.0.0.1:{port}"),
         report_receiver_interval: ReadableDuration::secs(3),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),

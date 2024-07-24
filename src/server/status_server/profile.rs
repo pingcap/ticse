@@ -104,13 +104,13 @@ pub async fn start_one_heap_profile<F>(end: F, use_jeprof: bool) -> Result<Vec<u
 where
     F: Future<Output = Result<(), String>> + Send + 'static,
 {
-    let on_start = || activate_prof().map_err(|e| format!("activate_prof: {}", e));
+    let on_start = || activate_prof().map_err(|e| format!("activate_prof: {e}"));
 
     let on_end = move |_| {
-        deactivate_prof().map_err(|e| format!("deactivate_prof: {}", e))?;
-        let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
+        deactivate_prof().map_err(|e| format!("deactivate_prof: {e}"))?;
+        let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {e}"))?;
         let path = f.path().to_str().unwrap();
-        dump_prof(path).map_err(|e| format!("dump_prof: {}", e))?;
+        dump_prof(path).map_err(|e| format!("dump_prof: {e}"))?;
         if use_jeprof {
             jeprof_heap_profile(path)
         } else {
@@ -137,13 +137,13 @@ where
     let dir = tempfile::Builder::new()
         .prefix("heap-")
         .tempdir_in(store_path)
-        .map_err(|e| format!("create temp directory: {}", e))?;
+        .map_err(|e| format!("create temp directory: {e}"))?;
     let dir_path = dir.path().to_str().unwrap().to_owned();
 
     let on_start = move || {
         let mut activate = PROFILE_ACTIVE.lock().unwrap();
         assert!(activate.is_none());
-        activate_prof().map_err(|e| format!("activate_prof: {}", e))?;
+        activate_prof().map_err(|e| format!("activate_prof: {e}"))?;
         *activate = Some((tx, dir));
         callback();
         info!("periodical heap profiling is started");
@@ -152,7 +152,7 @@ where
 
     let on_end = |_| {
         deactivate_heap_profile();
-        deactivate_prof().map_err(|e| format!("deactivate_prof: {}", e))
+        deactivate_prof().map_err(|e| format!("deactivate_prof: {e}"))
     };
 
     let end = async move {
@@ -191,7 +191,7 @@ where
             .frequency(frequency)
             .blocklist(&["libc", "libgcc", "pthread", "vdso"])
             .build()
-            .map_err(|e| format!("pprof::ProfilerGuardBuilder::build fail: {}", e))?;
+            .map_err(|e| format!("pprof::ProfilerGuardBuilder::build fail: {e}"))?;
         Ok(guard)
     };
 
@@ -203,19 +203,19 @@ where
                 frames.thread_name = name;
             })
             .build()
-            .map_err(|e| format!("create cpu profiling report fail: {}", e))?;
+            .map_err(|e| format!("create cpu profiling report fail: {e}"))?;
         let mut body = Vec::new();
         if protobuf {
             let profile = report
                 .pprof()
-                .map_err(|e| format!("generate pprof from report fail: {}", e))?;
+                .map_err(|e| format!("generate pprof from report fail: {e}"))?;
             profile
                 .write_to_vec(&mut body)
-                .map_err(|e| format!("encode pprof into bytes fail: {}", e))?;
+                .map_err(|e| format!("encode pprof into bytes fail: {e}"))?;
         } else {
             report
                 .flamegraph(&mut body)
-                .map_err(|e| format!("generate flamegraph from report fail: {}", e))?;
+                .map_err(|e| format!("generate flamegraph from report fail: {e}"))?;
         }
         Ok(body)
     };
@@ -224,10 +224,10 @@ where
 }
 
 pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    let mut f = File::open(path).map_err(|e| format!("open {} fail: {}", path, e))?;
+    let mut f = File::open(path).map_err(|e| format!("open {path} fail: {e}"))?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)
-        .map_err(|e| format!("read {} fail: {}", path, e))?;
+        .map_err(|e| format!("read {path} fail: {e}"))?;
     Ok(buf)
 }
 
@@ -236,10 +236,10 @@ pub fn jeprof_heap_profile(path: &str) -> Result<Vec<u8>, String> {
     let output = Command::new("./jeprof")
         .args(["--show_bytes", "./bin/tikv-server", path, "--svg"])
         .output()
-        .map_err(|e| format!("jeprof: {}", e))?;
+        .map_err(|e| format!("jeprof: {e}"))?;
     if !output.status.success() {
         let stderr = std::str::from_utf8(&output.stderr).unwrap_or("invalid utf8");
-        return Err(format!("jeprof stderr: {:?}", stderr));
+        return Err(format!("jeprof stderr: {stderr:?}"));
     }
     Ok(output.stdout)
 }
@@ -250,7 +250,7 @@ pub fn list_heap_profiles() -> Result<Vec<(String, String)>, String> {
         None => return Ok(vec![]),
     };
 
-    let dir = std::fs::read_dir(path).map_err(|e| format!("read dir fail: {}", e))?;
+    let dir = std::fs::read_dir(path).map_err(|e| format!("read dir fail: {e}"))?;
     let mut profiles = Vec::new();
     for item in dir {
         let item = match item {
@@ -280,8 +280,8 @@ where
     while let Some(res) = period.next().await {
         res?;
         id += 1;
-        let path = format!("{}/{:0>6}{}", dir, id, HEAP_PROFILE_SUFFIX);
-        dump_prof(&path).map_err(|e| format!("dump_prof: {}", e))?;
+        let path = format!("{dir}/{id:0>6}{HEAP_PROFILE_SUFFIX}");
+        dump_prof(&path).map_err(|e| format!("dump_prof: {e}"))?;
         info!("a heap profile is dumped to {}", path);
     }
     Ok(())

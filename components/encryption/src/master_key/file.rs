@@ -77,7 +77,7 @@ mod tests {
         let tmp_dir = TempDir::new().unwrap();
         let path = tmp_dir.path().join("key");
         let mut file = File::create(path.clone()).unwrap();
-        file.write_all(format!("{}\n", val).as_bytes()).unwrap();
+        file.write_all(format!("{val}\n").as_bytes()).unwrap();
         (path, tmp_dir)
     }
 

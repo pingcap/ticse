@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn test_merge_ranges() {
-        let i_to_key = |i: u64| format!("{:04}", i).into_bytes();
+        let i_to_key = |i: u64| format!("{i:04}").into_bytes();
         let new_range = |i: u64, j: u64| MergeRanges::new(i_to_key(i), i_to_key(j));
         let new_ranges = |ranges: &[(u64, u64)]| {
             let mut mr = MergeRanges::default();

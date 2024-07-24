@@ -15,7 +15,7 @@ pub trait IntoOther<O> {
 impl IntoOther<ProtoError> for EngineTraitsError {
     fn into_other(self) -> ProtoError {
         let mut errorpb = ProtoError::default();
-        errorpb.set_message(format!("{}", self));
+        errorpb.set_message(format!("{self}"));
 
         if let EngineTraitsError::NotInRange {
             key,

@@ -76,7 +76,7 @@ impl Tpc {
             .arg("prepare")
             .arg(format!("--threads={threads}"));
         for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
+            cmd.arg(format!("--{k}={v}"));
         }
 
         self.execute("prepare", cmd).await?;
@@ -103,7 +103,7 @@ impl Tpc {
             cmd.arg("--ignore-error");
         }
         for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
+            cmd.arg(format!("--{k}={v}"));
         }
 
         let output = self.execute("run", cmd).await?;
@@ -120,7 +120,7 @@ impl Tpc {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("check");
         for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
+            cmd.arg(format!("--{k}={v}"));
         }
 
         self.execute("check", cmd).await?;
@@ -131,7 +131,7 @@ impl Tpc {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("cleanup");
         for (k, v) in &self.arguments {
-            cmd.arg(format!("--{}={}", k, v));
+            cmd.arg(format!("--{k}={v}"));
         }
 
         self.execute("cleanup", cmd).await?;
@@ -172,19 +172,15 @@ fn extract_metrics(tag: &str, stdout: &[u8]) -> Result<HashMap<String, f64>> {
     let stdout = String::from_utf8_lossy(stdout);
     let final_line = stdout
         .split('\n')
-        .into_iter()
         .rev()
         .find(|x| x.starts_with("tpmC:"))
-        .ok_or_else(|| format!("{} tpmC line not found in stdout {:?}", tag, stdout))?;
+        .ok_or_else(|| format!("{tag} tpmC line not found in stdout {stdout:?}"))?;
     let mut metrics: HashMap<String, f64> = HashMap::new();
     for cap in TPMC_RE.captures_iter(final_line) {
         let name = &cap[1].to_string();
-        let value = &cap[2].parse::<f64>().map_err(|err| {
-            format!(
-                "{} parse float failed, error {}, stdout {:?}",
-                tag, err, stdout
-            )
-        })?;
+        let value = &cap[2]
+            .parse::<f64>()
+            .map_err(|err| format!("{tag} parse float failed, error {err}, stdout {stdout:?}"))?;
         metrics.insert(name.clone(), *value);
     }
     Ok(metrics)

@@ -34,7 +34,7 @@ fn test_basic_write() {
     assert!(block_on(sub.wait_proposed()));
     assert!(block_on(sub.wait_committed()));
     let resp = block_on(sub.result()).unwrap();
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert!(!resp.get_header().has_error(), "{resp:?}");
 
     // Store id should be checked.
     let mut invalid_req = req.clone();
@@ -42,15 +42,14 @@ fn test_basic_write() {
     let resp = router.command(2, invalid_req.clone()).unwrap();
     assert!(
         resp.get_header().get_error().has_store_not_match(),
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 
     // Peer id should be checked.
     let mut invalid_req = req.clone();
     invalid_req.mut_header().set_peer(new_peer(1, 1));
     let resp = router.command(2, invalid_req.clone()).unwrap();
-    assert!(resp.get_header().has_error(), "{:?}", resp);
+    assert!(resp.get_header().has_error(), "{resp:?}");
 
     // Epoch should be checked.
     let mut invalid_req = req.clone();
@@ -61,8 +60,7 @@ fn test_basic_write() {
     let resp = router.command(2, invalid_req.clone()).unwrap();
     assert!(
         resp.get_header().get_error().has_epoch_not_match(),
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 
     // It's wrong to send query to write command.
@@ -71,7 +69,7 @@ fn test_basic_write() {
     snap_req.set_cmd_type(CmdType::Snap);
     invalid_req.mut_requests().push(snap_req);
     let resp = router.command(2, invalid_req.clone()).unwrap();
-    assert!(resp.get_header().has_error(), "{:?}", resp);
+    assert!(resp.get_header().has_error(), "{resp:?}");
 
     // Term should be checked if set.
     let mut invalid_req = req.clone();
@@ -79,8 +77,7 @@ fn test_basic_write() {
     let resp = router.command(2, invalid_req).unwrap();
     assert!(
         resp.get_header().get_error().has_stale_command(),
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 
     // Too large message can cause regression and should be rejected.
@@ -91,8 +88,7 @@ fn test_basic_write() {
     let resp = router.command(2, invalid_req).unwrap();
     assert!(
         resp.get_header().get_error().has_raft_entry_too_large(),
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 
     // Make it step down and follower should reject write.
@@ -107,7 +103,7 @@ fn test_basic_write() {
     raft_message.set_term(8);
     router.send_raft_message(msg).unwrap();
     let resp = router.command(2, req).unwrap();
-    assert!(resp.get_header().get_error().has_not_leader(), "{:?}", resp);
+    assert!(resp.get_header().get_error().has_not_leader(), "{resp:?}");
 }
 
 #[test]
@@ -133,7 +129,7 @@ fn test_put_delete() {
     assert!(block_on(sub.wait_proposed()));
     assert!(block_on(sub.wait_committed()));
     let resp = block_on(sub.result()).unwrap();
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert!(!resp.get_header().has_error(), "{resp:?}");
     assert_eq!(tablet.get_value(b"key").unwrap().unwrap(), b"value");
 
     let mut delete_req = Request::default();
@@ -146,6 +142,6 @@ fn test_put_delete() {
     assert!(block_on(sub.wait_proposed()));
     assert!(block_on(sub.wait_committed()));
     let resp = block_on(sub.result()).unwrap();
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert!(!resp.get_header().has_error(), "{resp:?}");
     assert_matches!(tablet.get_value(b"key"), Ok(None));
 }

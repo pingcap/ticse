@@ -796,7 +796,7 @@ mod tests {
                 .push_param(arg1)
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}, {:?}, {:?}", arg0, arg1, sig);
+            assert_eq!(output, expect_output, "{arg0:?}, {arg1:?}, {sig:?}");
         }
     }
 
@@ -821,7 +821,7 @@ mod tests {
                 .push_param(arg1.map(map_double_to_duration))
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}, {:?}, {:?}", arg0, arg1, sig);
+            assert_eq!(output, expect_output, "{arg0:?}, {arg1:?}, {sig:?}");
         }
     }
 
@@ -848,7 +848,7 @@ mod tests {
                 .push_param(arg1.map(|v| f64_to_decimal(&mut ctx, v.into_inner()).unwrap()))
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}, {:?}, {:?}", arg0, arg1, sig);
+            assert_eq!(output, expect_output, "{arg0:?}, {arg1:?}, {sig:?}");
         }
     }
 
@@ -869,7 +869,7 @@ mod tests {
                 .push_param(arg1.map(|v| v.into_inner() as i64))
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}, {:?}, {:?}", arg0, arg1, sig);
+            assert_eq!(output, expect_output, "{arg0:?}, {arg1:?}, {sig:?}");
         }
     }
 
@@ -1152,12 +1152,7 @@ mod tests {
                     assert_eq!(
                         should_match(ordering_in_collations[index], sig) as i64,
                         result,
-                        "Unexpected {:?}({}, {}) == {} in {}",
-                        sig,
-                        str_a,
-                        str_b,
-                        result,
-                        collation
+                        "Unexpected {sig:?}({str_a}, {str_b}) == {result} in {collation}"
                     );
                 }
             }

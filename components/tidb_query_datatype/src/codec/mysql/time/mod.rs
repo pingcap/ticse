@@ -1634,19 +1634,19 @@ impl Time {
             }
             'U' => {
                 let w = self.week(WeekMode::from_bits_truncate(0));
-                write!(output, "{:02}", w).unwrap();
+                write!(output, "{w:02}").unwrap();
             }
             'u' => {
                 let w = self.week(WeekMode::from_bits_truncate(1));
-                write!(output, "{:02}", w).unwrap();
+                write!(output, "{w:02}").unwrap();
             }
             'V' => {
                 let w = self.week(WeekMode::from_bits_truncate(2));
-                write!(output, "{:02}", w).unwrap();
+                write!(output, "{w:02}").unwrap();
             }
             'v' => {
                 let (_, w) = self.year_week(WeekMode::from_bits_truncate(3));
-                write!(output, "{:02}", w).unwrap();
+                write!(output, "{w:02}").unwrap();
             }
             'a' => {
                 output.push_str(self.weekday().name_abbr());
@@ -1662,7 +1662,7 @@ impl Time {
                 if year < 0 {
                     write!(output, "{}", u32::max_value()).unwrap();
                 } else {
-                    write!(output, "{:04}", year).unwrap();
+                    write!(output, "{year:04}").unwrap();
                 }
             }
             'x' => {
@@ -1670,7 +1670,7 @@ impl Time {
                 if year < 0 {
                     write!(output, "{}", u32::max_value()).unwrap();
                 } else {
-                    write!(output, "{:04}", year).unwrap();
+                    write!(output, "{year:04}").unwrap();
                 }
             }
             'Y' => {
@@ -3147,8 +3147,7 @@ mod tests {
             assert_eq!(
                 get,
                 expect.as_bytes().convert(&mut ctx).unwrap(),
-                "convert datetime {} to decimal",
-                s
+                "convert datetime {s} to decimal"
             );
         }
     }

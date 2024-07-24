@@ -750,8 +750,8 @@ fn test_force_leader_trigger_snapshot() {
     let state = cluster.truncated_state(region.get_id(), 1);
     // Write some data to trigger snapshot.
     for i in 100..150 {
-        let key = format!("k{}", i);
-        let value = format!("v{}", i);
+        let key = format!("k{i}");
+        let value = format!("v{i}");
         cluster.must_put(key.as_bytes(), value.as_bytes());
     }
     cluster.wait_log_truncated(region.get_id(), 1, state.get_index() + 40);

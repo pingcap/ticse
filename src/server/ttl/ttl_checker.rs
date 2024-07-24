@@ -28,7 +28,7 @@ impl Display for Task {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Task::UpdatePollInterval(interval) => {
-                write!(f, "[ttl checker] update poll interval to {:?}", interval)
+                write!(f, "[ttl checker] update poll interval to {interval:?}")
             }
         }
     }

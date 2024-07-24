@@ -862,7 +862,7 @@ fn test_tombstone_block_list() {
 
     let mut store1 = metapb::Store::default();
     store1.set_id(1);
-    store1.set_address(format!("127.0.0.1:{}", port));
+    store1.set_address(format!("127.0.0.1:{port}"));
     pd_server.default_handler().add_store(store1.clone());
 
     // `send` should success.
@@ -922,12 +922,12 @@ fn test_store_allowlist() {
 
     let mut store1 = metapb::Store::default();
     store1.set_id(1);
-    store1.set_address(format!("127.0.0.1:{}", port1));
+    store1.set_address(format!("127.0.0.1:{port1}"));
     pd_server.default_handler().add_store(store1.clone());
 
     let mut store2 = metapb::Store::default();
     store2.set_id(2);
-    store2.set_address(format!("127.0.0.1:{}", port2));
+    store2.set_address(format!("127.0.0.1:{port2}"));
     pd_server.default_handler().add_store(store2.clone());
 
     for _ in 0..10 {

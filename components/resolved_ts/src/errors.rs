@@ -52,7 +52,7 @@ impl Error {
             | Error::Request(box e) => e,
             other => {
                 let mut e = ErrorHeader::default();
-                e.set_message(format!("{:?}", other));
+                e.set_message(format!("{other:?}"));
                 e
             }
         }

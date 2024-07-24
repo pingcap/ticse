@@ -40,7 +40,7 @@ pub struct ShowSstConfig {
 
 pub(crate) fn get_file_data_from_local(local: PathBuf) -> bytes::Bytes {
     let data = std::fs::read(&local).unwrap_or_else(|err| {
-        panic!("failed to read local file from {:?}: {:?}", local, err);
+        panic!("failed to read local file from {local:?}: {err:?}");
     });
     bytes::Bytes::from(data)
 }
@@ -107,7 +107,7 @@ pub(crate) fn print_l0_table(l0: &L0Table) {
     println!("  total_blob_size: {}", l0.total_blob_size());
 
     for cf in 0..kvengine::NUM_CFS {
-        println!("  [CF {}]", cf);
+        println!("  [CF {cf}]");
         if let Some(tbl) = l0.get_cf(cf) {
             print_sstable(tbl, 4);
         } else {

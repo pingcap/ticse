@@ -427,8 +427,7 @@ impl CrypterCore {
             return Err(IoError::new(
                 ErrorKind::Other,
                 format!(
-                    "crypter output size mismatch, expect {} vs actual {}",
-                    partial_offset, crypter_count,
+                    "crypter output size mismatch, expect {partial_offset} vs actual {crypter_count}",
                 ),
             ));
         }
@@ -480,10 +479,7 @@ impl CrypterCore {
         if crypter_count != count {
             return Err(IoError::new(
                 ErrorKind::Other,
-                format!(
-                    "crypter output size mismatch, expect {} vs actual {}",
-                    count, crypter_count,
-                ),
+                format!("crypter output size mismatch, expect {count} vs actual {crypter_count}",),
             ));
         }
         Ok(&self.buffer[..count])

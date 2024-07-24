@@ -117,8 +117,7 @@ pub trait V1CompatibleEncoder: DatumFlagAndPayloadEncoder {
             }
             fp => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported FieldType {:?}",
-                    fp
+                    "Unsupported FieldType {fp:?}"
                 )));
             }
         }

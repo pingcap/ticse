@@ -45,12 +45,12 @@ pub enum Error {
 
 impl Error {
     pub fn overflow(data: impl Display, expr: impl Display) -> Error {
-        let msg = format!("{} value is out of range in '{}'", data, expr);
+        let msg = format!("{data} value is out of range in '{expr}'");
         Error::Eval(msg, ERR_DATA_OUT_OF_RANGE)
     }
 
     pub fn truncated_wrong_val(data_type: impl Display, val: impl Display) -> Error {
-        let msg = format!("Truncated incorrect {} value: '{}'", data_type, val);
+        let msg = format!("Truncated incorrect {data_type} value: '{val}'");
         Error::Eval(msg, ERR_TRUNCATE_WRONG_VALUE)
     }
 
@@ -60,8 +60,7 @@ impl Error {
 
     pub fn m_bigger_than_d(column: impl Display) -> Error {
         let msg = format!(
-            "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column {}').",
-            column
+            "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column {column}')."
         );
         Error::Eval(msg, ERR_M_BIGGER_THAN_D)
     }
@@ -78,7 +77,7 @@ impl Error {
     }
 
     pub fn invalid_timezone(given_time_zone: impl Display) -> Error {
-        let msg = format!("unknown or incorrect time zone: {}", given_time_zone);
+        let msg = format!("unknown or incorrect time zone: {given_time_zone}");
         Error::Eval(msg, ERR_UNKNOWN_TIMEZONE)
     }
 
@@ -96,7 +95,7 @@ impl Error {
     }
 
     pub fn cannot_convert_string(s: &str, charset: &str) -> Error {
-        let msg = format!("Cannot convert string {} from binary to {}", s, charset);
+        let msg = format!("Cannot convert string {s} from binary to {charset}");
         Error::Eval(msg, ERR_CANNOT_CONVERT_STRING)
     }
 
@@ -120,12 +119,12 @@ impl Error {
     }
 
     pub fn invalid_time_format(val: impl Display) -> Error {
-        let msg = format!("invalid time format: '{}'", val);
+        let msg = format!("invalid time format: '{val}'");
         Error::Eval(msg, ERR_TRUNCATE_WRONG_VALUE)
     }
 
     pub fn incorrect_datetime_value(val: impl Display) -> Error {
-        let msg = format!("Incorrect datetime value: '{}'", val);
+        let msg = format!("Incorrect datetime value: '{val}'");
         Error::Eval(msg, ERR_TRUNCATE_WRONG_VALUE)
     }
 
@@ -139,10 +138,7 @@ impl Error {
     }
 
     pub fn incorrect_parameters(val: &str) -> Error {
-        let msg = format!(
-            "Incorrect parameters in the call to native function '{}'",
-            val
-        );
+        let msg = format!("Incorrect parameters in the call to native function '{val}'");
         Error::Eval(msg, ERR_INCORRECT_PARAMETERS)
     }
 
@@ -193,7 +189,7 @@ impl From<io::Error> for Error {
 
 impl From<RegexpError> for Error {
     fn from(err: RegexpError) -> Error {
-        let msg = format!("Got error '{:.64}' from regexp", err);
+        let msg = format!("Got error '{err:.64}' from regexp");
         Error::Eval(msg, ERR_REGEXP)
     }
 }

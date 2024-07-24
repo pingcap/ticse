@@ -279,7 +279,7 @@ mod tests {
         // Generate the first SST file.
         let mut wb = db.write_batch();
         for i in 0..1000 {
-            let k = format!("key_{}", i);
+            let k = format!("key_{i}");
             wb.put_cf(CF_DEFAULT, k.as_bytes(), b"whatever content")
                 .unwrap();
         }
@@ -289,7 +289,7 @@ mod tests {
         // Generate another SST file has the same content with first SST file.
         let mut wb = db.write_batch();
         for i in 0..1000 {
-            let k = format!("key_{}", i);
+            let k = format!("key_{i}");
             wb.put_cf(CF_DEFAULT, k.as_bytes(), b"whatever content")
                 .unwrap();
         }
@@ -344,14 +344,14 @@ mod tests {
 
         // mvcc_put 0..5
         for i in 0..5 {
-            let (k, v) = (format!("k{}", i), format!("value{}", i));
+            let (k, v) = (format!("k{i}"), format!("value{i}"));
             mvcc_put(&engine, k.as_bytes(), v.as_bytes(), 1.into(), 2.into());
         }
         engine.flush_cf(CF_WRITE, true).unwrap();
 
         // gc 0..5
         for i in 0..5 {
-            let k = format!("k{}", i);
+            let k = format!("k{i}");
             delete(&engine, k.as_bytes(), 2.into());
         }
         engine.flush_cf(CF_WRITE, true).unwrap();
@@ -366,7 +366,7 @@ mod tests {
 
         // mvcc_put 5..10
         for i in 5..10 {
-            let (k, v) = (format!("k{}", i), format!("value{}", i));
+            let (k, v) = (format!("k{i}"), format!("value{i}"));
             mvcc_put(&engine, k.as_bytes(), v.as_bytes(), 1.into(), 2.into());
         }
         engine.flush_cf(CF_WRITE, true).unwrap();
@@ -393,7 +393,7 @@ mod tests {
 
         // gc 5..10
         for i in 5..10 {
-            let k = format!("k{}", i);
+            let k = format!("k{i}");
             delete(&engine, k.as_bytes(), 2.into());
         }
         engine.flush_cf(CF_WRITE, true).unwrap();

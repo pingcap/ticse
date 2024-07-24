@@ -139,7 +139,7 @@ impl Serialize for ReadableSize {
         let size = self.0;
         let mut buffer = String::new();
         if size == 0 {
-            write!(buffer, "{}KiB", size).unwrap();
+            write!(buffer, "{size}KiB").unwrap();
         } else if size % PIB == 0 {
             write!(buffer, "{}PiB", size / PIB).unwrap();
         } else if size % TIB == 0 {
@@ -151,7 +151,7 @@ impl Serialize for ReadableSize {
         } else if size % KIB == 0 {
             write!(buffer, "{}KiB", size / KIB).unwrap();
         } else {
-            write!(buffer, "{}B", size).unwrap();
+            write!(buffer, "{size}B").unwrap();
         }
         serializer.serialize_str(&buffer)
     }
@@ -164,11 +164,11 @@ impl FromStr for ReadableSize {
     fn from_str(s: &str) -> Result<ReadableSize, String> {
         let size_str = s.trim();
         if size_str.is_empty() {
-            return Err(format!("{:?} is not a valid size.", s));
+            return Err(format!("{s:?} is not a valid size."));
         }
 
         if !size_str.is_ascii() {
-            return Err(format!("ASCII string is expected, but got {:?}", s));
+            return Err(format!("ASCII string is expected, but got {s:?}"));
         }
 
         // size: digits and '.' as decimal separator
@@ -192,21 +192,20 @@ impl FromStr for ReadableSize {
                     return size
                         .parse::<u64>()
                         .map(|n| ReadableSize(n))
-                        .map_err(|_| format!("invalid size string: {:?}", s));
+                        .map_err(|_| format!("invalid size string: {s:?}"));
                 }
                 UNIT
             }
             _ => {
                 return Err(format!(
-                    "only B, KB, KiB, MB, MiB, GB, GiB, TB, TiB, PB, and PiB are supported: {:?}",
-                    s
+                    "only B, KB, KiB, MB, MiB, GB, GiB, TB, TiB, PB, and PiB are supported: {s:?}"
                 ));
             }
         };
 
         match size.parse::<f64>() {
             Ok(n) => Ok(ReadableSize((n * unit as f64) as u64)),
-            Err(_) => Err(format!("invalid size string: {:?}", s)),
+            Err(_) => Err(format!("invalid size string: {s:?}")),
         }
     }
 }
@@ -342,7 +341,7 @@ impl FromStr for ReadableDuration {
     fn from_str(dur_str: &str) -> Result<ReadableDuration, String> {
         let dur_str = dur_str.trim();
         if !dur_str.is_ascii() {
-            return Err(format!("unexpect ascii string: {}", dur_str));
+            return Err(format!("unexpect ascii string: {dur_str}"));
         }
         let err_msg = "valid duration, only d, h, m, s, ms, us are supported.".to_owned();
         let mut left = dur_str.as_bytes();
@@ -470,7 +469,7 @@ impl fmt::Display for ReadableDuration {
         }
         if dur > 0 {
             written = true;
-            write!(f, "{}us", dur)?;
+            write!(f, "{dur}us")?;
         }
         if !written {
             write!(f, "0s")?;
@@ -485,7 +484,7 @@ impl Serialize for ReadableDuration {
         S: Serializer,
     {
         let mut buffer = String::new();
-        write!(buffer, "{}", self).unwrap();
+        write!(buffer, "{self}").unwrap();
         serializer.serialize_str(&buffer)
     }
 }
@@ -665,8 +664,7 @@ pub fn check_max_open_fds(expect: u64) -> Result<(), ConfigError> {
         }
         Err(ConfigError::Limit(format!(
             "the maximum number of open file descriptors is too \
-             small, got {}, expect greater or equal to {}",
-            prev_limit, expect
+             small, got {prev_limit}, expect greater or equal to {expect}"
         )))
     }
 }
@@ -1012,17 +1010,13 @@ pub fn check_data_dir(_data_path: &str) -> Result<(), ConfigError> {
 fn get_file_count(data_path: &str, extension: &str) -> Result<usize, ConfigError> {
     let op = "data-dir.file-count.get";
     let dir = fs::read_dir(data_path).map_err(|e| {
-        ConfigError::FileSystem(format!(
-            "{}: read file dir {:?} failed: {:?}",
-            op, data_path, e
-        ))
+        ConfigError::FileSystem(format!("{op}: read file dir {data_path:?} failed: {e:?}"))
     })?;
     let mut file_count = 0;
     for entry in dir {
         let entry = entry.map_err(|e| {
             ConfigError::FileSystem(format!(
-                "{}: read file in file dir {:?} failed: {:?}",
-                op, data_path, e
+                "{op}: read file in file dir {data_path:?} failed: {e:?}"
             ))
         })?;
         let path = entry.path();
@@ -1048,9 +1042,8 @@ pub fn check_data_dir_empty(data_path: &str, extension: &str) -> Result<(), Conf
         let count = get_file_count(data_path, extension)?;
         if count > 0 {
             return Err(ConfigError::Limit(format!(
-                "{}: the number of file with extension {} in directory {} is non-zero, \
-                 got {}, expect 0.",
-                op, extension, data_path, count,
+                "{op}: the number of file with extension {extension} in directory {data_path} is non-zero, \
+                 got {count}, expect 0.",
             )));
         }
     }
@@ -1078,24 +1071,23 @@ pub fn check_addr(addr: &str) -> Result<bool, ConfigError> {
 
     // ["Host", "Port"]
     if parts.len() != 2 {
-        return Err(ConfigError::Address(format!("invalid addr: {:?}", addr)));
+        return Err(ConfigError::Address(format!("invalid addr: {addr:?}")));
     }
 
     // Check Port.
-    let port: u16 = parts[1].parse().map_err(|_| {
-        ConfigError::Address(format!("invalid addr, parse port failed: {:?}", addr))
-    })?;
+    let port: u16 = parts[1]
+        .parse()
+        .map_err(|_| ConfigError::Address(format!("invalid addr, parse port failed: {addr:?}")))?;
     // Port = 0 is invalid.
     if port == 0 {
         return Err(ConfigError::Address(format!(
-            "invalid addr, port can not be 0: {:?}",
-            addr
+            "invalid addr, port can not be 0: {addr:?}"
         )));
     }
 
     // Check Host.
     if let Err(e) = url::Host::parse(parts[0]) {
-        return Err(ConfigError::Address(format!("invalid addr: {:?}", e)));
+        return Err(ConfigError::Address(format!("invalid addr: {e:?}")));
     }
 
     Ok(false)
@@ -1187,7 +1179,7 @@ enum TomlLine {
 
 impl TomlLine {
     fn encode_kv(key: &str, val: &str) -> String {
-        format!("{} = {}", key, val)
+        format!("{key} = {val}")
     }
 
     // parse kv pair from format of "`Keys` = value"
@@ -1233,7 +1225,7 @@ impl TomlLine {
 
     fn concat_key(k1: &str, k2: &str) -> String {
         match (k1.is_empty(), k2.is_empty()) {
-            (false, false) => format!("{}.{}", k1, k2),
+            (false, false) => format!("{k1}.{k2}"),
             (_, true) => k1.to_owned(),
             (true, _) => k2.to_owned(),
         }
@@ -1624,7 +1616,7 @@ mod tests {
                 s: ReadableSize(size),
             };
             let res_str = toml::to_string(&c).unwrap();
-            let exp_str = format!("s = {:?}\n", exp);
+            let exp_str = format!("s = {exp:?}\n");
             assert_eq!(res_str, exp_str);
             let res_size: SizeHolder = toml::from_str(&exp_str).unwrap();
             assert_eq!(res_size.s.0, size);
@@ -1674,7 +1666,7 @@ mod tests {
             ("0e+10MB", 0),
         ];
         for (src, exp) in decode_cases {
-            let src = format!("s = {:?}", src);
+            let src = format!("s = {src:?}");
             let res: SizeHolder = toml::from_str(&src).unwrap();
             assert_eq!(res.s.0, exp);
         }
@@ -1684,7 +1676,7 @@ mod tests {
             "4B7", "5M_",
         ];
         for src in illegal_cases {
-            let src_str = format!("s = {:?}", src);
+            let src_str = format!("s = {src:?}");
             assert!(toml::from_str::<SizeHolder>(&src_str).is_err(), "{}", src);
         }
     }
@@ -1741,7 +1733,7 @@ mod tests {
                 d: ReadableDuration(Duration::new(secs, us * 1_000)),
             };
             let res_str = toml::to_string(&d).unwrap();
-            let exp_str = format!("d = {:?}\n", exp);
+            let exp_str = format!("d = {exp:?}\n");
             assert_eq!(res_str, exp_str);
             let res_dur: DurHolder = toml::from_str(&exp_str).unwrap();
             assert_eq!(res_dur.d.0, d.d.0);
@@ -1749,14 +1741,14 @@ mod tests {
 
         let decode_cases = vec![(" 0.5 h2m ", 3600 / 2 + 2 * 60, 0)];
         for (src, secs, ms) in decode_cases {
-            let src = format!("d = {:?}", src);
+            let src = format!("d = {src:?}");
             let res: DurHolder = toml::from_str(&src).unwrap();
             assert_eq!(res.d.0, Duration::new(secs, ms * 1_000_000));
         }
 
         let illegal_cases = vec!["1H", "1M", "1S", "1MS", "1h1h", "h"];
         for src in illegal_cases {
-            let src_str = format!("d = {:?}", src);
+            let src_str = format!("d = {src:?}");
             assert!(toml::from_str::<DurHolder>(&src_str).is_err(), "{}", src);
         }
         assert!(toml::from_str::<DurHolder>("d = 23").is_err());
@@ -1800,7 +1792,7 @@ mod tests {
         for first in nodes {
             for second in nodes {
                 let base_path = format!("{}/{}/..", tmp_dir.to_str().unwrap(), first,);
-                let sub_path = format!("{}/non_existing", second);
+                let sub_path = format!("{second}/non_existing");
                 let full_path = format!("{}/{}", &base_path, &sub_path);
                 let res_path1 = canonicalize_path(&full_path).unwrap();
                 let res_path2 = canonicalize_sub_path(&base_path, &sub_path).unwrap();

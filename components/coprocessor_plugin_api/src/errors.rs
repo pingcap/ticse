@@ -37,11 +37,11 @@ impl fmt::Display for PluginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PluginError::KeyNotInRegion { key, region_id, .. } => {
-                write!(f, "Key {:?} not found in region {:?}", key, region_id)
+                write!(f, "Key {key:?} not found in region {region_id:?}")
             }
-            PluginError::Timeout(d) => write!(f, "timeout after {:?}", d),
+            PluginError::Timeout(d) => write!(f, "timeout after {d:?}"),
             PluginError::Canceled => write!(f, "request canceled"),
-            PluginError::Other(s, _) => write!(f, "{}", s),
+            PluginError::Other(s, _) => write!(f, "{s}"),
         }
     }
 }

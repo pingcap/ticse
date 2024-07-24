@@ -215,8 +215,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 output, expected,
-                "target={}, pattern={}, escape={}",
-                target, pattern, escape
+                "target={target}, pattern={pattern}, escape={escape}"
             );
         }
     }
@@ -362,8 +361,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 output, expected,
-                "target={}, pattern={}, escape={}",
-                target, pattern, escape
+                "target={target}, pattern={pattern}, escape={escape}"
             );
         }
     }

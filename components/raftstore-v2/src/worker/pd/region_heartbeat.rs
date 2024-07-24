@@ -249,7 +249,7 @@ where
                         "store_id" => store_id,
                     );
                 }
-                Err(e) => panic!("unexpected error: {:?}", e),
+                Err(e) => panic!("unexpected error: {e:?}"),
             }
         };
         self.remote.spawn(f);

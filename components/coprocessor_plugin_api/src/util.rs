@@ -145,10 +145,10 @@ macro_rules! declare_plugin {
 pub fn pkgname_to_libname(pkgname: &str) -> String {
     let pkgname = pkgname.to_string().replace('-', "_");
     if cfg!(target_os = "windows") {
-        format!("{}.dll", pkgname)
+        format!("{pkgname}.dll")
     } else if cfg!(target_os = "macos") {
-        format!("lib{}.dylib", pkgname)
+        format!("lib{pkgname}.dylib")
     } else {
-        format!("lib{}.so", pkgname)
+        format!("lib{pkgname}.so")
     }
 }

@@ -63,12 +63,11 @@ impl LogIterator {
         let log_name = match log_path.file_name() {
             Some(file_name) => match file_name.to_str() {
                 Some(file_name) => file_name,
-                None => return Err(Error::SearchError(format!("Invalid utf8: {:?}", file_name))),
+                None => return Err(Error::SearchError(format!("Invalid utf8: {file_name:?}"))),
             },
             None => {
                 return Err(Error::SearchError(format!(
-                    "Illegal file name: {:?}",
-                    log_path
+                    "Illegal file name: {log_path:?}"
                 )));
             }
         };
@@ -79,8 +78,7 @@ impl LogIterator {
             Some(dir) => dir,
             None => {
                 return Err(Error::SearchError(format!(
-                    "Illegal parent dir: {:?}",
-                    log_path
+                    "Illegal parent dir: {log_path:?}"
                 )));
             }
         };
@@ -334,7 +332,7 @@ pub fn search<P: AsRef<Path>>(
     let mut patterns = vec![];
     for pattern in req.take_patterns().iter() {
         let pattern = regex::Regex::new(pattern)
-            .map_err(|e| Error::InvalidRequest(format!("illegal regular expression: {:?}", e)))?;
+            .map_err(|e| Error::InvalidRequest(format!("illegal regular expression: {e:?}")))?;
         patterns.push(pattern);
     }
     let level_flag = levels
@@ -796,9 +794,7 @@ Some invalid logs 2: Welcome to TiKV - test-filter"#
             s.collect::<Vec<SearchLogResponse>>()
                 .await
                 .into_iter()
-                .map(|mut resp| resp.take_messages().into_iter())
-                .into_iter()
-                .flatten()
+                .flat_map(|mut resp| resp.take_messages().into_iter())
                 .map(|msg| msg.get_time())
                 .collect::<Vec<i64>>()
         });

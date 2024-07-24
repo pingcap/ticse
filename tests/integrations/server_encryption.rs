@@ -7,9 +7,9 @@ fn test_snapshot_encryption<T: Simulator>(cluster: &mut Cluster<T>) {
     cluster.pd_client.disable_default_operator();
     let r1 = cluster.run_conf_change();
     for i in 0..10 {
-        cluster.must_put(format!("key-{:02}", i).as_bytes(), b"value");
-        cluster.must_put_cf("write", format!("key-{:02}", i).as_bytes(), b"value");
-        cluster.must_put_cf("lock", format!("key-{:02}", i).as_bytes(), b"value");
+        cluster.must_put(format!("key-{i:02}").as_bytes(), b"value");
+        cluster.must_put_cf("write", format!("key-{i:02}").as_bytes(), b"value");
+        cluster.must_put_cf("lock", format!("key-{i:02}").as_bytes(), b"value");
     }
 
     cluster.pd_client.must_add_peer(r1, new_learner_peer(2, 2));

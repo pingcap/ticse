@@ -342,7 +342,7 @@ mod tests {
                 .push_param(Some(Int::from(hash_length_i64)))
                 .evaluate::<Bytes>(ScalarFuncSig::Sha2)
                 .unwrap();
-            assert_eq!(got, exp, "sha2('{:?}', {:?})", input_str, hash_length_i64);
+            assert_eq!(got, exp, "sha2('{input_str:?}', {hash_length_i64:?})");
         }
 
         let null_cases = vec![

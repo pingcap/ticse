@@ -236,11 +236,10 @@ impl<EK: KvEngine, R> Apply<EK, R> {
         match change_kind {
             ConfChangeKind::LeaveJoint => self.apply_leave_joint(&mut new_region),
             kind => {
-                debug_assert!(!legacy || kind == ConfChangeKind::Simple, "{:?}", kind);
+                debug_assert!(!legacy || kind == ConfChangeKind::Simple, "{kind:?}");
                 debug_assert!(
                     kind != ConfChangeKind::Simple || changes.len() == 1,
-                    "{:?}",
-                    changes
+                    "{changes:?}"
                 );
                 for cp in changes {
                     let res = if legacy {

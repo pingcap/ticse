@@ -52,7 +52,7 @@ impl std::fmt::Debug for StoragePool {
             .map(|u| u.to_string())
             .unwrap_or_else(|_| "<unknown>".to_owned());
         f.debug_tuple("StoragePool")
-            .field(&format_args!("{}", url))
+            .field(&format_args!("{url}"))
             .finish()
     }
 }

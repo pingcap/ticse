@@ -1426,9 +1426,7 @@ fn test_restore_keyspace_with_failed_store_impl(
     assert_eq!(
         res.is_ok(),
         expected == RestoreResult::AlwaysSucceed,
-        "res: {:?}, expected: {:?}",
-        res,
-        expected
+        "res: {res:?}, expected: {expected:?}"
     );
 
     // Update tolerate error config and restore keyspace again.
@@ -1450,9 +1448,7 @@ fn test_restore_keyspace_with_failed_store_impl(
     assert_eq!(
         res_tolerated.is_err(),
         expected == RestoreResult::AlwaysFail,
-        "res: {:?}, expected: {:?}",
-        res,
-        expected
+        "res: {res:?}, expected: {expected:?}"
     );
 
     // Verify restored data.
@@ -1483,7 +1479,7 @@ fn stop_node(cluster: &mut ServerCluster, force: bool, node_id: Option<u16>) -> 
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("tkey_{:08}", i).into_bytes()
+    format!("tkey_{i:08}").into_bytes()
 }
 
 fn random_val() -> Vec<u8> {
@@ -1503,7 +1499,7 @@ fn i_to_val(expected_len: usize) -> impl Fn(usize) -> Vec<u8> {
         expected_len
     );
     move |i: usize| -> Vec<u8> {
-        let mut val = format!("{:08}", i).into_bytes();
+        let mut val = format!("{i:08}").into_bytes();
         let mut padding = vec![b'0'; expected_len - 8 - RANDOM_VALUE_LEN];
         val.append(&mut padding);
         val.append(&mut random_val());
@@ -1608,7 +1604,7 @@ fn request_major_compaction(runtime: &Runtime, pd_client: &TestPdClient, keyspac
     let mut handles = Vec::with_capacity(stores.len());
     for store in stores {
         handles.push(runtime.spawn(async move {
-            let query = format!("major_compact=true&keyspace_id={}", keyspace_id);
+            let query = format!("major_compact=true&keyspace_id={keyspace_id}");
             request_major_compact_on_store(&store, query.as_str(), true).await;
         }));
     }

@@ -605,7 +605,7 @@ mod tests {
         s.on_snapshot_generated(res);
         let snap = match *s.snap_state.borrow() {
             SnapState::Generated(ref snap) => *snap.clone(),
-            ref s => panic!("unexpected state: {:?}", s),
+            ref s => panic!("unexpected state: {s:?}"),
         };
         assert_eq!(snap.get_metadata().get_index(), 0);
         assert_eq!(snap.get_metadata().get_term(), 0);

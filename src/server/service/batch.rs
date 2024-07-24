@@ -209,7 +209,7 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
             match res {
                 Ok(Some(val)) => resp.set_value(val),
                 Ok(None) => resp.set_not_found(true),
-                Err(e) => resp.set_error(format!("{}", e)),
+                Err(e) => resp.set_error(format!("{e}")),
             }
         }
         let res = batch_commands_response::Response {

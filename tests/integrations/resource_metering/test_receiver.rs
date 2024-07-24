@@ -11,7 +11,7 @@ use super::test_suite::TestSuite;
 pub fn test_alter_receiver_address() {
     let port = alloc_port();
     let mut test_suite = TestSuite::new(resource_metering::Config {
-        receiver_address: format!("127.0.0.1:{}", port),
+        receiver_address: format!("127.0.0.1:{port}"),
         report_receiver_interval: ReadableDuration::secs(3),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),
@@ -37,7 +37,7 @@ pub fn test_alter_receiver_address() {
 
     // | Address |
     // |   o     |
-    test_suite.cfg_receiver_address(format!("127.0.0.1:{}", port));
+    test_suite.cfg_receiver_address(format!("127.0.0.1:{port}"));
     let res = test_suite.block_receive_one();
     assert!(res.contains_key("req-1"));
     assert!(res.contains_key("req-2"));
@@ -47,7 +47,7 @@ pub fn test_alter_receiver_address() {
 pub fn test_receiver_blocking() {
     let port = alloc_port();
     let mut test_suite = TestSuite::new(resource_metering::Config {
-        receiver_address: format!("127.0.0.1:{}", port),
+        receiver_address: format!("127.0.0.1:{port}"),
         report_receiver_interval: ReadableDuration::secs(3),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),
@@ -85,7 +85,7 @@ pub fn test_receiver_blocking() {
 pub fn test_receiver_shutdown() {
     let port = alloc_port();
     let mut test_suite = TestSuite::new(resource_metering::Config {
-        receiver_address: format!("127.0.0.1:{}", port),
+        receiver_address: format!("127.0.0.1:{port}"),
         report_receiver_interval: ReadableDuration::secs(3),
         max_resource_groups: 5000,
         precision: ReadableDuration::secs(1),

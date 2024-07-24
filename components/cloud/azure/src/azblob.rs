@@ -172,7 +172,7 @@ impl Config {
         {
             let blob_endpoint = match self.bucket.endpoint.as_ref() {
                 Some(s) => s.to_string(),
-                None => format!("https://{}.blob.core.windows.net", account_name),
+                None => format!("https://{account_name}.blob.core.windows.net"),
             };
             Some(
                 ConnectionStringBuilder::new()
@@ -192,7 +192,7 @@ impl Config {
         {
             let blob_endpoint = match self.bucket.endpoint.as_ref() {
                 Some(s) => s.to_string(),
-                None => format!("https://{}.blob.core.windows.net", account_name),
+                None => format!("https://{account_name}.blob.core.windows.net"),
             };
             Some(
                 ConnectionStringBuilder::new()
@@ -216,7 +216,7 @@ impl BlobConfig for Config {
         self.bucket.url("azure").map_err(|s| {
             io::Error::new(
                 io::ErrorKind::Other,
-                format!("error creating bucket url: {}", s),
+                format!("error creating bucket url: {s}"),
             )
         })
     }
@@ -311,8 +311,7 @@ impl AzureUploader {
                     if err_info.contains("busy") {
                         // server is busy, retry later
                         Err(RequestError::TimeOut(format!(
-                            "the resource is busy: {}, retry later",
-                            err_info
+                            "the resource is busy: {err_info}, retry later"
                         )))
                     } else {
                         Err(RequestError::InvalidInput(
@@ -574,7 +573,7 @@ impl AzureStorage {
                 .execute()
                 .await
                 .map(|res| res.data)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}", e)))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e}")))
         };
         let k = stream::once(t);
         let t = k.boxed().into_async_read();
@@ -679,7 +678,7 @@ mod tests {
         );
         assert_eq!(cred_str, "<client_id>, <tenant_id>, <client_secret>");
 
-        let debug_str = format!("{:?}", config);
+        let debug_str = format!("{config:?}");
         assert_eq!(debug_str.contains("<client_secret>"), false);
         assert_eq!(debug_str.contains("cGFzc3dk"), false);
 

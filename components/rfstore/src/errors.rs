@@ -152,7 +152,7 @@ pub enum Error {
 impl From<Error> for errorpb::Error {
     fn from(err: Error) -> errorpb::Error {
         let mut errorpb = errorpb::Error::default();
-        errorpb.set_message(format!("{}", err));
+        errorpb.set_message(format!("{err}"));
 
         match err {
             Error::RegionNotFound(region_id, _) => {
@@ -256,8 +256,7 @@ impl From<Error> for errorpb::Error {
             } => {
                 // Note: clients will check error type by `INGEST_OVERLAP_ERROR_TAG`.
                 errorpb.set_message(format!(
-                    "{}: region has overlap data, region {}, existed file {}, ingest file {}",
-                    INGEST_OVERLAP_ERROR_TAG, region_id, existed_file_id, ingest_file_id,
+                    "{INGEST_OVERLAP_ERROR_TAG}: region has overlap data, region {region_id}, existed file {existed_file_id}, ingest file {ingest_file_id}",
                 ));
             }
             _ => {}

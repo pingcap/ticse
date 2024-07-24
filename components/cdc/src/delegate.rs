@@ -1203,7 +1203,7 @@ mod tests {
     #[test]
     fn test_delegate_subscribe_unsubscribe() {
         let new_downstream = |id: u64, region_version: u64| {
-            let peer = format!("{}", id);
+            let peer = format!("{id}");
             let mut epoch = RegionEpoch::default();
             epoch.set_conf_ver(region_version);
             epoch.set_version(region_version);

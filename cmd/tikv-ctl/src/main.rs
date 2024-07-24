@@ -85,7 +85,7 @@ fn main() {
             } else if let Some(encoded) = opt.decode.as_deref() {
                 match Key::from_encoded(unescape(encoded)).into_raw() {
                     Ok(k) => println!("{}", escape(&k)),
-                    Err(e) => println!("decode meets error: {}", e),
+                    Err(e) => println!("decode meets error: {e}"),
                 };
             } else if let Some(decoded) = opt.encode.as_deref() {
                 println!("{}", Key::from_raw(&unescape(decoded)));
@@ -134,7 +134,7 @@ fn main() {
             }
             let infile = &file;
             let outfile = &out_file;
-            println!("infile: {}, outfile: {}", infile, outfile);
+            println!("infile: {infile}, outfile: {outfile}");
 
             let key_manager =
                 match data_key_manager_from_config(&cfg.security.encryption, &cfg.storage.data_dir)
@@ -153,10 +153,7 @@ fn main() {
 
             let mthd = from_engine_encryption_method(file_info.method);
             if mthd == EncryptionMethod::Plaintext {
-                println!(
-                    "{} is not encrypted, skip to decrypt it into {}",
-                    infile, outfile
-                );
+                println!("{infile} is not encrypted, skip to decrypt it into {outfile}");
                 println!("crc32: {}", calc_crc32(infile).unwrap());
                 return;
             }
@@ -397,16 +394,12 @@ fn main() {
                         if threads == 0 {
                             panic!("Number of threads can't be 0");
                         }
-                        println!(
-                            "Recover all, threads: {}, read_only: {}",
-                            threads, read_only
-                        );
+                        println!("Recover all, threads: {threads}, read_only: {read_only}");
                         debug_executor.recover_mvcc_all(threads, read_only);
                     } else {
                         let mut cfg = PdConfig::default();
                         println!(
-                            "Recover regions: {:?}, pd: {:?}, read_only: {}",
-                            regions, pd_urls, read_only
+                            "Recover regions: {regions:?}, pd: {pd_urls:?}, read_only: {read_only}"
                         );
                         cfg.endpoints = pd_urls;
                         if let Err(e) = cfg.validate() {
@@ -478,7 +471,7 @@ fn main() {
                             }
                             for (name, actions) in list {
                                 if actions.is_empty() {
-                                    println!("No action for fail point {}", name);
+                                    println!("No action for fail point {name}");
                                     continue;
                                 }
                                 let mut inject_req = InjectFailPointRequest::default();
@@ -640,7 +633,7 @@ fn compact_whole_cluster(
         let (from, to) = (from.clone(), to.clone());
         let cfs: Vec<String> = cfs.iter().map(|cf| cf.to_string()).collect();
         let h = thread::Builder::new()
-            .name(format!("compact-{}", addr))
+            .name(format!("compact-{addr}"))
             .spawn_wrapper(move || {
                 tikv_alloc::add_thread_memory_accessor();
                 let debug_executor = new_debug_executor(&cfg, None, false, Some(&addr), mgr);
@@ -700,17 +693,14 @@ fn run_sst_dump_command(args: Vec<String>, cfg: &TikvConfig) {
 
 fn print_bad_ssts(data_dir: &str, manifest: Option<&str>, pd_client: RpcClient, cfg: &TikvConfig) {
     let db = &cfg.infer_kv_engine_path(Some(data_dir)).unwrap();
-    println!(
-        "\nstart to print bad ssts; data_dir:{}; db:{}",
-        data_dir, db
-    );
+    println!("\nstart to print bad ssts; data_dir:{data_dir}; db:{db}");
 
     let mut args = vec![
         "sst_dump".to_string(),
         "--output_hex".to_string(),
         "--command=verify".to_string(),
     ];
-    args.push(format!("--file={}", db));
+    args.push(format!("--file={db}"));
 
     let stderr = BufferRedirect::stderr().unwrap();
     let stdout = BufferRedirect::stdout().unwrap();
@@ -749,7 +739,7 @@ fn print_bad_ssts(data_dir: &str, manifest: Option<&str>, pd_client: RpcClient, 
         // ```text
         // /path/to/db/057155.sst is corrupted: Corruption: block checksum mismatch: expected 3754995957, got 708533950  in /path/to/db/057155.sst offset 3126049 size 22724
         // ```
-        println!("corruption info:\n{}", line);
+        println!("corruption info:\n{line}");
 
         let r = Regex::new(r"/\w*\.sst").unwrap();
         let sst_file_number = match r.captures(line) {
@@ -775,10 +765,10 @@ fn print_bad_ssts(data_dir: &str, manifest: Option<&str>, pd_client: RpcClient, 
             "--hex".to_string(),
             "manifest_dump".to_string(),
         ];
-        args1.push(format!("--db={}", db));
-        args1.push(format!("--sst_file_number={}", sst_file_number));
+        args1.push(format!("--db={db}"));
+        args1.push(format!("--sst_file_number={sst_file_number}"));
         if let Some(manifest_path) = manifest {
-            args1.push(format!("--manifest={}", manifest_path));
+            args1.push(format!("--manifest={manifest_path}"));
         }
 
         let stdout = BufferRedirect::stdout().unwrap();
@@ -822,7 +812,7 @@ fn print_bad_ssts(data_dir: &str, manifest: Option<&str>, pd_client: RpcClient, 
             let r = Regex::new(r".*\n\d+:\d+\[\d+ .. \d+\]\['(\w*)' seq:\d+, type:\d+ .. '(\w*)' seq:\d+, type:\d+\] at level \d+").unwrap();
             let matches = match r.captures(&output) {
                 None => {
-                    println!("sst start key format is not correct: {}", output);
+                    println!("sst start key format is not correct: {output}");
                     continue;
                 }
                 Some(v) => v,
@@ -865,10 +855,7 @@ fn print_bad_ssts(data_dir: &str, manifest: Option<&str>, pd_client: RpcClient, 
         } else {
             // it is expected when the sst is output of a compaction and the sst isn't added
             // to manifest yet.
-            println!(
-                "sst {} is not found in manifest: {}",
-                sst_file_number, output
-            );
+            println!("sst {sst_file_number} is not found in manifest: {output}");
         }
     }
     println!("--------------------------------------------------------");
@@ -899,7 +886,7 @@ fn print_overlap_region_and_suggestions(
             Ok(r) => r,
         };
         regions_to_print.push(region.clone());
-        println!("{:?}", region);
+        println!("{region:?}");
         if region.get_end_key() > end || region.get_end_key().is_empty() {
             break;
         }
@@ -907,10 +894,7 @@ fn print_overlap_region_and_suggestions(
     }
 
     println!("\nrefer operations:");
-    println!(
-        "tikv-ctl ldb --db={} unsafe_remove_sst_file {}",
-        db, sst_file_number
-    );
+    println!("tikv-ctl ldb --db={db} unsafe_remove_sst_file {sst_file_number}");
     for region in regions_to_print {
         println!(
             "tikv-ctl --data-dir={} tombstone -r {} -p <endpoint>",
@@ -928,5 +912,5 @@ fn flush_std_buffer_to_log(
     let mut out = String::new();
     err_buffer.read_to_string(&mut err).unwrap();
     out_buffer.read_to_string(&mut out).unwrap();
-    println!("{}, err redirect:{}, out redirect:{}", msg, err, out);
+    println!("{msg}, err redirect:{err}, out redirect:{out}");
 }

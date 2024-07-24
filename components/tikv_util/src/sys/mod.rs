@@ -139,8 +139,7 @@ fn limit_cpu_cores_quota_by_env_var(quota: f64) -> f64 {
 
 fn read_size_in_cache(level: usize, field: &str) -> Option<u64> {
     std::fs::read_to_string(format!(
-        "/sys/devices/system/cpu/cpu0/cache/index{}/{}",
-        level, field
+        "/sys/devices/system/cpu/cpu0/cache/index{level}/{field}"
     ))
     .ok()
     .and_then(|s| s.parse::<ReadableSize>().ok())

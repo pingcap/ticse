@@ -177,15 +177,15 @@ fn get_del_prefix_shard_count(kvengine: &kvengine::Engine) -> usize {
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("xkey_{:03}", i).into_bytes()
+    format!("xkey_{i:03}").into_bytes()
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:03}", i).into_bytes()
+    format!("val_{i:03}").into_bytes()
 }
 
 fn i_to_key_with_prefix(i: usize) -> Vec<u8> {
-    format!("x123key_{:03}", i).into_bytes()
+    format!("x123key_{i:03}").into_bytes()
 }
 
 fn get_keyspace_id(keyspace: &[u8]) -> u32 {

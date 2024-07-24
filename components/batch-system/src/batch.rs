@@ -611,14 +611,14 @@ where
     {
         for i in 0..self.pool_size {
             self.start_poller(
-                thd_name!(format!("{}-{}", name_prefix, i)),
+                thd_name!(format!("{name_prefix}-{i}")),
                 Priority::Normal,
                 &mut builder,
             );
         }
         for i in 0..self.low_priority_pool_size {
             self.start_poller(
-                thd_name!(format!("{}-low-{}", name_prefix, i)),
+                thd_name!(format!("{name_prefix}-low-{i}")),
                 Priority::Low,
                 &mut builder,
             );

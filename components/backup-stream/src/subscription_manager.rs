@@ -439,7 +439,7 @@ where
                             let msg = Task::FatalError(
                                 TaskSelector::ByRange(start, end),
                                 Box::new(Error::Contextual {
-                                    context: format!("retry meet error, origin error is {}", err),
+                                    context: format!("retry meet error, origin error is {err}"),
                                     inner_error: Box::new(e),
                                 }),
                             );
@@ -630,7 +630,7 @@ where
         if let Err(err) = s {
             let region_id = err.0.region.get_id();
             annotate!(err, "BUG: scan_pool closed")
-                .report(format!("during initial scanning for region {}", region_id));
+                .report(format!("during initial scanning for region {region_id}"));
         }
     }
 

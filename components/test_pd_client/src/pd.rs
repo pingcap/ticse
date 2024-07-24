@@ -1899,7 +1899,7 @@ impl PdClient for TestPdClient {
         let stats = cluster.store_stats.get(&store_id);
         ready(match stats {
             Some(s) => Ok(s.clone()),
-            None => Err(Error::StoreTombstone(format!("store_id:{}", store_id))),
+            None => Err(Error::StoreTombstone(format!("store_id:{store_id}"))),
         })
         .boxed()
     }
@@ -2236,7 +2236,7 @@ mod tests {
                 .into_iter()
                 .map(|x| x.get_region().get_id())
                 .collect::<Vec<_>>();
-            assert_eq!(region_ids, expected, "case {}", i);
+            assert_eq!(region_ids, expected, "case {i}");
         }
     }
 

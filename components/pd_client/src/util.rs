@@ -1621,7 +1621,7 @@ mod test {
             if i == i32::MIN || i == i32::MAX {
                 vec![]
             } else {
-                format!("{:04}", i).into_bytes()
+                format!("{i:04}").into_bytes()
             }
         };
         let mk_region = |start: i32, end: i32| -> metapb::Region {
@@ -1693,7 +1693,7 @@ mod test {
 
         for (idx, (start, end, regions, expect_success)) in cases.into_iter().enumerate() {
             let result = check_regions_boundary(&mk_key(start), &mk_key(end), true, &regions);
-            assert_eq!(result.is_ok(), expect_success, "case {}", idx);
+            assert_eq!(result.is_ok(), expect_success, "case {idx}");
         }
     }
 }

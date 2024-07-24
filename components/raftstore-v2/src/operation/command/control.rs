@@ -155,10 +155,10 @@ impl ProposalControl {
             (epoch_state.check_ver && cmd.epoch_state.change_ver)
                 || (epoch_state.check_conf_ver && cmd.epoch_state.change_conf_ver)
         });
-        assert!(conflict_cmd.is_none(), "{:?}", conflict_cmd);
+        assert!(conflict_cmd.is_none(), "{conflict_cmd:?}");
 
         if let Some(cmd) = self.proposed_admin_cmd.back() {
-            assert!(cmd.index < index, "{:?} {}", cmd, index);
+            assert!(cmd.index < index, "{cmd:?} {index}");
         }
         self.proposed_admin_cmd
             .push_back(ProposedAdminCmd::new(cmd_type, epoch_state, index));
@@ -371,8 +371,7 @@ mod tests {
             let res = futures::executor::block_on(sub.result()).unwrap();
             assert!(
                 res.get_header().get_error().has_epoch_not_match(),
-                "{:?}",
-                res
+                "{res:?}"
             );
         }
 
@@ -383,11 +382,7 @@ mod tests {
         control.maybe_update_term(13);
         assert!(control.check_conflict(None).is_none());
         let res = futures::executor::block_on(sub.result()).unwrap();
-        assert!(
-            res.get_header().get_error().has_stale_command(),
-            "{:?}",
-            res
-        );
+        assert!(res.get_header().get_error().has_stale_command(), "{res:?}");
 
         // Should invoke callbacks when it's dropped.
         control.record_proposed_admin(AdminCmdType::BatchSplit, 9);
@@ -395,11 +390,7 @@ mod tests {
         control.check_conflict(None).unwrap().delay_channel(ch);
         drop(control);
         let res = futures::executor::block_on(sub.result()).unwrap();
-        assert!(
-            res.get_header().get_error().has_stale_command(),
-            "{:?}",
-            res
-        );
+        assert!(res.get_header().get_error().has_stale_command(), "{res:?}");
     }
 
     #[test]

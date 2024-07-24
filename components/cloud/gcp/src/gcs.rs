@@ -126,7 +126,7 @@ impl BlobConfig for Config {
         self.bucket.url("gcs").map_err(|s| {
             io::Error::new(
                 io::ErrorKind::Other,
-                format!("error creating bucket url: {}", s),
+                format!("error creating bucket url: {s}"),
             )
         })
     }
@@ -155,10 +155,10 @@ trait ResultExt {
 impl<T, E: Display> ResultExt for Result<T, E> {
     type Ok = T;
     fn or_io_error<D: Display>(self, msg: D) -> io::Result<T> {
-        self.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{}: {}", msg, e)))
+        self.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{msg}: {e}")))
     }
     fn or_invalid_input<D: Display>(self, msg: D) -> io::Result<T> {
-        self.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: {}", msg, e)))
+        self.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{msg}: {e}")))
     }
 }
 
@@ -184,11 +184,11 @@ impl From<RequestError> for io::Error {
     fn from(err: RequestError) -> Self {
         match err {
             RequestError::Hyper(e, msg) => {
-                Self::new(io::ErrorKind::InvalidInput, format!("HTTP {}: {}", msg, e))
+                Self::new(io::ErrorKind::InvalidInput, format!("HTTP {msg}: {e}"))
             }
             RequestError::OAuth(tame_oauth::Error::Io(e), _) => e,
             RequestError::OAuth(tame_oauth::Error::HttpStatus(sc), msg) => {
-                let fmt = format!("GCS OAuth: {}: {}", msg, sc);
+                let fmt = format!("GCS OAuth: {msg}: {sc}");
                 match sc.as_u16() {
                     401 | 403 => Self::new(io::ErrorKind::PermissionDenied, fmt),
                     404 => Self::new(io::ErrorKind::NotFound, fmt),
@@ -198,19 +198,19 @@ impl From<RequestError> for io::Error {
             }
             RequestError::OAuth(tame_oauth::Error::AuthError(e), msg) => Self::new(
                 io::ErrorKind::PermissionDenied,
-                format!("authorization failed: {}: {}", msg, e),
+                format!("authorization failed: {msg}: {e}"),
             ),
             RequestError::OAuth(e, msg) => Self::new(
                 io::ErrorKind::InvalidInput,
-                format!("oauth failed: {}: {}", msg, e),
+                format!("oauth failed: {msg}: {e}"),
             ),
             RequestError::Gcs(e) => Self::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid GCS request: {}", e),
+                format!("invalid GCS request: {e}"),
             ),
             RequestError::InvalidEndpoint(e) => Self::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid GCS endpoint URI: {}", e),
+                format!("invalid GCS endpoint URI: {e}"),
             ),
         }
     }
@@ -266,7 +266,7 @@ impl GcsStorage {
 
     fn maybe_prefix_key(&self, key: &str) -> String {
         if let Some(prefix) = &self.config.bucket.prefix {
-            return format!("{}/{}", prefix, key);
+            return format!("{prefix}/{key}");
         }
         key.to_owned()
     }
@@ -380,7 +380,7 @@ impl GcsStorage {
                         Ok(response.into_body().map_err(|e| {
                             io::Error::new(
                                 io::ErrorKind::Other,
-                                format!("download from GCS error: {}", e),
+                                format!("download from GCS error: {e}"),
                             )
                         }))
                     } else {
@@ -541,7 +541,7 @@ mod tests {
     fn test_change_host() {
         let host = StringNonEmpty::static_str("http://localhost:4443");
         assert_eq!(
-            &change_host(&host, &format!("{}/storage/v1/foo", GOOGLE_APIS)).unwrap(),
+            &change_host(&host, &format!("{GOOGLE_APIS}/storage/v1/foo")).unwrap(),
             "http://localhost:4443/storage/v1/foo"
         );
 
@@ -558,7 +558,7 @@ mod tests {
             "http://example.com/storage/v1"
         );
         assert_eq!(
-            &change_host(&endpoint, &format!("{}/foo", h2)).unwrap(),
+            &change_host(&endpoint, &format!("{h2}/foo")).unwrap(),
             "http://example.com/storage/v1/foo"
         );
         assert_matches!(&change_host(&endpoint, "foo"), None);
@@ -566,13 +566,13 @@ mod tests {
         // if we get the endpoint with suffix "/storage/v1/"
         let endpoint = StringNonEmpty::static_str("http://example.com/storage/v1/");
         assert_eq!(
-            &change_host(&endpoint, &format!("{}/foo", h2)).unwrap(),
+            &change_host(&endpoint, &format!("{h2}/foo")).unwrap(),
             "http://example.com/storage/v1/foo"
         );
 
         let endpoint = StringNonEmpty::static_str("http://example.com/upload/storage/v1/");
         assert_eq!(
-            &change_host(&endpoint, &format!("{}/foo", h2)).unwrap(),
+            &change_host(&endpoint, &format!("{h2}/foo")).unwrap(),
             "http://example.com/storage/v1/foo"
         );
     }

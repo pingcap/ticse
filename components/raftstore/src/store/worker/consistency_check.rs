@@ -39,7 +39,7 @@ impl<S: Snapshot> Display for Task<S> {
         match *self {
             Task::ComputeHash {
                 ref region, index, ..
-            } => write!(f, "Compute Hash Task for {:?} at {}", region, index),
+            } => write!(f, "Compute Hash Task for {region:?} at {index}"),
         }
     }
 }

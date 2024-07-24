@@ -2576,7 +2576,7 @@ where
                     // new_split_peer.result so that we will skip this region in later
                     // executions.
                     already_exist_regions.push((*region_id, new_split_peer.peer_id));
-                    new_split_peer.result = Some(format!("state {:?} exist in kv engine", state));
+                    new_split_peer.result = Some(format!("state {state:?} exist in kv engine"));
                 }
                 e => panic!(
                     "{} failed to get regions state of {}: {:?}",
@@ -3107,7 +3107,7 @@ pub fn check_sst_for_ingestion(sst: &SstMeta, region: &Region) -> Result<()> {
     if epoch.get_conf_ver() != region_epoch.get_conf_ver()
         || epoch.get_version() != region_epoch.get_version()
     {
-        let error = format!("{:?} != {:?}", epoch, region_epoch);
+        let error = format!("{epoch:?} != {region_epoch:?}");
         return Err(Error::EpochNotMatch(error, vec![region.clone()]));
     }
 
@@ -3486,14 +3486,14 @@ where
             Msg::Noop => write!(f, "noop"),
             Msg::Destroy(ref d) => write!(f, "[region {}] destroy", d.region_id),
             Msg::Snapshot(GenSnapTask { region_id, .. }) => {
-                write!(f, "[region {}] requests a snapshot", region_id)
+                write!(f, "[region {region_id}] requests a snapshot")
             }
             Msg::Change {
                 cmd: ChangeObserver { region_id, .. },
                 ..
-            } => write!(f, "[region {}] change cmd", region_id),
+            } => write!(f, "[region {region_id}] change cmd"),
             #[cfg(any(test, feature = "testexport"))]
-            Msg::Validate(region_id, _) => write!(f, "[region {}] validate", region_id),
+            Msg::Validate(region_id, _) => write!(f, "[region {region_id}] validate"),
         }
     }
 }
@@ -5743,7 +5743,7 @@ mod tests {
             let mut entries = Vec::with_capacity(count);
             for i in 0..count {
                 let put_entry = EntryBuilder::new(idx + i as u64, 3)
-                    .put(format!("k{:03}", i).as_ref(), &vec![0; size - 4])
+                    .put(format!("k{i:03}").as_ref(), &vec![0; size - 4])
                     .epoch(1, 3)
                     .build();
                 entries.push(put_entry);
@@ -5838,7 +5838,7 @@ mod tests {
         let mut keys = Vec::new();
         let keys_count = 1 << 5;
         for i in 0..keys_count {
-            keys.push(format!("k1/{:02}", i).as_bytes().to_vec());
+            keys.push(format!("k1/{i:02}").as_bytes().to_vec());
         }
         let mut expected_vals = Vec::new();
         expected_vals.resize(keys_count, Vec::new());

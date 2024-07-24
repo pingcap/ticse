@@ -399,10 +399,10 @@ impl StatusServer {
                 // join inline functions with '--'
                 let f = syms.join("--");
                 // should be <hex address> <function name>
-                text.push_str(format!("{:#x} {}\n", addr, f).as_str());
+                text.push_str(format!("{addr:#x} {f}\n").as_str());
             } else {
                 info!("can't resolve mapped addr: {:#x}", addr);
-                text.push_str(format!("{:#x} ??\n", addr).as_str());
+                text.push_str(format!("{addr:#x} ??\n").as_str());
             }
         }
         let response = Response::builder()
@@ -429,7 +429,7 @@ impl StatusServer {
             Ok(change) => match cfg_controller.update(change) {
                 Err(e) => make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to update, error: {:?}", e),
+                    format!("failed to update, error: {e:?}"),
                 ),
                 Ok(_) => {
                     let mut resp = Response::default();
@@ -439,7 +439,7 @@ impl StatusServer {
             },
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to decode, error: {:?}", e),
+                format!("failed to decode, error: {e:?}"),
             ),
         })
     }
@@ -623,7 +623,7 @@ impl StatusServer {
             }
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to decode, error: {:?}", e),
+                format!("failed to decode, error: {e:?}"),
             ),
         })
     }
@@ -661,7 +661,7 @@ impl StatusServer {
         let res = match fut.await {
             Ok(res) => res,
             Err(e) => {
-                let err_msg = format!("{} ingest_files channel error: {:?}", shard_id, e);
+                let err_msg = format!("{shard_id} ingest_files channel error: {e:?}");
                 error!("{}", err_msg);
                 // Return "not leader" to let callers retry.
                 let mut errpb = kvproto::errorpb::Error::default();
@@ -752,12 +752,12 @@ impl StatusServer {
                 Ok(chunk) => Response::builder().body(Body::from(chunk)).unwrap(),
                 Err(err) => {
                     error!("rfengine_wal_chunk error: {}", err);
-                    make_response(StatusCode::BAD_REQUEST, format!("bad request {}", err))
+                    make_response(StatusCode::BAD_REQUEST, format!("bad request {err}"))
                 }
             },
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
+                format!("Internal Server Error {e}"),
             ),
         })
     }
@@ -803,14 +803,14 @@ impl StatusServer {
                     let cs = load_raft_engine_meta(&rf, peer_id);
                     if cs.is_none() {
                         return Ok(bad_request_resp(
-                            format!("region {} peer {} not exists", region_id, peer_id).as_str(),
+                            format!("region {region_id} peer {peer_id} not exists").as_str(),
                         ));
                     }
                     vec![(peer_id, region_id, cs.unwrap().shard_ver)]
                 }
                 None => {
                     return Ok(bad_request_resp(
-                        format!("region {} not exists", region_id).as_str(),
+                        format!("region {region_id} not exists").as_str(),
                     ));
                 }
             }
@@ -847,7 +847,7 @@ impl StatusServer {
             );
             if shard_stats.id != 0 {
                 return Ok(bad_request_resp(
-                    format!("region {} not in blacklist", region_id).as_str(),
+                    format!("region {region_id} not in blacklist").as_str(),
                 ));
             }
 
@@ -855,11 +855,7 @@ impl StatusServer {
                 Some(state) => state,
                 None => {
                     return Ok(bad_request_resp(
-                        format!(
-                            "region {} peer {} raft state not exists",
-                            region_id, peer_id
-                        )
-                        .as_str(),
+                        format!("region {region_id} peer {peer_id} raft state not exists").as_str(),
                     ));
                 }
             };
@@ -879,7 +875,7 @@ impl StatusServer {
                 Some(meta) => meta,
                 None => {
                     return Ok(bad_request_resp(
-                        format!("peer {} kv engine meta not exists", peer_id).as_str(),
+                        format!("peer {peer_id} kv engine meta not exists").as_str(),
                     ));
                 }
             };
@@ -942,7 +938,7 @@ impl StatusServer {
 
         Ok(make_response(
             StatusCode::OK,
-            format!("{} region(s) clear success\n", target_regions_len),
+            format!("{target_regions_len} region(s) clear success\n"),
         ))
     }
 
@@ -987,14 +983,14 @@ impl StatusServer {
                     let cs = load_raft_engine_meta(&rf, peer_id);
                     if cs.is_none() {
                         return Ok(not_found_resp(
-                            format!("region {} peer {} not exists", region_id, peer_id).as_str(),
+                            format!("region {region_id} peer {peer_id} not exists").as_str(),
                         ));
                     }
                     vec![region_id]
                 }
                 None => {
                     return Ok(not_found_resp(
-                        format!("region {} not exists", region_id).as_str(),
+                        format!("region {region_id} not exists").as_str(),
                     ));
                 }
             }
@@ -1046,10 +1042,7 @@ impl StatusServer {
         let _ = futures::future::join_all(region_futures).await;
         Ok(make_response(
             StatusCode::OK,
-            format!(
-                "trigger manual major compaction on region(s) {:?} success",
-                target_regions
-            ),
+            format!("trigger manual major compaction on region(s) {target_regions:?} success"),
         ))
     }
 
@@ -1114,13 +1107,13 @@ impl StatusServer {
                     error!("{}: backup failed {:?}", store_ident.store_id, &err);
                     make_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Internal Server Error {}", err),
+                        format!("Internal Server Error {err}"),
                     )
                 }
             },
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
+                format!("Internal Server Error {e}"),
             ),
         })
     }
@@ -1296,7 +1289,7 @@ impl StatusServer {
         let res = match fut.await {
             Ok(res) => res,
             Err(e) => {
-                let err_msg = format!("{} restore_shard channel error: {:?}", shard_id, e);
+                let err_msg = format!("{shard_id} restore_shard channel error: {e:?}");
                 error!("{}", err_msg);
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
@@ -1352,7 +1345,7 @@ impl StatusServer {
         let schema_file = match engine.load_schema_file(file_id).await {
             Ok(file) => file,
             Err(e) => {
-                let msg = format!("failed to load schema file {:?}", e);
+                let msg = format!("failed to load schema file {e:?}");
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
             }
         };
@@ -1441,7 +1434,7 @@ impl StatusServer {
             Err(e) => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid request body: {:?}", e),
+                    format!("invalid request body: {e:?}"),
                 ));
             }
         };
@@ -1451,7 +1444,7 @@ impl StatusServer {
             _ => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid range: [{}, {})", start, end),
+                    format!("invalid range: [{start}, {end})"),
                 ));
             }
         };
@@ -1468,7 +1461,7 @@ impl StatusServer {
         match future.await {
             Ok(resp) => {
                 let body = if debug {
-                    format!("{:?}", resp).into_bytes()
+                    format!("{resp:?}").into_bytes()
                 } else {
                     resp.write_to_bytes().unwrap()
                 };
@@ -1476,7 +1469,7 @@ impl StatusServer {
             }
             Err(e) => Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
+                format!("Internal Server Error {e}"),
             )),
         }
     }
@@ -1498,7 +1491,7 @@ impl StatusServer {
             Err(e) => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
-                    format!("invalid request body: {:?}", e),
+                    format!("invalid request body: {e:?}"),
                 ));
             }
         };
@@ -1512,7 +1505,7 @@ impl StatusServer {
         match future.await {
             Ok(resp) => {
                 let body = if debug {
-                    format!("{:?}", resp).into_bytes()
+                    format!("{resp:?}").into_bytes()
                 } else {
                     resp.write_to_bytes().unwrap()
                 };
@@ -1520,7 +1513,7 @@ impl StatusServer {
             }
             Err(e) => Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", e),
+                format!("Internal Server Error {e}"),
             )),
         }
     }
@@ -1876,7 +1869,7 @@ where
 async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Response<Body>> {
     let path = req.uri().path().to_owned();
     let method = req.method().to_owned();
-    let fail_path = format!("{}/", FAIL_POINTS_REQUEST_PATH);
+    let fail_path = format!("{FAIL_POINTS_REQUEST_PATH}/");
     let fail_path_has_sub_path: bool = path.starts_with(&fail_path);
 
     match (method, fail_path_has_sub_path) {
@@ -1910,7 +1903,7 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
                     .body(e.into())
                     .unwrap());
             }
-            let body = format!("Added fail point with name: {}, actions: {}", name, actions);
+            let body = format!("Added fail point with name: {name}, actions: {actions}");
             Ok(Response::new(body.into()))
         }
         (Method::DELETE, true) => {
@@ -1923,7 +1916,7 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
             };
 
             fail::remove(name);
-            let body = format!("Deleted fail point with name: {}", name);
+            let body = format!("Deleted fail point with name: {name}");
             Ok(Response::new(body.into()))
         }
         (Method::GET, _) => {
@@ -1940,7 +1933,7 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
             // From here path is either /fail or /fail/, return lists of fail points
             let list: Vec<String> = fail::list()
                 .into_iter()
-                .map(move |(name, actions)| format!("{}={}", name, actions))
+                .map(move |(name, actions)| format!("{name}={actions}"))
                 .collect();
             let list = list.join("\n");
             Ok(Response::new(list.into()))
@@ -1976,8 +1969,8 @@ fn decode_json(
         let mut dst = std::collections::HashMap::new();
         for (k, v) in map.into_iter() {
             let v = match v {
-                Value::Bool(v) => format!("{}", v),
-                Value::Number(v) => format!("{}", v),
+                Value::Bool(v) => format!("{v}"),
+                Value::Number(v) => format!("{v}"),
                 Value::String(v) => v,
                 Value::Array(_) => return Err("array type are not supported".to_owned().into()),
                 _ => return Err("wrong format".to_owned().into()),

@@ -94,10 +94,10 @@ pub fn restore_tikv(
         match check_store_id_exists(&s3fs_clone, new_store_id) {
             Ok(false) => {}
             Ok(true) => {
-                panic!("new store id {} already exists", new_store_id);
+                panic!("new store id {new_store_id} already exists");
             }
             Err(e) => {
-                panic!("check store id failed: {}", e);
+                panic!("check store id failed: {e}");
             }
         }
     });

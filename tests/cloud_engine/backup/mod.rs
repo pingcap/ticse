@@ -221,8 +221,8 @@ fn must_kv_put(client: &mut ClusterClient, key_count: usize, versions: usize) {
             let limit = cmp::min(key_count, j + batch_size);
             client.put_kv(
                 j..limit,
-                |i| format!("xkey_{}", i).into_bytes(),
-                |i| format!("value_{}", i).repeat(50).into_bytes(),
+                |i| format!("xkey_{i}").into_bytes(),
+                |i| format!("value_{i}").repeat(50).into_bytes(),
             );
             j = limit;
         }
@@ -277,7 +277,7 @@ pub fn name_to_cf(name: &str) -> CfName {
 
 pub fn make_unique_dir(path: &Path) -> PathBuf {
     let uid: u64 = rand::thread_rng().gen();
-    let tmp_suffix = format!("{:016x}", uid);
+    let tmp_suffix = format!("{uid:016x}");
     let unique = path.join(tmp_suffix);
     fs::create_dir_all(&unique).unwrap();
     unique

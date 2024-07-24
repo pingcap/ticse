@@ -795,7 +795,7 @@ async fn start<S, R>(
                 back_end.clear_pending_message("resolve");
                 error_unknown!(?e; "resolve store address failed"; "store_id" => back_end.store_id,);
                 // TOMBSTONE
-                if format!("{}", e).contains("has been removed") {
+                if format!("{e}").contains("has been removed") {
                     let mut pool = pool.lock().unwrap();
                     if let Some(s) = pool.connections.remove(&(back_end.store_id, conn_id)) {
                         s.set_conn_state(ConnState::Disconnected);
@@ -1030,7 +1030,7 @@ where
                     let sid: u64 = sid.parse().unwrap();
                     if sid == store_id {
                         // Forbid building new connections.
-                        fail::cfg(_ON_RESOLVE_FP, &format!("1*return({})", sid)).unwrap();
+                        fail::cfg(_ON_RESOLVE_FP, &format!("1*return({sid})")).unwrap();
                         self.cache.remove(&(store_id, conn_id));
                         self.pool
                             .lock()

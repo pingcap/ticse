@@ -418,7 +418,7 @@ where
 
             if let Err(e) = importer.remove_dir(req.get_prefix()) {
                 let mut import_err = kvproto::import_sstpb::Error::default();
-                import_err.set_message(format!("failed to remove directory: {}", e));
+                import_err.set_message(format!("failed to remove directory: {e}"));
                 resp.set_error(import_err);
             }
             sst_importer::metrics::IMPORTER_APPLY_DURATION
@@ -550,7 +550,7 @@ where
                         Ok(_) => futs.push(future),
                         Err(e) => {
                             let mut import_err = kvproto::import_sstpb::Error::default();
-                            import_err.set_message(format!("failed to send raft command: {}", e));
+                            import_err.set_message(format!("failed to send raft command: {e}"));
                             apply_resp.set_error(import_err);
                         }
                     }
@@ -568,7 +568,7 @@ where
                 match x {
                     Err(e) => {
                         let mut import_err = kvproto::import_sstpb::Error::default();
-                        import_err.set_message(format!("failed to complete raft command: {}", e));
+                        import_err.set_message(format!("failed to complete raft command: {e}"));
                         resp.set_error(import_err);
                     }
                     Ok(r) => {
@@ -1216,7 +1216,7 @@ mod test {
                 .collect();
             for req in c.expected_reqs.iter() {
                 let r = req1.remove(key_from_request(req));
-                assert_eq!(r.as_ref(), Some(req), "{:?}", c);
+                assert_eq!(r.as_ref(), Some(req), "{c:?}");
             }
             assert!(req1.is_empty(), "{:?}\ncase = {:?}", req1, c);
         }

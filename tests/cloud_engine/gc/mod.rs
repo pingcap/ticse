@@ -62,11 +62,11 @@ fn test_local_file_gc() {
 }
 
 fn gen_key(i: usize) -> Vec<u8> {
-    format!("xkey_{:08}", i).into_bytes()
+    format!("xkey_{i:08}").into_bytes()
 }
 
 fn gen_val(i: usize) -> Vec<u8> {
-    format!("val_{:08}", i).into_bytes()
+    format!("val_{i:08}").into_bytes()
 }
 
 #[test]

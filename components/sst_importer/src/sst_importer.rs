@@ -646,7 +646,7 @@ impl SstImporter {
     ) -> Result<CacheKvFile> {
         let offset = meta.get_range_offset();
         let src_name = meta.get_name();
-        let dst_name = format!("{}_{}", src_name, offset);
+        let dst_name = format!("{src_name}_{offset}");
         let path = self.dir.get_import_path(&dst_name)?;
         let start = Instant::now();
         let sha256 = meta.get_sha256().to_vec();
@@ -1304,7 +1304,7 @@ mod tests {
         let mut ingested = Vec::new();
 
         for (i, &range) in cases.iter().enumerate() {
-            let path = temp_dir.path().join(format!("{}.sst", i));
+            let path = temp_dir.path().join(format!("{i}.sst"));
             let (meta, data) = gen_sst_file(path, range);
 
             let mut f = dir.create(&meta, key_manager.clone()).unwrap();

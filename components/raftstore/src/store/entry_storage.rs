@@ -452,10 +452,7 @@ fn validate_states<ER: RaftEngine>(
     let mut commit_index = raft_state.get_hard_state().get_commit();
     let recorded_commit_index = apply_state.get_commit_index();
     let state_str = || -> String {
-        format!(
-            "region {}, raft state {:?}, apply state {:?}",
-            region_id, raft_state, apply_state
-        )
+        format!("region {region_id}, raft state {raft_state:?}, apply state {apply_state:?}")
     };
     // The commit index of raft state may be less than the recorded commit index.
     // If so, forward the commit index.
@@ -675,8 +672,7 @@ impl<EK: KvEngine, ER: RaftEngine> EntryStorage<EK, ER> {
     fn check_range(&self, low: u64, high: u64) -> raft::Result<()> {
         if low > high {
             return Err(storage_error(format!(
-                "low: {} is greater that high: {}",
-                low, high
+                "low: {low} is greater that high: {high}"
             )));
         } else if low <= self.truncated_index() {
             return Err(raft::Error::Store(StorageError::Compacted));

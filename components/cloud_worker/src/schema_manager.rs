@@ -845,7 +845,7 @@ fn read_schema_file_from_local<P: AsRef<Path>>(
         u64::from_str_radix(latest_schema_filename.strip_suffix(".schema").unwrap(), 16)?
     };
 
-    let file_path = dir.join(format!("{:016x}.schema", file_id));
+    let file_path = dir.join(format!("{file_id:016x}.schema"));
     let local_file = Arc::new(LocalFile::open(file_id, file_path.as_path(), false)?);
     let file = SchemaFile::open(local_file)?;
     Ok(Some(file))
@@ -858,8 +858,8 @@ fn write_schema_file_to_local<P: AsRef<Path>>(
     data: Bytes,
 ) -> Result<()> {
     let dir = base_dir.as_ref().join(keyspace_id.to_string());
-    let filename = format!("{:016x}.schema", id);
-    let tmp_file = format!("{:016x}.schema.tmp", id);
+    let filename = format!("{id:016x}.schema");
+    let tmp_file = format!("{id:016x}.schema.tmp");
     let file_path = dir.join(filename);
     let tmp_file_path = dir.join(tmp_file);
     fs::create_dir_all(dir)?;
@@ -875,7 +875,7 @@ fn remove_schema_file_from_local<P: AsRef<Path>>(
 ) -> Result<()> {
     let dir = base_dir.as_ref().join(keyspace_id.to_string());
     for file_id in file_ids {
-        let filename = format!("{:016x}.schema", file_id);
+        let filename = format!("{file_id:016x}.schema");
         let file_path = dir.join(filename);
         fs::remove_file(file_path.as_path())?;
     }
@@ -883,7 +883,7 @@ fn remove_schema_file_from_local<P: AsRef<Path>>(
 }
 
 fn write_meta_file_to_local<P: AsRef<Path>>(dir: P, data: Bytes) -> Result<()> {
-    let tmp_file = format!("{}.tmp", META_FILE_NAME);
+    let tmp_file = format!("{META_FILE_NAME}.tmp");
     let file_path = dir.as_ref().join(META_FILE_NAME);
     let tmp_file_path = dir.as_ref().join(tmp_file);
     fs::create_dir_all(dir)?;
@@ -904,8 +904,7 @@ pub async fn broadcast_schema_update_to_all_stores(
         let status_addr = store.get_status_address();
         let uri = security_mgr
             .build_uri(format!(
-                "{}/schema_file?keyspace_id={}&file_id={}",
-                status_addr, keyspace_id, file_id
+                "{status_addr}/schema_file?keyspace_id={keyspace_id}&file_id={file_id}"
             ))
             .unwrap();
         let req = || Request::post(uri.clone()).body(Body::empty()).unwrap();
@@ -928,7 +927,7 @@ async fn get_keyspace_stats_from_store(
 ) -> Result<Vec<ShardStatsLite>> {
     let status_addr = store.get_status_address();
     let uri = security_mgr
-        .build_uri(format!("{}/kvengine/active_lite", status_addr))
+        .build_uri(format!("{status_addr}/kvengine/active_lite"))
         .unwrap();
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
     let resp_bytes = send_request_to_store_with_retry(req, store, security_mgr, timeout).await?;
@@ -962,11 +961,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _ = fs::create_dir_all(dir.path());
         for i in 50..=100 {
-            let filename = format!("{:016x}.schema", i);
+            let filename = format!("{i:016x}.schema");
             fs::write(dir.path().join(filename), "test").unwrap();
         }
         for i in 0..50 {
-            let filename = format!("{:016x}.schema", i);
+            let filename = format!("{i:016x}.schema");
             fs::write(dir.path().join(filename), "test").unwrap();
         }
         let latest_file = find_latest_schema_file(dir.path()).unwrap();

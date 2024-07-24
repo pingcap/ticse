@@ -515,8 +515,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Int vector",
-                    flag
+                    "Unsupported datum flag {flag} for Int vector"
                 )));
             }
         }
@@ -558,8 +557,7 @@ impl Column {
             datum::VAR_UINT_FLAG => self.append_u64(raw_datum.read_datum_payload_var_u64()?)?,
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Int vector",
-                    flag
+                    "Unsupported datum flag {flag} for Int vector"
                 )));
             }
         }
@@ -595,8 +593,7 @@ impl Column {
             )?,
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Bit vector",
-                    flag
+                    "Unsupported datum flag {flag} for Bit vector"
                 )));
             }
         }
@@ -629,8 +626,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Real vector",
-                    flag
+                    "Unsupported datum flag {flag} for Real vector"
                 )));
             }
         }
@@ -662,8 +658,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Real vector",
-                    flag
+                    "Unsupported datum flag {flag} for Real vector"
                 )));
             }
         }
@@ -717,8 +712,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Bytes vector",
-                    flag
+                    "Unsupported datum flag {flag} for Bytes vector"
                 )));
             }
         }
@@ -771,8 +765,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for DateTime vector.",
-                    flag
+                    "Unsupported datum flag {flag} for DateTime vector."
                 )));
             }
         }
@@ -820,8 +813,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Duration vector",
-                    flag
+                    "Unsupported datum flag {flag} for Duration vector"
                 )));
             }
         }
@@ -863,8 +855,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Decimal vector",
-                    flag
+                    "Unsupported datum flag {flag} for Decimal vector"
                 )));
             }
         }
@@ -906,8 +897,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Json vector",
-                    flag
+                    "Unsupported datum flag {flag} for Json vector"
                 )));
             }
         }
@@ -941,8 +931,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for VectorFloat32 vector",
-                    flag
+                    "Unsupported datum flag {flag} for VectorFloat32 vector"
                 )));
             }
         }
@@ -991,8 +980,7 @@ impl Column {
             }
             _ => {
                 return Err(Error::InvalidDataType(format!(
-                    "Unsupported datum flag {} for Enum vector",
-                    flag
+                    "Unsupported datum flag {flag} for Enum vector"
                 )));
             }
         }

@@ -27,7 +27,7 @@ fn check_available<T: Simulator>(cluster: &mut Cluster<T>) {
     let value = vec![0; 1024];
     for i in 0..1000 {
         let last_available = stats.get_available();
-        cluster.must_put(format!("k{}", i).as_bytes(), &value);
+        cluster.must_put(format!("k{i}").as_bytes(), &value);
         engine.flush_cfs(true).unwrap();
         sleep_ms(20);
 
@@ -671,7 +671,7 @@ fn check_query_num_read(
             }
         }
         if start.elapsed().unwrap().as_secs() > 10 {
-            println!("real query {}", num);
+            println!("real query {num}");
             return false;
         }
     }

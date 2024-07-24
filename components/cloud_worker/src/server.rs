@@ -162,13 +162,13 @@ async fn handle_remote_coprocessor(
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let decode_res = decode_remote_cop_request(req_body.chunk());
     if let Err(err) = decode_res {
-        let body = hyper::Body::from(format!("{:?}", err));
+        let body = hyper::Body::from(format!("{err:?}"));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
     let (req_data, mem_data, snap_data) = decode_res.unwrap();
     let mut cop_req = kvproto::coprocessor::Request::default();
     if let Err(err) = cop_req.merge_from_bytes(req_data) {
-        let body = hyper::Body::from(format!("{:?}", err));
+        let body = hyper::Body::from(format!("{err:?}"));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
     let cop_ctx = cop_req.get_context();
@@ -213,7 +213,7 @@ async fn handle_remote_coprocessor(
     )
     .await;
     if let Err(err) = snap_access_res.as_ref() {
-        let body = hyper::Body::from(format!("{:?}", err));
+        let body = hyper::Body::from(format!("{err:?}"));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
     let snap_duration = snap_start.saturating_elapsed();
@@ -231,7 +231,7 @@ async fn handle_remote_coprocessor(
     .await;
     if let Err(err) = result {
         error!("{} remote coprocessor failed, error {:?}", tag, err);
-        let body = hyper::Body::from(format!("{:?}", err));
+        let body = hyper::Body::from(format!("{err:?}"));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
     let process_duration = process_start.saturating_elapsed();

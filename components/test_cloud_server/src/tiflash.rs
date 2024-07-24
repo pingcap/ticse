@@ -118,7 +118,7 @@ impl TiFlashServers {
         info!("start tiflash"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
         let old = self.servers.insert(idx, child);
-        assert!(old.is_none(), "tiflash-{} already started", idx);
+        assert!(old.is_none(), "tiflash-{idx} already started");
     }
 
     pub async fn must_healthy(&self, idx: u16, timeout: Duration) {
@@ -135,7 +135,7 @@ impl TiFlashServers {
                     match client.request("status", Method::GET, None).await {
                         Ok(_) => Ok(()),
                         Err(e) => {
-                            let err = Err(format!("check TiFlash status failed: {:?}", e));
+                            let err = Err(format!("check TiFlash status failed: {e:?}"));
                             info!("{:?}", err);
                             err
                         }
@@ -145,7 +145,7 @@ impl TiFlashServers {
             timeout.as_secs() as usize,
         )
         .await
-        .unwrap_or_else(|e| panic!("wait TiFlash-{} healthy timeout: {:?}", idx, e));
+        .unwrap_or_else(|e| panic!("wait TiFlash-{idx} healthy timeout: {e:?}"));
         info!("TiFlash-{idx} is ready");
     }
 
@@ -160,7 +160,7 @@ impl TiFlashServers {
         let (_, mut child) = self.servers.remove(&idx).unwrap();
         // TODO: gracefully kill by SIGINT
         child.kill().unwrap_or_else(|err| {
-            panic!("TiFlash-{} has exited unexpectedly: {}", idx, err);
+            panic!("TiFlash-{idx} has exited unexpectedly: {err}");
         })
     }
 

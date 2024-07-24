@@ -581,7 +581,7 @@ fn test_txn_store_resolve_lock() {
 
 fn test_txn_store_resolve_lock_batch(key_prefix_len: usize, n: usize) {
     let prefix = String::from_utf8(vec![b'k'; key_prefix_len]).unwrap();
-    let keys: Vec<String> = (0..n).map(|i| format!("{}{}", prefix, i)).collect();
+    let keys: Vec<String> = (0..n).map(|i| format!("{prefix}{i}")).collect();
 
     let store = AssertionStorage::default();
     for k in &keys {
@@ -699,7 +699,7 @@ fn test_txn_store_gc_multiple_keys(key_prefix_len: usize, n: usize) {
 
 pub fn test_txn_store_gc_multiple_keys_single_storage(n: usize, prefix: String) {
     let store = AssertionStorage::default();
-    let keys: Vec<String> = (0..n).map(|i| format!("{}{}", prefix, i)).collect();
+    let keys: Vec<String> = (0..n).map(|i| format!("{prefix}{i}")).collect();
     for k in &keys {
         store.put_ok(k.as_bytes(), b"v1", 5, 10);
         store.put_ok(k.as_bytes(), b"v2", 15, 20);
@@ -717,7 +717,7 @@ pub fn test_txn_store_gc_multiple_keys_single_storage(n: usize, prefix: String) 
 pub fn test_txn_store_gc_multiple_keys_cluster_storage(n: usize, prefix: String) {
     let (mut cluster, mut store) =
         AssertionStorageApiV1::new_raft_storage_with_store_count(3, prefix.as_str());
-    let keys: Vec<String> = (0..n).map(|i| format!("{}{}", prefix, i)).collect();
+    let keys: Vec<String> = (0..n).map(|i| format!("{prefix}{i}")).collect();
     if !keys.is_empty() {
         store.batch_put_ok_for_cluster(&mut cluster, &keys, repeat(b"v1" as &[u8]), 5, 10);
         store.batch_put_ok_for_cluster(&mut cluster, &keys, repeat(b"v2" as &[u8]), 15, 20);
@@ -1255,7 +1255,7 @@ fn test_isolation_inc() {
 }
 
 fn format_key(x: usize) -> Vec<u8> {
-    format!("k{}", x).into_bytes()
+    format!("k{x}").into_bytes()
 }
 
 fn inc_multi<E: Engine, F: KvFormat>(

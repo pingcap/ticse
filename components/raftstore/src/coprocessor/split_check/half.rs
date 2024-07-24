@@ -166,7 +166,7 @@ mod tests {
 
         // so split key will be z0005
         for i in 0..11 {
-            let k = format!("{:04}", i).into_bytes();
+            let k = format!("{i:04}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(CF_DEFAULT, &k, &k).unwrap();
             // Flush for every key so that we can know the exact middle key.
@@ -210,7 +210,7 @@ mod tests {
             SplitCheckRunner::new(engine.clone(), tx.clone(), CoprocessorHost::new(tx, cfg));
 
         for i in 0..11 {
-            let k = format!("{:04}", i).into_bytes();
+            let k = format!("{i:04}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(CF_DEFAULT, &k, &k).unwrap();
             // Flush for every key so that we can know the exact middle key.
@@ -285,7 +285,7 @@ mod tests {
         // so bucket key will be all these keys
         let mut exp_bucket_keys = vec![];
         for i in 0..11 {
-            let k = format!("{:04}", i).into_bytes();
+            let k = format!("{i:04}").into_bytes();
             exp_bucket_keys.push(Key::from_raw(&k).as_encoded().clone());
             let k = key_gen(&k, i, mvcc);
             engine.put_cf(CF_DEFAULT, &k, &k).unwrap();
@@ -310,7 +310,7 @@ mod tests {
             Key::from_raw(&end).as_encoded().clone(),
         );
         for i in 10..20 {
-            let k = format!("{:05}", i).into_bytes();
+            let k = format!("{i:05}").into_bytes();
             exp_bucket_keys.push(Key::from_raw(&k).as_encoded().clone());
             let k = key_gen(&k, i, mvcc);
             engine.put_cf(CF_DEFAULT, &k, &k).unwrap();
@@ -337,7 +337,7 @@ mod tests {
         let start = format!("{:04}", 10).into_bytes();
         let bucket_range = BucketRange(Key::from_raw(&start).as_encoded().clone(), vec![]);
         for i in 11..20 {
-            let k = format!("{:04}", i).into_bytes();
+            let k = format!("{i:04}").into_bytes();
             exp_bucket_keys.push(Key::from_raw(&k).as_encoded().clone());
             let k = key_gen(&k, i, mvcc);
             engine.put_cf(CF_DEFAULT, &k, &k).unwrap();
@@ -402,7 +402,7 @@ mod tests {
         // so bucket key will be all these keys
         let mut exp_bucket_keys = vec![];
         for i in 0..11 {
-            let k = format!("{:04}", i).into_bytes();
+            let k = format!("{i:04}").into_bytes();
             exp_bucket_keys.push(Key::from_raw(&k).as_encoded().clone());
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(CF_DEFAULT, &k, &k).unwrap();
@@ -494,7 +494,7 @@ mod tests {
         let mut big_value = Vec::with_capacity(256);
         big_value.extend(iter::repeat(b'v').take(256));
         for i in 0..100 {
-            let k = format!("key_{:03}", i).into_bytes();
+            let k = format!("key_{i:03}").into_bytes();
             let k = keys::data_key(Key::from_raw(&k).as_encoded());
             engine.put_cf(CF_DEFAULT, &k, &big_value).unwrap();
             // Flush for every key so that we can know the exact middle key.

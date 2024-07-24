@@ -65,7 +65,7 @@ mod tests {
             if success {
                 assert!(r.is_ok(), "#{} expect remove ok but got {:?}", i, r);
                 let j = r.unwrap();
-                assert_eq!(e, j, "#{} expect remove json {:?} == {:?}", i, j, e);
+                assert_eq!(e, j, "#{i} expect remove json {j:?} == {e:?}");
             } else {
                 assert!(r.is_err(), "#{} expect remove error but got {:?}", i, r);
             }

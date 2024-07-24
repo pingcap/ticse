@@ -62,7 +62,7 @@ pub(crate) async fn handle_txn_chunk(
         Err(err) => {
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to acquire keyspace info {:?}", err),
+                format!("failed to acquire keyspace info {err:?}"),
             ));
         }
     };
@@ -82,7 +82,7 @@ pub(crate) async fn handle_txn_chunk(
         Err(err) => {
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to create txn chunk file {:?}", err),
+                format!("failed to create txn chunk file {err:?}"),
             ));
         }
     };
@@ -145,7 +145,7 @@ pub(crate) async fn create_txn_chunk(
     if let Err(err) = dfs.create(chunk_id, txn_chunk_buf.into(), opts).await {
         return Ok(make_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to create txn chunk file {:?}", err),
+            format!("failed to create txn chunk file {err:?}"),
         ));
     }
     let resp = CreateTxnChunkResp { chunk_id };
@@ -238,8 +238,8 @@ mod tests {
         let mut req_body = vec![];
         let buf = &mut req_body;
         for i in 0..100 {
-            let key = format!("key{:03}", i);
-            let val = format!("val{:03}", i);
+            let key = format!("key{i:03}");
+            let val = format!("val{i:03}");
             buf.put_u16_le(key.len() as u16);
             buf.extend_from_slice(key.as_bytes());
             buf.put_u8(1);
@@ -293,8 +293,8 @@ mod tests {
         iter.rewind();
         let mut i = 0;
         while iter.valid() {
-            assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
-            assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
+            assert_eq!(iter.key().deref(), format!("key{i:03}").as_bytes());
+            assert_eq!(iter.value().get_value(), format!("val{i:03}").as_bytes());
             assert_eq!(iter.get_op(), 1);
             iter.next();
             i += 1;

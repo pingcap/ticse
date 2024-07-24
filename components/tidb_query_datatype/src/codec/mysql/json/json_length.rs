@@ -74,11 +74,7 @@ mod tests {
                 None => vec![],
             };
             let got = j.as_ref().json_length(&exprs[..]).unwrap();
-            assert_eq!(
-                got, expected,
-                "#{} expect {:?}, but got {:?}",
-                i, expected, got
-            );
+            assert_eq!(got, expected, "#{i} expect {expected:?}, but got {got:?}");
         }
     }
 }

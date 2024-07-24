@@ -25,7 +25,7 @@ impl ImportExt for RocksEngine {
             // 0.
             set_external_sst_file_global_seq_no(self.as_inner(), cf, file, 0).map_err(r2e)?;
             f.sync_all()
-                .map_err(|e| format!("sync {}: {:?}", file, e))
+                .map_err(|e| format!("sync {file}: {e:?}"))
                 .map_err(r2e)
         })?;
         // This is calling a specially optimized version of

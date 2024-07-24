@@ -229,12 +229,11 @@ mod test {
             ));
             let result: Result<()> = Err(err);
             let lucky_number = rand::random::<u8>();
-            let result = result.context(format!("lucky: the number is {}", lucky_number));
+            let result = result.context(format!("lucky: the number is {lucky_number}"));
             assert_eq!(
                 result.unwrap_err().to_string(),
                 format!(
-                    "lucky: the number is {}: I/O Error: basement, it is the fundamental basement.",
-                    lucky_number
+                    "lucky: the number is {lucky_number}: I/O Error: basement, it is the fundamental basement."
                 )
             )
         })
@@ -250,12 +249,11 @@ mod test {
             ));
             let result: Result<()> = Err(err);
             let lucky_number = rand::random::<u8>();
-            let result = result.context(format_args!("lucky: the number is {}", lucky_number));
+            let result = result.context(format_args!("lucky: the number is {lucky_number}"));
             assert_eq!(
                 result.unwrap_err().to_string(),
                 format!(
-                    "lucky: the number is {}: I/O Error: basement, it is the fundamental basement.",
-                    lucky_number
+                    "lucky: the number is {lucky_number}: I/O Error: basement, it is the fundamental basement."
                 )
             )
         })
@@ -271,12 +269,11 @@ mod test {
             ));
             let result: Result<()> = Err(err);
             let lucky_number = rand::random::<u8>();
-            let result = result.context_with(|| format!("lucky: the number is {}", lucky_number));
+            let result = result.context_with(|| format!("lucky: the number is {lucky_number}"));
             assert_eq!(
                 result.unwrap_err().to_string(),
                 format!(
-                    "lucky: the number is {}: I/O Error: basement, it is the fundamental basement.",
-                    lucky_number
+                    "lucky: the number is {lucky_number}: I/O Error: basement, it is the fundamental basement."
                 )
             )
         })
@@ -306,7 +303,7 @@ mod test {
             let result: Result<()> = Ok(());
             let lucky_number = rand::random::<u8>();
             result
-                .context_with(|| format!("lucky: the number is {}", lucky_number))
+                .context_with(|| format!("lucky: the number is {lucky_number}"))
                 .unwrap();
         })
     }

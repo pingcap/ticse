@@ -452,7 +452,7 @@ impl<EK: KvEngine, ER: RaftEngine> StoreSystem<EK, ER> {
         let peers = builder.init()?;
         // Choose a different name so we know what version is actually used. rs stands
         // for raft store.
-        let tag = format!("rs-{}", store_id);
+        let tag = format!("rs-{store_id}");
         self.system.spawn(tag, builder);
 
         let mut mailboxes = Vec::with_capacity(peers.len());

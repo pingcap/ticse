@@ -193,8 +193,7 @@ impl<ER: RaftEngine> Debugger<ER> {
         match db.get_value_cf(cf, key) {
             Ok(Some(v)) => Ok(v.to_vec()),
             Ok(None) => Err(Error::NotFound(format!(
-                "value for key {:?} in db {:?}",
-                key, db
+                "value for key {key:?} in db {db:?}"
             ))),
             Err(e) => Err(box_err!(e)),
         }
@@ -205,8 +204,7 @@ impl<ER: RaftEngine> Debugger<ER> {
             return Ok(e);
         }
         Err(Error::NotFound(format!(
-            "raft log for region {} at index {}",
-            region_id, log_index
+            "raft log for region {region_id} at index {log_index}"
         )))
     }
 
@@ -228,7 +226,7 @@ impl<ER: RaftEngine> Debugger<ER> {
         );
 
         match (raft_state, apply_state, region_state) {
-            (None, None, None) => Err(Error::NotFound(format!("info for region {}", region_id))),
+            (None, None, None) => Err(Error::NotFound(format!("info for region {region_id}"))),
             (raft_state, apply_state, region_state) => {
                 Ok(RegionInfo::new(raft_state, apply_state, region_state))
             }
@@ -267,7 +265,7 @@ impl<ER: RaftEngine> Debugger<ER> {
                 }
                 Ok(sizes)
             }
-            Ok(None) => Err(Error::NotFound(format!("none region {:?}", region_id))),
+            Ok(None) => Err(Error::NotFound(format!("none region {region_id:?}"))),
             Err(e) => Err(box_err!(e)),
         }
     }
@@ -454,7 +452,7 @@ impl<ER: RaftEngine> Debugger<ER> {
 
             let props = tikv_util::thread_group::current_properties();
             let thread = ThreadBuilder::new()
-                .name(format!("mvcc-recover-thread-{}", thread_index))
+                .name(format!("mvcc-recover-thread-{thread_index}"))
                 .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     tikv_alloc::add_thread_memory_accessor();
@@ -580,7 +578,7 @@ impl<ER: RaftEngine> Debugger<ER> {
     ) -> Result<()> {
         let store_id = self.get_store_ident()?.get_store_id();
         if store_ids.iter().any(|&s| s == store_id) {
-            let msg = format!("Store {} in the failed list", store_id);
+            let msg = format!("Store {store_id} in the failed list");
             return Err(Error::Other(msg.into()));
         }
         let mut wb = self.engines.kv.write_batch();
@@ -660,7 +658,7 @@ impl<ER: RaftEngine> Debugger<ER> {
                     if let Some(value) = box_try!(kv.get_value_cf(CF_RAFT, &key)) {
                         box_try!(remove_stores(&key, &value, &mut wb));
                     } else {
-                        let msg = format!("No such region {} on the store", region_id);
+                        let msg = format!("No such region {region_id} on the store");
                         return Err(Error::Other(msg.into()));
                     }
                 }
@@ -697,10 +695,10 @@ impl<ER: RaftEngine> Debugger<ER> {
             }
 
             let old_raft_local_state = region_state.raft_local_state.ok_or_else(|| {
-                Error::Other(format!("No RaftLocalState found for region {}", region_id).into())
+                Error::Other(format!("No RaftLocalState found for region {region_id}").into())
             })?;
             let old_raft_apply_state = region_state.raft_apply_state.ok_or_else(|| {
-                Error::Other(format!("No RaftApplyState found for region {}", region_id).into())
+                Error::Other(format!("No RaftApplyState found for region {region_id}").into())
             })?;
 
             let applied_index = old_raft_apply_state.applied_index;
@@ -843,7 +841,7 @@ impl<ER: RaftEngine> Debugger<ER> {
     pub fn modify_tikv_config(&self, config_name: &str, config_value: &str) -> Result<()> {
         if let Err(e) = self.cfg_controller.update_config(config_name, config_value) {
             return Err(Error::Other(
-                format!("failed to update config, err: {:?}", e).into(),
+                format!("failed to update config, err: {e:?}").into(),
             ));
         }
         Ok(())
@@ -858,7 +856,7 @@ impl<ER: RaftEngine> Debugger<ER> {
         );
         match region_state {
             Some(v) => Ok(v),
-            None => Err(Error::NotFound(format!("region {}", region_id))),
+            None => Err(Error::NotFound(format!("region {region_id}"))),
         }
     }
 
@@ -1330,8 +1328,7 @@ fn validate_db_and_cf(db: DbType, cf: &str) -> Result<()> {
         | (DbType::Kv, CF_RAFT)
         | (DbType::Raft, CF_DEFAULT) => Ok(()),
         _ => Err(Error::InvalidArgument(format!(
-            "invalid cf {:?} for db {:?}",
-            cf, db
+            "invalid cf {cf:?} for db {db:?}"
         ))),
     }
 }

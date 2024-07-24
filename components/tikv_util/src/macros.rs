@@ -172,7 +172,7 @@ mod tests {
         let line_number = line!();
         let e: Box<dyn Error + Send + Sync> = box_err!("{}", "hi");
         assert_eq!(
-            format!("{}", e),
+            format!("{e}"),
             format!("[{}:{}]: hi", file_name, line_number + 1)
         );
     }

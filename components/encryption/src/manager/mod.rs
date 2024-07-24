@@ -217,7 +217,7 @@ impl Dicts {
         if method != EncryptionMethod::Plaintext {
             debug!("new encrypted file";
                   "fname" => fname,
-                  "method" => format!("{:?}", method),
+                  "method" => format!("{method:?}"),
                   "iv" => hex::encode(iv.as_slice()));
         } else {
             debug!("new plaintext file"; "fname" => fname);
@@ -358,7 +358,7 @@ fn check_stale_file_exist(
         if Path::new(fname).exists() {
             return Err(Error::Io(IoError::new(
                 ErrorKind::AlreadyExists,
-                format!("file already exists, {}", fname),
+                format!("file already exists, {fname}"),
             )));
         }
         info!(
@@ -672,13 +672,13 @@ impl DataKeyManager {
         if let Some(key_ids) = key_ids {
             for key_id in key_ids {
                 if let Some(key) = dict.keys.get(&key_id) {
-                    println!("{}: {:?}", key_id, key);
+                    println!("{key_id}: {key:?}");
                 }
             }
         } else {
             println!("current key id: {}", dict.current_key_id);
             for (key_id, key) in dict.keys.iter() {
-                println!("{}: {:?}", key_id, key);
+                println!("{key_id}: {key:?}");
             }
         }
         Ok(())
@@ -694,11 +694,11 @@ impl DataKeyManager {
         )?;
         if let Some(file_path) = file_path {
             if let Some(info) = file_dict.files.get(file_path) {
-                println!("{}: {:?}", file_path, info);
+                println!("{file_path}: {info:?}");
             }
         } else {
             for (path, info) in file_dict.files.iter() {
-                println!("{}: {:?}", path, info);
+                println!("{path}: {info:?}");
             }
         }
         Ok(())
@@ -720,7 +720,7 @@ impl DataKeyManager {
                 None => {
                     return Err(IoError::new(
                         ErrorKind::NotFound,
-                        format!("key not found for id {}", key_id),
+                        format!("key not found for id {key_id}"),
                     ));
                 }
             }
@@ -1392,8 +1392,8 @@ mod tests {
             return;
         }
 
-        let generate_file_name = |method| format!("{:?}", method);
-        let generate_file_content = |method| format!("Encrypted with {:?}", method);
+        let generate_file_name = |method| format!("{method:?}");
+        let generate_file_content = |method| format!("Encrypted with {method:?}");
         let tmp_dir = tempfile::TempDir::new().unwrap();
         let (key_path, _tmp_key_dir) = create_key_file("key");
         let master_key_backend =

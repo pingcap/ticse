@@ -902,7 +902,7 @@ where
     ) -> Result<()> {
         let pool_size = cfg.value().store_io_pool_size;
         for i in 0..pool_size {
-            let tag = format!("store-writer-{}", i);
+            let tag = format!("store-writer-{i}");
             let (tx, rx) = bounded(cfg.value().store_io_notify_capacity);
             let mut worker = Worker::new(
                 store_id,

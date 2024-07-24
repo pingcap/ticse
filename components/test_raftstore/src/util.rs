@@ -99,7 +99,7 @@ pub fn must_region_cleared(engine: &Engines<RocksEngine, RaftTestEngine>, region
     let id = region.get_id();
     let state_key = keys::region_state_key(id);
     let state: RegionLocalState = engine.kv.get_msg_cf(CF_RAFT, &state_key).unwrap().unwrap();
-    assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
+    assert_eq!(state.get_state(), PeerState::Tombstone, "{state:?}");
     let start_key = keys::data_key(region.get_start_key());
     let end_key = keys::data_key(region.get_end_key());
     for cf in ALL_CFS {
@@ -745,7 +745,7 @@ pub fn put_cf_till_size<T: Simulator>(
         for _ in 0..batch_size / 74 + 1 {
             key.clear();
             let key_id = range.next().unwrap();
-            write!(key, "{:09}", key_id).unwrap();
+            write!(key, "{key_id:09}").unwrap();
             rng.fill_bytes(&mut value);
             // plus 1 for the extra encoding prefix
             len += key.len() as u64 + 1;

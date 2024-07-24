@@ -118,8 +118,7 @@ mod tests {
                 };
                 assert_eq!(
                     result, expected,
-                    "#{} expect {:?}, but got {:?}",
-                    i, expected, result,
+                    "#{i} expect {expected:?}, but got {result:?}",
                 );
             } else {
                 assert!(got.is_err(), "#{} expect modify error but got {:?}", i, got);

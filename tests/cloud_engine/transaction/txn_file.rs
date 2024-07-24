@@ -117,8 +117,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
     assert_eq!(
         lock_info.min_commit_ts,
         start_ts + 6,
-        "lock info {:?}",
-        lock_info
+        "lock info {lock_info:?}"
     );
 
     let mut req = TxnHeartBeatRequest::new();

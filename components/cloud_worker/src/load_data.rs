@@ -75,10 +75,7 @@ pub(crate) async fn handle_load_data(
     if cluster_id != pd_cluster_id {
         return Ok(make_response(
             StatusCode::BAD_REQUEST,
-            format!(
-                "cluster id mismatch, got {}, expected {}",
-                cluster_id, pd_cluster_id
-            ),
+            format!("cluster id mismatch, got {cluster_id}, expected {pd_cluster_id}"),
         ));
     }
     let task_id = query_pairs
@@ -204,7 +201,7 @@ pub(crate) async fn handle_load_data(
                         Err(err) => {
                             return Ok(make_response(
                                 StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("{:?}", err),
+                                format!("{err:?}"),
                             ));
                         }
                     }

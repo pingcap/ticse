@@ -111,7 +111,7 @@ pub fn test_read_keys() {
 
 fn new_cluster(port: u16, env: Arc<Environment>) -> (Cluster<ServerCluster>, TikvClient, Context) {
     let (cluster, leader, ctx) = must_new_and_configure_cluster(|cluster| {
-        cluster.cfg.resource_metering.receiver_address = format!("127.0.0.1:{}", port);
+        cluster.cfg.resource_metering.receiver_address = format!("127.0.0.1:{port}");
         cluster.cfg.resource_metering.precision = ReadableDuration::millis(100);
         cluster.cfg.resource_metering.report_receiver_interval = ReadableDuration::millis(400);
     });

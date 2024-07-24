@@ -382,21 +382,21 @@ where
                 hb_task.replication_status
             ),
             Task::StoreHeartbeat { ref stats, .. } => {
-                write!(f, "store heartbeat stats: {:?}", stats)
+                write!(f, "store heartbeat stats: {stats:?}")
             }
-            Task::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
+            Task::ReportBatchSplit { ref regions } => write!(f, "report split {regions:?}"),
             Task::ValidatePeer {
                 ref region,
                 ref peer,
-            } => write!(f, "validate peer {:?} with region {:?}", peer, region),
+            } => write!(f, "validate peer {peer:?} with region {region:?}"),
             Task::ReadStats { ref read_stats } => {
-                write!(f, "get the read statistics {:?}", read_stats)
+                write!(f, "get the read statistics {read_stats:?}")
             }
             Task::WriteStats { ref write_stats } => {
-                write!(f, "get the write statistics {:?}", write_stats)
+                write!(f, "get the write statistics {write_stats:?}")
             }
             Task::DestroyPeer { ref region_id } => {
-                write!(f, "destroy peer of region {}", region_id)
+                write!(f, "destroy peer of region {region_id}")
             }
             Task::StoreInfos {
                 ref cpu_usages,
@@ -404,19 +404,17 @@ where
                 ref write_io_rates,
             } => write!(
                 f,
-                "get store's information: cpu_usages {:?}, read_io_rates {:?}, write_io_rates {:?}",
-                cpu_usages, read_io_rates, write_io_rates,
+                "get store's information: cpu_usages {cpu_usages:?}, read_io_rates {read_io_rates:?}, write_io_rates {write_io_rates:?}",
             ),
             Task::UpdateMaxTimestamp { region_id, .. } => write!(
                 f,
-                "update the max timestamp for region {} in the concurrency manager",
-                region_id
+                "update the max timestamp for region {region_id} in the concurrency manager"
             ),
             Task::QueryRegionLeader { region_id } => {
-                write!(f, "query the leader of region {}", region_id)
+                write!(f, "query the leader of region {region_id}")
             }
             Task::UpdateSlowScore { id, ref duration } => {
-                write!(f, "compute slow score: id {}, duration {:?}", id, duration)
+                write!(f, "compute slow score: id {id}, duration {duration:?}")
             }
             Task::UpdateRegionCpuCollector(is_register) => {
                 if is_register {
@@ -425,7 +423,7 @@ where
                 write!(f, "deregister region cpu collector")
             }
             Task::RegionCpuRecords(ref cpu_records) => {
-                write!(f, "get region cpu records: {:?}", cpu_records)
+                write!(f, "get region cpu records: {cpu_records:?}")
             }
             Task::ReportMinResolvedTs {
                 store_id,
@@ -433,12 +431,11 @@ where
             } => {
                 write!(
                     f,
-                    "report min resolved ts: store {}, resolved ts {}",
-                    store_id, min_resolved_ts
+                    "report min resolved ts: store {store_id}, resolved ts {min_resolved_ts}"
                 )
             }
             Task::ReportBuckets(ref buckets) => {
-                write!(f, "report buckets: {:?}", buckets)
+                write!(f, "report buckets: {buckets:?}")
             }
         }
     }

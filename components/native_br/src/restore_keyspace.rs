@@ -1591,7 +1591,7 @@ impl BackupCluster {
         for &shard_id in &self.shards_need_flush {
             let engine_shard = kv_engine
                 .get_shard(shard_id)
-                .unwrap_or_else(|| panic!("shard not found: {}", shard_id));
+                .unwrap_or_else(|| panic!("shard not found: {shard_id}"));
             kv_engine.flush_shard_for_restore(&engine_shard)?;
         }
 
@@ -2035,8 +2035,7 @@ impl MetaApplier {
                                 continue 'outer;
                             }
                             panic!(
-                                "MetaApplier: changeset is lost due to shards map had be taken: {:?}",
-                                cs
+                                "MetaApplier: changeset is lost due to shards map had be taken: {cs:?}"
                             );
                         }
                     }
@@ -2264,8 +2263,7 @@ async fn request_restore_snapshot(
             }
             Err(e) => {
                 let err_msg = format!(
-                    "{} request_restore_snapshot #{retry_cnt} error: {:?}, region: {:?}, leader: {:?}",
-                    tag, e, region, leader
+                    "{tag} request_restore_snapshot #{retry_cnt} error: {e:?}, region: {region:?}, leader: {leader:?}"
                 );
                 warn!("{}", err_msg);
                 last_err = Some(Err(box_err!(err_msg)));
@@ -2278,7 +2276,7 @@ async fn request_restore_snapshot(
 }
 
 fn make_keyspace_tag(source_keyspace_id: u32, target_keyspace_id: u32) -> String {
-    format!("{}->{}", source_keyspace_id, target_keyspace_id)
+    format!("{source_keyspace_id}->{target_keyspace_id}")
 }
 
 struct PeerPreprocessor {
@@ -2477,12 +2475,11 @@ mod tests {
                 assert_eq!(
                     BTreeMap::from_iter(leader_shards.into_iter()),
                     BTreeMap::from_iter(expected_leader_shards.into_iter()),
-                    "case: {}",
-                    case_idx
+                    "case: {case_idx}"
                 );
-                assert_eq!(sorted_shards, expected_sorted_shards, "case: {}", case_idx);
+                assert_eq!(sorted_shards, expected_sorted_shards, "case: {case_idx}");
             } else {
-                assert!(res.is_err(), "case: {}", case_idx);
+                assert!(res.is_err(), "case: {case_idx}");
             }
         }
     }
@@ -2584,7 +2581,7 @@ mod tests {
                 target_regions,
                 inner_key_off,
             );
-            assert_eq!(aligned_regions, expected, "case: {}", case_idx);
+            assert_eq!(aligned_regions, expected, "case: {case_idx}");
         }
     }
 }

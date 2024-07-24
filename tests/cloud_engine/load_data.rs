@@ -144,7 +144,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     }
     let stores = client.pd_client.get_all_stores(true).unwrap();
     for store in &stores {
-        let query = format!("major_compact=true&keyspace_id={}", KEYSPACE_ID);
+        let query = format!("major_compact=true&keyspace_id={KEYSPACE_ID}");
         load_data_ctx
             .runtime
             .block_on(request_major_compact_on_store(store, query.as_str(), false))
@@ -193,9 +193,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
             assert_eq!(
                 dup_entry.values[j],
                 hex::hex_encode(i_to_val(idx + j)),
-                "i={} j={}",
-                i,
-                j
+                "i={i} j={j}"
             );
         }
     }
@@ -338,7 +336,7 @@ fn test_load_data_overlap() {
 
 // 120 bytes
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:08}", i).repeat(10).into_bytes()
+    format!("val_{i:08}").repeat(10).into_bytes()
 }
 
 fn i_to_key_with_prefix(prefix: &[u8], i: usize) -> Vec<u8> {

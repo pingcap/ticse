@@ -97,7 +97,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 Vec::default().as_slice(),
                 &snap_bytes,
             );
-            remote_req.key = format!("analyze:{}", key);
+            remote_req.key = format!("analyze:{key}");
             remote_req.req_body = req_body;
             ctx
         });
@@ -339,7 +339,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 )
             })
             .unwrap_or_default();
-        let tag = format!("is remote {}{}", is_remote, remote_tag);
+        let tag = format!("is remote {is_remote}{remote_tag}");
         let ret = if let Some(remote_ctx) = &self.remote_ctx {
             remote_handle_request(
                 "analyze".to_string(),

@@ -60,7 +60,7 @@ impl HdfsStorage {
     /// Returns `$HDFS_CMD` if exists, otherwise return `$HADOOP_HOME/bin/hdfs`
     fn get_hdfs_bin(&self) -> Option<String> {
         self.get_hadoop_home()
-            .map(|hadoop| format!("{}/bin/hdfs", hadoop))
+            .map(|hadoop| format!("{hadoop}/bin/hdfs"))
     }
 }
 
@@ -80,7 +80,7 @@ impl ExternalStorage for HdfsStorage {
         if name.contains(path::MAIN_SEPARATOR) {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                format!("[{}] parent is not allowed in storage", name),
+                format!("[{name}] parent is not allowed in storage"),
             ));
         }
 

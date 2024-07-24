@@ -60,8 +60,7 @@ impl StoreGroup {
                     assert_eq!(
                         self.label_ids.get(&l.value),
                         Some(o.get()),
-                        "store {:?}",
-                        store_id
+                        "store {store_id:?}"
                     );
                 } else {
                     panic!("label {} not found in store {} {:?}", key, store_id, labels);
@@ -280,7 +279,7 @@ mod tests {
     fn validate_state(state: &GlobalReplicationState, version: u64, expected: &[u64]) {
         for (i, exp) in expected.iter().enumerate() {
             let exp = if *exp != 0 { Some(*exp) } else { None };
-            assert_eq!(exp, state.group.group_id(version, i as u64 + 1), "{}", i);
+            assert_eq!(exp, state.group.group_id(version, i as u64 + 1), "{i}");
         }
     }
 

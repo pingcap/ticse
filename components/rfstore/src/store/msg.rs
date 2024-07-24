@@ -471,25 +471,25 @@ impl fmt::Debug for CasualMessage {
                 source,
             ),
             CasualMessage::HalfSplitRegion { source, .. } => {
-                write!(fmt, "Half Split from {}", source)
+                write!(fmt, "Half Split from {source}")
             }
             CasualMessage::DeletePrefix { prefix, .. } => {
-                write!(fmt, "delete prefix {:?}", prefix)
+                write!(fmt, "delete prefix {prefix:?}")
             }
             CasualMessage::TruncateTs { ts, shard_ver, .. } => {
-                write!(fmt, "truncate ts {:?}, shard ver {:?}", ts, shard_ver)
+                write!(fmt, "truncate ts {ts:?}, shard ver {shard_ver:?}")
             }
             CasualMessage::IngestFiles { cs, .. } => {
-                write!(fmt, "ingest files {:?}", cs)
+                write!(fmt, "ingest files {cs:?}")
             }
             CasualMessage::RestoreShard { cs, .. } => {
-                write!(fmt, "restore shard from {:?}", cs)
+                write!(fmt, "restore shard from {cs:?}")
             }
             CasualMessage::TriggerTrimOverBound(param) => {
-                write!(fmt, "trigger trim over bound {:?}", param)
+                write!(fmt, "trigger trim over bound {param:?}")
             }
             CasualMessage::MajorCompact { major_compact, .. } => {
-                write!(fmt, "major compact {:?}", major_compact)
+                write!(fmt, "major compact {major_compact:?}")
             }
             CasualMessage::UpdateSchemaFile(schema_file) => {
                 write!(

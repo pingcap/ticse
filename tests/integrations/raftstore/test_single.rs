@@ -16,8 +16,8 @@ fn test_put<T: Simulator>(cluster: &mut Cluster<T>) {
     let mut data_set: Vec<_> = (1..1000)
         .map(|i| {
             (
-                format!("key{}", i).into_bytes(),
-                format!("value{}", i).into_bytes(),
+                format!("key{i}").into_bytes(),
+                format!("value{i}").into_bytes(),
             )
         })
         .collect();
@@ -59,8 +59,8 @@ fn test_delete<T: Simulator>(cluster: &mut Cluster<T>) {
     let data_set: Vec<_> = (1..1000)
         .map(|i| {
             (
-                format!("key{}", i).into_bytes(),
-                format!("value{}", i).into_bytes(),
+                format!("key{i}").into_bytes(),
+                format!("value{i}").into_bytes(),
             )
         })
         .collect();
@@ -84,8 +84,8 @@ fn test_delete_range<T: Simulator>(cluster: &mut Cluster<T>, cf: CfName) {
     let data_set: Vec<_> = (1..500)
         .map(|i| {
             (
-                format!("key{:08}", i).into_bytes(),
-                format!("value{}", i).into_bytes(),
+                format!("key{i:08}").into_bytes(),
+                format!("value{i}").into_bytes(),
             )
         })
         .collect();

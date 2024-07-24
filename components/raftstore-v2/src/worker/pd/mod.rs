@@ -63,10 +63,10 @@ impl Display for Task {
                 hb_task.peer.get_id(),
             ),
             Task::StoreHeartbeat { ref stats, .. } => {
-                write!(f, "store heartbeat stats: {:?}", stats)
+                write!(f, "store heartbeat stats: {stats:?}")
             }
             Task::DestroyPeer { ref region_id } => {
-                write!(f, "destroy peer of region {}", region_id)
+                write!(f, "destroy peer of region {region_id}")
             }
             Task::AskBatchSplit {
                 ref region,
@@ -78,11 +78,10 @@ impl Display for Task {
                 region.get_id(),
                 KeysInfoFormatter(split_keys.iter())
             ),
-            Task::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
+            Task::ReportBatchSplit { ref regions } => write!(f, "report split {regions:?}"),
             Task::UpdateMaxTimestamp { region_id, .. } => write!(
                 f,
-                "update the max timestamp for region {} in the concurrency manager",
-                region_id
+                "update the max timestamp for region {region_id} in the concurrency manager"
             ),
         }
     }

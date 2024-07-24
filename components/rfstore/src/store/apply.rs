@@ -1671,7 +1671,7 @@ impl Applier {
     ) {
         let tag = self.tag();
         self.paused_apply_queue
-            .pause(entry_index, &format!("{} txn file", tag));
+            .pause(entry_index, &format!("{tag} txn file"));
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let id = self.region_id();
@@ -2529,8 +2529,7 @@ mod tests {
             assert_eq!(
                 states.need_switch(&PeerTag::default(), check_time),
                 case.check_result,
-                "{:?}",
-                case
+                "{case:?}"
             );
         }
     }

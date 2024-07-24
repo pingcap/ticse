@@ -83,11 +83,7 @@ mod tests {
             assert!(j.is_ok(), "#{} expect parse ok but got {:?}", i, j);
             let j: Json = j.unwrap();
             let got = j.as_ref().depth().unwrap();
-            assert_eq!(
-                got, expected,
-                "#{} expect {:?}, but got {:?}",
-                i, expected, got
-            );
+            assert_eq!(got, expected, "#{i} expect {expected:?}, but got {got:?}");
         }
     }
 }

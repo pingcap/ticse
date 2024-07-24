@@ -288,7 +288,7 @@ fn radians(arg: &Real) -> Result<Option<Real>> {
 pub fn exp(arg: &Real) -> Result<Option<Real>> {
     let ret = arg.exp();
     if ret.is_infinite() {
-        Err(Error::overflow("DOUBLE", format!("exp({})", arg)).into())
+        Err(Error::overflow("DOUBLE", format!("exp({arg})")).into())
     } else {
         Ok(Real::new(ret).ok())
     }
@@ -318,7 +318,7 @@ fn cot(arg: &Real) -> Result<Option<Real>> {
     let tan = arg.tan();
     let cot = tan.recip();
     if cot.is_infinite() {
-        Err(Error::overflow("DOUBLE", format!("cot({})", arg)).into())
+        Err(Error::overflow("DOUBLE", format!("cot({arg})")).into())
     } else {
         Ok(Real::new(cot).ok())
     }
@@ -329,7 +329,7 @@ fn cot(arg: &Real) -> Result<Option<Real>> {
 fn pow(lhs: &Real, rhs: &Real) -> Result<Option<Real>> {
     let pow = (lhs.into_inner()).pow(rhs.into_inner());
     if pow.is_infinite() {
-        Err(Error::overflow("DOUBLE", format!("{}.pow({})", lhs, rhs)).into())
+        Err(Error::overflow("DOUBLE", format!("{lhs}.pow({rhs})")).into())
     } else {
         Ok(Real::new(pow).ok())
     }
@@ -757,7 +757,7 @@ mod tests {
                 .push_param(input)
                 .evaluate(ScalarFuncSig::Log1Arg)
                 .unwrap();
-            assert_eq!(output, expect, "{:?}", input);
+            assert_eq!(output, expect, "{input:?}");
         }
     }
 
@@ -793,7 +793,7 @@ mod tests {
                 .push_param(a2)
                 .evaluate(ScalarFuncSig::Log2Args)
                 .unwrap();
-            assert_eq!(output, expect, "arg1 {:?}, arg2 {:?}", a1, a2);
+            assert_eq!(output, expect, "arg1 {a1:?}, arg2 {a2:?}");
         }
     }
 
@@ -811,7 +811,7 @@ mod tests {
                 .push_param(input)
                 .evaluate(ScalarFuncSig::Log2)
                 .unwrap();
-            assert_eq!(output, expect, "{:?}", input);
+            assert_eq!(output, expect, "{input:?}");
         }
     }
 
@@ -832,7 +832,7 @@ mod tests {
                 .push_param(input)
                 .evaluate(ScalarFuncSig::Log10)
                 .unwrap();
-            assert_eq!(output, expect, "{:?}", input);
+            assert_eq!(output, expect, "{input:?}");
         }
     }
 
@@ -857,7 +857,7 @@ mod tests {
                 assert!(output.is_err());
             } else {
                 let output = output.unwrap();
-                assert_eq!(output, expect_output, "{:?}", arg);
+                assert_eq!(output, expect_output, "{arg:?}");
             }
         }
     }
@@ -874,7 +874,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate(ScalarFuncSig::AbsReal)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -889,7 +889,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate(ScalarFuncSig::AbsDecimal)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -1132,7 +1132,7 @@ mod tests {
                 .push_param(input)
                 .evaluate(ScalarFuncSig::Sign)
                 .unwrap();
-            assert_eq!(expect, output, "{:?}", input);
+            assert_eq!(expect, output, "{input:?}");
         }
     }
 
@@ -1153,7 +1153,7 @@ mod tests {
                 .push_param(input)
                 .evaluate(ScalarFuncSig::Sqrt)
                 .unwrap();
-            assert_eq!(expect, output, "{:?}", input);
+            assert_eq!(expect, output, "{input:?}");
         }
     }
 
@@ -1178,7 +1178,7 @@ mod tests {
                 .push_param(input)
                 .evaluate(ScalarFuncSig::Radians)
                 .unwrap();
-            assert_eq!(expect, output, "{:?}", input);
+            assert_eq!(expect, output, "{input:?}");
         }
     }
 
@@ -1229,7 +1229,7 @@ mod tests {
                 .push_param(input)
                 .evaluate(ScalarFuncSig::Degrees)
                 .unwrap();
-            assert_eq!(expect, output, "{:?}", input);
+            assert_eq!(expect, output, "{input:?}");
         }
     }
 

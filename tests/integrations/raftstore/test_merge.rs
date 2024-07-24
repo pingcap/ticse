@@ -142,7 +142,7 @@ fn test_node_merge_with_slow_learner() {
     must_get_equal(&cluster.get_engine(2), b"k3", b"v3");
 
     cluster.add_send_filter(IsolationFilterFactory::new(2));
-    (0..20).for_each(|i| cluster.must_put(b"k1", format!("v{}", i).as_bytes()));
+    (0..20).for_each(|i| cluster.must_put(b"k1", format!("v{i}").as_bytes()));
 
     // Merge 2 regions under isolation should fail.
     let merge = new_prepare_merge(right.clone());
@@ -176,7 +176,7 @@ fn test_node_merge_with_slow_learner() {
     cluster.add_send_filter(IsolationFilterFactory::new(2));
     pd_client.must_merge(left.get_id(), right.get_id());
     let state1 = cluster.truncated_state(right.get_id(), 1);
-    (0..50).for_each(|i| cluster.must_put(b"k2", format!("v{}", i).as_bytes()));
+    (0..50).for_each(|i| cluster.must_put(b"k2", format!("v{i}").as_bytes()));
 
     // Wait to trigger compact raft log
     cluster.wait_log_truncated(right.get_id(), 1, state1.get_index() + 1);
@@ -519,7 +519,7 @@ fn test_node_merge_brain_split() {
     pd_client.must_merge(left.get_id(), right.get_id());
 
     for i in 0..100 {
-        cluster.must_put(format!("k4{}", i).as_bytes(), b"v4");
+        cluster.must_put(format!("k4{i}").as_bytes(), b"v4");
     }
     must_get_equal(&cluster.get_engine(2), b"k40", b"v4");
     must_get_equal(&cluster.get_engine(1), b"k40", b"v4");
@@ -542,7 +542,7 @@ fn test_node_merge_brain_split() {
     assert_eq!(state.get_state(), PeerState::Tombstone);
     must_get_equal(&cluster.get_engine(3), b"k40", b"v5");
     for i in 1..100 {
-        must_get_equal(&cluster.get_engine(3), format!("k4{}", i).as_bytes(), b"v4");
+        must_get_equal(&cluster.get_engine(3), format!("k4{i}").as_bytes(), b"v4");
     }
 
     let region = pd_client.get_region(b"k1").unwrap();
@@ -849,7 +849,7 @@ fn test_merge_isolated_store_with_no_target_peer() {
     pd_client.must_add_peer(r1, new_peer(3, 3));
 
     for i in 0..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     let region = pd_client.get_region(b"k1").unwrap();
@@ -1114,11 +1114,11 @@ fn test_merge_remove_target_peer_isolated() {
     cluster.must_transfer_leader(r2.get_id(), r2_on_store2);
 
     for i in 1..4 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     for i in 1..4 {
-        must_get_equal(&cluster.get_engine(3), format!("k{}", i).as_bytes(), b"v1");
+        must_get_equal(&cluster.get_engine(3), format!("k{i}").as_bytes(), b"v1");
     }
 
     cluster.add_send_filter(IsolationFilterFactory::new(3));
@@ -1141,7 +1141,7 @@ fn test_merge_remove_target_peer_isolated() {
     cluster.clear_send_filters();
 
     for i in 1..4 {
-        must_get_none(&cluster.get_engine(3), format!("k{}", i).as_bytes());
+        must_get_none(&cluster.get_engine(3), format!("k{i}").as_bytes());
     }
 }
 
@@ -1243,7 +1243,7 @@ fn test_merge_snapshot_demote() {
 
     let last_index = cluster.raft_local_state(r2.get_id(), 1).get_last_index();
     for i in 1..4 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     pd_client.must_merge(r1.get_id(), r2.get_id());

@@ -57,19 +57,19 @@ impl From<Infallible> for EvaluateError {
 
 impl From<std::str::Utf8Error> for EvaluateError {
     fn from(err: std::str::Utf8Error) -> Self {
-        EvaluateError::Other(format!("invalid input value: {:?}", err))
+        EvaluateError::Other(format!("invalid input value: {err:?}"))
     }
 }
 
 impl From<std::string::FromUtf8Error> for EvaluateError {
     fn from(err: std::string::FromUtf8Error) -> Self {
-        EvaluateError::Other(format!("invalid input value: {:?}", err))
+        EvaluateError::Other(format!("invalid input value: {err:?}"))
     }
 }
 
 impl From<serde_json::Error> for EvaluateError {
     fn from(err: serde_json::Error) -> Self {
-        EvaluateError::Other(format!("invalid json value: {:?}", err))
+        EvaluateError::Other(format!("invalid json value: {err:?}"))
     }
 }
 

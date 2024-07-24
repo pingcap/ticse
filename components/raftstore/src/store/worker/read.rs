@@ -436,7 +436,7 @@ impl ReadDelegate {
             applied_term: peer.get_store().applied_term(),
             leader_lease: None,
             last_valid_ts: Timespec::new(0, 0),
-            tag: format!("[region {}] {}", region_id, peer_id),
+            tag: format!("[region {region_id}] {peer_id}"),
             txn_extra_op: peer.txn_extra_op.clone(),
             txn_ext: peer.txn_ext.clone(),
             read_progress: peer.read_progress.clone(),
@@ -464,7 +464,7 @@ impl ReadDelegate {
             applied_term,
             leader_lease: None,
             last_valid_ts: Timespec::new(0, 0),
-            tag: format!("[region {}] {}", region_id, peer_id),
+            tag: format!("[region {region_id}] {peer_id}"),
             txn_extra_op,
             txn_ext,
             read_progress,
@@ -906,7 +906,7 @@ where
             }
             Err(TrySendError::Disconnected(c)) => {
                 TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.no_region.inc());
-                err.set_message(format!("region {} is missing", region_id));
+                err.set_message(format!("region {region_id} is missing"));
                 err.mut_region_not_found().set_region_id(region_id);
                 cmd = c;
             }

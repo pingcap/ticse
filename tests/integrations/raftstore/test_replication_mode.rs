@@ -134,8 +134,8 @@ fn test_sync_recover_after_apply_snapshot() {
 
     // Write some data to trigger snapshot.
     for i in 10..110 {
-        let key = format!("k{}", i);
-        let value = format!("v{}", i);
+        let key = format!("k{i}");
+        let value = format!("v{i}");
         cluster.must_put_cf("default", key.as_bytes(), value.as_bytes());
     }
 

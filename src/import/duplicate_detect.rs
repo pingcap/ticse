@@ -318,8 +318,8 @@ mod tests {
             .unwrap();
         let mut data = vec![];
         for i in 0..1000 {
-            let key = format!("{}", i);
-            let value = format!("{}", i);
+            let key = format!("{i}");
+            let value = format!("{i}");
             data.push((key.as_bytes().to_vec(), value.as_bytes().to_vec()))
         }
         write_data(&storage, data, 3);
@@ -378,8 +378,8 @@ mod tests {
             let end = start + 10;
             let mut data = vec![];
             for i in start..end {
-                let key = format!("{}", i);
-                let value = format!("{}", i);
+                let key = format!("{i}");
+                let value = format!("{i}");
                 data.push((key.as_bytes().to_vec(), value.as_bytes().to_vec()))
             }
             write_data(&storage, data, start - 90);
@@ -415,8 +415,8 @@ mod tests {
             (117, 18),
             (117, 22),
         ] {
-            let key = format!("{}", i);
-            let value = format!("{}", i);
+            let key = format!("{i}");
+            let value = format!("{i}");
             expected_kvs.push((key.as_bytes().to_vec(), value.as_bytes().to_vec(), ts));
         }
 

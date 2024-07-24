@@ -222,7 +222,7 @@ pub fn truncate_f64(mut f: f64, flen: u8, decimal: u8) -> Res<f64> {
 #[inline]
 fn overflow(val: impl Display, bound: FieldTypeTp) -> Error {
     Error::Eval(
-        format!("constant {} overflows {}", val, bound),
+        format!("constant {val} overflows {bound}"),
         ERR_DATA_OUT_OF_RANGE,
     )
 }
@@ -574,13 +574,13 @@ pub fn bytes_to_int_without_context(bytes: &[u8]) -> Result<i64> {
     if let Some(&c) = trimed.next() {
         if c == b'-' {
             negative = true;
-        } else if (b'0'..=b'9').contains(&c) {
+        } else if c.is_ascii_digit() {
             r = Some(i64::from(c) - i64::from(b'0'));
         } else if c != b'+' {
             return Ok(0);
         }
 
-        for c in trimed.take_while(|&c| (b'0'..=b'9').contains(c)) {
+        for c in trimed.take_while(|&c| c.is_ascii_digit()) {
             let cur = i64::from(*c - b'0');
             r = r.and_then(|r| r.checked_mul(10)).and_then(|r| {
                 if negative {
@@ -605,13 +605,13 @@ pub fn bytes_to_uint_without_context(bytes: &[u8]) -> Result<u64> {
     let mut trimed = bytes.iter().skip_while(|&&b| b == b' ' || b == b'\t');
     let mut r = Some(0u64);
     if let Some(&c) = trimed.next() {
-        if (b'0'..=b'9').contains(&c) {
+        if c.is_ascii_digit() {
             r = Some(u64::from(c) - u64::from(b'0'));
         } else if c != b'+' {
             return Ok(0);
         }
 
-        for c in trimed.take_while(|&c| (b'0'..=b'9').contains(c)) {
+        for c in trimed.take_while(|&c| c.is_ascii_digit()) {
             r = r
                 .and_then(|r| r.checked_mul(10))
                 .and_then(|r| r.checked_add(u64::from(*c - b'0')));
@@ -637,10 +637,7 @@ pub fn produce_dec_with_specified_tp(
         let (prec, frac) = (prec as isize, frac as isize);
         if !dec.is_zero() && prec - frac > flen - decimal {
             // select (cast 111 as decimal(1)) causes a warning in MySQL.
-            ctx.handle_overflow_err(Error::overflow(
-                "Decimal",
-                format!("({}, {})", flen, decimal),
-            ))?;
+            ctx.handle_overflow_err(Error::overflow("Decimal", format!("({flen}, {decimal})")))?;
             dec = max_or_min_dec(dec.is_negative(), flen as u8, decimal as u8)
         } else if frac != decimal {
             let old = dec;
@@ -648,7 +645,7 @@ pub fn produce_dec_with_specified_tp(
                 .round(decimal as i8, RoundMode::HalfEven)
                 .into_result_with_overflow_err(
                     ctx,
-                    Error::overflow("Decimal", format!("({}, {})", flen, decimal)),
+                    Error::overflow("Decimal", format!("({flen}, {decimal})")),
                 )?;
             if !rounded.is_zero() && frac > decimal && rounded != old {
                 if ctx.cfg.flag.contains(Flag::IN_INSERT_STMT)
@@ -732,8 +729,7 @@ pub fn produce_str_with_specified_tp<'a>(
             return Ok(s);
         }
         ctx.handle_truncate_err(Error::data_too_long(format!(
-            "Data Too Long, field len {}, data len {}",
-            flen, char_count
+            "Data Too Long, field len {flen}, data len {char_count}"
         )))?;
 
         let mut res = s.into_owned();
@@ -856,7 +852,7 @@ pub fn get_valid_int_prefix_helper<'a>(
             if (c == '+' || c == '-') && i == 0 {
                 continue;
             }
-            if ('0'..='9').contains(&c) {
+            if c.is_ascii_digit() {
                 valid_len = i + 1;
                 continue;
             }
@@ -917,7 +913,7 @@ pub fn get_valid_float_prefix_helper<'a>(
                     break;
                 }
                 e_idx = i
-            } else if !('0'..='9').contains(&c) {
+            } else if !c.is_ascii_digit() {
                 break;
             } else {
                 saw_digit = true;
@@ -1530,7 +1526,7 @@ mod tests {
         for (jstr, exp) in test_cases {
             let json: Json = jstr.parse().unwrap();
             let get = json.to_int(&mut ctx, FieldTypeTp::LongLong).unwrap();
-            assert_eq!(get, exp, "json.as_i64 get: {}, exp: {}", get, exp);
+            assert_eq!(get, exp, "json.as_i64 get: {get}, exp: {exp}");
         }
     }
 
@@ -1758,7 +1754,7 @@ mod tests {
             let mut ctx =
                 EvalContext::new(Arc::new(EvalConfig::from_flag(Flag::OVERFLOW_AS_WARNING)));
             let val = raw.to_uint(&mut ctx, tp);
-            assert_eq!(val.unwrap(), dst, "{:?} => {}", raw, dst);
+            assert_eq!(val.unwrap(), dst, "{raw:?} => {dst}");
             assert_eq!(ctx.warnings.warning_cnt, 1);
         }
 
@@ -1828,8 +1824,7 @@ mod tests {
             Err(e) => assert_eq!(
                 e.code(),
                 ERR_TRUNCATE_WRONG_VALUE,
-                "expect data truncated, but got {:?}",
-                e
+                "expect data truncated, but got {e:?}"
             ),
             res => panic!("expect convert {:?} to truncated, but got {:?}", bs, res),
         };
@@ -1865,7 +1860,7 @@ mod tests {
         for (jstr, exp) in test_cases {
             let json: Json = jstr.parse().unwrap();
             let get = json.to_uint(&mut ctx, FieldTypeTp::LongLong).unwrap();
-            assert_eq!(get, exp, "json.as_u64 get: {}, exp: {}", get, exp);
+            assert_eq!(get, exp, "json.as_u64 get: {get}, exp: {exp}");
         }
     }
 
@@ -2080,8 +2075,7 @@ mod tests {
             let got = round_int_str(n, s);
             assert_eq!(
                 got, expect,
-                "round int str: {}, {}, expect: {}, got: {}",
-                s, n, expect, got
+                "round int str: {s}, {n}, expect: {expect}, got: {got}"
             )
         }
     }
@@ -2142,7 +2136,7 @@ mod tests {
 
         for (i, e) in cases {
             let o = super::get_valid_int_prefix(&mut ctx, i);
-            assert_eq!(o.unwrap(), *e, "{}, {}", i, e);
+            assert_eq!(o.unwrap(), *e, "{i}, {e}");
         }
         assert_eq!(ctx.take_warnings().warnings.len(), 0);
 
@@ -2159,7 +2153,7 @@ mod tests {
 
         for (i, e) in cases {
             let o = super::get_valid_int_prefix_helper(&mut ctx, i, true);
-            assert_eq!(o.unwrap(), *e, "{}, {}", i, e);
+            assert_eq!(o.unwrap(), *e, "{i}, {e}");
         }
         assert_eq!(ctx.take_warnings().warnings.len(), 0);
 
@@ -2167,7 +2161,7 @@ mod tests {
         let cases = vec![("+0.0", "+0"), ("0.5", "0"), ("+0.5", "+0")];
         for (i, e) in cases {
             let o = super::get_valid_int_prefix_helper(&mut ctx, i, true);
-            assert_eq!(o.unwrap(), *e, "{}, {}", i, e);
+            assert_eq!(o.unwrap(), *e, "{i}, {e}");
         }
         assert_eq!(ctx.take_warnings().warnings.len(), 3);
     }
@@ -2237,15 +2231,12 @@ mod tests {
 
             if cs == charset::CHARSET_UTF8MB4 || cs == charset::CHARSET_UTF8 {
                 let ns: String = s.chars().take(char_num as usize).collect();
-                assert_eq!(p.as_ref(), ns.as_bytes(), "{}, {}, {}", s, char_num, cs);
+                assert_eq!(p.as_ref(), ns.as_bytes(), "{s}, {char_num}, {cs}");
             } else {
                 assert_eq!(
                     p.as_ref(),
                     &bs[..(char_num as usize)],
-                    "{}, {}, {}",
-                    s,
-                    char_num,
-                    cs
+                    "{s}, {char_num}, {cs}"
                 );
             }
         }
@@ -2274,7 +2265,7 @@ mod tests {
             assert!(r.is_ok(), "{}, {}, {}", s, char_num, cs);
 
             let p = r.unwrap();
-            assert_eq!(p.len(), char_num as usize, "{}, {}, {}", s, char_num, cs);
+            assert_eq!(p.len(), char_num as usize, "{s}, {char_num}, {cs}");
         }
 
         // test with invalid utf8 characters 0x80 and 0x81
@@ -2354,7 +2345,7 @@ mod tests {
             ft.set_flen(flen);
             ft.set_decimal(decimal);
             let nd = produce_dec_with_specified_tp(&mut ctx, dec, &ft).unwrap();
-            assert_eq!(nd, want, "{}, {}, {}, {}, {}", dec, nd, want, flen, decimal);
+            assert_eq!(nd, want, "{dec}, {nd}, {want}, {flen}, {decimal}");
         }
     }
 
@@ -2706,11 +2697,10 @@ mod tests {
             // check origin_flen and origin_decimal
             let (f, d) = input.prec_and_frac();
             let log = format!(
-                "input: {}, origin_flen: {}, origin_decimal: {}, actual flen: {}, actual decimal: {}",
-                input, origin_flen, origin_decimal, f, d
+                "input: {input}, origin_flen: {origin_flen}, origin_decimal: {origin_decimal}, actual flen: {f}, actual decimal: {d}"
             );
-            assert_eq!(f, origin_flen, "{}", log);
-            assert_eq!(d, origin_decimal, "{}", log);
+            assert_eq!(f, origin_flen, "{log}");
+            assert_eq!(d, origin_decimal, "{log}");
 
             // run test case
             let ctx_in_dml_flag = vec![Flag::IN_INSERT_STMT, Flag::IN_UPDATE_OR_DELETE_STMT];
@@ -2745,31 +2735,21 @@ mod tests {
                 let rs = r.as_ref().map(|x| x.to_string());
                 let expect_str = expect.as_ref().map(|x| x.to_string());
                 let log = format!(
-                    "input: {}, origin_flen: {}, origin_decimal: {}, \
-                     res_flen: {}, res_decimal: {}, is_unsigned: {}, \
-                     in_dml: {}, in_dml_flag(if in_dml is false, it will take no effect): {:?}, \
-                     expect: {:?}, expect: {:?}",
-                    input,
-                    origin_flen,
-                    origin_decimal,
-                    res_flen,
-                    res_decimal,
-                    is_unsigned,
-                    in_dml,
-                    in_dml_flag,
-                    expect_str,
-                    rs
+                    "input: {input}, origin_flen: {origin_flen}, origin_decimal: {origin_decimal}, \
+                     res_flen: {res_flen}, res_decimal: {res_decimal}, is_unsigned: {is_unsigned}, \
+                     in_dml: {in_dml}, in_dml_flag(if in_dml is false, it will take no effect): {in_dml_flag:?}, \
+                     expect: {expect_str:?}, expect: {rs:?}"
                 );
 
                 // check result
                 match &expect {
                     Ok(d) => {
                         assert!(r.is_ok(), "{}", log);
-                        assert_eq!(&r.unwrap(), d, "{}", log);
+                        assert_eq!(&r.unwrap(), d, "{log}");
                     }
                     Err(Error::Eval(..)) => {
                         if let Error::Eval(_, d) = r.err().unwrap() {
-                            assert_eq!(d, ERR_M_BIGGER_THAN_D, "{}", log);
+                            assert_eq!(d, ERR_M_BIGGER_THAN_D, "{log}");
                         } else {
                             unreachable!("{}", log);
                         }
@@ -2780,10 +2760,10 @@ mod tests {
                 // check warning
                 match warning_err_code {
                     Some(code) => {
-                        assert_eq!(ctx.warnings.warning_cnt, 1, "{}", log);
-                        assert_eq!(ctx.warnings.warnings[0].get_code(), code, "{}", log);
+                        assert_eq!(ctx.warnings.warning_cnt, 1, "{log}");
+                        assert_eq!(ctx.warnings.warnings[0].get_code(), code, "{log}");
                     }
-                    None => assert_eq!(ctx.warnings.warning_cnt, 0, "{}", log),
+                    None => assert_eq!(ctx.warnings.warning_cnt, 0, "{log}"),
                 }
             }
         }

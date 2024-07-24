@@ -165,10 +165,9 @@ impl fmt::Debug for PeerMsg {
             PeerMsg::RaftCommand(_) => write!(fmt, "Raft Command"),
             PeerMsg::Tick(tick) => write! {
                 fmt,
-                "{:?}",
-                tick
+                "{tick:?}"
             },
-            PeerMsg::ApplyRes(res) => write!(fmt, "ApplyRes {:?}", res),
+            PeerMsg::ApplyRes(res) => write!(fmt, "ApplyRes {res:?}"),
             PeerMsg::Start => write!(fmt, "Startup"),
             PeerMsg::SplitInit(_) => {
                 write!(fmt, "Split initialization")
@@ -179,10 +178,9 @@ impl fmt::Debug for PeerMsg {
                 ready_number,
             } => write!(
                 fmt,
-                "Persisted peer_id {}, ready_number {}",
-                peer_id, ready_number
+                "Persisted peer_id {peer_id}, ready_number {ready_number}"
             ),
-            PeerMsg::LogsFetched(fetched) => write!(fmt, "LogsFetched {:?}", fetched),
+            PeerMsg::LogsFetched(fetched) => write!(fmt, "LogsFetched {fetched:?}"),
             PeerMsg::SnapshotGenerated(_) => write!(fmt, "SnapshotGenerated"),
             PeerMsg::QueryDebugInfo(_) => write!(fmt, "QueryDebugInfo"),
             #[cfg(feature = "testexport")]
@@ -203,7 +201,7 @@ impl fmt::Debug for StoreMsg {
         match *self {
             StoreMsg::RaftMessage(_) => write!(fmt, "Raft Message"),
             StoreMsg::SplitInit(_) => write!(fmt, "Split initialization"),
-            StoreMsg::Tick(tick) => write!(fmt, "StoreTick {:?}", tick),
+            StoreMsg::Tick(tick) => write!(fmt, "StoreTick {tick:?}"),
             StoreMsg::Start => write!(fmt, "Start store"),
         }
     }

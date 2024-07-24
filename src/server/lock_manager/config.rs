@@ -47,10 +47,9 @@ where
         Value::Number(n) => n
             .as_u64()
             .map(ReadableDuration::millis)
-            .ok_or_else(|| serde::de::Error::custom(format!("expect unsigned integer: {}", n))),
+            .ok_or_else(|| serde::de::Error::custom(format!("expect unsigned integer: {n}"))),
         other => Err(serde::de::Error::custom(format!(
-            "expect ReadableDuration or unsigned integer: {}",
-            other
+            "expect ReadableDuration or unsigned integer: {other}"
         ))),
     }
 }

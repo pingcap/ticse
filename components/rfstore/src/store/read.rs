@@ -183,7 +183,7 @@ impl ReadDelegate {
             applied_index_term: peer.get_store().applied_index_term(),
             leader_lease: None,
             last_valid_ts: Timespec::new(0, 0),
-            tag: format!("[region {}] {}", region_id, peer_id),
+            tag: format!("[region {region_id}] {peer_id}"),
             txn_ext: peer.txn_ext.clone(),
             bucket_meta: peer.buckets.as_ref().map(|b| b.meta.clone()),
             track_ver: TrackVer::new(),

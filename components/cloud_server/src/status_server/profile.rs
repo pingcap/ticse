@@ -12,17 +12,17 @@ pub use self::test_utils::TEST_PROFILE_MUTEX;
 
 /// Trigger a heap profile and return the content.
 pub fn dump_one_heap_profile() -> Result<NamedTempFile, String> {
-    let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
+    let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {e}"))?;
     let path = f.path();
-    dump_prof(path.to_string_lossy().as_ref()).map_err(|e| format!("dump_prof: {}", e))?;
+    dump_prof(path.to_string_lossy().as_ref()).map_err(|e| format!("dump_prof: {e}"))?;
     Ok(f)
 }
 
 pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    let mut f = File::open(path).map_err(|e| format!("open {} fail: {}", path, e))?;
+    let mut f = File::open(path).map_err(|e| format!("open {path} fail: {e}"))?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)
-        .map_err(|e| format!("read {} fail: {}", path, e))?;
+        .map_err(|e| format!("read {path} fail: {e}"))?;
     Ok(buf)
 }
 

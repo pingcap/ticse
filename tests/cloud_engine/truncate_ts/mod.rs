@@ -209,11 +209,11 @@ fn i_to_key(i: usize) -> Vec<u8> {
     let mut keyspace_id = i_to_keyspace(i).to_be_bytes();
     keyspace_id[0] = api_version::api_v2::TXN_KEY_PREFIX;
     let mut key = keyspace_id.to_vec();
-    key.append(&mut format!("key_{:03}", i).into_bytes());
+    key.append(&mut format!("key_{i:03}").into_bytes());
     key
 }
 
 fn i_to_random_value(_i: usize) -> Vec<u8> {
     let random_number: usize = rand::thread_rng().gen();
-    format!("value_{:20}", random_number).into_bytes()
+    format!("value_{random_number:20}").into_bytes()
 }

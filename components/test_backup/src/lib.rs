@@ -96,7 +96,7 @@ impl TestSuite {
                 api_version,
                 None,
             );
-            let mut worker = bg_worker.lazy_build(format!("backup-{}", id));
+            let mut worker = bg_worker.lazy_build(format!("backup-{id}"));
             worker.start(backup_endpoint);
             endpoints.insert(*id, worker);
         }
@@ -265,7 +265,7 @@ impl TestSuite {
                 batch.clear();
                 keys.clear();
                 for i in j..limit {
-                    let (k, v) = (format!("key_{}", i), format!("value_{}", i));
+                    let (k, v) = (format!("key_{i}"), format!("value_{i}"));
                     keys.push(k.clone().into_bytes());
                     // Prewrite
                     let mut mutation = Mutation::default();
@@ -372,7 +372,7 @@ impl TestSuite {
     }
 
     pub fn gen_raw_kv(&self, key_idx: u64) -> (String, String) {
-        (format!("rkey_{}", key_idx), format!("value_{}", key_idx))
+        (format!("rkey_{key_idx}"), format!("value_{key_idx}"))
     }
 
     pub fn raw_kv_checksum(&self, start: String, end: String, cf: CfName) -> (u64, u64, u64) {
@@ -440,7 +440,7 @@ pub fn name_to_cf(name: &str) -> CfName {
 
 pub fn make_unique_dir(path: &Path) -> PathBuf {
     let uid: u64 = rand::thread_rng().gen();
-    let tmp_suffix = format!("{:016x}", uid);
+    let tmp_suffix = format!("{uid:016x}");
     let unique = path.join(tmp_suffix);
     fs::create_dir_all(&unique).unwrap();
     unique

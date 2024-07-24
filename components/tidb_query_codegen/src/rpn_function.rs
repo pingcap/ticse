@@ -341,7 +341,7 @@ impl parse::Parse for RpnFnAttr {
                         _ => {
                             return Err(Error::new_spanned(
                                 left,
-                                format!("Unknown attribute parameter `{}`", left_str),
+                                format!("Unknown attribute parameter `{left_str}`"),
                             ));
                         }
                     }
@@ -364,7 +364,7 @@ impl parse::Parse for RpnFnAttr {
                         _ => {
                             return Err(Error::new_spanned(
                                 path,
-                                format!("Unknown attribute parameter `{}`", path_str),
+                                format!("Unknown attribute parameter `{path_str}`"),
                             ));
                         }
                     }
@@ -1396,8 +1396,8 @@ impl NormalRpnFn {
             )?
         };
         let camel_name = item_fn.sig.ident.to_string().to_camel_case();
-        let fn_trait_ident = Ident::new(&format!("{}_Fn", camel_name), Span::call_site());
-        let evaluator_ident = Ident::new(&format!("{}_Evaluator", camel_name), Span::call_site());
+        let fn_trait_ident = Ident::new(&format!("{camel_name}_Fn"), Span::call_site());
+        let evaluator_ident = Ident::new(&format!("{camel_name}_Evaluator"), Span::call_site());
         Ok(Self {
             captures: attr.captures,
             extra_validator: attr.extra_validator,
@@ -1476,7 +1476,7 @@ impl NormalRpnFn {
             .push(LifetimeDef::new(Lifetime::new("'arg_", Span::call_site())).into());
         let mut tp = quote! { crate::function::Null };
         for (arg_index, arg_type) in self.arg_types.iter().enumerate().rev() {
-            let arg_name = Ident::new(&format!("Arg{}_", arg_index), Span::call_site());
+            let arg_name = Ident::new(&format!("Arg{arg_index}_"), Span::call_site());
             let generic_param = quote! {
                 #arg_name: crate::function::RpnFnArg<
                     Type = Option<#arg_type>
@@ -1491,7 +1491,7 @@ impl NormalRpnFn {
         let (impl_generics, _, where_clause) = generics.split_for_impl();
         let captures = &self.captures;
         let extract =
-            (0..self.arg_types.len()).map(|i| Ident::new(&format!("arg{}", i), Span::call_site()));
+            (0..self.arg_types.len()).map(|i| Ident::new(&format!("arg{i}"), Span::call_site()));
         let call_arg = extract.clone();
         let ty_generics_turbofish = ty_generics.as_turbofish();
         let downcast_metadata = generate_downcast_metadata(

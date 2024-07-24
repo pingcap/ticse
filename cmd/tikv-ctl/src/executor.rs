@@ -132,7 +132,7 @@ pub trait DebugExecutor {
     fn dump_region_size(&self, region: u64, cfs: Vec<&str>) -> usize {
         let sizes = self.get_region_size(region, cfs);
         let mut total_size = 0;
-        println!("region id: {}", region);
+        println!("region id: {region}");
         for (cf, size) in sizes {
             println!("cf {} region size: {}", cf, convert_gbmb(size as u64));
             total_size += size;
@@ -147,7 +147,7 @@ pub trait DebugExecutor {
         for region in regions {
             total_size += self.dump_region_size(region, cfs.clone());
         }
-        println!("total region number: {}", regions_number);
+        println!("total region number: {regions_number}");
         println!("total region size: {}", convert_gbmb(total_size as u64));
     }
 
@@ -242,12 +242,12 @@ pub trait DebugExecutor {
     fn dump_raft_log(&self, region: u64, index: u64) {
         let idx_key = keys::raft_log_key(region, index);
         println!("idx_key: {}", escape(&idx_key));
-        println!("region: {}", region);
-        println!("log index: {}", index);
+        println!("region: {region}");
+        println!("log index: {index}");
 
         let mut entry = self.get_raft_log(region, index);
         let data = entry.take_data();
-        println!("entry {:?}", entry);
+        println!("entry {entry:?}");
         println!("msg len: {}", data.len());
 
         if data.is_empty() {
@@ -258,25 +258,25 @@ pub trait DebugExecutor {
             EntryType::EntryNormal => {
                 let mut msg = RaftCmdRequest::default();
                 msg.merge_from_bytes(&data).unwrap();
-                println!("Normal: {:#?}", msg);
+                println!("Normal: {msg:#?}");
             }
             EntryType::EntryConfChange => {
                 let mut msg = ConfChange::new();
                 msg.merge_from_bytes(&data).unwrap();
                 let ctx = msg.take_context();
-                println!("ConfChange: {:?}", msg);
+                println!("ConfChange: {msg:?}");
                 let mut cmd = RaftCmdRequest::default();
                 cmd.merge_from_bytes(&ctx).unwrap();
-                println!("ConfChange.RaftCmdRequest: {:#?}", cmd);
+                println!("ConfChange.RaftCmdRequest: {cmd:#?}");
             }
             EntryType::EntryConfChangeV2 => {
                 let mut msg = ConfChangeV2::new();
                 msg.merge_from_bytes(&data).unwrap();
                 let ctx = msg.take_context();
-                println!("ConfChangeV2: {:?}", msg);
+                println!("ConfChangeV2: {msg:?}");
                 let mut cmd = RaftCmdRequest::default();
                 cmd.merge_from_bytes(&ctx).unwrap();
-                println!("ConfChangeV2.RaftCmdRequest: {:#?}", cmd);
+                println!("ConfChangeV2.RaftCmdRequest: {cmd:#?}");
             }
         }
     }
@@ -304,7 +304,7 @@ pub trait DebugExecutor {
 
         cfs.iter().for_each(|cf| {
             if !DATA_CFS.contains(cf) {
-                eprintln!("CF \"{}\" doesn't exist.", cf);
+                eprintln!("CF \"{cf}\" doesn't exist.");
                 tikv_util::logger::exit_process_gracefully(-1);
             }
         });
@@ -326,13 +326,13 @@ pub trait DebugExecutor {
                     if cfs.contains(&CF_LOCK) && mvcc.has_lock() {
                         let lock_info = mvcc.get_lock();
                         if start_ts.map_or(true, |ts| lock_info.get_start_ts() == ts) {
-                            println!("\tlock cf value: {:?}", lock_info);
+                            println!("\tlock cf value: {lock_info:?}");
                         }
                     }
                     if cfs.contains(&CF_DEFAULT) {
                         for value_info in mvcc.get_values() {
                             if commit_ts.map_or(true, |ts| value_info.get_start_ts() == ts) {
-                                println!("\tdefault cf value: {:?}", value_info);
+                                println!("\tdefault cf value: {value_info:?}");
                             }
                         }
                     }
@@ -341,7 +341,7 @@ pub trait DebugExecutor {
                             if start_ts.map_or(true, |ts| write_info.get_start_ts() == ts)
                                 && commit_ts.map_or(true, |ts| write_info.get_commit_ts() == ts)
                             {
-                                println!("\t write cf value: {:?}", write_info);
+                                println!("\t write cf value: {write_info:?}");
                             }
                         }
                     }
@@ -349,14 +349,14 @@ pub trait DebugExecutor {
                     future::ok::<(), String>(())
                 });
         if let Err(e) = block_on(scan_future) {
-            println!("{}", e);
+            println!("{e}");
             tikv_util::logger::exit_process_gracefully(-1);
         }
     }
 
     fn raw_scan(&self, from_key: &[u8], to_key: &[u8], limit: usize, cf: &str) {
         if !ALL_CFS.contains(&cf) {
-            eprintln!("CF \"{}\" doesn't exist.", cf);
+            eprintln!("CF \"{cf}\" doesn't exist.");
             tikv_util::logger::exit_process_gracefully(-1);
         }
         if !to_key.is_empty() && from_key >= to_key {
@@ -387,7 +387,7 @@ pub trait DebugExecutor {
 
         let r1 = self.get_region_info(region);
         let r2 = rhs_debug_executor.get_region_info(region);
-        println!("region id: {}", region);
+        println!("region id: {region}");
         println!("db1 region state: {:?}", r1.region_local_state);
         println!("db2 region state: {:?}", r2.region_local_state);
         println!("db1 apply state: {:?}", r1.raft_apply_state);
@@ -403,8 +403,8 @@ pub trait DebugExecutor {
                 let region2 = region_local_2.get_region();
                 if region1 != region2 {
                     println!("db1 and db2 have different region:");
-                    println!("db1 region: {:?}", region1);
-                    println!("db2 region: {:?}", region2);
+                    println!("db1 region: {region1:?}");
+                    println!("db2 region: {region2:?}");
                     return;
                 }
                 let start_key = keys::data_key(region1.get_start_key());
@@ -422,7 +422,7 @@ pub trait DebugExecutor {
                     };
                     match wait? {
                         Err(e) => {
-                            println!("db{} scan data in region {} fail: {}", i, region, e);
+                            println!("db{i} scan data in region {region} fail: {e}");
                             tikv_util::logger::exit_process_gracefully(-1);
                         }
                         Ok(s) => Some(s),
@@ -472,7 +472,7 @@ pub trait DebugExecutor {
                     item = take_item(i).map(|t| (i, t));
                 }
                 if !has_diff {
-                    println!("db1 and db2 have same data in region: {}", region);
+                    println!("db1 and db2 have same data in region: {region}");
                 }
                 println!(
                     "db1 has {} keys, db2 has {} keys",
@@ -549,7 +549,7 @@ pub trait DebugExecutor {
                 {
                     return region;
                 }
-                println!("no such region in pd: {}", region_id);
+                println!("no such region in pd: {region_id}");
                 tikv_util::logger::exit_process_gracefully(-1);
             })
             .collect();
@@ -597,7 +597,7 @@ pub trait DebugExecutor {
                 {
                     return region;
                 }
-                println!("no such region in pd: {}", region_id);
+                println!("no such region in pd: {region_id}");
                 tikv_util::logger::exit_process_gracefully(-1);
             })
             .collect();
@@ -767,7 +767,7 @@ impl DebugExecutor for DebugClient {
             .get_metrics(&req)
             .unwrap_or_else(|e| perror_and_exit("DebugClient::metrics", e));
         for tag in tags {
-            println!("tag:{}", tag);
+            println!("tag:{tag}");
             let metrics = match tag {
                 METRICS_ROCKSDB_KV => resp.take_rocksdb_kv(),
                 METRICS_ROCKSDB_RAFT => resp.take_rocksdb_raft(),
@@ -777,7 +777,7 @@ impl DebugExecutor for DebugClient {
                     "unsupported tag, should be one of prometheus/jemalloc/rocksdb_raft/rocksdb_kv",
                 ),
             };
-            println!("{}", metrics);
+            println!("{metrics}");
         }
     }
 
@@ -943,7 +943,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
             return;
         }
         for (region_id, error) in ret {
-            println!("region: {}, error: {}", region_id, error);
+            println!("region: {region_id}, error: {error}");
         }
     }
 
@@ -956,7 +956,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
             return;
         }
         for (region_id, error) in ret {
-            println!("region: {}, error: {}", region_id, error);
+            println!("region: {region_id}, error: {error}");
         }
     }
 
@@ -969,7 +969,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
             return;
         }
         for (region_id, error) in ret {
-            println!("region: {}, error: {}", region_id, error);
+            println!("region: {region_id}, error: {error}");
         }
     }
 
@@ -984,7 +984,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
             .unwrap_or_else(|e| perror_and_exit("Debugger::bad_regions", e));
         if !bad_regions.is_empty() {
             for (region_id, error) in bad_regions {
-                println!("{}: {}", region_id, error);
+                println!("{region_id}: {error}");
             }
             return;
         }
@@ -997,14 +997,14 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
         region_ids: Option<Vec<u64>>,
         promote_learner: bool,
     ) {
-        println!("removing stores {:?} from configurations...", store_ids);
+        println!("removing stores {store_ids:?} from configurations...");
         self.remove_failed_stores(store_ids, region_ids, promote_learner)
             .unwrap_or_else(|e| perror_and_exit("Debugger::remove_fail_stores", e));
         println!("success");
     }
 
     fn drop_unapplied_raftlog(&self, region_ids: Option<Vec<u64>>) {
-        println!("removing unapplied raftlog on region {:?} ...", region_ids);
+        println!("removing unapplied raftlog on region {region_ids:?} ...");
         self.drop_unapplied_raftlog(region_ids)
             .unwrap_or_else(|e| perror_and_exit("Debugger::remove_fail_stores", e));
         println!("success");
@@ -1017,7 +1017,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
         let mut region = match block_on(rpc_client.get_region_by_id(region_id)) {
             Ok(Some(region)) => region,
             Ok(None) => {
-                println!("no such region {} on PD", region_id);
+                println!("no such region {region_id} on PD");
                 tikv_util::logger::exit_process_gracefully(-1);
             }
             Err(e) => perror_and_exit("RpcClient::get_region_by_id", e),
@@ -1043,10 +1043,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
         peer.set_store_id(store_id);
         region.mut_peers().push(peer);
 
-        println!(
-            "initing empty region {} with peer_id {}...",
-            new_region_id, new_peer_id
-        );
+        println!("initing empty region {new_region_id} with peer_id {new_peer_id}...");
         self.recreate_region(region)
             .unwrap_or_else(|e| perror_and_exit("Debugger::recreate_region", e));
         println!("success");
@@ -1071,7 +1068,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
             .get_region_properties(region_id)
             .unwrap_or_else(|e| perror_and_exit("Debugger::get_region_properties", e));
         for (name, value) in props {
-            println!("{}: {}", name, value);
+            println!("{name}: {value}");
         }
     }
 
@@ -1080,7 +1077,7 @@ impl<ER: RaftEngine> DebugExecutor for Debugger<ER> {
             .get_range_properties(&start, &end)
             .unwrap_or_else(|e| perror_and_exit("Debugger::get_range_properties", e));
         for (name, value) in props {
-            println!("{}: {}", name, value);
+            println!("{name}: {value}");
         }
     }
 

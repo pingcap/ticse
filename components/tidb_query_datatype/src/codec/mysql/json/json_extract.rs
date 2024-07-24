@@ -626,11 +626,7 @@ mod tests {
                 .extract(&exprs[..])
                 .unwrap()
                 .map(|got| got.to_string());
-            assert_eq!(
-                got, expected,
-                "#{} expect {:?}, but got {:?}",
-                i, expected, got
-            );
+            assert_eq!(got, expected, "#{i} expect {expected:?}, but got {got:?}");
         }
     }
 }

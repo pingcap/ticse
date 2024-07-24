@@ -176,7 +176,7 @@ mod tests {
 
         for (json_str, tp) in legal_cases {
             let json: Json = json_str.parse().unwrap();
-            assert_eq!(json.as_ref().get_type(), tp, "{:?}", json_str);
+            assert_eq!(json.as_ref().get_type(), tp, "{json_str:?}");
         }
     }
 

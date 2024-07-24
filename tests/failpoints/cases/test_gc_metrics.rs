@@ -169,7 +169,7 @@ fn test_txn_gc_keys_handled() {
     let cf = get_cf_handle(&db, CF_WRITE).unwrap();
 
     for i in 0..3 {
-        let k = format!("k{:02}", i).into_bytes();
+        let k = format!("k{i:02}").into_bytes();
         must_prewrite_put(&mut prefixed_engine, &k, b"value", &k, 101);
         must_commit(&mut prefixed_engine, &k, 101, 102);
         must_prewrite_delete(&mut prefixed_engine, &k, &k, 151);

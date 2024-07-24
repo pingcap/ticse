@@ -940,8 +940,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         assert_eq!(
             key.map(|k| k.to_vec()),
             expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
-            "case {}",
-            idx
+            "case {idx}"
         );
     }
 }
@@ -1134,8 +1133,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 .into_iter()
                 .map(|i| engine.key_builder.i_to_outer_key(i))
                 .collect::<Vec<_>>()),
-            "case {}",
-            idx
+            "case {idx}"
         );
     }
 }

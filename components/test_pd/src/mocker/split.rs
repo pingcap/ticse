@@ -47,7 +47,7 @@ impl PdMocker for Split {
         let mut members = Vec::with_capacity(eps.len());
         for (i, ep) in eps.iter().enumerate() {
             let mut m = Member::default();
-            m.set_name(format!("pd{}", i));
+            m.set_name(format!("pd{i}"));
             m.set_member_id(100 + i as u64);
             m.set_client_urls(vec![ep.to_owned()].into());
             m.set_peer_urls(vec![ep.to_owned()].into());

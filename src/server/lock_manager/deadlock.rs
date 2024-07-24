@@ -361,18 +361,13 @@ impl DetectTable {
 }
 
 /// The role of the detector.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Clone, Copy, Default)]
 pub enum Role {
     /// The node is the leader of the detector.
     Leader,
     /// The node is a follower of the leader.
+    #[default]
     Follower,
-}
-
-impl Default for Role {
-    fn default() -> Role {
-        Role::Follower
-    }
 }
 
 impl From<StateRole> for Role {
@@ -430,12 +425,11 @@ impl Display for Task {
                 ..
             } => write!(
                 f,
-                "Detect {{ tp: {:?}, txn_ts: {}, wait_info: {:?} }}",
-                tp, txn_ts, wait_info
+                "Detect {{ tp: {tp:?}, txn_ts: {txn_ts}, wait_info: {wait_info:?} }}"
             ),
             Task::DetectRpc { .. } => write!(f, "Detect Rpc"),
-            Task::ChangeRole(role) => write!(f, "ChangeRole {{ role: {:?} }}", role),
-            Task::ChangeTtl(ttl) => write!(f, "ChangeTtl {{ ttl: {:?} }}", ttl),
+            Task::ChangeRole(role) => write!(f, "ChangeRole {{ role: {role:?} }}"),
+            Task::ChangeTtl(ttl) => write!(f, "ChangeTtl {{ ttl: {ttl:?} }}"),
             #[cfg(any(test, feature = "testexport"))]
             Task::Validate(_) => write!(f, "Validate dead lock config"),
             #[cfg(test)]
@@ -1396,20 +1390,17 @@ pub mod tests {
                 let expect_edge = edge_map.get(&(edge.ts, edge.lock_ts)).unwrap();
                 assert_eq!(
                     edge, *expect_edge,
-                    "failed at item {}, full wait chain {:?}",
-                    i, wait_chain
+                    "failed at item {i}, full wait chain {wait_chain:?}"
                 );
                 assert_eq!(
                     edge.ts, current_position,
-                    "failed at item {}, full wait chain {:?}",
-                    i, wait_chain
+                    "failed at item {i}, full wait chain {wait_chain:?}"
                 );
                 current_position = edge.lock_ts;
             }
             assert_eq!(
                 current_position, last.ts,
-                "incorrect wait chain {:?}",
-                wait_chain
+                "incorrect wait chain {wait_chain:?}"
             );
         };
 

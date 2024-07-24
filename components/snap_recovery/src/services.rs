@@ -156,7 +156,7 @@ fn compact(engine: RocksEngine) -> Result<()> {
         let cf = cf_name.to_owned().clone();
         let kv_db = engine.clone();
         let h = Builder::new()
-            .name(format!("compact-{}", cf))
+            .name(format!("compact-{cf}"))
             .spawn_wrapper(move || {
                 info!("recovery starts manual compact"; "cf" => cf.clone());
                 tikv_alloc::add_thread_memory_accessor();
@@ -227,7 +227,7 @@ impl<ER: RaftEngine> RecoverData for RecoveryService<ER> {
         let task = async move {
             let mut leaders = Vec::new();
             while let Some(req) = stream.next().await {
-                let req = req.map_err(|e| eprintln!("rpc recv fail: {}", e)).unwrap();
+                let req = req.map_err(|e| eprintln!("rpc recv fail: {e}")).unwrap();
                 if req.as_leader {
                     leaders.push(req.region_id);
                 }

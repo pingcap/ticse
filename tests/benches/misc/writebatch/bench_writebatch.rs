@@ -10,7 +10,7 @@ fn writebatch(engine: &RocksEngine, round: usize, batch_keys: usize) {
     for r in 0..round {
         let mut batch = engine.write_batch();
         for i in 0..batch_keys {
-            let k = format!("key_round{}_key{}", r, i);
+            let k = format!("key_round{r}_key{i}");
             batch.put(k.as_bytes(), v).unwrap();
         }
         batch.write().unwrap();

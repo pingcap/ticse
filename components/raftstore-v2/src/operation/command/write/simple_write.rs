@@ -262,7 +262,7 @@ fn decode_len(buf: &[u8]) -> (u32, &[u8]) {
             let (f, left) = left.split_at(4);
             (u32::from_be_bytes([f[0], f[1], f[2], f[3]]), left)
         }
-        _ => panic!("invalid len byte: {}", f),
+        _ => panic!("invalid len byte: {f}"),
     }
 }
 
@@ -306,7 +306,7 @@ fn decode_cf(buf: &[u8]) -> (&str, &[u8]) {
                 left,
             )
         }
-        _ => panic!("invalid cf tag: {}", cf_tag),
+        _ => panic!("invalid cf tag: {cf_tag}"),
     }
 }
 
@@ -374,7 +374,7 @@ fn decode<'a>(buf: &mut &'a [u8]) -> Option<SimpleWrite<'a>> {
                 notify_only: *notify_only != 0,
             }))
         }
-        tag => panic!("corrupted data: invalid tag {}", tag),
+        tag => panic!("corrupted data: invalid tag {tag}"),
     }
 }
 
@@ -457,7 +457,7 @@ mod tests {
         assert!(!dr.notify_only);
 
         let res = decoder.next();
-        assert!(res.is_none(), "{:?}", res);
+        assert!(res.is_none(), "{res:?}");
     }
 
     #[test]
@@ -527,6 +527,6 @@ mod tests {
         assert_eq!(put.value, b"");
 
         let res = decoder.next();
-        assert!(res.is_none(), "{:?}", res);
+        assert!(res.is_none(), "{res:?}");
     }
 }

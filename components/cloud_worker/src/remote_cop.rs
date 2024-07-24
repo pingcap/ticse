@@ -121,7 +121,7 @@ impl Tikv for CopService {
                 .delegate_coprocessor_async(&delegate_req)
                 .unwrap()
                 .await
-                .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
+                .map_err(|e| tikv::coprocessor::Error::Other(format!("{e:?}")))?;
             let snap_access = kvengine::SnapAccess::construct_snapshot(
                 m_ctx.cache_fs.clone(),
                 &resp.take_mem_table_data(),
@@ -130,7 +130,7 @@ impl Tikv for CopService {
                 m_ctx.block_cache.clone(),
             )
             .await
-            .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
+            .map_err(|e| tikv::coprocessor::Error::Other(format!("{e:?}")))?;
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
             parse_request_and_handle_remote_cop(
                 req,

@@ -54,7 +54,7 @@ pub fn new_http_client() -> io::Result<HttpClient> {
     HttpClient::new_with_config(http_config).map_err(|e| {
         Error::new(
             ErrorKind::Other,
-            format!("create aws http client error: {}", e),
+            format!("create aws http client error: {e}"),
         )
     })
 }
@@ -69,7 +69,7 @@ pub fn get_region(region: &str, endpoint: &str) -> io::Result<Region> {
         region.parse::<Region>().map_err(|e| {
             Error::new(
                 ErrorKind::InvalidInput,
-                format!("invalid aws region format {}: {}", region, e),
+                format!("invalid aws region format {region}: {e}"),
             )
         })
     } else {
@@ -101,7 +101,7 @@ impl CredentialsProvider {
             AutoRefreshingProvider::new(DefaultCredentialsProvider::default()).map_err(|e| {
                 Error::new(
                     ErrorKind::Other,
-                    format!("create aws credentials provider error: {}", e),
+                    format!("create aws credentials provider error: {e}"),
                 )
             })?,
         ))

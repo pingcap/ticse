@@ -23,7 +23,7 @@ fn test_memory_usage_reaches_high_water() {
 
     fail::cfg("memory_usage_reaches_high_water", "return").unwrap();
     for i in 0..10 {
-        let k = format!("k{:02}", i).into_bytes();
+        let k = format!("k{i:02}").into_bytes();
         cluster.must_put(&k, b"value");
         must_get_equal(&cluster.get_engine(1), &k, b"value");
     }
@@ -53,7 +53,7 @@ fn test_evict_entry_cache() {
 
     let value = vec![b'x'; 1024];
     for i in 0..100 {
-        let k = format!("k{:02}", i).into_bytes();
+        let k = format!("k{i:02}").into_bytes();
         cluster.must_put(&k, &value);
         must_get_equal(&cluster.get_engine(1), &k, &value);
     }

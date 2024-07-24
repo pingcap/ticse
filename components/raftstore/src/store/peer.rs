@@ -5734,8 +5734,7 @@ mod tests {
             assert_eq!(
                 get_sync_log_from_request(&msg),
                 !white_list.contains(tp),
-                "{:?}",
-                tp
+                "{tp:?}"
             );
         }
     }
@@ -5756,12 +5755,7 @@ mod tests {
         for tp in AdminCmdType::values() {
             let mut req = RaftCmdRequest::default();
             req.mut_admin_request().set_cmd_type(*tp);
-            assert_eq!(
-                is_request_urgent(&req),
-                urgent_types.contains(tp),
-                "{:?}",
-                tp
-            );
+            assert_eq!(is_request_urgent(&req), urgent_types.contains(tp), "{tp:?}");
         }
         assert!(!is_request_urgent(&RaftCmdRequest::default()));
     }

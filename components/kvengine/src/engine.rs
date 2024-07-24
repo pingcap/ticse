@@ -61,7 +61,7 @@ impl Debug for Engine {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         // TODO: complete debug info.
         let cnt = self.shards.len();
-        let str = format!("num_shards: {}", cnt);
+        let str = format!("num_shards: {cnt}");
         f.write_str(&str)
     }
 }
@@ -888,23 +888,23 @@ impl IdVer {
 }
 
 pub fn new_sst_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.sst", file_id))
+    PathBuf::from(format!("{file_id:016x}.sst"))
 }
 
 pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.{}.tmp", file_id, tmp_id))
+    PathBuf::from(format!("{file_id:016x}.{tmp_id}.tmp"))
 }
 
 pub fn new_blob_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.sst", file_id))
+    PathBuf::from(format!("{file_id:016x}.sst"))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.schema", file_id))
+    PathBuf::from(format!("{file_id:016x}.schema"))
 }
 
 pub fn new_columnar_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.col", file_id))
+    PathBuf::from(format!("{file_id:016x}.col"))
 }
 
 pub(crate) enum FreeMemMsg {

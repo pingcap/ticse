@@ -1137,13 +1137,13 @@ mod tests {
 
     fn i_to_string_col(i: i32, version: u64) -> Vec<u8> {
         let repeat = 1 + i % 16;
-        format!("abc_{}_{}", i, version)
+        format!("abc_{i}_{version}")
             .repeat(repeat as usize)
             .into_bytes()
     }
 
     fn i_to_common_handle(i: i32) -> Vec<u8> {
-        format!("{:08x}", i).into_bytes()
+        format!("{i:08x}").into_bytes()
     }
 
     #[test]
@@ -1185,7 +1185,7 @@ mod tests {
     fn verify_with_ref_rows(block: &Block, ref_rows: &[RefRow]) {
         for i in 0..ref_rows.len() {
             let ref_row = &ref_rows[i];
-            assert_eq!(ref_row.handle, block.handles.get_not_null_value(i), "{}", i);
+            assert_eq!(ref_row.handle, block.handles.get_not_null_value(i), "{i}");
             assert_eq!(ref_row.version, block.versions.get_version(i));
             assert_eq!(ref_row.is_deleted, block.versions.is_null(i));
             assert_eq!(ref_row.c0.is_none(), block.columns[0].is_null(i));

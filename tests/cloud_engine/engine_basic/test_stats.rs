@@ -115,8 +115,7 @@ fn test_shard_stats() {
         let engine_stats = kvengine::Engine::get_engine_stats(all_shard_stats);
         assert_eq!(
             engine_stats.kv_size, kv_size,
-            "engine.kv_size wrong, engine:{:?}",
-            engine_stats
+            "engine.kv_size wrong, engine:{engine_stats:?}"
         );
         assert_eq!(engine_stats.max_ts, client.max_ts());
 

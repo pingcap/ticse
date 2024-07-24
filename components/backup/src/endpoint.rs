@@ -1045,7 +1045,7 @@ impl<E: Engine, K: KvEngine, R: RegionInfoProvider + Clone + 'static> Endpoint<E
             {
                 error!("backup flush causal timestamp failed"; "err" => ?e);
                 let mut response = BackupResponse::default();
-                let err_msg = format!("fail to flush causal ts, {:?}", e);
+                let err_msg = format!("fail to flush causal ts, {e:?}");
                 response.set_error(crate::Error::Other(box_err!(err_msg)).into());
                 if let Err(err) = resp.unbounded_send(response) {
                     error_unknown!(?err; "backup failed to send response");
@@ -1381,7 +1381,7 @@ pub mod tests {
 
     fn make_unique_dir(path: &Path) -> PathBuf {
         let uid: u64 = rand::thread_rng().gen();
-        let tmp_suffix = format!("{:016x}", uid);
+        let tmp_suffix = format!("{uid:016x}");
         let unique = path.join(tmp_suffix);
         fs::create_dir_all(&unique).unwrap();
         unique
@@ -1464,9 +1464,7 @@ pub mod tests {
                         assert_eq!(
                             ranges.len(),
                             expect.len(),
-                            "got {:?}, expect {:?}",
-                            ranges,
-                            expect
+                            "got {ranges:?}, expect {expect:?}"
                         );
                     }
                     ranges.append(&mut r);
@@ -1522,7 +1520,7 @@ pub mod tests {
                         expect
                     );
                 }
-                assert_eq!(resps.len(), expect.len(), "{:?} {:?}", start_key, end_key);
+                assert_eq!(resps.len(), expect.len(), "{start_key:?} {end_key:?}");
             };
 
         // Backup range from case.0 to case.1,
@@ -1602,9 +1600,7 @@ pub mod tests {
                         assert_eq!(
                             ranges.len(),
                             expect.len(),
-                            "got {:?}, expect {:?}",
-                            ranges,
-                            expect
+                            "got {ranges:?}, expect {expect:?}"
                         );
                     }
                     ranges.append(&mut r);
@@ -1764,7 +1760,7 @@ pub mod tests {
             for i in 0..10u8 {
                 let start = alloc_ts();
                 let commit = alloc_ts();
-                let key = format!("{}", i);
+                let key = format!("{i}");
                 must_prewrite_put(
                     &mut engine,
                     key.as_bytes(),
@@ -1819,8 +1815,7 @@ pub mod tests {
             assert_eq!(
                 files.len(),
                 file_len, // default and write
-                "{:?}",
-                resp
+                "{resp:?}"
             );
             let (none, _rx) = block_on(rx.into_future());
             assert!(none.is_none(), "{:?}", none);
@@ -1834,7 +1829,7 @@ pub mod tests {
         let mut key = if idx == 0 {
             String::from("")
         } else {
-            format!("k{:0>10}", idx)
+            format!("k{idx:0>10}")
         };
         if api_ver == ApiVersion::V2 {
             // [0, 0, 0] is the default key space id.
@@ -2001,7 +1996,7 @@ pub mod tests {
         if test_ttl {
             expect_cnt -= 2;
         }
-        assert_eq!(files.len(), file_len /* default cf */, "{:?}", resp);
+        assert_eq!(files.len(), file_len /* default cf */, "{resp:?}");
         assert_eq!(files[0].total_kvs, expect_cnt);
         assert_eq!(files[0].crc64xor, checksum);
         assert_eq!(files[0].get_start_key(), file_start);
@@ -2050,8 +2045,7 @@ pub mod tests {
             assert_eq!(
                 test_handle_backup_raw_task_impl(src_api, dst_api, test_ttl),
                 result,
-                "case {}",
-                idx,
+                "case {idx}",
             );
         }
     }
@@ -2095,7 +2089,7 @@ pub mod tests {
         let mut ts: TimeStamp = 1.into();
         let mut alloc_ts = || *ts.incr();
         let start = alloc_ts();
-        let key = format!("{}", start);
+        let key = format!("{start}");
         must_prewrite_put(
             &mut engine,
             key.as_bytes(),
@@ -2120,7 +2114,7 @@ pub mod tests {
             let resp = resp.unwrap();
             assert!(resp.get_error().has_kv_error(), "{:?}", resp);
             assert!(resp.get_error().get_kv_error().has_locked(), "{:?}", resp);
-            assert_eq!(resp.get_files().len(), 0, "{:?}", resp);
+            assert_eq!(resp.get_files().len(), 0, "{resp:?}");
         });
 
         // Commit the perwrite.
@@ -2160,7 +2154,7 @@ pub mod tests {
         let mut ts: TimeStamp = 1.into();
         let mut alloc_ts = || *ts.incr();
         let start = alloc_ts();
-        let key = format!("{}", start);
+        let key = format!("{start}");
         must_prewrite_put(
             &mut engine,
             key.as_bytes(),
@@ -2272,7 +2266,7 @@ pub mod tests {
 
         // make sure all tasks can finish properly.
         let responses = block_on(rx.collect::<Vec<_>>());
-        assert_eq!(responses.len(), 3, "{:?}", responses);
+        assert_eq!(responses.len(), 3, "{responses:?}");
 
         // for testing whether dropping the pool before all tasks finished causes panic.
         // but the panic must be checked manually. (It may panic at tokio runtime

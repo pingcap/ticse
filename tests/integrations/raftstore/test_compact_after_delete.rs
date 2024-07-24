@@ -40,7 +40,7 @@ fn test_compact_after_delete<T: Simulator>(cluster: &mut Cluster<T>) {
     cluster.run();
 
     for i in 0..1000 {
-        let (k, v) = (format!("k{}", i), format!("value{}", i));
+        let (k, v) = (format!("k{i}"), format!("value{i}"));
         let (k, v) = gen_mvcc_put_kv(k.as_bytes(), v.as_bytes(), 1.into(), 2.into());
         cluster.must_put_cf(CF_WRITE, &k, &v);
     }
@@ -58,7 +58,7 @@ fn test_compact_after_delete<T: Simulator>(cluster: &mut Cluster<T>) {
     )
     .unwrap();
     for i in 0..1000 {
-        let k = format!("k{}", i);
+        let k = format!("k{i}");
         let k = gen_delete_k(k.as_bytes(), 2.into());
         cluster.must_delete_cf(CF_WRITE, &k);
     }

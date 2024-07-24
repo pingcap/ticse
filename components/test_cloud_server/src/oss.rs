@@ -132,11 +132,11 @@ impl ObjectStorageService {
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let parent = file_path
             .parent()
-            .ok_or(format!("fail to get parent for {:?}", file_path))?;
+            .ok_or(format!("fail to get parent for {file_path:?}"))?;
         let tmp_file_path = {
             let file_name = file_path
                 .file_name()
-                .ok_or(format!("fail to get file name for {:?}", file_path))?
+                .ok_or(format!("fail to get file name for {file_path:?}"))?
                 .to_str()
                 .unwrap();
             parent.to_path_buf().join(format!(
@@ -172,7 +172,7 @@ impl ObjectStorageService {
             file_path.to_str().unwrap(),
             len
         );
-        let resp = Response::new(Body::from(format!("file length {}", len)));
+        let resp = Response::new(Body::from(format!("file length {len}")));
         Ok(resp)
     }
 
@@ -321,8 +321,7 @@ impl ObjectStorageService {
         let target = parts.uri.path().strip_prefix('/').unwrap();
         if copy_source != target {
             return Err(format!(
-                "support copy from same source only, source {}, target {}",
-                copy_source, target
+                "support copy from same source only, source {copy_source}, target {target}"
             )
             .into());
         }
@@ -427,7 +426,7 @@ impl ObjectStorageService {
             files.push(file);
         };
         glob(&list_pattern) // use `glob` to support prefix when it's not a directory.
-            .unwrap_or_else(|e| panic!("invalid pattern {}, {:?}", list_pattern, e))
+            .unwrap_or_else(|e| panic!("invalid pattern {list_pattern}, {e:?}"))
             .filter_map(|x| x.ok())
             .for_each(|x| {
                 if delimiter.is_some() {
@@ -440,7 +439,7 @@ impl ObjectStorageService {
                                 if x.ends_with('/') {
                                     x.to_string()
                                 } else {
-                                    format!("{}/", x)
+                                    format!("{x}/")
                                 }
                             })
                             .unwrap();
@@ -523,7 +522,7 @@ impl ObjectStorageService {
         res.or_else(|e| {
             Ok(Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Body::from(format!("{:?}", e)))
+                .body(Body::from(format!("{e:?}")))
                 .unwrap())
         })
     }
@@ -906,7 +905,7 @@ mod tests {
 
             let mut keys_a = Vec::new();
             for i in 0..10 {
-                let key = format!("{}/A_{:04}.meta", prefix, i);
+                let key = format!("{prefix}/A_{i:04}.meta");
                 keys_a.push(key.clone());
                 s3fs.put_object(
                     key.clone(),
@@ -918,7 +917,7 @@ mod tests {
             }
             let mut keys_b = Vec::new();
             for i in 0..20 {
-                let key = format!("{}/B/{:04}.meta", prefix, i);
+                let key = format!("{prefix}/B/{i:04}.meta");
                 keys_b.push(key.clone());
                 s3fs.put_object(
                     key.clone(),

@@ -36,7 +36,7 @@ pub struct AsyncWriter<EK: KvEngine, ER: RaftEngine> {
 
 impl<EK: KvEngine, ER: RaftEngine> AsyncWriter<EK, ER> {
     pub fn new(region_id: u64, peer_id: u64) -> Self {
-        let write_router = WriteRouter::new(format!("[region {}] {}", region_id, peer_id));
+        let write_router = WriteRouter::new(format!("[region {region_id}] {peer_id}"));
         Self {
             write_router,
             unpersisted_readies: VecDeque::new(),

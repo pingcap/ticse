@@ -180,8 +180,7 @@ async fn request_truncate_ts_store(
         }
         Err(e) => tx
             .send(Err(Error::ServerError(format!(
-                "Store {:?} failed, {:?}",
-                store_id, e
+                "Store {store_id:?} failed, {e:?}"
             ))))
             .unwrap(),
     }
@@ -279,8 +278,7 @@ async fn query_max_ts_store(
         }
         Err(e) => tx
             .send(Err(Error::ServerError(format!(
-                "Store {:?} failed, {:?}",
-                store_id, e
+                "Store {store_id:?} failed, {e:?}"
             ))))
             .unwrap(),
     }

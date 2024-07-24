@@ -66,7 +66,7 @@ impl Display for Task {
             Task::Recv { .. } => write!(f, "Recv"),
             Task::Send {
                 ref addr, ref msg, ..
-            } => write!(f, "Send Snap[to: {}, snap: {:?}]", addr, msg),
+            } => write!(f, "Send Snap[to: {addr}, snap: {msg:?}]"),
             Task::RefreshConfigEvent => write!(f, "Refresh configuration"),
             Task::Validate(_) => write!(f, "Validate snap worker config"),
         }
@@ -318,7 +318,7 @@ fn recv_snap<R: RaftExtension + 'static>(
         match recv_task.await {
             Ok(()) => sink.success(Done::default()).await.map_err(Error::from),
             Err(e) => {
-                let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", e));
+                let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{e:?}"));
                 sink.fail(status).await.map_err(Error::from)
             }
         }

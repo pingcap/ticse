@@ -274,7 +274,7 @@ mod tests {
             let batch_idx = cmp::min(start_idx + 20, end_idx);
             for i in start_idx..batch_idx {
                 let key = keys::data_key(
-                    Key::from_raw(format!("{:04}", i).as_bytes())
+                    Key::from_raw(format!("{i:04}").as_bytes())
                         .append_ts(2.into())
                         .as_encoded(),
                 );

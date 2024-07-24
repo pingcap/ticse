@@ -77,12 +77,12 @@ where
             Ok((task, c)) => {
                 cancel = Some(c);
                 self.scheduler.schedule(task).map_err(|e| {
-                    RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, format!("{:?}", e))
+                    RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, format!("{e:?}"))
                 })
             }
             Err(e) => Err(RpcStatus::with_message(
                 RpcStatusCode::UNKNOWN,
-                format!("{:?}", e),
+                format!("{e:?}"),
             )),
         } {
             error!("backup task initiate failed"; "error" => ?status);
@@ -140,7 +140,7 @@ mod tests {
         let mut server = builder.bind("127.0.0.1", 0).build().unwrap();
         server.start();
         let (_, port) = server.bind_addrs().next().unwrap();
-        let addr = format!("127.0.0.1:{}", port);
+        let addr = format!("127.0.0.1:{port}");
         let channel = ChannelBuilder::new(env).connect(&addr);
         let client = BackupClient::new(channel);
         (server, client, rx)
@@ -161,7 +161,7 @@ mod tests {
         let mut alloc_ts = || *ts.incr();
         for i in 0..5 {
             let start = alloc_ts();
-            let key = format!("{}", i);
+            let key = format!("{i}");
             must_prewrite_put(
                 &mut engine,
                 key.as_bytes(),

@@ -76,7 +76,7 @@ pub fn unary_minus_uint(arg: Option<&Int>) -> Result<Option<Int>> {
         Some(val) => {
             let uval = *val as u64;
             match uval.cmp(&(i64::MAX as u64 + 1)) {
-                Greater => Err(Error::overflow("BIGINT", format!("-{}", uval)).into()),
+                Greater => Err(Error::overflow("BIGINT", format!("-{uval}")).into()),
                 Equal => Ok(Some(i64::MIN)),
                 Less => Ok(Some(-*val)),
             }
@@ -364,7 +364,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate(ScalarFuncSig::UnaryNotInt)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -381,7 +381,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate(ScalarFuncSig::UnaryNotReal)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -397,7 +397,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate(ScalarFuncSig::UnaryNotDecimal)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -438,7 +438,7 @@ mod tests {
                 .push_param_with_field_type(arg, field_type)
                 .evaluate::<Int>(ScalarFuncSig::UnaryMinusInt)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
         RpnFnScalarEvaluator::new()
             .push_param_with_field_type(
@@ -463,7 +463,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate::<Int>(ScalarFuncSig::UnaryMinusInt)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
         RpnFnScalarEvaluator::new()
             .push_param(i64::MIN)
@@ -497,7 +497,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate::<Real>(ScalarFuncSig::UnaryMinusReal)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -520,7 +520,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate::<Decimal>(ScalarFuncSig::UnaryMinusDecimal)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -581,7 +581,7 @@ mod tests {
                 .push_param(arg.clone())
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}, {:?}", arg, sig);
+            assert_eq!(output, expect_output, "{arg:?}, {sig:?}");
         }
     }
 
@@ -718,7 +718,7 @@ mod tests {
                 .push_param(arg.clone())
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}, {:?}", arg, sig);
+            assert_eq!(output, expect_output, "{arg:?}, {sig:?}");
         }
     }
 
@@ -752,7 +752,7 @@ mod tests {
                 .push_param(arg.clone())
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}, {:?}", arg, sig);
+            assert_eq!(output, expect_output, "{arg:?}, {sig:?}");
         }
     }
 

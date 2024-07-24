@@ -178,9 +178,8 @@ where
 
         let mut err = errorpb::Error::default();
         err.set_message(format!(
-            "Fail to get snapshot from LocalReader for region {}. \
-            Maybe due to `not leader`, `region not found` or `not applied to the current term`",
-            region_id
+            "Fail to get snapshot from LocalReader for region {region_id}. \
+            Maybe due to `not leader`, `region not found` or `not applied to the current term`"
         ));
         let mut resp = RaftCmdResponse::default();
         resp.mut_header().set_error(err);
@@ -206,7 +205,7 @@ where
             }
             Err(TrySendError::Disconnected(c)) => {
                 TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.no_region.inc());
-                err.set_message(format!("region {} is missing", region_id));
+                err.set_message(format!("region {region_id} is missing"));
                 err.mut_region_not_found().set_region_id(region_id);
             }
         }

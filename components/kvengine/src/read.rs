@@ -141,12 +141,11 @@ impl SnapAccess {
             let format_version = mem_table_data.get_u32_le();
             if format_version != MEM_DATA_FORMAT_V1 {
                 return Err(Error::RemoteRead(format!(
-                    "unsupported mem data format {}",
-                    format_version
+                    "unsupported mem data format {format_version}"
                 )));
             }
             let rows: Vec<table::Row> = bincode::deserialize(mem_table_data).map_err(|e| {
-                Error::RemoteRead(format!("failed to deserialize mem table data: {}", e))
+                Error::RemoteRead(format!("failed to deserialize mem table data: {e}"))
             })?;
             for row in rows {
                 let key = InnerKey::from_outer_key(&row.key, inner_key_off);
@@ -1262,7 +1261,7 @@ mod tests {
             |start: i32, end: i32, level: u32, tbl_entries: usize, step: usize| {
                 let mut kvs = vec![];
                 for i in (start..end).step_by(step) {
-                    let key = format!("key{:05x}", i);
+                    let key = format!("key{i:05x}");
                     let val = key.repeat(10);
                     kvs.push((key, val));
                     if kvs.len() == tbl_entries {
@@ -1314,8 +1313,8 @@ mod tests {
 
         let build_range_fn = |start: i32, end: i32| {
             (
-                Bytes::from(format!("key{:05x}", start)),
-                Bytes::from(format!("key{:05x}", end)),
+                Bytes::from(format!("key{start:05x}")),
+                Bytes::from(format!("key{end:05x}")),
             )
         };
         let total_blocks_size = snap.estimated_range_blocks_size(&[build_range_fn(0, 10000)]);

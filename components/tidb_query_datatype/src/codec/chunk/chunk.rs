@@ -346,7 +346,7 @@ mod tests {
         let mut chunk = Chunk::new(&fields, rows);
 
         for row_id in 0..rows {
-            let s = format!("{}.123435", row_id);
+            let s = format!("{row_id}.123435");
             let bs = Datum::Bytes(s.as_bytes().to_vec());
             let dec = Datum::Dec(s.parse().unwrap());
             let json = Datum::Json(Json::from_string(s).unwrap());

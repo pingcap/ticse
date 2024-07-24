@@ -139,10 +139,10 @@ impl Display for Task {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match &self {
             Task::ScalePool(pool, size) => {
-                write!(f, "Scale pool ajusts {}: {} ", pool, size)
+                write!(f, "Scale pool ajusts {pool}: {size} ")
             }
             Task::ScaleBatchSize(component, size) => {
-                write!(f, "Scale max_batch_size adjusts {}: {} ", component, size)
+                write!(f, "Scale max_batch_size adjusts {component}: {size} ")
             }
         }
     }

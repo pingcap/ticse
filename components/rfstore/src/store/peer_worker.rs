@@ -422,7 +422,7 @@ impl RaftWorker {
             PeerMsg::RaftCommand(cmd) => {
                 let mut resp = RaftCmdResponse::default();
                 let mut err = errorpb::Error::default();
-                err.set_message(format!("region {} is missing", region_id));
+                err.set_message(format!("region {region_id} is missing"));
                 err.mut_region_not_found().set_region_id(region_id);
                 resp.mut_header().set_error(err);
                 cmd.callback.invoke_with_response(resp);

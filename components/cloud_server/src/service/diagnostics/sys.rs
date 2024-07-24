@@ -112,7 +112,7 @@ fn cpu_load_info(prev_cpu: CpuTimeSnapshot, collector: &mut Vec<ServerInfoItem>)
     for (key, value) in data {
         let mut pair = ServerInfoPair::default();
         pair.set_key(key.to_string());
-        pair.set_value(format!("{:.2}", value));
+        pair.set_value(format!("{value:.2}"));
         pairs.push(pair);
     }
 
@@ -144,8 +144,8 @@ fn mem_load_info(collector: &mut Vec<ServerInfoItem>) {
                 ("total", total_memory.to_string()),
                 ("used", used_memory.to_string()),
                 ("free", free_memory.to_string()),
-                ("used-percent", format!("{:.2}", used_memory_pct)),
-                ("free-percent", format!("{:.2}", free_memory_pct)),
+                ("used-percent", format!("{used_memory_pct:.2}")),
+                ("free-percent", format!("{free_memory_pct:.2}")),
             ],
         ),
         (
@@ -154,8 +154,8 @@ fn mem_load_info(collector: &mut Vec<ServerInfoItem>) {
                 ("total", total_swap.to_string()),
                 ("used", used_swap.to_string()),
                 ("free", free_swap.to_string()),
-                ("used-percent", format!("{:.2}", used_swap_pct)),
-                ("free-percent", format!("{:.2}", free_swap_pct)),
+                ("used-percent", format!("{used_swap_pct:.2}")),
+                ("free-percent", format!("{free_swap_pct:.2}")),
             ],
         ),
     ];
@@ -380,8 +380,8 @@ fn disk_hardware_info(collector: &mut Vec<ServerInfoItem>) {
             ("total", total.to_string()),
             ("free", free.to_string()),
             ("used", used.to_string()),
-            ("free-percent", format!("{:.2}", free_pct)),
-            ("used-percent", format!("{:.2}", used_pct)),
+            ("free-percent", format!("{free_pct:.2}")),
+            ("used-percent", format!("{used_pct:.2}")),
         ];
         let mut pairs = vec![];
         for info in infos.into_iter() {

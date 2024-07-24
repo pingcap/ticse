@@ -11,11 +11,11 @@ mod test_stats;
 mod test_trim_over_bound;
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("xkey{:08}", i).into_bytes()
+    format!("xkey{i:08}").into_bytes()
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val{:08}", i).into_bytes().repeat(10)
+    format!("val{i:08}").into_bytes().repeat(10)
 }
 
 fn random_value_1kb(_: usize) -> Vec<u8> {

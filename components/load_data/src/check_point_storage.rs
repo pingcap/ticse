@@ -553,8 +553,7 @@ mod tests {
 
         assert_eq!(
             expect_task_id, res_task_id,
-            "case {}: {}",
-            expect_task_id, res_task_id
+            "case {expect_task_id}: {res_task_id}"
         );
         assert_eq!(
             expect_state, loaddata_checkpoint_msg.state,

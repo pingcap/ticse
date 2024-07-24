@@ -829,8 +829,8 @@ fn test_serde_custom_tikv_config() {
 }
 
 fn diff_config(lhs: &TikvConfig, rhs: &TikvConfig) {
-    let lhs_str = format!("{:?}", lhs);
-    let rhs_str = format!("{:?}", rhs);
+    let lhs_str = format!("{lhs:?}");
+    let rhs_str = format!("{rhs:?}");
 
     fn find_index(l: impl Iterator<Item = (u8, u8)>) -> usize {
         let it = l

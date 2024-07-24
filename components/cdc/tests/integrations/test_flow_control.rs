@@ -34,7 +34,7 @@ fn test_cdc_congest() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         }
@@ -51,7 +51,7 @@ fn test_cdc_congest() {
     mutation.value = v;
     suite.must_kv_prewrite(1, vec![mutation], k.into_bytes(), start_ts);
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(entries) => {
             assert_eq!(entries.entries.len(), 1);
@@ -71,7 +71,7 @@ fn test_cdc_congest() {
     mutation.value = v;
     suite.must_kv_prewrite(1, vec![mutation], k.into_bytes(), start_ts);
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(e) => {
             // Unknown errors are translated into region_not_found.

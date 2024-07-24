@@ -515,8 +515,8 @@ mod tests {
                 expire_ts,
                 is_delete,
             };
-            assert_eq!(raw_value.is_valid(10), expect_is_valid, "case {}", idx);
-            assert_eq!(raw_value.is_ttl_expired(10), ttl_expired, "case {}", idx);
+            assert_eq!(raw_value.is_valid(10), expect_is_valid, "case {idx}");
+            assert_eq!(raw_value.is_ttl_expired(10), ttl_expired, "case {idx}");
         }
     }
 

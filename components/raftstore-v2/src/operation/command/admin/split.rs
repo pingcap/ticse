@@ -397,7 +397,7 @@ impl<EK: KvEngine, ER: RaftEngine> Peer<EK, ER> {
                 store_ctx.read_scheduler.clone(),
                 &store_ctx.logger,
             )
-            .unwrap_or_else(|e| panic!("fail to create storage: {:?}", e))
+            .unwrap_or_else(|e| panic!("fail to create storage: {e:?}"))
             .unwrap();
 
             let applied_index = storage.apply_state().get_applied_index();
@@ -670,8 +670,7 @@ mod test {
         // Out of range keys should be rejected.
         assert!(
             resp.get_header().get_error().has_key_not_in_region(),
-            "{:?}",
-            resp
+            "{resp:?}"
         );
 
         splits.mut_requests().clear();
@@ -681,7 +680,7 @@ mod test {
         req.set_splits(splits.clone());
         let err = apply.apply_batch_split(&req, 0).unwrap_err();
         // Empty key will not in any region exclusively.
-        assert!(err.to_string().contains("missing split key"), "{:?}", err);
+        assert!(err.to_string().contains("missing split key"), "{err:?}");
 
         splits.mut_requests().clear();
         splits
@@ -693,11 +692,7 @@ mod test {
         req.set_splits(splits.clone());
         let err = apply.apply_batch_split(&req, 0).unwrap_err();
         // keys should be in ascend order.
-        assert!(
-            err.to_string().contains("invalid split request"),
-            "{:?}",
-            err
-        );
+        assert!(err.to_string().contains("invalid split request"), "{err:?}");
 
         splits.mut_requests().clear();
         splits
@@ -709,7 +704,7 @@ mod test {
         req.set_splits(splits.clone());
         let err = apply.apply_batch_split(&req, 0).unwrap_err();
         // All requests should be checked.
-        assert!(err.to_string().contains("id count"), "{:?}", err);
+        assert!(err.to_string().contains("id count"), "{err:?}");
 
         let cases = vec![
             // region 1["", "k10"]

@@ -78,43 +78,31 @@ pub(crate) fn get_region_keyspace_id(region: &metapb::Region) -> [u8; KEYSPACE_I
 }
 
 pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64) -> PathBuf {
-    dir.join(format!(
-        "{:016x}_{:016x}_{:016x}.rlog",
-        peer_id, first, last,
-    ))
+    dir.join(format!("{peer_id:016x}_{first:016x}_{last:016x}.rlog",))
 }
 
 pub(crate) fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
-    format!("{:016x}/r{:016x}.rlog", store_id, epoch)
+    format!("{store_id:016x}/r{epoch:016x}.rlog")
 }
 
 pub fn wal_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
-    format!(
-        "{:016x}/e{:08x}/{:016x}_{:016x}.wal",
-        store_id, epoch_id, start_off, end_off
-    )
+    format!("{store_id:016x}/e{epoch_id:08x}/{start_off:016x}_{end_off:016x}.wal")
 }
 
 pub fn snapshot_store_meta_key(store_id: u64, epoch: u32) -> String {
-    format!(
-        "store_backup/{:016x}/snapshots/m{:08x}.meta",
-        store_id, epoch
-    )
+    format!("store_backup/{store_id:016x}/snapshots/m{epoch:08x}.meta")
 }
 
 pub fn snapshot_rlog_key(store_id: u64, epoch: u32) -> String {
-    format!(
-        "store_backup/{:016x}/snapshots/r{:08x}.rlog",
-        store_id, epoch
-    )
+    format!("store_backup/{store_id:016x}/snapshots/r{epoch:08x}.rlog")
 }
 
 pub(crate) fn snapshot_rlog_key_suffix(epoch: u32) -> String {
-    format!("{:08x}.rlog", epoch)
+    format!("{epoch:08x}.rlog")
 }
 
 pub(crate) fn snapshot_rlog_key_prefix(store_id: u64) -> String {
-    format!("store_backup/{:016x}/snapshots/r", store_id)
+    format!("store_backup/{store_id:016x}/snapshots/r")
 }
 
 pub fn parse_epoch_from_snapshot_key(key: Option<&str>) -> Option<u32> {
@@ -209,20 +197,16 @@ fn wal_chunk_file_key_with_suffix(
 ) -> String {
     let suffix = if last { ".last" } else { "" };
     format!(
-        "store_backup/{:016x}/wal_chunks/e{:08x}_{:016x}_{:016x}.wal{}",
-        store_id, epoch_id, start_off, end_off, suffix,
+        "store_backup/{store_id:016x}/wal_chunks/e{epoch_id:08x}_{start_off:016x}_{end_off:016x}.wal{suffix}",
     )
 }
 
 pub fn wal_chunk_file_prefix(store_id: u64, epoch_id: u32) -> String {
-    format!(
-        "store_backup/{:016x}/wal_chunks/e{:08x}_",
-        store_id, epoch_id
-    )
+    format!("store_backup/{store_id:016x}/wal_chunks/e{epoch_id:08x}_")
 }
 
 pub fn wal_chunk_file_suffix(start_off: u64, end_off: u64) -> String {
-    format!("{:016x}_{:016x}.wal", start_off, end_off)
+    format!("{start_off:016x}_{end_off:016x}.wal")
 }
 
 #[cfg(test)]

@@ -2453,7 +2453,7 @@ mod tests {
                 .iter()
                 .map(|p| p.as_bytes().to_vec())
                 .collect::<Vec<_>>();
-            assert_eq!(del_prefix.prefixes, expected_prefixes, "case {}", idx);
+            assert_eq!(del_prefix.prefixes, expected_prefixes, "case {idx}");
             assert_eq!(del_prefix.schedule_at, idx as u64);
             assert_eq!(del_prefix.inner_key_off, 4);
         }
@@ -2508,7 +2508,7 @@ mod tests {
                 .into_iter()
                 .map(|(start, end)| (start.as_bytes().to_vec(), end.as_bytes().to_vec()))
                 .collect::<Vec<_>>();
-            assert_eq!(ranges, expected, "case {}: {:?}", i, outer_range);
+            assert_eq!(ranges, expected, "case {i}: {outer_range:?}");
         }
     }
 

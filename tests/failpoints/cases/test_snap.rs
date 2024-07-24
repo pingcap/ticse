@@ -161,7 +161,7 @@ fn must_empty_dir(path: String) {
 }
 
 fn assert_snapshot(snap_dir: &str, region_id: u64, exist: bool) {
-    let region_id = format!("{}", region_id);
+    let region_id = format!("{region_id}");
     let timer = Instant::now();
     loop {
         for p in fs::read_dir(snap_dir).unwrap() {
@@ -219,7 +219,7 @@ fn test_destroy_peer_on_pending_snapshot() {
     cluster.add_send_filter(IsolationFilterFactory::new(3));
 
     for i in 0..20 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v1");
     }
 
     let apply_snapshot_fp = "apply_pending_snapshot";
@@ -281,7 +281,7 @@ fn test_destroy_peer_on_pending_snapshot_and_restart() {
     cluster.add_send_filter(IsolationFilterFactory::new(3));
 
     for i in 0..20 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v1");
     }
 
     // skip applying snapshot into RocksDB to keep peer status is Applying
@@ -411,7 +411,7 @@ fn test_receive_old_snapshot() {
     cluster.add_send_filter(IsolationFilterFactory::new(2));
 
     for i in 0..20 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     let dropped_msgs = Arc::new(Mutex::new(Vec::new()));
@@ -444,7 +444,7 @@ fn test_receive_old_snapshot() {
     cluster.sim.wl().clear_recv_filters(2);
 
     for i in 20..40 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
     must_get_equal(&cluster.get_engine(2), b"k39", b"v1");
 
@@ -498,7 +498,7 @@ fn test_gen_snapshot_with_no_committed_entries_ready() {
     cluster.add_send_filter(IsolationFilterFactory::new(3));
 
     for i in 1..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     fail::remove(on_raft_gc_log_tick_fp);
@@ -705,7 +705,7 @@ fn test_snapshot_clean_up_logs_with_unfinished_log_gc() {
 
     let state = cluster.truncated_state(1, 3);
     for i in 0..30 {
-        let b = format!("k{}", i).into_bytes();
+        let b = format!("k{i}").into_bytes();
         cluster.must_put(&b, &b);
     }
     must_get_equal(&cluster.get_engine(3), b"k29", b"k29");
@@ -718,7 +718,7 @@ fn test_snapshot_clean_up_logs_with_unfinished_log_gc() {
 
     let last_index = cluster.raft_local_state(1, 3).get_last_index();
     for i in 30..60 {
-        let b = format!("k{}", i).into_bytes();
+        let b = format!("k{i}").into_bytes();
         cluster.must_put(&b, &b);
     }
     cluster.wait_log_truncated(1, 2, last_index + 1);
@@ -761,7 +761,7 @@ fn test_snapshot_recover_from_raft_write_failure() {
     cluster.add_send_filter(IsolationFilterFactory::new(1));
 
     for i in 0..20 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v1");
     }
 
     // Raft writes are dropped.
@@ -791,7 +791,7 @@ fn test_snapshot_recover_from_raft_write_failure() {
 
     // Final step: append some more entries to make sure raftdb is healthy.
     for i in 20..25 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v1");
     }
 }
 
@@ -831,7 +831,7 @@ fn test_snapshot_recover_from_raft_write_failure_with_uncommitted_log() {
     // Peer 1 appends entries which is never committed.
     for i in 1..20 {
         let region = cluster.get_region(b"");
-        let reqs = vec![new_put_cmd(format!("k2{}", i).as_bytes(), b"v2")];
+        let reqs = vec![new_put_cmd(format!("k2{i}").as_bytes(), b"v2")];
         let mut put = new_request(
             region.get_id(),
             region.get_region_epoch().clone(),
@@ -855,7 +855,7 @@ fn test_snapshot_recover_from_raft_write_failure_with_uncommitted_log() {
     cluster.must_transfer_leader(1, new_peer(3, 3));
 
     for i in 0..20 {
-        cluster.must_put(format!("k3{}", i).as_bytes(), b"v3");
+        cluster.must_put(format!("k3{i}").as_bytes(), b"v3");
     }
 
     // Peer 1 back to cluster
@@ -895,6 +895,6 @@ fn test_snapshot_recover_from_raft_write_failure_with_uncommitted_log() {
 
     // Final step: append some more entries to make sure raftdb is healthy.
     for i in 20..25 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v1");
     }
 }

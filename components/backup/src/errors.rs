@@ -83,7 +83,7 @@ impl From<Error> for ErrorPb {
             timeout @ Error::Kv(KvError(box EngineErrorInner::Timeout(_))) => {
                 BACKUP_RANGE_ERROR_VEC.with_label_values(&["timeout"]).inc();
                 let mut busy = ServerIsBusy::default();
-                let reason = format!("{}", timeout);
+                let reason = format!("{timeout}");
                 busy.set_reason(reason.clone());
                 let mut e = RegionError::default();
                 e.set_message(reason);
@@ -92,7 +92,7 @@ impl From<Error> for ErrorPb {
             }
             other => {
                 BACKUP_RANGE_ERROR_VEC.with_label_values(&["other"]).inc();
-                err.set_msg(format!("{:?}", other));
+                err.set_msg(format!("{other:?}"));
             }
         }
         err

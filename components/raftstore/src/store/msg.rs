@@ -632,21 +632,20 @@ impl<EK: KvEngine> fmt::Debug for CasualMessage<EK> {
                 source,
             ),
             CasualMessage::RegionApproximateSize { size } => {
-                write!(fmt, "Region's approximate size [size: {:?}]", size)
+                write!(fmt, "Region's approximate size [size: {size:?}]")
             }
             CasualMessage::RegionApproximateKeys { keys } => {
-                write!(fmt, "Region's approximate keys [keys: {:?}]", keys)
+                write!(fmt, "Region's approximate keys [keys: {keys:?}]")
             }
             CasualMessage::CompactionDeclinedBytes { bytes } => {
-                write!(fmt, "compaction declined bytes {}", bytes)
+                write!(fmt, "compaction declined bytes {bytes}")
             }
             CasualMessage::HalfSplitRegion { source, .. } => {
-                write!(fmt, "Half Split from {}", source)
+                write!(fmt, "Half Split from {source}")
             }
             CasualMessage::GcSnap { ref snaps } => write! {
                 fmt,
-                "gc snaps {:?}",
-                snaps
+                "gc snaps {snaps:?}"
             },
             CasualMessage::ClearRegionSize => write! {
                 fmt,
@@ -658,7 +657,7 @@ impl<EK: KvEngine> fmt::Debug for CasualMessage<EK> {
             CasualMessage::AccessPeer(_) => write!(fmt, "AccessPeer"),
             CasualMessage::QueryRegionLeaderResp { .. } => write!(fmt, "QueryRegionLeaderResp"),
             CasualMessage::RejectRaftAppend { peer_id } => {
-                write!(fmt, "RejectRaftAppend(peer_id={})", peer_id)
+                write!(fmt, "RejectRaftAppend(peer_id={peer_id})")
             }
             CasualMessage::RefreshRegionBuckets { .. } => write!(fmt, "RefreshRegionBuckets"),
             CasualMessage::RenewLease => write!(fmt, "RenewLease"),
@@ -764,11 +763,10 @@ impl<EK: KvEngine> fmt::Debug for PeerMsg<EK> {
             PeerMsg::RaftCommand(_) => write!(fmt, "Raft Command"),
             PeerMsg::Tick(tick) => write! {
                 fmt,
-                "{:?}",
-                tick
+                "{tick:?}"
             },
-            PeerMsg::SignificantMsg(msg) => write!(fmt, "{:?}", msg),
-            PeerMsg::ApplyRes { res } => write!(fmt, "ApplyRes {:?}", res),
+            PeerMsg::SignificantMsg(msg) => write!(fmt, "{msg:?}"),
+            PeerMsg::ApplyRes { res } => write!(fmt, "ApplyRes {res:?}"),
             PeerMsg::Start => write!(fmt, "Startup"),
             PeerMsg::Noop => write!(fmt, "Noop"),
             PeerMsg::Persisted {
@@ -776,13 +774,12 @@ impl<EK: KvEngine> fmt::Debug for PeerMsg<EK> {
                 ready_number,
             } => write!(
                 fmt,
-                "Persisted peer_id {}, ready_number {}",
-                peer_id, ready_number
+                "Persisted peer_id {peer_id}, ready_number {ready_number}"
             ),
-            PeerMsg::CasualMessage(msg) => write!(fmt, "CasualMessage {:?}", msg),
+            PeerMsg::CasualMessage(msg) => write!(fmt, "CasualMessage {msg:?}"),
             PeerMsg::HeartbeatPd => write!(fmt, "HeartbeatPd"),
             PeerMsg::UpdateReplicationMode => write!(fmt, "UpdateReplicationMode"),
-            PeerMsg::Destroy(peer_id) => write!(fmt, "Destroy {}", peer_id),
+            PeerMsg::Destroy(peer_id) => write!(fmt, "Destroy {peer_id}"),
         }
     }
 }
@@ -860,7 +857,7 @@ where
         match *self {
             StoreMsg::RaftMessage(_) => write!(fmt, "Raft Message"),
             StoreMsg::StoreUnreachable { store_id } => {
-                write!(fmt, "Store {}  is unreachable", store_id)
+                write!(fmt, "Store {store_id}  is unreachable")
             }
             StoreMsg::CompactedEvent(ref event) => write!(fmt, "CompactedEvent cf {}", event.cf()),
             StoreMsg::ValidateSstResult { .. } => write!(fmt, "Validate SST Result"),
@@ -869,11 +866,10 @@ where
                 ref end_key,
             } => write!(
                 fmt,
-                "Clear Region size in range {:?} to {:?}",
-                start_key, end_key
+                "Clear Region size in range {start_key:?} to {end_key:?}"
             ),
-            StoreMsg::Tick(tick) => write!(fmt, "StoreTick {:?}", tick),
-            StoreMsg::Start { ref store } => write!(fmt, "Start store {:?}", store),
+            StoreMsg::Tick(tick) => write!(fmt, "StoreTick {tick:?}"),
+            StoreMsg::Start { ref store } => write!(fmt, "Start store {store:?}"),
             #[cfg(any(test, feature = "testexport"))]
             StoreMsg::Validate(_) => write!(fmt, "Validate config"),
             StoreMsg::UpdateReplicationMode(_) => write!(fmt, "UpdateReplicationMode"),

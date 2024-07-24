@@ -159,8 +159,8 @@ where
                 start_key, end_key, ..
             } => f
                 .debug_struct("UnsafeDestroyRange")
-                .field("start_key", &format!("{}", start_key))
-                .field("end_key", &format!("{}", end_key))
+                .field("start_key", &format!("{start_key}"))
+                .field("end_key", &format!("{end_key}"))
                 .finish(),
             GcTask::OrphanVersions { id, wb } => f
                 .debug_struct("OrphanVersions")
@@ -1793,7 +1793,7 @@ mod tests {
         let cf = get_cf_handle(&db, CF_WRITE).unwrap();
 
         for i in 0..100 {
-            let k = format!("k{:02}", i).into_bytes();
+            let k = format!("k{i:02}").into_bytes();
             must_prewrite_put(&mut prefixed_engine, &k, b"value", &k, 101);
             must_commit(&mut prefixed_engine, &k, 101, 102);
             must_prewrite_delete(&mut prefixed_engine, &k, &k, 151);
@@ -1803,7 +1803,7 @@ mod tests {
 
         db.compact_range_cf(cf, None, None);
         for i in 0..100 {
-            let k = format!("k{:02}", i).into_bytes();
+            let k = format!("k{i:02}").into_bytes();
 
             // Stale MVCC-PUTs will be cleaned in write CF's compaction filter.
             must_get_none(&mut prefixed_engine, &k, 150);
@@ -1818,7 +1818,7 @@ mod tests {
         db.compact_range_cf(cf, None, None);
         thread::sleep(Duration::from_millis(100));
         for i in 0..100 {
-            let k = format!("k{:02}", i).into_bytes();
+            let k = format!("k{i:02}").into_bytes();
             let mut raw_k = vec![b'z'];
             let suffix = Key::from_raw(&k).append_ts(152.into());
             raw_k.extend_from_slice(suffix.as_encoded());
@@ -1867,7 +1867,7 @@ mod tests {
         let cf = get_cf_handle(&db, CF_WRITE).unwrap();
         let mut keys = vec![];
         for i in 0..100 {
-            let k = format!("k{:02}", i).into_bytes();
+            let k = format!("k{i:02}").into_bytes();
             must_prewrite_put(&mut prefixed_engine, &k, b"value", &k, 101);
             must_commit(&mut prefixed_engine, &k, 101, 102);
             must_prewrite_delete(&mut prefixed_engine, &k, &k, 151);
@@ -2200,9 +2200,8 @@ mod tests {
 
         fn generate_keys(start: u64, end: u64) -> Vec<Key> {
             (start..end)
-                .into_iter()
                 .map(|i| {
-                    let key = format!("k{:02}", i);
+                    let key = format!("k{i:02}");
                     Key::from_raw(key.as_bytes())
                 })
                 .collect::<Vec<_>>()
@@ -2332,8 +2331,8 @@ mod tests {
             if i % 10 == 0 {
                 region_id += 1;
             }
-            let k = format!("k{:02}", i).into_bytes();
-            let v = format!("value-{:02}", i).into_bytes();
+            let k = format!("k{i:02}").into_bytes();
+            let v = format!("value-{i:02}").into_bytes();
             must_prewrite_put_on_region(&mut engine, region_id, &k, &v, &k, put_start_ts);
             must_commit_on_region(&mut engine, region_id, &k, put_start_ts, put_start_ts + 1);
             if need_deletion {
@@ -2372,7 +2371,7 @@ mod tests {
             let region_engine = engine.engines.lock().unwrap()[&region_id].clone();
 
             for i in 10 * (region_id - 1)..10 * region_id {
-                let k = format!("k{:02}", i).into_bytes();
+                let k = format!("k{i:02}").into_bytes();
 
                 // Stale MVCC-PUTs will be cleaned in write CF's compaction filter.
                 must_get_none_on_region(&mut engine, region_id, &k, delete_start_ts - 1);
@@ -2412,7 +2411,7 @@ mod tests {
                 continue;
             }
 
-            let k = format!("k{:02}", i).into_bytes();
+            let k = format!("k{i:02}").into_bytes();
             let key = Key::from_raw(&k);
             keys.push(key);
         }
@@ -2424,8 +2423,8 @@ mod tests {
             let region_engine = engine.engines.lock().unwrap()[&region_id].clone();
 
             for i in 10 * (region_id - 1)..10 * region_id {
-                let k = format!("k{:02}", i).into_bytes();
-                let val = format!("value-{:02}", i).into_bytes();
+                let k = format!("k{i:02}").into_bytes();
+                let val = format!("value-{i:02}").into_bytes();
 
                 let mut raw_k = vec![b'z'];
                 let suffix = Key::from_raw(&k).append_ts((delete_start_ts + 1).into());
@@ -2517,7 +2516,7 @@ mod tests {
                 region_id += 1;
                 test_raws_region = Vec::new();
             }
-            let k1 = format!("k{:02}", i).into_bytes();
+            let k1 = format!("k{i:02}").into_bytes();
             let k2 = format!("k{:02}", i + 1).into_bytes();
             test_keys.push(k1.clone());
             test_keys.push(k2.clone());
@@ -2627,9 +2626,9 @@ mod tests {
             let region_engine = engine.engines.lock().unwrap()[&region_id].clone();
 
             for i in 10 * (region_id - 1)..10 * region_id {
-                let k = format!("k{:02}", i).into_bytes();
+                let k = format!("k{i:02}").into_bytes();
                 let key = Key::from_raw(&k);
-                let val = format!("value-{:02}", i).into_bytes();
+                let val = format!("value-{i:02}").into_bytes();
 
                 let mut raw_k = vec![b'z'];
                 let suffix = Key::from_raw(&k).append_ts((put_start_ts + 1).into());

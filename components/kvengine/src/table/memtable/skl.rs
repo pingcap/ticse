@@ -890,11 +890,11 @@ mod tests {
     const ARENA_SIZE: usize = 1 << 20;
 
     fn new_key(i: i32) -> String {
-        format!("key{:05}", i)
+        format!("key{i:05}")
     }
 
     fn new_value(v: i32) -> String {
-        format!("{:05}", v)
+        format!("{v:05}")
     }
 
     #[test]
@@ -1220,7 +1220,7 @@ mod tests {
         // 1000, 1010, 1020, ..., 1990.
         for i in (0..n).rev() {
             let v = i * 10 + 1000;
-            let key = format!("{:05}", v);
+            let key = format!("{v:05}");
             let mut wb = WriteBatch::new();
             wb.put(
                 InnerKey::from_inner_buf(key.as_bytes()),
@@ -1344,7 +1344,7 @@ mod tests {
         let l = SkipList::new(None);
         let mut wb = WriteBatch::new();
         for i in 0..1000 {
-            let key = format!("key{:04}", i);
+            let key = format!("key{i:04}");
             wb.put(
                 InnerKey::from_inner_buf(key.as_bytes()),
                 0,
@@ -1356,7 +1356,7 @@ mod tests {
         l.put_batch_impl(&mut wb, None, 0);
         let mut h = l.hint.lock().unwrap();
         for i in (0..1000).step_by(10) {
-            let del_key = format!("key{:04}", i);
+            let del_key = format!("key{i:04}");
             l.delete_with_hint(del_key.as_bytes(), &mut h);
             l.delete_with_hint(del_key.as_bytes(), &mut h);
             l.delete_with_hint(del_key.as_bytes(), &mut h);
@@ -1376,7 +1376,7 @@ mod tests {
         let l = SkipList::new(None);
         let mut wb = WriteBatch::new();
         for i in 0u64..10000000 {
-            let key = format!("{:08}", i);
+            let key = format!("{i:08}");
             wb.put(InnerKey::from_inner_buf(key.as_bytes()), 0, &[], 1, &[1]);
             l.put_batch_impl(&mut wb, None, 0);
             wb.reset();
@@ -1403,8 +1403,8 @@ mod tests {
                         let bin = i.to_le_bytes();
                         let val = l.get_with_hint(&bin, u64::MAX, &mut hint);
                         if val.is_valid() {
-                            assert_eq!(val.user_meta(), &bin, "{}", i);
-                            assert_eq!(val.get_value(), &bin, "{}", i);
+                            assert_eq!(val.user_meta(), &bin, "{i}");
+                            assert_eq!(val.get_value(), &bin, "{i}");
                         }
                         if i == 10000 - 1 {
                             return;

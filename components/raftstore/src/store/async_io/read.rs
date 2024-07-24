@@ -61,13 +61,12 @@ impl<EK> fmt::Display for ReadTask<EK> {
                 term,
             } => write!(
                 f,
-                "Fetch Raft Logs [region: {}, low: {}, high: {}, max_size: {}] for sending with context {:?}, tried: {}, term: {}",
-                region_id, low, high, max_size, context, tried_cnt, term,
+                "Fetch Raft Logs [region: {region_id}, low: {low}, high: {high}, max_size: {max_size}] for sending with context {context:?}, tried: {tried_cnt}, term: {term}",
             ),
             ReadTask::GenTabletSnapshot {
                 region_id, to_peer, ..
             } => {
-                write!(f, "Snapshot gen for {}, to peer {}", region_id, to_peer)
+                write!(f, "Snapshot gen for {region_id}, to peer {to_peer}")
             }
         }
     }

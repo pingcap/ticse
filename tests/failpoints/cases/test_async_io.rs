@@ -34,7 +34,7 @@ fn test_async_io_commit_without_leader_persist() {
 
     for i in 2..10 {
         cluster
-            .async_put(format!("k{}", i).as_bytes(), b"v1")
+            .async_put(format!("k{i}").as_bytes(), b"v1")
             .unwrap();
     }
 
@@ -77,9 +77,7 @@ fn test_async_io_delay_destroy_after_conf_change() {
     fail::cfg(raft_before_save_on_store_1_fp, "pause").unwrap();
 
     for i in 2..10 {
-        cluster
-            .async_put(format!("k{}", i).as_bytes(), b"v")
-            .unwrap();
+        cluster.async_put(format!("k{i}").as_bytes(), b"v").unwrap();
     }
 
     fail::remove(on_handle_apply_fp);
@@ -132,7 +130,7 @@ fn test_async_io_cannot_destroy_when_persist_snapshot() {
     cluster.add_send_filter(IsolationFilterFactory::new(3));
 
     for i in 2..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     let raft_before_save_kv_on_store_3_fp = "raft_before_save_kv_on_store_3";
@@ -197,7 +195,7 @@ fn test_async_io_cannot_handle_ready_when_persist_snapshot() {
     cluster.add_send_filter(IsolationFilterFactory::new(3));
 
     for i in 2..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     must_get_equal(&cluster.get_engine(2), b"k9", b"v1");
@@ -226,13 +224,13 @@ fn test_async_io_cannot_handle_ready_when_persist_snapshot() {
     fail::cfg(panic_if_handle_ready_3_fp, "return").unwrap();
 
     for i in 10..20 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     cluster.must_transfer_leader(r1, new_peer(2, 2));
 
     for i in 20..30 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     fail::remove(panic_if_handle_ready_3_fp);

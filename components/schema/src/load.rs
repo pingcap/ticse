@@ -72,7 +72,7 @@ fn db_tables_start_key(keyspace: &[u8], db_id: i64) -> Vec<u8> {
     let mut db_tables_key = vec![];
     db_tables_key.extend_from_slice(keyspace);
     db_tables_key.push(b'm');
-    let encoded_db_str = encode_bytes(format!("DB:{}", db_id).as_bytes());
+    let encoded_db_str = encode_bytes(format!("DB:{db_id}").as_bytes());
     db_tables_key.extend_from_slice(encoded_db_str.as_slice());
     db_tables_key.encode_u64('h' as u64).unwrap();
     db_tables_key

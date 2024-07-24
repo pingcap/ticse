@@ -29,7 +29,7 @@ fn start_cluster_and_backup(
     dfs_config: DFSConfig,
     lightweight: bool,
 ) -> (rfenginepb::ClusterBackupMeta, client::RefStore) {
-    let nodes = Vec::from_iter((0..NODES_SIZE).into_iter().map(|_| alloc_node_id()));
+    let nodes = Vec::from_iter((0..NODES_SIZE).map(|_| alloc_node_id()));
     let pd = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
     let mut cluster = ServerCluster::new_opt(
         nodes,
@@ -217,9 +217,9 @@ fn test_native_lightweight_backup() {
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("xkey_{:08}", i).into_bytes()
+    format!("xkey_{i:08}").into_bytes()
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:08}", i).into_bytes().repeat(100)
+    format!("val_{i:08}").into_bytes().repeat(100)
 }

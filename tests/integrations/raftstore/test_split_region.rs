@@ -729,8 +729,7 @@ fn test_split_epoch_not_match<T: Simulator>(cluster: &mut Cluster<T>, right_deri
                 .get_epoch_not_match()
                 .get_current_regions(),
             &*exp,
-            "{:?}",
-            get
+            "{get:?}"
         );
     }
 }

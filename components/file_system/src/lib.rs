@@ -159,7 +159,7 @@ impl std::str::FromStr for IoPriority {
             "low" => Ok(IoPriority::Low),
             "medium" => Ok(IoPriority::Medium),
             "high" => Ok(IoPriority::High),
-            s => Err(format!("expect: low, medium or high, got: {:?}", s)),
+            s => Err(format!("expect: low, medium or high, got: {s:?}")),
         }
     }
 }

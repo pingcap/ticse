@@ -31,7 +31,7 @@ pub fn prepare_sst_for_ingestion<P: AsRef<Path>, Q: AsRef<Path>>(
     let clone = clone.as_ref().to_str().unwrap();
 
     if Path::new(clone).exists() {
-        file_system::remove_file(clone).map_err(|e| format!("remove {}: {:?}", clone, e))?;
+        file_system::remove_file(clone).map_err(|e| format!("remove {clone}: {e:?}"))?;
     }
     // always try to remove the file from key manager because the clean up in
     // rocksdb is not atomic, thus the file may be deleted but key in key
@@ -42,7 +42,7 @@ pub fn prepare_sst_for_ingestion<P: AsRef<Path>, Q: AsRef<Path>>(
 
     #[cfg(unix)]
     let nlink = file_system::metadata(path)
-        .map_err(|e| format!("read metadata from {}: {:?}", path, e))?
+        .map_err(|e| format!("read metadata from {path}: {e:?}"))?
         .nlink();
     #[cfg(not(unix))]
     let nlink = 0;
@@ -50,12 +50,12 @@ pub fn prepare_sst_for_ingestion<P: AsRef<Path>, Q: AsRef<Path>>(
     if nlink == 1 {
         // RocksDB must not have this file, we can make a hard link.
         file_system::hard_link(path, clone)
-            .map_err(|e| format!("link from {} to {}: {:?}", path, clone, e))?;
+            .map_err(|e| format!("link from {path} to {clone}: {e:?}"))?;
         File::open(clone)?.sync_all()?;
     } else {
         // RocksDB may have this file, we should make a copy.
         file_system::copy_and_sync(path, clone)
-            .map_err(|e| format!("copy from {} to {}: {:?}", path, clone, e))?;
+            .map_err(|e| format!("copy from {path} to {clone}: {e:?}"))?;
     }
     // sync clone dir
     File::open(Path::new(clone).parent().unwrap())?.sync_all()?;
@@ -69,7 +69,7 @@ pub fn url_for<E: ExternalStorage>(storage: &E) -> String {
     storage
         .url()
         .map(|url| url.to_string())
-        .unwrap_or_else(|err| format!("ErrUrl({})", err))
+        .unwrap_or_else(|err| format!("ErrUrl({err})"))
 }
 
 #[cfg(test)]

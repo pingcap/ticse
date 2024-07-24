@@ -308,7 +308,7 @@ use crate::codec::mysql::{TimeDecoder, TimeEncoder};
 impl Display for Json {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let s = serde_json::to_string(&self.as_ref()).unwrap();
-        write!(f, "{}", s)
+        write!(f, "{s}")
     }
 }
 

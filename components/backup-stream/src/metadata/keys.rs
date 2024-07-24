@@ -83,12 +83,12 @@ impl MetaKey {
 
     /// the path for the specified path.
     pub fn task_of(name: &str) -> Self {
-        Self(format!("{}{}/{}", PREFIX, PATH_INFO, name).into_bytes())
+        Self(format!("{PREFIX}{PATH_INFO}/{name}").into_bytes())
     }
 
     /// the path prefix for the ranges of some tasks.
     pub fn ranges_of(name: &str) -> Self {
-        Self(format!("{}{}/{}/", PREFIX, PATH_RANGES, name).into_bytes())
+        Self(format!("{PREFIX}{PATH_RANGES}/{name}/").into_bytes())
     }
 
     /// Get the length of ranges prefix
@@ -106,18 +106,12 @@ impl MetaKey {
 
     // The prefix for next backup ts.
     pub fn next_backup_ts(name: &str) -> Self {
-        Self(format!("{}{}/{}/", PREFIX, PATH_NEXT_BACKUP_TS, name).into_bytes())
+        Self(format!("{PREFIX}{PATH_NEXT_BACKUP_TS}/{name}/").into_bytes())
     }
 
     /// The key of next backup ts of some region in some store.
     pub fn next_backup_ts_of(name: &str, store_id: u64) -> Self {
-        Self(
-            format!(
-                "{}{}/{}/store/{}",
-                PREFIX, PATH_NEXT_BACKUP_TS, name, store_id
-            )
-            .into_bytes(),
-        )
+        Self(format!("{PREFIX}{PATH_NEXT_BACKUP_TS}/{name}/store/{store_id}").into_bytes())
     }
 
     pub fn next_bakcup_ts_of_region(name: &str, region: &Region) -> Self {
@@ -136,13 +130,7 @@ impl MetaKey {
 
     /// defines the key of storage checkpoint-ts of task in a store.
     pub fn storage_checkpoint_of(name: &str, store_id: u64) -> Self {
-        Self(
-            format!(
-                "{}{}/{}/{}",
-                PREFIX, PATH_STORAGE_CHECKPOINT, name, store_id
-            )
-            .into_bytes(),
-        )
+        Self(format!("{PREFIX}{PATH_STORAGE_CHECKPOINT}/{name}/{store_id}").into_bytes())
     }
 
     pub fn pause_prefix_len() -> usize {
@@ -150,20 +138,20 @@ impl MetaKey {
     }
 
     pub fn pause_prefix() -> Self {
-        Self(format!("{}{}/", PREFIX, PATH_PAUSE).into_bytes())
+        Self(format!("{PREFIX}{PATH_PAUSE}/").into_bytes())
     }
 
     /// The key for pausing some task.
     pub fn pause_of(name: &str) -> Self {
-        Self(format!("{}{}/{}", PREFIX, PATH_PAUSE, name).into_bytes())
+        Self(format!("{PREFIX}{PATH_PAUSE}/{name}").into_bytes())
     }
 
     pub fn last_error_of(name: &str, store: u64) -> Self {
-        Self(format!("{}{}/{}/{}", PREFIX, PATH_LAST_ERROR, name, store).into_bytes())
+        Self(format!("{PREFIX}{PATH_LAST_ERROR}/{name}/{store}").into_bytes())
     }
 
     pub fn central_global_checkpoint_of(name: &str) -> Self {
-        Self(format!("{}/checkpoint/{}/central_global", PREFIX, name).into_bytes())
+        Self(format!("{PREFIX}/checkpoint/{name}/central_global").into_bytes())
     }
 
     /// return the key that keeps the range [self, self.next()) contains only

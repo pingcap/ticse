@@ -30,7 +30,7 @@ impl Service {
 fn set_error_header(header: &mut ResponseHeader, e: &ClientError, err_type: ErrorType) {
     let mut err = Error::default();
     err.set_type(err_type);
-    err.set_message(format!("{:?}", e));
+    err.set_message(format!("{e:?}"));
     header.set_error(err);
 }
 

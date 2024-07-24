@@ -1568,7 +1568,7 @@ mod tests {
             }
 
             if need_restore_data {
-                row.push(Datum::Bytes(format!("{}", i).into_bytes()));
+                row.push(Datum::Bytes(format!("{i}").into_bytes()));
             } else {
                 row.push(Datum::I64(i as i64));
             }

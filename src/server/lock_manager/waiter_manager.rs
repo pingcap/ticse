@@ -146,7 +146,7 @@ pub enum Task {
 /// Debug for task.
 impl Debug for Task {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
@@ -167,17 +167,16 @@ impl Display for Task {
                 )
             }
             Task::RemoveLockWait { token } => {
-                write!(f, "waking up txns waiting for token {:?}", token)
+                write!(f, "waking up txns waiting for token {token:?}")
             }
             Task::UpdateWaitFor { events } => {
-                write!(f, "updating wait info {:?}", events)
+                write!(f, "updating wait info {events:?}")
             }
             Task::Dump { .. } => write!(f, "dump"),
-            Task::Deadlock { start_ts, .. } => write!(f, "txn:{} deadlock", start_ts),
+            Task::Deadlock { start_ts, .. } => write!(f, "txn:{start_ts} deadlock"),
             Task::ChangeConfig { timeout } => write!(
                 f,
-                "change config to default_wait_for_lock_timeout: {:?}",
-                timeout
+                "change config to default_wait_for_lock_timeout: {timeout:?}"
             ),
             #[cfg(any(test, feature = "testexport"))]
             Task::Validate(_) => write!(f, "validate waiter manager config"),
@@ -828,8 +827,7 @@ pub mod tests {
                 assert_eq!(
                     wait_chain.len(),
                     expect_wait_chain.len(),
-                    "incorrect wait chain {:?}",
-                    wait_chain
+                    "incorrect wait chain {wait_chain:?}"
                 );
                 for (i, (entry, expect_entry)) in
                     wait_chain.iter().zip(expect_wait_chain.iter()).enumerate()
@@ -837,26 +835,22 @@ pub mod tests {
                     assert_eq!(
                         entry.get_txn(),
                         expect_entry.0,
-                        "item {} in wait chain mismatch",
-                        i
+                        "item {i} in wait chain mismatch"
                     );
                     assert_eq!(
                         entry.get_wait_for_txn(),
                         expect_entry.1,
-                        "item {} in wait chain mismatch",
-                        i
+                        "item {i} in wait chain mismatch"
                     );
                     assert_eq!(
                         entry.get_key(),
                         expect_entry.2,
-                        "item {} in wait chain mismatch",
-                        i
+                        "item {i} in wait chain mismatch"
                     );
                     assert_eq!(
                         entry.get_resource_group_tag(),
                         expect_entry.3,
-                        "item {} in wait chain mismatch",
-                        i
+                        "item {i} in wait chain mismatch"
                     );
                 }
             }

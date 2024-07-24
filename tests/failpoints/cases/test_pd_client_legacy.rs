@@ -121,7 +121,7 @@ fn test_load_global_config_by_names() {
     });
     for (k, v) in res.unwrap() {
         let s = std::str::from_utf8(&v).unwrap();
-        assert_eq!(k, format!("/global/config/{}", s));
+        assert_eq!(k, format!("/global/config/{s}"));
     }
 }
 
@@ -160,9 +160,9 @@ fn test_watch_global_config_on_closed_server() {
                                 .last()
                                 .unwrap()
                                 .to_owned(),
-                            format!("{:?}", i)
+                            format!("{i:?}")
                         );
-                        assert_eq!(change.get_value().to_owned(), format!("{:?}", i));
+                        assert_eq!(change.get_value().to_owned(), format!("{i:?}"));
                         i += 1;
                     }
                     Err(e) => {

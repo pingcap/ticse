@@ -41,8 +41,7 @@ fn test_status() {
     let resp = res.response().unwrap();
     assert!(
         resp.get_header().get_error().has_store_not_match(),
-        "{:?}",
-        resp
+        "{resp:?}"
     );
 
     // TODO: add a peer then check for region change and leadership change.

@@ -100,8 +100,7 @@ impl<S: Snapshot> EventLoader<S> {
             .build_delta_scanner(from_ts, ExtraOp::Noop)
             .map_err(|err| Error::Txn(err.into()))
             .context(format_args!(
-                "failed to create entry scanner from_ts = {}, to_ts = {}, region = {}",
-                from_ts, to_ts, region_id
+                "failed to create entry scanner from_ts = {from_ts}, to_ts = {to_ts}, region = {region_id}"
             ))?;
 
         Ok(Self {
@@ -254,13 +253,12 @@ where
                         _ => true,
                     };
                     e.report(format_args!(
-                        "during getting initial snapshot for region {:?}; can retry = {}",
-                        region, can_retry
+                        "during getting initial snapshot for region {region:?}; can retry = {can_retry}"
                     ));
                     last_err = match last_err {
                         None => Some(e),
                         Some(err) => Some(Error::Contextual {
-                            context: format!("and error {}", err),
+                            context: format!("and error {err}"),
                             inner_error: Box::new(e),
                         }),
                     };
@@ -379,7 +377,7 @@ where
                     region_id,
                     region.get_region_epoch().clone(),
                 )),
-                context: format!("{}", err),
+                context: format!("{err}"),
             })?;
         f(v.value_mut().resolver())
     }
@@ -464,8 +462,7 @@ where
             Ok(())
         })
         .context(format_args!(
-            "failed to finish phase 1 for region {:?}",
-            region_id
+            "failed to finish phase 1 for region {region_id:?}"
         ))?;
 
         Ok(stats)
@@ -518,7 +515,7 @@ mod tests {
     fn test_disk_read() {
         let mut engine = TestEngineBuilder::new().build_without_cache().unwrap();
         for i in 0..100 {
-            let owned_key = format!("{:06}", i);
+            let owned_key = format!("{i:06}");
             let key = owned_key.as_bytes();
             let owned_value = [i as u8; 512];
             let value = owned_value.as_slice();

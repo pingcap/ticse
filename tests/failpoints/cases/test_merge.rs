@@ -139,10 +139,10 @@ fn test_node_merge_restart() {
     let engine = cluster.get_engine(leader.get_store_id());
     let state_key = keys::region_state_key(left.get_id());
     let state: RegionLocalState = engine.get_msg_cf(CF_RAFT, &state_key).unwrap().unwrap();
-    assert_eq!(state.get_state(), PeerState::Merging, "{:?}", state);
+    assert_eq!(state.get_state(), PeerState::Merging, "{state:?}");
     let state_key = keys::region_state_key(right.get_id());
     let state: RegionLocalState = engine.get_msg_cf(CF_RAFT, &state_key).unwrap().unwrap();
-    assert_eq!(state.get_state(), PeerState::Normal, "{:?}", state);
+    assert_eq!(state.get_state(), PeerState::Normal, "{state:?}");
     fail::remove(schedule_merge_fp);
     cluster.start().unwrap();
 
@@ -159,14 +159,14 @@ fn test_node_merge_restart() {
             .get_msg_cf(CF_RAFT, &state_key)
             .unwrap()
             .unwrap();
-        assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
+        assert_eq!(state.get_state(), PeerState::Tombstone, "{state:?}");
         let state_key = keys::region_state_key(right.get_id());
         let state: RegionLocalState = cluster
             .get_engine(i)
             .get_msg_cf(CF_RAFT, &state_key)
             .unwrap()
             .unwrap();
-        assert_eq!(state.get_state(), PeerState::Normal, "{:?}", state);
+        assert_eq!(state.get_state(), PeerState::Normal, "{state:?}");
         assert!(state.get_region().get_start_key().is_empty());
         assert!(state.get_region().get_end_key().is_empty());
     }
@@ -266,7 +266,7 @@ fn test_node_merge_catch_up_logs_leader_election() {
     // let the entries committed but not applied
     fail::cfg("on_handle_apply_1003", "pause").unwrap();
     for i in 2..20 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v");
     }
 
     // wait to trigger compact raft log
@@ -318,7 +318,7 @@ fn test_node_merge_catch_up_logs_no_need() {
 
     // put some keys to trigger compact raft log
     for i in 2..20 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v");
     }
 
     // let the peer of left region on store 3 falls behind.
@@ -401,7 +401,7 @@ fn test_node_merge_recover_snapshot() {
     fail::remove(schedule_merge_fp);
 
     for i in 0..100 {
-        cluster.must_put(format!("k4{}", i).as_bytes(), b"v4");
+        cluster.must_put(format!("k4{i}").as_bytes(), b"v4");
     }
     fail::remove(step_store_3_region_1);
     must_get_equal(&cluster.get_engine(3), b"k40", b"v4");
@@ -486,8 +486,8 @@ fn test_node_merge_multiple_snapshots(together: bool) {
     );
     // Write some data to trigger a snapshot of right region.
     for i in 200..210 {
-        let key = format!("k{}", i);
-        let value = format!("v{}", i);
+        let key = format!("k{i}");
+        let value = format!("v{i}");
         cluster.must_put(key.as_bytes(), value.as_bytes());
     }
     // Wait for snapshot to generate and send
@@ -563,7 +563,7 @@ fn test_node_merge_restart_after_apply_premerge_before_apply_compact_log() {
     // Make log gap between store 1 and store 3, for min_index in preMerge
     cluster.add_send_filter(IsolationFilterFactory::new(3));
     for i in 0..6 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"v1");
     }
     // Prevent on_apply_res to update merge_state in Peer
     // If not, almost everything cannot propose including compact log
@@ -628,7 +628,7 @@ fn test_node_failed_merge_before_succeed_merge() {
     cluster.run();
 
     for i in 0..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
     let region = pd_client.get_region(b"k1").unwrap();
     cluster.must_split(&region, b"k5");
@@ -670,7 +670,7 @@ fn test_node_failed_merge_before_succeed_merge() {
     cluster.must_transfer_leader(right.get_id(), right_peer_1);
     // Add some data for checking data integrity check at a later time
     for i in 0..5 {
-        cluster.must_put(format!("k2{}", i).as_bytes(), b"v3");
+        cluster.must_put(format!("k2{i}").as_bytes(), b"v3");
     }
     // Do a really succeed merge
     pd_client.must_merge(left.get_id(), right.get_id());
@@ -694,7 +694,7 @@ fn test_node_failed_merge_before_succeed_merge() {
     fail::remove(after_send_to_apply_1003_fp);
     // Check the data integrity
     for i in 0..5 {
-        must_get_equal(&cluster.get_engine(3), format!("k2{}", i).as_bytes(), b"v3");
+        must_get_equal(&cluster.get_engine(3), format!("k2{i}").as_bytes(), b"v3");
     }
 }
 
@@ -781,7 +781,7 @@ fn test_node_merge_cascade_merge_with_apply_yield() {
     cluster.must_split(&region, b"k9");
 
     for i in 0..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v1");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v1");
     }
 
     let r1 = pd_client.get_region(b"k1").unwrap();
@@ -793,13 +793,13 @@ fn test_node_merge_cascade_merge_with_apply_yield() {
     fail::cfg(yield_apply_first_region_fp, "80%3*return()").unwrap();
 
     for i in 0..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v2");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v2");
     }
 
     pd_client.must_merge(r3.get_id(), r1.get_id());
 
     for i in 0..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v3");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v3");
     }
 }
 
@@ -817,7 +817,7 @@ fn test_node_multiple_rollback_merge() {
     cluster.run();
 
     for i in 0..10 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v");
     }
 
     let region = pd_client.get_region(b"k1").unwrap();
@@ -855,7 +855,7 @@ fn test_node_multiple_rollback_merge() {
             l_r.take_region_epoch(),
             vec![new_put_cf_cmd(
                 "default",
-                format!("k1{}", i).as_bytes(),
+                format!("k1{i}").as_bytes(),
                 b"vv",
             )],
             false,
@@ -874,7 +874,7 @@ fn test_node_multiple_rollback_merge() {
 
         fail::remove(on_check_merge_not_1001_fp);
         // Write data for waiting the merge to rollback easily
-        cluster.must_put(format!("k1{}", i).as_bytes(), b"vv");
+        cluster.must_put(format!("k1{i}").as_bytes(), b"vv");
         // Make sure source region is not merged to target region
         assert_eq!(pd_client.get_region(b"k1").unwrap().get_id(), left.get_id());
     }
@@ -944,7 +944,7 @@ fn test_node_merge_write_data_to_source_region_after_merging() {
     cluster.must_split(&region, b"k2");
     let state1 = cluster.apply_state(region.get_id(), 1);
     for i in 0..15 {
-        cluster.must_put(format!("k2{}", i).as_bytes(), b"v2");
+        cluster.must_put(format!("k2{i}").as_bytes(), b"v2");
     }
     cluster.wait_log_truncated(region.get_id(), 1, state1.get_applied_index());
     // Ignore this msg to make left region exist.
@@ -1037,7 +1037,7 @@ fn test_node_merge_crash_before_snapshot_then_catch_up_logs() {
     // Write some logs and the logs' number is greater than
     // `raft_log_gc_count_limit` for latter log compaction
     for i in 2..15 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v");
     }
 
     // Aim at making peer 2 only know the compact log but do not know it is
@@ -1091,7 +1091,7 @@ fn test_node_merge_crash_before_snapshot_then_catch_up_logs() {
     // Peer 2 will become leader and it don't know the compact log is committed.
     // So it will send logs not snapshot to peer 3
     for i in 20..30 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v");
     }
     must_get_equal(&cluster.get_engine(3), b"k29", b"v");
 }
@@ -1148,8 +1148,8 @@ fn test_node_merge_crash_when_snapshot() {
     cluster.must_transfer_leader(r5.get_id(), r5_on_store1);
 
     for i in 1..5 {
-        cluster.must_put(format!("k{}", i).as_bytes(), b"v");
-        must_get_equal(&cluster.get_engine(3), format!("k{}", i).as_bytes(), b"v");
+        cluster.must_put(format!("k{i}").as_bytes(), b"v");
+        must_get_equal(&cluster.get_engine(3), format!("k{i}").as_bytes(), b"v");
     }
 
     cluster.add_send_filter(IsolationFilterFactory::new(3));
@@ -1161,7 +1161,7 @@ fn test_node_merge_crash_when_snapshot() {
 
     for i in 1..5 {
         for j in 1..20 {
-            cluster.must_put(format!("k{}{}", i, j).as_bytes(), b"vvv");
+            cluster.must_put(format!("k{i}{j}").as_bytes(), b"vvv");
         }
     }
 
@@ -1199,7 +1199,7 @@ fn test_node_merge_crash_when_snapshot() {
         for j in 1..20 {
             must_get_equal(
                 &cluster.get_engine(3),
-                format!("k{}{}", i, j).as_bytes(),
+                format!("k{i}{j}").as_bytes(),
                 b"vvv",
             );
         }

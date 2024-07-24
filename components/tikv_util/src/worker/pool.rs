@@ -51,7 +51,7 @@ impl<T> Display for ScheduleError<T> {
             ScheduleError::Stopped(_) => "channel has been closed",
             ScheduleError::Full(_) => "channel is full",
         };
-        write!(f, "{}", msg)
+        write!(f, "{msg}")
     }
 }
 

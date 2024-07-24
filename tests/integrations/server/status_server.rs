@@ -14,7 +14,7 @@ async fn check(authority: SocketAddr, region_id: u64) -> Result<(), Box<dyn Erro
     let uri = Uri::builder()
         .scheme("http")
         .authority(authority.to_string().as_str())
-        .path_and_query(format!("/region/{}", region_id).as_str())
+        .path_and_query(format!("/region/{region_id}").as_str())
         .build()?;
     let resp = client.get(uri).await?;
     let (parts, raw_body) = resp.into_parts();

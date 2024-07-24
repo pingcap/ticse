@@ -43,11 +43,11 @@ pub const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
 pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
         SecurityManager::new(security_conf)
-            .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
+            .unwrap_or_else(|e| panic!("failed to create security manager: {e:?}")),
     );
     let env = Arc::new(EnvBuilder::new().cq_count(1).build());
     RpcClient::new(pd_conf, Some(env), security_mgr)
-        .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e))
+        .unwrap_or_else(|e| panic!("failed to create rpc client: {e:?}"))
 }
 
 pub fn get_all_stores_except_tiflash(pd_client: &dyn PdClient) -> Result<Vec<Store>> {
@@ -462,8 +462,7 @@ pub fn collect_wal_chunks(
     for (epoch_id, chunk_keys) in wal_chunks.iter() {
         if !verify_wal_chunks_integrity(chunk_keys, *epoch_id != backup_epoch) {
             let err_msg = format!(
-                "wal chunk files integrity check failed, epoch_id: {} backup_epoch: {} chunk_keys: {:?}",
-                epoch_id, backup_epoch, chunk_keys
+                "wal chunk files integrity check failed, epoch_id: {epoch_id} backup_epoch: {backup_epoch} chunk_keys: {chunk_keys:?}"
             );
             return Err(Error::WalChunkIntegrityError(err_msg));
         }
@@ -620,8 +619,7 @@ pub fn collect_snapshot_meta_rlog_files(
         .iter()
         .find(|x| x.store_id == store_id)
         .ok_or(rfengine::Error::Other(format!(
-            "store {} not found",
-            store_id
+            "store {store_id} not found"
         )))?;
     let epoch_id = store_meta.get_epoch();
 
@@ -849,7 +847,7 @@ pub async fn get_latest_backup_meta(s3fs: &S3Fs, cluster_id: u64) -> Result<Clus
 }
 
 pub fn check_store_id_exists(s3fs: &S3Fs, store_id: u64) -> Result<bool> {
-    let prefix = format!("store_backup/{:016x}/", store_id);
+    let prefix = format!("store_backup/{store_id:016x}/");
     let (files, ..) = s3fs
         .get_runtime()
         .block_on(s3fs.list("", Some(&prefix), None))?;

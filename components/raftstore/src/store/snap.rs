@@ -330,7 +330,7 @@ impl CfFile {
             .iter()
             .map(|file_name| {
                 self.path
-                    .join(format!("{}{}", file_name, TMP_FILE_SUFFIX))
+                    .join(format!("{file_name}{TMP_FILE_SUFFIX}"))
                     .to_str()
                     .unwrap()
                     .to_string()
@@ -343,7 +343,7 @@ impl CfFile {
             .iter()
             .map(|file_name| {
                 self.path
-                    .join(format!("{}{}", file_name, CLONE_FILE_SUFFIX))
+                    .join(format!("{file_name}{CLONE_FILE_SUFFIX}"))
                     .to_str()
                     .unwrap()
                     .to_string()
@@ -466,12 +466,12 @@ impl Snapshot {
         } else {
             SNAP_REV_PREFIX
         };
-        let prefix = format!("{}_{}", snap_prefix, key);
+        let prefix = format!("{snap_prefix}_{key}");
         let display_path = Self::get_display_path(&dir_path, &prefix);
 
         let mut cf_files = Vec::with_capacity(SNAPSHOT_CFS.len());
         for cf in SNAPSHOT_CFS {
-            let file_prefix = format!("{}_{}", prefix, cf);
+            let file_prefix = format!("{prefix}_{cf}");
             let cf_file = CfFile {
                 cf,
                 path: dir_path.clone(),
@@ -482,9 +482,9 @@ impl Snapshot {
             cf_files.push(cf_file);
         }
 
-        let meta_filename = format!("{}{}", prefix, META_FILE_SUFFIX);
+        let meta_filename = format!("{prefix}{META_FILE_SUFFIX}");
         let meta_path = dir_path.join(&meta_filename);
-        let meta_tmp_path = dir_path.join(format!("{}{}", meta_filename, TMP_FILE_SUFFIX));
+        let meta_tmp_path = dir_path.join(format!("{meta_filename}{TMP_FILE_SUFFIX}"));
         let meta_file = MetaFile {
             path: meta_path,
             tmp_path: meta_tmp_path,
@@ -807,7 +807,7 @@ impl Snapshot {
             }
             None => Err(io::Error::new(
                 ErrorKind::Other,
-                format!("fail to find cf {}", cf),
+                format!("fail to find cf {cf}"),
             )),
         }
     }
@@ -1486,10 +1486,7 @@ impl SnapManager {
 
     pub fn get_temp_path_for_ingest(&self) -> String {
         let sst_id = self.core.temp_sst_id.fetch_add(1, Ordering::SeqCst);
-        let filename = format!(
-            "{}_{}{}{}",
-            DEL_RANGE_PREFIX, sst_id, SST_FILE_SUFFIX, TMP_FILE_SUFFIX
-        );
+        let filename = format!("{DEL_RANGE_PREFIX}_{sst_id}{SST_FILE_SUFFIX}{TMP_FILE_SUFFIX}");
         let path = PathBuf::from(&self.core.base).join(filename);
         path.to_str().unwrap().to_string()
     }
@@ -1594,8 +1591,7 @@ impl SnapManager {
         let s = Snapshot::new_for_applying(base, key, &self.core)?;
         if !s.exists() {
             return Err(RaftStoreError::Other(From::from(format!(
-                "snapshot of {:?} not exists.",
-                key
+                "snapshot of {key:?} not exists."
             ))));
         }
         Ok(Box::new(s))
@@ -1957,17 +1953,17 @@ impl TabletSnapManager {
     }
 
     pub fn tablet_gen_path(&self, key: &TabletSnapKey) -> PathBuf {
-        let prefix = format!("{}_{}", SNAP_GEN_PREFIX, key);
+        let prefix = format!("{SNAP_GEN_PREFIX}_{key}");
         PathBuf::from(&self.base).join(prefix)
     }
 
     pub fn final_recv_path(&self, key: &TabletSnapKey) -> PathBuf {
-        let prefix = format!("{}_{}", SNAP_REV_PREFIX, key);
+        let prefix = format!("{SNAP_REV_PREFIX}_{key}");
         PathBuf::from(&self.base).join(prefix)
     }
 
     pub fn tmp_recv_path(&self, key: &TabletSnapKey) -> PathBuf {
-        let prefix = format!("{}_{}{}", SNAP_REV_PREFIX, key, TMP_FILE_SUFFIX);
+        let prefix = format!("{SNAP_REV_PREFIX}_{key}{TMP_FILE_SUFFIX}");
         PathBuf::from(&self.base).join(prefix)
     }
 
@@ -2096,7 +2092,7 @@ pub mod tests {
             p.set_store_id(TEST_STORE_ID);
             p.set_id((i + 1) as u64);
             for k in 0..100 {
-                let key = keys::data_key(format!("akey{}", k).as_bytes());
+                let key = keys::data_key(format!("akey{k}").as_bytes());
                 db.put_msg_cf(cf, &key[..], &p)?;
             }
         }
@@ -2289,7 +2285,7 @@ pub mod tests {
             .tempdir()
             .unwrap();
         let key = SnapKey::new(1, 1, 1);
-        let prefix = format!("{}_{}", SNAP_GEN_PREFIX, key);
+        let prefix = format!("{SNAP_GEN_PREFIX}_{key}");
         let display_path = Snapshot::get_display_path(dir.path(), &prefix);
         assert_ne!(display_path, "");
     }

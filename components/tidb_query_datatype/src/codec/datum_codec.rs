@@ -414,8 +414,7 @@ pub fn decode_int_datum(mut raw_datum: &[u8]) -> Result<Option<Int>> {
         datum::VAR_INT_FLAG => Ok(Some(raw_datum.read_datum_payload_var_i64()?)),
         datum::VAR_UINT_FLAG => Ok(Some(raw_datum.read_datum_payload_var_u64()? as i64)),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for Int vector",
-            flag
+            "Unsupported datum flag {flag} for Int vector"
         ))),
     }
 }
@@ -440,8 +439,7 @@ pub fn decode_real_datum(mut raw_datum: &[u8], field_type: &FieldType) -> Result
             Ok(Real::new(v).ok()) // NaN to None
         }
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for Real vector",
-            flag
+            "Unsupported datum flag {flag} for Real vector"
         ))),
     }
 }
@@ -459,8 +457,7 @@ pub fn decode_decimal_datum(mut raw_datum: &[u8]) -> Result<Option<Decimal>> {
         // In both index and record, it's flag is `DECIMAL`. See TiDB's `encode()`.
         datum::DECIMAL_FLAG => Ok(Some(raw_datum.read_datum_payload_decimal()?)),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for Decimal vector",
-            flag
+            "Unsupported datum flag {flag} for Decimal vector"
         ))),
     }
 }
@@ -480,8 +477,7 @@ pub fn decode_bytes_datum(mut raw_datum: &[u8]) -> Result<Option<Bytes>> {
         // In record, it's flag is `COMPACT_BYTES`. See TiDB's `encode()`.
         datum::COMPACT_BYTES_FLAG => Ok(Some(raw_datum.read_datum_payload_compact_bytes()?)),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for Bytes vector",
-            flag
+            "Unsupported datum flag {flag} for Bytes vector"
         ))),
     }
 }
@@ -509,8 +505,7 @@ pub fn decode_date_time_datum(
             raw_datum.read_datum_payload_datetime_varint(ctx, field_type)?,
         )),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for DateTime vector",
-            flag
+            "Unsupported datum flag {flag} for DateTime vector"
         ))),
     }
 }
@@ -535,8 +530,7 @@ pub fn decode_duration_datum(
             raw_datum.read_datum_payload_duration_varint(field_type)?,
         )),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for Duration vector",
-            flag
+            "Unsupported datum flag {flag} for Duration vector"
         ))),
     }
 }
@@ -554,8 +548,7 @@ pub fn decode_json_datum(mut raw_datum: &[u8]) -> Result<Option<Json>> {
         // In both index and record, it's flag is `JSON`. See TiDB's `encode()`.
         datum::JSON_FLAG => Ok(Some(raw_datum.read_datum_payload_json()?)),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for Json vector",
-            flag
+            "Unsupported datum flag {flag} for Json vector"
         ))),
     }
 }
@@ -572,8 +565,7 @@ pub fn decode_vector_float32_datum(mut raw_datum: &[u8]) -> Result<Option<Vector
         datum::NIL_FLAG => Ok(None),
         datum::VECTOR_FLOAT32_FLAG => Ok(Some(raw_datum.read_datum_payload_vector_float32()?)),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for VectorFloat32 vector",
-            flag
+            "Unsupported datum flag {flag} for VectorFloat32 vector"
         ))),
     }
 }
@@ -596,8 +588,7 @@ pub fn decode_enum_datum(mut raw_datum: &[u8], field_type: &FieldType) -> Result
             raw_datum.read_datum_payload_enum_var_uint(field_type)?,
         )),
         _ => Err(Error::InvalidDataType(format!(
-            "Unsupported datum flag {} for Enum vector",
-            flag
+            "Unsupported datum flag {flag} for Enum vector"
         ))),
     }
 }

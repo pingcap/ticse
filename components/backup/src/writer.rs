@@ -122,7 +122,7 @@ impl<E: KvEngine> Writer<E> {
         BACKUP_SCAN_KV_COUNT
             .with_label_values(&[cf.into()])
             .inc_by(self.total_kvs);
-        let file_name = format!("{}_{}.sst", name, cf);
+        let file_name = format!("{name}_{cf}.sst");
         let iv = Iv::new_ctr();
         let encrypter_reader =
             EncrypterReader::new(sst_reader, cipher.cipher_type, &cipher.cipher_key, iv)
@@ -467,7 +467,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(map.len(), kv.len(), "{} {:?} {:?}", cf, map, kv);
+            assert_eq!(map.len(), kv.len(), "{cf} {map:?} {kv:?}");
             for (k, v) in *kv {
                 assert_eq!(&v.to_vec(), map.get(&k.to_vec()).unwrap());
             }

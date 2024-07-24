@@ -29,7 +29,7 @@ pub fn table_with_multi_columns(rows: usize, columns: usize) -> (Table, Store<Ro
     let mut table = TableBuilder::new();
     for idx in 0..columns {
         let col = ColumnBuilder::new().col_type(TYPE_LONG).build();
-        table = table.add_col(format!("col{}", idx), col);
+        table = table.add_col(format!("col{idx}"), col);
     }
     let table = table.build();
 
@@ -37,7 +37,7 @@ pub fn table_with_multi_columns(rows: usize, columns: usize) -> (Table, Store<Ro
     let mut col_names = vec![];
     for idx in 0..columns {
         fb = fb.push_column_i64_random();
-        col_names.push(format!("col{}", idx));
+        col_names.push(format!("col{idx}"));
     }
     let col_names: Vec<_> = col_names.iter().map(|s| s.as_str()).collect();
     let store = fb.build_store(&table, col_names.as_slice());
@@ -51,7 +51,7 @@ pub fn table_with_missing_column(rows: usize, columns: usize) -> (Table, Store<R
     let mut table = TableBuilder::new();
     for idx in 0..columns {
         let col = ColumnBuilder::new().col_type(TYPE_LONG).build();
-        table = table.add_col(format!("col{}", idx), col);
+        table = table.add_col(format!("col{idx}"), col);
     }
     let table = table.build();
 
@@ -60,7 +60,7 @@ pub fn table_with_missing_column(rows: usize, columns: usize) -> (Table, Store<R
     let mut col_names = vec![];
     for idx in 1..columns {
         fb = fb.push_column_i64_random();
-        col_names.push(format!("col{}", idx));
+        col_names.push(format!("col{idx}"));
     }
     let col_names: Vec<_> = col_names.iter().map(|s| s.as_str()).collect();
     let store = fb.build_store(&table, col_names.as_slice());

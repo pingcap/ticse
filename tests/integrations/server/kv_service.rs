@@ -674,7 +674,7 @@ fn test_mvcc_flashback() {
     let mut ts = 0;
     // Need to write many batches.
     for i in 0..2000 {
-        let v = format!("value@{}", i).into_bytes();
+        let v = format!("value@{i}").into_bytes();
         let k = format!("key@{}", i % 1000).into_bytes();
         write_and_read_key(&client, &ctx, &mut ts, k.clone(), v.clone());
     }
@@ -1151,7 +1151,7 @@ fn test_double_run_node() {
             None,
         )
         .unwrap_err();
-    assert!(format!("{:?}", e).contains("already started"), "{:?}", e);
+    assert!(format!("{e:?}").contains("already started"), "{:?}", e);
     drop(sim);
     cluster.shutdown();
 }
@@ -2131,7 +2131,7 @@ fn test_txn_api_version() {
 
         if let Some(errcode) = errcode {
             let expect_err = |errs: &[KeyError]| {
-                let expect_prefix = format!("Error({}", errcode);
+                let expect_prefix = format!("Error({errcode}");
                 assert!(!errs.is_empty(), "case {}", i);
                 assert!(
                     errs[0].get_abort().starts_with(&expect_prefix), /* e.g. Error(ApiVersionNotMatched { storage_api_version: V1, req_api_version: V2 }) */

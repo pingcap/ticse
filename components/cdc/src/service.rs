@@ -213,9 +213,7 @@ impl ChangeData for Service {
         if let Err(status) = self
             .scheduler
             .schedule(Task::OpenConn { conn })
-            .map_err(|e| {
-                RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, format!("{:?}", e))
-            })
+            .map_err(|e| RpcStatus::with_message(RpcStatusCode::INVALID_ARGUMENT, format!("{e:?}")))
         {
             error!("cdc connection initiate failed"; "error" => ?status);
             ctx.spawn(
@@ -258,7 +256,7 @@ impl ChangeData for Service {
                 .map_err(|e| {
                     GrpcError::RpcFailure(RpcStatus::with_message(
                         RpcStatusCode::INVALID_ARGUMENT,
-                        format!("{:?}", e),
+                        format!("{e:?}"),
                     ))
                 });
             future::ready(ret)
@@ -346,7 +344,7 @@ mod tests {
         let mut server = builder.bind("127.0.0.1", 0).build().unwrap();
         server.start();
         let (_, port) = server.bind_addrs().next().unwrap();
-        let addr = format!("127.0.0.1:{}", port);
+        let addr = format!("127.0.0.1:{port}");
         let channel = ChannelBuilder::new(env).connect(&addr);
         let client = ChangeDataClient::new(channel);
         (server, client, rx)

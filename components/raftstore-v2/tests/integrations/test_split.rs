@@ -105,16 +105,16 @@ fn split_region(
     // The end key of left region is `split_key`
     // So writing `right_key` will fail
     let resp = put(router, left.id, right_key);
-    assert!(resp.get_header().has_error(), "{:?}", resp);
+    assert!(resp.get_header().has_error(), "{resp:?}");
     // But `left_key` should succeed
     let resp = put(router, left.id, left_key);
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert!(!resp.get_header().has_error(), "{resp:?}");
 
     // Mirror of above case
     let resp = put(router, right.id, left_key);
-    assert!(resp.get_header().has_error(), "{:?}", resp);
+    assert!(resp.get_header().has_error(), "{resp:?}");
     let resp = put(router, right.id, right_key);
-    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert!(!resp.get_header().has_error(), "{resp:?}");
 
     assert_eq!(left.get_end_key(), split_key);
     assert_eq!(right.get_start_key(), split_key);

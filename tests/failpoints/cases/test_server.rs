@@ -119,8 +119,7 @@ fn test_serving_status() {
     server.start();
 
     let (addr, port) = server.bind_addrs().next().unwrap();
-    let ch =
-        ChannelBuilder::new(Arc::new(Environment::new(1))).connect(&format!("{}:{}", addr, port));
+    let ch = ChannelBuilder::new(Arc::new(Environment::new(1))).connect(&format!("{addr}:{port}"));
     let client = HealthClient::new(ch);
 
     let check = || {

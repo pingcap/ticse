@@ -511,7 +511,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             });
             let status = match res.await {
                 Err(e) => {
-                    let msg = format!("{:?}", e);
+                    let msg = format!("{e:?}");
                     error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
                     RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
                 }
@@ -552,7 +552,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             });
             let status = match res.await {
                 Err(e) => {
-                    let msg = format!("{:?}", e);
+                    let msg = format!("{e:?}");
                     error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
                     RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
                 }
@@ -610,10 +610,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                         "region_id" => region_id,
                         "resp" => ?admin_resp
                     );
-                    resp.mut_region_error().set_message(format!(
-                        "Internal Error: invalid response: {:?}",
-                        admin_resp
-                    ));
+                    resp.mut_region_error()
+                        .set_message(format!("Internal Error: invalid response: {admin_resp:?}"));
                 } else {
                     if regions.len() == 2 {
                         resp.set_left(regions[0].clone());
@@ -691,10 +689,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                         "region_id" => region_id,
                         "response" => ?raft_resps
                     );
-                    resp.mut_region_error().set_message(format!(
-                        "Internal Error: invalid response: {:?}",
-                        raft_resps
-                    ));
+                    resp.mut_region_error()
+                        .set_message(format!("Internal Error: invalid response: {raft_resps:?}"));
                 } else {
                     let mut read_index_resp = raft_resps[0].take_read_index();
                     if read_index_resp.has_locked() {
@@ -1625,7 +1621,7 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
         if let Some(err) = extract_region_error(&v) {
             resp.set_region_error(err);
         } else if let Err(e) = v {
-            resp.set_error(format!("{}", e));
+            resp.set_error(format!("{e}"));
         }
         Ok(resp)
     }
@@ -1769,7 +1765,7 @@ txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, Ch
 txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp) {
     match v {
         Ok(mvcc) => resp.set_info(mvcc.into_proto()),
-        Err(e) => resp.set_error(format!("{}", e)),
+        Err(e) => resp.set_error(format!("{e}")),
     }
 });
 txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp) {
@@ -1781,7 +1777,7 @@ txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGe
         Ok(None) => {
             resp.set_info(Default::default());
         }
-        Err(e) => resp.set_error(format!("{}", e)),
+        Err(e) => resp.set_error(format!("{e}")),
     }
 });
 

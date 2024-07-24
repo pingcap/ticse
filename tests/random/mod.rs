@@ -505,7 +505,7 @@ pub(crate) fn spawn_keyspace_write(
                             table_id,
                             i..(i + 10),
                             i_to_key,
-                            generate_random_string(format!("write-{}-", ver)),
+                            generate_random_string(format!("write-{ver}-")),
                         )
                         .await
                         .unwrap();
@@ -619,7 +619,7 @@ pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
 }
 
 pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
-    format!("xkey{:08}", i).into_bytes()
+    format!("xkey{i:08}").into_bytes()
 }
 
 pub(crate) fn i_to_val(i: usize) -> Vec<u8> {

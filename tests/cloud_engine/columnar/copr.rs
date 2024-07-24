@@ -45,15 +45,9 @@ fn test_coprocessor() {
         .get_runtime()
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let t1 = table_ids[0];
-    let ddl_t1 = format!(
-        "create table t{} (c1 int, c2 varchar, c3 int, c4 varchar, pk(c1))",
-        t1
-    );
+    let ddl_t1 = format!("create table t{t1} (c1 int, c2 varchar, c3 int, c4 varchar, pk(c1))");
     let t2 = table_ids[1];
-    let ddl_t2 = format!(
-        "create table t{} (c1 int, c2 varchar, c3 int, c4 varchar, pk(c3, c2))",
-        t2
-    );
+    let ddl_t2 = format!("create table t{t2} (c1 int, c2 varchar, c3 int, c4 varchar, pk(c3, c2))");
     let schema_t1 = test_cloud_server::copr::build_schema(&ddl_t1);
     let schema_t2 = test_cloud_server::copr::build_schema(&ddl_t2);
     let schemas = vec![schema_t1.clone(), schema_t2.clone()];

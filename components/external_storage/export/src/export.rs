@@ -65,7 +65,7 @@ pub fn create_storage_no_client(
 fn bad_storage_backend(storage_backend: &StorageBackend) -> io::Error {
     io::Error::new(
         io::ErrorKind::NotFound,
-        format!("bad storage backend {:?}", storage_backend),
+        format!("bad storage backend {storage_backend:?}"),
     )
 }
 

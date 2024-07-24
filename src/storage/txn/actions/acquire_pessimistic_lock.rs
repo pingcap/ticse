@@ -1551,8 +1551,7 @@ pub mod tests {
                 for &start_ts in &[30u64, 10u64] {
                     for &repeated_request in &[false, true] {
                         println!(
-                            "{} {} {} {}",
-                            need_value, need_check_existence, start_ts, repeated_request
+                            "{need_value} {need_check_existence} {start_ts} {repeated_request}"
                         );
                         if repeated_request {
                             for &k in &[b"k1", b"k2", b"k3", b"k4", b"k5"] {

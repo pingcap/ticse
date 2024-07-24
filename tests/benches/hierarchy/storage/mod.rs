@@ -104,16 +104,12 @@ pub fn bench_storage<E: Engine, F: EngineFactory<E>>(
     let mut group = c.benchmark_group("storage");
     for config in configs {
         group.bench_with_input(
-            format!("async_prewrite/{:?}", config),
+            format!("async_prewrite/{config:?}"),
             config,
             storage_prewrite,
         );
-        group.bench_with_input(format!("async_commit/{:?}", config), config, storage_commit);
-        group.bench_with_input(
-            format!("async_raw_get/{:?}", config),
-            config,
-            storage_raw_get,
-        );
+        group.bench_with_input(format!("async_commit/{config:?}"), config, storage_commit);
+        group.bench_with_input(format!("async_raw_get/{config:?}"), config, storage_raw_get);
     }
     group.finish();
 }

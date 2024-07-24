@@ -73,7 +73,7 @@ impl Diagnostics for Service {
                 .map_err(|e| {
                     grpcio::Error::RpcFailure(RpcStatus::with_message(
                         RpcStatusCode::UNKNOWN,
-                        format!("{:?}", e),
+                        format!("{e:?}"),
                     ))
                 })
         });

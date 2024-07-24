@@ -373,10 +373,7 @@ fn test_stale_read_while_applying_snapshot() {
     // Compact logs to force requesting snapshot after clearing send filters.
     let gc_limit = cluster.cfg.raft_store.raft_log_gc_count_limit();
     for i in 1..gc_limit * 2 {
-        let (k, v) = (
-            format!("k{}", i).into_bytes(),
-            format!("v{}", i).into_bytes(),
-        );
+        let (k, v) = (format!("k{i}").into_bytes(), format!("v{i}").into_bytes());
         leader_client.must_kv_write(&pd_client, vec![new_mutation(Op::Put, &k, &v)], k);
     }
     let last_index_on_store_2 = cluster.raft_local_state(1, 2).last_index;

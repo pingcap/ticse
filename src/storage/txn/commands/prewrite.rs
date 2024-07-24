@@ -102,7 +102,7 @@ impl std::fmt::Display for Prewrite {
 
 impl std::fmt::Debug for Prewrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
@@ -318,7 +318,7 @@ impl std::fmt::Display for PrewritePessimistic {
 }
 impl std::fmt::Debug for PrewritePessimistic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self)
+        write!(f, "{self}")
     }
 }
 
@@ -2498,7 +2498,7 @@ mod tests {
         match res.pr {
             ProcessResult::PrewriteResult { result } => {
                 assert!(result.locks.is_empty(), "{:?}", result);
-                assert_eq!(result.min_commit_ts, 15.into(), "{:?}", result);
+                assert_eq!(result.min_commit_ts, 15.into(), "{result:?}");
             }
             _ => panic!("unexpected result {:?}", res.pr),
         }
@@ -2565,7 +2565,7 @@ mod tests {
         );
         let res = prewrite_command(&mut engine, cm, &mut statistics, cmd).unwrap();
         // It should return the real commit TS as the min_commit_ts in the result.
-        assert_eq!(res.min_commit_ts, 18.into(), "{:?}", res);
+        assert_eq!(res.min_commit_ts, 18.into(), "{res:?}");
         must_unlocked(&mut engine, b"k2");
     }
 

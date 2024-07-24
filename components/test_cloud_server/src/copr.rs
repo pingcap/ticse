@@ -142,7 +142,7 @@ pub fn col_val_datum(col_info: &ColumnInfo, i: usize) -> Datum {
     match col_info.tp() {
         FieldTypeTp::LongLong => Datum::I64(i as i64),
         FieldTypeTp::Float => Datum::F64(i as f64),
-        FieldTypeTp::VarChar => Datum::Bytes(format!("value{:06}", i).into_bytes()),
+        FieldTypeTp::VarChar => Datum::Bytes(format!("value{i:06}").into_bytes()),
         _ => unimplemented!(),
     }
 }
@@ -155,7 +155,7 @@ fn col_val_column(col_info: &ColumnInfo, i: usize) -> Column {
             FieldTypeTp::LongLong => Column::new(col_info.get_column_id(), Some(i as i64)),
             FieldTypeTp::Float => Column::new(col_info.get_column_id(), Some(i as f64)),
             FieldTypeTp::VarChar => {
-                let str_val = format!("value{:06}", i);
+                let str_val = format!("value{i:06}");
                 Column::new(col_info.get_column_id(), Some(str_val.into_bytes()))
             }
             _ => unimplemented!(),
@@ -307,7 +307,7 @@ fn test_build_schema_dag() {
         } else if col_id == 3 {
             assert_eq!(col.get_tp(), FieldTypeTp::VarChar as i32);
         } else {
-            panic!("unexpected column id: {}", col_id);
+            panic!("unexpected column id: {col_id}");
         }
     });
 }

@@ -210,20 +210,20 @@ fn txn_rollback_non_prewrote<E: Engine, F: EngineFactory<E>>(
 pub fn bench_txn<E: Engine, F: EngineFactory<E>>(c: &mut Criterion, configs: &[BenchConfig<F>]) {
     let mut group = c.benchmark_group("txn");
     for config in configs {
-        group.bench_with_input(format!("prewrite/{:?}", config), config, txn_prewrite);
-        group.bench_with_input(format!("commit/{:?}", config), config, txn_commit);
+        group.bench_with_input(format!("prewrite/{config:?}"), config, txn_prewrite);
+        group.bench_with_input(format!("commit/{config:?}"), config, txn_commit);
         group.bench_with_input(
-            format!("rollback_prewrote/{:?}", config),
+            format!("rollback_prewrote/{config:?}"),
             config,
             txn_rollback_prewrote,
         );
         group.bench_with_input(
-            format!("rollback_conflict/{:?}", config),
+            format!("rollback_conflict/{config:?}"),
             config,
             txn_rollback_conflict,
         );
         group.bench_with_input(
-            format!("rollback_non_prewrote/{:?}", config),
+            format!("rollback_non_prewrote/{config:?}"),
             config,
             txn_rollback_non_prewrote,
         );

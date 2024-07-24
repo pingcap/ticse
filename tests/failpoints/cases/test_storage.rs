@@ -211,7 +211,7 @@ fn test_raftkv_early_error_report() {
 
     // Inject only one region
     let injected_region_id = clients[b"k0".as_ref()].0.get_region_id();
-    fail::cfg(raftkv_fp, &format!("return({})", injected_region_id)).unwrap();
+    fail::cfg(raftkv_fp, &format!("return({injected_region_id})")).unwrap();
     for (k, (ctx, client)) in &clients {
         let mut put_req = RawPutRequest::default();
         put_req.set_context(ctx.clone());
@@ -313,7 +313,7 @@ fn test_scale_scheduler_pool() {
 
     let scale_pool = |size: usize| {
         cfg_controller
-            .update_config("storage.scheduler-worker-pool-size", &format!("{}", size))
+            .update_config("storage.scheduler-worker-pool-size", &format!("{size}"))
             .unwrap();
         assert_eq!(
             scheduler

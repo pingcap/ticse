@@ -442,8 +442,7 @@ mod tests {
             assert_eq!(
                 lit.to_bit_string(trim_zero).as_str(),
                 expected,
-                "expect: {}",
-                expected
+                "expect: {expected}"
             );
         }
     }

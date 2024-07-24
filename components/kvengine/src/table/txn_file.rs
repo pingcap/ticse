@@ -1668,11 +1668,11 @@ mod tests {
                 let test_val = get_test_value(i);
                 assert_eq!(iter.get_value(), test_val.as_bytes());
                 if i < 50 {
-                    assert_eq!(iter.block_iter.op, OP_INSERT, "{}", i);
+                    assert_eq!(iter.block_iter.op, OP_INSERT, "{i}");
                 } else if i < 60 {
-                    assert_eq!(iter.block_iter.op, OP_CHECK_NOT_EXIST, "{}", i);
+                    assert_eq!(iter.block_iter.op, OP_CHECK_NOT_EXIST, "{i}");
                 } else {
-                    assert_eq!(iter.block_iter.op, OP_PUT, "{}", i);
+                    assert_eq!(iter.block_iter.op, OP_PUT, "{i}");
                 }
             } else {
                 assert!(iter_opt.is_none());
@@ -1695,7 +1695,7 @@ mod tests {
             iter.seek(key.as_ref());
             let expect_key = kb.i_to_inner_key(i + i % 2);
             assert!(iter.valid(), "{}", i);
-            assert_eq!(expect_key.as_ref(), iter.key(), "{}", i);
+            assert_eq!(expect_key.as_ref(), iter.key(), "{i}");
         }
         iter.seek(get_inner_key("a", 0).as_ref());
         assert!(iter.valid());
@@ -1921,7 +1921,7 @@ mod tests {
                     let next_key = kb.i_to_inner_key(next_i);
                     iter.next();
                     assert!(iter.valid());
-                    assert_eq!(iter.key(), next_key.as_ref(), "{}", i);
+                    assert_eq!(iter.key(), next_key.as_ref(), "{i}");
                 }
             }
         }

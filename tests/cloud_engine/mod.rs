@@ -71,24 +71,24 @@ pub(crate) fn is_region_belongs_to_keyspace(
 }
 
 pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
-    format!("xkey_{:08}", i).into_bytes()
+    format!("xkey_{i:08}").into_bytes()
 }
 
 pub(crate) fn i_to_tidb_key(i: usize) -> Vec<u8> {
-    format!("t_key_{:08}", i).into_bytes()
+    format!("t_key_{i:08}").into_bytes()
 }
 
 pub(crate) fn i_to_val(i: usize) -> Vec<u8> {
-    format!("val_{:03}", i).into_bytes().repeat(3)
+    format!("val_{i:03}").into_bytes().repeat(3)
 }
 
 pub(crate) fn i_to_val_opt(prefix: &str, repeat: usize) -> impl Fn(usize) -> Vec<u8> + '_ {
-    move |i: usize| -> Vec<u8> { format!("{}{:03}", prefix, i).into_bytes().repeat(repeat) }
+    move |i: usize| -> Vec<u8> { format!("{prefix}{i:03}").into_bytes().repeat(repeat) }
 }
 
 /// Generate keys of API v1 (TiDB metas)
 pub(crate) fn i_to_key_v1(i: usize) -> Vec<u8> {
-    format!("m_{:08}", i).into_bytes()
+    format!("m_{i:08}").into_bytes()
 }
 
 pub(crate) async fn request_major_compact_on_store(
@@ -117,13 +117,13 @@ pub(crate) async fn request_major_compact_on_store(
 pub(crate) fn i_to_key_with_keyspace(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
     move |i: usize| -> Vec<u8> {
         let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        key.extend(format!("xkey{:08}", i).into_bytes());
+        key.extend(format!("xkey{i:08}").into_bytes());
         key
     }
 }
 
 pub(crate) fn i_to_val_with_size(size: usize) -> impl Fn(usize) -> Vec<u8> {
-    move |i: usize| -> Vec<u8> { format!("{:0size$}", i, size = size).into_bytes() }
+    move |i: usize| -> Vec<u8> { format!("{i:0size$}").into_bytes() }
 }
 
 pub(crate) fn new_destroy_range_req(prefix: &[u8]) -> UnsafeDestroyRangeRequest {

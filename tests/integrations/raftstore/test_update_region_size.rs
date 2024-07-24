@@ -30,13 +30,13 @@ fn test_update_region_size<T: Simulator>(cluster: &mut Cluster<T>) {
             let requests = (start..next)
                 .map(|i| {
                     new_put_cmd(
-                        &format!("k{}", i).into_bytes(),
-                        &format!("value{}", i).into_bytes(),
+                        &format!("k{i}").into_bytes(),
+                        &format!("value{i}").into_bytes(),
                     )
                 })
                 .collect();
             cluster
-                .batch_put(&format!("k{}", start).into_bytes(), requests)
+                .batch_put(&format!("k{start}").into_bytes(), requests)
                 .unwrap();
             start = next;
         }

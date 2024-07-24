@@ -189,7 +189,7 @@ impl SlashEtc {
     pub fn dump(&self) {
         println!(">>>>>>> /etc (revision = {}) <<<<<<<", self.revision);
         for (k, v) in self.items.iter() {
-            println!("{:?} => {:?}", k, v);
+            println!("{k:?} => {v:?}");
         }
     }
 }

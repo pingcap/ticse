@@ -295,7 +295,7 @@ impl S3FsCore {
         Option<String>, // next_start_after
     )> {
         let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
-        let start_after = format!("{}{}", prefix, start_after);
+        let start_after = format!("{prefix}{start_after}");
         let mut retry_cnt = 0;
         loop {
             let mut req = self.new_request("GET", "");
@@ -413,8 +413,7 @@ impl S3FsCore {
             let err = result.unwrap_err();
             if let RusotoError::Service(_) = err {
                 return Err(dfs::Error::S3(format!(
-                    "Get file {} tagging fail {:?}",
-                    file_key, err
+                    "Get file {file_key} tagging fail {err:?}"
                 )));
             }
             if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
@@ -428,8 +427,7 @@ impl S3FsCore {
                 continue;
             }
             return Err(dfs::Error::S3(format!(
-                "Get file {} tagging, reach max retry count {}, err {:?}",
-                file_key, MAX_RETRY_COUNT, err,
+                "Get file {file_key} tagging, reach max retry count {MAX_RETRY_COUNT}, err {err:?}",
             )));
         }
     }
@@ -465,7 +463,7 @@ impl S3FsCore {
 
     fn new_request(&self, method: &str, key: &str) -> SignedRequest {
         let path = if self.virtual_host {
-            format!("/{}", key)
+            format!("/{key}")
         } else {
             format!("/{}/{}", &self.bucket, key)
         };
@@ -508,9 +506,9 @@ impl S3FsCore {
         let mut buf = Vec::with_capacity(cap);
         while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
             .await
-            .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
+            .map_err(|e| HttpDispatchError::new(format!("read body timeout {e:?}")))?
         {
-            let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
+            let chunk = res.map_err(|e| HttpDispatchError::new(format!("{e:?}")))?;
             buf.extend_from_slice(chunk.chunk());
         }
         Ok(Bytes::from(buf))
@@ -770,8 +768,7 @@ impl S3FsCore {
                     continue;
                 } else {
                     let err_msg = format!(
-                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                        target_key, source_key, MAX_RETRY_COUNT, err,
+                        "failed to copy file {target_key} from {source_key}, reach max retry count {MAX_RETRY_COUNT}, err {err:?}",
                     );
                     error!("{}", err_msg);
                     return Err(dfs::Error::S3(err_msg));
@@ -840,7 +837,7 @@ impl ObjectStorage for S3Fs {
             .filter_map(|r| r.unwrap().err())
             .collect();
         if !errs.is_empty() {
-            return Err(format!("{:?}", errs));
+            return Err(format!("{errs:?}"));
         }
         Ok(())
     }
@@ -876,7 +873,7 @@ impl ObjectStorage for S3Fs {
             }
         }
         if !errs.is_empty() {
-            return Err(format!("{:?}", errs));
+            return Err(format!("{errs:?}"));
         }
         Ok(objects)
     }
@@ -891,7 +888,7 @@ impl ObjectStorage for S3Fs {
         runtime
             .block_on(self.list(start_after, prefix, max_keys))
             .map(|v| (v.0, v.2))
-            .map_err(|err| format!("list failed {:?}", err))
+            .map_err(|err| format!("list failed {err:?}"))
     }
 }
 
@@ -954,8 +951,7 @@ impl Dfs for S3Fs {
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {
         if self.is_on_aws() {
             return Err(Error::Other(format!(
-                "{} permanently_remove is forbidden on AWS",
-                file_id
+                "{file_id} permanently_remove is forbidden on AWS"
             )));
         }
 
@@ -1146,7 +1142,7 @@ mod tests {
                 }
                 Err(err) => {
                     tx.send(false).unwrap();
-                    println!("create error {:?}", err)
+                    println!("create error {err:?}")
                 }
             }
         };
@@ -1167,7 +1163,7 @@ mod tests {
                 }
                 Err(err) => {
                     tx.send(false).unwrap();
-                    println!("prefetch failed {:?}", err)
+                    println!("prefetch failed {err:?}")
                 }
             }
         };
@@ -1211,7 +1207,7 @@ mod tests {
                 }
                 Err(err) => {
                     tx.send(false).unwrap();
-                    println!("create error {:?}", err)
+                    println!("create error {err:?}")
                 }
             }
         };
@@ -1231,7 +1227,7 @@ mod tests {
                 }
                 Err(err) => {
                     tx.send(false).unwrap();
-                    println!("prefetch failed {:?}", err)
+                    println!("prefetch failed {err:?}")
                 }
             }
         };

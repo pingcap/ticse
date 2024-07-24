@@ -34,8 +34,7 @@ impl<P: RegionInfoProvider> CompactionGuardGeneratorFactory<P> {
             CF_RAFT => CfNames::raft,
             _ => {
                 return Err(Error::Other(From::from(format!(
-                    "fail to enable compaction guard, unrecognized cf name: {}",
-                    cf
+                    "fail to enable compaction guard, unrecognized cf name: {cf}"
                 ))));
             }
         };

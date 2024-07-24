@@ -401,10 +401,7 @@ impl ServerCluster {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        panic!(
-            "pd region count {} < min_count({})",
-            region_count, min_count
-        );
+        panic!("pd region count {region_count} < min_count({min_count})");
     }
 
     pub fn remove_node_peers(&mut self, node_id: u16) {
@@ -585,7 +582,7 @@ impl ServerCluster {
         let ctx = client.new_rpc_ctx(region_id).unwrap();
         let store_id = ctx.get_peer().get_store_id();
         let version = ctx.get_region_epoch().get_version();
-        let tag = format!("{}:{}:{}", store_id, region_id, version);
+        let tag = format!("{store_id}:{region_id}:{version}");
 
         let mut req = RaftCmdRequest::default();
         let mut header = RaftRequestHeader::default();
@@ -928,7 +925,7 @@ impl ClusterDataStats {
 
     pub fn check_data(&self) -> Result<(), String> {
         for stats in self.regions.values() {
-            let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
+            let map_err_fn = |e| format!("err {e} stats: {stats:?}");
             stats.check_consistency().map_err(map_err_fn)?;
             stats.check_healthy().map_err(map_err_fn)?;
         }
@@ -937,7 +934,7 @@ impl ClusterDataStats {
 
     pub fn check_leader(&self) -> Result<(), String> {
         for stats in self.regions.values() {
-            let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
+            let map_err_fn = |e| format!("err {e} stats: {stats:?}");
             stats.get_leader_stats().map_err(map_err_fn)?;
         }
         Ok(())
@@ -962,7 +959,7 @@ impl ClusterDataStats {
     pub fn check_region_version_match(&self, pd_client: &dyn PdClientExt) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
         check_regions_boundary(&[], &[], true, &regions)
-            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
+            .map_err(|e| format!("check_regions_boundary failed: {e:?}"))?;
         for region in &regions {
             let region_id = region.get_id();
             let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
@@ -979,8 +976,7 @@ impl ClusterDataStats {
             let region_shard_version = region_shard_stats.ver;
             if region_pd_version != region_shard_version {
                 return Err(format!(
-                    "region {} version not match, pd: {}, shard: {}",
-                    region_id, region_pd_version, region_shard_version
+                    "region {region_id} version not match, pd: {region_pd_version}, shard: {region_shard_version}"
                 ));
             }
         }
@@ -994,7 +990,7 @@ impl ClusterDataStats {
     ) -> Result<(), String> {
         let regions = pd_client.get_all_regions();
         check_regions_boundary(&[], &[], true, &regions)
-            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
+            .map_err(|e| format!("check_regions_boundary failed: {e:?}"))?;
         for region in &regions {
             let region_id = region.get_id();
             let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
@@ -1013,7 +1009,7 @@ impl ClusterDataStats {
                     let prev_key = &buckets.meta.keys[i - 1];
                     let key = &buckets.meta.keys[i];
                     if !key.is_empty() {
-                        assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
+                        assert!(prev_key < key, "region {region_id} buckets {buckets:?}");
                     }
                 }
                 let expected_bucket_count = (shard_level_size + bucket_size - 1) / bucket_size;
@@ -1021,20 +1017,12 @@ impl ClusterDataStats {
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err(format!(
-                        "region {} buckets {:?}, shard_level_size {}, expected {}, actual {}, region {:?}, shard stats {:?}",
-                        region_id,
-                        buckets,
-                        shard_level_size,
-                        expected_bucket_count,
-                        actual_bucket_count,
-                        region,
-                        region_shard_stats,
+                        "region {region_id} buckets {buckets:?}, shard_level_size {shard_level_size}, expected {expected_bucket_count}, actual {actual_bucket_count}, region {region:?}, shard stats {region_shard_stats:?}",
                     ));
                 };
             } else {
                 return Err(format!(
-                    "region {} no buckets, shard_level_size {}, region {:?}",
-                    region_id, shard_level_size, region,
+                    "region {region_id} no buckets, shard_level_size {shard_level_size}, region {region:?}",
                 ));
             }
         }

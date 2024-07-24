@@ -256,7 +256,7 @@ pub fn add_string_and_duration(
         return match arg0.checked_add(*arg1) {
             Some(result) => Ok(writer.write(Some(duration_to_string(result).into_bytes()))),
             None => ctx
-                .handle_overflow_err(Error::overflow("DURATION", format!("{} + {}", arg0, arg1)))
+                .handle_overflow_err(Error::overflow("DURATION", format!("{arg0} + {arg1}")))
                 .map(|_| Ok(writer.write(None)))?,
         };
     };
@@ -264,7 +264,7 @@ pub fn add_string_and_duration(
         return match arg0.checked_add(ctx, *arg1) {
             Some(result) => Ok(writer.write(Some(datetime_to_string(result).into_bytes()))),
             None => ctx
-                .handle_overflow_err(Error::overflow("DATETIME", format!("{} + {}", arg0, arg1)))
+                .handle_overflow_err(Error::overflow("DATETIME", format!("{arg0} + {arg1}")))
                 .map(|_| Ok(writer.write(None)))?,
         };
     };
@@ -286,7 +286,7 @@ pub fn sub_string_and_duration(
         return match arg0.checked_sub(*arg1) {
             Some(result) => Ok(writer.write(Some(duration_to_string(result).into_bytes()))),
             None => ctx
-                .handle_overflow_err(Error::overflow("DURATION", format!("{} - {}", arg0, arg1)))
+                .handle_overflow_err(Error::overflow("DURATION", format!("{arg0} - {arg1}")))
                 .map(|_| Ok(writer.write(None)))?,
         };
     };
@@ -294,7 +294,7 @@ pub fn sub_string_and_duration(
         return match arg0.checked_sub(ctx, *arg1) {
             Some(result) => Ok(writer.write(Some(datetime_to_string(result).into_bytes()))),
             None => ctx
-                .handle_overflow_err(Error::overflow("DATETIME", format!("{} - {}", arg0, arg1)))
+                .handle_overflow_err(Error::overflow("DATETIME", format!("{arg0} - {arg1}")))
                 .map(|_| Ok(writer.write(None)))?,
         };
     };
@@ -328,7 +328,7 @@ pub fn add_datetime_and_duration(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DATETIME",
-                    format!("({} + {})", datetime, duration),
+                    format!("({datetime} + {duration})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -358,7 +358,7 @@ pub fn add_datetime_and_string(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DATETIME",
-                    format!("({} + {})", arg0, arg1),
+                    format!("({arg0} + {arg1})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -383,10 +383,7 @@ pub fn add_date_and_string(
         Some(res) => res,
         None => {
             return ctx
-                .handle_invalid_time_error(Error::overflow(
-                    "DATE",
-                    format!("({} + {})", arg0, arg1),
-                ))
+                .handle_invalid_time_error(Error::overflow("DATE", format!("({arg0} + {arg1})")))
                 .map(|_| Ok(None))?;
         }
     };
@@ -425,7 +422,7 @@ pub fn sub_duration_and_duration(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "Duration",
-                    format!("({} - {})", duration1, duration2),
+                    format!("({duration1} - {duration2})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -446,7 +443,7 @@ pub fn sub_datetime_and_duration(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DATETIME",
-                    format!("({} - {})", datetime, duration),
+                    format!("({datetime} - {duration})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -476,7 +473,7 @@ pub fn sub_datetime_and_string(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DATETIME",
-                    format!("({} - {})", datetime, duration),
+                    format!("({datetime} - {duration})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -503,7 +500,7 @@ pub fn sub_duration_and_string(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DURATION",
-                    format!("({} - {})", arg1, arg2),
+                    format!("({arg1} - {arg2})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -766,7 +763,7 @@ pub fn add_duration_and_duration(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DURATION",
-                    format!("({} + {})", duration1, duration2),
+                    format!("({duration1} + {duration2})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -794,7 +791,7 @@ pub fn add_duration_and_string(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DURATION",
-                    format!("({} + {})", arg1, arg2),
+                    format!("({arg1} + {arg2})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -826,7 +823,7 @@ pub fn duration_duration_time_diff(
             return ctx
                 .handle_invalid_time_error(Error::overflow(
                     "DURATION",
-                    format!("({} - {})", arg1, arg2),
+                    format!("({arg1} - {arg2})"),
                 ))
                 .map(|_| Ok(None))?;
         }
@@ -1073,7 +1070,7 @@ mod tests {
                 .push_param(format.clone())
                 .evaluate(ScalarFuncSig::DateFormatSig)
                 .unwrap();
-            assert_eq!(output, expect, "{:?} {:?}", date, format);
+            assert_eq!(output, expect, "{date:?} {format:?}");
         }
 
         // TODO: pass this test after refactoring the issue #3953 is fixed.
@@ -1137,7 +1134,7 @@ mod tests {
                 .push_param(format.clone())
                 .evaluate::<Bytes>(ScalarFuncSig::DateFormatSig)
                 .unwrap();
-            assert_eq!(output, None, "{:?} {:?}", date, format);
+            assert_eq!(output, None, "{date:?} {format:?}");
         }
     }
 
@@ -1158,7 +1155,7 @@ mod tests {
                 .push_param(date)
                 .evaluate(ScalarFuncSig::Date)
                 .unwrap();
-            assert_eq!(output, expect, "{:?}", date);
+            assert_eq!(output, expect, "{date:?}");
         }
     }
 

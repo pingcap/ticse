@@ -190,7 +190,7 @@ impl Scheduler {
                     .unwrap_or(false)
             },
             20,
-            || format!("failed to get target peer, region id {}", region_id),
+            || format!("failed to get target peer, region id {region_id}"),
         );
 
         must_wait(

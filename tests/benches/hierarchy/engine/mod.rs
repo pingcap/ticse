@@ -82,13 +82,13 @@ pub fn bench_engine<E: Engine, F: EngineFactory<E>>(c: &mut Criterion, configs: 
     let mut group = c.benchmark_group("engine");
     for config in configs {
         group.bench_with_input(
-            format!("get(exclude snapshot)/{:?}", config),
+            format!("get(exclude snapshot)/{config:?}"),
             config,
             bench_engine_get,
         );
-        group.bench_with_input(format!("put/{:?}", config), config, bench_engine_put);
+        group.bench_with_input(format!("put/{config:?}"), config, bench_engine_put);
         group.bench_with_input(
-            format!("snapshot/{:?}", config),
+            format!("snapshot/{config:?}"),
             config,
             bench_engine_snapshot,
         );

@@ -453,7 +453,7 @@ mod tests {
                 .push_param(arg.clone())
                 .evaluate(ScalarFuncSig::JsonDepthSig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -479,7 +479,7 @@ mod tests {
                 .push_param(arg.clone())
                 .evaluate(ScalarFuncSig::JsonTypeSig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -537,7 +537,7 @@ mod tests {
                 .push_params(args.clone())
                 .evaluate(sig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", args);
+            assert_eq!(output, expect_output, "{args:?}");
         }
     }
 
@@ -570,7 +570,7 @@ mod tests {
                 .push_params(vargs.clone())
                 .evaluate(ScalarFuncSig::JsonArraySig)
                 .unwrap();
-            assert_eq!(output, expected, "{:?}", vargs);
+            assert_eq!(output, expected, "{vargs:?}");
         }
     }
 
@@ -600,7 +600,7 @@ mod tests {
                 .push_params(vargs.clone())
                 .evaluate(ScalarFuncSig::JsonMergeSig)
                 .unwrap();
-            assert_eq!(output, expected, "{:?}", vargs);
+            assert_eq!(output, expected, "{vargs:?}");
         }
     }
 
@@ -697,7 +697,7 @@ mod tests {
                 .push_param(arg.clone())
                 .evaluate(ScalarFuncSig::JsonQuoteSig)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 
@@ -730,7 +730,7 @@ mod tests {
                 .evaluate(ScalarFuncSig::JsonUnquoteSig);
             match output {
                 Ok(s) => {
-                    assert_eq!(s, expect, "{:?}", arg);
+                    assert_eq!(s, expect, "{arg:?}");
                     assert_eq!(success, true);
                 }
                 Err(_) => {
@@ -783,7 +783,7 @@ mod tests {
                 .push_params(vargs.clone())
                 .evaluate(ScalarFuncSig::JsonExtractSig)
                 .unwrap();
-            assert_eq!(output, expected, "{:?}", vargs);
+            assert_eq!(output, expected, "{vargs:?}");
         }
     }
 
@@ -804,7 +804,7 @@ mod tests {
                 .push_params(vargs.clone())
                 .evaluate(ScalarFuncSig::JsonRemoveSig)
                 .unwrap();
-            assert_eq!(output, expected, "{:?}", vargs);
+            assert_eq!(output, expected, "{vargs:?}");
         }
     }
 
@@ -847,7 +847,7 @@ mod tests {
                 .push_params(vargs.clone())
                 .evaluate(ScalarFuncSig::JsonLengthSig)
                 .unwrap();
-            assert_eq!(output, expected, "{:?}", vargs);
+            assert_eq!(output, expected, "{vargs:?}");
         }
     }
 
@@ -879,7 +879,7 @@ mod tests {
                 .push_params(vargs.clone())
                 .evaluate(ScalarFuncSig::JsonValidJsonSig)
                 .unwrap();
-            assert_eq!(output, expected, "{:?}", vargs);
+            assert_eq!(output, expected, "{vargs:?}");
         }
     }
 
@@ -1215,7 +1215,7 @@ mod tests {
                 .push_params(vargs.clone())
                 .evaluate(ScalarFuncSig::JsonContainsSig)
                 .unwrap();
-            assert_eq!(output, expected, "{:?}", vargs);
+            assert_eq!(output, expected, "{vargs:?}");
         }
     }
 
@@ -1386,7 +1386,7 @@ mod tests {
                 output.evaluate(ScalarFuncSig::JsonKeys2ArgsSig)
             };
             if is_success {
-                assert_eq!(output.unwrap(), expected, "{:?}", vargs);
+                assert_eq!(output.unwrap(), expected, "{vargs:?}");
             } else {
                 output.unwrap_err();
             }

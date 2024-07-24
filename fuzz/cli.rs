@@ -85,12 +85,12 @@ fn main() -> Result<(), i32> {
     match Cli::from_args() {
         Cli::ListTargets => {
             for target in &*FUZZ_TARGETS {
-                println!("{}", target);
+                println!("{target}");
             }
         }
         Cli::Run { fuzzer, target } => {
             if let Err(error) = run(fuzzer, &target) {
-                eprintln!("Running fuzzer failed: {}", error);
+                eprintln!("Running fuzzer failed: {error}");
                 return Err(1);
             }
         }
@@ -110,7 +110,7 @@ fn write_fuzz_target_source_file(fuzzer: Fuzzer, target: &str) -> Result<()> {
         template_file_path.display()
     ))?;
 
-    let target_file_path = fuzzer.directory().join(format!("src/bin/{}.rs", target));
+    let target_file_path = fuzzer.directory().join(format!("src/bin/{target}.rs"));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -159,7 +159,7 @@ fn get_seed_dir(target: &str) -> PathBuf {
 /// Create corpus dir for fuzz target
 fn create_corpus_dir(base: impl AsRef<Path>, target: &str) -> Result<PathBuf> {
     let base = base.as_ref();
-    let corpus_dir = base.join(format!("corpus-{}", target));
+    let corpus_dir = base.join(format!("corpus-{target}"));
     fs::create_dir_all(&corpus_dir).context(format!(
         "unable to create corpus dir for {}{}",
         base.display(),
@@ -201,9 +201,9 @@ fn run_afl(target: &str) -> Result<()> {
         .args(["afl", "build", "--bin", target])
         .current_dir(fuzzer.directory())
         .spawn()
-        .context(format!("Failed to build {}", fuzzer))?
+        .context(format!("Failed to build {fuzzer}"))?
         .wait()
-        .context(format!("Failed to complete building {}", fuzzer))?;
+        .context(format!("Failed to complete building {fuzzer}"))?;
 
     if !fuzzer_build.success() {
         return Err(anyhow!(
@@ -226,9 +226,9 @@ fn run_afl(target: &str) -> Result<()> {
         .arg(&instrumented_bin)
         .current_dir(fuzzer.directory())
         .spawn()
-        .context(format!("Failed to run {}", fuzzer))?
+        .context(format!("Failed to run {fuzzer}"))?
         .wait()
-        .context(format!("Failed to wait {}", fuzzer))?;
+        .context(format!("Failed to wait {fuzzer}"))?;
 
     if !fuzzer_bin.success() {
         return Err(anyhow!(
@@ -267,9 +267,9 @@ fn run_honggfuzz(target: &str) -> Result<()> {
         .env("HFUZZ_RUN_ARGS", &hfuzz_args)
         .current_dir(fuzzer.directory())
         .spawn()
-        .context(format!("Failed to run {}", fuzzer))?
+        .context(format!("Failed to run {fuzzer}"))?
         .wait()
-        .context(format!("Failed to wait {}", fuzzer))?;
+        .context(format!("Failed to wait {fuzzer}"))?;
 
     if !fuzzer_bin.success() {
         return Err(anyhow!(
@@ -328,9 +328,9 @@ fn run_libfuzzer(target: &str) -> Result<()> {
         .env("ASAN_OPTIONS", &asan_options)
         .current_dir(fuzzer.directory())
         .spawn()
-        .context(format!("Failed to run {}", fuzzer))?
+        .context(format!("Failed to run {fuzzer}"))?
         .wait()
-        .context(format!("Failed to wait {}", fuzzer))?;
+        .context(format!("Failed to wait {fuzzer}"))?;
 
     if !fuzzer_bin.success() {
         return Err(anyhow!(

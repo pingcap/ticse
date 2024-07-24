@@ -163,7 +163,7 @@ fn cfs_diff<'a>(a: &[&'a str], b: &[&str]) -> Vec<&'a str> {
 
 pub fn get_cf_handle<'a>(db: &'a DB, cf: &str) -> Result<&'a CFHandle> {
     db.cf_handle(cf)
-        .ok_or_else(|| format!("cf {} not found", cf))
+        .ok_or_else(|| format!("cf {cf} not found"))
         .map_err(r2e)
 }
 
@@ -199,7 +199,7 @@ pub fn get_engine_compression_ratio_at_level(
     handle: &CFHandle,
     level: usize,
 ) -> Option<f64> {
-    let prop = format!("{}{}", ROCKSDB_COMPRESSION_RATIO_AT_LEVEL, level);
+    let prop = format!("{ROCKSDB_COMPRESSION_RATIO_AT_LEVEL}{level}");
     if let Some(v) = engine.get_property_value_cf(handle, &prop) {
         if let Ok(f) = f64::from_str(&v) {
             // RocksDB returns -1.0 if the level is empty.
@@ -213,13 +213,13 @@ pub fn get_engine_compression_ratio_at_level(
 
 /// Gets the number of files at given level of given column family.
 pub fn get_cf_num_files_at_level(engine: &DB, handle: &CFHandle, level: usize) -> Option<u64> {
-    let prop = format!("{}{}", ROCKSDB_NUM_FILES_AT_LEVEL, level);
+    let prop = format!("{ROCKSDB_NUM_FILES_AT_LEVEL}{level}");
     engine.get_property_int_cf(handle, &prop)
 }
 
 /// Gets the number of blob files at given level of given column family.
 pub fn get_cf_num_blob_files_at_level(engine: &DB, handle: &CFHandle, level: usize) -> Option<u64> {
-    let prop = format!("{}{}", ROCKSDB_TITANDB_NUM_BLOB_FILES_AT_LEVEL, level);
+    let prop = format!("{ROCKSDB_TITANDB_NUM_BLOB_FILES_AT_LEVEL}{level}");
     engine.get_property_int_cf(handle, &prop)
 }
 

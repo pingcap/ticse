@@ -45,7 +45,7 @@ fn test_failed_pending_batch_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         }
@@ -57,12 +57,12 @@ fn test_failed_pending_batch_impl<F: KvFormat>() {
     req.set_region_epoch(region.get_region_epoch().clone());
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -210,12 +210,12 @@ fn test_merge_impl<F: KvFormat>() {
     if events.len() == 1 {
         events.extend(source_event(false).events.into_iter());
     }
-    assert_eq!(events.len(), 2, "{:?}", events);
+    assert_eq!(events.len(), 2, "{events:?}");
     match events.remove(0).event.unwrap() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -226,12 +226,12 @@ fn test_merge_impl<F: KvFormat>() {
         other => panic!("unknown event {:?}", other),
     }
     let mut events = target_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Entries(es) => {
             assert!(es.entries.len() == 1, "{:?}", es);
             let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+            assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
         }
         other => panic!("unknown event {:?}", other),
     }
@@ -253,7 +253,7 @@ fn test_merge_impl<F: KvFormat>() {
     fail::remove(destroy_peer_fp);
     loop {
         let mut events = source_event(false).events.to_vec();
-        assert_eq!(events.len(), 1, "{:?}", events);
+        assert_eq!(events.len(), 1, "{events:?}");
         match events.pop().unwrap().event.unwrap() {
             Event_oneof_event::Error(err) => {
                 assert!(err.has_region_not_found(), "{:?}", err);
@@ -262,13 +262,13 @@ fn test_merge_impl<F: KvFormat>() {
             Event_oneof_event::Entries(es) => {
                 assert!(es.entries.len() == 1, "{:?}", es);
                 let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{es:?}");
             }
             other => panic!("unknown event {:?}", other),
         }
     }
     let mut events = target_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_epoch_not_match(), "{:?}", err);
@@ -310,7 +310,7 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
     sleep_ms(200);
     fail::remove(build_resolver_fp);
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_epoch_not_match(), "{:?}", err);
@@ -320,7 +320,7 @@ fn test_deregister_pending_downstream_impl<F: KvFormat>() {
 
     block_on(req_tx2.send((req, WriteFlags::default()))).unwrap();
     let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1, "{:?}", events);
+    assert_eq!(events.len(), 1, "{events:?}");
     match events.pop().unwrap().event.unwrap() {
         Event_oneof_event::Error(err) => {
             assert!(err.has_epoch_not_match(), "{:?}", err);

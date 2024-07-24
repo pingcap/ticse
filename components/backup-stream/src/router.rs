@@ -175,7 +175,7 @@ impl ApplyEvents {
                                     resolver.track_lock(lock.ts, key)
                                 }
                             }
-                            Err(err) => err.report(format!("region id = {}", region_id)),
+                            Err(err) => err.report(format!("region id = {region_id}")),
                         }
                     }
                     CmdType::Delete => resolver.untrack_lock(&key),
@@ -890,7 +890,7 @@ impl StreamTaskInfo {
         futures::future::try_join_all(kv.partition_by_table_key().into_iter().map(
             |(key, events)| {
                 self.on_events_of_key(key, events)
-                    .map(move |r| r.context(format_args!("when handling the file key {:?}", key)))
+                    .map(move |r| r.context(format_args!("when handling the file key {key:?}")))
             },
         ))
         .await?;
@@ -1236,7 +1236,7 @@ impl StreamTaskInfo {
     }
 
     pub async fn flush_global_checkpoint(&self, store_id: u64) -> Result<()> {
-        let filename = format!("v1/global_checkpoint/{}.ts", store_id);
+        let filename = format!("v1/global_checkpoint/{store_id}.ts");
         let buff = self
             .global_checkpoint_ts
             .load(Ordering::SeqCst)
@@ -1658,7 +1658,7 @@ mod tests {
         stream_task.set_name(name);
         let storage_path = std::env::temp_dir().join(format!("{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&storage_path).await?;
-        println!("storage={:?}", storage_path);
+        println!("storage={storage_path:?}");
         stream_task.set_storage(create_local_storage_backend(
             storage_path.to_str().unwrap().to_string(),
         ));
@@ -1760,7 +1760,7 @@ mod tests {
             .iter()
             .map(|v| v.data_files_info.len())
             .sum::<usize>();
-        assert_eq!(files_num, 3, "test file len = {}", files_num);
+        assert_eq!(files_num, 3, "test file len = {files_num}");
         for i in 0..meta.file_groups.len() {
             let file_groups1 = meta.file_groups.get(i).unwrap();
             let file_groups2 = another_meta.file_groups.get(i).unwrap();
@@ -1781,7 +1781,7 @@ mod tests {
         let cmds = collect_recv(rx);
         assert_eq!(cmds.len(), 1, "test cmds len = {}", cmds.len());
         match &cmds[0] {
-            Task::Flush(task) => assert_eq!(task, "dummy", "task = {}", task),
+            Task::Flush(task) => assert_eq!(task, "dummy", "task = {task}"),
             _ => warn!("the cmd isn't flush!"),
         }
 
@@ -2223,7 +2223,7 @@ mod tests {
             global_checkpoint
         );
 
-        let filename = format!("v1/global_checkpoint/{}.ts", store_id);
+        let filename = format!("v1/global_checkpoint/{store_id}.ts");
         let filepath = tmp_dir.as_ref().join(filename);
         let exist = file_system::file_exists(filepath.clone());
         assert_eq!(exist, true);

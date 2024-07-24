@@ -172,7 +172,7 @@ impl Version {
         match version {
             2 => Ok(Version::V2),
             _ => Err(Error::Corruption {
-                msg: format!("WAL version mismatch: version {:x}", version),
+                msg: format!("WAL version mismatch: version {version:x}"),
                 epoch_id: 0,
                 offset: 0,
                 data: vec![],
@@ -217,7 +217,7 @@ impl WalHeader {
         let magic_number = buf.get_u64_le();
         if magic_number != WAL_MAGIC_NUMBER {
             return Err(Error::Corruption {
-                msg: format!("WAL magic number mismatch: magic_number {:x}", magic_number),
+                msg: format!("WAL magic number mismatch: magic_number {magic_number:x}"),
                 epoch_id: 0,
                 offset: 0,
                 data: buf.to_vec(),

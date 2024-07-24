@@ -292,10 +292,7 @@ impl RaftKv {
 }
 
 fn invalid_resp_type(exp: CmdType, act: CmdType) -> Error {
-    Error::InvalidResponse(format!(
-        "cmd type not match, want {:?}, got {:?}!",
-        exp, act
-    ))
+    Error::InvalidResponse(format!("cmd type not match, want {exp:?}, got {act:?}!"))
 }
 
 impl Display for RaftKv {

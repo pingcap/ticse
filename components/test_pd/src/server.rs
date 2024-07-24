@@ -78,7 +78,7 @@ impl<C: PdMocker + Send + Sync + 'static> Server<C> {
         {
             let addrs: Vec<String> = server
                 .bind_addrs()
-                .map(|(host, port)| format!("{}:{}", host, port))
+                .map(|(host, port)| format!("{host}:{port}"))
                 .collect();
             self.mocker.default_handler.set_endpoints(addrs.clone());
             if let Some(case) = self.mocker.case.as_ref() {
@@ -130,7 +130,7 @@ fn hijack_unary<F, R, C: PdMocker>(
                 .unwrap_or_else(|e| error!("failed to reply: {:?}", e)),
         ),
         Some(Err(err)) => {
-            let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{:?}", err));
+            let status = RpcStatus::with_message(RpcStatusCode::UNKNOWN, format!("{err:?}"));
             ctx.spawn(
                 sink.fail(status)
                     .unwrap_or_else(|e| error!("failed to reply: {:?}", e)),
@@ -204,8 +204,8 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
             let mut name: usize = 0;
             loop {
                 let mut change = GlobalConfigItem::new();
-                change.set_name(format!("/global/config/{:?}", name).to_owned());
-                change.set_value(format!("{:?}", name));
+                change.set_name(format!("/global/config/{name:?}").to_owned());
+                change.set_value(format!("{name:?}"));
                 let mut wc = WatchGlobalConfigResponse::default();
                 wc.set_changes(vec![change].into());
                 // simulate network delay

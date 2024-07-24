@@ -28,8 +28,8 @@ fn disk_full_stores(resp: &RaftCmdResponse) -> Vec<u64> {
 
 fn get_fp(usage: DiskUsage, store_id: u64) -> String {
     match usage {
-        DiskUsage::AlmostFull => format!("disk_almost_full_peer_{}", store_id),
-        DiskUsage::AlreadyFull => format!("disk_already_full_peer_{}", store_id),
+        DiskUsage::AlmostFull => format!("disk_almost_full_peer_{store_id}"),
+        DiskUsage::AlreadyFull => format!("disk_already_full_peer_{store_id}"),
         _ => unreachable!(),
     }
 }

@@ -127,7 +127,7 @@ mod tests {
         {
             let result =
                 check_data_constraint(&mut reader, should_not_exist, &write, write_commit_ts, &key);
-            assert_eq!(format!("{:?}", expected), format!("{:?}", result));
+            assert_eq!(format!("{expected:?}"), format!("{result:?}"));
         }
     }
 }

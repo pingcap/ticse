@@ -215,13 +215,13 @@ impl LocalFs {
         self.dir.join(self.columnar_filename(file_id))
     }
     pub fn sst_filename(&self, file_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.sst", file_id))
+        PathBuf::from(format!("{file_id:016x}.sst"))
     }
     pub fn blob_filename(&self, file_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.blob", file_id))
+        PathBuf::from(format!("{file_id:016x}.blob"))
     }
     pub fn columnar_filename(&self, file_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.col", file_id))
+        PathBuf::from(format!("{file_id:016x}.col"))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
@@ -230,13 +230,13 @@ impl LocalFs {
         self.dir.join(self.new_tmp_filename(file_id, tmp_id))
     }
     pub fn new_tmp_filename(&self, file_id: u64, tmp_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.{}.tmp", file_id, tmp_id))
+        PathBuf::from(format!("{file_id:016x}.{tmp_id}.tmp"))
     }
     pub fn local_txn_chunk_path(&self, id: u64) -> PathBuf {
-        self.dir.join("txn").join(format!("{:016x}.txn", id))
+        self.dir.join("txn").join(format!("{id:016x}.txn"))
     }
     pub fn local_schema_file_path(&self, id: u64) -> PathBuf {
-        self.dir.join("schema").join(format!("{:016x}.schema", id))
+        self.dir.join("schema").join(format!("{id:016x}.schema"))
     }
     pub fn local_file_path(&self, file_id: u64, file_type: FileType) -> PathBuf {
         match file_type {
@@ -395,7 +395,7 @@ impl From<io::Error> for Error {
 
 impl<E: Debug> From<rusoto_core::RusotoError<E>> for Error {
     fn from(err: rusoto_core::RusotoError<E>) -> Self {
-        Error::S3(format!("{:?}", err))
+        Error::S3(format!("{err:?}"))
     }
 }
 
@@ -432,7 +432,7 @@ mod tests {
                 }
                 Err(err) => {
                     tx.send(false).unwrap();
-                    println!("create error {:?}", err)
+                    println!("create error {err:?}")
                 }
             }
         };
@@ -450,7 +450,7 @@ mod tests {
                 }
                 Err(err) => {
                     tx.send(false).unwrap();
-                    println!("prefetch failed {:?}", err)
+                    println!("prefetch failed {err:?}")
                 }
             }
         };

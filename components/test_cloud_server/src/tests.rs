@@ -273,7 +273,7 @@ fn test_txn_client() {
             ref_store.destroy_range(&key100, &key200);
 
             let snap0 = cluster.get_active_snap(&key0).unwrap();
-            assert!(snap0.has_data_in_prefix(prefix0), "snap: {:?}", snap0);
+            assert!(snap0.has_data_in_prefix(prefix0), "snap: {snap0:?}");
 
             let snap50 = cluster.get_active_snap(&i_to_key(50)).unwrap();
             assert!(snap50.has_data_in_prefix(prefix0));
@@ -494,8 +494,7 @@ fn test_pd_control() {
             .unwrap();
         assert!(
             paused_schedulers.is_empty(),
-            "paused_schedulers: {:?}",
-            paused_schedulers
+            "paused_schedulers: {paused_schedulers:?}"
         );
         let schedulers = pd_ctl.list_schedulers(None).await.unwrap();
         info!("pd_control::list_schedulers after resume: {:?}", schedulers);
@@ -597,18 +596,14 @@ pub(crate) fn alloc_node_id_vec(count: usize) -> Vec<u16> {
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {
-    format!("xkey{:08}", i).into_bytes()
+    format!("xkey{i:08}").into_bytes()
 }
 
 fn i_to_val(i: usize) -> Vec<u8> {
     // `repeat` must > 0. CSE treat empty value as not found.
-    format!("val{:04}", i).repeat(i % 32 + 1).into_bytes()
+    format!("val{i:04}").repeat(i % 32 + 1).into_bytes()
 }
 
 fn prefixed_i_to_val(prefix: String) -> impl Fn(usize) -> Vec<u8> {
-    move |i| {
-        format!("{}:{:04}", prefix, i)
-            .repeat(i % 32 + 1)
-            .into_bytes()
-    }
+    move |i| format!("{prefix}:{i:04}").repeat(i % 32 + 1).into_bytes()
 }

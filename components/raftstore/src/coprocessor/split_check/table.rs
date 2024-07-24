@@ -421,7 +421,7 @@ mod tests {
         // Put some data to t3
         for i in 1..4 {
             let mut key = gen_table_prefix(3);
-            key.extend_from_slice(format!("{:?}{}", padding, i).as_bytes());
+            key.extend_from_slice(format!("{padding:?}{i}").as_bytes());
             let s = keys::data_key(Key::from_raw(&key).as_encoded());
             engine.put_cf(CF_WRITE, &s, &s).unwrap();
         }
@@ -442,10 +442,10 @@ mod tests {
         // Put some data before t and after t.
         for i in 0..3 {
             // m is less than t and is the prefix of meta keys.
-            let key = format!("m{:?}{}", padding, i);
+            let key = format!("m{padding:?}{i}");
             let s = keys::data_key(Key::from_raw(key.as_bytes()).as_encoded());
             engine.put_cf(CF_WRITE, &s, &s).unwrap();
-            let key = format!("u{:?}{}", padding, i);
+            let key = format!("u{padding:?}{i}");
             let s = keys::data_key(Key::from_raw(key.as_bytes()).as_encoded());
             engine.put_cf(CF_WRITE, &s, &s).unwrap();
         }

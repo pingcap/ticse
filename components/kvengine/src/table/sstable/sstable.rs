@@ -727,8 +727,7 @@ fn validate_checksum(data: &[u8], checksum_type: ChecksumType) -> Result<()> {
     let got_checksum = checksum_type.checksum(content);
     if checksum != got_checksum {
         return Err(table::Error::InvalidChecksum(format!(
-            "{:?} checksum mismatch expect {} got {}",
-            checksum_type, checksum, got_checksum
+            "{checksum_type:?} checksum mismatch expect {checksum} got {got_checksum}"
         )));
     }
     Ok(())
@@ -787,7 +786,7 @@ fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
 }
 
 pub fn id_to_filename(id: u64) -> String {
-    format!("{:016x}.sst", id)
+    format!("{id:016x}.sst")
 }
 
 pub fn new_filename(id: u64, dir: &Path) -> PathBuf {
@@ -800,7 +799,7 @@ pub(crate) static TEST_ID_ALLOC: std::sync::atomic::AtomicU64 =
 
 #[cfg(test)]
 pub(crate) fn get_test_value(n: usize) -> String {
-    format!("{}", n)
+    format!("{n}")
 }
 
 #[cfg(test)]
@@ -863,7 +862,7 @@ pub(crate) fn new_test_cache() -> Option<SegmentedCache<BlockCacheKey, Bytes>> {
 
 #[cfg(test)]
 pub(crate) fn get_test_key(prefix: &str, i: usize) -> String {
-    format!("{}{:04}", prefix, i)
+    format!("{prefix}{i:04}")
 }
 
 #[cfg(test)]
@@ -903,7 +902,7 @@ mod tests {
             let mut r = rand::thread_rng();
             for i in (1..=8).rev() {
                 if r.gen_range(0..4) == 0usize {
-                    let val_str = format!("{}_{}", v, i);
+                    let val_str = format!("{v}_{i}");
                     let val_buf = Value::encode_buf(meta, &[0], i, val_str.as_bytes());
                     sst_builder.add(
                         InnerKey::from_inner_buf(k.as_bytes()),
@@ -1357,8 +1356,7 @@ mod tests {
             assert_eq!(
                 sst.get_evenly_split_keys(start, end, count),
                 evenly_split_keys,
-                "case {}",
-                i
+                "case {i}"
             );
 
             let suggest_split_key = suggest_split_key
@@ -1366,8 +1364,7 @@ mod tests {
             assert_eq!(
                 sst.get_suggest_split_key(start, end),
                 suggest_split_key,
-                "{}",
-                i
+                "{i}"
             );
         }
     }

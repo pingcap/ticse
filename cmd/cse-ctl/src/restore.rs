@@ -314,7 +314,7 @@ fn show_restore_keyspace_info(
 ) {
     let security_mgr = Arc::new(
         SecurityManager::new(&config.security)
-            .unwrap_or_else(|e| panic!("failed to create security manager: {:?}", e)),
+            .unwrap_or_else(|e| panic!("failed to create security manager: {e:?}")),
     );
     let pd_ctl = PdControl::new(config.pd.clone(), security_mgr).unwrap();
 
@@ -357,7 +357,7 @@ fn show_restore_keyspace_info(
     }
 
     if let Some(truncate_ts) = args.truncate_ts {
-        println!("truncate_ts: {}", truncate_ts);
+        println!("truncate_ts: {truncate_ts}");
         println!();
     }
 }
@@ -373,15 +373,15 @@ fn show_keyspace(ks: &KeyspaceMeta, indent: usize) {
     let created_at = DateTime::<Utc>::from_utc(created_at, Utc);
     println!("{}created_at: {}", indent, created_at.to_rfc3339());
 
-    println!("{}config:", indent);
+    println!("{indent}config:");
     for (k, v) in &ks.config {
-        println!("{}  {}: {}", indent, k, v);
+        println!("{indent}  {k}: {v}");
     }
 }
 
 fn warning_prompt(message: &str, expected: &str) -> bool {
-    println!("{}", message);
-    println!("Type \"{}\" to continue, anything else to exit", expected);
+    println!("{message}");
+    println!("Type \"{expected}\" to continue, anything else to exit");
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer).unwrap();
     if answer.trim_end_matches('\n') == expected {

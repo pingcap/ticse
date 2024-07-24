@@ -36,7 +36,7 @@ mod tests {
                 .push_param(arg)
                 .evaluate(ScalarFuncSig::BitCount)
                 .unwrap();
-            assert_eq!(output, expect_output, "{:?}", arg);
+            assert_eq!(output, expect_output, "{arg:?}");
         }
     }
 }

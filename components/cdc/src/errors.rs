@@ -88,7 +88,7 @@ impl Error {
             // TODO: it should be None, add more cdc errors.
             other => {
                 let mut e = errorpb::Error::default();
-                e.set_message(format!("{:?}", other));
+                e.set_message(format!("{other:?}"));
                 e
             }
         }

@@ -37,7 +37,7 @@ fn assert_peer_not_exist(region_id: u64, peer_id: u64, router: &TestRouter) {
         if timer.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(10));
         } else {
-            panic!("peer of {} still exists", region_id);
+            panic!("peer of {region_id} still exists");
         }
     }
 }
@@ -47,15 +47,14 @@ fn assert_peer_not_exist(region_id: u64, peer_id: u64, router: &TestRouter) {
 fn assert_tombstone(raft_engine: &impl RaftEngine, region_id: u64, peer: &metapb::Peer) {
     let mut buf = vec![];
     raft_engine.get_all_entries_to(region_id, &mut buf).unwrap();
-    assert!(buf.is_empty(), "{:?}", buf);
+    assert!(buf.is_empty(), "{buf:?}");
     assert_matches!(raft_engine.get_raft_state(region_id), Ok(None));
     assert_matches!(raft_engine.get_apply_state(region_id), Ok(None));
     let region_state = raft_engine.get_region_state(region_id).unwrap().unwrap();
     assert_matches!(region_state.get_state(), PeerState::Tombstone);
     assert!(
         region_state.get_region().get_peers().contains(peer),
-        "{:?}",
-        region_state
+        "{region_state:?}"
     );
 }
 

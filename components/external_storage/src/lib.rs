@@ -87,10 +87,7 @@ pub fn compression_reader_dispatcher(
             CompressionType::Zstd => Ok(Box::new(ZstdDecoder::new(BufReader::new(inner)))),
             _ => Err(io::Error::new(
                 io::ErrorKind::Other,
-                format!(
-                    "the compression type is unimplemented, compression type id {:?}",
-                    c
-                ),
+                format!("the compression type is unimplemented, compression type id {c:?}"),
             )),
         },
         None => Ok(inner),
@@ -282,7 +279,7 @@ where
     let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|err| {
         io::Error::new(
             io::ErrorKind::Other,
-            format!("openssl hasher failed to init: {}", err),
+            format!("openssl hasher failed to init: {err}"),
         )
     })?;
 
@@ -301,7 +298,7 @@ where
             hasher.update(&buffer[..bytes_read]).map_err(|err| {
                 io::Error::new(
                     io::ErrorKind::Other,
-                    format!("openssl hasher udpate failed: {}", err),
+                    format!("openssl hasher udpate failed: {err}"),
                 )
             })?;
         }
@@ -311,10 +308,7 @@ where
     if expected_length != 0 && expected_length != file_length {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "downloaded size {}, expected {}",
-                file_length, expected_length
-            ),
+            format!("downloaded size {file_length}, expected {expected_length}"),
         ));
     }
 
@@ -323,7 +317,7 @@ where
             |err| {
                 Err(io::Error::new(
                     io::ErrorKind::Other,
-                    format!("openssl hasher finish failed: {}", err),
+                    format!("openssl hasher finish failed: {err}"),
                 ))
             },
             |bytes| Ok(bytes.to_vec()),
@@ -331,10 +325,7 @@ where
         if !expected_s.eq(&cal_sha256) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "sha256 not match, expect: {:?}, calculate: {:?}",
-                    expected_s, cal_sha256,
-                ),
+                format!("sha256 not match, expect: {expected_s:?}, calculate: {cal_sha256:?}",),
             ));
         }
     }
@@ -394,13 +385,13 @@ pub async fn read_external_storage_info_buff(
         let mut hasher = Hasher::new(MessageDigest::sha256()).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::Other,
-                format!("openssl hasher failed to init: {}", err),
+                format!("openssl hasher failed to init: {err}"),
             )
         })?;
         hasher.update(&output).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::Other,
-                format!("openssl hasher udpate failed: {}", err),
+                format!("openssl hasher udpate failed: {err}"),
             )
         })?;
 
@@ -408,7 +399,7 @@ pub async fn read_external_storage_info_buff(
             |err| {
                 Err(io::Error::new(
                     io::ErrorKind::Other,
-                    format!("openssl hasher finish failed: {}", err),
+                    format!("openssl hasher finish failed: {err}"),
                 ))
             },
             |bytes| Ok(bytes.to_vec()),
@@ -416,10 +407,7 @@ pub async fn read_external_storage_info_buff(
         if !sha256.eq(&cal_sha256) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "sha256 not match, expect: {:?}, calculate: {:?}",
-                    sha256, cal_sha256,
-                ),
+                format!("sha256 not match, expect: {sha256:?}, calculate: {cal_sha256:?}",),
             ));
         }
     }

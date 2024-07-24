@@ -315,7 +315,7 @@ fn run_task(
     );
     let invalid_path = invalid_path(&data_dir_path, keyspace_id);
     fs::create_dir_all(&invalid_path).unwrap();
-    let row_file_path = invalid_path.join(format!("{}.row", table_id));
+    let row_file_path = invalid_path.join(format!("{table_id}.row"));
     let row_file = File::create(row_file_path).unwrap();
     let mut row_writer = BufWriter::new(row_file);
     for (handle, meta) in invalid_rows {
@@ -326,7 +326,7 @@ fn run_task(
         row_writer.write_all(row_str.as_bytes()).unwrap();
     }
     row_writer.flush().unwrap();
-    let idx_file_path = invalid_path.join(format!("{}.idx", table_id));
+    let idx_file_path = invalid_path.join(format!("{table_id}.idx"));
     let idx_file = File::create(idx_file_path).unwrap();
     let mut idx_writer = BufWriter::new(idx_file);
     for (idx_id, index_meta) in invalid_indices {
@@ -344,11 +344,11 @@ fn run_task(
 }
 
 fn table_path(dir: &Path, keyspace_id: u32, table_id: i64) -> PathBuf {
-    dir.join(format!("check/{}/{}", keyspace_id, table_id))
+    dir.join(format!("check/{keyspace_id}/{table_id}"))
 }
 
 fn invalid_path(dir: &Path, keyspace_id: u32) -> PathBuf {
-    dir.join(format!("invalid/{}", keyspace_id))
+    dir.join(format!("invalid/{keyspace_id}"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -360,7 +360,7 @@ enum Handle {
 impl Display for Handle {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Int(v) => write!(f, "{}", v),
+            Int(v) => write!(f, "{v}"),
             Common(v) => write!(f, "{}", hex::encode(v)),
         }
     }
@@ -620,9 +620,9 @@ impl SegmentWriter {
     fn new(table_path: &PathBuf, seg_id: usize, idx_id: Option<i64>) -> Self {
         fs::create_dir_all(table_path).unwrap();
         let file_path = if let Some(idx_id) = idx_id {
-            table_path.join(format!("{}.idx_{}", seg_id, idx_id))
+            table_path.join(format!("{seg_id}.idx_{idx_id}"))
         } else {
-            table_path.join(format!("{}.row", seg_id))
+            table_path.join(format!("{seg_id}.row"))
         };
         let file = fs::File::create(file_path).unwrap();
         Self {
@@ -818,9 +818,9 @@ impl TableChecker {
 }
 
 fn row_file_path(table_path: &Path, seg_id: usize) -> PathBuf {
-    table_path.join(format!("{}.row", seg_id))
+    table_path.join(format!("{seg_id}.row"))
 }
 
 fn idx_file_path(table_path: &Path, seg_id: usize, idx_id: i16) -> PathBuf {
-    table_path.join(format!("{}.idx_{}", seg_id, idx_id))
+    table_path.join(format!("{seg_id}.idx_{idx_id}"))
 }

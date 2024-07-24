@@ -130,7 +130,7 @@ fn test_early_apply_yield_followed_with_many_entries() {
     let large_val = vec![b'a'; 1024 * 1024];
     // The size of these entries should be larger than MAX_COMMITTED_SIZE_PER_READY
     for i in 0..50 {
-        cluster.must_put(format!("k1{}", i).as_bytes(), large_val.as_slice());
+        cluster.must_put(format!("k1{i}").as_bytes(), large_val.as_slice());
     }
     cluster.must_put(b"k150", b"v150");
 

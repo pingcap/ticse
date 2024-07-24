@@ -122,7 +122,7 @@ pub trait Simulator {
         let (cb, rx) = make_cb(&request);
         self.async_read(node_id, batch_id, request, cb);
         rx.recv_timeout(timeout)
-            .map_err(|_| Error::Timeout(format!("request timeout for {:?}", timeout)))
+            .map_err(|_| Error::Timeout(format!("request timeout for {timeout:?}")))
     }
 
     fn async_read(
@@ -150,7 +150,7 @@ pub trait Simulator {
             }
         }
         rx.recv_timeout(timeout)
-            .map_err(|e| Error::Timeout(format!("request timeout for {:?}: {:?}", timeout, e)))
+            .map_err(|e| Error::Timeout(format!("request timeout for {timeout:?}: {e:?}")))
     }
 }
 
@@ -1327,8 +1327,7 @@ impl<T: Simulator> Cluster<T> {
         assert_eq!(
             resp.get_admin_response().get_cmd_type(),
             AdminCmdType::TransferLeader,
-            "{:?}",
-            resp
+            "{resp:?}"
         );
     }
 

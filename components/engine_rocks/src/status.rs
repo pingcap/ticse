@@ -15,5 +15,5 @@ pub fn r2e(msg: impl Into<String>) -> engine_traits::Error {
 ///
 /// r stands for rocksdb, e stands for engine_trait.
 pub fn e2r(s: engine_traits::Error) -> String {
-    format!("{:?}", s)
+    format!("{s:?}")
 }

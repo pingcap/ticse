@@ -2005,8 +2005,8 @@ pub mod tests {
                     case.limit,
                 )
                 .unwrap();
-            assert_eq!(res.0, case.expect_res, "case #{}", idx);
-            assert_eq!(res.1, case.expect_is_remain, "case #{}", idx);
+            assert_eq!(res.0, case.expect_res, "case #{idx}");
+            assert_eq!(res.1, case.expect_is_remain, "case #{idx}");
         }
     }
 
@@ -2115,14 +2115,14 @@ pub mod tests {
             let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region.clone());
             let mut reader = MvccReader::new(snap, case.scan_mode, false);
             let result = reader.load_data(&case.key, case.write.clone());
-            assert_eq!(format!("{:?}", result), format!("{:?}", case.expected));
+            assert_eq!(format!("{result:?}"), format!("{:?}", case.expected));
             if let Ok(expected) = case.expected {
                 if expected == long_value.to_vec() {
                     let result = reader
                         .get_value(&case.key, case.write.start_ts)
                         .unwrap()
                         .unwrap();
-                    assert_eq!(format!("{:?}", result), format!("{:?}", expected));
+                    assert_eq!(format!("{result:?}"), format!("{expected:?}"));
                 }
             }
         }
@@ -2215,7 +2215,7 @@ pub mod tests {
             let snap = RegionSnapshot::<RocksSnapshot>::from_raw(db.clone(), region.clone());
             let mut reader = MvccReader::new(snap, None, false);
             let result = reader.get(&case.key, case.ts, case.gc_fence_limit);
-            assert_eq!(format!("{:?}", result), format!("{:?}", case.expected));
+            assert_eq!(format!("{result:?}"), format!("{:?}", case.expected));
         }
     }
 
@@ -2380,7 +2380,7 @@ pub mod tests {
                         prev_write,
                     )
                     .unwrap();
-                assert_eq!(result, case.expected, "case #{}", i);
+                assert_eq!(result, case.expected, "case #{i}");
             }
         }
 
@@ -2452,7 +2452,7 @@ pub mod tests {
         engine.commit(k, 1, 2);
 
         // Write enough LOCK recrods
-        for start_ts in (6..30).into_iter().step_by(2) {
+        for start_ts in (6..30).step_by(2) {
             engine.lock(k, start_ts, start_ts + 1);
         }
 
@@ -2461,7 +2461,7 @@ pub mod tests {
         engine.commit(k, 45, 46);
 
         // Write enough LOCK recrods
-        for start_ts in (50..80).into_iter().step_by(2) {
+        for start_ts in (50..80).step_by(2) {
             engine.lock(k, start_ts, start_ts + 1);
         }
 
@@ -2514,7 +2514,7 @@ pub mod tests {
         let k = b"k";
 
         // Write enough LOCK recrods
-        for start_ts in (6..30).into_iter().step_by(2) {
+        for start_ts in (6..30).step_by(2) {
             engine.lock(k, start_ts, start_ts + 1);
         }
 

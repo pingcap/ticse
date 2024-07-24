@@ -60,16 +60,16 @@ pub fn execute_backup(args: BackupArgs) {
         if let Err(e) =
             execute_lightweight_backup(config, args.name, Duration::from_secs(args.interval))
         {
-            panic!("failed to execute lightweight backup, err {:?}", e)
+            panic!("failed to execute lightweight backup, err {e:?}")
         }
     } else if args.incremental {
         if let Err(e) =
             execute_incremental_backup(config, args.name, Duration::from_secs(args.interval))
         {
-            panic!("failed to execute incremental backup, err {:?}", e)
+            panic!("failed to execute incremental backup, err {e:?}")
         }
     } else if let Err(e) = execute_full_backup(config, args.name) {
-        panic!("failed to execute full backup, err {:?}", e)
+        panic!("failed to execute full backup, err {e:?}")
     }
 }
 
@@ -206,15 +206,15 @@ pub fn show_backup_summary(
     let keyspaces_count = cluster_backup.keyspace_meta.len();
     let is_lightweight = cluster_backup.is_lightweight;
 
-    println!("{}[Backup {}]", indent, backup_name);
+    println!("{indent}[Backup {backup_name}]");
     println!("{}  cluster_id: {}", indent, cluster_backup.cluster_id);
     println!("{}  backup_ts: {}", indent, cluster_backup.backup_ts);
     println!("{}  safe_ts: {}", indent, cluster_backup.safe_ts);
-    println!("{}  stores: {:?}", indent, store_ids);
-    println!("{}  peers count: {}", indent, peers_count);
+    println!("{indent}  stores: {store_ids:?}");
+    println!("{indent}  peers count: {peers_count}");
     println!("{}  alloc_id: {}", indent, cluster_backup.alloc_id);
-    println!("{}  keyspaces count: {}", indent, keyspaces_count);
-    println!("{}  lightweight: {}", indent, is_lightweight);
+    println!("{indent}  keyspaces count: {keyspaces_count}");
+    println!("{indent}  lightweight: {is_lightweight}");
 }
 
 const START_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -271,5 +271,5 @@ pub fn execute_show_backup_list(args: ShowBackupListArgs) {
     for f in backups {
         println!("  {}", f.name());
     }
-    println!("has_more: {}", has_more);
+    println!("has_more: {has_more}");
 }

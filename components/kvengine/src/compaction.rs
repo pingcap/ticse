@@ -1286,8 +1286,7 @@ impl Engine {
     pub(crate) fn trigger_major_compaction(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
         if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
             return Some(Err(CompactionNotRetryable(format!(
-                "trigger_major_compaction: compaction_request_version must >= {}",
-                MAJOR_COMPACTION_MIN_REQUEST_VERSION
+                "trigger_major_compaction: compaction_request_version must >= {MAJOR_COMPACTION_MIN_REQUEST_VERSION}"
             ))));
         }
         let mut req = self.new_compact_request_with_shard(shard, 0, 0);
@@ -1693,7 +1692,7 @@ pub async fn handle_remote_compaction(
                 .unwrap())
         }
         Err(err) => {
-            let err_str = format!("{:?}", err);
+            let err_str = format!("{err:?}");
             error!("compaction failed {}", err_str);
             let body = hyper::Body::from(err_str);
             Ok(hyper::Response::builder().status(500).body(body).unwrap())

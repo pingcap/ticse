@@ -54,11 +54,9 @@ impl Config {
             tikv_util::config::check_addr(&self.receiver_address)?;
         }
         if self.precision < MIN_PRECISION || self.precision > MAX_PRECISION {
-            return Err(format!(
-                "precision must between {} and {}",
-                MIN_PRECISION, MAX_PRECISION
-            )
-            .into());
+            return Err(
+                format!("precision must between {MIN_PRECISION} and {MAX_PRECISION}").into(),
+            );
         }
         if self.max_resource_groups > MAX_MAX_RESOURCE_GROUPS {
             return Err(format!(

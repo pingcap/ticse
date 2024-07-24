@@ -376,7 +376,7 @@ fn test_duplicate_and_close() {
                     ret.append(&mut pairs.into());
                 }
                 Err(e) => {
-                    println!("receive error: {:?}", e);
+                    println!("receive error: {e:?}");
                     break;
                 }
             }
