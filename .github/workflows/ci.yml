@@ -47,7 +47,7 @@ jobs:
           sparse-registry = true
           [source.crates-io]
           replace-with = 'aliyun'
-          [source.mirror]
+          [source.aliyun]
           registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
           EOF
       - name: Check format
