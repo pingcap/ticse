@@ -55,7 +55,7 @@ jobs:
           LOG_APPEND: "1"
         working-directory: ./
         run: |
-          cargo test -p tests --test random test_random_all
+          cargo test -Z sparse-registry -p tests --test random test_random_all
       - name: Upload log on error
         if: failure()
         uses: actions/upload-artifact@v4
