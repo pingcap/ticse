@@ -38,7 +38,7 @@ jobs:
         with:
           toolchain: nightly-2022-11-15
           components: clippy, rustfmt
-      - name: Set crate.io mirror # https://developer.aliyun.com/mirror/crates.io-index
+      - name: Set crates.io mirror # https://developer.aliyun.com/mirror/crates.io-index
         run: |
           mkdir -vp ${CARGO_HOME:-$HOME/.cargo}
           cat << EOF | tee ${CARGO_HOME:-$HOME/.cargo}/config.toml
