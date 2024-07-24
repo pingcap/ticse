@@ -271,9 +271,9 @@ impl LevelStatsLite {
             self.kv_size += other.kv_size;
             self.tombs += other.tombs;
             self.entries_write_cf += other.entries_write_cf;
+            self.columnar_size += other.columnar_size;
         }
         self.max_ts = max_ts_by_cf(self.max_ts, cf, other.max_ts);
-        self.columnar_size += other.columnar_size;
     }
 }
 
@@ -565,7 +565,7 @@ mod tests {
                 tombs: 2000,
                 entries_write_cf: 3000,
                 max_ts: 110,
-                columnar_size: 30000,
+                columnar_size: 60000,
             }
         );
 
@@ -581,7 +581,7 @@ mod tests {
                 tombs: 2000,            // unchanged
                 entries_write_cf: 3000, // unchanged
                 max_ts: 110,            // unchanged
-                columnar_size: 30000,
+                columnar_size: 60000,
             }
         );
 
@@ -597,7 +597,7 @@ mod tests {
                 tombs: 2000,            // unchanged
                 entries_write_cf: 3000, // unchanged
                 max_ts: 130,
-                columnar_size: 30000,
+                columnar_size: 60000,
             }
         );
 
@@ -614,7 +614,7 @@ mod tests {
                 tombs: 2000,            // unchanged
                 entries_write_cf: 3000, // unchanged
                 max_ts: 130,            // unchanged
-                columnar_size: 40000,
+                columnar_size: 70000,
             }
         );
     }
