@@ -440,12 +440,12 @@ pub struct ColumnarCompaction {
 pub struct ColumnarMajorCompaction {
     safe_ts: u64,
     l0_tables: Vec<u64>,
-    // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
     ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
     blob_tables: Vec<u64>,
     old_columnar_tables: Vec<(usize /* level */, u64 /* file id */)>,
     schema_file_id: u64,
     columnar_config: ColumnarTableBuildOptions,
+    snap_version: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -1432,7 +1432,13 @@ impl Engine {
             ssts_for_cf.push((lh.level, lh.tables.iter().map(|t| t.id()).collect()));
             total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
         }
-        ln_tables.insert(0, ssts_for_cf);
+        // Set to 1 if there is no l0 tables
+        let mut snap_version = 1;
+        for tbl in data.l0_tbls.iter() {
+            ssts_for_cf.push((0, vec![tbl.id()]));
+            snap_version = snap_version.max(tbl.version());
+        }
+        ln_tables.insert(WRITE_CF, ssts_for_cf);
 
         let mut old_columnar_tables = vec![];
 
@@ -1465,6 +1471,7 @@ impl Engine {
             old_columnar_tables,
             schema_file_id,
             columnar_config,
+            snap_version,
         };
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
@@ -1756,7 +1763,7 @@ fn load_table_files(
     }
 
     let (mut files_loaded, files_failed) =
-        load_table_files_from_local(tbl_ids, local_dir.unwrap(), for_restore);
+        load_table_files_from_local(tbl_ids, local_dir.unwrap(), for_restore, opts);
     if !files_failed.is_empty() {
         files_loaded.extend(load_table_files_from_dfs(&files_failed, fs, opts)?);
     }
@@ -1767,6 +1774,7 @@ fn load_table_files_from_local(
     tbl_ids: &[u64],
     local_dir: &Path,
     for_restore: bool,
+    opts: dfs::Options,
 ) -> (
     Vec<Arc<dyn File>>, // files_loaded
     Vec<u64>,           // files_failed
@@ -1774,7 +1782,13 @@ fn load_table_files_from_local(
     let mut files_loaded: Vec<Arc<dyn File>> = vec![];
     let mut files_failed: Vec<u64> = vec![];
     for &id in tbl_ids {
-        let file_path = local_dir.join(new_sst_filename(id));
+        let file_name = match opts.file_type {
+            dfs::FileType::Sst => new_sst_filename(id),
+            dfs::FileType::Schema => new_schema_filename(id),
+            dfs::FileType::Columnar => new_columnar_filename(id),
+            dfs::FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
+        };
+        let file_path = local_dir.join(file_name);
         match LocalFile::open(id, file_path.as_path(), false) {
             Ok(f) => files_loaded.push(Arc::new(f)),
             Err(e) => {
@@ -3021,7 +3035,7 @@ fn compact_table_for_columnar(
         row_count += res;
         block_offset = tbl_builder.append_block(&block, block_offset);
         if block_offset < block.length() {
-            res = block.length() + block_offset;
+            res = block.length() - block_offset;
             let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
             if estimated_size > columnar_config.max_columnar_table_size {
                 file_builder.add_table(tbl_builder);
@@ -3061,11 +3075,18 @@ fn transform_for_columnar(
     let mut file_builder = ColumnarFileBuilder::new(allocate_id(), None);
     let mut cnt = 0;
     for table_id in overlap_tables {
+        info!("transform_for_columnar, table_id: {}", table_id);
         let schema = schema_file.get_table(table_id).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for tbl in tbls {
             let iter = tbl.new_iterator(false, false);
-            let reader = ColumnarRowTableReader::new(keyspace_id, schema.clone(), iter, true);
+            let reader = ColumnarRowTableReader::new(
+                keyspace_id,
+                ctx.req.inner_key_off,
+                schema.clone(),
+                iter,
+                true,
+            );
             columnar_readers.push(Box::new(reader));
         }
         let mut merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
@@ -3107,6 +3128,8 @@ fn columnar_major_compact(
     major_compaction: &ColumnarMajorCompaction,
     allocate_id: &mut dyn FnMut() -> u64,
 ) -> Result<pb::ColumnarCompaction> {
+    let mut ret = pb::ColumnarCompaction::new();
+    ret.set_snap_version(major_compaction.snap_version);
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
@@ -3117,7 +3140,6 @@ fn columnar_major_compact(
         dfs::Options::default().with_type(FileType::Schema),
     ))?;
     let schema_file = SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_file_data)))?;
-    let mut ret = pb::ColumnarCompaction::new();
     let columnar_changes = ret.mut_columnar_change();
     // let _blob_tables = load_blob_tables(fs.clone(),
     // &major_compaction.blob_tables, opts)?;
@@ -3199,6 +3221,10 @@ fn columnar_major_compact(
     for columnar_create in columnar_creates {
         columnar_changes.mut_table_creates().push(columnar_create);
     }
+    info!(
+        "columnar_major_compaction, tbl_changes: {:?}",
+        columnar_changes
+    );
     Ok(ret)
 }
 
@@ -3264,7 +3290,13 @@ fn convert_row_file_to_columnar_file(
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
                 let iter = tbl.new_iterator(false, false);
-                let reader = ColumnarRowTableReader::new(keyspace_id, schema.clone(), iter, true);
+                let reader = ColumnarRowTableReader::new(
+                    keyspace_id,
+                    ctx.req.inner_key_off,
+                    schema.clone(),
+                    iter,
+                    true,
+                );
                 columnar_readers.push(Box::new(reader));
             }
         }
@@ -3322,6 +3354,7 @@ fn compact_columnar_l0_files(
     allocate_id: &mut dyn FnMut() -> u64,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
+    ret.set_snap_version(columnar_compaction.snap_version);
     let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
         &[columnar_compaction.schema_file_id],
@@ -3360,6 +3393,11 @@ fn compact_columnar_l0_files(
     let (need_move_down, need_compact): (Vec<ColumnarFile>, Vec<ColumnarFile>) = col_tbls
         .into_iter()
         .partition(|f| f.get_file().size() > COLUMNAR_COMPACTION_MOVE_DOWN_FILE_SIZE);
+    info!(
+        "need_move_down: {}, need_compact: {}",
+        need_move_down.len(),
+        need_compact.len()
+    );
 
     for columnar_file in &need_move_down {
         let mut tbl_create = TableCreate::default();
@@ -3394,8 +3432,12 @@ fn compact_columnar_l0_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &need_compact {
-            let reader =
-                ColumnarTableReader::new(columnar_file, table_id, schema.columns.clone(), false);
+            let reader = ColumnarTableReader::new(
+                columnar_file,
+                table_id,
+                schema.columns.clone(),
+                schema.txn_id_column.is_some(),
+            );
             readers.push(Box::new(reader));
         }
         let mut merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -3436,6 +3478,7 @@ fn compact_columnar_l1_files(
     allocate_id: &mut dyn FnMut() -> u64,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
+    ret.set_snap_version(columnar_compaction.snap_version);
     let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
         &[columnar_compaction.schema_file_id],
@@ -3508,13 +3551,21 @@ fn compact_columnar_l1_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {
-            let reader =
-                ColumnarTableReader::new(columnar_file, table_id, schema.columns.clone(), false);
+            let reader = ColumnarTableReader::new(
+                columnar_file,
+                table_id,
+                schema.columns.clone(),
+                schema.txn_id_column.is_some(),
+            );
             readers.push(Box::new(reader));
         }
         for columnar_file in &l2_tbls {
-            let reader =
-                ColumnarTableReader::new(columnar_file, table_id, schema.columns.clone(), false);
+            let reader = ColumnarTableReader::new(
+                columnar_file,
+                table_id,
+                schema.columns.clone(),
+                schema.txn_id_column.is_some(),
+            );
             readers.push(Box::new(reader));
         }
         let mut merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -3532,7 +3583,7 @@ fn compact_columnar_l1_files(
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts);
     }
     let mut errors = vec![];
     for _ in 0..cnt {
@@ -3546,6 +3597,7 @@ fn compact_columnar_l1_files(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
+    info!("l1 compaction, tbl_changes: {:?}", tbl_changes);
 
     Ok(ret)
 }
