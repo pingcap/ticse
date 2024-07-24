@@ -18,7 +18,7 @@ pub(crate) struct MergeIteratorChild<'a> {
     ver: u64,
 }
 
-impl fmt::Debug for MergeIteratorChild {
+impl fmt::Debug for MergeIteratorChild<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut de = f.debug_struct("MergeIteratorChild");
         de.field("valid", &self.valid).field("ver", &self.ver);
@@ -72,7 +72,7 @@ impl Iterator for MergeIterator<'_> {
             return false;
         }
         if self.smaller.ver == self.bigger.ver {
-            debug_assert!(false, "ver is equal: {self:?}",);
+            debug_assert!(false, "ver is equal: {:?}", self);
             // have duplicated key in the two iterators.
             if self.bigger.iter.next_version() {
                 self.bigger.reset();
@@ -138,7 +138,8 @@ impl<'a> MergeIterator<'a> {
                     self.same_key = true;
                     debug_assert!(
                         self.smaller.ver != self.bigger.ver,
-                        "ver is equal: {self:?}"
+                        "ver is equal: {:?}",
+                        self
                     );
                     if self.smaller.ver < self.bigger.ver {
                         self.swap();
