@@ -35,7 +35,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2022-11-15
-      - name: Set crate.io mirror # https://mirrors.tuna.tsinghua.edu.cn/help/crates.io-index/
+      - name: Set crate.io mirror # https://developer.aliyun.com/mirror/crates.io-index
         run: |
           mkdir -vp ${CARGO_HOME:-$HOME/.cargo}
           cat << EOF | tee ${CARGO_HOME:-$HOME/.cargo}/config.toml
