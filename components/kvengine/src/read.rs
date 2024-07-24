@@ -890,7 +890,7 @@ impl SnapAccessCore {
             })
             .collect();
 
-        let mut mem_data = Vec::with_capacity(U32_SIZE /* format */ + U32_SIZE /* count */);
+        let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &inner_ranges);
 
         if txn_file_refs.get_txn_file_refs().is_empty() {
