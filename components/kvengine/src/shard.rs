@@ -32,10 +32,10 @@ use crate::{
         memtable::{self, CfTable, WriteBatch},
         search,
         sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
-        InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
+        InnerKey, TableExt, TxnFile,
     },
     util::{evenly_distribute, TxnFileRefPropertyHelper},
-    Iterator as _, *,
+    *,
 };
 
 #[derive(Clone)]
@@ -1352,65 +1352,6 @@ impl ShardDataCore {
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
         let mem_table_size = self.get_mem_table_size();
         self.limiter.update_usage(tag, mem_table_size);
-    }
-
-    pub fn print_lock_cf(&self, shard_tag: &ShardTag) {
-        let mut locks: Vec<(
-            String,
-            Bytes,
-            u64,  // ver
-            bool, // is_deleted
-        )> = vec![];
-
-        for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
-            let tag = format!("tf{}", idx);
-            let iter = TxnFileIterator::new(txn_file.clone(), false);
-            let mut iter = SkipOpTxnFileIterator::new(iter, false, true);
-            iter.rewind();
-            while iter.valid() {
-                locks.push((
-                    tag.clone(),
-                    Bytes::copy_from_slice(iter.key().deref()),
-                    txn_file.version(),
-                    false,
-                ));
-                iter.next();
-            }
-        }
-
-        let mut get_locks = |tag: String, iter: &mut dyn table::Iterator| {
-            iter.rewind();
-            while iter.valid() {
-                let key = Bytes::copy_from_slice(iter.key().deref());
-                let val = iter.value();
-                locks.push((tag.clone(), key, val.version, val.is_deleted()));
-                iter.next_all_version();
-            }
-        };
-
-        for (idx, mem_tbl) in self.mem_tbls.iter().enumerate() {
-            let tag = format!("m{idx}");
-            let mut iter = mem_tbl.get_cf(LOCK_CF).new_iterator(false);
-            get_locks(tag, iter.as_mut());
-        }
-
-        for (idx, l0) in self.l0_tbls.iter().enumerate() {
-            if let Some(tbl) = &l0.get_cf(LOCK_CF) {
-                let tag = format!("l0.{idx}");
-                let mut iter = tbl.new_iterator(false, false);
-                get_locks(tag, iter.as_mut());
-            }
-        }
-
-        for lh in self.get_cf(LOCK_CF).levels.as_slice() {
-            for (idx, tbl) in lh.tables.iter().enumerate() {
-                let tag = format!("l{}.{}", lh.level, idx);
-                let mut iter = tbl.new_iterator(false, false);
-                get_locks(tag, iter.as_mut());
-            }
-        }
-
-        info!("{} print_lock_cf: {:?}", shard_tag, locks; "range" => ?self.range);
     }
 }
 

@@ -1,9 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering::*, mem};
+use std::{cmp::Ordering::*, fmt, mem};
 
 use crate::table::*;
 
+#[derive(Debug)]
 pub struct MergeIterator<'a> {
     smaller: Box<MergeIteratorChild<'a>>,
     bigger: Box<MergeIteratorChild<'a>>,
@@ -15,6 +16,17 @@ pub(crate) struct MergeIteratorChild<'a> {
     valid: bool,
     iter: Box<dyn Iterator + 'a>,
     ver: u64,
+}
+
+impl fmt::Debug for MergeIteratorChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut de = f.debug_struct("MergeIteratorChild");
+        de.field("valid", &self.valid).field("ver", &self.ver);
+        if self.valid {
+            de.field("key", &self.iter.key());
+        }
+        de.finish()
+    }
 }
 
 impl<'a> MergeIteratorChild<'a> {
@@ -59,15 +71,8 @@ impl Iterator for MergeIterator<'_> {
         if self.smaller.ver < self.bigger.ver {
             return false;
         }
-        debug_assert!(
-            self.smaller.ver != self.bigger.ver,
-            "smaller {:?}:{}, bigger {:?}:{}",
-            self.smaller.iter.key(),
-            self.smaller.ver,
-            self.bigger.iter.key(),
-            self.bigger.ver
-        );
         if self.smaller.ver == self.bigger.ver {
+            debug_assert!(false, "ver is equal: {self:?}",);
             // have duplicated key in the two iterators.
             if self.bigger.iter.next_version() {
                 self.bigger.reset();
@@ -131,7 +136,10 @@ impl<'a> MergeIterator<'a> {
             match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
                 Equal => {
                     self.same_key = true;
-                    debug_assert!(self.smaller.ver != self.bigger.ver);
+                    debug_assert!(
+                        self.smaller.ver != self.bigger.ver,
+                        "ver is equal: {self:?}"
+                    );
                     if self.smaller.ver < self.bigger.ver {
                         self.swap();
                     }
