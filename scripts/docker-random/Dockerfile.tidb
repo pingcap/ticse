@@ -7,6 +7,7 @@ FROM hub-new.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
 FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 
 FROM amazonlinux:2022.0.20220504.1
+RUN yum update -y && yum install -y procps
 
 # Uncomment following lines to use ubuntu >= 22.04 for profiling.
 # It's not easy to install jemalloc-dev on amazonlinux.
