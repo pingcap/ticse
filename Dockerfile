@@ -59,6 +59,13 @@ RUN cp -R ./proto/include/* ${BASE}/include
 
 # Install Rustup
 RUN curl https://sh.rustup.rs -sSf | sh -s -- --no-modify-path --default-toolchain none -y
+RUN cat << EOF | tee /root/.cargo/config.toml \
+[source.crates-io] \
+replace-with = 'aliyun' \
+[source.aliyun] \
+registry = "sparse+https://mirrors.aliyun.com/crates.io-index/" \
+EOF
+ENV CARGO_UNSTABLE_SPARSE_REGISTRY true
 ENV PATH /root/.cargo/bin/:$PATH
 
 # Install the Rust toolchain
