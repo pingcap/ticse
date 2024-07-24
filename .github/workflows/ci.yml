@@ -39,13 +39,13 @@ jobs:
           components: clippy, rustfmt
       - name: Set crate.io mirror # https://mirrors.tuna.tsinghua.edu.cn/help/crates.io-index/
         run: |
-          cat << EOF | tee ${CARGO_HOME:-$HOME/.cargo}/config
+          cat << EOF | tee ${CARGO_HOME:-$HOME/.cargo}/config.toml
           [source.crates-io]
           replace-with = 'mirror'
           [source.mirror]
           registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
           EOF
-          cargo +nightly -Z sparse-registry update
+          cargo +nightly-2022-11-15 -Z sparse-registry update
       - name: Check format
         working-directory: ./
         run: |
