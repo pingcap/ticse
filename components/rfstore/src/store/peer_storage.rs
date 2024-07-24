@@ -536,7 +536,13 @@ impl PeerStorage {
     /// The last index of raft logs that have been applied and persisted to the
     /// state machine.
     pub(crate) fn data_persisted_log_index(&self) -> Option<u64> {
-        self.shard_meta.as_ref().map(|meta| meta.data_sequence)
+        self.shard_meta.as_ref().map(|meta| {
+            if let Some(parent) = &meta.parent {
+                parent.data_sequence
+            } else {
+                meta.data_sequence
+            }
+        })
     }
 
     pub(crate) fn get_preprocessed_region(&self) -> &metapb::Region {
