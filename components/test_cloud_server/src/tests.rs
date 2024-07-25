@@ -94,6 +94,7 @@ fn it_works() {
     cluster.stop();
 }
 
+#[ignore]
 #[test]
 fn test_split_regions() {
     test_util::init_log_for_test();

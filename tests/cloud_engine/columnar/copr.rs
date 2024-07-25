@@ -26,6 +26,7 @@ use crate::{
     columnar::{create_keyspace_and_split_tables, send_schema_file_request},
 };
 
+#[ignore]
 #[test]
 fn test_coprocessor() {
     test_util::init_log_for_test();

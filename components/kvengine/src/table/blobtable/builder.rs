@@ -51,6 +51,7 @@ pub const PROP_KEY_SMALLEST: &str = "smallest_key";
 #[derive(Default, Clone, Copy)]
 pub struct BlobFooter {
     pub properties_offset: u32,
+    pub padding: u32,
     pub version: u64,
     pub total_blob_size: u64,
     pub compression_type: u8,
@@ -77,6 +78,7 @@ impl BlobFooter {
 
     pub fn unmarshal(&mut self, mut data: &[u8]) {
         self.properties_offset = data.get_u32_le();
+        self.padding = data.get_u32_le();
         self.version = data.get_u64_le();
         self.total_blob_size = data.get_u64_le();
         self.compression_type = data.get_u8();
@@ -89,6 +91,7 @@ impl BlobFooter {
 
     pub fn marshal(&self, buf: &mut BytesMut) {
         buf.put_u32_le(self.properties_offset);
+        buf.put_u32_le(self.padding);
         buf.put_u64_le(self.version);
         buf.put_u64_le(self.total_blob_size);
         buf.put_u8(self.compression_type);
@@ -276,6 +279,7 @@ impl BlobTableBuilder {
 
         let mut footer = BlobFooter::default();
         footer.properties_offset = properties_offset as u32;
+        footer.version = BLOB_FORMAT_V1 as u64;
         footer.total_blob_size = self.total_blob_size;
         footer.compression_type = self.compression_tp;
         footer.checksum_type = self.checksum_tp;
