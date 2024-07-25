@@ -2,11 +2,11 @@
 use std::{fs::File, io::Read};
 
 use tempfile::NamedTempFile;
-#[cfg(not(test))]
+// #[cfg(not(test))]
 use tikv_alloc::dump_prof;
 
-#[cfg(test)]
-use self::test_utils::dump_prof;
+// #[cfg(test)]
+// use self::test_utils::dump_prof;
 #[cfg(test)]
 pub use self::test_utils::TEST_PROFILE_MUTEX;
 

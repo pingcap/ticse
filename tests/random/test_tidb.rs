@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    fs,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -15,7 +16,8 @@ use pd_client::{
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
-    oss::prepare_dfs, tidb::*, tpc::*, try_wait_async, try_wait_result, ServerCluster,
+    oss::prepare_dfs, tidb::*, tikv_worker_cop_url, tpc::*, try_wait_async, try_wait_result,
+    ServerCluster,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -45,7 +47,7 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
-const TEST_DURATION: Duration = Duration::from_secs(15 * 60); // Test for longer than 10m (GC lifetime) to cover GC logics.
+const TEST_DURATION: Duration = Duration::from_secs(10 * 60); // Recommend to be 10x longer than TIDB_GC_INTERVAL.
 
 const TIKV_WORKERS_COUNT: usize = 2;
 const TIKV_WORKERS_THREADS_COUNT: usize = 2;
@@ -64,6 +66,8 @@ const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const TIDB_LOG_LEVEL: &str = "info";
+const TIDB_GC_INTERVAL: &str = "60s";
+const TIDB_GC_LIFETIME: &str = "90s";
 
 const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
 const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
@@ -87,9 +91,12 @@ const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset
 
+const HEAP_PROFILE_INTERVAL: Duration = Duration::from_secs(5);
+const HEAP_PROFILE_BACKUPS: usize = 30;
+
 #[test]
 fn test_random_with_tidb() {
-    // let _logger_guard = test_util::init_log_for_test_async();
+    let prepare_time = Instant::now_coarse();
     init_logger();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -121,6 +128,8 @@ fn test_random_with_tidb() {
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
+    let _ = spawn_dump_heap_profile(HEAP_PROFILE_INTERVAL, HEAP_PROFILE_BACKUPS);
+
     let start_tidb = {
         let tc = tc.clone();
         let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
@@ -133,6 +142,8 @@ fn test_random_with_tidb() {
                     tikv_worker_addr,
                     txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
                     txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
+                    gc_interval: TIDB_GC_INTERVAL.to_owned(),
+                    gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
                 },
             )
             .await
@@ -223,9 +234,7 @@ fn test_random_with_tidb() {
     // Finish.
     runtime.block_on(async {
         info!("test finished, stopping all workers");
-        for handle in async_handles {
-            handle.await.unwrap();
-        }
+        futures::future::join_all(async_handles).await;
 
         // Make stats stable
         info!("stop TiDB and schedulers");
@@ -263,7 +272,9 @@ fn test_random_with_tidb() {
     let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     println!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
+        "TEST SUCCEED: elapsed {:?},{:?}, write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
+        prepare_time.saturating_elapsed(),
+        start_time.saturating_elapsed(),
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -365,7 +376,8 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
-    let update_conf_fn = move |_, conf: &mut TikvConfig| {
+    let update_conf_fn = move |node_id: u16, conf: &mut TikvConfig| {
+        let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
         conf.dfs = (*dfs_config).clone();
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
@@ -384,7 +396,11 @@ fn prepare_cluster(
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
+        conf.kvengine.remote_worker_addr = cop_worker_url.clone();
+        conf.kvengine.remote_coprocessor_addr = cop_worker_url;
+        conf.kvengine.remote_coprocessor_min_blocks_size = 1 * 1024 * 1024;
         conf.storage.flow_control.enable = true;
+        conf.gc.enable_safe_point_v2 = true;
     };
 
     let pd_wrapper = match tc {
@@ -734,4 +750,19 @@ fn spawn_restart_tso_svc(
         }
     };
     tokio::spawn(task)
+}
+
+fn spawn_dump_heap_profile(interval: Duration, backups: usize) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        info!("dump heap profile task started");
+        let dir = std::env::temp_dir().join("heap_profiles");
+        fs::create_dir_all(&dir).unwrap();
+        let mut idx = 0;
+        loop {
+            idx = (idx + 1) % backups;
+            let f = cloud_server::dump_one_heap_profile().unwrap();
+            f.persist(dir.join(format!("{idx}.heap"))).unwrap();
+            std::thread::sleep(interval);
+        }
+    })
 }

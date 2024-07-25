@@ -43,6 +43,7 @@ use openssl::{
     x509::X509,
 };
 use pin_project::pin_project;
+pub use profile::dump_one_heap_profile;
 use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;

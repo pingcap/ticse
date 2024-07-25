@@ -29,5 +29,5 @@ mod status_server;
 mod tikv_server;
 mod transport;
 
-pub use status_server::{RestoreShardResponse, TruncateTsConfig};
+pub use status_server::{dump_one_heap_profile, RestoreShardResponse, TruncateTsConfig};
 pub use tikv_server::*;

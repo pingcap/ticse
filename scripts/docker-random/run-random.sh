@@ -64,11 +64,13 @@ for i in $(seq -w 1 100000); do
     mkdir -p "$TMPDIR"
 
     if [ "$MEMORY_PROFILE" -eq 1 ]; then
-        export MALLOC_CONF="prof_leak:true,prof:true,lg_prof_interval:30,prof_final:true,prof_prefix:$TMPDIR/jeprof.out"
+        export MALLOC_CONF="prof:true,lg_prof_interval:30,prof_final:true,prof_leak:true,prof_prefix:$TMPDIR/jeprof.out"
+    else
+        export MALLOC_CONF="prof:true,prof_active:false,prof_prefix:$TMPDIR/jeprof.out"
     fi
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
-    /random/random-bin test_random_"$TESTNAME" >"$LOG" 2>&1 || true
+    /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
