@@ -1403,12 +1403,6 @@ impl Engine {
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
         info!("trigger_major_compaction for {}", shard.tag());
-        if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
-            return Some(Err(CompactionNotRetryable(format!(
-                "trigger_major_compaction: compaction_request_version must >= {}",
-                MAJOR_COMPACTION_MIN_REQUEST_VERSION
-            ))));
-        }
         let mut req = self.new_compact_request_with_shard(shard, -1, 0);
         let data = shard.get_data();
         if data.schema_file.is_none() {
@@ -1435,7 +1429,6 @@ impl Engine {
         // Set to 1 if there is no l0 tables
         let mut snap_version = 1;
         for tbl in data.l0_tbls.iter() {
-            ssts_for_cf.push((0, vec![tbl.id()]));
             snap_version = snap_version.max(tbl.version());
         }
         ln_tables.insert(WRITE_CF, ssts_for_cf);
@@ -3026,7 +3019,11 @@ fn compact_table_for_columnar(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_type(FileType::Columnar);
     let mut block = Block::new(schema);
-    merge_reader.seek(&[])?;
+    if schema.is_common_handle() {
+        merge_reader.seek(&[])?;
+    } else {
+        merge_reader.seek(0_i64.to_le_bytes().as_ref())?;
+    }
     let mut res = merge_reader.read(&mut block, columnar_config.pack_max_row_count)?;
     let mut row_count = 0;
     let mut tbl_builder = ColumnarTableBuilder::new(schema.clone(), *columnar_config, false);

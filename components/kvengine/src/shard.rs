@@ -822,9 +822,9 @@ impl Shard {
             }
         }
         if data.schema_file.is_some() && data.col_levels.is_empty() {
-            let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
-            return;
+            // let mut lock = self.compaction_priority.write().unwrap();
+            // *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX
+            // }); return;
         }
         if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();

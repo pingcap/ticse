@@ -74,7 +74,7 @@ impl ColumnarTableReader {
         let table_meta = columnar_file.get_table(table_id);
         debug_assert_eq!(table_meta.table_id, table_id);
         let file = columnar_file.get_file();
-        let mut schema = Schema {
+        let schema = Schema {
             table_id,
             handle_column: table_meta.handle_column.col_info.clone(),
             version_column: table_meta.version_column.col_info.clone(),
@@ -82,10 +82,6 @@ impl ColumnarTableReader {
             columns,
             pk_col_ids: table_meta.pk_col_ids.clone(),
         };
-        let handle_column_id = schema.handle_column.get_column_id();
-        schema
-            .columns
-            .retain(|col| col.get_column_id() != handle_column_id);
         let handle_reader =
             ColumnarColumnReader::new(file.clone(), table_meta.handle_column.clone(), false);
         let version_reader =
