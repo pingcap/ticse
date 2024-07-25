@@ -821,10 +821,17 @@ impl Shard {
                 return;
             }
         }
-        if data.schema_file.is_some() && data.col_levels.is_empty() {
-            // let mut lock = self.compaction_priority.write().unwrap();
-            // *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX
-            // }); return;
+        if data.schema_file.is_some()
+            && self.get_columnar_snap_version() == 0
+            && !data
+                .get_cf(WRITE_CF)
+                .levels
+                .iter()
+                .all(|lh| lh.tables.is_empty())
+        {
+            let mut lock = self.compaction_priority.write().unwrap();
+            *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
+            return;
         }
         if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
@@ -2261,10 +2268,6 @@ impl ColumnarLevels {
                 ColumnarLevel::new(2),
             ],
         }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.levels.iter().all(|l| l.files.is_empty())
     }
 
     pub(crate) fn sort(&mut self) {

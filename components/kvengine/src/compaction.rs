@@ -391,6 +391,10 @@ impl CompactionRequest {
     pub fn inner_end(&self) -> InnerKey<'_> {
         InnerKey::from_outer_end_key(&self.outer_end, self.inner_key_off)
     }
+
+    pub fn get_tag(&self) -> String {
+        format!("[{}:{}:{}]", self.engine_id, self.shard_id, self.shard_ver)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -440,7 +444,7 @@ pub struct ColumnarCompaction {
 pub struct ColumnarMajorCompaction {
     safe_ts: u64,
     l0_tables: Vec<u64>,
-    ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
+    ln_tables: Vec<(usize /* level */, Vec<u64> /* file ids */)>,
     blob_tables: Vec<u64>,
     old_columnar_tables: Vec<(usize /* level */, u64 /* file id */)>,
     schema_file_id: u64,
@@ -1413,25 +1417,18 @@ impl Engine {
             return None;
         }
         let schema_file_id = shard.get_data().schema_file.as_ref().unwrap().get_file_id();
-        let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
         let mut num_ln_files = 0;
-        let shard_cf = data.get_cf(0);
-        let mut ssts_for_cf = vec![];
+        let shard_cf = data.get_cf(WRITE_CF);
+        let mut ln_tables = vec![];
         for lh in &shard_cf.levels {
             if lh.tables.is_empty() {
                 continue;
             }
             num_ln_files += lh.tables.len();
-            ssts_for_cf.push((lh.level, lh.tables.iter().map(|t| t.id()).collect()));
+            ln_tables.push((lh.level, lh.tables.iter().map(|t| t.id()).collect()));
             total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
         }
-        // Set to 1 if there is no l0 tables
-        let mut snap_version = 1;
-        for tbl in data.l0_tbls.iter() {
-            snap_version = snap_version.max(tbl.version());
-        }
-        ln_tables.insert(WRITE_CF, ssts_for_cf);
 
         let mut old_columnar_tables = vec![];
 
@@ -1441,16 +1438,9 @@ impl Engine {
             });
         });
 
-        total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
-        let sst_config = self.opts.table_builder_options;
         let columnar_config = self.opts.columnar_build_options;
-        let bt_config = self.get_blob_table_build_options_or_none(shard);
-        let estimated_num_files = total_size as usize
-            / std::cmp::min(
-                bt_config.map_or(usize::MAX, |bt_config| bt_config.max_blob_table_size),
-                sst_config.max_table_size,
-            );
+        let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(
             &mut req,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
@@ -1458,13 +1448,13 @@ impl Engine {
         );
         let major_compaction = ColumnarMajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
-            l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
+            l0_tables: vec![], // l0 tables will convert in trigger_l0_to_columnar.
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
             old_columnar_tables,
             schema_file_id,
             columnar_config,
-            snap_version,
+            snap_version: 1, // Set snap_version to 1 for major columnar compaction.
         };
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
@@ -3072,7 +3062,6 @@ fn transform_for_columnar(
     let mut file_builder = ColumnarFileBuilder::new(allocate_id(), None);
     let mut cnt = 0;
     for table_id in overlap_tables {
-        info!("transform_for_columnar, table_id: {}", table_id);
         let schema = schema_file.get_table(table_id).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for tbl in tbls {
@@ -3128,16 +3117,21 @@ fn columnar_major_compact(
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version);
     let req = &ctx.req;
+    let tag = req.get_tag();
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    let runtime = ctx.dfs.get_runtime();
-    let schema_file_id = major_compaction.schema_file_id;
-    let schema_file_data = runtime.block_on(ctx.dfs.read_file(
-        schema_file_id,
+    let schema_file_data = load_table_files(
+        &[major_compaction.schema_file_id],
+        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-    ))?;
-    let schema_file = SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_file_data)))?;
+        ctx.local_dir.as_ref(),
+        false,
+    )?
+    .pop()
+    .unwrap();
+    let schema_file = SchemaFile::open(schema_file_data)?;
     let columnar_changes = ret.mut_columnar_change();
+    // TODO: support blob table
     // let _blob_tables = load_blob_tables(fs.clone(),
     // &major_compaction.blob_tables, opts)?;
     let l0_files = load_table_files(
@@ -3163,28 +3157,25 @@ fn columnar_major_compact(
             tbls.push(tbl.clone());
         }
     }
-    if let Some(sstables) = major_compaction.ln_tables.get(&0) {
-        for (_, table_ids) in sstables.iter() {
-            let files = load_table_files(
-                table_ids,
-                fs.clone(),
-                opts,
-                ctx.local_dir.as_ref(),
-                ctx.for_restore,
-            )?;
-            let mut tables = files_to_tables(files, ctx.encryption_key.clone());
-            tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
-            tables.iter().for_each(|tbl| {
-                if smallest.is_none() || smallest.as_ref().unwrap().deref() > tbl.smallest().deref()
-                {
-                    smallest = Some(tbl.smallest().deref().to_vec());
-                }
-                if biggest.is_none() || biggest.as_ref().unwrap().deref() < tbl.biggest().deref() {
-                    biggest = Some(tbl.biggest().deref().to_vec());
-                }
-                tbls.push(tbl.clone());
-            });
-        }
+    for (_, table_ids) in major_compaction.ln_tables.iter() {
+        let files = load_table_files(
+            table_ids,
+            fs.clone(),
+            opts,
+            ctx.local_dir.as_ref(),
+            ctx.for_restore,
+        )?;
+        let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+        tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
+        tables.iter().for_each(|tbl| {
+            if smallest.is_none() || smallest.as_ref().unwrap().deref() > tbl.smallest().deref() {
+                smallest = Some(tbl.smallest().deref().to_vec());
+            }
+            if biggest.is_none() || biggest.as_ref().unwrap().deref() < tbl.biggest().deref() {
+                biggest = Some(tbl.biggest().deref().to_vec());
+            }
+            tbls.push(tbl.clone());
+        });
     }
     if tbls.is_empty() {
         return Ok(ret);
@@ -3219,8 +3210,8 @@ fn columnar_major_compact(
         columnar_changes.mut_table_creates().push(columnar_create);
     }
     info!(
-        "columnar_major_compaction, tbl_changes: {:?}",
-        columnar_changes
+        "{} columnar_major_compaction, tbl_changes: {:?}",
+        tag, columnar_changes
     );
     Ok(ret)
 }
@@ -3352,6 +3343,7 @@ fn compact_columnar_l0_files(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
     ret.set_snap_version(columnar_compaction.snap_version);
+    let tag = ctx.req.get_tag();
     let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
         &[columnar_compaction.schema_file_id],
@@ -3391,7 +3383,8 @@ fn compact_columnar_l0_files(
         .into_iter()
         .partition(|f| f.get_file().size() > COLUMNAR_COMPACTION_MOVE_DOWN_FILE_SIZE);
     info!(
-        "need_move_down: {}, need_compact: {}",
+        "{} need_move_down: {}, need_compact: {}",
+        tag,
         need_move_down.len(),
         need_compact.len()
     );
@@ -3466,6 +3459,10 @@ fn compact_columnar_l0_files(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
+    info!(
+        "{} compact_columnar_l0_files done, tbl_changes: {:?}",
+        tag, tbl_changes
+    );
     Ok(ret)
 }
 
@@ -3476,6 +3473,7 @@ fn compact_columnar_l1_files(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
     ret.set_snap_version(columnar_compaction.snap_version);
+    let tag = ctx.req.get_tag();
     let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
         &[columnar_compaction.schema_file_id],
@@ -3594,7 +3592,10 @@ fn compact_columnar_l1_files(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
-    info!("l1 compaction, tbl_changes: {:?}", tbl_changes);
+    info!(
+        "{} compact_columnar_l1_files done, tbl_changes: {:?}",
+        tag, tbl_changes
+    );
 
     Ok(ret)
 }
