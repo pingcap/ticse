@@ -105,7 +105,6 @@ fn test_restore_keyspace_regression() {
     });
 }
 
-#[ignore]
 #[test]
 fn test_restore_keyspace_with_archive() {
     // Test archiving without `inner_key_off`.
