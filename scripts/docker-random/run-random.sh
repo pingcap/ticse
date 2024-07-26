@@ -76,6 +76,10 @@ for i in $(seq -w 1 100000); do
         rm "$LOG"
         rm -rf "$TMPDIR" || true
     else
+        TIKV_LOG="$TMPDIR"/tikv.log
+        if [ -f "$TIKV_LOG" ]; then
+            grep -E 'CRIT|FATAL' "$TIKV_LOG" >> "$LOG"
+        fi
         mv "$LOG" "$LOG_PATH"/error-logs/
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
             rm -rf "$TMPDIR" || true
