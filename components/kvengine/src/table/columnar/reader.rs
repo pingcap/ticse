@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use api_version::api_v2::TXN_KEY_PREFIX;
+use api_version::api_v2::{KEYSPACE_ID_LEN, TXN_KEY_PREFIX};
 use bytes::Buf;
 use tidb_query_datatype::{
     codec::{
@@ -735,7 +735,11 @@ impl ColumnarRowTableReader {
             keyspace_prefix.extend_from_slice(&row_key);
             keyspace_prefix
         };
-        prefix.truncate(PREFIX_LEN);
+        prefix.truncate(if inner_key_off > 0 {
+            PREFIX_LEN
+        } else {
+            KEYSPACE_ID_LEN + PREFIX_LEN
+        });
         let is_int_handle = get_fixed_size(&schema.handle_column) > 0;
         let default_vals = schema
             .columns
