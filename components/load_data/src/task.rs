@@ -1373,8 +1373,9 @@ impl LoadTaskWorker {
         verify_regions_boundary(&outer_first_key, &outer_last_key, &regions)?;
         debug!("scanned regions {:?}", regions);
         if !success_ranges.is_empty() {
-            let _ = regions.extract_if(|region| {
-                success_ranges.covered(&region.get_region().start_key, &region.get_region().end_key)
+            regions.retain(|region| {
+                !success_ranges
+                    .covered(&region.get_region().start_key, &region.get_region().end_key)
             });
         }
         info!(

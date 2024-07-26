@@ -94,7 +94,6 @@ fn it_works() {
     cluster.stop();
 }
 
-#[ignore]
 #[test]
 fn test_split_regions() {
     test_util::init_log_for_test();
@@ -147,7 +146,7 @@ fn test_split_regions() {
             })
             .collect::<Vec<_>>();
         region_keys.sort();
-        let _ = keys1.extract_if(|k| keys0.contains(k));
+        keys1.retain(|k| !keys0.contains(k));
         assert_eq!(region_keys, keys1);
 
         let mut all_regions = block_on(pd_client.scan_regions(vec![], vec![], 100))
