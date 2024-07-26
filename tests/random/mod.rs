@@ -183,9 +183,8 @@ fn test_random_merge() {
         data_stats.check_data().unwrap();
     }
 
-    cluster.wait_region_version_match();
     data_stats
-        .check_buckets(pd_client.as_ref(), bucket_size_kb * 1024)
+        .check_buckets(pd_client.as_ref(), bucket_size_kb * 1024, &[])
         .unwrap();
     let mut client = cluster.new_client();
     client.verify_data_with_ref_store();
