@@ -966,10 +966,7 @@ impl ClusterDataStats {
             let region_id = region.get_id();
             let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
                 (
-                    format!(
-                        "region not found in cluster, region:{:?}",
-                        &region
-                    ),
+                    "region not found in cluster".to_owned(),
                     Some(region.clone()),
                 )
             })?;
@@ -984,8 +981,8 @@ impl ClusterDataStats {
             if region_pd_version != region_shard_version {
                 return Err((
                     format!(
-                        "region {} version not match, pd: {}, shard: {}",
-                        region_id, region_pd_version, region_shard_version
+                        "version not match, pd: {}, shard: {}",
+                        region_pd_version, region_shard_version
                     ),
                     Some(region),
                 ));
@@ -1005,13 +1002,11 @@ impl ClusterDataStats {
                 if !(0.3..=3.0).contains(&ratio) {
                     return Err((
                         format!(
-                            "region {} buckets {:?}, shard_level_size {}, expected {}, actual {}, region {:?}, shard stats {:?}",
-                            region_id,
+                            "buckets {:?}, shard_level_size {}, expected {}, actual {}, shard stats {:?}",
                             buckets,
                             shard_level_size,
                             expected_bucket_count,
                             actual_bucket_count,
-                            region,
                             region_shard_stats,
                         ),
                         Some(region),
@@ -1019,10 +1014,7 @@ impl ClusterDataStats {
                 };
             } else {
                 return Err((
-                    format!(
-                        "region {} no buckets, shard_level_size {}, region {:?}",
-                        region_id, shard_level_size, region,
-                    ),
+                    format!("no buckets, shard_level_size {}", shard_level_size),
                     Some(region),
                 ));
             }
