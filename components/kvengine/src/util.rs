@@ -352,10 +352,6 @@ pub mod test_util {
             format!("{}key{:06}", self.prefix, i).into_bytes()
         }
 
-        pub fn set_keyspace_id(&mut self, keyspace_id: u32) {
-            self.keyspace_id = keyspace_id;
-        }
-
         pub fn gen_row_inner_key(&self, table_id: i64, i: usize) -> OwnedInnerKey {
             let v = if self.enable_inner_key_off {
                 self.gen_row_key(table_id, i)

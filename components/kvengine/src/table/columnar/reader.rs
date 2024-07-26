@@ -74,7 +74,7 @@ impl ColumnarTableReader {
         let table_meta = columnar_file.get_table(table_id);
         debug_assert_eq!(table_meta.table_id, table_id);
         let file = columnar_file.get_file();
-        let schema = Schema {
+        let mut schema = Schema {
             table_id,
             handle_column: table_meta.handle_column.col_info.clone(),
             version_column: table_meta.version_column.col_info.clone(),
@@ -82,6 +82,7 @@ impl ColumnarTableReader {
             columns,
             pk_col_ids: table_meta.pk_col_ids.clone(),
         };
+        schema.remove_pk_col_from_columns();
         let handle_reader =
             ColumnarColumnReader::new(file.clone(), table_meta.handle_column.clone(), false);
         let version_reader =
@@ -723,10 +724,11 @@ impl ColumnarRowTableReader {
     pub fn new(
         keyspace_id: u32,
         inner_key_off: usize,
-        schema: Schema,
+        mut schema: Schema,
         iter: Box<dyn table::Iterator>,
         check_schema: bool,
     ) -> ColumnarRowTableReader {
+        schema.remove_pk_col_from_columns();
         let mut prefix = if inner_key_off > 0 {
             encode_row_key(schema.table_id, 0)
         } else {
