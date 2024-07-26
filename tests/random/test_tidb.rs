@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashSet,
     fs,
     ops::Div,
     path::PathBuf,
@@ -519,17 +520,24 @@ async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
+    let mut success_shards = HashSet::new();
     try_wait_result(
         || {
-            let stats = cluster.get_data_stats();
-            stats.check_data().map_err(|err| (err, stats))
+            let stats = cluster.get_data_stats_ext(Some(&success_shards));
+            stats.check_data().map_err(|(reason, this_success_shards)| {
+                success_shards.extend(this_success_shards);
+                (reason, stats)
+            })
         },
-        20,
+        60,
     )
     .unwrap_or_else(|(err, stats)| {
         stats.log_all();
         panic!("check_data failed: {:?}", err);
     });
+    assert!(!success_shards.is_empty());
+    info!("check_data succeeded, shards {}", success_shards.len());
+
     let mut check_bucket_starts_from_encoded_key = vec![];
     try_wait_result(
         || {

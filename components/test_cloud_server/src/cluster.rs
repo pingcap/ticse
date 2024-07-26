@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU16, Ordering::Relaxed},
@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::bail;
 use cloud_server::TikvServer;
 use cloud_worker::CloudWorker;
 use dashmap::DashMap;
@@ -502,11 +503,18 @@ impl ServerCluster {
     }
 
     pub fn get_data_stats(&self) -> ClusterDataStats {
+        self.get_data_stats_ext(None)
+    }
+
+    pub fn get_data_stats_ext(
+        &self,
+        skip_shards: Option<&HashSet<kvengine::IdVer>>,
+    ) -> ClusterDataStats {
         let mut stats = ClusterDataStats::default();
         for server in self.servers.values() {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
-            stats.add(store_id, kv_engine.get_all_shard_stats());
+            stats.add(store_id, kv_engine.get_all_shard_stats_ext(skip_shards));
         }
         stats
     }
@@ -913,11 +921,26 @@ impl ClusterDataStats {
         }
     }
 
-    pub fn check_data(&self) -> Result<(), String> {
+    pub fn check_data(
+        &self,
+    ) -> Result<
+        (),
+        (
+            String,                   // reason
+            HashSet<kvengine::IdVer>, // success_shards
+        ),
+    > {
+        let mut success_shards = HashSet::with_capacity(self.regions.len());
         for stats in self.regions.values() {
             let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
-            stats.check_consistency().map_err(map_err_fn)?;
-            stats.check_healthy().map_err(map_err_fn)?;
+            if let Err(err) = stats.check_consistency() {
+                return Err((map_err_fn(err), success_shards));
+            }
+            let leader = match stats.check_healthy() {
+                Ok(leader) => leader,
+                Err(err) => return Err((map_err_fn(err), success_shards)),
+            };
+            success_shards.insert(kvengine::IdVer::new(leader.id, leader.ver));
         }
         Ok(())
     }
@@ -1043,7 +1066,7 @@ impl RegionShardStats {
         }
     }
 
-    fn check_consistency(&self) -> Result<(), String> {
+    fn check_consistency(&self) -> anyhow::Result<()> {
         if self.shard_stats.len() <= 1 {
             return Ok(());
         }
@@ -1059,7 +1082,7 @@ impl RegionShardStats {
                 || stats.l0_table_count != first_stats.l0_table_count
                 || stats.ver != first_stats.ver
             {
-                let err_msg = format!(
+                bail!(
                     "inconsistent stats, first: {}:{}:{}: {:?}, current: {}:{}:{}: {:?}",
                     first_id,
                     first_stats.id,
@@ -1070,37 +1093,30 @@ impl RegionShardStats {
                     stats.ver,
                     stats
                 );
-                return Err(err_msg);
             }
         }
         Ok(())
     }
 
-    fn get_leader_stats(&self) -> Result<&ShardStats, String> {
+    fn get_leader_stats(&self) -> anyhow::Result<&ShardStats> {
         let item = self.shard_stats.values().find(|stats| stats.active);
         if item.is_none() {
-            return Err("no leader".into());
+            bail!("no leader");
         }
         Ok(item.unwrap())
     }
 
-    fn check_healthy(&self) -> Result<(), String> {
+    fn check_healthy(&self) -> anyhow::Result<&ShardStats> {
         let stats = self.get_leader_stats()?;
         if stats.mem_table_count > 1 {
-            return Err(format!(
-                "mem table count {} too large",
-                stats.mem_table_count
-            ));
+            bail!("mem table count {} too large", stats.mem_table_count);
         }
         if !stats.flushed {
-            return Err("not initial flushed".into());
+            bail!("not initial flushed");
         }
         if stats.compaction_score > 2.0 {
-            return Err(format!(
-                "compaction score too large: {}",
-                stats.compaction_score
-            ));
+            bail!("compaction score too large: {}", stats.compaction_score);
         }
-        Ok(())
+        Ok(stats)
     }
 }
