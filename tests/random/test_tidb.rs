@@ -526,25 +526,39 @@ async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen
         },
         20,
     )
-    .expect("check_data failed");
-    cluster.wait_region_version_match();
+    .unwrap_or_else(|(err, stats)| {
+        stats.log_all();
+        panic!("check_data failed: {:?}", err);
+    });
+    let mut check_bucket_starts_from_encoded_key = vec![];
     try_wait_result(
         || {
             // There are still region changes after all schedulers & operators stopped, as
             // tikv-server can also initiate region splits. So during retry, get cluster
             // stats again.
-            // TODO: retry from last failed region.
             let data_stats = cluster.get_data_stats();
-            let res = data_stats
-                .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0);
-            if res.is_err() {
-                warn!("check_buckets failed, err {:?}", res);
+            let res = data_stats.check_buckets(
+                cluster.get_pd_client_ext().as_ref(),
+                REGION_BUCKET_SIZE.0,
+                &check_bucket_starts_from_encoded_key,
+            );
+            if let Err((reason, region)) = &res {
+                warn!(
+                    "check_buckets failed, region {:?}, reason {:?}",
+                    region, reason
+                );
+                if let Some(region) = region {
+                    check_bucket_starts_from_encoded_key = region.start_key.clone();
+                }
             }
             res.map_err(|err| (err, data_stats))
         },
         10,
     )
-    .expect("check_buckets failed");
+    .unwrap_or_else(|(err, stats)| {
+        stats.log_all();
+        panic!("check_buckets failed: {:?}", err);
+    });
 
     if tpc_switch_on {
         check_tpc();

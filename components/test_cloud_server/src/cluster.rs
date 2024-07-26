@@ -19,6 +19,7 @@ use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use kvengine::{dfs::Dfs, ShardStats};
 use kvproto::{
     kvrpcpb::{Mutation, Op},
+    metapb,
     metapb::PeerRole,
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
@@ -535,24 +536,6 @@ impl ServerCluster {
             .collect()
     }
 
-    // Wait shard version match between PD & kvengine.
-    pub fn wait_region_version_match(&self) {
-        let pd_client = self.pd_client.as_ref();
-        let ok = try_wait(
-            || {
-                let data_stats = self.get_data_stats();
-                data_stats.check_region_version_match(pd_client).is_ok()
-            },
-            10,
-        );
-        if !ok {
-            let data_stats = self.get_data_stats();
-            data_stats
-                .check_region_version_match(pd_client)
-                .expect("check_region_version_match failed");
-        }
-    }
-
     pub fn pd_endpoints(&self) -> &[String] {
         self.pd.endpoints().unwrap()
     }
@@ -957,54 +940,38 @@ impl ClusterDataStats {
         }
     }
 
+    pub fn log_all(&self) {
+        self.iter_shard_stats(|store_id, shard_stats| {
+            info!("shard_stats: {}:{:?}", store_id, shard_stats);
+            false
+        });
+    }
+
     fn get_region_shard_stats(&self, region_id: u64) -> Option<&ShardStats> {
         self.regions
             .get(&region_id)
             .map(|stats| stats.shard_stats.values().next().unwrap())
     }
 
-    pub fn check_region_version_match(&self, pd_client: &dyn PdClientExt) -> Result<(), String> {
-        let regions = pd_client.get_all_regions();
-        check_regions_boundary(&[], &[], true, &regions)
-            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
-        for region in &regions {
-            let region_id = region.get_id();
-            let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
-                format!(
-                    "region not found in cluster, region:{:?}, cluster:{:?}",
-                    region, self.regions
-                )
-            })?;
-            if region_shard_stats.total_size == 0 {
-                continue;
-            }
-
-            let region_pd_version = region.get_region_epoch().get_version();
-            let region_shard_version = region_shard_stats.ver;
-            if region_pd_version != region_shard_version {
-                return Err(format!(
-                    "region {} version not match, pd: {}, shard: {}",
-                    region_id, region_pd_version, region_shard_version
-                ));
-            }
-        }
-        Ok(())
-    }
-
     pub fn check_buckets(
         &self,
         pd_client: &dyn PdClientExt,
         bucket_size: u64,
-    ) -> Result<(), String> {
+        starts_from_encoded_key: &[u8],
+    ) -> Result<(), (String /* reason */, Option<metapb::Region>)> {
         let regions = pd_client.get_all_regions();
-        check_regions_boundary(&[], &[], true, &regions)
-            .map_err(|e| format!("check_regions_boundary failed: {:?}", e))?;
-        for region in &regions {
+        check_regions_boundary(starts_from_encoded_key, &[], true, &regions)
+            .map_err(|e| (format!("check_regions_boundary failed: {:?}", e), None))?;
+        for region in regions {
+            if !region.end_key.is_empty() && region.end_key.as_slice() <= starts_from_encoded_key {
+                continue;
+            }
+
             let region_id = region.get_id();
             let region_shard_stats = self.get_region_shard_stats(region_id).ok_or_else(|| {
-                format!(
-                    "region not found in cluster, region:{:?}, cluster:{:?}",
-                    region, self.regions
+                (
+                    "region not found in cluster".to_owned(),
+                    Some(region.clone()),
                 )
             })?;
             let shard_level_size: u64 =
@@ -1012,6 +979,19 @@ impl ClusterDataStats {
             if shard_level_size == 0 {
                 continue;
             }
+
+            let region_pd_version = region.get_region_epoch().get_version();
+            let region_shard_version = region_shard_stats.ver;
+            if region_pd_version != region_shard_version {
+                return Err((
+                    format!(
+                        "version not match, pd: {}, shard: {}",
+                        region_pd_version, region_shard_version
+                    ),
+                    Some(region),
+                ));
+            }
+
             if let Some(buckets) = pd_client.get_buckets(region_id) {
                 for i in 1..buckets.meta.keys.len() {
                     let prev_key = &buckets.meta.keys[i - 1];
@@ -1024,21 +1004,22 @@ impl ClusterDataStats {
                 let actual_bucket_count = buckets.count() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
-                    return Err(format!(
-                        "region {} buckets {:?}, shard_level_size {}, expected {}, actual {}, region {:?}, shard stats {:?}",
-                        region_id,
-                        buckets,
-                        shard_level_size,
-                        expected_bucket_count,
-                        actual_bucket_count,
-                        region,
-                        region_shard_stats,
+                    return Err((
+                        format!(
+                            "buckets {:?}, shard_level_size {}, expected {}, actual {}, shard stats {:?}",
+                            buckets,
+                            shard_level_size,
+                            expected_bucket_count,
+                            actual_bucket_count,
+                            region_shard_stats,
+                        ),
+                        Some(region),
                     ));
                 };
             } else {
-                return Err(format!(
-                    "region {} no buckets, shard_level_size {}, region {:?}",
-                    region_id, shard_level_size, region,
+                return Err((
+                    format!("no buckets, shard_level_size {}", shard_level_size),
+                    Some(region),
                 ));
             }
         }

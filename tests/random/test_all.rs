@@ -456,10 +456,16 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
         },
         20,
     )
-    .expect("check_data failed");
-    cluster.wait_region_version_match();
+    .unwrap_or_else(|(err, stats)| {
+        stats.log_all();
+        panic!("check_data failed: {:?}", err);
+    });
     data_stats
-        .check_buckets(cluster.get_pd_client_ext().as_ref(), REGION_BUCKET_SIZE.0)
+        .check_buckets(
+            cluster.get_pd_client_ext().as_ref(),
+            REGION_BUCKET_SIZE.0,
+            &[],
+        )
         .expect("check_buckets failed");
 
     check_br();
