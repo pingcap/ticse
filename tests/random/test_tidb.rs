@@ -524,10 +524,9 @@ async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen
     try_wait_result(
         || {
             let stats = cluster.get_data_stats_ext(Some(&success_shards));
-            stats.check_data().map_err(|(reason, this_success_shards)| {
-                success_shards.extend(this_success_shards);
-                (reason, stats)
-            })
+            let (res, this_success_shards) = stats.check_data();
+            success_shards.extend(this_success_shards);
+            res.map_err(|err| (err, stats))
         },
         60,
     )

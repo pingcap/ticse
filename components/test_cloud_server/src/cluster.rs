@@ -923,26 +923,23 @@ impl ClusterDataStats {
 
     pub fn check_data(
         &self,
-    ) -> Result<
-        (),
-        (
-            String,                   // reason
-            HashSet<kvengine::IdVer>, // success_shards
-        ),
-    > {
+    ) -> (
+        Result<(), String>,
+        HashSet<kvengine::IdVer>, // success_shards
+    ) {
         let mut success_shards = HashSet::with_capacity(self.regions.len());
         for stats in self.regions.values() {
             let map_err_fn = |e| format!("err {} stats: {:?}", e, stats);
             if let Err(err) = stats.check_consistency() {
-                return Err((map_err_fn(err), success_shards));
+                return (Err(map_err_fn(err)), success_shards);
             }
             let leader = match stats.check_healthy() {
                 Ok(leader) => leader,
-                Err(err) => return Err((map_err_fn(err), success_shards)),
+                Err(err) => return (Err(map_err_fn(err)), success_shards),
             };
             success_shards.insert(kvengine::IdVer::new(leader.id, leader.ver));
         }
-        Ok(())
+        (Ok(()), success_shards)
     }
 
     pub fn check_leader(&self) -> Result<(), String> {

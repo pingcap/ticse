@@ -451,12 +451,11 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     let data_stats = try_wait_result(
         || {
             let stats = cluster.get_data_stats_ext(Some(&success_shards));
-            match stats.check_data() {
+            let (res, this_success_shards) = stats.check_data();
+            success_shards.extend(this_success_shards);
+            match res {
                 Ok(()) => Ok(stats),
-                Err((reason, this_success_shards)) => {
-                    success_shards.extend(this_success_shards);
-                    Err((reason, stats))
-                }
+                Err(err) => Err((err, stats)),
             }
         },
         20,

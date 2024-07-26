@@ -128,7 +128,7 @@ fn test_region_merge_isolated_peer() {
         10
     ));
 
-    cluster.get_data_stats().check_data().unwrap();
+    cluster.get_data_stats().check_data().0.unwrap();
     client.verify_data_with_ref_store();
     cluster.stop();
 }
