@@ -103,6 +103,7 @@ impl SnapAccess {
     }
 
     pub async fn from_change_set(
+        tag: String,
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
         ignore_lock: bool,
@@ -112,6 +113,7 @@ impl SnapAccess {
     ) -> Self {
         let core = Arc::new(
             SnapAccessCore::from_change_set(
+                tag,
                 dfs,
                 change_set,
                 vec![],
@@ -126,6 +128,7 @@ impl SnapAccess {
     }
 
     async fn from_change_set_and_memtable_data(
+        tag: String,
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
@@ -135,6 +138,7 @@ impl SnapAccess {
     ) -> Self {
         let core = Arc::new(
             SnapAccessCore::from_change_set(
+                tag,
                 dfs,
                 change_set,
                 mem_tbls,
@@ -149,6 +153,7 @@ impl SnapAccess {
     }
 
     pub async fn construct_snapshot<'a>(
+        tag: String,
         dfs: Arc<dyn dfs::Dfs>,
         mem_table_data: &[u8],
         snapshot: &[u8],
@@ -180,6 +185,7 @@ impl SnapAccess {
         )
         .await?;
         Ok(Self::from_change_set_and_memtable_data(
+            tag,
             dfs,
             change_set,
             mem_tbls,
@@ -349,6 +355,7 @@ impl SnapAccessCore {
     }
 
     pub async fn from_change_set(
+        tag: String,
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
@@ -358,6 +365,7 @@ impl SnapAccessCore {
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         let shard = Shard::from_change_set(
+            tag,
             dfs,
             change_set,
             mem_tbls,
@@ -1732,7 +1740,7 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot(dfs, &mem_bin, &snap_bin, &master_key, None, txn_chunk_manager)).unwrap();
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), dfs, &mem_bin, &snap_bin, &master_key, None, txn_chunk_manager)).unwrap();
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
