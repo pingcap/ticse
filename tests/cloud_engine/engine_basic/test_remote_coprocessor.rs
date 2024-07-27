@@ -253,7 +253,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool) {
     };
 
     let write_rows = |dag_test: &mut DagTest<'_>, i, j, use_txn_file| {
-        let rows: Vec<_> = (i..j).into_iter().map(make_row).collect();
+        let rows: Vec<_> = (i..j).map(make_row).collect();
         let rows_ref: Vec<_> = rows
             .iter()
             .map(|(id, name, count)| (*id, name.as_deref(), *count))
