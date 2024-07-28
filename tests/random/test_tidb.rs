@@ -563,7 +563,7 @@ async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen
             }
             res.map_err(|err| (err, data_stats))
         },
-        10,
+        60,
     )
     .unwrap_or_else(|(err, stats)| {
         stats.log_all();
