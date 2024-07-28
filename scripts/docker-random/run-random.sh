@@ -53,6 +53,8 @@ export LOG_LEVEL=info
 # Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
 export RUST_LOG="info"
 
+export MEMORY_PROFILE
+
 export USE_TIFLASH
 export TPC_WORKLOAD
 export JEPSEN_WORKLOAD
@@ -65,8 +67,6 @@ for i in $(seq -w 1 100000); do
 
     if [ "$MEMORY_PROFILE" -eq 1 ]; then
         export MALLOC_CONF="prof:true,lg_prof_interval:30,prof_final:true,prof_leak:true,prof_prefix:$TMPDIR/jeprof.out"
-    else
-        export MALLOC_CONF="prof:true,prof_active:false,prof_prefix:$TMPDIR/jeprof.out"
     fi
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
@@ -78,7 +78,7 @@ for i in $(seq -w 1 100000); do
     else
         TIKV_LOG="$TMPDIR"/tikv.log
         if [ -f "$TIKV_LOG" ]; then
-            grep -E 'CRIT|FATAL' "$TIKV_LOG" >> "$LOG"
+            grep -E 'CRIT|FATAL' "$TIKV_LOG" >>"$LOG"
         fi
         mv "$LOG" "$LOG_PATH"/error-logs/
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then

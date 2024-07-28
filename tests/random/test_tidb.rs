@@ -92,6 +92,7 @@ const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset
 
+const HEAP_PROFILE_SWITCH_ENV_KEY: &str = "MEMORY_PROFILE";
 const HEAP_PROFILE_INTERVAL: Duration = Duration::from_secs(5);
 const HEAP_PROFILE_BACKUPS: usize = 30;
 
@@ -129,7 +130,9 @@ fn test_random_with_tidb() {
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
-    let _ = spawn_dump_heap_profile(HEAP_PROFILE_INTERVAL, HEAP_PROFILE_BACKUPS);
+    if env_switch(HEAP_PROFILE_SWITCH_ENV_KEY) {
+        let _ = spawn_dump_heap_profile(HEAP_PROFILE_INTERVAL, HEAP_PROFILE_BACKUPS);
+    }
 
     let start_tidb = {
         let tc = tc.clone();
