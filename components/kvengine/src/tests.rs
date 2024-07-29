@@ -1583,11 +1583,10 @@ fn test_columnar_major_compaction(#[case] enable_inner_key_off: bool) {
     let mut mvcc_reader = snap
         .new_columnar_mvcc_reader(table_id, &schema.columns, 500)
         .unwrap();
+    // Use a random end int handle
+    let end_handle = thread_rng().gen_range(500..2100);
     mvcc_reader
-        .set_handle_range(
-            (0_i64).to_le_bytes().as_ref(),
-            (2100_i64).to_le_bytes().as_ref(),
-        )
+        .set_int_handle_range(0, Some(end_handle))
         .unwrap();
     let mut no_txn_id_schema = schema;
     no_txn_id_schema.txn_id_column = None;
@@ -1611,10 +1610,7 @@ fn test_columnar_major_compaction(#[case] enable_inner_key_off: bool) {
     let mut mvcc_row_reader =
         ColumnarMvccReader::new(Box::new(merged_reader), &no_txn_id_schema, 500);
     mvcc_row_reader
-        .set_handle_range(
-            (0_i64).to_le_bytes().as_ref(),
-            (2100_i64).to_le_bytes().as_ref(),
-        )
+        .set_int_handle_range(0, Some(end_handle))
         .unwrap();
     let mut row_block = Block::new(&no_txn_id_schema);
     let merge_reader_counts = mvcc_row_reader
@@ -1636,8 +1632,8 @@ fn verify_columnar_with_blocks(b1: &Block, b2: &Block) {
         );
         assert_eq!(b1.versions.get_version(i), b2.versions.get_version(i));
         assert_eq!(b1.versions.is_null(i), b2.versions.is_null(i));
-        assert_eq!(b1.versions.is_null(i), b2.columns[0].is_null(i));
-        assert_eq!(b1.versions.is_null(i), b2.columns[1].is_null(i));
+        assert_eq!(b1.columns[0].is_null(i), b2.columns[0].is_null(i));
+        assert_eq!(b1.columns[1].is_null(i), b2.columns[1].is_null(i));
         assert_eq!(
             b1.columns[0].get_value(i).unwrap().get_i64_le(),
             b2.columns[0].get_value(i).unwrap().get_i64_le()
@@ -2386,6 +2382,8 @@ fn new_test_options(
     opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 8 << 10;
     opts.table_builder_options.flush_split_l0 = true;
+    opts.columnar_build_options.max_columnar_table_size = 1024;
+    opts.columnar_build_options.pack_max_row_count = 9;
     opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
