@@ -22,10 +22,7 @@ use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
-use table::{
-    columnar::{ColumnarFile, ColumnarTableReader, Schema},
-    sstable::L0Table,
-};
+use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
 use tikv_util::mpsc;
 
 use crate::{
@@ -1441,36 +1438,25 @@ impl Engine {
                 old_columnar_tables.push((col_level.level, table.get_file().id()));
             });
         });
-        let unconverted_l0s: HashSet<u64> = data
-            .col_levels
-            .unconverted_l0s
-            .iter()
-            .map(|l0| l0.id())
-            .collect();
-        let l0_tables: Vec<L0Table> = data
-            .l0_tbls
-            .iter()
-            .filter(|t| t.get_cf(WRITE_CF).is_some() && !unconverted_l0s.contains(&t.id()))
-            .cloned()
-            .collect();
 
-        let snap_version = l0_tables
+        let snap_version = data
+            .l0_tbls
             .iter()
             .map(|t| t.version())
             .max()
             .unwrap_or(INITIAL_SNAP_VERSION);
-        total_size += l0_tables.iter().map(|t| t.size()).sum::<u64>();
+        total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(
             &mut req,
-            l0_tables.len() + num_ln_files + data.blob_tbl_map.len(),
+            data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
             estimated_num_files,
         );
         let major_compaction = ColumnarMajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
-            l0_tables: l0_tables.iter().map(|t| t.id()).collect(),
+            l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
             old_columnar_tables,
@@ -3138,6 +3124,9 @@ fn columnar_major_compact(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version);
+    // Set row l0s for filter the new flushed l0 tables during apply major
+    // compaction
+    ret.set_row_l0s(major_compaction.l0_tables.clone());
     let req = &ctx.req;
     let tag = req.get_tag();
     let fs = &ctx.dfs;
