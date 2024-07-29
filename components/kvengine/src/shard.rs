@@ -266,6 +266,7 @@ impl Shard {
     }
 
     pub async fn from_change_set(
+        tag: String,
         dfs: Arc<dyn dfs::Dfs>,
         change_set: pb::ChangeSet,
         wb: Option<&mut WriteBatch>,
@@ -320,11 +321,12 @@ impl Shard {
                 let fs = dfs.clone();
                 let tx = result_tx.clone();
                 let fm = fm.clone();
+                let tag = tag.clone();
                 runtime.spawn(async move {
                     let res = fs.read_file(id, opts).await;
-                    tx.send(res.map(|data| (id, fm, Some(data))))
-                        .map_err(|_| "send file data failed")
-                        .unwrap();
+                    if tx.send(res.map(|data| (id, fm, Some(data)))).is_err() {
+                        error!("failed to send result"; "tag" => tag, "file_id" => id);
+                    }
                 });
             }
             msg_count += 1;
@@ -644,19 +646,11 @@ impl Shard {
             }
             TRIM_OVER_BOUND => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.trim_over_bound = true;
-                } else {
-                    pending_ops.trim_over_bound = false;
-                }
+                pending_ops.trim_over_bound = !val.is_empty();
             }
             MANUAL_MAJOR_COMPACTION => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.manual_major_compaction = true;
-                } else {
-                    pending_ops.manual_major_compaction = false;
-                }
+                pending_ops.manual_major_compaction = !val.is_empty();
             }
             _ => {}
         }
