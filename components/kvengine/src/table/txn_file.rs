@@ -164,14 +164,14 @@ impl TxnFile {
         }
         let avg_block_size = total_size / total_blocks;
         let first_chunk = chunks.first().unwrap();
-        let fist_block_idx = first_chunk
+        let first_block_idx = first_chunk
             .index
             .seek_block(txn_ctx.lower_bound().deref())
             .saturating_sub(1);
         let last_chunk = chunks.last().unwrap();
         let last_block_idx = last_chunk.index.seek_block(txn_ctx.upper_bound().deref());
         let overlapped_num_blocks =
-            total_blocks - fist_block_idx - (last_chunk.index.num_blocks - last_block_idx);
+            total_blocks - first_block_idx - (last_chunk.index.num_blocks - last_block_idx);
         let size = avg_block_size * overlapped_num_blocks;
         Ok(Self {
             inner: Arc::new(TxnFileInner::new(id, chunks, txn_ctx, size)),
