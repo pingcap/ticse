@@ -9,6 +9,7 @@ mod test_tidb;
 mod test_txn_file;
 
 use std::{
+    collections::HashSet,
     str::FromStr,
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
@@ -32,7 +33,7 @@ use test_cloud_server::{
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
     tidb::TidbCluster,
-    ServerCluster,
+    try_wait_result, ServerCluster,
 };
 use test_pd_client::TestPdClient;
 use tikv::config::TikvConfig;
@@ -529,4 +530,50 @@ pub(crate) fn env_switch(env_key: &str) -> bool {
         .map(|s| s.parse().unwrap())
         .unwrap_or(1)
         > 0
+}
+
+pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, timeout: Duration) {
+    let mut success_shards = HashSet::new();
+    try_wait_result(
+        || {
+            let stats = cluster.get_data_stats_ext(Some(&success_shards));
+            let (res, this_success_shards) = stats.check_data();
+            success_shards.extend(this_success_shards);
+            res.map_err(|err| (err, stats))
+        },
+        timeout.as_secs() as usize,
+    )
+    .unwrap_or_else(|(err, stats)| {
+        stats.log_all();
+        panic!("check_data failed: {:?}", err);
+    });
+    assert!(!success_shards.is_empty());
+    info!("check_data succeeded, shards {}", success_shards.len());
+
+    let mut starts_from_encoded_key = vec![];
+    try_wait_result(
+        || {
+            let data_stats = cluster.get_data_stats();
+            let res = data_stats.check_buckets(
+                cluster.get_pd_client_ext().as_ref(),
+                bucket_size,
+                &starts_from_encoded_key,
+            );
+            if let Err((reason, region)) = &res {
+                warn!(
+                    "check_buckets failed, region {:?}, reason {:?}",
+                    region, reason
+                );
+                if let Some(region) = region {
+                    starts_from_encoded_key = region.start_key.clone();
+                }
+            }
+            res.map_err(|err| (err, data_stats))
+        },
+        timeout.as_secs() as usize,
+    )
+    .unwrap_or_else(|(err, stats)| {
+        stats.log_all();
+        panic!("check_buckets failed: {:?}", err);
+    });
 }

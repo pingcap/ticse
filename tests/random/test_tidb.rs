@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashSet,
     fs,
     ops::Div,
     path::PathBuf,
@@ -17,8 +16,7 @@ use pd_client::{
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
-    oss::prepare_dfs, tidb::*, tikv_worker_cop_url, tpc::*, try_wait_async, try_wait_result,
-    ServerCluster,
+    oss::prepare_dfs, tidb::*, tikv_worker_cop_url, tpc::*, try_wait_async, ServerCluster,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -523,52 +521,7 @@ async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
-    let mut success_shards = HashSet::new();
-    try_wait_result(
-        || {
-            let stats = cluster.get_data_stats_ext(Some(&success_shards));
-            let (res, this_success_shards) = stats.check_data();
-            success_shards.extend(this_success_shards);
-            res.map_err(|err| (err, stats))
-        },
-        60,
-    )
-    .unwrap_or_else(|(err, stats)| {
-        stats.log_all();
-        panic!("check_data failed: {:?}", err);
-    });
-    assert!(!success_shards.is_empty());
-    info!("check_data succeeded, shards {}", success_shards.len());
-
-    let mut check_bucket_starts_from_encoded_key = vec![];
-    try_wait_result(
-        || {
-            // There are still region changes after all schedulers & operators stopped, as
-            // tikv-server can also initiate region splits. So during retry, get cluster
-            // stats again.
-            let data_stats = cluster.get_data_stats();
-            let res = data_stats.check_buckets(
-                cluster.get_pd_client_ext().as_ref(),
-                REGION_BUCKET_SIZE.0,
-                &check_bucket_starts_from_encoded_key,
-            );
-            if let Err((reason, region)) = &res {
-                warn!(
-                    "check_buckets failed, region {:?}, reason {:?}",
-                    region, reason
-                );
-                if let Some(region) = region {
-                    check_bucket_starts_from_encoded_key = region.start_key.clone();
-                }
-            }
-            res.map_err(|err| (err, data_stats))
-        },
-        60,
-    )
-    .unwrap_or_else(|(err, stats)| {
-        stats.log_all();
-        panic!("check_buckets failed: {:?}", err);
-    });
+    verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(60));
 
     if tpc_switch_on {
         check_tpc();

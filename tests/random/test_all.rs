@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashSet,
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
@@ -20,8 +19,7 @@ use pd_client::PdClient;
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
-    client::ClusterClientOptions, oss::prepare_dfs, tidb::TidbCluster, try_wait_result,
-    ServerCluster,
+    client::ClusterClientOptions, oss::prepare_dfs, tidb::TidbCluster, ServerCluster,
 };
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
@@ -447,33 +445,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
-    let mut success_shards = HashSet::new();
-    let data_stats = try_wait_result(
-        || {
-            let stats = cluster.get_data_stats_ext(Some(&success_shards));
-            let (res, this_success_shards) = stats.check_data();
-            success_shards.extend(this_success_shards);
-            match res {
-                Ok(()) => Ok(stats),
-                Err(err) => Err((err, stats)),
-            }
-        },
-        20,
-    )
-    .unwrap_or_else(|(err, stats)| {
-        stats.log_all();
-        panic!("check_data failed: {:?}", err);
-    });
-    assert!(!success_shards.is_empty());
-    info!("check_data succeeded, shards {}", success_shards.len());
-
-    data_stats
-        .check_buckets(
-            cluster.get_pd_client_ext().as_ref(),
-            REGION_BUCKET_SIZE.0,
-            &[],
-        )
-        .expect("check_buckets failed");
+    verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(30));
 
     check_br();
     check_load_data();
