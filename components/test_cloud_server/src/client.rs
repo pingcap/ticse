@@ -408,6 +408,8 @@ impl ClusterClient {
                     value,
                 });
             }
+
+            mutations.sort_by(|a, b| a.key.cmp(&b.key));
         }
         let first = mutations.first().unwrap().clone();
         let txn_muts = block_on(TxnMutations::build(

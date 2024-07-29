@@ -70,7 +70,7 @@ pub(crate) fn spawn_txn_file_write(
                     user_key.extend_from_slice(format!("{:02}", thread_idx).as_bytes());
                     keyspace::make_key(keyspace_id, table_id, &user_key)
                 };
-                // Generate index: start_ts -> primary_key
+                // Generate index: start_ts -> first_key
                 let gen_index = move |start_ts: u64, muts: &[Mutation]| -> Vec<(Bytes, Bytes)> {
                     let key =
                         keyspace::make_index_key(keyspace_id, table_id, &start_ts.to_be_bytes())
