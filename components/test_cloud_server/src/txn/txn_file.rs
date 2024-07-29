@@ -58,14 +58,9 @@ impl TxnFileHelper {
         let mut keys = vec![];
 
         for m in muts {
-            keys.push(m.key.clone());
-            let inner_key = m.key.slice(DEFAULT_INNER_KEY_OFFSET..);
+            let key = m.key.slice(DEFAULT_INNER_KEY_OFFSET..);
             if !buf.is_empty()
-                && buf.len()
-                    + inner_key.len()
-                    + m.value.len()
-                    + TXN_ENTRY_OVERHEAD
-                    + TXN_CHUNK_OVERHEAD
+                && buf.len() + key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
                     > self.max_chunk_size
             {
                 let buf_to_flush =
@@ -77,8 +72,10 @@ impl TxnFileHelper {
                 });
             }
 
-            buf.put_u16_le(inner_key.len() as u16);
-            buf.put(inner_key);
+            keys.push(m.key.clone());
+
+            buf.put_u16_le(key.len() as u16);
+            buf.put(key);
             buf.put_u8(m.op as u8);
             buf.put_u32_le(m.value.len() as u32);
             buf.put(m.value);
