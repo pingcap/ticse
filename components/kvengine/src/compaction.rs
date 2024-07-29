@@ -22,7 +22,10 @@ use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
-use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
+use table::{
+    columnar::{ColumnarFile, ColumnarTableReader, Schema},
+    sstable::L0Table,
+};
 use tikv_util::mpsc;
 
 use crate::{
@@ -56,6 +59,7 @@ const COLUMNAR_COMPACTION_MOVE_DOWN_FILE_SIZE: u64 = 16 * 1024 * 1024;
 
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
+const INITIAL_SNAP_VERSION: u64 = 1;
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -1407,7 +1411,7 @@ impl Engine {
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
         info!("trigger_major_compaction for {}", shard.tag());
-        let mut req = self.new_compact_request_with_shard(shard, -1, 0);
+        let mut req = self.new_compact_request_with_shard(shard, WRITE_CF as isize, 0);
         let data = shard.get_data();
         if data.schema_file.is_none() {
             warn!(
@@ -1437,24 +1441,42 @@ impl Engine {
                 old_columnar_tables.push((col_level.level, table.get_file().id()));
             });
         });
+        let unconverted_l0s: HashSet<u64> = data
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|l0| l0.id())
+            .collect();
+        let l0_tables: Vec<L0Table> = data
+            .l0_tbls
+            .iter()
+            .filter(|t| t.get_cf(WRITE_CF).is_some() && !unconverted_l0s.contains(&t.id()))
+            .cloned()
+            .collect();
 
+        let snap_version = l0_tables
+            .iter()
+            .map(|t| t.version())
+            .max()
+            .unwrap_or(INITIAL_SNAP_VERSION);
+        total_size += l0_tables.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(
             &mut req,
-            data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
+            l0_tables.len() + num_ln_files + data.blob_tbl_map.len(),
             estimated_num_files,
         );
         let major_compaction = ColumnarMajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
-            l0_tables: vec![], // l0 tables will convert in trigger_l0_to_columnar.
+            l0_tables: l0_tables.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
             old_columnar_tables,
             schema_file_id,
             columnar_config,
-            snap_version: 1, // Set snap_version to 1 for major columnar compaction.
+            snap_version,
         };
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
@@ -1490,7 +1512,7 @@ impl Engine {
             store_bool(&shard.compacting, false);
             return None;
         }
-        let mut req = self.new_compact_request_with_shard(shard, -1, 0);
+        let mut req = self.new_compact_request_with_shard(shard, WRITE_CF as isize, 0);
         let mut total_size = 0;
         let mut smallest = l0_tbls[0].get_smallest();
         let mut biggest = l0_tbls[0].get_biggest();

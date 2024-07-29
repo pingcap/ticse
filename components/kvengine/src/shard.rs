@@ -2,7 +2,7 @@
 
 use std::{
     cmp,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     iter::Iterator,
     ops::Deref,
@@ -821,19 +821,16 @@ impl Shard {
                 return;
             }
         }
-        if data.schema_file.is_some()
-            && self.get_columnar_snap_version() == 0
-            && !data
-                .get_cf(WRITE_CF)
-                .levels
-                .iter()
-                .all(|lh| lh.tables.is_empty())
-        {
+        if data.has_files_need_major_compact() && self.get_columnar_snap_version() == 0 {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
             return;
         }
-        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+        // ColumnarMajor compaction must be done before converting L0 to columnar.
+        if data.schema_file.is_some()
+            && !data.col_levels.unconverted_l0s.is_empty()
+            && self.get_columnar_snap_version() > 0
+        {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::L0ToColumnar);
             return;
@@ -1416,6 +1413,27 @@ impl ShardDataCore {
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
         let mem_table_size = self.get_mem_table_size();
         self.limiter.update_usage(tag, mem_table_size);
+    }
+
+    pub fn has_files_need_major_compact(&self) -> bool {
+        if self.schema_file.is_none() {
+            return false;
+        }
+        let unconverted_l0s: HashSet<u64> = self
+            .col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|l0| l0.id())
+            .collect();
+        self.l0_tbls
+            .iter()
+            .filter(|tbl| tbl.get_cf(WRITE_CF).is_some())
+            .any(|tbl| !unconverted_l0s.contains(&tbl.id()))
+            || self
+                .get_cf(WRITE_CF)
+                .levels
+                .iter()
+                .any(|l| !l.tables.is_empty())
     }
 }
 
