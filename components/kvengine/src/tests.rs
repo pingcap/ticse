@@ -1595,7 +1595,7 @@ fn test_columnar_major_compaction(#[case] enable_inner_key_off: bool) {
     info!("mvcc_reader read block with {} rows", mvcc_reader_counts);
     let inner_key_off = if enable_inner_key_off { 4 } else { 0 };
     let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
-    for tbl in vec![l1_tbl_0, l1_tbl_1, l2_tbl_0, l2_tbl_1] {
+    for tbl in [l1_tbl_0, l1_tbl_1, l2_tbl_0, l2_tbl_1] {
         let iter = tbl.new_iterator(false, false);
         let reader = ColumnarRowTableReader::new(
             keyspace_id,

@@ -821,10 +821,7 @@ impl Shard {
             return;
         }
         // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if data.schema_file.is_some()
-            && !data.col_levels.unconverted_l0s.is_empty()
-            && self.get_columnar_snap_version() > 0
-        {
+        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::L0ToColumnar);
             return;

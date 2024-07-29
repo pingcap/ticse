@@ -595,17 +595,15 @@ impl ColumnarMergeReader {
         }
         let mut second_handle = if self.heap.len() >= 3 {
             if first.block.handles.fixed_size > 0 {
-                if self.heap[1].handle().get_i64_le() < self.heap[2].handle().get_i64_le() {
+                if self.heap[1].int_handle() < self.heap[2].int_handle() {
                     self.heap[1].handle()
                 } else {
                     self.heap[2].handle()
                 }
+            } else if self.heap[1].handle() < self.heap[2].handle() {
+                self.heap[1].handle()
             } else {
-                if self.heap[1].handle() < self.heap[2].handle() {
-                    self.heap[1].handle()
-                } else {
-                    self.heap[2].handle()
-                }
+                self.heap[2].handle()
             }
         } else {
             self.heap[1].handle()

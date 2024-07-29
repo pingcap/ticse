@@ -302,7 +302,7 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(l0s.as_slice());
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
-            if old_data.schema_file.is_some() {
+            if old_data.schema_file.is_some() && shard.get_columnar_snap_version() > 0 {
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
             }
 
