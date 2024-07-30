@@ -31,7 +31,6 @@ impl SkipListExt {
         }
     }
 
-    // Note: `txn_files` must be order by version DESC.
     #[must_use]
     pub fn add_txn_files(&self, txn_files: &[TxnFile]) -> Self {
         debug!(
@@ -41,6 +40,7 @@ impl SkipListExt {
         let mut new_txn_files = Vec::with_capacity(self.txn_files.len() + txn_files.len());
         new_txn_files.extend_from_slice(txn_files);
         new_txn_files.extend_from_slice(&self.txn_files);
+        new_txn_files.sort_by(|a, b| b.version().cmp(&a.version()));
         Self {
             skl: self.skl.clone(),
             txn_files: new_txn_files,
