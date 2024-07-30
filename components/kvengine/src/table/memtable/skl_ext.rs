@@ -81,7 +81,7 @@ impl SkipListExt {
     ) -> Option<Value> {
         for txn_file in &self.txn_files {
             if txn_file.version() > version {
-                return None;
+                continue;
             }
             let (op, val) = txn_file.get_value(key, outer_owner);
             if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST {
@@ -136,7 +136,7 @@ impl SkipListExt {
 
     pub fn data_max_ts(&self) -> u64 {
         let mut max_ts = self.skl.data_max_ts();
-        for txn_file in &self.txn_files {
+        if let Some(txn_file) = self.txn_files.first() {
             max_ts = std::cmp::max(max_ts, txn_file.version())
         }
         max_ts

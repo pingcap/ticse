@@ -1078,7 +1078,7 @@ impl ShardMeta {
             shard.get_write_sequence(),
             shard.get_data().get_lock_txn_files(),
         );
-        info!("{} recover txn file locks from shard", self.tag(); "locks" => ?self.txn_file_locks);
+        debug!("{} recover txn file locks from shard", self.tag(); "locks" => ?self.txn_file_locks);
     }
 }
 
