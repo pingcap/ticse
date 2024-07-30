@@ -240,7 +240,10 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    self.write_txn_file_ref(&shard, v.chunk());
+                    let need_switch = self.write_txn_file_ref(&shard, v.chunk());
+                    if need_switch {
+                        wb.set_switch_mem_table();
+                    }
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();
@@ -267,7 +270,7 @@ impl Engine {
         }
     }
 
-    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) {
+    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) -> bool {
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.merge_from_bytes(v).unwrap();
         debug_assert_eq!(txn_file_refs.txn_file_refs.len(), 1);
@@ -306,6 +309,7 @@ impl Engine {
             old_data.col_levels.clone(),
         );
         shard.set_data(data);
+        is_commit
     }
 
     fn merge_txn_file_ref(
