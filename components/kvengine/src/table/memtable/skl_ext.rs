@@ -119,18 +119,25 @@ impl SkipListExt {
     }
 
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
+        let mut tf_val = None;
         for txn_file in &self.txn_files {
             let (op, val) = txn_file.get_value(key, outer_owner);
             if val.is_valid() && val.version >= version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
             {
-                return val;
+                tf_val = Some(val);
+                break;
             }
         }
         let v = self.skl.get_newer(key.deref(), version);
         if v.is_valid() {
+            if let Some(tf_val) = tf_val {
+                if tf_val.version > v.version {
+                    return tf_val;
+                }
+            }
             return encode_val_to_outer_val_owner(v, outer_owner);
         }
-        Value::new()
+        tf_val.unwrap_or_else(|| Value::new())
     }
 
     pub fn data_max_ts(&self) -> u64 {
