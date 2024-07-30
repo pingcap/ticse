@@ -919,10 +919,13 @@ impl ClusterDataStats {
 
     pub fn check_data(
         &self,
-    ) -> (
-        Result<(), Vec<String>>,
-        HashSet<kvengine::IdVer>, // success_shards
-    ) {
+    ) -> Result<
+        (),
+        (
+            Vec<String>,              // error reasons
+            HashSet<kvengine::IdVer>, // success_shards
+        ),
+    > {
         let mut success_shards = HashSet::with_capacity(self.regions.len());
         let mut errs = vec![];
         for stats in self.regions.values() {
@@ -941,9 +944,9 @@ impl ClusterDataStats {
             success_shards.insert(kvengine::IdVer::new(leader.id, leader.ver));
         }
         if errs.is_empty() {
-            (Ok(()), success_shards)
+            Ok(())
         } else {
-            (Err(errs), success_shards)
+            Err((errs, success_shards))
         }
     }
 
