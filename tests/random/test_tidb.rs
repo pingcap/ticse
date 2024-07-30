@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fs,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -392,7 +391,7 @@ fn prepare_cluster(
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.remote_worker_addr = cop_worker_url.clone();
         conf.kvengine.remote_coprocessor_addr = cop_worker_url;
-        conf.kvengine.remote_coprocessor_min_blocks_size = 1 * 1024 * 1024;
+        conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
         conf.storage.flow_control.enable = true;
         conf.gc.enable_safe_point_v2 = true;
     };
