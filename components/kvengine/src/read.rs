@@ -256,15 +256,13 @@ impl SnapAccess {
         txn_chunk_manager: TxnChunkManager,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<CfTable>> {
-        let mut mem_tbls = vec![CfTable::new()];
+        let mut mem_tbl = CfTable::new();
 
         // Skiplists:
         let mem_size = mem_data.get_u64_le() as usize;
         let skl_data = &mem_data[..mem_size];
         mem_data.advance(mem_size);
-
-        let mem_tbl = mem_tbls.last_mut().unwrap();
-        Self::construct_skip_list(skl_data, inner_key_off, mem_tbl)?;
+        Self::construct_skip_list(skl_data, inner_key_off, &mut mem_tbl)?;
 
         // Txn file refs:
         let msg_len = mem_data.get_u32_le() as usize;
@@ -286,21 +284,14 @@ impl SnapAccess {
             })
             .await
             .unwrap()?;
-
-        for (idx, txn_file) in txn_files.into_iter().enumerate() {
-            if idx > 0 {
-                // TODO: write to the same CfTable when multiple txn files is supported.
-                mem_tbls.push(CfTable::new());
-            }
-            mem_tbls[idx] = mem_tbls[idx].add_write_cf_txn_files(txn_file);
-        }
+        mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
 
         debug_assert!(
             mem_data.is_empty(),
             "mem_data: {:?}",
             LogValue::value(mem_data)
         );
-        Ok(mem_tbls)
+        Ok(vec![mem_tbl])
     }
 }
 
@@ -988,12 +979,15 @@ impl SnapAccessCore {
         let mut txn_file_refs = TxnFileRefs::default();
         for mem_tbl in &self.data.mem_tbls {
             let skl_ext = mem_tbl.get_cf(cf);
-            if let Some(txn_file_ref) = skl_ext
-                .get_txn_file()
-                .and_then(|txn_file| txn_file.to_txn_file_ref(Some(ranges)))
+
+            for txn_file_ref in skl_ext
+                .get_txn_files()
+                .into_iter()
+                .filter_map(|txn_file| txn_file.to_txn_file_ref(Some(ranges)))
             {
                 txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
             }
+
             let skl = skl_ext.get_skl();
             if !skl.is_empty() {
                 skls.push(skl);
@@ -1643,7 +1637,8 @@ mod tests {
         prop_oneof![
             (prop::collection::vec(1..MAX_I, 0..=20usize), any::<bool>())
                 .prop_map(|(batch, switch)| MemTableOp::WriteBatch(batch, switch)),
-            prop::collection::vec(1..MAX_I, 0..=20usize).prop_map(MemTableOp::WriteTxnFile),
+            (prop::collection::vec(1..MAX_I, 0..=20usize), any::<bool>())
+                .prop_map(|(batch, switch)| MemTableOp::WriteTxnFile(batch, switch)),
         ]
     }
 
@@ -1693,7 +1688,7 @@ mod tests {
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
 
-            let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(is) if !is.is_empty()));
+            let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(is, _) if !is.is_empty()));
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
@@ -1761,7 +1756,7 @@ mod tests {
     #[derive(Debug, Clone)]
     enum MemTableOp {
         WriteBatch(Vec<usize>, bool /* switch */),
-        WriteTxnFile(Vec<usize>),
+        WriteTxnFile(Vec<usize>, bool /* switch */),
     }
 
     #[derive(Default, Debug)]
@@ -1840,7 +1835,7 @@ mod tests {
                         switch_mem_table(&mut mem_tbls);
                     }
                 }
-                MemTableOp::WriteTxnFile(mut is) => {
+                MemTableOp::WriteTxnFile(mut is, switch) => {
                     is.sort();
                     is.dedup();
                     let mut txn_chunks = vec![];
@@ -1884,8 +1879,10 @@ mod tests {
                             upper_bound,
                         );
                         let txn_file = TxnFile::new(id, txn_chunks, txn_ctx).unwrap();
-                        mem_tbls[0] = mem_tbls[0].add_write_cf_txn_files(txn_file);
-                        switch_mem_table(&mut mem_tbls);
+                        mem_tbls[0] = mem_tbls[0].add_write_cf_txn_files(&[txn_file]);
+                        if switch {
+                            switch_mem_table(&mut mem_tbls);
+                        }
                     }
                 }
             }
