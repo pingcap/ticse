@@ -240,10 +240,10 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    let need_switch = self.write_txn_file_ref(&shard, v.chunk());
-                    if need_switch {
-                        wb.set_switch_mem_table();
-                    }
+                    let _need_switch = self.write_txn_file_ref(&shard, v.chunk());
+                    // if need_switch {
+                    //     wb.set_switch_mem_table();
+                    // }
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();
