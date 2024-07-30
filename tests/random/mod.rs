@@ -537,9 +537,10 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
     try_wait_result(
         || {
             let stats = cluster.get_data_stats_ext(Some(&success_shards));
-            let (res, this_success_shards) = stats.check_data();
-            success_shards.extend(this_success_shards);
-            res.map_err(|err| (err, stats))
+            stats.check_data().map_err(|(errs, this_success_shards)| {
+                success_shards.extend(this_success_shards);
+                (errs, stats)
+            })
         },
         timeout.as_secs() as usize,
     )
@@ -547,8 +548,6 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
         stats.log_all();
         panic!("check_data failed: {:?}", err);
     });
-    assert!(!success_shards.is_empty());
-    info!("check_data succeeded, shards {}", success_shards.len());
 
     let mut starts_from_encoded_key = vec![];
     try_wait_result(

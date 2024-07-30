@@ -923,10 +923,13 @@ impl ClusterDataStats {
 
     pub fn check_data(
         &self,
-    ) -> (
-        Result<(), Vec<String>>,
-        HashSet<kvengine::IdVer>, // success_shards
-    ) {
+    ) -> Result<
+        (),
+        (
+            Vec<String>,              // error reasons
+            HashSet<kvengine::IdVer>, // success_shards
+        ),
+    > {
         let mut success_shards = HashSet::with_capacity(self.regions.len());
         let mut errs = vec![];
         for stats in self.regions.values() {
@@ -945,9 +948,9 @@ impl ClusterDataStats {
             success_shards.insert(kvengine::IdVer::new(leader.id, leader.ver));
         }
         if errs.is_empty() {
-            (Ok(()), success_shards)
+            Ok(())
         } else {
-            (Err(errs), success_shards)
+            Err((errs, success_shards))
         }
     }
 
@@ -988,7 +991,7 @@ impl ClusterDataStats {
         bucket_size: u64,
         starts_from_encoded_key: &[u8],
     ) -> Result<(), (String /* reason */, Option<metapb::Region>)> {
-        let regions = pd_client.get_all_regions();
+        let regions = pd_client.get_all_regions(); // TODO: get regions from `starts_from_encoded_key`.
         check_regions_boundary(starts_from_encoded_key, &[], true, &regions)
             .map_err(|e| (format!("check_regions_boundary failed: {:?}", e), None))?;
         for region in regions {
