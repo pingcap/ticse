@@ -19,21 +19,3 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("read {} fail: {}", path, e))?;
     Ok(buf)
 }
-
-// Re-define some heap profiling functions because heap-profiling is not enabled
-// for tests.
-#[cfg(test)]
-mod test_utils {
-    use std::sync::Mutex;
-
-    use lazy_static::lazy_static;
-    use tikv_alloc::error::ProfResult;
-
-    lazy_static! {
-        pub static ref TEST_PROFILE_MUTEX: Mutex<()> = Mutex::new(());
-    }
-
-    pub fn dump_prof(_: &str) -> ProfResult<()> {
-        Ok(())
-    }
-}
