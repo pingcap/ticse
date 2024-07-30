@@ -8,7 +8,7 @@ use crate::{
         memtable::{Hint, SkipList, WriteBatch},
         new_merge_iterator,
         txn_file::{SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_LOCK},
-        InnerKey, Value, OP_INSERT,
+        InnerKey, Value,
     },
     Iterator, SnapAccess,
 };
@@ -90,6 +90,29 @@ impl SkipListExt {
         None
     }
 
+    #[inline]
+    fn merge_skl_and_txn_file_value(
+        &self,
+        skl_val: Value,
+        txn_val: Option<Value>,
+        outer_owner: &mut Vec<u8>,
+    ) -> Value {
+        let skl_is_valid = skl_val.is_valid();
+        match (skl_is_valid, txn_val) {
+            (true, Some(txn_v)) => {
+                debug_assert!(skl_val.version != txn_v.version);
+                if skl_val.version > txn_v.version {
+                    encode_val_to_outer_val_owner(skl_val, outer_owner)
+                } else {
+                    txn_v
+                }
+            }
+            (true, None) => encode_val_to_outer_val_owner(skl_val, outer_owner),
+            (false, Some(txn_v)) => txn_v,
+            (false, None) => Value::new(),
+        }
+    }
+
     pub fn get_with_hint(
         &self,
         key: InnerKey<'_>,
@@ -97,49 +120,30 @@ impl SkipListExt {
         h: &mut Hint,
         outer_owner: &mut Vec<u8>,
     ) -> Value {
-        if let Some(v) = self.try_get_from_txn_file(key, version, outer_owner) {
-            return v;
-        }
-        let v = self.skl.get_with_hint(key.deref(), version, h);
-        if v.is_valid() {
-            return encode_val_to_outer_val_owner(v, outer_owner);
-        }
-        Value::new()
+        let txn_val = self.try_get_from_txn_file(key, version, outer_owner);
+        let skl_val = self.skl.get_with_hint(key.deref(), version, h);
+        self.merge_skl_and_txn_file_value(skl_val, txn_val, outer_owner)
     }
 
     pub fn get(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        if let Some(v) = self.try_get_from_txn_file(key, version, outer_owner) {
-            return v;
-        }
-        let v = self.skl.get(key.deref(), version);
-        if v.is_valid() {
-            return encode_val_to_outer_val_owner(v, outer_owner);
-        }
-        Value::new()
+        let txn_val = self.try_get_from_txn_file(key, version, outer_owner);
+        let skl_val = self.skl.get(key.deref(), version);
+        self.merge_skl_and_txn_file_value(skl_val, txn_val, outer_owner)
     }
 
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        let skl_v = self.skl.get_newer(key.deref(), version);
-        let skl_is_valid = skl_v.is_valid();
-
+        let mut txn_val = None;
         for txn_file in &self.txn_files {
             let (op, val) = txn_file.get_value(key, outer_owner);
-            if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST && op != OP_INSERT {
-                if skl_is_valid && skl_v.version >= val.version {
-                    debug_assert!(skl_v.version != val.version);
-                    return encode_val_to_outer_val_owner(skl_v, outer_owner);
-                } else if val.version >= version {
-                    return val;
-                } else {
-                    break;
+            if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST {
+                if val.version >= version {
+                    txn_val = Some(val);
                 }
+                break;
             }
         }
-
-        if skl_is_valid {
-            return encode_val_to_outer_val_owner(skl_v, outer_owner);
-        }
-        Value::new()
+        let skl_val = self.skl.get_newer(key.deref(), version);
+        self.merge_skl_and_txn_file_value(skl_val, txn_val, outer_owner)
     }
 
     pub fn data_max_ts(&self) -> u64 {

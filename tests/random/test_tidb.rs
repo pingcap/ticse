@@ -371,7 +371,7 @@ fn prepare_cluster(
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
     let update_conf_fn = move |node_id: u16, conf: &mut TikvConfig| {
-        // let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
+        let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
         conf.dfs = (*dfs_config).clone();
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
@@ -390,9 +390,9 @@ fn prepare_cluster(
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        // conf.kvengine.remote_worker_addr = cop_worker_url.clone();
-        // conf.kvengine.remote_coprocessor_addr = cop_worker_url;
-        // conf.kvengine.remote_coprocessor_min_blocks_size = 1 * 1024 * 1024;
+        conf.kvengine.remote_worker_addr = cop_worker_url.clone();
+        conf.kvengine.remote_coprocessor_addr = cop_worker_url;
+        conf.kvengine.remote_coprocessor_min_blocks_size = 1 * 1024 * 1024;
         conf.storage.flow_control.enable = true;
         conf.gc.enable_safe_point_v2 = true;
     };
