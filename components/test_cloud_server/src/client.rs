@@ -220,7 +220,7 @@ pub enum CommitAction {
     AsyncCommit(Duration /* delay */),
 }
 
-// Note: the key should be global unique to make ref store deterministic.
+// Note: the index keys should be global unique to make ref store deterministic.
 pub type GenIndexFn = Box<dyn Fn(u64 /* start_ts */, &[Mutation]) -> Vec<(Bytes, Bytes)>>;
 
 pub struct MutateOptions {
@@ -408,6 +408,8 @@ impl ClusterClient {
                     value,
                 });
             }
+
+            mutations.sort_by(|a, b| a.key.cmp(&b.key));
         }
         let first = mutations.first().unwrap().clone();
         let txn_muts = block_on(TxnMutations::build(
@@ -2320,7 +2322,7 @@ impl TxnMutations {
         region_chunks.sort_by(|a, b| {
             a.0.start_key()
                 .cmp(b.0.start_key())
-                .then_with(|| a.1[0].outer_smallest().cmp(&b.1[0].outer_smallest()))
+                .then_with(|| a.1[0].outer_smallest().cmp(b.1[0].outer_smallest()))
         });
         info!("group_txn_chunks_by_regions"; "region_chunks" => ?region_chunks);
         region_chunks
