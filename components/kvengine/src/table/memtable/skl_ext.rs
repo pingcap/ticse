@@ -8,7 +8,7 @@ use crate::{
         memtable::{Hint, SkipList, WriteBatch},
         new_merge_iterator,
         txn_file::{SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_LOCK},
-        InnerKey, Value,
+        InnerKey, Value, OP_INSERT,
     },
     Iterator, SnapAccess,
 };
@@ -119,25 +119,27 @@ impl SkipListExt {
     }
 
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        let mut tf_val = None;
+        let skl_v = self.skl.get_newer(key.deref(), version);
+        let skl_is_valid = skl_v.is_valid();
+
         for txn_file in &self.txn_files {
             let (op, val) = txn_file.get_value(key, outer_owner);
-            if val.is_valid() && val.version >= version && op != OP_LOCK && op != OP_CHECK_NOT_EXIST
-            {
-                tf_val = Some(val);
-                break;
-            }
-        }
-        let v = self.skl.get_newer(key.deref(), version);
-        if v.is_valid() {
-            if let Some(tf_val) = tf_val {
-                if tf_val.version > v.version {
-                    return tf_val;
+            if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST && op != OP_INSERT {
+                if skl_is_valid && skl_v.version >= val.version {
+                    debug_assert!(skl_v.version != val.version);
+                    return encode_val_to_outer_val_owner(skl_v, outer_owner);
+                } else if val.version >= version {
+                    return val;
+                } else {
+                    break;
                 }
             }
-            return encode_val_to_outer_val_owner(v, outer_owner);
         }
-        tf_val.unwrap_or_else(|| Value::new())
+
+        if skl_is_valid {
+            return encode_val_to_outer_val_owner(skl_v, outer_owner);
+        }
+        Value::new()
     }
 
     pub fn data_max_ts(&self) -> u64 {
