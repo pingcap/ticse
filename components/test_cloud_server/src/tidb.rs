@@ -103,6 +103,7 @@ impl PdServers {
                 pre_alloc: (1..=self.pre_alloc_keyspaces)
                     .map(|i| keyspace_name_by_idx(i))
                     .collect(),
+                enable_global_safe_point_v2: true,
             },
             schedule: self.schedule_config.clone(),
             ..Default::default()
@@ -391,6 +392,7 @@ impl TidbServers {
         let config_file = self.data_path.join(format!("tidb-{idx}.toml"));
         let mut config = TidbConfig {
             keyspace_name: keyspace_name_by_idx(idx),
+            enable_safe_point_v2: true,
             ..Default::default()
         };
         if let Some(txn_file_min_mutation_size) = options.txn_file_min_mutation_size {
@@ -413,6 +415,12 @@ impl TidbServers {
             .arg(format!("--log-file={}", log_file.display()))
             .arg(format!("--log-slow-query={}", slow_log_file.display()))
             .arg(format!("--config={}", config_file.display()));
+        if !options.gc_interval.is_empty() {
+            cmd.env("HACK_GC_RUN_INTERVAL", &options.gc_interval);
+        }
+        if !options.gc_lifetime.is_empty() {
+            cmd.env("HACK_GC_LIFE_TIME", &options.gc_lifetime);
+        }
         info!("start tidb-server"; "cmd" => ?cmd);
         let child = cmd.spawn().unwrap();
         let old = self.children.insert(idx, child);
@@ -551,6 +559,8 @@ pub struct StartTidbOptions {
     pub tikv_worker_addr: String,
     pub txn_chunk_max_size: u64,
     pub txn_file_min_mutation_size: Option<u64>,
+    pub gc_interval: String,
+    pub gc_lifetime: String,
 }
 
 pub struct TidbClusterCore {
@@ -658,6 +668,7 @@ impl Default for PdReplicationConfig {
 #[serde(rename_all = "kebab-case")]
 struct PdKeyspaceConfig {
     pre_alloc: Vec<String>,
+    enable_global_safe_point_v2: bool,
 }
 
 const PD_TSO_SVC_STATUS_PATH: &str = "status";
@@ -684,6 +695,7 @@ struct TsoSvcStatus {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
+    enable_safe_point_v2: bool,
     tikv_client: TikvClientConfig,
 }
 

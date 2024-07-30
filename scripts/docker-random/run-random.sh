@@ -53,6 +53,8 @@ export LOG_LEVEL=info
 # Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
 export RUST_LOG="info"
 
+export MEMORY_PROFILE
+
 export USE_TIFLASH
 export TPC_WORKLOAD
 export JEPSEN_WORKLOAD
@@ -68,12 +70,16 @@ for i in $(seq -w 1 100000); do
     fi
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
-    /random/random-bin test_random_"$TESTNAME" >"$LOG" 2>&1 || true
+    /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
         rm -rf "$TMPDIR" || true
     else
+        TIKV_LOG="$TMPDIR"/tikv.log
+        if [ -f "$TIKV_LOG" ]; then
+            grep -E 'CRIT|FATAL' "$TIKV_LOG" >>"$LOG"
+        fi
         mv "$LOG" "$LOG_PATH"/error-logs/
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
             rm -rf "$TMPDIR" || true

@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    fs,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -14,7 +15,9 @@ use pd_client::{
 };
 use rand::prelude::*;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, tidb::*, tpc::*, try_wait_async, ServerCluster};
+use test_cloud_server::{
+    oss::prepare_dfs, tidb::*, tikv_worker_cop_url, tpc::*, try_wait_async, ServerCluster,
+};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
@@ -29,6 +32,9 @@ use crate::{
     *,
 };
 
+const LOG_MAX_SIZE_MB: u64 = 300;
+const LOG_MAX_BACKUPS: usize = 10;
+
 const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
 // size to 256kb.
@@ -40,7 +46,7 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 // keyspaces are covered by test_random_all.
 const INITIAL_KEYSPACE_COUNT: usize = 1;
 const NODES_COUNT: usize = 4;
-const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
+const TEST_DURATION: Duration = Duration::from_secs(10 * 60); // Recommend to be 10x longer than TIDB_GC_INTERVAL.
 
 const TIKV_WORKERS_COUNT: usize = 2;
 const TIKV_WORKERS_THREADS_COUNT: usize = 2;
@@ -59,6 +65,8 @@ const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 const TIDB_LOG_LEVEL: &str = "info";
+const TIDB_GC_INTERVAL: &str = "60s";
+const TIDB_GC_LIFETIME: &str = "90s";
 
 const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
 const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
@@ -84,7 +92,8 @@ const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key o
 
 #[test]
 fn test_random_with_tidb() {
-    let _logger_guard = test_util::init_log_for_test_async();
+    let prepare_time = Instant::now_coarse();
+    init_logger();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -127,6 +136,8 @@ fn test_random_with_tidb() {
                     tikv_worker_addr,
                     txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
                     txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
+                    gc_interval: TIDB_GC_INTERVAL.to_owned(),
+                    gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
                 },
             )
             .await
@@ -217,9 +228,7 @@ fn test_random_with_tidb() {
     // Finish.
     runtime.block_on(async {
         info!("test finished, stopping all workers");
-        for handle in async_handles {
-            handle.await.unwrap();
-        }
+        futures::future::join_all(async_handles).await;
 
         // Make stats stable
         info!("stop TiDB and schedulers");
@@ -256,8 +265,10 @@ fn test_random_with_tidb() {
     let total_jepsen_bank = JEPSEN_BANK_TXN_COUNTER.load(Ordering::SeqCst);
     let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
-    info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
+    println!(
+        "TEST SUCCEED: elapsed {:?},{:?}, write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
+        prepare_time.saturating_elapsed(),
+        start_time.saturating_elapsed(),
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -278,6 +289,24 @@ fn test_random_with_tidb() {
     );
 
     tc.pd.stop_all();
+}
+
+fn init_logger() {
+    let filename = std::env::temp_dir().join("tikv.log");
+    let log_config = tikv::config::LogConfig {
+        file: tikv::config::File {
+            filename: filename.to_str().unwrap().to_owned(),
+            max_size: LOG_MAX_SIZE_MB,
+            max_backups: LOG_MAX_BACKUPS,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let tikv_config = TikvConfig {
+        log: log_config,
+        ..Default::default()
+    };
+    cloud_server::setup::initial_logger(&tikv_config);
 }
 
 fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
@@ -341,7 +370,8 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
-    let update_conf_fn = move |_, conf: &mut TikvConfig| {
+    let update_conf_fn = move |node_id: u16, conf: &mut TikvConfig| {
+        let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
         conf.dfs = (*dfs_config).clone();
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
@@ -360,7 +390,11 @@ fn prepare_cluster(
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
+        conf.kvengine.remote_worker_addr = cop_worker_url.clone();
+        conf.kvengine.remote_coprocessor_addr = cop_worker_url;
+        conf.kvengine.remote_coprocessor_min_blocks_size = 1 * 1024 * 1024;
         conf.storage.flow_control.enable = true;
+        conf.gc.enable_safe_point_v2 = true;
     };
 
     let pd_wrapper = match tc {
