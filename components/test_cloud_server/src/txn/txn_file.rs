@@ -115,8 +115,8 @@ impl fmt::Debug for TxnFileChunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TxnFileChunk")
             .field("chunk_id", &self.chunk_id)
-            .field("outer_smallest", &Value::key(&self.outer_smallest()))
-            .field("outer_biggest", &Value::key(&self.outer_biggest()))
+            .field("outer_smallest", &Value::key(self.outer_smallest()))
+            .field("outer_biggest", &Value::key(self.outer_biggest()))
             .finish()
     }
 }
