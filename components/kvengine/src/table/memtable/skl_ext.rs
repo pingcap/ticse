@@ -132,19 +132,22 @@ impl SkipListExt {
         self.merge_skl_and_txn_file_value(skl_val, txn_val, outer_owner)
     }
 
+    // `get_newer` is not necessary to return the entry of latest version.
     pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        let mut txn_val = None;
         for txn_file in &self.txn_files {
             let (op, val) = txn_file.get_value(key, outer_owner);
             if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST {
                 if val.version >= version {
-                    txn_val = Some(val);
+                    return val;
                 }
                 break;
             }
         }
-        let skl_val = self.skl.get_newer(key.deref(), version);
-        self.merge_skl_and_txn_file_value(skl_val, txn_val, outer_owner)
+        let v = self.skl.get_newer(key.deref(), version);
+        if v.is_valid() {
+            return encode_val_to_outer_val_owner(v, outer_owner);
+        }
+        Value::new()
     }
 
     pub fn data_max_ts(&self) -> u64 {
@@ -295,6 +298,9 @@ mod tests {
 
         let key = kb.i_to_inner_key(20);
         val = skl_ext.get_newer(key.as_ref(), 102, &mut outer_key_owner);
+        assert!(val.is_valid());
+        assert_eq!(val.version, 103); // not necessary to return the latest version.
+        val = skl_ext.get_newer(key.as_ref(), 104, &mut outer_key_owner);
         assert!(val.is_valid());
         assert_eq!(val.version, 105);
 
