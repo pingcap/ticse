@@ -31,6 +31,7 @@ impl SkipListExt {
         }
     }
 
+    #[must_use]
     pub fn add_txn_files(&self, txn_files: &[TxnFile]) -> Self {
         debug!(
             "add txn_files: {:?}",
@@ -233,12 +234,11 @@ mod tests {
     fn test_skl_ext_write_cf(#[case] enable_inner_key_off: bool) {
         let skl = SkipList::new(None);
         let kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
-        write_skl_write_cf(&skl, vec![5, 10, 15], 100, 101, &kb);
-        // write CF skip list data will always written before txn file data, because
-        // mem-table will instantly switch after apply TxnFile commit.
+        write_skl_write_cf(&skl, vec![5, 10, 15, 20], 100, 101, &kb);
+
         let chunk_id = 1;
         let txn_file_chunk_data =
-            build_txn_file_chunk_data(chunk_id, vec![10, 12, 18], enable_inner_key_off, &kb);
+            build_txn_file_chunk_data(chunk_id, vec![10, 12, 18, 20], enable_inner_key_off, &kb);
         let txn_file_chunk_file = Arc::new(InMemFile::new(chunk_id, txn_file_chunk_data));
         let txn_file_chunk = TxnChunk::new(txn_file_chunk_file, None, None).unwrap();
         let user_meta = UserMeta::new(102, 103).to_array().to_vec();
@@ -254,6 +254,8 @@ mod tests {
         let txn_file_id = TxnFileId::new(1, 1, 102);
         let txn_file = TxnFile::new(txn_file_id, vec![txn_file_chunk], txn_ctx).unwrap();
         let skl_ext = SkipListExt::new(skl).add_txn_files(&[txn_file]);
+
+        write_skl_write_cf(&skl_ext.get_skl(), vec![20], 104, 105, &kb);
 
         // test find key in skl.
         let key = kb.i_to_inner_key(5);
@@ -271,6 +273,14 @@ mod tests {
         assert_eq!(val.user_meta(), &UserMeta::new(102, 103).to_array());
         assert_eq!(val.version, 103);
 
+        // test find key in skl newer than txn file.
+        let key = kb.i_to_inner_key(20);
+        let mut outer_key_owner = vec![];
+        let val = skl_ext.get(key.as_ref(), u64::MAX, &mut outer_key_owner);
+        assert_eq!(val.get_value(), new_val(20).as_bytes());
+        assert_eq!(val.user_meta(), &UserMeta::new(104, 105).to_array());
+        assert_eq!(val.version, 105);
+
         // test get newer.
         let key = kb.i_to_inner_key(10);
         let mut outer_key_owner = vec![];
@@ -282,6 +292,11 @@ mod tests {
         assert_eq!(val.version, 103);
         val = skl_ext.get_newer(key.as_ref(), 104, &mut outer_key_owner);
         assert!(!val.is_valid());
+
+        let key = kb.i_to_inner_key(20);
+        val = skl_ext.get_newer(key.as_ref(), 102, &mut outer_key_owner);
+        assert!(val.is_valid());
+        assert_eq!(val.version, 105);
 
         // test iterator.
         let mut iter = skl_ext.new_iterator(false);
@@ -301,6 +316,6 @@ mod tests {
             prev_version = iter.value().version;
             iter.next_all_version();
         }
-        assert_eq!(count, 6);
+        assert_eq!(count, 9);
     }
 }
