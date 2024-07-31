@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{iter::Iterator as StdIterator, ops::Deref};
+use std::{intrinsics::likely, iter::Iterator as StdIterator, ops::Deref};
 
 use crate::{
     table::{
@@ -99,18 +99,19 @@ impl SkipListExt {
         outer_owner: &mut Vec<u8>,
     ) -> Value {
         let skl_is_valid = skl_val.is_valid();
-        match (skl_is_valid, txn_val) {
-            (true, Some(txn_v)) => {
-                debug_assert!(skl_val.version != txn_v.version);
-                if skl_val.version > txn_v.version {
-                    encode_val_to_outer_val_owner(skl_val, outer_owner)
-                } else {
-                    txn_v
-                }
-            }
-            (true, None) => encode_val_to_outer_val_owner(skl_val, outer_owner),
-            (false, Some(txn_v)) => txn_v,
-            (false, None) => Value::new(),
+        if likely(txn_val.is_none()) {
+            return if skl_is_valid {
+                encode_val_to_outer_val_owner(skl_val, outer_owner)
+            } else {
+                Value::new()
+            };
+        }
+
+        let txn_val = txn_val.unwrap();
+        if skl_is_valid && skl_val.version > txn_val.version {
+            encode_val_to_outer_val_owner(skl_val, outer_owner)
+        } else {
+            txn_val
         }
     }
 
