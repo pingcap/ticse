@@ -316,6 +316,6 @@ mod tests {
             prev_version = iter.value().version;
             iter.next_all_version();
         }
-        assert_eq!(count, 8);
+        assert_eq!(count, 9);
     }
 }
