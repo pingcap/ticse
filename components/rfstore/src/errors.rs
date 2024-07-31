@@ -7,9 +7,7 @@ use kvproto::{errorpb, metapb};
 use protobuf::ProtobufError;
 use raftstore::coprocessor::Error as CopError;
 use thiserror::Error;
-use tikv_util::{
-   codec, deadline::{set_deadline_exceeded_busy_error}
-};
+use tikv_util::{codec, deadline::set_deadline_exceeded_busy_error};
 
 use crate::store::PeerMsg;
 
