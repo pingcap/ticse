@@ -60,6 +60,9 @@ impl Iterator for MergeIterator<'_> {
     fn next_version(&mut self) -> bool {
         if self.smaller.iter.next_version() {
             self.smaller.reset();
+            if self.same_key && self.bigger.valid && self.smaller.ver < self.bigger.ver {
+                self.swap();
+            }
             return true;
         }
         if !self.same_key {
