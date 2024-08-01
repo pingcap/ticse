@@ -183,8 +183,8 @@ async fn handle_remote_coprocessor(
     if timeout.is_zero() {
         timeout = DEFAULT_COP_TIMEOUT;
     }
-    let _permit = ctx.worker_limiter.acquire_permit(keyspace_id).await;
-    if handle_start.saturating_elapsed() > timeout {
+    let res = tokio::time::timeout(timeout, ctx.worker_limiter.acquire_permit(keyspace_id)).await;
+    if res.is_err() {
         info!(
             "wait permit timeout";
             "tag" => tag,
@@ -192,6 +192,7 @@ async fn handle_remote_coprocessor(
         let body = hyper::Body::from("wait permit timeout");
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }
+    let _permit = res.unwrap();
     let req_type = cop_req.get_tp();
     let snap_start = Instant::now();
     let dfs: Arc<dyn dfs::Dfs> = match req_type {

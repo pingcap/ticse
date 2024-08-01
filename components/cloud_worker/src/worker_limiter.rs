@@ -157,7 +157,10 @@ mod tests {
         }
         let counter_guard = global_counter.lock().unwrap();
         assert_eq!(counter_guard.running, 0);
-        assert_eq!(counter_guard.max_running, worker_limiter.global_semaphore.available_permits());
+        assert_eq!(
+            counter_guard.max_running,
+            worker_limiter.global_semaphore.available_permits()
+        );
         let ks_counter_guard = keyspace_counters.lock().unwrap();
         for (keyspace_id, counter) in ks_counter_guard.iter() {
             assert_eq!(counter.running, 0);

@@ -211,7 +211,7 @@ fn start_server(
     spawn_br_background_worker(br_manager.clone(), config_file_path);
     let txn_chunk_handler = Arc::new(TxnChunkHandler::default());
 
-    let cop_limiter = WorkerLimiter::new(config.worker_limiter.clone());
+    let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
 
     // Create `TxnChunkManager` using `thread_pool`. Otherwise, as `TxnChunkManager`
     // is hold in async context, we will meet the panic of dropping tokio
@@ -235,7 +235,7 @@ fn start_server(
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         block_cache,
-        worker_limiter: cop_limiter,
+        worker_limiter,
         txn_chunk_manager,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
