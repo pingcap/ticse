@@ -358,7 +358,13 @@ impl Shard {
             let lock_txn_files = txn_chunk_mgr
                 .as_ref()
                 .unwrap()
-                .load_txn_files_from_refs(cs.shard_id, cs.shard_ver, &txn_file_refs, encryption_key)
+                .load_txn_files_from_refs_async(
+                    cs.shard_id,
+                    cs.shard_ver,
+                    &txn_file_refs,
+                    encryption_key,
+                )
+                .await
                 .unwrap();
             cs.lock_txn_files = lock_txn_files;
         }
