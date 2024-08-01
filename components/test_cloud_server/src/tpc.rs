@@ -139,8 +139,8 @@ impl Tpc {
     }
 
     async fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<process::Output> {
-        info!("{} tpc {}", self.tag, cmd_name; "cmd" => ?cmd);
         let output = cmd.output().await.unwrap();
+        info!("{} tpc {}", self.tag, cmd_name; "cmd" => ?cmd, "output" => ?output);
 
         // Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -156,16 +156,14 @@ impl Tpc {
             .collect::<Vec<_>>();
 
         if output.status.success() && stdout_failed.is_empty() && stderr.is_empty() {
-            info!("{} tpc {} success", self.tag, cmd_name; "output" => ?output);
             Ok(output)
         } else {
             Err(box_err!(
-                "{} tpc {} failed: failed {:?}, stderr {:?}, output {:?}",
+                "{} tpc {} failed: {:?}, stderr {:?}",
                 self.tag,
                 cmd_name,
                 stdout_failed,
-                stderr,
-                output
+                stderr
             ))
         }
     }
