@@ -144,18 +144,27 @@ impl Tpc {
 
         // Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let mut stderr = stderr
+        let stderr = stderr
             .split('\n')
-            .filter(|x| !x.is_empty() && !x.contains("maxprocs"));
+            .filter(|x| !x.is_empty() && !x.contains("maxprocs"))
+            .collect::<Vec<_>>();
 
-        if output.status.success() && stderr.next().is_none() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout_failed = stdout
+            .split('\n')
+            .filter(|x| x.contains("fail"))
+            .collect::<Vec<_>>();
+
+        if output.status.success() && stdout_failed.is_empty() && stderr.is_empty() {
             info!("{} tpc {} success", self.tag, cmd_name; "output" => ?output);
             Ok(output)
         } else {
             Err(box_err!(
-                "{} tpc {} failed: {:?}",
+                "{} tpc {} failed: failed {:?}, stderr {:?}, output {:?}",
                 self.tag,
                 cmd_name,
+                stdout_failed,
+                stderr,
                 output
             ))
         }
