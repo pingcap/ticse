@@ -139,8 +139,9 @@ impl Tpc {
     }
 
     async fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<process::Output> {
+        info!("{} tpc {} start", self.tag, cmd_name; "cmd" => ?cmd);
         let output = cmd.output().await.unwrap();
-        info!("{} tpc {}", self.tag, cmd_name; "cmd" => ?cmd, "output" => ?output);
+        info!("{} tpc {} finished", self.tag, cmd_name; "output" => ?output);
 
         // Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -149,10 +150,11 @@ impl Tpc {
             .filter(|x| !x.is_empty() && !x.contains("maxprocs"))
             .collect::<Vec<_>>();
 
+        let is_retryable_err = |msg: &str| msg.contains("Deadlock found");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stdout_failed = stdout
             .split('\n')
-            .filter(|x| x.contains("fail"))
+            .filter(|x| x.contains("fail") && !is_retryable_err(x))
             .collect::<Vec<_>>();
 
         if output.status.success() && stdout_failed.is_empty() && stderr.is_empty() {
