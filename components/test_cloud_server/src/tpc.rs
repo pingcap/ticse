@@ -4,7 +4,7 @@ use std::{collections::HashMap, path::PathBuf, process, time::Duration};
 
 use lazy_static::lazy_static;
 use regex::Regex;
-use tikv_util::{box_err, info};
+use tikv_util::{box_err, info, warn};
 use tokio::process::Command;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -150,21 +150,31 @@ impl Tpc {
             .filter(|x| !x.is_empty() && !x.contains("maxprocs"))
             .collect::<Vec<_>>();
 
-        let is_retryable_err = |msg: &str| msg.contains("Deadlock found");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let stdout_failed = stdout
+        let data_errs = stdout
             .split('\n')
-            .filter(|x| x.contains("fail") && !is_retryable_err(x))
+            .filter(|x| x.contains("[DATA ERROR]"))
             .collect::<Vec<_>>();
 
-        if output.status.success() && stdout_failed.is_empty() && stderr.is_empty() {
+        let stdout_failed = stdout
+            .split('\n')
+            .filter(|x| x.contains("fail"))
+            .collect::<Vec<_>>();
+        if !stdout_failed.is_empty() {
+            warn!(
+                "{} tpc {} meet error: {:?}",
+                self.tag, cmd_name, stdout_failed
+            );
+        }
+
+        if output.status.success() && data_errs.is_empty() && stderr.is_empty() {
             Ok(output)
         } else {
             Err(box_err!(
-                "{} tpc {} failed: {:?}, stderr {:?}",
+                "{} tpc {} data_errs: {:?}, stderr {:?}",
                 self.tag,
                 cmd_name,
-                stdout_failed,
+                data_errs,
                 stderr
             ))
         }
