@@ -154,15 +154,23 @@ impl TxnChunkManagerCore {
         txn_chunk_id: u64,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
+        let runtime = self.dfs.get_runtime();
+        runtime.block_on(self.prepare_async(txn_chunk_id, encryption_key))
+    }
+
+    pub async fn prepare_async(
+        &self,
+        txn_chunk_id: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<TxnChunk> {
         let entry = self.txn_chunks.entry(txn_chunk_id).or_default().clone();
         let mut guard = entry.chunk_data.write().unwrap();
         if guard.is_some() {
             return Ok(guard.as_ref().unwrap().clone());
         }
         let file_name = txn_chunk_id.to_string();
-        let runtime = self.dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
-        let file_data = runtime.block_on(self.dfs.read_file(txn_chunk_id, opts))?;
+        let file_data = self.dfs.read_file(txn_chunk_id, opts).await?;
         let txn_chunk = if self.local_path.is_none() {
             TxnChunk::new(
                 Arc::new(InMemFile::new(txn_chunk_id, file_data)),
@@ -368,6 +376,47 @@ impl TxnChunkManagerCore {
                 self.load_txn_file_from_ref(shard_id, shard_ver, txn_file_ref, None)
             })
             .collect()
+    }
+
+    // `encryption_key` is required only when `is_prepared` is false.
+    pub async fn load_txn_file_from_ref_async(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        txn_file_ref: &kvenginepb::TxnFileRef,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<TxnFile> {
+        let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
+        for &chunk_id in &txn_file_ref.chunk_ids {
+            let txn_chunk = self.prepare_async(chunk_id, encryption_key.clone()).await?;
+            chunks.push(txn_chunk);
+        }
+        let txn_ctx = TxnCtx::from_txn_file_ref(txn_file_ref);
+        let txn_file_id = TxnFileId::new(shard_id, shard_ver, txn_file_ref.start_ts);
+        Ok(TxnFile::new(txn_file_id, chunks, txn_ctx)?)
+    }
+
+    pub async fn load_txn_files_from_refs_async(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        txn_file_refs: &[kvenginepb::TxnFileRef],
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<TxnFile>> {
+        let txn_chunks_id = txn_file_refs
+            .iter()
+            .flat_map(|txn_file_ref| txn_file_ref.chunk_ids.iter())
+            .copied()
+            .collect::<Vec<_>>();
+        self.prepare_txn_chunks(&txn_chunks_id, encryption_key)?;
+        let mut txn_files = Vec::with_capacity(txn_file_refs.len());
+        for txn_file_ref in txn_file_refs {
+            let txn_file = self
+                .load_txn_file_from_ref_async(shard_id, shard_ver, txn_file_ref, None)
+                .await?;
+            txn_files.push(txn_file);
+        }
+        Ok(txn_files)
     }
 }
 
