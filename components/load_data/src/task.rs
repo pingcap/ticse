@@ -63,7 +63,7 @@ const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-const FLUSH_FILE_CONCURRENCY: usize = 4;
+const FLUSH_FILE_CONCURRENCY: usize = 12;
 const CREATE_FILE_CONCURRENCY: usize = 32;
 const INGEST_CONCURRENCY: usize = 4;
 
@@ -943,7 +943,8 @@ impl LoadTaskWorker {
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
-            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
+            let res =
+                flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size, file_idx);
             info!(
                 "{} flush to local file {} takes {:?}",
                 task_id,
@@ -1722,7 +1723,9 @@ fn flush_to_local_file(
     task_ctx: TaskContext,
     path: PathBuf,
     in_mem_size: usize,
+    file_idx: usize,
 ) -> Result<KvPairsReader> {
+    let start = Instant::now();
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
         if order == Ordering::Equal {
@@ -1730,6 +1733,12 @@ fn flush_to_local_file(
         }
         order
     });
+    info!(
+        "{} sort membuf {} takes {:?}",
+        task_ctx.task_id,
+        file_idx,
+        start.saturating_elapsed()
+    );
 
     let file = fs::OpenOptions::new()
         .create(true)
