@@ -26,10 +26,12 @@ const MAX_PADDING_SIZE: usize = TXN_CHUNK_MAX_SIZE * 2;
 const TIDB_TXN_RETRYABLE_MARK: &str = "[try again later]";
 const DEADLOCK_ERR_MSG: &str = "Deadlock found";
 const WRITE_CONFLICT_ERR_MSG: &str = "Write conflict";
+const REGION_UNAVAILABLE_ERR_MSG: &str = "Region is unavailable"; // Happens when region merged but PD is low.
 const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     TIDB_TXN_RETRYABLE_MARK,
     WRITE_CONFLICT_ERR_MSG,
     DEADLOCK_ERR_MSG,
+    REGION_UNAVAILABLE_ERR_MSG,
 ];
 
 const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
