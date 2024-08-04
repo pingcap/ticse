@@ -1608,7 +1608,7 @@ fn test_columnar_major_compaction(#[case] enable_inner_key_off: bool) {
     }
     let merged_reader = ColumnarMergeReader::new(no_txn_id_schema.clone(), columnar_readers);
     let mut mvcc_row_reader =
-        ColumnarMvccReader::new(Box::new(merged_reader), &no_txn_id_schema, 500);
+        ColumnarMvccReader::new(Box::new(merged_reader), keyspace_id, &no_txn_id_schema, 500);
     mvcc_row_reader
         .set_int_handle_range(0, Some(end_handle))
         .unwrap();

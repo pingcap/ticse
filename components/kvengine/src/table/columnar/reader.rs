@@ -45,7 +45,7 @@ use crate::{
         sstable::File,
         InnerKey,
     },
-    UserMeta,
+    DeletePrefixes, UserMeta,
 };
 
 pub trait ColumnarReader: Send {
@@ -327,11 +327,19 @@ pub struct ColumnarMvccReader {
     filter_block: Block,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
+    del_prefixes: Option<Arc<DeletePrefixes>>,
+    keyspace_id: u32,
+    table_id: i64,
 }
 
 #[allow(dead_code)]
 impl ColumnarMvccReader {
-    pub fn new(src: Box<dyn ColumnarReader>, schema: &Schema, read_ts: u64) -> ColumnarMvccReader {
+    pub fn new(
+        src: Box<dyn ColumnarReader>,
+        keyspace_id: u32,
+        schema: &Schema,
+        read_ts: u64,
+    ) -> ColumnarMvccReader {
         ColumnarMvccReader {
             src,
             filter_block: Block::new(schema),
@@ -341,6 +349,9 @@ impl ColumnarMvccReader {
             range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
+            del_prefixes: None,
+            keyspace_id,
+            table_id: schema.table_id,
         }
     }
 }
@@ -368,6 +379,10 @@ impl ColumnarMvccReader {
         Ok(())
     }
 
+    pub fn set_del_prefixes(&mut self, del_prefixes: Arc<DeletePrefixes>) {
+        self.del_prefixes = Some(del_prefixes);
+    }
+
     pub fn get_schema(&self) -> &Schema {
         self.src.schema()
     }
@@ -379,6 +394,7 @@ impl ColumnarMvccReader {
         let read_row = self.src.read(block, limit)?;
         if block.handles.fixed_size > 0 {
             let mut prev_handle = 0;
+            let mut covered_del_prefix = false;
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
@@ -395,14 +411,35 @@ impl ColumnarMvccReader {
                     self.finish_range(i);
                     break;
                 }
+                if let Some(del_prefixes) = self.del_prefixes.as_ref() {
+                    let row_key = encode_row_key(self.table_id, handle);
+                    let keyspace_prefix =
+                        api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+                    let inner = [keyspace_prefix, row_key.clone()].concat();
+                    let inner_key = if del_prefixes.inner_key_off == 0 {
+                        InnerKey::from_inner_buf(&inner)
+                    } else {
+                        InnerKey::from_inner_buf(&row_key)
+                    };
+                    if del_prefixes.cover_prefix(inner_key) {
+                        if !covered_del_prefix {
+                            covered_del_prefix = true;
+                            self.finish_range(i);
+                            continue;
+                        }
+                        continue;
+                    }
+                }
                 self.start_range(i);
                 prev_handle = handle;
+                covered_del_prefix = false;
             }
         } else {
             let mut prev_handle = [].as_slice();
             let length = block.handles.length();
             let last_handle = block.handles.get_not_null_value(length - 1);
             let check_handle = last_handle >= self.end_handle.as_slice();
+            let mut covered_del_prefix = false;
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
@@ -419,8 +456,28 @@ impl ColumnarMvccReader {
                     self.finish_range(i);
                     break;
                 }
+                if let Some(del_prefixes) = self.del_prefixes.as_ref() {
+                    let row_key = encode_common_handle_for_test(self.table_id, handle);
+                    let keyspace_prefix =
+                        api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+                    let inner = [keyspace_prefix, row_key.clone()].concat();
+                    let inner_key = if del_prefixes.inner_key_off == 0 {
+                        InnerKey::from_inner_buf(&inner)
+                    } else {
+                        InnerKey::from_inner_buf(&row_key)
+                    };
+                    if del_prefixes.cover_prefix(inner_key) {
+                        if !covered_del_prefix {
+                            covered_del_prefix = true;
+                            self.finish_range(i);
+                            continue;
+                        }
+                        continue;
+                    }
+                }
                 self.start_range(i);
                 prev_handle = handle;
+                covered_del_prefix = false;
             }
         }
         self.finish_range(read_row);
@@ -1212,7 +1269,7 @@ pub mod tests {
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)
+        ColumnarMvccReader::new(Box::new(merge_reader), 1, schema, read_ts)
     }
 
     pub fn verify_with_ref_rows(block: &Block, ref_rows: &[RefRow]) {
