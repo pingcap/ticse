@@ -91,14 +91,14 @@ impl<EK: KvEngine, ER: RaftEngine> Runner<EK, ER> {
         Ok(())
     }
 
-    fn maybe_pre_raft_log_gc(&mut self, total_cached: &mut u64, region_id: u64, batch: &mut ER::LogBatch) {
+    fn maybe_pre_raft_log_gc(&mut self, total_cached: &mut u64, count: usize, region_id: u64, batch: &mut ER::LogBatch) {
         // When using raft-log-engine, only one record will be put into write batch for one region.
         // However, when using ps-engine, we have to push region_count * raft_log_count_per_region records.
         // We hereby propose a workaround to eagerly GC some records in write batch, if there are too many of them,
         // which can lead to an OOM.
         // TODO A better way is that we can support delete range
         if *total_cached > count as u64 * 1000000 {
-            info!("maybe_pre_raft_log_gc"; "region_id" => region_id, "total_cached" => *total_cached);
+            tikv_util::info!("maybe_pre_raft_log_gc"; "region_id" => region_id, "total_cached" => *total_cached);
             if let Err(e) = self.engines.raft.consume(batch, false) {
                 error!("failed to partitially write gc task"; "err" => %e);
                 RAFT_LOG_GC_FAILED.inc();
@@ -125,6 +125,7 @@ impl<EK: KvEngine, ER: RaftEngine> Runner<EK, ER> {
         let tasks = std::mem::take(&mut self.tasks);
         let mut cbs = Vec::new();
         let mut batch = self.engines.raft.log_batch(tasks.len());
+        let region_count = tasks.len();
         let mut total_cached: u64 = 0;
         let start = Instant::now();
         for t in tasks {
@@ -157,7 +158,7 @@ impl<EK: KvEngine, ER: RaftEngine> Runner<EK, ER> {
             if t.start_idx < t.end_idx {
                 total_cached += t.end_idx - t.start_idx;
             }
-            self.maybe_pre_raft_log_gc(&mut total_cached, t.region_id, &mut batch);
+            self.maybe_pre_raft_log_gc(&mut total_cached, region_count, t.region_id, &mut batch);
         }
         if let Err(e) = self.raft_log_gc(batch) {
             error!("failed to write gc task"; "err" => %e);
