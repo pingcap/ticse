@@ -63,7 +63,7 @@ const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-const FLUSH_FILE_CONCURRENCY: usize = 12;
+const FLUSH_FILE_CONCURRENCY: usize = 16;
 const CREATE_FILE_CONCURRENCY: usize = 32;
 const INGEST_CONCURRENCY: usize = 4;
 
@@ -482,16 +482,7 @@ impl LoadTaskWorker {
                             let check_point_store_mutex = Arc::clone(&self.check_point_store);
                             let mut check_point_store_guard =
                                 check_point_store_mutex.lock().unwrap();
-                            let recv_res =
-                                self.recv_reader(recv_count, &mut check_point_store_guard);
-                            if recv_res.is_err() || !self.reader_errs.is_empty() {
-                                let err_msg = if let Err(recv_err) = recv_res {
-                                    recv_err.to_string()
-                                } else {
-                                    self.reader_errs.first().unwrap().to_string()
-                                };
-                                self.scheduler.cancel(err_msg);
-                            }
+                            let _ = self.recv_reader(recv_count, &mut check_point_store_guard);
                         }
                     }
                     let elapsed = start_time.elapsed();
@@ -543,7 +534,6 @@ impl LoadTaskWorker {
                     flush_res.error = self.scheduler.error_msg();
                     flush_res.flushed_chunk_ids = self.scheduler.get_flushed_chunks();
                     cb(flush_res);
-                    continue;
                 }
                 LoadTaskMsg::Cleanup => {
                     self.remove_local_files();
@@ -713,7 +703,6 @@ impl LoadTaskWorker {
             {
                 self.recv_reader(1, &mut check_point_store_guard)?;
             }
-            self.in_mem_size = 0;
         }
         self.try_recv_reader(&mut check_point_store_guard)?;
         Ok(())
@@ -939,6 +928,7 @@ impl LoadTaskWorker {
         let handled_chunk_ids = self.scheduler.get_handled_chunks();
         let file_idx = self.file_idx;
         self.file_idx += 1;
+        self.in_mem_size = 0;
         self.scheduler.set_flushed_files(self.file_idx);
         std::thread::spawn(move || {
             let start = Instant::now();
@@ -992,8 +982,6 @@ impl LoadTaskWorker {
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }
-
-        self.in_mem_size = 0;
         Ok(())
     }
 
