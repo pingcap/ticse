@@ -2250,6 +2250,12 @@ impl ColumnarLevel {
     pub(crate) fn sort(&mut self) {
         if self.level < 2 {
             self.files.sort_by(|a, b| {
+                if a.get_l0_version().is_none() {
+                    info!("columnar file {} has no l0 version", a.id());
+                }
+                if b.get_l0_version().is_none() {
+                    info!("columnar file {} has no l0 version", b.id());
+                }
                 let a_l0_version = a.get_l0_version().unwrap();
                 let b_l0_version = b.get_l0_version().unwrap();
                 b_l0_version.cmp(&a_l0_version)

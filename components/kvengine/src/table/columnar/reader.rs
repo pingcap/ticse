@@ -1133,6 +1133,7 @@ pub mod tests {
 
     pub fn build_table(
         file_id: u64,
+        enable_inner_key_off: bool,
         schema: &Schema,
         start: i32,
         end: i32,
@@ -1140,6 +1141,9 @@ pub mod tests {
     ) -> (Arc<dyn File>, Vec<RefRow>) {
         let mut rng = rand::thread_rng();
         let mut ref_rows: Vec<RefRow> = vec![];
+        let inner_key_off = if enable_inner_key_off { 4 } else { 0 };
+        let keyspace_id = 1;
+        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let is_common_handle = get_fixed_size(&schema.handle_column) == 0;
         for i in start..end {
             ref_rows.push(new_ref_row(i, version, is_common_handle));
@@ -1158,7 +1162,12 @@ pub mod tests {
             } else {
                 encode_row_key(schema.table_id, ref_row.handle.as_slice().get_i64_le())
             };
-            let inner_key = InnerKey::from_inner_buf(&row_key);
+            let inner_buf = if enable_inner_key_off {
+                row_key
+            } else {
+                [keyspace_prefix.clone(), row_key].concat()
+            };
+            let inner_key = InnerKey::from_inner_buf(&inner_buf);
             let mut row_val = vec![];
             let cols = vec![
                 Column::new(1, ref_row.c0),
@@ -1173,7 +1182,8 @@ pub mod tests {
         let cf_tbl = CfTable::new();
         cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         let iter = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
-        let mut row_tbl_reader = ColumnarRowTableReader::new(1, 4, schema.clone(), iter, false);
+        let mut row_tbl_reader =
+            ColumnarRowTableReader::new(1, inner_key_off, schema.clone(), iter, false);
         let mut block = Block::new(schema);
         let mut opts = ColumnarTableBuildOptions::default();
         opts.pack_max_row_count = 8;
@@ -1195,7 +1205,7 @@ pub mod tests {
             block_off = table_builder.append_block(&block, block_off);
             append_rows += block.length() - block_off;
         }
-        let mut file_builder = ColumnarFileBuilder::new(file_id, None);
+        let mut file_builder = ColumnarFileBuilder::new(file_id, keyspace_id, inner_key_off, None);
         file_builder.add_table(table_builder);
         let file_data = file_builder.build();
         (
@@ -1241,7 +1251,7 @@ pub mod tests {
         init_log_for_test();
         for common_handle in [true, true] {
             let schema = new_schema(1, common_handle);
-            let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
+            let (file, ref_rows) = build_table(1, true, &schema, 100, 150, 100);
             let columnar_file = ColumnarFile::open(file).unwrap();
             let mut reader =
                 ColumnarTableReader::new(&columnar_file, 1, schema.columns.clone(), true);
@@ -1322,9 +1332,9 @@ pub mod tests {
         }
         for common_handle in options {
             let schema = new_schema(1, common_handle);
-            let (file_1, ref_1) = build_table(1, &schema, 100, 150, 100);
-            let (file_2, ref_2) = build_table(2, &schema, 140, 190, 110);
-            let (file_3, ref_3) = build_table(3, &schema, 185, 240, 120);
+            let (file_1, ref_1) = build_table(1, true, &schema, 100, 150, 100);
+            let (file_2, ref_2) = build_table(2, true, &schema, 140, 190, 110);
+            let (file_3, ref_3) = build_table(3, true, &schema, 185, 240, 120);
             let files = vec![file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
             let mut block = Block::new(&schema);
