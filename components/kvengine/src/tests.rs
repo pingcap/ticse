@@ -1276,10 +1276,20 @@ fn test_columnar_l0_compaction(#[case] enable_inner_key_off: bool) {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw_file).unwrap();
     let opts = dfs::Options::default().with_type(FileType::Columnar);
-    let (l0_tbl_0, l0_tbl_0_ref) = build_table(allocate_id(), &schema, 0, 600, 300);
-    let (l0_tbl_1, l0_tbl_1_ref) = build_table(allocate_id(), &schema, 300, 900, 400);
-    let (l0_tbl_2, l0_tbl_2_ref) = build_table(allocate_id(), &schema, 1000, 2000, 400);
-    let (l1_tbl_0, l1_tbl_0_ref) = build_table(allocate_id(), &schema, 0, 100, 100);
+    let (l0_tbl_0, l0_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l0_tbl_1, l0_tbl_1_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l0_tbl_2, l0_tbl_2_ref) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        400,
+    );
+    let (l1_tbl_0, l1_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 100, 100);
     for file in [&l0_tbl_0, &l0_tbl_1, &l0_tbl_2, &l1_tbl_0] {
         info!("build file_id: {}, file size: {}", file.id(), file.size());
         fs.get_runtime()
@@ -1384,11 +1394,28 @@ fn test_columnar_l1_compaction(#[case] enable_inner_key_off: bool) {
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw_file).unwrap();
     let opts = dfs::Options::default().with_type(FileType::Columnar);
-    let (l1_tbl_0, l1_tbl_0_ref) = build_table(allocate_id(), &schema, 0, 600, 300);
-    let (l1_tbl_1, l1_tbl_1_ref) = build_table(allocate_id(), &schema, 300, 900, 400);
-    let (l1_tbl_2, l1_tbl_2_ref) = build_table(allocate_id(), &schema, 1000, 1500, 400);
-    let (l2_tbl_0, l2_tbl_0_ref) = build_table(allocate_id(), &schema, 0, 1000, 100);
-    let (l2_tbl_1, l2_tbl_1_ref) = build_table(allocate_id(), &schema, 1000, 2000, 100);
+    let (l1_tbl_0, l1_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l1_tbl_1, l1_tbl_1_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l1_tbl_2, l1_tbl_2_ref) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        1500,
+        400,
+    );
+    let (l2_tbl_0, l2_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 1000, 100);
+    let (l2_tbl_1, l2_tbl_1_ref) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        100,
+    );
     for file in [&l1_tbl_0, &l1_tbl_1, &l1_tbl_2, &l2_tbl_0, &l2_tbl_1] {
         info!("build file_id: {}, file size: {}", file.id(), file.size());
         fs.get_runtime()
@@ -1618,6 +1645,131 @@ fn test_columnar_major_compaction(#[case] enable_inner_key_off: bool) {
         .unwrap();
     info!("merge_reader read block with {} rows", merge_reader_counts);
     verify_columnar_with_blocks(&row_block, &block);
+}
+
+#[rstest]
+#[case::inner_key_off_enable(true)]
+#[case::inner_key_off_disable(false)]
+fn test_columnar_destroy_range(#[case] enable_inner_key_off: bool) {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 30;
+    let mut file_id = 100;
+    let mut allocate_id = || {
+        file_id += 1;
+        file_id
+    };
+    let (engine, apply_tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, true);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (l0_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 500);
+    let (l0_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 500);
+    let (l0_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        500,
+    );
+    let (l1_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l1_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l1_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        1500,
+        400,
+    );
+    let (l2_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 1000, 100);
+    let (l2_tbl_1, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        100,
+    );
+    for file in [
+        &l0_tbl_0, &l0_tbl_1, &l0_tbl_2, &l1_tbl_0, &l1_tbl_1, &l1_tbl_2, &l2_tbl_0, &l2_tbl_1,
+    ] {
+        info!("build file_id: {}, file size: {}", file.id(), file.size());
+        fs.get_runtime()
+            .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
+            .unwrap()
+    }
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1).unwrap());
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        shard.get_data().update_counter + 1,
+        Some(schema_file),
+        col_levels,
+    );
+    shard.set_data(data);
+    let mut del_prefixes = DeletePrefixes::new_with_inner_key_off(shard.inner_key_off);
+    let mut table_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    table_prefix.extend_from_slice(b"t");
+    del_prefixes.merge_prefix_in_place(&table_prefix);
+    shard.set_property(DEL_PREFIXES_KEY, &del_prefixes.marshal());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let id_ver = shard.id_ver();
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+    shard.col_snap_version.store(1, Ordering::SeqCst);
+    engine.trigger_compact(id_ver);
+    info!("trigger columnar destroy range compaction {}", shard.tag());
+    let ok = try_wait(
+        || {
+            shard
+                .get_data()
+                .col_levels
+                .levels
+                .iter()
+                .any(|l| l.files.is_empty())
+        },
+        5,
+    );
+    assert!(ok, "columnar destroy range compaction failed");
 }
 
 fn verify_columnar_with_blocks(b1: &Block, b2: &Block) {
