@@ -167,16 +167,12 @@ impl SkipListExt {
         self.skl.clone()
     }
 
-    pub fn has_over_bound_data(
-        &self,
-        start: InnerKey<'_>,
-        end: InnerKey<'_>,
-    ) -> bool {
+    pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         self.skl.has_over_bound_data(start, end)
             || self
-            .txn_files
-            .iter()
-            .any(|txn_file| txn_file.has_over_bound_data(start, end))
+                .txn_files
+                .iter()
+                .any(|txn_file| txn_file.has_over_bound_data(start, end))
     }
 }
 
