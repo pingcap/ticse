@@ -489,6 +489,7 @@ impl SsTableCore {
     }
 
     /// Get estimated size in [start, end) by number of blocks.
+    #[allow(dead_code)]
     pub fn estimated_size_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> u64 {
         let idx = self.load_index();
         let left = idx.seek_block_bigger_or_equal(start.deref());
