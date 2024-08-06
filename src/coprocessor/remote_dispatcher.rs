@@ -336,6 +336,8 @@ impl RemoteDagDispatcher {
                 self.req.start_ts,
                 &mut stats,
             )?;
+            self.snap
+                .print_lock_cf(start.clone(), end.clone(), &self.bypass_locks);
         }
         Ok(())
     }
