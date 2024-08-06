@@ -293,6 +293,18 @@ impl SnapAccess {
         );
         Ok(vec![mem_tbl])
     }
+
+    pub fn print_lock_cf(
+        &self,
+        outer_lower_bound: Bytes,
+        outer_upper_bound: Bytes,
+        bypass_locks: &txn_types::TsSet,
+    ) {
+        let lower_bound = InnerKey::from_outer_key(&outer_lower_bound, self.data.inner_key_off);
+        let upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound, self.data.inner_key_off);
+        self.data
+            .print_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks);
+    }
 }
 
 impl Deref for SnapAccess {

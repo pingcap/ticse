@@ -1414,6 +1414,95 @@ impl ShardDataCore {
                 .iter()
                 .any(|l| !l.tables.is_empty())
     }
+
+    pub fn print_lock_cf(
+        &self,
+        shard_tag: &ShardTag,
+        lower_bound: InnerKey<'_>,
+        upper_bound: InnerKey<'_>,
+        bypass_locks: &txn_types::TsSet,
+    ) {
+        use txn_types::{Lock, LockType, TimeStamp};
+
+        use crate::table::Iterator as _;
+
+        let mut locks: Vec<(
+            String,
+            Bytes,
+            (LockType, TimeStamp, TimeStamp), // (lock_type, ts, min_commit_ts)
+            u64,                              // ver
+            bool,                             // is_deleted
+        )> = vec![];
+
+        for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
+            let tag = format!("tf{}", idx);
+            let lock = Lock::parse(txn_file.get_lock_val_prefix()).unwrap();
+            let iter = table::TxnFileIterator::new(txn_file.clone(), false);
+            let mut iter = table::SkipOpTxnFileIterator::new(iter, false, true);
+            iter.rewind();
+            while iter.valid() {
+                let key = iter.key();
+                if lower_bound <= key && key < upper_bound {
+                    locks.push((
+                        tag.clone(),
+                        Bytes::copy_from_slice(key.deref()),
+                        (lock.lock_type, lock.ts, lock.min_commit_ts),
+                        txn_file.version(),
+                        false,
+                    ));
+                }
+                iter.next();
+            }
+        }
+
+        let mut get_locks = |tag: String, iter: &mut dyn table::Iterator| {
+            iter.rewind();
+            while iter.valid() {
+                let key = iter.key();
+                if lower_bound <= key && key < upper_bound {
+                    let key = Bytes::copy_from_slice(key.deref());
+                    let val = iter.value();
+                    let lock = Lock::parse(val.get_value()).unwrap();
+                    locks.push((
+                        tag.clone(),
+                        key,
+                        (lock.lock_type, lock.ts, lock.min_commit_ts),
+                        val.version,
+                        val.is_deleted(),
+                    ));
+                }
+                iter.next_all_version();
+            }
+        };
+
+        for (idx, mem_tbl) in self.mem_tbls.iter().enumerate() {
+            let tag = format!("m{idx}");
+            let mut iter = mem_tbl.get_cf(LOCK_CF).new_iterator(false);
+            get_locks(tag, iter.as_mut());
+        }
+
+        for (idx, l0) in self.l0_tbls.iter().enumerate() {
+            if let Some(tbl) = &l0.get_cf(LOCK_CF) {
+                let tag = format!("l0.{idx}");
+                let mut iter = tbl.new_iterator(false, false);
+                get_locks(tag, iter.as_mut());
+            }
+        }
+
+        for lh in self.get_cf(LOCK_CF).levels.as_slice() {
+            for (idx, tbl) in lh.tables.iter().enumerate() {
+                let tag = format!("l{}.{}", lh.level, idx);
+                let mut iter = tbl.new_iterator(false, false);
+                get_locks(tag, iter.as_mut());
+            }
+        }
+
+        info!("{} print_lock_cf: {:?}", shard_tag, locks;
+            "range" => ?self.range,
+            "lower_bound" => ?lower_bound,
+            "upper_bound" => ?upper_bound,
+            "bypass_locks" => ?bypass_locks);
+    }
 }
 
 #[cfg(test)]
