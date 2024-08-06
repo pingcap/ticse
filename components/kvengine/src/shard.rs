@@ -1429,9 +1429,9 @@ impl ShardDataCore {
         let mut locks: Vec<(
             String,
             Bytes,
-            (LockType, TimeStamp, TimeStamp), // (lock_type, ts, min_commit_ts)
-            u64,                              // ver
-            bool,                             // is_deleted
+            Option<(LockType, TimeStamp, TimeStamp)>, // (lock_type, ts, min_commit_ts)
+            u64,                                      // ver
+            bool,                                     // is_deleted
         )> = vec![];
 
         for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
@@ -1446,7 +1446,7 @@ impl ShardDataCore {
                     locks.push((
                         tag.clone(),
                         Bytes::copy_from_slice(key.deref()),
-                        (lock.lock_type, lock.ts, lock.min_commit_ts),
+                        Some((lock.lock_type, lock.ts, lock.min_commit_ts)),
                         txn_file.version(),
                         false,
                     ));
@@ -1462,14 +1462,11 @@ impl ShardDataCore {
                 if lower_bound <= key && key < upper_bound {
                     let key = Bytes::copy_from_slice(key.deref());
                     let val = iter.value();
-                    let lock = Lock::parse(val.get_value()).unwrap();
-                    locks.push((
-                        tag.clone(),
-                        key,
-                        (lock.lock_type, lock.ts, lock.min_commit_ts),
-                        val.version,
-                        val.is_deleted(),
-                    ));
+                    let lock_info = (!val.is_deleted()).then(|| {
+                        let l = Lock::parse(val.get_value()).unwrap();
+                        (l.lock_type, l.ts, l.min_commit_ts)
+                    });
+                    locks.push((tag.clone(), key, lock_info, val.version, val.is_deleted()));
                 }
                 iter.next_all_version();
             }
