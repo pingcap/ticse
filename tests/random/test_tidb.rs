@@ -31,8 +31,8 @@ use crate::{
     *,
 };
 
-const LOG_MAX_SIZE_MB: u64 = 300;
-const LOG_MAX_BACKUPS: usize = 10;
+const LOG_MAX_SIZE_MB: u64 = 150; // Can be uploaded to GitHub after compressed.
+const LOG_MAX_BACKUPS: usize = 20;
 
 const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
