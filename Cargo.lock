@@ -1303,7 +1303,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "mime",
- "nix 0.11.1",
+ "nix 0.24.1",
  "nom 7.1.0",
  "num_cpus",
  "online_config",
