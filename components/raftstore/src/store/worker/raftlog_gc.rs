@@ -97,7 +97,7 @@ impl<EK: KvEngine, ER: RaftEngine> Runner<EK, ER> {
         // We hereby propose a workaround to eagerly GC some records in write batch, if there are too many of them,
         // which can lead to an OOM.
         // TODO A better way is that we can support delete range
-        if *total_cached > count as u64 * 50000 ||  *total_cached > 1000000 {
+        if *total_cached > count as u64 * 100000 ||  *total_cached > 2000000 {
             tikv_util::info!("maybe_pre_raft_log_gc"; "region_id" => region_id, "total_cached" => *total_cached);
             if let Err(e) = self.engines.raft.consume(batch, false) {
                 error!("failed to partitially write gc task"; "err" => %e);
