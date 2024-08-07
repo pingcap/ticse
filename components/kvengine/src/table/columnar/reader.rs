@@ -1014,6 +1014,9 @@ impl ColumnarReader for ColumnarConcatReader {
     }
 
     fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
+        if self.files.is_empty() {
+            return Ok(());
+        }
         let mut row_key = if get_fixed_size(&self.schema.handle_column) > 0 {
             encode_row_key(self.schema.table_id, (&handle[..]).get_i64_le())
         } else {

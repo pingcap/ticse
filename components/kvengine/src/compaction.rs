@@ -34,7 +34,7 @@ use crate::{
             builder::{BlobTableBuildOptions, BlobTableBuilder},
         },
         columnar::{
-            Block, ColumnarFileBuilder, ColumnarMergeReader, ColumnarReader,
+            Block, ColumnarConcatReader, ColumnarFileBuilder, ColumnarMergeReader, ColumnarReader,
             ColumnarRowTableReader, ColumnarTableBuildOptions, ColumnarTableBuilder, SchemaFile,
         },
         get_tables_in_range,
@@ -3521,8 +3521,8 @@ fn compact_columnar_l1_files(
         return Ok(ret);
     }
     let l1_tbls = files_to_columnar_tables(l1_tbl_files);
-    let smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
-    let biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
+    let mut smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
+    let mut biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
     for tbl in &l1_tbls {
         let mut tbl_delete = pb::TableDelete::default();
         tbl_delete.set_id(tbl.get_file().id());
@@ -3538,8 +3538,10 @@ fn compact_columnar_l1_files(
         false,
     )?;
     let mut l2_tbls = files_to_columnar_tables(l2_tbl_files);
-    l2_tbls.retain(|t| t.get_smallest() >= smallest && t.get_biggest() <= biggest);
+    l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for tbl in &l2_tbls {
+        smallest = smallest.min(tbl.get_smallest());
+        biggest = biggest.max(tbl.get_biggest());
         let mut tbl_delete = pb::TableDelete::default();
         tbl_delete.set_id(tbl.get_file().id());
         tbl_delete.set_level(2);
@@ -3565,15 +3567,8 @@ fn compact_columnar_l1_files(
             );
             readers.push(Box::new(reader));
         }
-        for columnar_file in &l2_tbls {
-            let reader = ColumnarTableReader::new(
-                columnar_file,
-                table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
-            readers.push(Box::new(reader));
-        }
+        let concat_reader = ColumnarConcatReader::new(&l2_tbls, schema.clone());
+        readers.push(Box::new(concat_reader));
         let mut merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         compact_table_for_columnar(
             ctx,
