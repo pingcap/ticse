@@ -1530,13 +1530,21 @@ impl ShardDataCore {
             "bypass_locks" => ?bypass_locks);
     }
 
-    pub fn print_mem_tbls(&self, tag: &ShardTag, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) {
+    pub fn print_mem_tbls(
+        &self,
+        tag: &ShardTag,
+        ranges: &[(InnerKey<'_>, InnerKey<'_>)],
+        start_ts: u64,
+    ) {
         use std::collections::BTreeMap;
 
         use table::{Iterator as _, SkipOpTxnFileIterator, TxnFileIterator};
 
         let mut kv_map: BTreeMap<Bytes, (u64, Option<Bytes>)> = BTreeMap::new();
         let mut set_kv = |key: Bytes, val: Option<Bytes>, ver: u64| {
+            if ver > start_ts {
+                return;
+            }
             kv_map
                 .entry(key)
                 .and_modify(|e| {
@@ -1550,6 +1558,9 @@ impl ShardDataCore {
         for m in &self.mem_tbls {
             let mcf = m.get_cf(WRITE_CF);
             for tf in mcf.get_txn_files() {
+                if tf.version() > start_ts {
+                    continue;
+                }
                 for &(start, end) in ranges {
                     let it = TxnFileIterator::new(tf.clone(), false);
                     let mut it = SkipOpTxnFileIterator::new(it, true, true);
@@ -1578,7 +1589,7 @@ impl ShardDataCore {
                         (!value.is_deleted()).then(|| Bytes::copy_from_slice(value.get_value()));
                     set_kv(key, val, ver);
 
-                    it.next();
+                    it.next_all_version();
                 }
             }
         }
@@ -1600,6 +1611,7 @@ impl ShardDataCore {
             "kv_size" => kv_size,
             "checksum" => checksum,
             "ranges" => ?ranges,
+            "start_ts" => start_ts,
         );
     }
 }

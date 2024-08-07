@@ -379,7 +379,7 @@ impl SnapAccessCore {
         )
         .await;
         info!("{} from_change_set", shard.tag(); "cs" => ?change_set, "stats" => ?shard.get_stats());
-        shard.get_data().print_mem_tbls(&shard.tag(), &[]);
+        shard.get_data().print_mem_tbls(&shard.tag(), &[], u64::MAX);
         Self::new(&shard)
     }
 
@@ -904,7 +904,8 @@ impl SnapAccessCore {
             })
             .collect();
 
-        self.data.print_mem_tbls(&self.tag, &inner_ranges);
+        self.data.print_mem_tbls(&self.tag, &inner_ranges, start_ts);
+        self.data.print_mem_tbls(&self.tag, &inner_ranges, u64::MAX);
 
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &inner_ranges);
