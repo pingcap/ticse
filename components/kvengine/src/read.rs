@@ -370,7 +370,7 @@ impl SnapAccessCore {
         let shard = Shard::from_change_set(
             tag,
             dfs,
-            change_set,
+            change_set.clone(),
             mem_tbls,
             ignore_lock,
             master_key,
@@ -378,6 +378,7 @@ impl SnapAccessCore {
             txn_chunk_manager,
         )
         .await;
+        info!("{} from_change_set", shard.tag(); "cs" => ?change_set, "stats" => ?shard.get_stats());
         Self::new(&shard)
     }
 
@@ -873,6 +874,7 @@ impl SnapAccessCore {
         cache_key: bool,
     ) -> (String, Vec<u8>) {
         let cs = self.to_change_set(ranges, ignore_locks);
+        info!("{} marshal", self.tag; "cs" => ?cs, "stats" => ?self.data.get_stats());
         let key = if cache_key {
             let mut ranges_bytes = Vec::new();
             for (start, end) in ranges {
