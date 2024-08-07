@@ -1529,6 +1529,79 @@ impl ShardDataCore {
             "upper_bound" => ?upper_bound,
             "bypass_locks" => ?bypass_locks);
     }
+
+    pub fn print_mem_tbls(&self, tag: &ShardTag, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) {
+        use std::collections::BTreeMap;
+
+        use table::{Iterator as _, SkipOpTxnFileIterator, TxnFileIterator};
+
+        let mut kv_map: BTreeMap<Bytes, (u64, Option<Bytes>)> = BTreeMap::new();
+        let mut set_kv = |key: Bytes, val: Option<Bytes>, ver: u64| {
+            kv_map
+                .entry(key)
+                .and_modify(|e| {
+                    if e.0 < ver {
+                        *e = (ver, val.clone());
+                    }
+                })
+                .or_insert((ver, val));
+        };
+
+        for m in &self.mem_tbls {
+            let mcf = m.get_cf(WRITE_CF);
+            for tf in mcf.get_txn_files() {
+                for &(start, end) in ranges {
+                    let it = TxnFileIterator::new(tf.clone(), false);
+                    let mut it = SkipOpTxnFileIterator::new(it, true, true);
+                    it.seek(start);
+                    while it.valid() && it.key() < end {
+                        let key = Bytes::copy_from_slice(it.key().deref());
+                        let value = it.value();
+                        let ver = value.version;
+                        let val = (!value.is_deleted())
+                            .then(|| Bytes::copy_from_slice(value.get_value()));
+                        set_kv(key, val, ver);
+
+                        it.next();
+                    }
+                }
+            }
+
+            for &(start, end) in ranges {
+                let mut it = mcf.get_skl().new_iterator(false);
+                it.seek(start);
+                while it.valid() && it.key() < end {
+                    let key = Bytes::copy_from_slice(it.key().deref());
+                    let value = it.value();
+                    let ver = value.version;
+                    let val =
+                        (!value.is_deleted()).then(|| Bytes::copy_from_slice(value.get_value()));
+                    set_kv(key, val, ver);
+
+                    it.next();
+                }
+            }
+        }
+
+        let mut kv = 0;
+        let mut kv_size = 0;
+        let mut crc32 = crc32fast::Hasher::new();
+        for (key, (_ver, val)) in kv_map {
+            if let Some(val) = val {
+                kv += 1;
+                kv_size += key.len() + val.len();
+                crc32.update(&key);
+                crc32.update(&val);
+            }
+        }
+        let checksum = crc32.finalize();
+        info!("{} print_mem_tbls", tag;
+            "kv" => kv,
+            "kv_size" => kv_size,
+            "checksum" => checksum,
+            "ranges" => ?ranges,
+        );
+    }
 }
 
 #[cfg(test)]
