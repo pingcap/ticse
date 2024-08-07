@@ -52,7 +52,6 @@ use crate::{
 };
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
-const COLUMNAR_COMPACTION_MOVE_DOWN_FILE_SIZE: u64 = 16 * 1024 * 1024;
 
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
@@ -3390,31 +3389,14 @@ fn compact_columnar_l0_files(
         false,
     )?;
     let col_tbls = files_to_columnar_tables(col_files);
-    let (need_move_down, need_compact): (Vec<ColumnarFile>, Vec<ColumnarFile>) = col_tbls
-        .into_iter()
-        .partition(|f| f.get_file().size() > COLUMNAR_COMPACTION_MOVE_DOWN_FILE_SIZE);
-    info!(
-        "{} need_move_down: {}, need_compact: {}",
-        tag,
-        need_move_down.len(),
-        need_compact.len()
-    );
-
-    for columnar_file in &need_move_down {
-        let mut tbl_create = TableCreate::default();
-        tbl_create.set_id(columnar_file.get_file().id());
-        tbl_create.set_level(1);
-        tbl_create.set_smallest(columnar_file.get_smallest().deref().to_vec());
-        tbl_create.set_biggest(columnar_file.get_biggest().deref().to_vec());
-        tbl_changes.mut_table_creates().push(tbl_create);
-    }
-
-    if need_compact.is_empty() {
-        return Ok(ret);
-    }
-    let mut smallest = need_compact[0].get_smallest();
-    let mut biggest = need_compact[0].get_biggest();
-    for columnar_file in &need_compact {
+    let snap_version = col_tbls
+        .iter()
+        .map(|f| f.get_l0_version().unwrap())
+        .max()
+        .unwrap();
+    let mut smallest = col_tbls[0].get_smallest();
+    let mut biggest = col_tbls[0].get_biggest();
+    for columnar_file in &col_tbls {
         if smallest > columnar_file.get_smallest() {
             smallest = columnar_file.get_smallest();
         }
@@ -3426,13 +3408,13 @@ fn compact_columnar_l0_files(
     if overlap_tables.is_empty() {
         return Ok(ret);
     }
-    let mut file_builder = ColumnarFileBuilder::new(allocate_id(), None);
+    let mut file_builder = ColumnarFileBuilder::new(allocate_id(), Some(snap_version));
     let (tx, rx) = mpsc::bounded(ctx.req.file_ids.len());
     let mut cnt = 0;
     for table_id in overlap_tables {
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        for columnar_file in &need_compact {
+        for columnar_file in &col_tbls {
             let reader = ColumnarTableReader::new(
                 columnar_file,
                 table_id,

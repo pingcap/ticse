@@ -1233,7 +1233,7 @@ pub mod tests {
             block_off = table_builder.append_block(&block, block_off);
             append_rows += block.length() - block_off;
         }
-        let mut file_builder = ColumnarFileBuilder::new(file_id, None);
+        let mut file_builder = ColumnarFileBuilder::new(file_id, Some(version));
         file_builder.add_table(table_builder);
         let file_data = file_builder.build();
         (
