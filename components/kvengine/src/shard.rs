@@ -1434,6 +1434,20 @@ impl ShardDataCore {
             bool,                                     // is_deleted
         )> = vec![];
 
+        let mut locks_map: HashMap<Bytes, (u64 /* version */, bool /* is_deleted */)> =
+            HashMap::new();
+        let mut insert_locks_map = |key: Bytes, version: u64, is_deleted: bool| {
+            locks_map
+                .entry(key)
+                .and_modify(|e| {
+                    debug_assert!(e.0 != version);
+                    if e.0 < version {
+                        *e = (version, is_deleted);
+                    }
+                })
+                .or_insert((version, is_deleted));
+        };
+
         for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
             let tag = format!("tf{}", idx);
             let lock = Lock::parse(txn_file.get_lock_val_prefix()).unwrap();
@@ -1443,13 +1457,15 @@ impl ShardDataCore {
             while iter.valid() {
                 let key = iter.key();
                 if lower_bound <= key && key < upper_bound {
+                    let key = Bytes::copy_from_slice(key.deref());
                     locks.push((
                         tag.clone(),
-                        Bytes::copy_from_slice(key.deref()),
+                        key.clone(),
                         Some((lock.lock_type, lock.ts, lock.min_commit_ts)),
                         txn_file.version(),
                         false,
                     ));
+                    insert_locks_map(key, txn_file.version(), false);
                 }
                 iter.next();
             }
@@ -1466,7 +1482,14 @@ impl ShardDataCore {
                         let l = Lock::parse(val.get_value()).unwrap();
                         (l.lock_type, l.ts, l.min_commit_ts)
                     });
-                    locks.push((tag.clone(), key, lock_info, val.version, val.is_deleted()));
+                    locks.push((
+                        tag.clone(),
+                        key.clone(),
+                        lock_info,
+                        val.version,
+                        val.is_deleted(),
+                    ));
+                    insert_locks_map(key, val.version, val.is_deleted());
                 }
                 iter.next_all_version();
             }
@@ -1494,7 +1517,13 @@ impl ShardDataCore {
             }
         }
 
-        info!("{} print_lock_cf: {:?}", shard_tag, locks;
+        let has_lock = locks_map
+            .iter()
+            .any(|(_key, &(_version, is_deleted))| !is_deleted);
+        info!("{} print_lock_cf", shard_tag;
+            "has_lock" => has_lock,
+            "locks" => ?locks,
+            "locks_map" => ?locks_map,
             "range" => ?self.range,
             "lower_bound" => ?lower_bound,
             "upper_bound" => ?upper_bound,
