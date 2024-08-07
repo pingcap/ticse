@@ -876,7 +876,7 @@ mod tests {
     use rand::Rng;
 
     use super::*;
-    use crate::{Iterator, GLOBAL_SHARD_END_KEY};
+    use crate::Iterator;
 
     fn create_multi_version_sst(mut kvs: Vec<(String, String)>) -> (SsTable, usize) {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
