@@ -406,7 +406,14 @@ impl SnapAccessCore {
         )
         .await;
         info!("{} from_change_set", shard.tag(); "cs" => ?change_set, "stats" => ?shard.get_stats());
-        shard.get_data().print_mem_tbls(&shard.tag(), &[], u64::MAX);
+        shard.get_data().print_mem_tbls(
+            &shard.tag(),
+            &[(
+                InnerKey::from_inner_buf(&[]),
+                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+            )],
+            u64::MAX,
+        );
         Self::new(&shard)
     }
 
