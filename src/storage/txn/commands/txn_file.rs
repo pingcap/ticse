@@ -745,7 +745,7 @@ impl CommandExt for TxnFileCommand {
     fn write_bytes(&self) -> usize {
         let mut bytes = self.txn_file_ref.compute_size() as usize;
         if let Command::Prewrite(_) = self.inner_cmd.as_ref().unwrap().as_ref() {
-            bytes += self.txn_file.size() / 1024;
+            bytes += self.txn_file.size();
         }
         bytes
     }
