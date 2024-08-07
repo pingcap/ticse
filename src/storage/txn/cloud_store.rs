@@ -169,12 +169,10 @@ impl<S: Snapshot> CloudStore<S> {
         let mut iter =
             self.snapshot
                 .new_iterator(LOCK_CF, false, false, Some(self.start_ts), self.fill_cache);
-        if iter.set_range(lower_bound.clone(), upper_bound.clone()) {
+        if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
         }
         check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats)?;
-        self.snapshot
-            .print_lock_cf(lower_bound, upper_bound, &self.bypass_locks);
         Ok(())
     }
 

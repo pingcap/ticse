@@ -549,6 +549,7 @@ impl super::Shard {
     }
 }
 
+#[allow(dead_code)]
 impl super::ShardDataCore {
     pub fn get_stats(&self) -> ShardStats {
         let mut total_size = 0;

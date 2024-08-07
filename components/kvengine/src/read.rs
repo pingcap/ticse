@@ -236,16 +236,11 @@ impl SnapAccess {
         inner_key_off: usize,
         mem_tbl: &mut CfTable,
     ) -> Result<()> {
-        let skl_data_len = skl_data.len();
-        let mut kv_size = 0;
-
         let mut wb = WriteBatch::new();
         let rows: Vec<table::Row> = bincode::deserialize(skl_data).map_err(|e| {
             Error::RemoteRead(format!("failed to deserialize mem table data: {}", e))
         })?;
-        let kv = rows.len();
         for row in rows {
-            kv_size += row.key.len() + row.value.len();
             let key = InnerKey::from_outer_key(&row.key, inner_key_off);
             wb.put(
                 key,
@@ -256,13 +251,6 @@ impl SnapAccess {
             );
         }
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
-        info!(
-            "construct_skip_list: kv {}, kv_size {}, skl_data_len {}, mem_tbl {}",
-            kv,
-            kv_size,
-            skl_data_len,
-            mem_tbl.size()
-        );
         Ok(())
     }
 
@@ -304,21 +292,6 @@ impl SnapAccess {
             .unwrap()?;
         mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
 
-        let txn_files_info = mem_tbl
-            .get_cf(WRITE_CF)
-            .get_txn_files()
-            .iter()
-            .map(|x| x.version())
-            .collect::<Vec<_>>();
-        info!(
-            "{}:{} construct_memtables_format_v2: mem_tbl {}, txn_files {:?}, msg_data {}",
-            shard_id,
-            shard_ver,
-            mem_tbl.size(),
-            txn_files_info,
-            msg_data.len(),
-        );
-
         debug_assert!(
             mem_data.is_empty(),
             "mem_data: {:?}",
@@ -327,6 +300,7 @@ impl SnapAccess {
         Ok(vec![mem_tbl])
     }
 
+    #[allow(dead_code)]
     pub fn print_lock_cf(
         &self,
         outer_lower_bound: Bytes,
@@ -403,7 +377,7 @@ impl SnapAccessCore {
         let shard = Shard::from_change_set(
             tag,
             dfs,
-            change_set.clone(),
+            change_set,
             mem_tbls,
             ignore_lock,
             master_key,
@@ -411,15 +385,6 @@ impl SnapAccessCore {
             txn_chunk_manager,
         )
         .await;
-        info!("{} from_change_set", shard.tag(); "cs" => ?change_set, "stats" => ?shard.get_stats());
-        shard.get_data().print_mem_tbls(
-            &shard.tag(),
-            &[(
-                InnerKey::from_inner_buf(&[]),
-                InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
-            )],
-            u64::MAX,
-        );
         Self::new(&shard)
     }
 
@@ -915,7 +880,6 @@ impl SnapAccessCore {
         cache_key: bool,
     ) -> (String, Vec<u8>) {
         let cs = self.to_change_set(ranges, ignore_locks);
-        info!("{} marshal", self.tag; "cs" => ?cs, "stats" => ?self.data.get_stats());
         let key = if cache_key {
             let mut ranges_bytes = Vec::new();
             for (start, end) in ranges {
@@ -944,35 +908,20 @@ impl SnapAccessCore {
             })
             .collect();
 
-        self.data.print_mem_tbls(&self.tag, &inner_ranges, start_ts);
-        self.data.print_mem_tbls(&self.tag, &inner_ranges, u64::MAX);
-
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &inner_ranges);
 
         if txn_file_refs.get_txn_file_refs().is_empty() {
-            info!("{} build_mem_data v1", self.tag; "skls" => ?skls.iter().map(|skl| skl.size()).collect::<Vec<_>>());
-
             // For backward compatible.
             // TODO: remove after all tikv-workers are upgraded.
             mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
             self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, false);
-            info!(
-                "{} build_mem_data v1: mem_data_size {}",
-                self.tag,
-                mem_data.len()
-            );
             return mem_data;
         }
 
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
         self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, true);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
-        info!(
-            "{} build_mem_data v2: mem_data_size {}",
-            self.tag,
-            mem_data.len()
-        );
         mem_data
     }
 
@@ -984,9 +933,6 @@ impl SnapAccessCore {
         mem_data: &mut Vec<u8>,
         encode_meta: bool,
     ) {
-        let mut kv = 0;
-        let mut kv_size = 0;
-
         let skl_iters = skls
             .iter()
             .map(|skl| Box::new(skl.new_iterator(false)) as _)
@@ -1016,17 +962,11 @@ impl SnapAccessCore {
                 if key >= range_end.chunk() {
                     break;
                 }
-
-                let row = table::Row {
+                rows.push(table::Row {
                     key: key.to_vec(),
                     user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
                     value: mem_iterator.val().to_vec(),
-                };
-
-                kv += 1;
-                kv_size += row.key.len() + row.value.len();
-
-                rows.push(row);
+                });
                 mem_iterator.next();
             }
         }
@@ -1040,19 +980,10 @@ impl SnapAccessCore {
             mem_data.reserve(mem_size as usize);
         }
         bincode::serialize_into(mem_data, &rows).unwrap();
-
-        info!(
-            "{} build_skl_data: kv {}, kv_size {}, mem_size {}",
-            self.tag, kv, kv_size, mem_size
-        );
     }
 
     fn build_txn_file_data(&self, txn_file_refs: TxnFileRefs, mem_data: &mut Vec<u8>) {
         let msg_len = txn_file_refs.compute_size();
-        info!(
-            "{} build_txn_file_data: txn_file_refs {:?}, len {}",
-            self.tag, txn_file_refs, msg_len
-        );
         mem_data.reserve(U32_SIZE /* msg_len */ + msg_len as usize);
         mem_data.put_u32_le(msg_len);
         txn_file_refs.write_to_vec(mem_data).unwrap();

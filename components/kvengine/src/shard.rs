@@ -1415,6 +1415,7 @@ impl ShardDataCore {
                 .any(|l| !l.tables.is_empty())
     }
 
+    #[allow(dead_code)]
     pub fn print_lock_cf(
         &self,
         shard_tag: &ShardTag,
@@ -1530,6 +1531,7 @@ impl ShardDataCore {
             "bypass_locks" => ?bypass_locks);
     }
 
+    #[allow(dead_code)]
     pub fn print_mem_tbls(
         &self,
         tag: &ShardTag,
