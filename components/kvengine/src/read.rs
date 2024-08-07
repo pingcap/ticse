@@ -236,15 +236,27 @@ impl SnapAccess {
         inner_key_off: usize,
         mem_tbl: &mut CfTable,
     ) -> Result<()> {
+        let skl_data_len = skl_data.len();
+        let mut kv_size = 0;
+
         let mut wb = WriteBatch::new();
         let rows: Vec<table::Row> = bincode::deserialize(skl_data).map_err(|e| {
             Error::RemoteRead(format!("failed to deserialize mem table data: {}", e))
         })?;
+        let kv = rows.len();
         for row in rows {
+            kv_size += row.key.len() + row.value.len();
             let key = InnerKey::from_outer_key(&row.key, inner_key_off);
             wb.put(key, 0, &row.user_meta.to_array(), 0, &row.value);
         }
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        info!(
+            "construct_skip_list: kv {}, kv_size {}, skl_data_len {}, mem_tbl {}",
+            kv,
+            kv_size,
+            skl_data_len,
+            mem_tbl.size()
+        );
         Ok(())
     }
 
@@ -285,6 +297,21 @@ impl SnapAccess {
             .await
             .unwrap()?;
         mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
+
+        let txn_files_info = mem_tbl
+            .get_cf(WRITE_CF)
+            .get_txn_files()
+            .iter()
+            .map(|x| x.version())
+            .collect::<Vec<_>>();
+        info!(
+            "{}:{} construct_memtables_format_v2: mem_tbl {}, txn_files {:?}, msg_data {}",
+            shard_id,
+            shard_ver,
+            mem_tbl.size(),
+            txn_files_info,
+            msg_data.len(),
+        );
 
         debug_assert!(
             mem_data.is_empty(),
