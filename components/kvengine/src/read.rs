@@ -247,7 +247,13 @@ impl SnapAccess {
         for row in rows {
             kv_size += row.key.len() + row.value.len();
             let key = InnerKey::from_outer_key(&row.key, inner_key_off);
-            wb.put(key, 0, &row.user_meta.to_array(), 0, &row.value);
+            wb.put(
+                key,
+                0,
+                &row.user_meta.to_array(),
+                row.user_meta.commit_ts,
+                &row.value,
+            );
         }
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         info!(
