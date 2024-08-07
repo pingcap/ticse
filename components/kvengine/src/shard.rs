@@ -1555,9 +1555,13 @@ impl ShardDataCore {
                 .or_insert((ver, val));
         };
 
+        let mut skls = vec![];
+        let mut txn_files = vec![];
+
         for m in &self.mem_tbls {
             let mcf = m.get_cf(WRITE_CF);
             for tf in mcf.get_txn_files() {
+                txn_files.push(tf.version());
                 if tf.version() > start_ts {
                     continue;
                 }
@@ -1578,8 +1582,10 @@ impl ShardDataCore {
                 }
             }
 
+            let skl = mcf.get_skl();
+            skls.push((skl.is_empty(), skl.size()));
             for &(start, end) in ranges {
-                let mut it = mcf.get_skl().new_iterator(false);
+                let mut it = skl.new_iterator(false);
                 it.seek(start);
                 while it.valid() && it.key() < end {
                     let key = Bytes::copy_from_slice(it.key().deref());
@@ -1612,6 +1618,8 @@ impl ShardDataCore {
             "checksum" => checksum,
             "ranges" => ?ranges,
             "start_ts" => start_ts,
+            "skls" => ?skls,
+            "txn_files" => ?txn_files,
         );
     }
 }

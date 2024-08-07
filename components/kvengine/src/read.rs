@@ -911,16 +911,28 @@ impl SnapAccessCore {
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &inner_ranges);
 
         if txn_file_refs.get_txn_file_refs().is_empty() {
+            info!("{} build_mem_data v1", self.tag; "skls" => ?skls.iter().map(|skl| skl.size()).collect::<Vec<_>>());
+
             // For backward compatible.
             // TODO: remove after all tikv-workers are upgraded.
             mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
             self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, false);
+            info!(
+                "{} build_mem_data v1: mem_data_size {}",
+                self.tag,
+                mem_data.len()
+            );
             return mem_data;
         }
 
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
         self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, true);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
+        info!(
+            "{} build_mem_data v2: mem_data_size {}",
+            self.tag,
+            mem_data.len()
+        );
         mem_data
     }
 
@@ -932,6 +944,9 @@ impl SnapAccessCore {
         mem_data: &mut Vec<u8>,
         encode_meta: bool,
     ) {
+        let mut kv = 0;
+        let mut kv_size = 0;
+
         let skl_iters = skls
             .iter()
             .map(|skl| Box::new(skl.new_iterator(false)) as _)
@@ -961,11 +976,17 @@ impl SnapAccessCore {
                 if key >= range_end.chunk() {
                     break;
                 }
-                rows.push(table::Row {
+
+                let row = table::Row {
                     key: key.to_vec(),
                     user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
                     value: mem_iterator.val().to_vec(),
-                });
+                };
+
+                kv += 1;
+                kv_size += row.key.len() + row.value.len();
+
+                rows.push(row);
                 mem_iterator.next();
             }
         }
@@ -979,10 +1000,19 @@ impl SnapAccessCore {
             mem_data.reserve(mem_size as usize);
         }
         bincode::serialize_into(mem_data, &rows).unwrap();
+
+        info!(
+            "{} build_skl_data: kv {}, kv_size {}, mem_size {}",
+            self.tag, kv, kv_size, mem_size
+        );
     }
 
     fn build_txn_file_data(&self, txn_file_refs: TxnFileRefs, mem_data: &mut Vec<u8>) {
         let msg_len = txn_file_refs.compute_size();
+        info!(
+            "{} build_txn_file_data: txn_file_refs {:?}, len {}",
+            self.tag, txn_file_refs, msg_len
+        );
         mem_data.reserve(U32_SIZE /* msg_len */ + msg_len as usize);
         mem_data.put_u32_le(msg_len);
         txn_file_refs.write_to_vec(mem_data).unwrap();
