@@ -2251,7 +2251,7 @@ fn compact_destroy_range(
                 continue;
             }
             let mut file_builder = ColumnarFileBuilder::new(
-                new_id,
+                allocate_id(),
                 keyspace_id,
                 req.inner_key_off,
                 columnar_file.get_l0_version(),
@@ -2482,7 +2482,7 @@ fn compact_truncate_ts(
                 continue;
             }
             let mut file_builder = ColumnarFileBuilder::new(
-                new_id,
+                allocate_id(),
                 keyspace_id,
                 req.inner_key_off,
                 columnar_file.get_l0_version(),
@@ -2708,7 +2708,7 @@ fn compact_trim_over_bound(
                 continue;
             }
             let mut file_builder = ColumnarFileBuilder::new(
-                new_id,
+                allocate_id(),
                 keyspace_id,
                 req.inner_key_off,
                 columnar_file.get_l0_version(),

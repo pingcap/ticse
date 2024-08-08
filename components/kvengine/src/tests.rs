@@ -1937,24 +1937,24 @@ fn test_columnar_trim_over_bound(#[case] enable_inner_key_off: bool) {
     let schema_file = SchemaFile::open(schema_raw_file).unwrap();
     let opts = dfs::Options::default().with_type(FileType::Columnar);
     let (l0_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 500);
-    let (l0_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 500);
+    let (l0_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 600);
     let (l0_tbl_2, _) = build_table(
         allocate_id(),
         enable_inner_key_off,
         &schema,
         1000,
         2000,
-        500,
+        510,
     );
     let (l1_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
-    let (l1_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l1_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 410);
     let (l1_tbl_2, _) = build_table(
         allocate_id(),
         enable_inner_key_off,
         &schema,
         1000,
         1500,
-        400,
+        420,
     );
     let (l2_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 1000, 100);
     let (l2_tbl_1, _) = build_table(
@@ -1963,7 +1963,7 @@ fn test_columnar_trim_over_bound(#[case] enable_inner_key_off: bool) {
         &schema,
         1000,
         2000,
-        100,
+        110,
     );
     for file in [
         &l0_tbl_0, &l0_tbl_1, &l0_tbl_2, &l1_tbl_0, &l1_tbl_1, &l1_tbl_2, &l2_tbl_0, &l2_tbl_1,
@@ -2055,6 +2055,25 @@ fn test_columnar_trim_over_bound(#[case] enable_inner_key_off: bool) {
             std::convert::TryInto::try_into(block.handles.get_not_null_value(i)).unwrap(),
         );
         assert!(handle >= 800);
+        let version = block.versions.get_version(i);
+        if handle == 800 {
+            assert!(version == 600 || version == 599 || version == 598);
+        }
+    }
+    // Check old version exists
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, 300)
+        .unwrap();
+    mvcc_reader.set_int_handle_range(0, Some(3000)).unwrap();
+    let mut block = Block::new(&no_txn_id_schema);
+    let read_old_version = mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+    for i in 0..read_old_version {
+        let handle = i64::from_le_bytes(
+            std::convert::TryInto::try_into(block.handles.get_not_null_value(i)).unwrap(),
+        );
+        if handle == 800 {
+            assert!(block.versions.get_version(i) <= 100);
+        }
     }
 }
 
