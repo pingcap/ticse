@@ -1823,7 +1823,7 @@ mod tests {
                 MemTableOp::WriteBatch(is, switch) => {
                     for i in is {
                         let key = kb.i_to_inner_key(i);
-                        let val = kb.i_to_val(i);
+                        let val = kb.i_to_val(start_ts as usize + i);
                         wb.put(
                             key.as_ref(),
                             0,
@@ -1856,7 +1856,7 @@ mod tests {
                         );
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
-                            let val = kb.i_to_val(i);
+                            let val = kb.i_to_val(start_ts as usize + i);
                             builder.add_entry(NoPrefixKey(&kb.i_to_key(i)), OP_PUT, val.as_bytes());
                             ref_store.put(key, val);
                         }
