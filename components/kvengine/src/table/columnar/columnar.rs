@@ -460,6 +460,10 @@ impl ColumnarFile {
     pub fn size(&self) -> u64 {
         self.core.file.size()
     }
+
+    pub fn table_count(&self) -> usize {
+        self.core.tables.len()
+    }
 }
 
 struct ColumnarFileCore {

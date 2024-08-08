@@ -584,7 +584,11 @@ impl EngineCore {
         let mut all_deletes = HashSet::new();
         for deleted in tc.get_table_deletes() {
             grouped
-                .entry((deleted.get_cf(), deleted.get_level() as usize))
+                .entry((
+                    deleted.get_cf(),
+                    deleted.get_level() as usize,
+                    deleted.columnar_tables > 0,
+                ))
                 .or_insert_with(|| (Vec::new(), Vec::new()))
                 .0
                 .push(deleted.get_id());
@@ -602,15 +606,19 @@ impl EngineCore {
                 continue;
             }
             grouped
-                .entry((created.get_cf(), created.get_level() as usize))
+                .entry((
+                    created.get_cf(),
+                    created.get_level() as usize,
+                    created.columnar_tables > 0,
+                ))
                 .or_insert_with(|| (Vec::new(), Vec::new()))
                 .1
                 .push(created.get_id());
         }
         new_col_levels.sort();
 
-        for ((cf, level), (deletes, creates)) in grouped {
-            if cf == COLUMNAR_CF {
+        for ((cf, level, is_columnar), (deletes, creates)) in grouped {
+            if is_columnar {
                 new_col_levels.levels[level]
                     .files
                     .retain(|col| !deletes.contains(&col.id()));

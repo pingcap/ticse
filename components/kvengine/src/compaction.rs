@@ -61,9 +61,6 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 const MAX_SKIP_L1_TABLES: usize = 16;
 const INITIAL_SNAP_VERSION: u64 = 1;
 
-// Use -1 as cf to differ changes for columnar from row in inplace compaction.
-pub const COLUMNAR_CF: i32 = -2; // -1 has been used for row level 0 somewhere.
-
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Default, Eq, PartialEq, Hash, Clone)]
@@ -460,7 +457,7 @@ pub struct ColumnarMajorCompaction {
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
-pub enum InPlaceCompactionType {
+pub enum InPlaceCompaction {
     #[default]
     Unknown,
     TruncateTs(u64),
@@ -469,12 +466,13 @@ pub enum InPlaceCompactionType {
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
-pub struct InPlaceCompaction {
+pub struct InPlaceCompactionCtx {
     file_ids: Vec<(u64, u32, i32)>,
+    col_file_ids: Vec<(u64, u32)>,
     block_size: usize,
     columnar_build_opts: ColumnarTableBuildOptions,
     schema_file_id: Option<u64>,
-    spec: InPlaceCompactionType,
+    spec: InPlaceCompaction,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -484,7 +482,12 @@ pub enum CompactionType {
     Major(MajorCompaction),
     L0(L0Compaction),
     L1Plus(L1PlusCompaction),
-    InPlace(InPlaceCompaction),
+    InPlace {
+        file_ids: Vec<(u64, u32, i32)>,
+        block_size: usize,
+        spec: InPlaceCompaction,
+    },
+    InPlaceWithColumnar(InPlaceCompactionCtx),
     Columnar(ColumnarCompaction),
     ColumnarMajor(ColumnarMajorCompaction),
 }
@@ -709,6 +712,7 @@ impl Engine {
         let mut deletes = vec![];
         // Tables that partially covered by delete-prefixes.
         let mut overlaps = vec![];
+        let mut col_overlaps = vec![];
         for t in &data.l0_tbls {
             if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                 let mut delete = pb::TableDelete::default();
@@ -747,46 +751,50 @@ impl Engine {
                     let mut delete = pb::TableDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
-                    delete.set_cf(COLUMNAR_CF);
+                    delete.set_cf(WRITE_CF as i32);
+                    delete.set_columnar_tables(t.table_count() as u32);
                     deletes.push(delete);
                 } else if del_prefixes
                     .inner_delete_ranges()
                     .any(|(start, end)| t.has_data_in_range(start, end))
                 {
-                    overlaps.push((t.id(), cl.level as u32, COLUMNAR_CF));
+                    col_overlaps.push((t.id(), cl.level as u32));
                 }
             }
             false
         });
 
         info!(
-            "start destroying range for {}, {:?}, destroyed: {}, overlapping: {}",
+            "start destroying range for {}, {:?}, destroyed: {}, overlaps: {}, columnar overlaps: {}",
             shard.tag(),
             del_prefixes,
             deletes.len(),
-            overlaps.len()
+            overlaps.len(),
+            col_overlaps.len(),
         );
 
-        let mut cs = if overlaps.is_empty() {
+        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
             let mut cs = pb::ChangeSet::default();
             cs.mut_destroy_range().set_table_deletes(deletes.into());
             cs
         } else {
             let mut req = self.new_compact_request_with_shard(shard, 0, 0);
             req.destroy_range = true;
-            req.in_place_compact_files = overlaps.clone();
             req.del_prefixes = del_prefixes.marshal();
-            req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
-            let in_place_compaction_type =
-                InPlaceCompactionType::DestroyRange(del_prefixes.marshal());
-            let in_place_compaction = InPlaceCompaction {
+            req.file_ids = self
+                .id_allocator
+                .alloc_id(overlaps.len() + col_overlaps.len())
+                .unwrap();
+            let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
+            let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
+                col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
                 spec: in_place_compaction_type,
             };
-            req.compaction_tp = CompactionType::InPlace(in_place_compaction);
+            req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction);
             let mut cs = self.comp_client.compact(req)?;
             let dr = cs.mut_destroy_range();
             deletes.extend(dr.take_table_deletes().into_iter());
@@ -814,6 +822,7 @@ impl Engine {
         // TODO: record min_ts to directly delete a SSTable.
 
         let mut overlaps = vec![];
+        let mut col_overlaps = vec![];
         for t in &data.l0_tbls {
             if truncate_ts.inner() < t.max_ts() {
                 overlaps.push((t.id(), 0, -1));
@@ -831,20 +840,21 @@ impl Engine {
         data.for_each_columnar_level(|cl| {
             for t in cl.files.iter() {
                 if truncate_ts.inner() < t.get_max_version() {
-                    overlaps.push((t.id(), cl.level as u32, COLUMNAR_CF));
+                    col_overlaps.push((t.id(), cl.level as u32));
                 }
             }
             false
         });
 
         info!(
-            "start truncate ts for {}, truncate_ts: {:?}, overlaps: {}",
+            "start truncate ts for {}, truncate_ts: {:?}, overlaps: {}, columnar overlaps: {}",
             shard.tag(),
             truncate_ts,
             overlaps.len(),
+            col_overlaps.len(),
         );
 
-        let mut cs = if overlaps.is_empty() {
+        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
             let mut cs = pb::ChangeSet::default();
             // Must `set_truncate_ts` for checking the type of ChangeSet properly.
             cs.set_truncate_ts(pb::TableChange::default());
@@ -852,17 +862,20 @@ impl Engine {
         } else {
             let mut req = self.new_compact_request_with_shard(shard, 0, 0);
             req.truncate_ts = Some(truncate_ts.inner());
-            req.in_place_compact_files = overlaps.clone();
-            req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
-            let in_place_compaction = InPlaceCompactionType::TruncateTs(truncate_ts.inner());
-            let in_place_compaction_ctx = InPlaceCompaction {
+            req.file_ids = self
+                .id_allocator
+                .alloc_id(overlaps.len() + col_overlaps.len())
+                .unwrap();
+            let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts.inner());
+            let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
+                col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
                 spec: in_place_compaction,
             };
-            req.compaction_tp = CompactionType::InPlace(in_place_compaction_ctx);
+            req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
             self.comp_client.compact(req)?
         };
         cs.set_shard_id(shard.id);
@@ -888,6 +901,7 @@ impl Engine {
         let mut deletes = vec![];
         // Tables that are partially over bound.
         let mut overlaps = vec![];
+        let mut col_overlaps = vec![];
         for t in &data.l0_tbls {
             if t.biggest() < data.inner_start() || t.smallest() >= data.inner_end() {
                 // -----smallest-----biggest-----[start----------end)
@@ -927,42 +941,47 @@ impl Engine {
                     let mut delete = pb::TableDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
-                    delete.set_cf(COLUMNAR_CF);
+                    delete.set_cf(WRITE_CF as i32);
+                    delete.set_columnar_tables(t.table_count() as u32);
                     deletes.push(delete);
                 } else if t.get_smallest() < data.inner_start()
                     || t.get_biggest() >= data.inner_end()
                 {
                     // -----smallest-----[start----------end)-----biggest-----
-                    overlaps.push((t.id(), cl.level as u32, COLUMNAR_CF));
+                    col_overlaps.push((t.id(), cl.level as u32));
                 }
             }
             false
         });
 
         info!(
-            "start trim_over_bound for {}, destroyed: {}, overlapping: {}",
+            "start trim_over_bound for {}, destroyed: {}, overlaps: {}, columnar overlaps: {}",
             shard.tag(),
             deletes.len(),
-            overlaps.len()
+            overlaps.len(),
+            col_overlaps.len(),
         );
 
-        let mut cs = if overlaps.is_empty() {
+        let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
             let mut cs = pb::ChangeSet::default();
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
             cs
         } else {
             let mut req = self.new_compact_request_with_shard(shard, 0, 0);
             req.trim_over_bound = true;
-            req.in_place_compact_files = overlaps.clone();
-            req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
-            let inplace_compaction = InPlaceCompaction {
+            req.file_ids = self
+                .id_allocator
+                .alloc_id(overlaps.len() + col_overlaps.len())
+                .unwrap();
+            let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
+                col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
-                spec: InPlaceCompactionType::TrimOverBound,
+                spec: InPlaceCompaction::TrimOverBound,
             };
-            req.compaction_tp = CompactionType::InPlace(inplace_compaction);
+            req.compaction_tp = CompactionType::InPlaceWithColumnar(inplace_compaction);
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
@@ -1010,16 +1029,16 @@ impl Engine {
         } else {
             let mut req = self.new_compact_request_with_meta(meta, 0, 0);
             req.trim_over_bound = true;
-            req.in_place_compact_files = overlaps.clone();
             req.file_ids = self.id_allocator.alloc_id(overlaps.len()).unwrap();
-            let in_place_compaction_ctx = InPlaceCompaction {
+            let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
+                col_file_ids: vec![],
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: Some(meta.schema_file_id),
-                spec: InPlaceCompactionType::TrimOverBound,
+                spec: InPlaceCompaction::TrimOverBound,
             };
-            req.compaction_tp = CompactionType::InPlace(in_place_compaction_ctx);
+            req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
             let mut cs = self.comp_client.compact(req)?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
@@ -2058,6 +2077,23 @@ pub(crate) struct CompactionCtx {
     for_restore: bool,
 }
 
+fn merge_table_change(tb1: pb::TableChange, tb2: pb::TableChange) -> pb::TableChange {
+    let mut tb = pb::TableChange::new();
+    let tb1_creates = tb1.table_creates;
+    let tb2_creates = tb2.table_creates;
+    tb.table_creates = tb1_creates
+        .into_iter()
+        .chain(tb2_creates.into_iter())
+        .collect();
+    let tb1_deletes = tb1.table_deletes;
+    let tb2_deletes = tb2.table_deletes;
+    tb.table_deletes = tb1_deletes
+        .into_iter()
+        .chain(tb2_deletes.into_iter())
+        .collect();
+    tb
+}
+
 fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
     if req.compactor_version != CURRENT_COMPACTOR_VERSION {
@@ -2093,46 +2129,101 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         })
     };
     match &req.compaction_tp {
-        CompactionType::InPlace(InPlaceCompaction {
+        // For backward compatibility, remove InPlace compaction when tikv-server is upgraded
+        CompactionType::InPlace {
             file_ids,
+            block_size,
+            spec,
+        } => match spec {
+            InPlaceCompaction::DestroyRange(del_prefix) => {
+                cs.set_destroy_range(compact_destroy_range(
+                    ctx,
+                    *block_size,
+                    file_ids,
+                    del_prefix,
+                )?);
+            }
+            InPlaceCompaction::TrimOverBound => {
+                cs.set_trim_over_bound(compact_trim_over_bound(ctx, *block_size, file_ids)?);
+            }
+            InPlaceCompaction::TruncateTs(truncate_ts) => {
+                cs.set_truncate_ts(compact_truncate_ts(
+                    ctx,
+                    *block_size,
+                    file_ids,
+                    *truncate_ts,
+                )?);
+            }
+            InPlaceCompaction::Unknown => unreachable!(),
+        },
+        CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx {
+            file_ids,
+            col_file_ids,
             block_size,
             columnar_build_opts,
             schema_file_id,
             spec,
         }) => match spec {
-            InPlaceCompactionType::DestroyRange(del_prefix) => {
-                cs.set_destroy_range(compact_destroy_range(
-                    ctx,
-                    *block_size,
-                    columnar_build_opts,
-                    file_ids,
-                    &mut allocate_id,
-                    *schema_file_id,
-                    del_prefix,
-                )?);
+            InPlaceCompaction::DestroyRange(del_prefix) => {
+                let row_tb = if !file_ids.is_empty() {
+                    compact_destroy_range(ctx, *block_size, file_ids, del_prefix)?
+                } else {
+                    pb::TableChange::new()
+                };
+                let col_tb = if !col_file_ids.is_empty() {
+                    compact_destroy_range_for_columnar(
+                        ctx,
+                        columnar_build_opts,
+                        col_file_ids,
+                        &mut allocate_id,
+                        *schema_file_id,
+                        del_prefix,
+                    )?
+                } else {
+                    pb::TableChange::new()
+                };
+                cs.set_destroy_range(merge_table_change(row_tb, col_tb));
             }
-            InPlaceCompactionType::TrimOverBound => {
-                cs.set_trim_over_bound(compact_trim_over_bound(
-                    ctx,
-                    *block_size,
-                    columnar_build_opts,
-                    file_ids,
-                    &mut allocate_id,
-                    *schema_file_id,
-                )?);
+            InPlaceCompaction::TrimOverBound => {
+                let row_tb = if !file_ids.is_empty() {
+                    compact_trim_over_bound(ctx, *block_size, file_ids)?
+                } else {
+                    pb::TableChange::new()
+                };
+                let col_tb = if !col_file_ids.is_empty() {
+                    compact_trim_over_bound_for_columnar(
+                        ctx,
+                        columnar_build_opts,
+                        col_file_ids,
+                        &mut allocate_id,
+                        *schema_file_id,
+                    )?
+                } else {
+                    pb::TableChange::new()
+                };
+                cs.set_trim_over_bound(merge_table_change(row_tb, col_tb));
             }
-            InPlaceCompactionType::TruncateTs(truncate_ts) => {
-                cs.set_truncate_ts(compact_truncate_ts(
-                    ctx,
-                    *block_size,
-                    columnar_build_opts,
-                    file_ids,
-                    &mut allocate_id,
-                    *schema_file_id,
-                    *truncate_ts,
-                )?);
+            InPlaceCompaction::TruncateTs(truncate_ts) => {
+                let row_tb = if !file_ids.is_empty() {
+                    compact_truncate_ts(ctx, *block_size, file_ids, *truncate_ts)?
+                } else {
+                    pb::TableChange::new()
+                };
+                let col_tb = if !col_file_ids.is_empty() {
+                    compact_truncate_ts_for_columnar(
+                        ctx,
+                        columnar_build_opts,
+                        col_file_ids,
+                        &mut allocate_id,
+                        *schema_file_id,
+                        *truncate_ts,
+                    )?
+                } else {
+                    pb::TableChange::new()
+                };
+                cs.set_truncate_ts(merge_table_change(row_tb, col_tb));
             }
-            InPlaceCompactionType::Unknown => unreachable!(),
+            InPlaceCompaction::Unknown => unreachable!(),
         },
         CompactionType::L0(l0_compaction) => {
             cs.set_compaction(l0_compact_v3(ctx, l0_compaction, &mut allocate_id)?);
@@ -2170,10 +2261,7 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
 fn compact_destroy_range(
     ctx: &CompactionCtx,
     block_size: usize,
-    columnar_build_opts: &ColumnarTableBuildOptions,
     files: &[(u64, u32, i32)],
-    allocate_id: &mut dyn FnMut() -> u64,
-    schema_file_id: Option<u64>,
     del_prefix: &[u8],
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
@@ -2181,14 +2269,11 @@ fn compact_destroy_range(
     let compression_lvl = ctx.compression_lvl;
     let checksum_type = ctx.checksum_type;
     assert!(!del_prefix.is_empty() && !files.is_empty());
-    assert_eq!(files.len(), req.file_ids.len());
-
-    let (tbl_files, columnar_files): (Vec<(u64, u32, i32)>, Vec<(u64, u32, i32)>) =
-        files.iter().partition(|(_, _, cf)| cf != &COLUMNAR_CF);
+    assert!(files.len() <= req.file_ids.len());
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
-        &tbl_files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
         ctx.local_dir.as_ref(),
@@ -2198,15 +2283,126 @@ fn compact_destroy_range(
     .map(|file| (file.id(), file))
     .collect();
 
+    let mut deletes = vec![];
+    let mut creates = vec![];
+    let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.inner_key_off);
+    let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
+    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete.set_cf(cf);
+        deletes.push(delete);
+        let file = table_files.remove(&id).unwrap();
+        let (data, smallest, biggest) = if level == 0 {
+            let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
+                .unwrap()
+                .unwrap();
+            let mut builder = L0Builder::new(
+                new_id,
+                block_size,
+                t.version(),
+                checksum_type,
+                ctx.encryption_key.clone(),
+            );
+            for cf in 0..NUM_CFS {
+                if let Some(cf_t) = t.get_cf(cf) {
+                    let mut iter = cf_t.new_iterator(false, false);
+                    iter.seek(req.inner_start());
+                    while iter.valid() {
+                        let key = iter.key();
+                        if key >= req.inner_end() {
+                            break;
+                        }
+                        if !del_prefixes.cover_prefix(key) {
+                            builder.add(cf, key, &iter.value(), None);
+                        }
+                        iter.next_all_version();
+                    }
+                }
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let (mut l0_create, data) = builder.finish();
+            (data, l0_create.take_smallest(), l0_create.take_biggest())
+        } else {
+            let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
+            let mut builder = sstable::Builder::new(
+                new_id,
+                block_size,
+                t.compression_type(),
+                compression_lvl,
+                ctx.checksum_type,
+                ctx.encryption_key.clone(),
+            );
+            let mut iter = t.new_iterator(false, false);
+            iter.seek(req.inner_start());
+            while iter.valid() {
+                let key = iter.key();
+                if key >= req.inner_end() {
+                    break;
+                }
+                if !del_prefixes.cover_prefix(key) {
+                    builder.add(key, &iter.value(), None);
+                }
+                iter.next_all_version();
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(builder.estimated_size());
+            let res = builder.finish(0, &mut buf);
+            (buf.into(), res.smallest, res.biggest)
+        };
+        let tx = tx.clone();
+        let dfs_clone = dfs.clone();
+        dfs.get_runtime().spawn(async move {
+            tx.send(dfs_clone.create(new_id, data, opts).await).unwrap();
+        });
+        let mut create = pb::TableCreate::new();
+        create.set_id(new_id);
+        create.set_level(level);
+        create.set_cf(cf);
+        create.set_smallest(smallest);
+        create.set_biggest(biggest);
+        creates.push(create);
+    }
+    let mut errors = creates
+        .iter()
+        .filter_map(|_| match rx.recv().unwrap() {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        })
+        .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    let mut destroy = pb::TableChange::new();
+    destroy.set_table_deletes(deletes.into());
+    destroy.set_table_creates(creates.into());
+    Ok(destroy)
+}
+
+fn compact_destroy_range_for_columnar(
+    ctx: &CompactionCtx,
+    columnar_build_opts: &ColumnarTableBuildOptions,
+    files: &[(u64, u32)],
+    allocate_id: &mut dyn FnMut() -> u64,
+    schema_file_id: Option<u64>,
+    del_prefix: &[u8],
+) -> Result<pb::TableChange> {
+    let req = &ctx.req;
+    let dfs = &ctx.dfs;
+    assert!(!del_prefix.is_empty() && !files.is_empty());
+
+    let opts = dfs::Options::default()
+        .with_shard(req.shard_id, req.shard_ver)
+        .with_type(FileType::Columnar);
     let mut columnar_files: HashMap<u64, Arc<dyn File>> = load_table_files(
-        &columnar_files
-            .iter()
-            .map(|(id, ..)| *id)
-            .collect::<Vec<_>>(),
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
-        dfs::Options::default()
-            .with_shard(req.shard_id, req.shard_ver)
-            .with_type(FileType::Columnar),
+        opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
     )?
@@ -2235,150 +2431,71 @@ fn compact_destroy_range(
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
-    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+    for &(id, level) in files.iter() {
+        let schema_file = schema_file.as_ref().unwrap();
+        let file = columnar_files.remove(&id).unwrap();
+        let columnar_file = ColumnarFile::open(file).unwrap();
+        let overlap_tables =
+            schema_file.overlap_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
-        delete.set_cf(cf);
+        delete.set_cf(WRITE_CF as i32);
+        delete.set_columnar_tables(overlap_tables.len() as u32);
         deletes.push(delete);
-        if cf == COLUMNAR_CF {
-            let schema_file = schema_file.as_ref().unwrap();
-            let file = columnar_files.remove(&id).unwrap();
-            let columnar_file = ColumnarFile::open(file).unwrap();
-            let overlap_tables = schema_file
-                .overlap_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
-            if overlap_tables.is_empty() {
+        if overlap_tables.is_empty() {
+            continue;
+        }
+        let mut file_builder = ColumnarFileBuilder::new(
+            allocate_id(),
+            keyspace_id,
+            req.inner_key_off,
+            columnar_file.get_l0_version(),
+        );
+        for table_id in overlap_tables {
+            let table_row_key_prefix = [
+                api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                encode_row_key(table_id, 0),
+            ]
+            .concat();
+            // destroy range used by drop table in TiDB, if the row key be covered by delete
+            // prefixes, it means the table is dropped.
+            let inner_key = InnerKey::from_outer_key(&table_row_key_prefix, req.inner_key_off);
+            if del_prefixes.cover_prefix(inner_key) {
                 continue;
             }
-            let mut file_builder = ColumnarFileBuilder::new(
-                allocate_id(),
-                keyspace_id,
-                req.inner_key_off,
-                columnar_file.get_l0_version(),
+            let schema = schema_file.get_table(table_id).unwrap();
+            let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+            let reader = ColumnarTableReader::new(
+                &columnar_file,
+                table_id,
+                schema.columns.clone(),
+                schema.txn_id_column.is_some(),
             );
-            for table_id in overlap_tables {
-                let table_row_key_prefix = [
-                    api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
-                    encode_row_key(table_id, 0),
-                ]
-                .concat();
-                // destroy range used by drop table in TiDB, if the row key be covered by delete
-                // prefixes, it means the table is dropped.
-                let inner_key = InnerKey::from_outer_key(&table_row_key_prefix, req.inner_key_off);
-                if del_prefixes.cover_prefix(inner_key) {
-                    continue;
-                }
-                let schema = schema_file.get_table(table_id).unwrap();
-                let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-                let reader = ColumnarTableReader::new(
-                    &columnar_file,
-                    table_id,
-                    schema.columns.clone(),
-                    schema.txn_id_column.is_some(),
-                );
-                readers.push(Box::new(reader));
-                let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-                let mut compact_reader =
-                    ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
-                if schema.is_common_handle() {
-                    compact_reader
-                        .set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-                } else {
-                    compact_reader.set_int_handle_range(0, None)?;
-                }
-                inplace_compact_table_for_columnar(
-                    ctx,
-                    &mut compact_reader,
-                    &mut file_builder,
-                    schema,
-                    level,
-                    &mut cnt,
-                    tx.clone(),
-                    columnar_build_opts,
-                    allocate_id,
-                )?;
-            }
-            if file_builder.num_tables() > 0 {
-                cnt += 1;
-                persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
-            }
-        } else {
-            let file = table_files.remove(&id).unwrap();
-            let (data, smallest, biggest) = if level == 0 {
-                let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
-                let mut builder = L0Builder::new(
-                    new_id,
-                    block_size,
-                    t.version(),
-                    checksum_type,
-                    ctx.encryption_key.clone(),
-                );
-                for cf in 0..NUM_CFS {
-                    if let Some(cf_t) = t.get_cf(cf) {
-                        let mut iter = cf_t.new_iterator(false, false);
-                        iter.seek(req.inner_start());
-                        while iter.valid() {
-                            let key = iter.key();
-                            if key >= req.inner_end() {
-                                break;
-                            }
-                            if !del_prefixes.cover_prefix(key) {
-                                builder.add(cf, key, &iter.value(), None);
-                            }
-                            iter.next_all_version();
-                        }
-                    }
-                }
-                if builder.is_empty() {
-                    continue;
-                }
-                let (mut l0_create, data) = builder.finish();
-                (data, l0_create.take_smallest(), l0_create.take_biggest())
+            readers.push(Box::new(reader));
+            let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+            let mut compact_reader =
+                ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
+            if schema.is_common_handle() {
+                compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
             } else {
-                let t =
-                    sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
-                let mut builder = sstable::Builder::new(
-                    new_id,
-                    block_size,
-                    t.compression_type(),
-                    compression_lvl,
-                    ctx.checksum_type,
-                    ctx.encryption_key.clone(),
-                );
-                let mut iter = t.new_iterator(false, false);
-                iter.seek(req.inner_start());
-                while iter.valid() {
-                    let key = iter.key();
-                    if key >= req.inner_end() {
-                        break;
-                    }
-                    if !del_prefixes.cover_prefix(key) {
-                        builder.add(key, &iter.value(), None);
-                    }
-                    iter.next_all_version();
-                }
-                if builder.is_empty() {
-                    continue;
-                }
-                let mut buf = Vec::with_capacity(builder.estimated_size());
-                let res = builder.finish(0, &mut buf);
-                (buf.into(), res.smallest, res.biggest)
-            };
-            let tx = tx.clone();
-            let dfs_clone = dfs.clone();
-            let mut create = pb::TableCreate::new();
-            create.set_id(new_id);
-            create.set_level(level);
-            create.set_cf(cf);
-            create.set_smallest(smallest);
-            create.set_biggest(biggest);
+                compact_reader.set_int_handle_range(0, None)?;
+            }
+            inplace_compact_table_for_columnar(
+                ctx,
+                &mut compact_reader,
+                &mut file_builder,
+                schema,
+                level,
+                &mut cnt,
+                tx.clone(),
+                columnar_build_opts,
+                allocate_id,
+            )?;
+        }
+        if file_builder.num_tables() > 0 {
             cnt += 1;
-            dfs.get_runtime().spawn(async move {
-                tx.send(dfs_clone.create(new_id, data, opts).await.map(|_| create))
-                    .unwrap();
-            });
+            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
         }
     }
     let mut errors = vec![];
@@ -2402,10 +2519,7 @@ fn compact_destroy_range(
 fn compact_truncate_ts(
     ctx: &CompactionCtx,
     block_size: usize,
-    columnar_build_opts: &ColumnarTableBuildOptions,
     files: &[(u64, u32, i32)],
-    allocate_id: &mut dyn FnMut() -> u64,
-    schema_file_id: Option<u64>,
     truncate_ts: u64,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
@@ -2414,12 +2528,9 @@ fn compact_truncate_ts(
     let checksum_type = ctx.checksum_type;
     assert!(!files.is_empty());
 
-    let (tbl_files, columnar_files): (Vec<(u64, u32, i32)>, Vec<(u64, u32, i32)>) =
-        files.iter().partition(|(_, _, cf)| cf != &COLUMNAR_CF);
-
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
-        &tbl_files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
         ctx.local_dir.as_ref(),
@@ -2429,15 +2540,130 @@ fn compact_truncate_ts(
     .map(|file| (file.id(), file))
     .collect();
 
+    let mut deletes = vec![];
+    let mut creates = vec![];
+    let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
+    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+        let file = table_files.remove(&id).unwrap();
+
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete.set_cf(cf);
+        deletes.push(delete);
+
+        let (data, smallest, biggest) = if level == 0 {
+            let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
+                .unwrap()
+                .unwrap();
+            let mut builder = L0Builder::new(
+                new_id,
+                block_size,
+                t.version(),
+                checksum_type,
+                ctx.encryption_key.clone(),
+            );
+            for cf in 0..NUM_CFS {
+                if let Some(cf_t) = t.get_cf(cf) {
+                    let mut iter = cf_t.new_iterator(false, false);
+                    iter.rewind();
+                    while iter.valid() {
+                        let key = iter.key();
+                        let value = iter.value();
+                        // Keep data in LOCK_CF. Locks would be resolved by TiDB.
+                        // TODO: handle async commit
+                        if cf == LOCK_CF || value.version <= truncate_ts {
+                            builder.add(cf, key, &value, None);
+                        }
+                        iter.next_all_version();
+                    }
+                }
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let (mut l0_create, data) = builder.finish();
+            (data, l0_create.take_smallest(), l0_create.take_biggest())
+        } else {
+            let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
+            let mut builder = sstable::Builder::new(
+                new_id,
+                block_size,
+                t.compression_type(),
+                compression_lvl,
+                checksum_type,
+                ctx.encryption_key.clone(),
+            );
+            let mut iter = t.new_iterator(false, false);
+            iter.rewind();
+            while iter.valid() {
+                let key = iter.key();
+                let value = iter.value();
+                // Keep data in LOCK_CF. Locks would be resolved by TiDB.
+                // TODO: handle async commit
+                if cf as usize == LOCK_CF || value.version <= truncate_ts {
+                    builder.add(key, &value, None);
+                }
+                iter.next_all_version();
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(builder.estimated_size());
+            let res = builder.finish(0, &mut buf);
+            (buf.into(), res.smallest, res.biggest)
+        };
+
+        let tx = tx.clone();
+        let dfs_clone = dfs.clone();
+        dfs.get_runtime().spawn(async move {
+            tx.send(dfs_clone.create(new_id, data, opts).await).unwrap();
+        });
+
+        let mut create = pb::TableCreate::new();
+        create.set_id(new_id);
+        create.set_level(level);
+        create.set_cf(cf);
+        create.set_smallest(smallest);
+        create.set_biggest(biggest);
+        creates.push(create);
+    }
+
+    let mut errors = creates
+        .iter()
+        .filter_map(|_| match rx.recv().unwrap() {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        })
+        .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    let mut table_change = pb::TableChange::new();
+    table_change.set_table_deletes(deletes.into());
+    table_change.set_table_creates(creates.into());
+    Ok(table_change)
+}
+
+fn compact_truncate_ts_for_columnar(
+    ctx: &CompactionCtx,
+    columnar_build_opts: &ColumnarTableBuildOptions,
+    files: &[(u64, u32)],
+    allocate_id: &mut dyn FnMut() -> u64,
+    schema_file_id: Option<u64>,
+    truncate_ts: u64,
+) -> Result<pb::TableChange> {
+    let req = &ctx.req;
+    let dfs = &ctx.dfs;
+    assert!(!files.is_empty());
+
+    let opts = dfs::Options::default()
+        .with_shard(req.shard_id, req.shard_ver)
+        .with_type(FileType::Columnar);
     let mut columnar_files: HashMap<u64, Arc<dyn File>> = load_table_files(
-        &columnar_files
-            .iter()
-            .map(|(id, ..)| *id)
-            .collect::<Vec<_>>(),
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
-        dfs::Options::default()
-            .with_shard(req.shard_id, req.shard_ver)
-            .with_type(FileType::Columnar),
+        opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
     )?
@@ -2465,141 +2691,61 @@ fn compact_truncate_ts(
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
-    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+    for &(id, level) in files.iter() {
+        let schema_file = schema_file.as_ref().unwrap();
+        let file = columnar_files.remove(&id).unwrap();
+        let columnar_file = ColumnarFile::open(file).unwrap();
+        let overlap_tables =
+            schema_file.overlap_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
-        delete.set_cf(cf);
+        delete.set_cf(WRITE_CF as i32);
+        delete.set_columnar_tables(overlap_tables.len() as u32);
         deletes.push(delete);
 
-        if cf == COLUMNAR_CF {
-            let schema_file = schema_file.as_ref().unwrap();
-            let file = columnar_files.remove(&id).unwrap();
-            let columnar_file = ColumnarFile::open(file).unwrap();
-            let overlap_tables = schema_file
-                .overlap_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
-            if overlap_tables.is_empty() {
-                continue;
-            }
-            let mut file_builder = ColumnarFileBuilder::new(
-                allocate_id(),
-                keyspace_id,
-                req.inner_key_off,
-                columnar_file.get_l0_version(),
+        if overlap_tables.is_empty() {
+            continue;
+        }
+        let mut file_builder = ColumnarFileBuilder::new(
+            allocate_id(),
+            keyspace_id,
+            req.inner_key_off,
+            columnar_file.get_l0_version(),
+        );
+        for table_id in overlap_tables {
+            let schema = schema_file.get_table(table_id).unwrap();
+            let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+            let reader = ColumnarTableReader::new(
+                &columnar_file,
+                table_id,
+                schema.columns.clone(),
+                schema.txn_id_column.is_some(),
             );
-            for table_id in overlap_tables {
-                let schema = schema_file.get_table(table_id).unwrap();
-                let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-                let reader = ColumnarTableReader::new(
-                    &columnar_file,
-                    table_id,
-                    schema.columns.clone(),
-                    schema.txn_id_column.is_some(),
-                );
-                readers.push(Box::new(reader));
-                let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-                let mut compact_reader =
-                    ColumnarCompactReader::new(Box::new(merge_reader), schema, truncate_ts);
-                if schema.is_common_handle() {
-                    compact_reader
-                        .set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-                } else {
-                    compact_reader.set_int_handle_range(0, None)?;
-                }
-                inplace_compact_table_for_columnar(
-                    ctx,
-                    &mut compact_reader,
-                    &mut file_builder,
-                    schema,
-                    level,
-                    &mut cnt,
-                    tx.clone(),
-                    columnar_build_opts,
-                    allocate_id,
-                )?;
-            }
-            if file_builder.num_tables() > 0 {
-                cnt += 1;
-                persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
-            }
-        } else {
-            let file: Arc<dyn File> = table_files.remove(&id).unwrap();
-            let (data, smallest, biggest) = if level == 0 {
-                let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
-                let mut builder = L0Builder::new(
-                    new_id,
-                    block_size,
-                    t.version(),
-                    checksum_type,
-                    ctx.encryption_key.clone(),
-                );
-                for cf in 0..NUM_CFS {
-                    if let Some(cf_t) = t.get_cf(cf) {
-                        let mut iter = cf_t.new_iterator(false, false);
-                        iter.rewind();
-                        while iter.valid() {
-                            let key = iter.key();
-                            let value = iter.value();
-                            // Keep data in LOCK_CF. Locks would be resolved by TiDB.
-                            // TODO: handle async commit
-                            if cf == LOCK_CF || value.version <= truncate_ts {
-                                builder.add(cf, key, &value, None);
-                            }
-                            iter.next_all_version();
-                        }
-                    }
-                }
-                if builder.is_empty() {
-                    continue;
-                }
-                let (mut l0_create, data) = builder.finish();
-                (data, l0_create.take_smallest(), l0_create.take_biggest())
+            readers.push(Box::new(reader));
+            let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+            let mut compact_reader =
+                ColumnarCompactReader::new(Box::new(merge_reader), schema, truncate_ts);
+            if schema.is_common_handle() {
+                compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
             } else {
-                let t =
-                    sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
-                let mut builder = sstable::Builder::new(
-                    new_id,
-                    block_size,
-                    t.compression_type(),
-                    compression_lvl,
-                    checksum_type,
-                    ctx.encryption_key.clone(),
-                );
-                let mut iter = t.new_iterator(false, false);
-                iter.rewind();
-                while iter.valid() {
-                    let key = iter.key();
-                    let value = iter.value();
-                    // Keep data in LOCK_CF. Locks would be resolved by TiDB.
-                    // TODO: handle async commit
-                    if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                        builder.add(key, &value, None);
-                    }
-                    iter.next_all_version();
-                }
-                if builder.is_empty() {
-                    continue;
-                }
-                let mut buf = Vec::with_capacity(builder.estimated_size());
-                let res = builder.finish(0, &mut buf);
-                (buf.into(), res.smallest, res.biggest)
-            };
-
-            let tx = tx.clone();
-            let dfs_clone = dfs.clone();
-            let mut create = pb::TableCreate::new();
-            create.set_id(new_id);
-            create.set_level(level);
-            create.set_cf(cf);
-            create.set_smallest(smallest);
-            create.set_biggest(biggest);
+                compact_reader.set_int_handle_range(0, None)?;
+            }
+            inplace_compact_table_for_columnar(
+                ctx,
+                &mut compact_reader,
+                &mut file_builder,
+                schema,
+                level,
+                &mut cnt,
+                tx.clone(),
+                columnar_build_opts,
+                allocate_id,
+            )?;
+        }
+        if file_builder.num_tables() > 0 {
             cnt += 1;
-            dfs.get_runtime().spawn(async move {
-                tx.send(dfs_clone.create(new_id, data, opts).await.map(|_| create))
-                    .unwrap();
-            });
+            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
         }
     }
     let mut errors = vec![];
@@ -2628,24 +2774,18 @@ fn compact_truncate_ts(
 fn compact_trim_over_bound(
     ctx: &CompactionCtx,
     block_size: usize,
-    columnar_build_opts: &ColumnarTableBuildOptions,
     files: &[(u64, u32, i32)],
-    allocate_id: &mut dyn FnMut() -> u64,
-    schema_file_id: Option<u64>,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
     assert!(!files.is_empty());
-    assert_eq!(files.len(), req.file_ids.len());
-
-    let (tbl_files, columnar_files): (Vec<(u64, u32, i32)>, Vec<(u64, u32, i32)>) =
-        files.iter().partition(|(_, _, cf)| cf != &COLUMNAR_CF);
+    assert!(files.len() <= req.file_ids.len());
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
-        &tbl_files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
         opts,
         ctx.local_dir.as_ref(),
@@ -2655,15 +2795,125 @@ fn compact_trim_over_bound(
     .map(|file| (file.id(), file))
     .collect();
 
+    let mut deletes = vec![];
+    let mut creates = vec![];
+    let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
+    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+        let file = table_files.remove(&id).unwrap();
+
+        let mut delete = pb::TableDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        delete.set_cf(cf);
+        deletes.push(delete);
+
+        let (data, smallest, biggest) = if level == 0 {
+            let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
+                .unwrap()
+                .unwrap();
+            let mut builder = L0Builder::new(
+                new_id,
+                block_size,
+                t.version(),
+                checksum_tp,
+                ctx.encryption_key.clone(),
+            );
+            for cf in 0..NUM_CFS {
+                if let Some(cf_t) = t.get_cf(cf) {
+                    let mut iter = cf_t.new_iterator(false, false);
+                    iter.seek(req.inner_start());
+                    while iter.valid() {
+                        let key = iter.key();
+                        if key >= req.inner_end() {
+                            break;
+                        }
+                        builder.add(cf, key, &iter.value(), None);
+                        iter.next_all_version();
+                    }
+                }
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let (mut l0_create, data) = builder.finish();
+            (data, l0_create.take_smallest(), l0_create.take_biggest())
+        } else {
+            let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
+            let mut builder = sstable::Builder::new(
+                new_id,
+                block_size,
+                t.compression_type(),
+                compression_lvl,
+                checksum_tp,
+                ctx.encryption_key.clone(),
+            );
+            let mut iter = t.new_iterator(false, false);
+            iter.seek(req.inner_start());
+            while iter.valid() {
+                let key = iter.key();
+                if key >= req.inner_end() {
+                    break;
+                }
+                builder.add(key, &iter.value(), None);
+                iter.next_all_version();
+            }
+            if builder.is_empty() {
+                continue;
+            }
+            let mut buf = Vec::with_capacity(builder.estimated_size());
+            let res = builder.finish(0, &mut buf);
+            (buf.into(), res.smallest, res.biggest)
+        };
+        let tx = tx.clone();
+        let dfs_clone = dfs.clone();
+        dfs.get_runtime().spawn(async move {
+            tx.send(dfs_clone.create(new_id, data, opts).await).unwrap();
+        });
+
+        let mut create = pb::TableCreate::new();
+        create.set_id(new_id);
+        create.set_level(level);
+        create.set_cf(cf);
+        create.set_smallest(smallest);
+        create.set_biggest(biggest);
+        creates.push(create);
+    }
+
+    let mut errors = creates
+        .iter()
+        .filter_map(|_| match rx.recv().unwrap() {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        })
+        .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    let mut table_change = pb::TableChange::new();
+    table_change.set_table_deletes(deletes.into());
+    table_change.set_table_creates(creates.into());
+    Ok(table_change)
+}
+
+fn compact_trim_over_bound_for_columnar(
+    ctx: &CompactionCtx,
+    columnar_build_opts: &ColumnarTableBuildOptions,
+    files: &[(u64, u32)],
+    allocate_id: &mut dyn FnMut() -> u64,
+    schema_file_id: Option<u64>,
+) -> Result<pb::TableChange> {
+    let req = &ctx.req;
+    let dfs = &ctx.dfs;
+    assert!(!files.is_empty());
+    assert_eq!(files.len(), req.file_ids.len());
+
+    let opts = dfs::Options::default()
+        .with_shard(req.shard_id, req.shard_ver)
+        .with_type(FileType::Columnar);
     let mut columnar_files: HashMap<u64, Arc<dyn File>> = load_table_files(
-        &columnar_files
-            .iter()
-            .map(|(id, ..)| *id)
-            .collect::<Vec<_>>(),
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
         dfs.clone(),
-        dfs::Options::default()
-            .with_shard(req.shard_id, req.shard_ver)
-            .with_type(FileType::Columnar),
+        opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
     )?
@@ -2691,168 +2941,93 @@ fn compact_trim_over_bound(
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
-    for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
+    for &(id, level) in files.iter() {
+        let schema_file = schema_file.as_ref().unwrap();
+        let file = columnar_files.remove(&id).unwrap();
+        let columnar_file = ColumnarFile::open(file).unwrap();
+        let overlap_tables =
+            schema_file.overlap_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
-        delete.set_cf(cf);
+        delete.set_cf(WRITE_CF as i32);
+        delete.set_columnar_tables(overlap_tables.len() as u32);
         deletes.push(delete);
-
-        if cf == COLUMNAR_CF {
-            let schema_file = schema_file.as_ref().unwrap();
-            let file = columnar_files.remove(&id).unwrap();
-            let columnar_file = ColumnarFile::open(file).unwrap();
-            let overlap_tables = schema_file
-                .overlap_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
-            if overlap_tables.is_empty() {
-                continue;
-            }
-            let mut file_builder = ColumnarFileBuilder::new(
-                allocate_id(),
-                keyspace_id,
-                req.inner_key_off,
-                columnar_file.get_l0_version(),
+        if overlap_tables.is_empty() {
+            continue;
+        }
+        let mut file_builder = ColumnarFileBuilder::new(
+            allocate_id(),
+            keyspace_id,
+            req.inner_key_off,
+            columnar_file.get_l0_version(),
+        );
+        for table_id in overlap_tables {
+            let schema = schema_file.get_table(table_id).unwrap();
+            let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+            let reader = ColumnarTableReader::new(
+                &columnar_file,
+                table_id,
+                schema.columns.clone(),
+                schema.txn_id_column.is_some(),
             );
-            for table_id in overlap_tables {
-                let schema = schema_file.get_table(table_id).unwrap();
-                let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-                let reader = ColumnarTableReader::new(
-                    &columnar_file,
+            readers.push(Box::new(reader));
+            let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+            let mut compact_reader =
+                ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
+            if schema.is_common_handle() {
+                let min_row_key = encode_common_handle_for_test(table_id, &[]);
+                let max_row_key = encode_common_handle_for_test(
                     table_id,
-                    schema.columns.clone(),
-                    schema.txn_id_column.is_some(),
+                    &format!("{:08x}", i64::MAX).into_bytes(),
                 );
-                readers.push(Box::new(reader));
-                let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-                let mut compact_reader =
-                    ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
-                if schema.is_common_handle() {
-                    let min_row_key = encode_common_handle_for_test(table_id, &[]);
-                    let max_row_key = encode_common_handle_for_test(
-                        table_id,
-                        &format!("{:08x}", i64::MAX).into_bytes(),
-                    );
-                    let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
-                    let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
-                    if bound_start >= max_row_key || bound_end < min_row_key {
-                        continue;
-                    }
-                    if bound_start < min_row_key {
-                        bound_start = min_row_key.clone();
-                    }
-                    if bound_end > max_row_key {
-                        bound_end = max_row_key.clone();
-                    }
-                    let start_handle = decode_common_handle(&bound_start).unwrap();
-                    let end_handle = decode_common_handle(&bound_end).unwrap();
-                    compact_reader.set_handle_range(start_handle, end_handle)?;
-                } else {
-                    let min_row_key = encode_row_key(table_id, 0);
-                    let max_row_key = encode_row_key(table_id, i64::MAX);
-                    let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
-                    let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
-                    if bound_start >= max_row_key || bound_end < min_row_key {
-                        continue;
-                    }
-                    if bound_start < min_row_key {
-                        bound_start = min_row_key.clone();
-                    }
-                    if bound_end > max_row_key {
-                        bound_end = max_row_key.clone();
-                    }
-                    let start_handle = decode_int_handle(&bound_start).unwrap();
-                    let end_handle = decode_int_handle(&bound_end).unwrap();
-                    compact_reader.set_int_handle_range(start_handle, Some(end_handle))?;
-                }
-                inplace_compact_table_for_columnar(
-                    ctx,
-                    &mut compact_reader,
-                    &mut file_builder,
-                    schema,
-                    level,
-                    &mut cnt,
-                    tx.clone(),
-                    columnar_build_opts,
-                    allocate_id,
-                )?;
-            }
-            if file_builder.num_tables() > 0 {
-                cnt += 1;
-                persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
-            }
-        } else {
-            let file = table_files.remove(&id).unwrap();
-            let (data, smallest, biggest) = if level == 0 {
-                let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
-                let mut builder = L0Builder::new(
-                    new_id,
-                    block_size,
-                    t.version(),
-                    checksum_tp,
-                    ctx.encryption_key.clone(),
-                );
-                for cf in 0..NUM_CFS {
-                    if let Some(cf_t) = t.get_cf(cf) {
-                        let mut iter = cf_t.new_iterator(false, false);
-                        iter.seek(req.inner_start());
-                        while iter.valid() {
-                            let key = iter.key();
-                            if key >= req.inner_end() {
-                                break;
-                            }
-                            builder.add(cf, key, &iter.value(), None);
-                            iter.next_all_version();
-                        }
-                    }
-                }
-                if builder.is_empty() {
+                let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
+                let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
+                if bound_start >= max_row_key || bound_end < min_row_key {
                     continue;
                 }
-                let (mut l0_create, data) = builder.finish();
-                (data, l0_create.take_smallest(), l0_create.take_biggest())
+                if bound_start < min_row_key {
+                    bound_start = min_row_key.clone();
+                }
+                if bound_end > max_row_key {
+                    bound_end = max_row_key.clone();
+                }
+                let start_handle = decode_common_handle(&bound_start).unwrap();
+                let end_handle = decode_common_handle(&bound_end).unwrap();
+                compact_reader.set_handle_range(start_handle, end_handle)?;
             } else {
-                let t =
-                    sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
-                let mut builder = sstable::Builder::new(
-                    new_id,
-                    block_size,
-                    t.compression_type(),
-                    compression_lvl,
-                    checksum_tp,
-                    ctx.encryption_key.clone(),
-                );
-                let mut iter = t.new_iterator(false, false);
-                iter.seek(req.inner_start());
-                while iter.valid() {
-                    let key = iter.key();
-                    if key >= req.inner_end() {
-                        break;
-                    }
-                    builder.add(key, &iter.value(), None);
-                    iter.next_all_version();
-                }
-                if builder.is_empty() {
+                let min_row_key = encode_row_key(table_id, 0);
+                let max_row_key = encode_row_key(table_id, i64::MAX);
+                let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
+                let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
+                if bound_start >= max_row_key || bound_end < min_row_key {
                     continue;
                 }
-                let mut buf = Vec::with_capacity(builder.estimated_size());
-                let res = builder.finish(0, &mut buf);
-                (buf.into(), res.smallest, res.biggest)
-            };
-            let tx = tx.clone();
-            let dfs_clone = dfs.clone();
-            let mut create = pb::TableCreate::new();
-            create.set_id(new_id);
-            create.set_level(level);
-            create.set_cf(cf);
-            create.set_smallest(smallest);
-            create.set_biggest(biggest);
+                if bound_start < min_row_key {
+                    bound_start = min_row_key.clone();
+                }
+                if bound_end > max_row_key {
+                    bound_end = max_row_key.clone();
+                }
+                let start_handle = decode_int_handle(&bound_start).unwrap();
+                let end_handle = decode_int_handle(&bound_end).unwrap();
+                compact_reader.set_int_handle_range(start_handle, Some(end_handle))?;
+            }
+            inplace_compact_table_for_columnar(
+                ctx,
+                &mut compact_reader,
+                &mut file_builder,
+                schema,
+                level,
+                &mut cnt,
+                tx.clone(),
+                columnar_build_opts,
+                allocate_id,
+            )?;
+        }
+        if file_builder.num_tables() > 0 {
             cnt += 1;
-            dfs.get_runtime().spawn(async move {
-                tx.send(dfs_clone.create(new_id, data, opts).await.map(|_| create))
-                    .unwrap();
-            });
+            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
         }
     }
 

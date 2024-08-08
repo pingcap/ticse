@@ -547,10 +547,6 @@ impl ColumnarCompactReader {
                     self.finish_range(i);
                     continue;
                 }
-                if block.versions.is_null(i) {
-                    self.finish_range(i);
-                    continue;
-                }
                 if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
                     self.finish_range(i);
                     break;
