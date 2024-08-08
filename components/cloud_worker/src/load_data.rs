@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -461,9 +461,28 @@ impl LoadDataManager {
 
     pub(crate) async fn flush(&self, task_id: &str) -> FlushResult {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
-        let (cb, fut) = tikv_util::future::paired_future_callback();
-        scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
-        fut.await.unwrap()
+        let interval = Duration::from_secs(5);
+        let mut ticker = tokio::time::interval(interval);
+        let mut tick_cnt = 0;
+        let mut wait = false;
+        let mut file_idx = 0;
+        loop {
+            let (cb, fut) = tikv_util::future::paired_future_callback();
+            scheduler
+                .sender
+                .send(LoadTaskMsg::Flush { wait, file_idx, cb })
+                .unwrap();
+            let flush_cb_res = fut.await.unwrap();
+            if flush_cb_res.result.is_some() {
+                return flush_cb_res.result.unwrap();
+            }
+            file_idx = flush_cb_res.file_idx;
+            ticker.tick().await;
+            tick_cnt += 1;
+            if tick_cnt >= 6 {
+                wait = true
+            }
+        }
     }
 
     pub(crate) async fn put_chunk(
