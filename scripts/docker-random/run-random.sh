@@ -12,6 +12,7 @@ KEEP_TMP_ON_ERROR=0
 LOG_PATH="/random"
 MEMORY_PROFILE=0
 USE_TIFLASH=1
+GLOBAL_TXN_FILE=1
 TPC_WORKLOAD=1
 JEPSEN_WORKLOAD=1
 JEPSEN_TXN_FILE=1
@@ -30,6 +31,9 @@ while [ $# -gt 0 ]; do
         ;;
     --no-tiflash)
         USE_TIFLASH=0
+        ;;
+    --no-txn-file)
+        GLOBAL_TXN_FILE=0
         ;;
     --no-tpc)
         TPC_WORKLOAD=0
@@ -54,6 +58,8 @@ export LOG_LEVEL=info
 export RUST_LOG="info"
 
 export USE_TIFLASH
+export GLOBAL_TXN_FILE
+
 export TPC_WORKLOAD
 export JEPSEN_WORKLOAD
 export JEPSEN_TXN_FILE
