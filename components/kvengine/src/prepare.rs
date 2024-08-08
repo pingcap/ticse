@@ -418,8 +418,7 @@ impl EngineCore {
             file.sync_data()
                 .table_ctx(id, "write_local_file.sync_tmp")?;
         }
-        std::fs::rename(&tmp_file_name, &local_file_name)
-            .table_ctx(id, "write_local_file.rename")?;
+        std::fs::rename(tmp_file_name, local_file_name).table_ctx(id, "write_local_file.rename")?;
         info!(
             "write local file {} takes {:?}",
             id,
