@@ -674,6 +674,18 @@ impl Shard {
         data.get_txn_chunks()
     }
 
+    pub fn get_all_col_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        let mut col_ids = vec![];
+        data.for_each_columnar_level(|cl| {
+            for tbl in cl.files.iter() {
+                col_ids.push(tbl.id());
+            }
+            false
+        });
+        col_ids
+    }
+
     #[inline]
     pub fn has_txn_file_locks(&self) -> bool {
         self.get_data().has_txn_file_locks()

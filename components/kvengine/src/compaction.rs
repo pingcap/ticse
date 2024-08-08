@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::{api_v2::KEYSPACE_ID_LEN, ApiV2};
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use http::StatusCode;
@@ -37,7 +37,7 @@ use crate::{
             builder::{BlobTableBuildOptions, BlobTableBuilder},
         },
         columnar::{
-            Block, ColumnarFileBuilder, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
+            Block, ColumnarCompactReader, ColumnarFileBuilder, ColumnarMergeReader, ColumnarReader,
             ColumnarRowTableReader, ColumnarTableBuildOptions, ColumnarTableBuilder, SchemaFile,
         },
         get_tables_in_range,
@@ -2106,6 +2106,7 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     *block_size,
                     columnar_build_opts,
                     file_ids,
+                    &mut allocate_id,
                     *schema_file_id,
                     del_prefix,
                 )?);
@@ -2116,6 +2117,7 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     *block_size,
                     columnar_build_opts,
                     file_ids,
+                    &mut allocate_id,
                     *schema_file_id,
                 )?);
             }
@@ -2125,6 +2127,7 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     *block_size,
                     columnar_build_opts,
                     file_ids,
+                    &mut allocate_id,
                     *schema_file_id,
                     *truncate_ts,
                 )?);
@@ -2169,6 +2172,7 @@ fn compact_destroy_range(
     block_size: usize,
     columnar_build_opts: &ColumnarTableBuildOptions,
     files: &[(u64, u32, i32)],
+    allocate_id: &mut dyn FnMut() -> u64,
     schema_file_id: Option<u64>,
     del_prefix: &[u8],
 ) -> Result<pb::TableChange> {
@@ -2253,6 +2257,17 @@ fn compact_destroy_range(
                 columnar_file.get_l0_version(),
             );
             for table_id in overlap_tables {
+                let table_row_key_prefix = [
+                    api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                    encode_row_key(table_id, 0),
+                ]
+                .concat();
+                // destroy range used by drop table in TiDB, if the row key be covered by delete
+                // prefixes, it means the table is dropped.
+                let inner_key = InnerKey::from_outer_key(&table_row_key_prefix, req.inner_key_off);
+                if del_prefixes.cover_prefix(inner_key) {
+                    continue;
+                }
                 let schema = schema_file.get_table(table_id).unwrap();
                 let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
                 let reader = ColumnarTableReader::new(
@@ -2263,24 +2278,24 @@ fn compact_destroy_range(
                 );
                 readers.push(Box::new(reader));
                 let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-                let mut mvcc_reader =
-                    ColumnarMvccReader::new(Box::new(merge_reader), keyspace_id, schema, u64::MAX);
+                let mut compact_reader =
+                    ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
                 if schema.is_common_handle() {
-                    mvcc_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
+                    compact_reader
+                        .set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
                 } else {
-                    mvcc_reader.set_int_handle_range(0, None)?;
+                    compact_reader.set_int_handle_range(0, None)?;
                 }
-                mvcc_reader.set_del_prefixes(del_prefixes.clone());
                 inplace_compact_table_for_columnar(
                     ctx,
-                    &mut mvcc_reader,
+                    &mut compact_reader,
                     &mut file_builder,
                     schema,
                     level,
                     &mut cnt,
                     tx.clone(),
                     columnar_build_opts,
-                    &mut || panic!("should not reach here"),
+                    allocate_id,
                 )?;
             }
             if file_builder.num_tables() > 0 {
@@ -2389,6 +2404,7 @@ fn compact_truncate_ts(
     block_size: usize,
     columnar_build_opts: &ColumnarTableBuildOptions,
     files: &[(u64, u32, i32)],
+    allocate_id: &mut dyn FnMut() -> u64,
     schema_file_id: Option<u64>,
     truncate_ts: u64,
 ) -> Result<pb::TableChange> {
@@ -2450,8 +2466,6 @@ fn compact_truncate_ts(
     let mut cnt = 0;
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
     for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
-        let file = table_files.remove(&id).unwrap();
-
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -2484,27 +2498,24 @@ fn compact_truncate_ts(
                 );
                 readers.push(Box::new(reader));
                 let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-                let mut mvcc_reader = ColumnarMvccReader::new(
-                    Box::new(merge_reader),
-                    keyspace_id,
-                    schema,
-                    truncate_ts,
-                );
+                let mut compact_reader =
+                    ColumnarCompactReader::new(Box::new(merge_reader), schema, truncate_ts);
                 if schema.is_common_handle() {
-                    mvcc_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
+                    compact_reader
+                        .set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
                 } else {
-                    mvcc_reader.set_int_handle_range(0, None)?;
+                    compact_reader.set_int_handle_range(0, None)?;
                 }
                 inplace_compact_table_for_columnar(
                     ctx,
-                    &mut mvcc_reader,
+                    &mut compact_reader,
                     &mut file_builder,
                     schema,
                     level,
                     &mut cnt,
                     tx.clone(),
                     columnar_build_opts,
-                    &mut || panic!("should not reach here"),
+                    allocate_id,
                 )?;
             }
             if file_builder.num_tables() > 0 {
@@ -2512,6 +2523,7 @@ fn compact_truncate_ts(
                 persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
             }
         } else {
+            let file: Arc<dyn File> = table_files.remove(&id).unwrap();
             let (data, smallest, biggest) = if level == 0 {
                 let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
                     .unwrap()
@@ -2605,6 +2617,10 @@ fn compact_truncate_ts(
     let mut table_change = pb::TableChange::new();
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
+    info!(
+        "finish columnar truncate_ts compaction, table_change {:?}",
+        table_change
+    );
     Ok(table_change)
 }
 
@@ -2614,6 +2630,7 @@ fn compact_trim_over_bound(
     block_size: usize,
     columnar_build_opts: &ColumnarTableBuildOptions,
     files: &[(u64, u32, i32)],
+    allocate_id: &mut dyn FnMut() -> u64,
     schema_file_id: Option<u64>,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
@@ -2675,8 +2692,6 @@ fn compact_trim_over_bound(
     let mut cnt = 0;
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
     for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
-        let file = table_files.remove(&id).unwrap();
-
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -2709,16 +2724,16 @@ fn compact_trim_over_bound(
                 );
                 readers.push(Box::new(reader));
                 let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-                let mut mvcc_reader =
-                    ColumnarMvccReader::new(Box::new(merge_reader), keyspace_id, schema, u64::MAX);
+                let mut compact_reader =
+                    ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
                 if schema.is_common_handle() {
                     let min_row_key = encode_common_handle_for_test(table_id, &[]);
                     let max_row_key = encode_common_handle_for_test(
                         table_id,
                         &format!("{:08x}", i64::MAX).into_bytes(),
                     );
-                    let mut bound_start = req.outer_start[KEYSPACE_ID_LEN..].to_vec();
-                    let mut bound_end = req.outer_end[KEYSPACE_ID_LEN..].to_vec();
+                    let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
+                    let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
                     if bound_start >= max_row_key || bound_end < min_row_key {
                         continue;
                     }
@@ -2730,12 +2745,12 @@ fn compact_trim_over_bound(
                     }
                     let start_handle = decode_common_handle(&bound_start).unwrap();
                     let end_handle = decode_common_handle(&bound_end).unwrap();
-                    mvcc_reader.set_handle_range(start_handle, end_handle)?;
+                    compact_reader.set_handle_range(start_handle, end_handle)?;
                 } else {
                     let min_row_key = encode_row_key(table_id, 0);
                     let max_row_key = encode_row_key(table_id, i64::MAX);
-                    let mut bound_start = req.outer_start[KEYSPACE_ID_LEN..].to_vec();
-                    let mut bound_end = req.outer_end[KEYSPACE_ID_LEN..].to_vec();
+                    let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
+                    let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
                     if bound_start >= max_row_key || bound_end < min_row_key {
                         continue;
                     }
@@ -2747,18 +2762,18 @@ fn compact_trim_over_bound(
                     }
                     let start_handle = decode_int_handle(&bound_start).unwrap();
                     let end_handle = decode_int_handle(&bound_end).unwrap();
-                    mvcc_reader.set_int_handle_range(start_handle, Some(end_handle))?;
+                    compact_reader.set_int_handle_range(start_handle, Some(end_handle))?;
                 }
                 inplace_compact_table_for_columnar(
                     ctx,
-                    &mut mvcc_reader,
+                    &mut compact_reader,
                     &mut file_builder,
                     schema,
                     level,
                     &mut cnt,
                     tx.clone(),
                     columnar_build_opts,
-                    &mut || panic!("should not reach here"),
+                    allocate_id,
                 )?;
             }
             if file_builder.num_tables() > 0 {
@@ -2766,6 +2781,7 @@ fn compact_trim_over_bound(
                 persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
             }
         } else {
+            let file = table_files.remove(&id).unwrap();
             let (data, smallest, biggest) = if level == 0 {
                 let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
                     .unwrap()
@@ -2855,6 +2871,10 @@ fn compact_trim_over_bound(
     let mut table_change = pb::TableChange::new();
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
+    info!(
+        "finish columnar trim over bound compaction, table_change: {:?}",
+        table_change
+    );
     Ok(table_change)
 }
 
@@ -3400,7 +3420,7 @@ fn major_compact_v3(
 
 fn inplace_compact_table_for_columnar(
     ctx: &CompactionCtx,
-    reader: &mut ColumnarMvccReader,
+    reader: &mut ColumnarCompactReader,
     file_builder: &mut ColumnarFileBuilder,
     schema: &Schema,
     target_lvl: u32,
@@ -3982,8 +4002,7 @@ fn compact_columnar_l1_files(
         ctx.local_dir.as_ref(),
         false,
     )?;
-    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files);
-    l2_tbls.retain(|t| t.get_smallest() >= smallest && t.get_biggest() <= biggest);
+    let l2_tbls = files_to_columnar_tables(l2_tbl_files);
     for tbl in &l2_tbls {
         let mut tbl_delete = pb::TableDelete::default();
         tbl_delete.set_id(tbl.get_file().id());

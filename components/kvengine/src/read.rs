@@ -1051,12 +1051,7 @@ impl SnapAccessCore {
             }
         }
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        let mvcc_reader = ColumnarMvccReader::new(
-            Box::new(merged_reader),
-            self.get_keyspace_id(),
-            &schema,
-            read_ts,
-        );
+        let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
     }
 }

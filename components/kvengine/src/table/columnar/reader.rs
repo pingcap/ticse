@@ -45,7 +45,7 @@ use crate::{
         sstable::File,
         InnerKey,
     },
-    DeletePrefixes, UserMeta,
+    UserMeta,
 };
 
 pub trait ColumnarReader: Send {
@@ -327,19 +327,11 @@ pub struct ColumnarMvccReader {
     filter_block: Block,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
-    del_prefixes: Option<Arc<DeletePrefixes>>,
-    keyspace_id: u32,
-    table_id: i64,
 }
 
 #[allow(dead_code)]
 impl ColumnarMvccReader {
-    pub fn new(
-        src: Box<dyn ColumnarReader>,
-        keyspace_id: u32,
-        schema: &Schema,
-        read_ts: u64,
-    ) -> ColumnarMvccReader {
+    pub fn new(src: Box<dyn ColumnarReader>, schema: &Schema, read_ts: u64) -> ColumnarMvccReader {
         ColumnarMvccReader {
             src,
             filter_block: Block::new(schema),
@@ -349,9 +341,6 @@ impl ColumnarMvccReader {
             range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
-            del_prefixes: None,
-            keyspace_id,
-            table_id: schema.table_id,
         }
     }
 }
@@ -379,10 +368,6 @@ impl ColumnarMvccReader {
         Ok(())
     }
 
-    pub fn set_del_prefixes(&mut self, del_prefixes: Arc<DeletePrefixes>) {
-        self.del_prefixes = Some(del_prefixes);
-    }
-
     pub fn get_schema(&self) -> &Schema {
         self.src.schema()
     }
@@ -394,7 +379,6 @@ impl ColumnarMvccReader {
         let read_row = self.src.read(block, limit)?;
         if block.handles.fixed_size > 0 {
             let mut prev_handle = 0;
-            let mut covered_del_prefix = false;
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
@@ -411,35 +395,14 @@ impl ColumnarMvccReader {
                     self.finish_range(i);
                     break;
                 }
-                if let Some(del_prefixes) = self.del_prefixes.as_ref() {
-                    let row_key = encode_row_key(self.table_id, handle);
-                    let keyspace_prefix =
-                        api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
-                    let inner = [keyspace_prefix, row_key.clone()].concat();
-                    let inner_key = if del_prefixes.inner_key_off == 0 {
-                        InnerKey::from_inner_buf(&inner)
-                    } else {
-                        InnerKey::from_inner_buf(&row_key)
-                    };
-                    if del_prefixes.cover_prefix(inner_key) {
-                        if !covered_del_prefix {
-                            covered_del_prefix = true;
-                            self.finish_range(i);
-                            continue;
-                        }
-                        continue;
-                    }
-                }
                 self.start_range(i);
                 prev_handle = handle;
-                covered_del_prefix = false;
             }
         } else {
             let mut prev_handle = [].as_slice();
             let length = block.handles.length();
             let last_handle = block.handles.get_not_null_value(length - 1);
             let check_handle = last_handle >= self.end_handle.as_slice();
-            let mut covered_del_prefix = false;
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
@@ -456,28 +419,159 @@ impl ColumnarMvccReader {
                     self.finish_range(i);
                     break;
                 }
-                if let Some(del_prefixes) = self.del_prefixes.as_ref() {
-                    let row_key = encode_common_handle_for_test(self.table_id, handle);
-                    let keyspace_prefix =
-                        api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
-                    let inner = [keyspace_prefix, row_key.clone()].concat();
-                    let inner_key = if del_prefixes.inner_key_off == 0 {
-                        InnerKey::from_inner_buf(&inner)
-                    } else {
-                        InnerKey::from_inner_buf(&row_key)
-                    };
-                    if del_prefixes.cover_prefix(inner_key) {
-                        if !covered_del_prefix {
-                            covered_del_prefix = true;
-                            self.finish_range(i);
-                            continue;
-                        }
-                        continue;
-                    }
-                }
                 self.start_range(i);
                 prev_handle = handle;
-                covered_del_prefix = false;
+            }
+        }
+        self.finish_range(read_row);
+        if self.ranges.len() == 1 {
+            let (start, end) = self.ranges[0];
+            if start == 0 {
+                return if end == read_row {
+                    // All rows are valid, no need to filter.
+                    Ok(read_row)
+                } else {
+                    block.truncate(end);
+                    Ok(end)
+                };
+            }
+        }
+        // filter invalid rows.
+        self.filter_block.reset();
+        let mut filtered_rows = 0;
+        for &(start, end) in &self.ranges {
+            self.filter_block.handles.append(&block.handles, start, end);
+            self.filter_block
+                .versions
+                .append(&block.versions, start, end);
+            if let Some(filter_txn_ids) = &mut self.filter_block.txn_ids {
+                filter_txn_ids.append(block.txn_ids.as_ref().unwrap(), start, end);
+            }
+            for (i, col) in self.filter_block.columns.iter_mut().enumerate() {
+                col.append(&block.columns[i], start, end);
+            }
+            filtered_rows += end - start;
+        }
+        mem::swap(block, &mut self.filter_block);
+        Ok(filtered_rows)
+    }
+
+    fn finish_range(&mut self, i: usize) {
+        if self.in_range {
+            self.ranges.push((self.range_start, i));
+            self.in_range = false;
+        }
+    }
+
+    fn start_range(&mut self, i: usize) {
+        if !self.in_range {
+            self.range_start = i;
+            self.in_range = true;
+        }
+    }
+}
+
+pub struct ColumnarCompactReader {
+    src: Box<dyn ColumnarReader>,
+    read_ts: u64,
+    ranges: Vec<(usize, usize)>,
+    in_range: bool,
+    range_start: usize,
+    filter_block: Block,
+    end_handle: Vec<u8>,
+    end_int_handle: Option<i64>,
+}
+
+#[allow(dead_code)]
+impl ColumnarCompactReader {
+    pub fn new(
+        src: Box<dyn ColumnarReader>,
+        schema: &Schema,
+        read_ts: u64,
+    ) -> ColumnarCompactReader {
+        ColumnarCompactReader {
+            src,
+            filter_block: Block::new(schema),
+            read_ts,
+            ranges: vec![],
+            in_range: false,
+            range_start: 0,
+            end_handle: vec![],
+            end_int_handle: None,
+        }
+    }
+}
+
+impl ColumnarCompactReader {
+    pub fn set_handle_range(
+        &mut self,
+        start_handle: &[u8],
+        end_handle: &[u8],
+    ) -> crate::table::Result<()> {
+        self.end_handle = end_handle.to_vec();
+        self.src.seek(start_handle)?;
+        self.ranges.clear();
+        Ok(())
+    }
+
+    pub fn set_int_handle_range(
+        &mut self,
+        start_handle: i64,
+        end_handle: Option<i64>,
+    ) -> crate::table::Result<()> {
+        self.end_int_handle = end_handle;
+        self.src.seek(&start_handle.to_le_bytes())?;
+        self.ranges.clear();
+        Ok(())
+    }
+
+    pub fn get_schema(&self) -> &Schema {
+        self.src.schema()
+    }
+
+    pub fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
+        self.ranges.clear();
+        self.in_range = false;
+        block.reset();
+        let read_row = self.src.read(block, limit)?;
+        if block.handles.fixed_size > 0 {
+            for i in 0..block.handles.length() {
+                let handle = block.handles.get_int_handle_value(i);
+                let version = block.versions.get_version(i);
+                if version > self.read_ts {
+                    self.finish_range(i);
+                    continue;
+                }
+                if block.versions.is_null(i) {
+                    self.finish_range(i);
+                    continue;
+                }
+                if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
+                    self.finish_range(i);
+                    break;
+                }
+                self.start_range(i);
+            }
+        } else {
+            let length = block.handles.length();
+            let last_handle = block.handles.get_not_null_value(length - 1);
+            let check_handle = last_handle >= self.end_handle.as_slice();
+            for i in 0..block.handles.length() {
+                let handle = block.handles.get_not_null_value(i);
+                let version = block.versions.get_version(i);
+                if version > self.read_ts {
+                    self.finish_range(i);
+                    continue;
+                }
+                if block.versions.is_null(i) {
+                    self.finish_range(i);
+                    continue;
+                }
+                if check_handle && handle >= self.end_handle.as_slice() {
+                    self.finish_range(i);
+                    break;
+                }
+                self.start_range(i);
             }
         }
         self.finish_range(read_row);
@@ -1205,7 +1299,12 @@ pub mod tests {
             block_off = table_builder.append_block(&block, block_off);
             append_rows += block.length() - block_off;
         }
-        let mut file_builder = ColumnarFileBuilder::new(file_id, keyspace_id, inner_key_off, None);
+        let mut file_builder = ColumnarFileBuilder::new(
+            file_id,
+            keyspace_id,
+            inner_key_off,
+            Some(version), // use version as l0_version for test
+        );
         file_builder.add_table(table_builder);
         let file_data = file_builder.build();
         (
@@ -1279,7 +1378,7 @@ pub mod tests {
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        ColumnarMvccReader::new(Box::new(merge_reader), 1, schema, read_ts)
+        ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)
     }
 
     pub fn verify_with_ref_rows(block: &Block, ref_rows: &[RefRow]) {
