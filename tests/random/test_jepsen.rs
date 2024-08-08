@@ -266,7 +266,7 @@ async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<(
         .await
         .context("select sum")?;
     let sum: i32 = row.get("sum");
-    let tso: u64 = row.get("tso");
+    let tso: i64 = row.get("tso");
     if sum != 0 {
         let (accounts, tso_accounts) = list_bank_accounts(&mut tx, use_tiflash).await?;
         panic!(
@@ -298,7 +298,7 @@ impl fmt::Debug for Account {
 async fn list_bank_accounts<'a, E>(
     executor: E,
     use_tiflash: bool,
-) -> Result<(Vec<Account>, u64 /* tso */)>
+) -> Result<(Vec<Account>, i64 /* tso */)>
 where
     E: sqlx::Executor<'a, Database = MySql>,
 {
@@ -306,7 +306,7 @@ where
     let sql = format!(
         "select {engine_hint} id, balance, padding, TIDB_CURRENT_TSO() as tso from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
     );
-    let mut tso: Option<u64> = None;
+    let mut tso: Option<i64> = None;
     let rows = sqlx::query(&sql)
         .fetch_all(executor)
         .await
