@@ -143,7 +143,7 @@ pub(crate) async fn run_jepsen_bank(
                 let mut random = || {
                     let mut rng = thread_rng();
                     let from_to = (0..BANK_ACCOUNTS).choose_multiple(&mut rng, 2);
-                    let amount = rng.gen_range(0..100);
+                    let amount = rng.gen_range(0..100000);
                     let padding_len = gen_padding(&mut rng, &mut padding);
                     let use_txn_file = if jepsen_use_txn_file {
                         rng.gen_bool(BANK_TXN_FILE_RATIO)
@@ -185,11 +185,11 @@ pub(crate) async fn run_jepsen_bank(
     join_all(handles).await;
 
     verify_bank_accounts(&pool, false).await.unwrap();
-    let accounts = list_bank_accounts(&pool, false).await.unwrap();
+    let (accounts, _) = list_bank_accounts(&pool, false).await.unwrap();
     info!("accounts: {:?}", accounts);
     if use_tiflash {
         verify_bank_accounts(&pool, true).await.unwrap();
-        let tiflash_accounts = list_bank_accounts(&pool, true).await.unwrap();
+        let (tiflash_accounts, _) = list_bank_accounts(&pool, true).await.unwrap();
         info!("accounts from TiFlash: {:?}", accounts);
         assert_eq!(accounts, tiflash_accounts);
     }
@@ -257,17 +257,24 @@ async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<(
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     // Cast sum to "signed", as sum() return Decimal which is not easy to handle.
     let sql = format!(
-        "select {engine_hint} cast(sum(balance) as signed) as sum from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}`"
+        "select {engine_hint} cast(sum(balance) as signed) as sum, \
+         TIDB_CURRENT_TSO() as tso \
+         from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}`"
     );
     let row = sqlx::query(&sql)
         .fetch_one(&mut tx)
         .await
         .context("select sum")?;
     let sum: i32 = row.get("sum");
+    let tso: u64 = row.get("tso");
     if sum != 0 {
-        let accounts = list_bank_accounts(&mut tx, use_tiflash).await?;
-        panic!("sum is not zero: {}, accounts {:?}", sum, accounts);
+        let (accounts, tso_accounts) = list_bank_accounts(&mut tx, use_tiflash).await?;
+        panic!(
+            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}",
+            sum, tso, accounts, tso_accounts, use_tiflash
+        );
     }
+    info!("verify_bank_accounts: ok"; "tso" => tso, "use_tiflash" => use_tiflash);
     Ok(())
 }
 
@@ -288,14 +295,18 @@ impl fmt::Debug for Account {
     }
 }
 
-async fn list_bank_accounts<'a, E>(executor: E, use_tiflash: bool) -> Result<Vec<Account>>
+async fn list_bank_accounts<'a, E>(
+    executor: E,
+    use_tiflash: bool,
+) -> Result<(Vec<Account>, u64 /* tso */)>
 where
     E: sqlx::Executor<'a, Database = MySql>,
 {
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     let sql = format!(
-        "select {engine_hint} id, balance, padding from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
+        "select {engine_hint} id, balance, padding, TIDB_CURRENT_TSO() as tso from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
     );
+    let mut tso: Option<u64> = None;
     let rows = sqlx::query(&sql)
         .fetch_all(executor)
         .await
@@ -308,6 +319,7 @@ where
             let balance: i32 = row.get("balance");
             let mut padding: Vec<u8> = row.get("padding");
             padding.truncate(16);
+            let _ = tso.get_or_insert_with(|| row.get("tso"));
             Account {
                 id,
                 balance,
@@ -315,7 +327,7 @@ where
             }
         })
         .collect::<Vec<_>>();
-    Ok(accounts)
+    Ok((accounts, tso.unwrap()))
 }
 
 // Hint: /*+ READ_FROM_STORAGE(TIFLASH[t1], TIKV[t2]) */
