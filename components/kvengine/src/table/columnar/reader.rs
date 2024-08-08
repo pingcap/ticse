@@ -396,6 +396,9 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         self.in_range = false;
         block.reset();
         let read_row = self.src.read(block, limit)?;
+        if read_row == 0 {
+            return Ok(0);
+        }
         if block.handles.fixed_size > 0 {
             let mut prev_handle = 0;
             for i in 0..block.handles.length() {
@@ -554,6 +557,9 @@ impl ColumnarFilterReader for ColumnarCompactReader {
         self.in_range = false;
         block.reset();
         let read_row = self.src.read(block, limit)?;
+        if read_row == 0 {
+            return Ok(0);
+        }
         if block.handles.fixed_size > 0 {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
@@ -698,6 +704,9 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
         self.in_range = false;
         block.reset();
         let read_row = self.src.read(block, limit)?;
+        if read_row == 0 {
+            return Ok(0);
+        }
         if block.handles.fixed_size > 0 {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
