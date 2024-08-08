@@ -1311,8 +1311,7 @@ impl ShardDataCore {
         let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
-                stats.data_size +=
-                    tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
+                stats.data_size += tbl.size() / 2;
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
@@ -1361,14 +1360,7 @@ impl ShardDataCore {
         for mem_tbl in &self.mem_tbls {
             for cf in 0..NUM_CFS {
                 let skl = mem_tbl.get_cf(cf);
-                let mut iter = skl.new_iterator(false);
-                iter.rewind();
-                if iter.valid() && iter.key() < self.inner_start() {
-                    return true;
-                }
-                let mut rev_iter = skl.new_iterator(true);
-                rev_iter.rewind();
-                if rev_iter.valid() && rev_iter.key() >= self.inner_end() {
+                if skl.has_over_bound_data(self.inner_start(), self.inner_end()) {
                     return true;
                 }
             }
