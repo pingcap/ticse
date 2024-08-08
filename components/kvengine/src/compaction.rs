@@ -38,8 +38,8 @@ use crate::{
         },
         columnar::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
-            ColumnarMergeReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableBuildOptions,
-            ColumnarTableBuilder, SchemaFile,
+            ColumnarFilterReader, ColumnarMergeReader, ColumnarReader, ColumnarRowTableReader,
+            ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader, SchemaFile,
         },
         get_tables_in_range,
         sstable::{
@@ -2465,23 +2465,20 @@ fn compact_destroy_range_for_columnar(
                 continue;
             }
             let schema = schema_file.get_table(table_id).unwrap();
-            let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 table_id,
                 schema.columns.clone(),
                 schema.txn_id_column.is_some(),
             );
-            readers.push(Box::new(reader));
-            let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
+                ColumnarCompactReader::new(Box::new(reader), schema, req.safe_ts);
             if schema.is_common_handle() {
                 compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
             } else {
                 compact_reader.set_int_handle_range(0, None)?;
             }
-            inplace_compact_table_for_columnar(
+            compact_table_for_columnar(
                 ctx,
                 &mut compact_reader,
                 &mut file_builder,
@@ -2715,25 +2712,23 @@ fn compact_truncate_ts_for_columnar(
         );
         for table_id in overlap_tables {
             let schema = schema_file.get_table(table_id).unwrap();
-            let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 table_id,
                 schema.columns.clone(),
                 schema.txn_id_column.is_some(),
             );
-            readers.push(Box::new(reader));
-            let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-            let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(merge_reader), schema, truncate_ts);
+            let mut truncate_ts_reader =
+                ColumnarTruncateTsReader::new(Box::new(reader), schema, truncate_ts);
             if schema.is_common_handle() {
-                compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
+                truncate_ts_reader
+                    .set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
             } else {
-                compact_reader.set_int_handle_range(0, None)?;
+                truncate_ts_reader.set_int_handle_range(0, None)?;
             }
-            inplace_compact_table_for_columnar(
+            compact_table_for_columnar(
                 ctx,
-                &mut compact_reader,
+                &mut truncate_ts_reader,
                 &mut file_builder,
                 schema,
                 level,
@@ -2964,17 +2959,14 @@ fn compact_trim_over_bound_for_columnar(
         );
         for table_id in overlap_tables {
             let schema = schema_file.get_table(table_id).unwrap();
-            let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 table_id,
                 schema.columns.clone(),
                 schema.txn_id_column.is_some(),
             );
-            readers.push(Box::new(reader));
-            let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(merge_reader), schema, u64::MAX);
+                ColumnarCompactReader::new(Box::new(reader), schema, req.safe_ts);
             if schema.is_common_handle() {
                 let min_row_key = encode_common_handle_for_test(table_id, &[]);
                 let max_row_key = encode_common_handle_for_test(
@@ -3013,7 +3005,7 @@ fn compact_trim_over_bound_for_columnar(
                 let end_handle = decode_int_handle(&bound_end).unwrap();
                 compact_reader.set_int_handle_range(start_handle, Some(end_handle))?;
             }
-            inplace_compact_table_for_columnar(
+            compact_table_for_columnar(
                 ctx,
                 &mut compact_reader,
                 &mut file_builder,
@@ -3593,9 +3585,9 @@ fn major_compact_v3(
     Ok(ret)
 }
 
-fn inplace_compact_table_for_columnar(
+fn compact_table_for_columnar(
     ctx: &CompactionCtx,
-    reader: &mut ColumnarCompactReader,
+    reader: &mut dyn ColumnarFilterReader,
     file_builder: &mut ColumnarFileBuilder,
     schema: &Schema,
     target_lvl: u32,
@@ -3636,60 +3628,11 @@ fn inplace_compact_table_for_columnar(
     Ok(())
 }
 
-fn compact_table_for_columnar(
-    ctx: &CompactionCtx,
-    merge_reader: &mut ColumnarMergeReader,
-    file_builder: &mut ColumnarFileBuilder,
-    schema: &Schema,
-    target_lvl: u32,
-    cnt: &mut usize,
-    tx: mpsc::Sender<dfs::Result<pb::TableCreate>>,
-    columnar_config: &ColumnarTableBuildOptions,
-    allocate_id: &mut dyn FnMut() -> u64,
-) -> Result<()> {
-    let fs = &ctx.dfs;
-    let opts = dfs::Options::default().with_type(FileType::Columnar);
-    let mut block = Block::new(schema);
-    if schema.is_common_handle() {
-        merge_reader.seek(&[])?;
-    } else {
-        merge_reader.seek(0_i64.to_le_bytes().as_ref())?;
-    }
-    let mut res = merge_reader.read(&mut block, columnar_config.pack_max_row_count)?;
-    let mut row_count = 0;
-    let mut tbl_builder = ColumnarTableBuilder::new(schema.clone(), *columnar_config, false);
-    let mut block_offset = 0;
-    while res > 0 {
-        row_count += res;
-        block_offset = tbl_builder.append_block(&block, block_offset);
-        if block_offset < block.length() {
-            res = block.length() - block_offset;
-            let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
-            if estimated_size > columnar_config.max_columnar_table_size {
-                file_builder.add_table(tbl_builder);
-                *cnt += 1;
-                persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
-                file_builder.reset(allocate_id());
-                tbl_builder = ColumnarTableBuilder::new(schema.clone(), *columnar_config, false);
-            }
-        } else {
-            block.reset();
-            block_offset = 0;
-            res = merge_reader.read(&mut block, columnar_config.pack_max_row_count)?;
-        }
-    }
-    if row_count > 0 {
-        file_builder.add_table(tbl_builder);
-    }
-    Ok(())
-}
-
 fn transform_for_columnar(
     ctx: &CompactionCtx,
     tbls: &Vec<SsTable>,
     overlap_tables: Vec<i64>,
     schema_file: &SchemaFile,
-    _safe_ts: u64,
     target_lvl: u32,
     columnar_config: &ColumnarTableBuildOptions,
     allocate_id: &mut dyn FnMut() -> u64,
@@ -3717,10 +3660,17 @@ fn transform_for_columnar(
             );
             columnar_readers.push(Box::new(reader));
         }
-        let mut merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let mut compact_reader =
+            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+        if schema.is_common_handle() {
+            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
+        } else {
+            compact_reader.set_int_handle_range(0, None)?;
+        }
         compact_table_for_columnar(
             ctx,
-            &mut merge_reader,
+            &mut compact_reader,
             &mut file_builder,
             schema,
             target_lvl,
@@ -3846,7 +3796,6 @@ fn columnar_major_compact(
         &tbls,
         overlap_tables,
         &schema_file,
-        major_compaction.safe_ts,
         2,
         &major_compaction.columnar_config,
         allocate_id,
@@ -3940,10 +3889,17 @@ fn convert_row_file_to_columnar_file(
         if columnar_readers.is_empty() {
             continue;
         }
-        let mut merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let mut compact_reader =
+            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+        if schema.is_common_handle() {
+            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
+        } else {
+            compact_reader.set_int_handle_range(0, None)?;
+        }
         compact_table_for_columnar(
             ctx,
-            &mut merge_reader,
+            &mut compact_reader,
             &mut file_builder,
             schema,
             0,
@@ -4068,10 +4024,17 @@ fn compact_columnar_l0_files(
             );
             readers.push(Box::new(reader));
         }
-        let mut merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let mut compact_reader =
+            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+        if schema.is_common_handle() {
+            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
+        } else {
+            compact_reader.set_int_handle_range(0, None)?;
+        }
         compact_table_for_columnar(
             ctx,
-            &mut merge_reader,
+            &mut compact_reader,
             &mut file_builder,
             schema,
             1,
@@ -4198,10 +4161,17 @@ fn compact_columnar_l1_files(
         }
         let concat_reader = ColumnarConcatReader::new(&l2_tbls, schema.clone());
         readers.push(Box::new(concat_reader));
-        let mut merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let mut compact_reader =
+            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+        if schema.is_common_handle() {
+            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
+        } else {
+            compact_reader.set_int_handle_range(0, None)?;
+        }
         compact_table_for_columnar(
             ctx,
-            &mut merge_reader,
+            &mut compact_reader,
             &mut file_builder,
             schema,
             2,

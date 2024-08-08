@@ -42,7 +42,7 @@ use crate::{
         columnar::{
             build_schema_file,
             tests::{build_table, new_schema, verify_with_ref_rows},
-            SchemaFile,
+            ColumnarFilterReader, SchemaFile,
         },
         memtable::CfTable,
         sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
