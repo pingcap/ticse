@@ -457,7 +457,7 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
-            check_point_store: Arc::clone(&check_point_store_arc),
+            check_point_store: check_point_store_arc.clone(),
         }
     }
 
@@ -779,10 +779,11 @@ impl LoadTaskWorker {
                     + self.unhandled_readers.len()
                     + FLUSH_FILE_CONCURRENCY
             {
-                self.recv_reader(1, &mut check_point_store_guard)?;
+                // self.recv_reader(1, &mut check_point_store_guard)?;
+                self.try_recv_reader(&mut check_point_store_guard)?;
             }
         }
-        self.try_recv_reader(&mut check_point_store_guard)?;
+        // self.try_recv_reader(&mut check_point_store_guard)?;
         Ok(())
     }
 
@@ -1041,7 +1042,7 @@ impl LoadTaskWorker {
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }
-        return Ok(self.file_idx);
+        Ok(self.file_idx)
     }
 
     fn build_sst(
