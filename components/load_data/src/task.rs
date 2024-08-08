@@ -515,7 +515,7 @@ impl LoadTaskWorker {
                 }
                 LoadTaskMsg::Flush { file_idx, cb } => {
                     if self.scheduler.is_canceled() {
-                        warn!("task {} is canceled, do not build", self.task_ctx.task_id);
+                        warn!("{} is canceled, skip flush", self.task_ctx.task_id);
                         cb(FlushCbResult {
                             file_idx: 0,
                             result: Some(FlushResult {
@@ -528,7 +528,7 @@ impl LoadTaskWorker {
                         continue;
                     }
                     if self.scheduler.is_finished() {
-                        warn!("task {} is finished, skip flush", self.task_ctx.task_id);
+                        warn!("{} is finished, skip flush", self.task_ctx.task_id);
                         cb(FlushCbResult {
                             file_idx: 0,
                             result: Some(FlushResult {
@@ -544,7 +544,7 @@ impl LoadTaskWorker {
                     let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
                     if file_idx != 0 {
                         if let Err(err) = self.try_recv_reader(&mut check_point_store_guard) {
-                            error!("flush failed {:?}", err);
+                            error!("{} failed to flush {:?}", self.task_ctx.task_id, err);
                             self.scheduler.cancel(err.to_string());
                             cb(FlushCbResult {
                                 file_idx: 0,
@@ -559,7 +559,7 @@ impl LoadTaskWorker {
                         }
                         if self.readers.len() + self.reader_errs.len() >= file_idx {
                             info!(
-                                "task {} file {} has flushed",
+                                "{} file {} is flushed",
                                 self.task_ctx.task_id, file_idx
                             );
                             cb(FlushCbResult {
@@ -567,7 +567,7 @@ impl LoadTaskWorker {
                                 result: Some(FlushResult {
                                     flushed_chunk_ids: self.scheduler.get_flushed_chunks(),
                                     canceled: false,
-                                    finished: true,
+                                    finished: false,
                                     error: self.scheduler.error_msg(),
                                 }),
                             });
@@ -580,7 +580,7 @@ impl LoadTaskWorker {
                     } else {
                         let file_idx = self.flush(&mut check_point_store_guard);
                         if let Err(err) = file_idx {
-                            error!("flush failed {:?}", err);
+                            error!("{} failed to flush {:?}", self.task_ctx.task_id, err);
                             self.scheduler.cancel(err.to_string());
                             cb(FlushCbResult {
                                 file_idx: 0,
@@ -594,13 +594,14 @@ impl LoadTaskWorker {
                             continue;
                         }
                         let file_idx = file_idx.unwrap();
+                        info!("{} flush memory buffer, got file index {}", self.task_ctx.task_id, file_idx);
                         if self.readers.len() + self.reader_errs.len() >= file_idx {
                             cb(FlushCbResult {
                                 file_idx: 0,
                                 result: Some(FlushResult {
                                     flushed_chunk_ids: self.scheduler.get_flushed_chunks(),
                                     canceled: false,
-                                    finished: true,
+                                    finished: false,
                                     error: self.scheduler.error_msg(),
                                 }),
                             });
@@ -986,7 +987,7 @@ impl LoadTaskWorker {
         Ok(())
     }
 
-    fn flush_mem_buf(&mut self) -> usize {
+    fn flush_mem_buf(&mut self) {
         info!(
             "{} flush to local file on in_mem_size {}",
             self.task_ctx.task_id, self.in_mem_size
@@ -1022,7 +1023,6 @@ impl LoadTaskWorker {
             })
             .unwrap();
         });
-        return file_idx;
     }
 
     fn flush(
@@ -1033,16 +1033,15 @@ impl LoadTaskWorker {
             return Err(self.reader_errs.pop().unwrap());
         }
 
-        let mut file_idx = self.file_idx;
         if !self.kv_pairs.is_empty() {
-            file_idx = self.flush_mem_buf();
+            self.flush_mem_buf();
         }
 
         self.try_recv_reader(check_point_store_guard)?;
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }
-        return Ok(file_idx);
+        return Ok(self.file_idx);
     }
 
     fn build_sst(
