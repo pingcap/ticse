@@ -62,7 +62,7 @@ const MAX_SKIP_L1_TABLES: usize = 16;
 const INITIAL_SNAP_VERSION: u64 = 1;
 
 // Use -1 as cf to differ changes for columnar from row in inplace compaction.
-const COLUMNAR_CF: i32 = -2; // -1 has been used for row level 0 somewhere.
+pub const COLUMNAR_CF: i32 = -2; // -1 has been used for row level 0 somewhere.
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 

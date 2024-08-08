@@ -610,7 +610,7 @@ impl EngineCore {
         new_col_levels.sort();
 
         for ((cf, level), (deletes, creates)) in grouped {
-            if cf < 0 {
+            if cf == COLUMNAR_CF {
                 new_col_levels.levels[level]
                     .files
                     .retain(|col| !deletes.contains(&col.id()));
