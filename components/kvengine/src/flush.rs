@@ -449,6 +449,7 @@ impl Engine {
 
 pub(crate) enum FlushMsg {
     /// Tasks is send when trigger_flush is called.
+    /// Flush tasks must be in ascending order by version of mem tables.
     Tasks(Vec<FlushTask>),
 
     /// Result is sent from the background flush thread when a flush task is
@@ -583,7 +584,7 @@ impl ShardTaskManager {
 
     fn enqueue_task(&mut self, task: &FlushTask) -> bool {
         if task.table_version() <= self.last_enqueued_table_version() {
-            info!("{} flush task dropped", task.id_ver;
+            debug!("{} flush task dropped", task.id_ver;
                 "task.table_version" => task.table_version(),
                 "last_task" => self.task_queue.back().map(|t| t.table_version()),
                 "notified" => self.notified.as_ref().map(|cs| change_set_table_version(cs)),

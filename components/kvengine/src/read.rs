@@ -28,8 +28,8 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
-            ColumnarTableReader, Schema, HANDLE_COL_ID,
+            ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
+            ColumnarRowTableReader, ColumnarTableReader, Schema, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
@@ -1270,14 +1270,20 @@ impl SnapAccessCore {
             }
         }
         for columnar_level in &self.data.col_levels.levels {
-            for col_file in &columnar_level.files {
-                let col_reader = ColumnarTableReader::new(
-                    col_file,
-                    schema.table_id,
-                    schema.columns.clone(),
-                    false,
-                );
-                readers.push(Box::new(col_reader));
+            if columnar_level.level == 2 {
+                let concat_reader =
+                    ColumnarConcatReader::new(&columnar_level.files, schema.clone());
+                readers.push(Box::new(concat_reader));
+            } else {
+                for col_file in &columnar_level.files {
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema.table_id,
+                        schema.columns.clone(),
+                        false,
+                    );
+                    readers.push(Box::new(col_reader));
+                }
             }
         }
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -1836,7 +1842,7 @@ mod tests {
                 MemTableOp::WriteBatch(is, switch) => {
                     for i in is {
                         let key = kb.i_to_inner_key(i);
-                        let val = kb.i_to_val(i);
+                        let val = kb.i_to_val(start_ts as usize + i);
                         wb.put(
                             key.as_ref(),
                             0,
@@ -1869,7 +1875,7 @@ mod tests {
                         );
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
-                            let val = kb.i_to_val(i);
+                            let val = kb.i_to_val(start_ts as usize + i);
                             builder.add_entry(NoPrefixKey(&kb.i_to_key(i)), OP_PUT, val.as_bytes());
                             ref_store.put(key, val);
                         }
