@@ -115,9 +115,8 @@ pub enum LoadTaskMsg {
         compression_type: u8,
     },
     Flush {
-        wait: bool,
         file_idx: usize,
-        cb: Box<dyn FnOnce(FlushCBResult) + Send>,
+        cb: Box<dyn FnOnce(FlushCbResult) + Send>,
     },
     Cleanup,
     QueryUnhandledChunks {
@@ -244,7 +243,7 @@ pub struct LoadTaskScheduler {
     pub keyspace_id: Arc<Mutex<Option<String>>>,
 }
 
-pub struct FlushCBResult {
+pub struct FlushCbResult {
     pub file_idx: usize,
     pub result: Option<FlushResult>,
 }
@@ -514,10 +513,10 @@ impl LoadTaskWorker {
                         self.scheduler.cancel(err.to_string());
                     }
                 }
-                LoadTaskMsg::Flush { wait, file_idx, cb } => {
+                LoadTaskMsg::Flush { file_idx, cb } => {
                     if self.scheduler.is_canceled() {
                         warn!("task {} is canceled, do not build", self.task_ctx.task_id);
-                        cb(FlushCBResult {
+                        cb(FlushCbResult {
                             file_idx: 0,
                             result: Some(FlushResult {
                                 flushed_chunk_ids: HashMap::new(),
@@ -530,7 +529,7 @@ impl LoadTaskWorker {
                     }
                     if self.scheduler.is_finished() {
                         warn!("task {} is finished, skip flush", self.task_ctx.task_id);
-                        cb(FlushCBResult {
+                        cb(FlushCbResult {
                             file_idx: 0,
                             result: Some(FlushResult {
                                 flushed_chunk_ids: self.scheduler.get_flushed_chunks(),
@@ -547,7 +546,7 @@ impl LoadTaskWorker {
                         if let Err(err) = self.try_recv_reader(&mut check_point_store_guard) {
                             error!("flush failed {:?}", err);
                             self.scheduler.cancel(err.to_string());
-                            cb(FlushCBResult {
+                            cb(FlushCbResult {
                                 file_idx: 0,
                                 result: Some(FlushResult {
                                     flushed_chunk_ids: HashMap::new(),
@@ -563,7 +562,7 @@ impl LoadTaskWorker {
                                 "task {} file {} has flushed",
                                 self.task_ctx.task_id, file_idx
                             );
-                            cb(FlushCBResult {
+                            cb(FlushCbResult {
                                 file_idx: 0,
                                 result: Some(FlushResult {
                                     flushed_chunk_ids: self.scheduler.get_flushed_chunks(),
@@ -573,17 +572,17 @@ impl LoadTaskWorker {
                                 }),
                             });
                         } else {
-                            cb(FlushCBResult {
-                                file_idx: 0,
+                            cb(FlushCbResult {
+                                file_idx,
                                 result: None,
                             });
                         }
                     } else {
-                        let file_idx = self.flush(wait, &mut check_point_store_guard);
+                        let file_idx = self.flush(&mut check_point_store_guard);
                         if let Err(err) = file_idx {
                             error!("flush failed {:?}", err);
                             self.scheduler.cancel(err.to_string());
-                            cb(FlushCBResult {
+                            cb(FlushCbResult {
                                 file_idx: 0,
                                 result: Some(FlushResult {
                                     flushed_chunk_ids: HashMap::new(),
@@ -596,7 +595,7 @@ impl LoadTaskWorker {
                         }
                         let file_idx = file_idx.unwrap();
                         if self.readers.len() + self.reader_errs.len() >= file_idx {
-                            cb(FlushCBResult {
+                            cb(FlushCbResult {
                                 file_idx: 0,
                                 result: Some(FlushResult {
                                     flushed_chunk_ids: self.scheduler.get_flushed_chunks(),
@@ -606,8 +605,8 @@ impl LoadTaskWorker {
                                 }),
                             });
                         } else {
-                            cb(FlushCBResult {
-                                file_idx: 0,
+                            cb(FlushCbResult {
+                                file_idx,
                                 result: None,
                             });
                         }
@@ -1028,7 +1027,6 @@ impl LoadTaskWorker {
 
     fn flush(
         &mut self,
-        wait: bool,
         check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
     ) -> Result<usize> {
         if !self.reader_errs.is_empty() {
@@ -1040,26 +1038,7 @@ impl LoadTaskWorker {
             file_idx = self.flush_mem_buf();
         }
 
-        if wait {
-            if self.readers.len() + self.reader_errs.len() < self.file_idx {
-                let recv_count = self.file_idx
-                    - self.readers.len()
-                    - self.reader_errs.len()
-                    - self.unhandled_readers.len();
-                info!(
-                    "{} still needs to receive {} readers, file_idx: {}, readers count: {}, reader_errs count: {}, unhandled_readers count: {}",
-                    self.task_ctx.task_id,
-                    recv_count,
-                    self.file_idx,
-                    self.readers.len(),
-                    self.reader_errs.len(),
-                    self.unhandled_readers.len()
-                );
-                self.recv_reader(recv_count, check_point_store_guard)?;
-            }
-        } else {
-            self.try_recv_reader(check_point_store_guard)?;
-        }
+        self.try_recv_reader(check_point_store_guard)?;
         if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }

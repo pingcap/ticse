@@ -463,14 +463,12 @@ impl LoadDataManager {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         let interval = Duration::from_secs(5);
         let mut ticker = tokio::time::interval(interval);
-        let mut tick_cnt = 0;
-        let mut wait = false;
         let mut file_idx = 0;
         loop {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             scheduler
                 .sender
-                .send(LoadTaskMsg::Flush { wait, file_idx, cb })
+                .send(LoadTaskMsg::Flush { file_idx, cb })
                 .unwrap();
             let flush_cb_res = fut.await.unwrap();
             if flush_cb_res.result.is_some() {
@@ -478,10 +476,6 @@ impl LoadDataManager {
             }
             file_idx = flush_cb_res.file_idx;
             ticker.tick().await;
-            tick_cnt += 1;
-            if tick_cnt >= 6 {
-                wait = true
-            }
         }
     }
 
