@@ -449,6 +449,7 @@ impl Engine {
 
 pub(crate) enum FlushMsg {
     /// Tasks is send when trigger_flush is called.
+    /// Flush tasks must be in ascending order by version of mem tables.
     Tasks(Vec<FlushTask>),
 
     /// Result is sent from the background flush thread when a flush task is
