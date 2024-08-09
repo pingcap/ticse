@@ -581,7 +581,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     self.finish_range(i);
                     continue;
                 }
-                if self.level == 2 && block.versions.is_null(i) {
+                if self.level == 2 && version == 0 && block.versions.is_null(i) {
                     self.prev_int_handle = Some(handle);
                     self.finish_range(i);
                     continue;
@@ -604,7 +604,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     self.finish_range(i);
                     continue;
                 }
-                if self.level == 2 && block.versions.is_null(i) {
+                if self.level == 2 && version == 0 && block.versions.is_null(i) {
                     self.prev_common_handle = handle.to_vec();
                     self.finish_range(i);
                     continue;
