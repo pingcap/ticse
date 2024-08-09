@@ -312,6 +312,10 @@ impl SnapAccess {
         self.data
             .print_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks);
     }
+
+    pub fn print_write_cf(&self, read_ts: u64) {
+        self.data.print_write_cf(&self.tag, read_ts);
+    }
 }
 
 impl Deref for SnapAccess {
@@ -1302,6 +1306,19 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
+}
+
+impl std::fmt::Debug for Iterator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Iterator")
+            .field("all_versions", &self.all_versions)
+            .field("reversed", &self.reversed)
+            .field("read_ts", &self.read_ts)
+            .field("key", &self.key)
+            .field_with("val", |f| self.val.display(f))
+            .field("range", &self.range)
+            .finish()
+    }
 }
 
 impl Iterator {

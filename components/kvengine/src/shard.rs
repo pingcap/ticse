@@ -1624,6 +1624,75 @@ impl ShardDataCore {
             "txn_files" => ?txn_files,
         );
     }
+
+    pub fn print_write_cf(&self, shard_tag: &ShardTag, read_ts: u64) {
+        use crate::table::{SkipOpTxnFileIterator, TxnFileIterator};
+
+        let mut kvs: Vec<(
+            String,             // tag
+            Bytes,              // key
+            Option<(u64, u64)>, // start_ts, commit_ts
+            u64,                // ver
+            bool,               // is_deleted
+        )> = vec![];
+
+        let mut get_kv = |tag: String, iter: &mut dyn table::Iterator| {
+            iter.rewind();
+            while iter.valid() {
+                let key = iter.key();
+                let key = Bytes::copy_from_slice(key.deref());
+                let val = iter.value();
+                let um =
+                    (!val.user_meta().is_empty()).then(|| UserMeta::from_slice(val.user_meta()));
+                kvs.push((
+                    tag.clone(),
+                    key.clone(),
+                    um.map(|um| (um.start_ts, um.commit_ts)),
+                    val.version,
+                    val.is_deleted(),
+                ));
+                iter.next_all_version();
+            }
+        };
+
+        for (idx, mem_tbl) in self.mem_tbls.iter().enumerate() {
+            let mcf = mem_tbl.get_cf(WRITE_CF);
+
+            {
+                let tag = format!("sk{idx}");
+                let mut iter = mcf.get_skl().new_iterator(false);
+                get_kv(tag, &mut iter);
+            }
+
+            for (tf_idx, tf) in mcf.get_txn_files().iter().enumerate() {
+                let tag = format!("tf{idx}_{tf_idx}");
+                let it = TxnFileIterator::new(tf.clone(), false);
+                let mut it = SkipOpTxnFileIterator::new(it, true, true);
+                get_kv(tag, &mut it);
+            }
+        }
+
+        for (idx, l0) in self.l0_tbls.iter().enumerate() {
+            if let Some(tbl) = &l0.get_cf(WRITE_CF) {
+                let tag = format!("l0.{idx}");
+                let mut iter = tbl.new_iterator(false, false);
+                get_kv(tag, iter.as_mut());
+            }
+        }
+
+        for lh in self.get_cf(WRITE_CF).levels.as_slice() {
+            for (idx, tbl) in lh.tables.iter().enumerate() {
+                let tag = format!("l{}.{}", lh.level, idx);
+                let mut iter = tbl.new_iterator(false, false);
+                get_kv(tag, iter.as_mut());
+            }
+        }
+
+        info!("{} print_write_cf", shard_tag;
+            "kvs" => ?kvs,
+            "read_ts" => read_ts,
+        );
+    }
 }
 
 #[cfg(test)]

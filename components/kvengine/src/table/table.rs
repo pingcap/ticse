@@ -15,7 +15,7 @@ use log_wrappers::Value as LogValue;
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
-use crate::{dfs, GLOBAL_SHARD_END_KEY};
+use crate::{dfs, UserMeta, GLOBAL_SHARD_END_KEY};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Row {
@@ -176,6 +176,18 @@ pub struct Value {
 }
 
 impl Value {
+    pub fn display(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let um = (!self.user_meta().is_empty()).then(|| UserMeta::from_slice(self.user_meta()));
+        write!(
+            f,
+            "Value {{ is_deleted: {}, user_meta: {:?}, version: {}, value: {} }}",
+            self.is_deleted(),
+            um,
+            self.version,
+            &log_wrappers::Value::value(self.get_value())
+        )
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             ptr: ptr::null(),

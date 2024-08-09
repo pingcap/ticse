@@ -153,6 +153,19 @@ impl<S: Snapshot> CloudStore<S> {
             return Ok(Item::default());
         }
         let item = snap.get(WRITE_CF, &raw_key, start_ts);
+
+        let um = UserMeta::from_slice(item.user_meta());
+        if um.commit_ts > start_ts {
+            snap.print_write_cf(start_ts);
+            panic!(
+                "get_inner: commit_ts > start_ts, key {}, user_meta {:?}, val {}, start_ts {}",
+                &log_wrappers::Value::key(&raw_key),
+                um,
+                &log_wrappers::Value::value(&item.get_value()),
+                start_ts,
+            );
+        }
+
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
@@ -359,7 +372,21 @@ impl CloudStoreScanner {
             self.stats.write.processed_keys += 1;
             self.stats.processed_size += key_len + val.len();
             if !val.is_empty() || self.output_delete {
-                return Ok(Some((key, user_meta, val.to_vec())));
+                let val = val.to_vec();
+
+                if user_meta.commit_ts > self.start_ts {
+                    self.snap.print_write_cf(self.start_ts);
+                    panic!(
+                        "next_inner: commit_ts > start_ts, key {}, user_meta {:?}, val {}, start_ts {}, iter {:?}",
+                        &log_wrappers::Value::key(self.iter.key()),
+                        user_meta,
+                        &log_wrappers::Value::value(&val),
+                        self.start_ts,
+                        self.iter
+                    );
+                }
+
+                return Ok(Some((key, user_meta, val)));
             }
             self.stats.write.next_tombstone += 1;
             // Skip delete record.
