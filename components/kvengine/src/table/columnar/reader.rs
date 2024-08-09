@@ -561,10 +561,11 @@ impl ColumnarFilterReader for ColumnarCompactReader {
             return Ok(0);
         }
         if block.handles.fixed_size > 0 {
+            let mut prev_handle = 0;
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
-                if version < self.safe_ts {
+                if i > 0 && handle == prev_handle && version < self.safe_ts {
                     self.finish_range(i);
                     continue;
                 }
@@ -573,15 +574,17 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     break;
                 }
                 self.start_range(i);
+                prev_handle = handle;
             }
         } else {
             let length = block.handles.length();
             let last_handle = block.handles.get_not_null_value(length - 1);
             let check_handle = last_handle >= self.end_handle.as_slice();
+            let mut prev_handle: &[u8] = &[];
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
-                if version < self.safe_ts {
+                if handle == prev_handle && version < self.safe_ts {
                     self.finish_range(i);
                     continue;
                 }
@@ -590,6 +593,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     break;
                 }
                 self.start_range(i);
+                prev_handle = handle;
             }
         }
         self.finish_range(read_row);
@@ -1638,6 +1642,26 @@ pub mod tests {
         ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)
     }
 
+    fn new_compact_reader(
+        schema: &Schema,
+        files: &[Arc<dyn File>],
+        safe_ts: u64,
+    ) -> ColumnarCompactReader {
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for file in files {
+            let columnar_file = ColumnarFile::open(file.clone()).unwrap();
+            let reader = ColumnarTableReader::new(
+                &columnar_file,
+                schema.table_id,
+                schema.columns.clone(),
+                schema.txn_id_column.is_some(),
+            );
+            readers.push(Box::new(reader));
+        }
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        ColumnarCompactReader::new(Box::new(merge_reader), schema, safe_ts)
+    }
+
     pub fn verify_with_ref_rows(block: &Block, ref_rows: &[RefRow]) {
         for i in 0..ref_rows.len() {
             let ref_row = &ref_rows[i];
@@ -1658,6 +1682,7 @@ pub mod tests {
     pub fn merge_refs(
         refs: Vec<Vec<RefRow>>,
         read_ts: Option<u64>,
+        safe_ts: Option<u64>,
         bound: Option<(Vec<u8>, Vec<u8>)>,
     ) -> Vec<RefRow> {
         let mut merged = vec![];
@@ -1674,6 +1699,20 @@ pub mod tests {
         if read_ts.is_some() {
             merged.dedup_by(|a, b| a.handle == b.handle);
             merged.retain(|r| !r.is_deleted);
+        }
+        if safe_ts.is_some() {
+            let mut new_merged = vec![];
+            let mut prev_handle = vec![];
+            for r in merged.iter_mut() {
+                let handle = r.handle.clone();
+                let version = r.version;
+                if prev_handle == handle && version < safe_ts.unwrap() {
+                    continue;
+                }
+                prev_handle = handle;
+                new_merged.push(r.clone());
+            }
+            merged = new_merged;
         }
         merged
     }
@@ -1722,7 +1761,8 @@ pub mod tests {
                         end_handle.to_le_bytes().to_vec(),
                     )
                 };
-                let merged_refs = merge_refs(ref_rows.clone(), Some(read_ts), Some(range_bound));
+                let merged_refs =
+                    merge_refs(ref_rows.clone(), Some(read_ts), None, Some(range_bound));
                 verify_with_ref_rows(&block, &merged_refs);
             }
         }
@@ -1771,7 +1811,55 @@ pub mod tests {
                         end_handle.to_le_bytes().to_vec(),
                     )
                 };
-                let merged_refs = merge_refs(ref_rows.clone(), Some(100), Some(range_bound));
+                let merged_refs = merge_refs(ref_rows.clone(), Some(100), None, Some(range_bound));
+                verify_with_ref_rows(&block, &merged_refs);
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn test_compact_reader(
+            common_handle in any::<bool>(),
+            enable_inner_key_off in any::<bool>(),
+        ) {
+            init_log_for_test();
+            let schema = new_schema(1, common_handle);
+            let (file_1, ref_1) = build_table(1, enable_inner_key_off, &schema, 100, 200, 100);
+            let (file_2, ref_2) = build_table(2, enable_inner_key_off, &schema, 150, 250, 200);
+            let (file_3, ref_3) = build_table(3, enable_inner_key_off, &schema, 200, 300, 300);
+            let files = vec![file_1, file_2, file_3];
+            let ref_rows = vec![ref_1, ref_2, ref_3];
+            for _ in 0..1 {
+                let mut rng = rand::thread_rng();
+                let start_handle = rng.gen_range(90i64..170i64);
+                let end_handle = start_handle + rng.gen_range(1i64..200i64);
+                let mut block = Block::new(&schema);
+                let mut compact_reader = new_compact_reader(&schema, &files, 250);
+                if common_handle {
+                    let common_start_handle = i_to_common_handle(start_handle as i32);
+                    let common_end_handle = i_to_common_handle(end_handle as i32);
+                    compact_reader
+                        .set_handle_range(&common_start_handle, &common_end_handle)
+                        .unwrap();
+                } else {
+                    compact_reader
+                        .set_int_handle_range(start_handle, Some(end_handle))
+                        .unwrap();
+                }
+                compact_reader.read_block(&mut block, 1000).unwrap();
+                let range_bound = if common_handle {
+                    (
+                        i_to_common_handle(start_handle as i32),
+                        i_to_common_handle(end_handle as i32),
+                    )
+                } else {
+                    (
+                        start_handle.to_le_bytes().to_vec(),
+                        end_handle.to_le_bytes().to_vec(),
+                    )
+                };
+                let merged_refs = merge_refs(ref_rows.clone(), None, Some(250), Some(range_bound));
                 verify_with_ref_rows(&block, &merged_refs);
             }
         }
