@@ -139,6 +139,7 @@ impl Tpc {
     }
 
     async fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<process::Output> {
+        // Log for both start & finished to help looking for relevant txn requests.
         info!("{} tpc {} start", self.tag, cmd_name; "cmd" => ?cmd);
         let output = cmd.output().await.unwrap();
         info!("{} tpc {} finished", self.tag, cmd_name; "output" => ?output);
@@ -151,6 +152,7 @@ impl Tpc {
             .collect::<Vec<_>>();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        // "[DATA ERROR]" exists in https://github.com/pingyu/go-tpc/tree/small-size only.
         let data_errs = stdout
             .split('\n')
             .filter(|x| x.contains("[DATA ERROR]"))
