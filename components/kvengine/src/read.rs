@@ -1502,7 +1502,7 @@ impl Iterator {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{BTreeMap, HashMap},
+        collections::{btree_map, BTreeMap, HashMap},
         iter::Iterator,
         ops::Deref,
         sync::Arc,
@@ -1763,6 +1763,68 @@ mod tests {
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
             verify_mem_tables(remote_snap.data.mem_tbls.as_slice(), &ref_store_in_ranges, &inner_ranges)?;
         }
+
+        #[test]
+        fn test_read_iterator(
+            ops in arb_mem_table_ops(10),
+            enable_inner_key_off in any::<bool>(),
+        ) {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _enter = runtime.enter();
+
+            let engine_id = 1;
+            let shard_id = 1;
+            let shard_ver = 10;
+
+            let kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
+            let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
+
+            let master_key = MasterKey::new(&[1u8; 32]);
+
+            let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), None);
+            let max_ver = ref_store.max_ver().unwrap_or(u64::MAX);
+            verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
+
+            let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+            let range = ShardRange::new(&outer_start, &outer_end, KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize);
+            let opt = Arc::new(crate::options::Options::default());
+
+            let props = kvenginepb::Properties {
+                    shard_id,
+                    ..Default::default()
+                };
+            let shard = Shard::new(
+                engine_id,
+                &props,
+                shard_ver,
+                range,
+                opt,
+                &master_key,
+            );
+            let data = ShardDataBuilder::new(shard.range.clone()).mem_tbls(mem_tbls).build();
+            shard.set_data(data);
+            let snap_access = shard.new_snap_access();
+
+            proptest!(
+                |(
+                    read_ts in 0..=max_ver,
+                    reversed in any::<bool>(),
+                )| {
+                    let ref_store = ref_store.new_by_read_ts(read_ts);
+                    let mut iter = snap_access.new_iterator(WRITE_CF, reversed, false, Some(read_ts), false);
+                    let mut count = 0;
+                    iter.rewind();
+                    while iter.valid() {
+                        count += 1;
+                        let expect = ref_store.get_value(InnerKey::from_outer_key(iter.key(), snap_access.get_inner_key_offset()));
+                        prop_assert_eq!(iter.val(), expect.unwrap().as_bytes());
+
+                        iter.next();
+                    }
+                    prop_assert_eq!(count, ref_store.len_in_keys());
+                }
+            );
+        }
     }
 
     #[derive(Debug, Clone)]
@@ -1771,34 +1833,89 @@ mod tests {
         WriteTxnFile(Vec<usize>, bool /* switch */),
     }
 
+    #[derive(Debug, Clone)]
+    struct RefStoreItem {
+        val: String,
+        ver: u64,
+    }
+
     #[derive(Default, Debug)]
     struct RefStore {
-        inner: BTreeMap<Bytes, String>,
+        inner: BTreeMap<Bytes, Vec<RefStoreItem>>,
+        max_ver: Option<u64>,
+        is_dirty: bool,
     }
 
     impl RefStore {
-        fn put(&mut self, key: OwnedInnerKey, val: String) {
-            self.inner.insert(key.into_inner(), val);
+        // NOTE: must call `finalize` before use.
+        fn put(&mut self, key: OwnedInnerKey, val: String, ver: u64) {
+            match self.inner.entry(key.into_inner()) {
+                btree_map::Entry::Vacant(e) => {
+                    e.insert(vec![RefStoreItem { val, ver }]);
+                }
+                btree_map::Entry::Occupied(mut e) => {
+                    e.get_mut().push(RefStoreItem { val, ver });
+                }
+            }
+            self.is_dirty = true;
+        }
+
+        fn finalize(&mut self) {
+            for (_, items) in self.inner.iter_mut() {
+                items.sort_by(|a, b| b.ver.cmp(&a.ver));
+                self.max_ver = self.max_ver.max(items.first().map(|x| x.ver));
+            }
+            self.is_dirty = false;
         }
 
         fn get_value(&self, key: InnerKey<'_>) -> Option<&String> {
-            self.inner.get(key.deref())
+            assert!(!self.is_dirty);
+            let items = self.inner.get(key.deref())?;
+            items.first().map(|x| &x.val)
+        }
+
+        #[allow(dead_code)]
+        fn get_value_ext(&self, key: InnerKey<'_>, read_ts: u64) -> Option<&RefStoreItem> {
+            assert!(!self.is_dirty);
+            let items = self.inner.get(key.deref())?;
+            let pos = table::search(items.len(), |i| items[i].ver <= read_ts);
+            (pos < items.len()).then(|| &items[pos])
         }
 
         fn new_in_ranges(&self, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) -> Self {
+            assert!(!self.is_dirty);
             let mut new_store = RefStore::default();
             for &(start, end) in ranges {
                 let start = Bytes::copy_from_slice(start.deref());
                 let end = Bytes::copy_from_slice(end.deref());
                 for (k, v) in self.inner.range::<Bytes, _>(&start..&end) {
                     new_store.inner.insert(k.clone(), v.clone());
+                    new_store.max_ver = new_store.max_ver.max(v.first().map(|x| x.ver));
                 }
             }
             new_store
         }
 
-        fn len(&self) -> usize {
+        fn new_by_read_ts(&self, read_ts: u64) -> Self {
+            assert!(!self.is_dirty);
+            let mut new_store = RefStore::default();
+            for (k, items) in self.inner.iter() {
+                let pos = table::search(items.len(), |i| items[i].ver <= read_ts);
+                if pos < items.len() {
+                    new_store.inner.insert(k.clone(), items[pos..].to_vec());
+                    new_store.max_ver = new_store.max_ver.max(Some(items[pos].ver));
+                }
+            }
+            new_store
+        }
+
+        fn len_in_keys(&self) -> usize {
             self.inner.len()
+        }
+
+        fn max_ver(&self) -> Option<u64> {
+            assert!(!self.is_dirty);
+            self.max_ver
         }
     }
 
@@ -1837,7 +1954,7 @@ mod tests {
                             commit_ts,
                             val.as_bytes(),
                         );
-                        ref_store.put(key, val);
+                        ref_store.put(key, val, commit_ts);
                     }
                     let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
                     mem_tbl.put_batch(&mut wb, None, WRITE_CF);
@@ -1864,7 +1981,7 @@ mod tests {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);
                             builder.add_entry(NoPrefixKey(&kb.i_to_key(i)), OP_PUT, val.as_bytes());
-                            ref_store.put(key, val);
+                            ref_store.put(key, val, commit_ts);
                         }
                         let mut chunk_data = vec![];
                         builder.finish(&mut chunk_data);
@@ -1899,6 +2016,7 @@ mod tests {
                 }
             }
         }
+        ref_store.finalize();
         (mem_tbls, ref_store)
     }
 
@@ -1925,7 +2043,7 @@ mod tests {
                 iter.next();
             }
         }
-        prop_assert_eq!(count, ref_store.len());
+        prop_assert_eq!(count, ref_store.len_in_keys());
         Ok(())
     }
 }
