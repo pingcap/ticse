@@ -154,16 +154,18 @@ impl<S: Snapshot> CloudStore<S> {
         }
         let item = snap.get(WRITE_CF, &raw_key, start_ts);
 
-        let um = UserMeta::from_slice(item.user_meta());
-        if um.commit_ts > start_ts {
-            snap.print_write_cf(start_ts);
-            panic!(
-                "get_inner: commit_ts > start_ts, key {}, user_meta {:?}, val {}, start_ts {}",
-                &log_wrappers::Value::key(&raw_key),
-                um,
-                &log_wrappers::Value::value(&item.get_value()),
-                start_ts,
-            );
+        if item.value_len() > 0 && !item.user_meta().is_empty() {
+            let um = UserMeta::from_slice(item.user_meta());
+            if um.commit_ts > start_ts {
+                snap.print_write_cf(start_ts);
+                panic!(
+                    "get_inner: commit_ts > start_ts, key {}, user_meta {:?}, val {}, start_ts {}",
+                    &log_wrappers::Value::key(&raw_key),
+                    um,
+                    &log_wrappers::Value::value(&item.get_value()),
+                    start_ts,
+                );
+            }
         }
 
         statistics.write.get += 1;
