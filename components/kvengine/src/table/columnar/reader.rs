@@ -1858,12 +1858,12 @@ pub mod tests {
             let (file_3, ref_3) = build_table(3, enable_inner_key_off, &schema, 200, 300, 300);
             let files = vec![file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
-            for _ in 0..1 {
+            for _ in 0..50 {
                 let mut rng = rand::thread_rng();
                 let start_handle = rng.gen_range(90i64..170i64);
                 let end_handle = start_handle + rng.gen_range(1i64..200i64);
                 let mut block = Block::new(&schema);
-                let mut compact_reader = new_compact_reader(&schema, 1, &files, 250);
+                let mut compact_reader = new_compact_reader(&schema, 2, &files, 250);
                 if common_handle {
                     let common_start_handle = i_to_common_handle(start_handle as i32);
                     let common_end_handle = i_to_common_handle(end_handle as i32);
@@ -1887,7 +1887,7 @@ pub mod tests {
                         end_handle.to_le_bytes().to_vec(),
                     )
                 };
-                let merged_refs = merge_refs(ref_rows.clone(), 0, None, Some(250), Some(range_bound));
+                let merged_refs = merge_refs(ref_rows.clone(), 2, None, Some(250), Some(range_bound));
                 verify_with_ref_rows(&block, &merged_refs);
             }
         }
