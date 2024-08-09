@@ -35,7 +35,7 @@ use crate::{
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
-pub(crate) const MAX_IN_MEM_SIZE: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_IN_MEM_SIZE: usize = 1024 * 1024 * 1024;
 
 /// Remote load data worker API:
 ///
