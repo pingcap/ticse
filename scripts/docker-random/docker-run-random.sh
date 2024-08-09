@@ -75,6 +75,9 @@ while [[ $# -gt 0 ]]; do
 	--no-txn-file)
 		RUN_ARGS+=("--no-txn-file")
 		;;
+	--no-remote-cop)
+		RUN_ARGS+=("--no-remote-cop")
+		;;
 	--no-tpc)
 		RUN_ARGS+=("--no-tpc")
 		;;
