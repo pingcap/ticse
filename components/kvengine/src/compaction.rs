@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::{
+    api_v2::{KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX},
+    ApiV2,
+};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use http::StatusCode;
@@ -25,7 +28,7 @@ use slog_global::error;
 use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
 use tidb_query_datatype::codec::table::{
     decode_common_handle, decode_int_handle, decode_table_id, encode_common_handle_for_test,
-    encode_row_key,
+    encode_row_key, ID_LEN, TABLE_PREFIX_LEN,
 };
 use tikv_util::mpsc;
 
@@ -755,19 +758,28 @@ impl Engine {
                     delete.set_cf(WRITE_CF as i32);
                     delete.set_columnar_tables(t.table_count() as u32);
                     deletes.push(delete);
-                } else if del_prefixes.inner_delete_ranges().any(
-                    |(start, _)| match decode_table_id(&start) {
-                        Ok(table_id) => t.has_table(table_id),
+                } else if del_prefixes.inner_delete_ranges().any(|(start, _)| {
+                    let trim_keyspace_start =
+                        if shard.inner_key_off == 0 && start[0] == TXN_KEY_PREFIX {
+                            &start[KEYSPACE_PREFIX_LEN..]
+                        } else {
+                            start.as_ref()
+                        };
+                    match decode_table_id(trim_keyspace_start) {
+                        Ok(table_id) => {
+                            trim_keyspace_start.len() == TABLE_PREFIX_LEN + ID_LEN
+                                && t.has_table(table_id)
+                        }
                         Err(_) => {
                             error!(
                                 "{}, can not decode table_id from start key: {:?}",
                                 shard.tag(),
-                                start
+                                trim_keyspace_start
                             );
                             false
                         }
-                    },
-                ) {
+                    }
+                }) {
                     col_overlaps.push((t.id(), cl.level as u32));
                 }
             }
