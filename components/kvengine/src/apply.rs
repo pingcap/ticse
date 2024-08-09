@@ -668,7 +668,6 @@ impl EngineCore {
         assert!(cs.has_destroy_range());
         let data = shard.get_data();
         let tc = cs.get_destroy_range();
-        info!("table change destroy range: {:?}", tc);
         let mut del_files = HashMap::new();
         let (new_l0s, new_cfs, col_levels) =
             self.get_tables_from_table_change(&data, cs, tc, &mut del_files);
