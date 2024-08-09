@@ -1353,6 +1353,7 @@ fn test_columnar_l0_compaction(#[case] enable_inner_key_off: bool) {
     mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
     let tbl_refs = merge_refs(
         vec![l0_tbl_0_ref, l0_tbl_1_ref, l0_tbl_2_ref, l1_tbl_0_ref],
+        1,
         Some(500),
         None,
         Some((i_to_common_handle(0), i_to_common_handle(2100))),
@@ -1487,6 +1488,7 @@ fn test_columnar_l1_compaction(#[case] enable_inner_key_off: bool) {
             l2_tbl_0_ref,
             l2_tbl_1_ref,
         ],
+        2,
         Some(500),
         None,
         Some((i_to_common_handle(0), i_to_common_handle(2100))),

@@ -575,13 +575,14 @@ impl ColumnarFilterReader for ColumnarCompactReader {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
-                if (self.prev_int_handle.is_some() && handle == self.prev_int_handle.unwrap())
+                if self.prev_int_handle.is_some()
+                    && handle == self.prev_int_handle.unwrap()
                     && version < self.safe_ts
                 {
                     self.finish_range(i);
                     continue;
                 }
-                if self.level == 2 && version == 0 && block.versions.is_null(i) {
+                if self.level == 2 && version < self.safe_ts && block.versions.is_null(i) {
                     self.prev_int_handle = Some(handle);
                     self.finish_range(i);
                     continue;
@@ -604,7 +605,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     self.finish_range(i);
                     continue;
                 }
-                if self.level == 2 && version == 0 && block.versions.is_null(i) {
+                if self.level == 2 && version < self.safe_ts && block.versions.is_null(i) {
                     self.prev_common_handle = handle.to_vec();
                     self.finish_range(i);
                     continue;
@@ -1703,6 +1704,7 @@ pub mod tests {
 
     pub fn merge_refs(
         refs: Vec<Vec<RefRow>>,
+        level: u32,
         read_ts: Option<u64>,
         safe_ts: Option<u64>,
         bound: Option<(Vec<u8>, Vec<u8>)>,
@@ -1729,6 +1731,10 @@ pub mod tests {
                 let handle = r.handle.clone();
                 let version = r.version;
                 if prev_handle == handle && version < safe_ts.unwrap() {
+                    continue;
+                }
+                if level == 2 && version < safe_ts.unwrap() && r.is_deleted {
+                    prev_handle = handle;
                     continue;
                 }
                 prev_handle = handle;
@@ -1784,7 +1790,7 @@ pub mod tests {
                     )
                 };
                 let merged_refs =
-                    merge_refs(ref_rows.clone(), Some(read_ts), None, Some(range_bound));
+                    merge_refs(ref_rows.clone(), 0, Some(read_ts), None, Some(range_bound));
                 verify_with_ref_rows(&block, &merged_refs);
             }
         }
@@ -1833,7 +1839,7 @@ pub mod tests {
                         end_handle.to_le_bytes().to_vec(),
                     )
                 };
-                let merged_refs = merge_refs(ref_rows.clone(), Some(100), None, Some(range_bound));
+                let merged_refs = merge_refs(ref_rows.clone(), 0, Some(100), None, Some(range_bound));
                 verify_with_ref_rows(&block, &merged_refs);
             }
         }
@@ -1852,12 +1858,12 @@ pub mod tests {
             let (file_3, ref_3) = build_table(3, enable_inner_key_off, &schema, 200, 300, 300);
             let files = vec![file_1, file_2, file_3];
             let ref_rows = vec![ref_1, ref_2, ref_3];
-            for _ in 0..1 {
+            for _ in 0..50 {
                 let mut rng = rand::thread_rng();
                 let start_handle = rng.gen_range(90i64..170i64);
                 let end_handle = start_handle + rng.gen_range(1i64..200i64);
                 let mut block = Block::new(&schema);
-                let mut compact_reader = new_compact_reader(&schema, 1, &files, 250);
+                let mut compact_reader = new_compact_reader(&schema, 2, &files, 250);
                 if common_handle {
                     let common_start_handle = i_to_common_handle(start_handle as i32);
                     let common_end_handle = i_to_common_handle(end_handle as i32);
@@ -1881,7 +1887,7 @@ pub mod tests {
                         end_handle.to_le_bytes().to_vec(),
                     )
                 };
-                let merged_refs = merge_refs(ref_rows.clone(), None, Some(250), Some(range_bound));
+                let merged_refs = merge_refs(ref_rows.clone(), 2, None, Some(250), Some(range_bound));
                 verify_with_ref_rows(&block, &merged_refs);
             }
         }
