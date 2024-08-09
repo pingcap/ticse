@@ -2494,7 +2494,7 @@ fn compact_destroy_range_for_columnar(
                 schema.txn_id_column.is_some(),
             );
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(reader), schema, req.safe_ts);
+                ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             if schema.is_common_handle() {
                 compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
             } else {
@@ -2988,7 +2988,7 @@ fn compact_trim_over_bound_for_columnar(
                 schema.txn_id_column.is_some(),
             );
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(reader), schema, req.safe_ts);
+                ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             if schema.is_common_handle() {
                 let min_row_key = encode_common_handle_for_test(table_id, &[]);
                 let max_row_key = encode_common_handle_for_test(
@@ -3684,7 +3684,7 @@ fn transform_for_columnar(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), target_lvl, schema, ctx.req.safe_ts);
         if schema.is_common_handle() {
             compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
         } else {
@@ -3913,7 +3913,7 @@ fn convert_row_file_to_columnar_file(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.safe_ts);
         if schema.is_common_handle() {
             compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
         } else {
@@ -4048,7 +4048,7 @@ fn compact_columnar_l0_files(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 1, schema, ctx.req.safe_ts);
         if schema.is_common_handle() {
             compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
         } else {
@@ -4185,7 +4185,7 @@ fn compact_columnar_l1_files(
         readers.push(Box::new(concat_reader));
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 2, schema, ctx.req.safe_ts);
         if schema.is_common_handle() {
             compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
         } else {

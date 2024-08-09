@@ -347,6 +347,8 @@ pub struct ColumnarMvccReader {
     filter_block: Block,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
+    prev_int_handle: i64,
+    prev_common_handle: Vec<u8>,
 }
 
 impl ColumnarMvccReader {
@@ -360,6 +362,8 @@ impl ColumnarMvccReader {
             range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
+            prev_int_handle: -1,
+            prev_common_handle: vec![],
         }
     }
 }
@@ -400,16 +404,15 @@ impl ColumnarFilterReader for ColumnarMvccReader {
             return Ok(0);
         }
         if block.handles.fixed_size > 0 {
-            let mut prev_handle = 0;
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
-                if version > self.read_ts || (i > 0 && handle == prev_handle) {
+                if version > self.read_ts || handle == self.prev_int_handle {
                     self.finish_range(i);
                     continue;
                 }
                 if block.versions.is_null(i) {
-                    prev_handle = handle;
+                    self.prev_int_handle = handle;
                     self.finish_range(i);
                     continue;
                 }
@@ -418,22 +421,21 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                     break;
                 }
                 self.start_range(i);
-                prev_handle = handle;
+                self.prev_int_handle = handle;
             }
         } else {
-            let mut prev_handle = [].as_slice();
             let length = block.handles.length();
             let last_handle = block.handles.get_not_null_value(length - 1);
             let check_handle = last_handle >= self.end_handle.as_slice();
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
-                if version > self.read_ts || handle == prev_handle {
+                if version > self.read_ts || handle == self.prev_common_handle {
                     self.finish_range(i);
                     continue;
                 }
                 if block.versions.is_null(i) {
-                    prev_handle = handle;
+                    self.prev_common_handle = handle.to_vec();
                     self.finish_range(i);
                     continue;
                 }
@@ -442,7 +444,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                     break;
                 }
                 self.start_range(i);
-                prev_handle = handle;
+                self.prev_common_handle = handle.to_vec();
             }
         }
         self.finish_range(read_row);
@@ -497,6 +499,7 @@ impl ColumnarMvccReader {
 
 pub struct ColumnarCompactReader {
     src: Box<dyn ColumnarReader>,
+    level: u32,
     safe_ts: u64,
     ranges: Vec<(usize, usize)>,
     in_range: bool,
@@ -504,16 +507,20 @@ pub struct ColumnarCompactReader {
     filter_block: Block,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
+    prev_int_handle: i64,
+    prev_common_handle: Vec<u8>,
 }
 
 impl ColumnarCompactReader {
     pub fn new(
         src: Box<dyn ColumnarReader>,
+        level: u32,
         schema: &Schema,
         safe_ts: u64,
     ) -> ColumnarCompactReader {
         ColumnarCompactReader {
             src,
+            level,
             filter_block: Block::new(schema),
             safe_ts,
             ranges: vec![],
@@ -521,6 +528,8 @@ impl ColumnarCompactReader {
             range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
+            prev_int_handle: -1,
+            prev_common_handle: vec![],
         }
     }
 }
@@ -561,11 +570,15 @@ impl ColumnarFilterReader for ColumnarCompactReader {
             return Ok(0);
         }
         if block.handles.fixed_size > 0 {
-            let mut prev_handle = 0;
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
-                if i > 0 && handle == prev_handle && version < self.safe_ts {
+                if handle == self.prev_int_handle && version < self.safe_ts {
+                    self.finish_range(i);
+                    continue;
+                }
+                if self.level == 2 && block.versions.is_null(i) {
+                    self.prev_int_handle = handle;
                     self.finish_range(i);
                     continue;
                 }
@@ -574,17 +587,21 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     break;
                 }
                 self.start_range(i);
-                prev_handle = handle;
+                self.prev_int_handle = handle;
             }
         } else {
             let length = block.handles.length();
             let last_handle = block.handles.get_not_null_value(length - 1);
             let check_handle = last_handle >= self.end_handle.as_slice();
-            let mut prev_handle: &[u8] = &[];
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
-                if handle == prev_handle && version < self.safe_ts {
+                if handle == self.prev_common_handle && version < self.safe_ts {
+                    self.finish_range(i);
+                    continue;
+                }
+                if self.level == 2 && block.versions.is_null(i) {
+                    self.prev_common_handle = handle.to_vec();
                     self.finish_range(i);
                     continue;
                 }
@@ -593,7 +610,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     break;
                 }
                 self.start_range(i);
-                prev_handle = handle;
+                self.prev_common_handle = handle.to_vec();
             }
         }
         self.finish_range(read_row);
@@ -1644,6 +1661,7 @@ pub mod tests {
 
     fn new_compact_reader(
         schema: &Schema,
+        level: u32,
         files: &[Arc<dyn File>],
         safe_ts: u64,
     ) -> ColumnarCompactReader {
@@ -1659,7 +1677,7 @@ pub mod tests {
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        ColumnarCompactReader::new(Box::new(merge_reader), schema, safe_ts)
+        ColumnarCompactReader::new(Box::new(merge_reader), level, schema, safe_ts)
     }
 
     pub fn verify_with_ref_rows(block: &Block, ref_rows: &[RefRow]) {
@@ -1835,7 +1853,7 @@ pub mod tests {
                 let start_handle = rng.gen_range(90i64..170i64);
                 let end_handle = start_handle + rng.gen_range(1i64..200i64);
                 let mut block = Block::new(&schema);
-                let mut compact_reader = new_compact_reader(&schema, &files, 250);
+                let mut compact_reader = new_compact_reader(&schema, 1, &files, 250);
                 if common_handle {
                     let common_start_handle = i_to_common_handle(start_handle as i32);
                     let common_end_handle = i_to_common_handle(end_handle as i32);
