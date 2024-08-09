@@ -24,7 +24,8 @@ use security::SecurityManager;
 use slog_global::error;
 use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
 use tidb_query_datatype::codec::table::{
-    decode_common_handle, decode_int_handle, encode_common_handle_for_test, encode_row_key,
+    decode_common_handle, decode_int_handle, decode_table_id, encode_common_handle_for_test,
+    encode_row_key,
 };
 use tikv_util::mpsc;
 
@@ -754,10 +755,19 @@ impl Engine {
                     delete.set_cf(WRITE_CF as i32);
                     delete.set_columnar_tables(t.table_count() as u32);
                     deletes.push(delete);
-                } else if del_prefixes
-                    .inner_delete_ranges()
-                    .any(|(start, end)| t.has_data_in_range(start, end))
-                {
+                } else if del_prefixes.inner_delete_ranges().any(
+                    |(start, _)| match decode_table_id(&start) {
+                        Ok(table_id) => t.has_table(table_id),
+                        Err(_) => {
+                            error!(
+                                "{}, can not decode table_id from start key: {:?}",
+                                shard.tag(),
+                                start
+                            );
+                            false
+                        }
+                    },
+                ) {
                     col_overlaps.push((t.id(), cl.level as u32));
                 }
             }
