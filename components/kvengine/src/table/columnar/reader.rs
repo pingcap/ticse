@@ -347,7 +347,7 @@ pub struct ColumnarMvccReader {
     filter_block: Block,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
-    prev_int_handle: i64,
+    prev_int_handle: Option<i64>,
     prev_common_handle: Vec<u8>,
 }
 
@@ -362,7 +362,7 @@ impl ColumnarMvccReader {
             range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
-            prev_int_handle: -1,
+            prev_int_handle: None,
             prev_common_handle: vec![],
         }
     }
@@ -407,12 +407,14 @@ impl ColumnarFilterReader for ColumnarMvccReader {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
-                if version > self.read_ts || handle == self.prev_int_handle {
+                if version > self.read_ts
+                    || (self.prev_int_handle.is_some() && handle == self.prev_int_handle.unwrap())
+                {
                     self.finish_range(i);
                     continue;
                 }
                 if block.versions.is_null(i) {
-                    self.prev_int_handle = handle;
+                    self.prev_int_handle = Some(handle);
                     self.finish_range(i);
                     continue;
                 }
@@ -421,7 +423,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                     break;
                 }
                 self.start_range(i);
-                self.prev_int_handle = handle;
+                self.prev_int_handle = Some(handle);
             }
         } else {
             let length = block.handles.length();
@@ -507,7 +509,7 @@ pub struct ColumnarCompactReader {
     filter_block: Block,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
-    prev_int_handle: i64,
+    prev_int_handle: Option<i64>,
     prev_common_handle: Vec<u8>,
 }
 
@@ -528,7 +530,7 @@ impl ColumnarCompactReader {
             range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
-            prev_int_handle: -1,
+            prev_int_handle: None,
             prev_common_handle: vec![],
         }
     }
@@ -573,12 +575,14 @@ impl ColumnarFilterReader for ColumnarCompactReader {
             for i in 0..block.handles.length() {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
-                if handle == self.prev_int_handle && version < self.safe_ts {
+                if (self.prev_int_handle.is_some() && handle == self.prev_int_handle.unwrap())
+                    && version < self.safe_ts
+                {
                     self.finish_range(i);
                     continue;
                 }
                 if self.level == 2 && block.versions.is_null(i) {
-                    self.prev_int_handle = handle;
+                    self.prev_int_handle = Some(handle);
                     self.finish_range(i);
                     continue;
                 }
@@ -587,7 +591,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     break;
                 }
                 self.start_range(i);
-                self.prev_int_handle = handle;
+                self.prev_int_handle = Some(handle);
             }
         } else {
             let length = block.handles.length();
