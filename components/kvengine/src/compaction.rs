@@ -28,7 +28,7 @@ use slog_global::error;
 use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
 use tidb_query_datatype::codec::table::{
     decode_common_handle, decode_int_handle, decode_table_id, encode_common_handle_for_test,
-    encode_row_key, ID_LEN, TABLE_PREFIX_LEN,
+    encode_row_key, encode_row_key_prefix, ID_LEN, TABLE_PREFIX_LEN,
 };
 use tikv_util::mpsc;
 
@@ -44,6 +44,7 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader, SchemaFile,
+            GLOBAL_COMMON_HANDLE_END,
         },
         get_tables_in_range,
         sstable::{
@@ -2495,11 +2496,7 @@ fn compact_destroy_range_for_columnar(
             );
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
-            if schema.is_common_handle() {
-                compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-            } else {
-                compact_reader.set_int_handle_range(0, None)?;
-            }
+            compact_reader.set_unbounded_handle_range()?;
             compact_table_for_columnar(
                 ctx,
                 &mut compact_reader,
@@ -2742,12 +2739,7 @@ fn compact_truncate_ts_for_columnar(
             );
             let mut truncate_ts_reader =
                 ColumnarTruncateTsReader::new(Box::new(reader), schema, truncate_ts);
-            if schema.is_common_handle() {
-                truncate_ts_reader
-                    .set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-            } else {
-                truncate_ts_reader.set_int_handle_range(0, None)?;
-            }
+            truncate_ts_reader.set_unbounded_handle_range()?;
             compact_table_for_columnar(
                 ctx,
                 &mut truncate_ts_reader,
@@ -2991,12 +2983,21 @@ fn compact_trim_over_bound_for_columnar(
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             if schema.is_common_handle() {
                 let min_row_key = encode_common_handle_for_test(table_id, &[]);
-                let max_row_key = encode_common_handle_for_test(
-                    table_id,
-                    &format!("{:08x}", i64::MAX).into_bytes(),
-                );
-                let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
-                let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
+                let max_row_key = encode_common_handle_for_test(table_id, GLOBAL_COMMON_HANDLE_END);
+                let mut bound_start = if req.outer_start[0] == TXN_KEY_PREFIX {
+                    req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec()
+                } else {
+                    req.outer_start.clone()
+                };
+                let mut bound_end = if req.outer_end[0] == TXN_KEY_PREFIX {
+                    if req.outer_end.len() == KEYSPACE_PREFIX_LEN {
+                        GLOBAL_SHARD_END_KEY.to_vec()
+                    } else {
+                        req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec()
+                    }
+                } else {
+                    req.outer_end.clone()
+                };
                 if bound_start >= max_row_key || bound_end < min_row_key {
                     continue;
                 }
@@ -3010,22 +3011,36 @@ fn compact_trim_over_bound_for_columnar(
                 let end_handle = decode_common_handle(&bound_end).unwrap();
                 compact_reader.set_handle_range(start_handle, end_handle)?;
             } else {
-                let min_row_key = encode_row_key(table_id, 0);
-                let max_row_key = encode_row_key(table_id, i64::MAX);
-                let mut bound_start = req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec();
-                let mut bound_end = req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec();
-                if bound_start >= max_row_key || bound_end < min_row_key {
+                let mut min_handle = i64::MIN;
+                let mut max_handle = i64::MAX;
+                let row_key_prefix = encode_row_key_prefix(table_id);
+                let next_row_key_prefix = encode_row_key_prefix(table_id + 1);
+                let bound_start = if req.outer_start[0] == TXN_KEY_PREFIX {
+                    req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec()
+                } else {
+                    req.outer_start.clone()
+                };
+                let bound_end = if req.outer_end[0] == TXN_KEY_PREFIX {
+                    if req.outer_end.len() == KEYSPACE_PREFIX_LEN {
+                        GLOBAL_SHARD_END_KEY.to_vec()
+                    } else {
+                        req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec()
+                    }
+                } else {
+                    req.outer_end.clone()
+                };
+                if bound_start >= next_row_key_prefix || bound_end < row_key_prefix {
                     continue;
                 }
-                if bound_start < min_row_key {
-                    bound_start = min_row_key.clone();
+                if bound_start > row_key_prefix {
+                    let handle = decode_int_handle(&bound_start).unwrap();
+                    min_handle = handle;
                 }
-                if bound_end > max_row_key {
-                    bound_end = max_row_key.clone();
+                if bound_end > next_row_key_prefix {
+                    let handle = decode_int_handle(&bound_end).unwrap();
+                    max_handle = handle;
                 }
-                let start_handle = decode_int_handle(&bound_start).unwrap();
-                let end_handle = decode_int_handle(&bound_end).unwrap();
-                compact_reader.set_int_handle_range(start_handle, Some(end_handle))?;
+                compact_reader.set_int_handle_range(min_handle, Some(max_handle))?;
             }
             compact_table_for_columnar(
                 ctx,
@@ -3685,11 +3700,7 @@ fn transform_for_columnar(
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), target_lvl, schema, ctx.req.safe_ts);
-        if schema.is_common_handle() {
-            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-        } else {
-            compact_reader.set_int_handle_range(0, None)?;
-        }
+        compact_reader.set_unbounded_handle_range()?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
@@ -3914,11 +3925,7 @@ fn convert_row_file_to_columnar_file(
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.safe_ts);
-        if schema.is_common_handle() {
-            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-        } else {
-            compact_reader.set_int_handle_range(0, None)?;
-        }
+        compact_reader.set_unbounded_handle_range()?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
@@ -4049,11 +4056,7 @@ fn compact_columnar_l0_files(
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), 1, schema, ctx.req.safe_ts);
-        if schema.is_common_handle() {
-            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-        } else {
-            compact_reader.set_int_handle_range(0, None)?;
-        }
+        compact_reader.set_unbounded_handle_range()?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
@@ -4186,11 +4189,7 @@ fn compact_columnar_l1_files(
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), 2, schema, ctx.req.safe_ts);
-        if schema.is_common_handle() {
-            compact_reader.set_handle_range(&[], &format!("{:08x}", i64::MAX).into_bytes())?;
-        } else {
-            compact_reader.set_int_handle_range(0, None)?;
-        }
+        compact_reader.set_unbounded_handle_range()?;
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
