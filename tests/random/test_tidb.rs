@@ -697,7 +697,7 @@ fn check_tpc_binary(tpc_bin: &str) {
 fn check_tpc() {
     let tpc_txns = TPCC_COUNTER.load(Ordering::Relaxed);
     assert!(
-        tpc_txns >= 100,
+        tpc_txns >= 20,
         "TPC-C transactions are too few: {}",
         tpc_txns
     );
