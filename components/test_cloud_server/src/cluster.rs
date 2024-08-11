@@ -26,10 +26,7 @@ use kvproto::{
 };
 use log_wrappers::Value;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
-use rfstore::{
-    store::{cmd_resp::message_error, Callback, CustomBuilder},
-    RaftStoreRouter,
-};
+use rfstore::{store::{cmd_resp::message_error, Callback, CustomBuilder}, RaftRouter, RaftStoreRouter};
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
@@ -61,7 +58,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 #[allow(dead_code)]
 pub struct ServerCluster {
-    servers: HashMap<u16 /* node_id */, TikvServer>,
+    servers: Servers,
     tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<dyn PdClientExt>,
@@ -103,7 +100,7 @@ impl ServerCluster {
             .unwrap();
         let pd_client = pd_wrapper.client();
         let mut cluster = Self {
-            servers: HashMap::new(),
+            servers: Default::default(),
             tmp_dir,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
             pd_client,
@@ -217,7 +214,7 @@ impl ServerCluster {
     }
 
     pub fn get_nodes(&self) -> Vec<u16> {
-        self.servers.keys().copied().collect()
+        self.servers.iter().map(|x| *x.key()).collect()
     }
 
     pub fn get_node_config(&self, node_id: u16) -> &TikvConfig {
@@ -236,7 +233,7 @@ impl ServerCluster {
 
     // Stop node gracefully.
     pub fn stop_node(&mut self, node_id: u16) {
-        if let Some(node) = self.servers.remove(&node_id) {
+        if let Some((_, node)) = self.servers.remove(&node_id) {
             // Force stop node to cover the case wal chunk recovery.
             node.force_stop(false);
         }
@@ -244,7 +241,7 @@ impl ServerCluster {
 
     // Stop node without flush rfengine dfs worker if force is true.
     pub fn stop_node_force(&mut self, node_id: u16, force: bool) {
-        if let Some(node) = self.servers.remove(&node_id) {
+        if let Some((_, node)) = self.servers.remove(&node_id) {
             // Force stop node to cover the case wal chunk recovery.
             node.force_stop(force);
         }
@@ -263,13 +260,16 @@ impl ServerCluster {
     }
 
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
-        let server = self.servers.get(&node_id).unwrap();
-        server.get_kv_engine()
+        self.servers.get_kvengine(node_id).unwrap().1
     }
 
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_raft_engine()
+    }
+
+    pub fn get_servers(&self) -> Servers {
+        self.servers.clone()
     }
 
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
@@ -280,12 +280,7 @@ impl ServerCluster {
 
     /// Return `None` when there is no active shard.
     pub fn get_active_shard(&self, shard_id: u64) -> Option<Arc<kvengine::Shard>> {
-        self.servers.values().find_map(|server| {
-            server
-                .get_kv_engine()
-                .get_shard(shard_id)
-                .and_then(|shard| shard.is_active().then_some(shard))
-        })
+        self.servers.get_active_shard(shard_id)
     }
 
     /// Get snap of active shard.
@@ -312,34 +307,31 @@ impl ServerCluster {
             cmd.get_header().get_region_epoch().get_version()
         );
 
-        for server in self.servers.values() {
-            if server.get_store_id() == store_id {
-                let (cb, fut) = tikv_util::future::paired_future_callback();
-                let callback = Callback::write(Box::new(move |res| {
-                    cb(res);
-                }));
+        let raft_router = self.servers.get_raft_router(store_id)?;
 
-                server.get_raft_router().send_command(cmd, callback);
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        let callback = Callback::write(Box::new(move |res| {
+            cb(res);
+        }));
 
-                return match block_on(fut) {
-                    Ok(res) => {
-                        if res.response.get_header().has_error() {
-                            warn!(
-                                "{} send_raft_command return error: {:?}",
-                                tag,
-                                res.response.get_header().get_error()
-                            );
-                        }
-                        Some(res.response)
-                    }
-                    Err(e) => {
-                        warn!("{} send_raft_command fail to get response: {:?}", tag, e);
-                        Some(message_error("fail to get response"))
-                    }
-                };
+        raft_router.send_command(cmd, callback);
+
+        match block_on(fut) {
+            Ok(res) => {
+                if res.response.get_header().has_error() {
+                    warn!(
+                        "{} send_raft_command return error: {:?}",
+                        tag,
+                        res.response.get_header().get_error()
+                    );
+                }
+                Some(res.response)
+            }
+            Err(e) => {
+                warn!("{} send_raft_command fail to get response: {:?}", tag, e);
+                Some(message_error("fail to get response"))
             }
         }
-        None
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
@@ -410,9 +402,8 @@ impl ServerCluster {
     }
 
     pub fn remove_node_peers(&mut self, node_id: u16) {
-        let server = self.servers.get(&node_id).unwrap();
-        let store_id = server.get_store_id();
-        let all_id_vers = server.get_kv_engine().get_all_shard_id_vers();
+        let (store_id, kvengine) = self.servers.get_kvengine(node_id).unwrap();
+        let all_id_vers = kvengine.get_all_shard_id_vers();
         for id_ver in &all_id_vers {
             let (region, leader) = block_on(self.pd_client.get_region_leader_by_id(id_ver.id))
                 .unwrap()
@@ -434,9 +425,9 @@ impl ServerCluster {
                 self.pd_client.must_remove_peer(region.id, peer.clone());
             }
         }
-        let server = self.servers.get(&node_id).unwrap();
+        let kv = self.get_kvengine(node_id);
         for _ in 0..30 {
-            if server.get_kv_engine().get_all_shard_id_vers().is_empty() {
+            if kv.get_all_shard_id_vers().is_empty() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -445,7 +436,8 @@ impl ServerCluster {
     }
 
     fn get_server_node_id(&self, store_id: u64) -> u16 {
-        for (node_id, server) in &self.servers {
+        for server in self.servers.iter() {
+            let node_id = server.key();
             if server.get_store_id() == store_id {
                 return *node_id;
             }
@@ -511,9 +503,7 @@ impl ServerCluster {
         skip_shards: Option<&HashSet<kvengine::IdVer>>,
     ) -> ClusterDataStats {
         let mut stats = ClusterDataStats::default();
-        for server in self.servers.values() {
-            let store_id = server.get_store_id();
-            let kv_engine = server.get_kv_engine();
+        for (store_id, kv_engine) in self.servers.get_all_kvengines() {
             stats.add(store_id, kv_engine.get_all_shard_stats_ext(skip_shards));
         }
         stats
@@ -521,9 +511,7 @@ impl ServerCluster {
 
     pub fn get_shard_stats(&self, shard_id: u64) -> RegionShardStats {
         let mut stats = RegionShardStats::new(shard_id);
-        for server in self.servers.values() {
-            let store_id = server.get_store_id();
-            let kv_engine = server.get_kv_engine();
+        for (store_id, kv_engine) in self.servers.get_all_kvengines() {
             if let Some(shard_stats) = kv_engine.get_shard_stat_opt(shard_id) {
                 stats.shard_stats.insert(store_id, shard_stats);
             }
@@ -533,10 +521,10 @@ impl ServerCluster {
 
     pub fn get_shards_has_del_prefixes(&self) -> Vec<ShardStats> {
         self.servers
-            .values()
-            .flat_map(|server| {
-                server
-                    .get_kv_engine()
+            .get_all_kvengines()
+            .into_iter()
+            .flat_map(|(_, kvengine)| {
+                kvengine
                     .get_all_shard_stats()
                     .into_iter()
                     .filter(|stat| stat.has_del_prefixes)
@@ -1060,8 +1048,8 @@ impl ClusterDataStats {
 }
 
 #[derive(Default, Debug)]
-#[allow(dead_code)]
 pub struct RegionShardStats {
+    #[allow(dead_code)]
     region_id: u64,
     // store_id -> ShardStats
     shard_stats: HashMap<u64, ShardStats>,
@@ -1127,5 +1115,49 @@ impl RegionShardStats {
             bail!("compaction score too large: {}", stats.compaction_score);
         }
         Ok(stats)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Servers {
+    inner: Arc<DashMap<u16 /* node_id */, TikvServer>>,
+}
+
+impl std::ops::Deref for Servers {
+    type Target = DashMap<u16, TikvServer>;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref()
+    }
+}
+
+impl Servers {
+    pub fn get_kvengine(&self, node_id: u16) -> Option<(u64 /* store_id */, kvengine::Engine)> {
+        let server = self.inner.get(&node_id)?;
+        Some((server.get_store_id(), server.get_kv_engine()))
+    }
+
+    pub fn get_all_kvengines(&self) -> Vec<(u64 /* store_id */, kvengine::Engine)> {
+        self.inner
+            .iter()
+            .map(|server| (server.get_store_id(), server.get_kv_engine()))
+            .collect()
+    }
+
+    /// Return `None` when there is no active shard.
+    pub fn get_active_shard(&self, shard_id: u64) -> Option<Arc<kvengine::Shard>> {
+        self.get_all_kvengines()
+            .into_iter()
+            .find_map(|(_, kvengine)| {
+                kvengine
+                    .get_shard(shard_id)
+                    .and_then(|shard| shard.is_active().then_some(shard))
+            })
+    }
+
+    pub fn get_raft_router(&self, store_id: u64) -> Option<RaftRouter> {
+        self.inner.iter().find_map(|server| {
+            (server.get_store_id() == store_id).then(|| server.get_raft_router())
+        })
     }
 }
