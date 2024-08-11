@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{MySql, Pool, Row};
-use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
+use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, KvEnginesHolder};
 use tikv_util::{error, info, time::Instant};
 
 use crate::{
@@ -119,6 +119,7 @@ pub(crate) async fn run_jepsen_bank(
     keyspace_id: u32,
     jepsen_use_txn_file: bool,
     use_tiflash: bool,
+    kv_engines: KvEnginesHolder,
     timeout: Duration,
 ) {
     info!("run_jepsen_bank"; "use_txn_file" => jepsen_use_txn_file, "use_tiflash" => use_tiflash);
@@ -171,12 +172,15 @@ pub(crate) async fn run_jepsen_bank(
     }
 
     let pool_copy = pool.clone();
+    let kv_engines_copy = kv_engines.clone();
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            verify_bank_accounts(&pool_copy, false).await.unwrap();
+            verify_bank_accounts(&pool_copy, false, Some(&kv_engines_copy))
+                .await
+                .unwrap();
             if use_tiflash {
-                verify_bank_accounts(&pool_copy, true).await.unwrap();
+                verify_bank_accounts(&pool_copy, true, None).await.unwrap();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -184,11 +188,13 @@ pub(crate) async fn run_jepsen_bank(
 
     join_all(handles).await;
 
-    verify_bank_accounts(&pool, false).await.unwrap();
+    verify_bank_accounts(&pool, false, Some(&kv_engines))
+        .await
+        .unwrap();
     let (accounts, _) = list_bank_accounts(&pool, false).await.unwrap();
     info!("accounts: {:?}", accounts);
     if use_tiflash {
-        verify_bank_accounts(&pool, true).await.unwrap();
+        verify_bank_accounts(&pool, true, None).await.unwrap();
         let (tiflash_accounts, _) = list_bank_accounts(&pool, true).await.unwrap();
         info!("accounts from TiFlash: {:?}", accounts);
         assert_eq!(accounts, tiflash_accounts);
@@ -252,7 +258,11 @@ async fn bank_transfer(
     }
 }
 
-async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<()> {
+async fn verify_bank_accounts(
+    pool: &Pool<MySql>,
+    use_tiflash: bool,
+    kv_engines: Option<&KvEnginesHolder>,
+) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     // Cast sum to "signed", as sum() return Decimal which is not easy to handle.
@@ -269,6 +279,9 @@ async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<(
     let tso: i64 = row.get("tso");
     if sum != 0 {
         let (accounts, tso_accounts) = list_bank_accounts(&mut tx, use_tiflash).await?;
+        if let Some(kv_engines) = kv_engines {
+            print_kv_engines(kv_engines);
+        }
         panic!(
             "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}",
             sum, tso, accounts, tso_accounts, use_tiflash
@@ -276,6 +289,23 @@ async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<(
     }
     info!("verify_bank_accounts: ok"; "tso" => tso, "use_tiflash" => use_tiflash);
     Ok(())
+}
+
+fn print_kv_engines(kv_engines: &KvEnginesHolder) {
+    let kvengines = kv_engines.get_all_kv_engines();
+    for kv in kvengines {
+        for id_ver in kv.get_all_shard_id_vers() {
+            let Some(shard) = kv.get_shard(id_ver.id) else {
+                continue;
+            };
+            if !shard.is_active() {
+                continue;
+            }
+
+            let snap = shard.new_snap_access();
+            snap.print_write_cf(u64::MAX);
+        }
+    }
 }
 
 #[derive(PartialEq)]

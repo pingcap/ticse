@@ -1635,6 +1635,7 @@ impl ShardDataCore {
             u64,                // ver
             bool,               // is_deleted
         )> = vec![];
+        let mut txn_files = vec![];
 
         let mut get_kv = |tag: String, iter: &mut dyn table::Iterator| {
             iter.rewind();
@@ -1666,6 +1667,7 @@ impl ShardDataCore {
 
             for (tf_idx, tf) in mcf.get_txn_files().iter().enumerate() {
                 let tag = format!("tf{idx}_{tf_idx}");
+                txn_files.push((tag.clone(), tf.clone()));
                 let it = TxnFileIterator::new(tf.clone(), false);
                 let mut it = SkipOpTxnFileIterator::new(it, true, true);
                 get_kv(tag, &mut it);
@@ -1690,6 +1692,7 @@ impl ShardDataCore {
 
         info!("{} print_write_cf", shard_tag;
             "kvs" => ?kvs,
+            "txn_files" => ?txn_files,
             "read_ts" => read_ts,
         );
     }

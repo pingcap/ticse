@@ -223,12 +223,14 @@ fn test_random_with_tidb() {
         }
     }
     if jepsen_switch_on {
+        let kv_engines = cluster.get_kvengines_holder();
         async_handles.push(runtime.spawn(run_jepsen_bank(
             tc.clone(),
             keyspace_manager,
             JEPSEN_WORKLOAD_KEYSPACE,
             global_use_txn_file && jepsen_use_txn_file,
             tiflash_switch_on,
+            kv_engines,
             TEST_DURATION,
         )));
     }
