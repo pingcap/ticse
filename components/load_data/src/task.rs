@@ -558,10 +558,7 @@ impl LoadTaskWorker {
                             continue;
                         }
                         if self.readers.len() + self.reader_errs.len() >= file_idx {
-                            info!(
-                                "{} file {} is flushed",
-                                self.task_ctx.task_id, file_idx
-                            );
+                            info!("{} file {} is flushed", self.task_ctx.task_id, file_idx);
                             cb(FlushCbResult {
                                 file_idx: 0,
                                 result: Some(FlushResult {
@@ -594,7 +591,10 @@ impl LoadTaskWorker {
                             continue;
                         }
                         let file_idx = file_idx.unwrap();
-                        info!("{} flush memory buffer, got file index {}", self.task_ctx.task_id, file_idx);
+                        info!(
+                            "{} flush memory buffer, got file index {}",
+                            self.task_ctx.task_id, file_idx
+                        );
                         if self.readers.len() + self.reader_errs.len() >= file_idx {
                             cb(FlushCbResult {
                                 file_idx: 0,
@@ -1082,7 +1082,13 @@ impl LoadTaskWorker {
 
         let mut errs = vec![];
         while merge_iter.valid() {
+            let start_time = Instant::now();
             let batch = self.read_batch(&mut merge_iter)?;
+            info!(
+                "{} read a batch takes {:?}",
+                self.task_ctx.task_id,
+                start_time.saturating_elapsed()
+            );
             if self.scheduler.is_canceled() {
                 break;
             }
