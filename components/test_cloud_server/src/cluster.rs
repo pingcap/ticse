@@ -26,7 +26,10 @@ use kvproto::{
 };
 use log_wrappers::Value;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
-use rfstore::{store::{cmd_resp::message_error, Callback, CustomBuilder}, RaftRouter, RaftStoreRouter};
+use rfstore::{
+    store::{cmd_resp::message_error, Callback, CustomBuilder},
+    RaftRouter, RaftStoreRouter,
+};
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};

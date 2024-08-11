@@ -15,7 +15,7 @@ use pd_client::{
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_pd_client::PdWrapper;
 use tikv_client::{IntoOwnedRange, TimestampExt};
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info, time::Instant, warn};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -558,10 +558,30 @@ fn test_tikv_worker() {
             let key90 = i_to_key(90);
             let prefix08 = &key80.as_slice()[..key80.len() - 1];
             let prefix09 = &key90.as_slice()[..key90.len() - 1];
-            txn_client
-                .unsafe_destroy_range((prefix08, prefix09).into_owned())
-                .await
-                .unwrap();
+
+            let start_time = Instant::now_coarse();
+            let mut ok = false;
+            while start_time.saturating_elapsed() < Duration::from_secs(10) {
+                match txn_client
+                    .unsafe_destroy_range((prefix08, prefix09).into_owned())
+                    .await
+                {
+                    Ok(_) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(err @ tikv_client::Error::RegionError(_)) => {
+                        warn!("unsafe_destroy_range meet region error: {:?}", err);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    Err(err) => {
+                        panic!("unsafe_destroy_range failed: {:?}", err);
+                    }
+                }
+            }
+            assert!(ok);
+
             ref_store.destroy_range(&key80, &key90);
 
             // Wait for del prefixes finished.
