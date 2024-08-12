@@ -38,7 +38,7 @@ pub struct KvPairsReader {
 
 impl KvPairsReader {
     pub fn new(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>) -> Self {
-        let buf_reader = BufReader::with_capacity(8 * 1024 * 1024, reader);
+        let buf_reader = BufReader::with_capacity(64 * 1024 * 1024, reader);
         let um = UserMeta::new(start_ts, commit_ts);
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
         let val_base_len = val_buf.len();
