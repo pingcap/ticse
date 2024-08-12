@@ -2,10 +2,10 @@
 
 use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::Context;
 use futures::future::join_all;
 use rand::prelude::*;
-use sqlx::{MySql, Pool, Row};
+use sqlx::{Connection, MySql, Pool, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, KvEnginesHolder};
 use tikv_util::{error, info, time::Instant};
 
@@ -35,6 +35,16 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
 ];
 
 const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Retryable error: {0}")]
+    Retryable(sqlx::Error),
+    #[error("Other error: {0}")]
+    Other(#[from] anyhow::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 fn is_db_error_retryable(err: &sqlx::Error) -> bool {
     match err {
@@ -173,14 +183,17 @@ pub(crate) async fn run_jepsen_bank(
     }
 
     let kv_engines_copy = kv_engines.clone();
+    let conn_string_copy = conn_string.clone();
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            verify_bank_accounts(&pool_read, false, Some(&kv_engines_copy))
+            verify_bank_accounts(&conn_string_copy, false, Some(&kv_engines_copy))
                 .await
                 .unwrap();
             if use_tiflash {
-                verify_bank_accounts(&pool_read, true, None).await.unwrap();
+                verify_bank_accounts(&conn_string_copy, true, None)
+                    .await
+                    .unwrap();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -188,14 +201,16 @@ pub(crate) async fn run_jepsen_bank(
 
     join_all(handles).await;
 
-    verify_bank_accounts(&pool, false, Some(&kv_engines))
+    verify_bank_accounts(&conn_string, false, Some(&kv_engines))
         .await
         .unwrap();
-    let (accounts, _) = list_bank_accounts(&pool, false).await.unwrap();
+    let (accounts, _) = list_bank_accounts(&pool_read, false).await.unwrap();
     info!("accounts: {:?}", accounts);
     if use_tiflash {
-        verify_bank_accounts(&pool, true, None).await.unwrap();
-        let (tiflash_accounts, _) = list_bank_accounts(&pool, true).await.unwrap();
+        verify_bank_accounts(&conn_string, true, None)
+            .await
+            .unwrap();
+        let (tiflash_accounts, _) = list_bank_accounts(&pool_read, true).await.unwrap();
         info!("accounts from TiFlash: {:?}", accounts);
         assert_eq!(accounts, tiflash_accounts);
     }
@@ -210,14 +225,11 @@ async fn bank_transfer(
     use_txn_file: bool,
     padding: &[u8],
 ) -> Result<bool> {
-    let txn_mode = if use_txn_file {
-        "optimistic"
-    } else {
-        "pessimistic"
-    };
+    let mut txn = Transaction::begin(tag, pool, use_txn_file)
+        .await
+        .context("begin")?;
     let hex_padding = hex::encode(padding);
     let sqls = vec![
-        format!("begin {txn_mode}"),
         format!(
             "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
                         set balance = balance - {amount}, padding = 0x{hex_padding} \
@@ -230,10 +242,9 @@ async fn bank_transfer(
         ),
     ];
 
-    let mut conn = pool.acquire().await.context("acquire")?;
     for sql in &sqls {
-        info!("{} bank_transfer: executing sql", tag; "sql" => sql);
-        match sqlx::query(sql).execute(&mut conn).await {
+        info!("{} bank_transfer: executing sql", tag; "sql" => sql, "start_ts" => txn.start_ts());
+        match sqlx::query(sql).execute(txn.conn()).await {
             Ok(_) => {}
             Err(sqlx::Error::Database(err)) if err.message().contains(DEADLOCK_ERR_MSG) => {
                 info!("{} bank_transfer: ignore deadlock, retry", tag; "sql" => sql, "err" => ?err);
@@ -241,29 +252,35 @@ async fn bank_transfer(
             }
             Err(err) => {
                 error!("{} bank_transfer: execute failed", tag; "sql" => sql, "err" => ?err);
-                return Err(err).with_context(|| format!("bank_transfer: sql: {}", sql));
+                return Err(err)
+                    .with_context(|| format!("bank_transfer: sql: {}", sql))
+                    .map_err(Error::Other);
             }
         }
     }
-    match sqlx::query("commit").execute(&mut conn).await {
+    match txn.commit().await {
         Ok(_) => Ok(true),
-        Err(err) if is_db_error_retryable(&err) => {
+        Err(Error::Retryable(err)) => {
             info!("{} bank_transfer: commit ignore retryable error", tag; "err" => ?err);
             Ok(false)
         }
         Err(err) => {
             error!("{} bank_transfer: commit failed", tag; "err" => ?err);
-            Err(err).context("bank_transfer commit")
+            Err(err)
+                .context("bank_transfer commit")
+                .map_err(Error::Other)
         }
     }
 }
 
 async fn verify_bank_accounts(
-    pool: &Pool<MySql>,
+    conn_string: &str,
     use_tiflash: bool,
     kv_engines: Option<&KvEnginesHolder>,
 ) -> Result<()> {
-    let mut conn = pool.acquire().await.context("acquire")?;
+    let mut conn = sqlx::MySqlConnection::connect(conn_string)
+        .await
+        .context("connect")?;
     sqlx::query("begin")
         .execute(&mut conn)
         .await
@@ -295,6 +312,7 @@ async fn verify_bank_accounts(
         .execute(&mut conn)
         .await
         .context("commit")?;
+    let _ = conn.close().await;
     info!("verify_bank_accounts: ok"; "tso" => tso, "use_tiflash" => use_tiflash);
     Ok(())
 }
@@ -412,4 +430,85 @@ async fn wait_tiflash_replicas_available(
         "{} TiFlash replicas not available, db {}, tb {}, available {}, progress {}",
         tag, db, tb, available, progress,
     );
+}
+
+pub struct Transaction {
+    conn: Option<sqlx::pool::PoolConnection<MySql>>,
+    tag: String,
+    start_ts: u64,
+    committed: bool,
+}
+
+impl Transaction {
+    pub async fn begin(tag: &str, pool: &Pool<MySql>, use_txn_file: bool) -> Result<Self> {
+        let mut conn = pool.acquire().await.context("acquire")?;
+
+        let txn_mode = if use_txn_file {
+            "optimistic"
+        } else {
+            "pessimistic"
+        };
+        sqlx::query(&format!("begin {txn_mode}"))
+            .execute(&mut conn)
+            .await
+            .context("begin")?;
+
+        let tso: i64 = sqlx::query("select TIDB_CURRENT_TSO() as tso")
+            .fetch_one(&mut conn)
+            .await
+            .context("select_current_tso")?
+            .get("tso");
+
+        let tag = format!("{}:{}", tag, tso);
+        Ok(Self {
+            tag,
+            conn: Some(conn),
+            start_ts: tso as u64,
+            committed: false,
+        })
+    }
+
+    pub async fn commit(&mut self) -> Result<()> {
+        match sqlx::query("commit").execute(self.conn()).await {
+            Ok(_) => {
+                self.committed = true;
+                Ok(())
+            }
+            Err(err) if is_db_error_retryable(&err) => {
+                info!("{} commit failed: retryable error", self.tag; "err" => ?err);
+                Err(Error::Retryable(err))
+            }
+            Err(err) => {
+                error!("{} commit failed", self.tag; "err" => ?err);
+                Err(err)
+                    .context("bank_transfer commit")
+                    .map_err(Error::Other)
+            }
+        }
+    }
+
+    pub fn conn(&mut self) -> &mut sqlx::pool::PoolConnection<MySql> {
+        self.conn.as_mut().unwrap()
+    }
+
+    pub fn start_ts(&self) -> u64 {
+        self.start_ts
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if !self.committed {
+            let tag = self.tag.clone();
+            let mut conn = self.conn.take().unwrap();
+            let task = async move {
+                let res = sqlx::query("rollback").execute(&mut conn).await;
+                if let Err(err) = res {
+                    error!("{} rollback failed", tag; "err" => ?err);
+                    let _ = conn.detach();
+                }
+            };
+            let _ = tokio::spawn(task);
+        }
+    }
 }

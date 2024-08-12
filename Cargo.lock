@@ -8104,6 +8104,7 @@ dependencies = [
  "test_sst_importer",
  "test_storage",
  "test_util",
+ "thiserror",
  "tidb_query_aggr",
  "tidb_query_common",
  "tidb_query_datatype",
