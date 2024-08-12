@@ -590,10 +590,7 @@ impl Engine {
         req.file_ids = ids;
     }
 
-    pub(crate) fn new_compact_request_with_shard(
-        &self,
-        shard: &Shard,
-    ) -> CompactionRequest {
+    pub(crate) fn new_compact_request_with_shard(&self, shard: &Shard) -> CompactionRequest {
         let exported_encryption_key = shard
             .properties
             .get(ENCRYPTION_KEY)
@@ -608,10 +605,7 @@ impl Engine {
         )
     }
 
-    pub(crate) fn new_compact_request_with_meta(
-        &self,
-        meta: &ShardMeta,
-    ) -> CompactionRequest {
+    pub(crate) fn new_compact_request_with_meta(&self, meta: &ShardMeta) -> CompactionRequest {
         let exported_encryption_key = meta
             .properties
             .get(ENCRYPTION_KEY)
