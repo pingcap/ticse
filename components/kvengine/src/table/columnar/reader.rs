@@ -51,6 +51,8 @@ use crate::{
     UserMeta,
 };
 
+pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
+
 pub trait ColumnarReader: Send {
     fn schema(&self) -> &Schema;
     fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()>;
@@ -336,6 +338,14 @@ pub trait ColumnarFilterReader: Send {
     ) -> crate::table::Result<()>;
     fn get_schema(&self) -> &Schema;
     fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize>;
+    fn set_unbounded_handle_range(&mut self) -> crate::table::Result<()> {
+        if self.get_schema().is_common_handle() {
+            self.set_handle_range(&[], GLOBAL_COMMON_HANDLE_END)?;
+        } else {
+            self.set_int_handle_range(i64::MIN, None)?;
+        }
+        Ok(())
+    }
 }
 
 struct ColumnarFilter {
