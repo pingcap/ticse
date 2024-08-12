@@ -306,9 +306,18 @@ async fn verify_bank_accounts(
         if let Some(kv_engines) = kv_engines {
             print_kv_engines(kv_engines);
         }
+
+        // sum again
+        let row = sqlx::query(&sql)
+            .fetch_one(&mut conn)
+            .await
+            .context("select sum again")?;
+        let sum_again: i32 = row.get("sum");
+        let tso_again: i64 = row.get("tso");
+
         panic!(
-            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}",
-            sum, tso, accounts, tso_accounts, use_tiflash
+            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}, sum_again: {} (tso:{})",
+            sum, tso, accounts, tso_accounts, use_tiflash, sum_again, tso_again
         );
     }
     sqlx::query("commit")
