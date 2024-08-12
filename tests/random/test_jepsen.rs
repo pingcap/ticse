@@ -5,7 +5,7 @@ use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
 use anyhow::Context;
 use futures::future::join_all;
 use rand::prelude::*;
-use sqlx::{Connection, MySql, Pool, Row};
+use sqlx::{Connection, MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, KvEnginesHolder};
 use tikv_util::{error, info, time::Instant};
 
@@ -140,12 +140,13 @@ pub(crate) async fn run_jepsen_bank(
     let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
     let params = tc.tidb.conn_params(tidb_idx);
     let conn_string = params.conn_string(BANK_DB_NAME);
-    let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
-    let pool_read = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+    // let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+    // let pool_read = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
     let mut handles = Vec::with_capacity(JEPSEN_BANK_WORKLOAD_CONCURRENCY);
     for tid in 0..JEPSEN_BANK_WORKLOAD_CONCURRENCY {
-        let pool = pool.clone();
+        // let pool = pool.clone();
+        let conn_string = conn_string.clone();
         let handle = tokio::spawn(async move {
             let tag = format!("bank-{}-{}", keyspace_id, tid);
 
@@ -167,7 +168,7 @@ pub(crate) async fn run_jepsen_bank(
                 let (from, to, amount, padding_len, use_txn_file) = random();
                 let padding = &padding[..padding_len];
 
-                let ok = bank_transfer(&tag, &pool, from, to, amount, use_txn_file, padding)
+                let ok = bank_transfer(&tag, &conn_string, from, to, amount, use_txn_file, padding)
                     .await
                     .unwrap_or_else(|err| {
                         panic!("{} bank_transfer error: {:?}", tag, err);
@@ -201,16 +202,17 @@ pub(crate) async fn run_jepsen_bank(
 
     join_all(handles).await;
 
+    let mut conn = sqlx::MySqlConnection::connect(&conn_string).await.unwrap();
     verify_bank_accounts(&conn_string, false, Some(&kv_engines))
         .await
         .unwrap();
-    let (accounts, _) = list_bank_accounts(&pool_read, false).await.unwrap();
+    let (accounts, _) = list_bank_accounts(&mut conn, false).await.unwrap();
     info!("accounts: {:?}", accounts);
     if use_tiflash {
         verify_bank_accounts(&conn_string, true, None)
             .await
             .unwrap();
-        let (tiflash_accounts, _) = list_bank_accounts(&pool_read, true).await.unwrap();
+        let (tiflash_accounts, _) = list_bank_accounts(&mut conn, true).await.unwrap();
         info!("accounts from TiFlash: {:?}", accounts);
         assert_eq!(accounts, tiflash_accounts);
     }
@@ -218,14 +220,15 @@ pub(crate) async fn run_jepsen_bank(
 
 async fn bank_transfer(
     tag: &str,
-    pool: &Pool<MySql>,
+    // pool: &Pool<MySql>,
+    conn_string: &str,
     from: usize,
     to: usize,
     amount: i32,
     use_txn_file: bool,
     padding: &[u8],
 ) -> Result<bool> {
-    let mut txn = Transaction::begin(tag, pool, use_txn_file)
+    let mut txn = Transaction::begin(tag, conn_string, use_txn_file)
         .await
         .context("begin")?;
     let hex_padding = hex::encode(padding);
@@ -433,15 +436,24 @@ async fn wait_tiflash_replicas_available(
 }
 
 pub struct Transaction {
-    conn: Option<sqlx::pool::PoolConnection<MySql>>,
+    // conn: Option<sqlx::pool::PoolConnection<MySql>>,
+    conn: Option<sqlx::MySqlConnection>,
     tag: String,
     start_ts: u64,
     committed: bool,
 }
 
 impl Transaction {
-    pub async fn begin(tag: &str, pool: &Pool<MySql>, use_txn_file: bool) -> Result<Self> {
-        let mut conn = pool.acquire().await.context("acquire")?;
+    pub async fn begin(
+        tag: &str,
+        // pool: &Pool<MySql>
+        conn_string: &str,
+        use_txn_file: bool,
+    ) -> Result<Self> {
+        // let mut conn = pool.acquire().await.context("acquire")?;
+        let mut conn = sqlx::MySqlConnection::connect(conn_string)
+            .await
+            .context("connect")?;
 
         let txn_mode = if use_txn_file {
             "optimistic"
@@ -487,7 +499,7 @@ impl Transaction {
         }
     }
 
-    pub fn conn(&mut self) -> &mut sqlx::pool::PoolConnection<MySql> {
+    pub fn conn(&mut self) -> &mut sqlx::MySqlConnection {
         self.conn.as_mut().unwrap()
     }
 
@@ -505,8 +517,9 @@ impl Drop for Transaction {
                 let res = sqlx::query("rollback").execute(&mut conn).await;
                 if let Err(err) = res {
                     error!("{} rollback failed", tag; "err" => ?err);
-                    let _ = conn.detach();
+                    // let _ = conn.detach();
                 }
+                let _ = conn.close().await;
             };
             let _ = tokio::spawn(task);
         }
