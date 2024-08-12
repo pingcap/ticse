@@ -131,6 +131,7 @@ pub(crate) async fn run_jepsen_bank(
     let params = tc.tidb.conn_params(tidb_idx);
     let conn_string = params.conn_string(BANK_DB_NAME);
     let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+    let pool_read = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
     let mut handles = Vec::with_capacity(JEPSEN_BANK_WORKLOAD_CONCURRENCY);
     for tid in 0..JEPSEN_BANK_WORKLOAD_CONCURRENCY {
@@ -171,16 +172,15 @@ pub(crate) async fn run_jepsen_bank(
         handles.push(handle);
     }
 
-    let pool_copy = pool.clone();
     let kv_engines_copy = kv_engines.clone();
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            verify_bank_accounts(&pool_copy, false, Some(&kv_engines_copy))
+            verify_bank_accounts(&pool_read, false, Some(&kv_engines_copy))
                 .await
                 .unwrap();
             if use_tiflash {
-                verify_bank_accounts(&pool_copy, true, None).await.unwrap();
+                verify_bank_accounts(&pool_read, true, None).await.unwrap();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -263,7 +263,11 @@ async fn verify_bank_accounts(
     use_tiflash: bool,
     kv_engines: Option<&KvEnginesHolder>,
 ) -> Result<()> {
-    let mut tx = pool.begin().await.context("begin")?;
+    let mut conn = pool.acquire().await.context("acquire")?;
+    sqlx::query("begin")
+        .execute(&mut conn)
+        .await
+        .context("begin")?;
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     // Cast sum to "signed", as sum() return Decimal which is not easy to handle.
     let sql = format!(
@@ -272,13 +276,13 @@ async fn verify_bank_accounts(
          from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}`"
     );
     let row = sqlx::query(&sql)
-        .fetch_one(&mut tx)
+        .fetch_one(&mut conn)
         .await
         .context("select sum")?;
     let sum: i32 = row.get("sum");
     let tso: i64 = row.get("tso");
     if sum != 0 {
-        let (accounts, tso_accounts) = list_bank_accounts(&mut tx, use_tiflash).await?;
+        let (accounts, tso_accounts) = list_bank_accounts(&mut conn, use_tiflash).await?;
         if let Some(kv_engines) = kv_engines {
             print_kv_engines(kv_engines);
         }
@@ -287,6 +291,10 @@ async fn verify_bank_accounts(
             sum, tso, accounts, tso_accounts, use_tiflash
         );
     }
+    sqlx::query("commit")
+        .execute(&mut conn)
+        .await
+        .context("commit")?;
     info!("verify_bank_accounts: ok"; "tso" => tso, "use_tiflash" => use_tiflash);
     Ok(())
 }
