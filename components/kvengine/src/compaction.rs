@@ -2985,30 +2985,30 @@ fn compact_trim_over_bound_for_columnar(
                 let min_row_key = encode_common_handle_for_test(table_id, &[]);
                 let max_row_key = encode_common_handle_for_test(table_id, GLOBAL_COMMON_HANDLE_END);
                 let mut bound_start = if req.outer_start[0] == TXN_KEY_PREFIX {
-                    req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec()
+                    &req.outer_start[KEYSPACE_PREFIX_LEN..]
                 } else {
-                    req.outer_start.clone()
+                    &req.outer_start
                 };
                 let mut bound_end = if req.outer_end[0] == TXN_KEY_PREFIX {
                     if req.outer_end.len() == KEYSPACE_PREFIX_LEN {
-                        GLOBAL_SHARD_END_KEY.to_vec()
+                        GLOBAL_SHARD_END_KEY
                     } else {
-                        req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec()
+                        &req.outer_end[KEYSPACE_PREFIX_LEN..]
                     }
                 } else {
-                    req.outer_end.clone()
+                    &req.outer_end
                 };
-                if bound_start >= max_row_key || bound_end < min_row_key {
+                if bound_start >= max_row_key.as_slice() || bound_end < min_row_key.as_slice() {
                     continue;
                 }
-                if bound_start < min_row_key {
-                    bound_start = min_row_key.clone();
+                if bound_start < min_row_key.as_slice() {
+                    bound_start = min_row_key.as_slice();
                 }
-                if bound_end > max_row_key {
-                    bound_end = max_row_key.clone();
+                if bound_end > max_row_key.as_slice() {
+                    bound_end = max_row_key.as_slice();
                 }
-                let start_handle = decode_common_handle(&bound_start).unwrap();
-                let end_handle = decode_common_handle(&bound_end).unwrap();
+                let start_handle = decode_common_handle(bound_start).unwrap();
+                let end_handle = decode_common_handle(bound_end).unwrap();
                 compact_reader.set_handle_range(start_handle, end_handle)?;
             } else {
                 let mut min_handle = i64::MIN;
@@ -3016,28 +3016,30 @@ fn compact_trim_over_bound_for_columnar(
                 let row_key_prefix = encode_row_key_prefix(table_id);
                 let next_row_key_prefix = encode_row_key_prefix(table_id + 1);
                 let bound_start = if req.outer_start[0] == TXN_KEY_PREFIX {
-                    req.outer_start[KEYSPACE_PREFIX_LEN..].to_vec()
+                    &req.outer_start[KEYSPACE_PREFIX_LEN..]
                 } else {
-                    req.outer_start.clone()
+                    &req.outer_start
                 };
                 let bound_end = if req.outer_end[0] == TXN_KEY_PREFIX {
                     if req.outer_end.len() == KEYSPACE_PREFIX_LEN {
-                        GLOBAL_SHARD_END_KEY.to_vec()
+                        GLOBAL_SHARD_END_KEY
                     } else {
-                        req.outer_end[KEYSPACE_PREFIX_LEN..].to_vec()
+                        &req.outer_end[KEYSPACE_PREFIX_LEN..]
                     }
                 } else {
-                    req.outer_end.clone()
+                    &req.outer_end
                 };
-                if bound_start >= next_row_key_prefix || bound_end < row_key_prefix {
+                if bound_start >= next_row_key_prefix.as_slice()
+                    || bound_end < row_key_prefix.as_slice()
+                {
                     continue;
                 }
-                if bound_start > row_key_prefix {
-                    let handle = decode_int_handle(&bound_start).unwrap();
+                if bound_start > row_key_prefix.as_slice() {
+                    let handle = decode_int_handle(bound_start).unwrap();
                     min_handle = handle;
                 }
-                if bound_end > next_row_key_prefix {
-                    let handle = decode_int_handle(&bound_end).unwrap();
+                if bound_end < next_row_key_prefix.as_slice() {
+                    let handle = decode_int_handle(bound_end).unwrap();
                     max_handle = handle;
                 }
                 compact_reader.set_int_handle_range(min_handle, Some(max_handle))?;
