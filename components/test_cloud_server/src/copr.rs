@@ -74,7 +74,7 @@ pub fn build_schema(ddl: &str) -> Schema {
         let mut col_info = make_column_info(col_id, col_type, notnull);
         if pk_ids.contains(&col_id) {
             if pk_is_handle {
-                col_info.set_pk_handle(true);
+                continue;
             }
             col_info.set_flag((FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits() as i32);
             pk_columns.push(col_info.clone());
@@ -97,6 +97,7 @@ pub fn build_schema(ddl: &str) -> Schema {
         position_a.cmp(&position_b)
     });
     schema_buf.columns.extend_from_slice(&pk_columns);
+    schema_buf.pk_col_ids = pk_ids;
     schema_buf.into()
 }
 
