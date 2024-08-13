@@ -3,7 +3,7 @@
 use std::{borrow::Cow, marker::PhantomData};
 
 use bytes::{Buf, Bytes};
-use kvengine::{read, Item, SnapAccess, UserMeta};
+use kvengine::{add_snap_to_history, read, Item, SnapAccess, UserMeta};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use txn_types::{is_short_value, Key, Lock, OldValue, TimeStamp, TsSet, Value, Write, WriteType};
@@ -162,7 +162,7 @@ impl<S: Snapshot> CloudStore<S> {
                     "get_inner: commit_ts > start_ts, key {}, user_meta {:?}, val {}, start_ts {}",
                     &log_wrappers::Value::key(&raw_key),
                     um,
-                    &log_wrappers::Value::value(&item.get_value()),
+                    &log_wrappers::Value::value(item.get_value()),
                     start_ts,
                 );
             }
@@ -358,6 +358,8 @@ impl CloudStoreScanner {
         } else {
             self.init()?;
             self.is_started = true;
+
+            add_snap_to_history(self.start_ts, self.snap.clone());
         }
         loop {
             if !self.iter.valid() {

@@ -302,22 +302,32 @@ async fn verify_bank_accounts(
     let sum: i32 = row.get("sum");
     let tso: i64 = row.get("tso");
     if sum != 0 {
-        let (accounts, tso_accounts) = list_bank_accounts(&mut conn, use_tiflash).await?;
-        if let Some(kv_engines) = kv_engines {
-            print_kv_engines(kv_engines);
-        }
-
         // sum again
         let row = sqlx::query(&sql)
             .fetch_one(&mut conn)
             .await
-            .context("select sum again")?;
-        let sum_again: i32 = row.get("sum");
-        let tso_again: i64 = row.get("tso");
+            .context("select sum 2")?;
+        let sum2: i32 = row.get("sum");
+        let tso2: i64 = row.get("tso");
+
+        let (accounts, tso_accounts) = list_bank_accounts(&mut conn, use_tiflash).await?;
+
+        // sum 3
+        let row = sqlx::query(&sql)
+            .fetch_one(&mut conn)
+            .await
+            .context("select sum 3")?;
+        let sum3: i32 = row.get("sum");
+        let tso3: i64 = row.get("tso");
+
+        if let Some(kv_engines) = kv_engines {
+            print_kv_engines(kv_engines);
+        }
+        kvengine::print_snap_history();
 
         panic!(
-            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}, sum_again: {} (tso:{})",
-            sum, tso, accounts, tso_accounts, use_tiflash, sum_again, tso_again
+            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}, sum2: {} (tso:{}), sum3: {} (tso:{})",
+            sum, tso, accounts, tso_accounts, use_tiflash, sum2, tso2, sum3, tso3
         );
     }
     sqlx::query("commit")

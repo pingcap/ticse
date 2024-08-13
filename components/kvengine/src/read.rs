@@ -2,6 +2,7 @@
 
 use core::panic;
 use std::{
+    collections::VecDeque,
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
@@ -1524,6 +1525,28 @@ impl Iterator {
         } else {
             self.inner.key() >= self.data.inner_end()
         }
+    }
+}
+
+const SNAP_HISTORY_SIZE: usize = 50;
+
+lazy_static::lazy_static! {
+    pub static ref SNAP_HISTORY: Mutex<VecDeque<(u64, SnapAccess)>> = Mutex::new(VecDeque::with_capacity(SNAP_HISTORY_SIZE));
+}
+
+pub fn add_snap_to_history(read_ts: u64, snap: SnapAccess) {
+    let mut history = SNAP_HISTORY.lock().unwrap();
+    if history.len() >= SNAP_HISTORY_SIZE {
+        history.pop_front();
+    }
+    history.push_back((read_ts, snap));
+}
+
+pub fn print_snap_history() {
+    let history = SNAP_HISTORY.lock().unwrap();
+    for (i, (read_ts, snap)) in history.iter().rev().enumerate() {
+        info!("snap history[{}]: read_ts: {}", i, read_ts);
+        snap.print_write_cf(*read_ts);
     }
 }
 

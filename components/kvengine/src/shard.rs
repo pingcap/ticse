@@ -1641,13 +1641,7 @@ impl ShardDataCore {
     pub fn print_write_cf(&self, shard_tag: &ShardTag, read_ts: u64) {
         use crate::table::{SkipOpTxnFileIterator, TxnFileIterator};
 
-        let mut kvs: Vec<(
-            String,             // tag
-            Bytes,              // key
-            Option<(u64, u64)>, // start_ts, commit_ts
-            u64,                // ver
-            bool,               // is_deleted
-        )> = vec![];
+        let mut kvs: Vec<WriteCfItem> = vec![];
         let mut txn_files = vec![];
 
         let mut get_kv = |tag: String, iter: &mut dyn table::Iterator| {
@@ -1658,13 +1652,16 @@ impl ShardDataCore {
                 let val = iter.value();
                 let um =
                     (!val.user_meta().is_empty()).then(|| UserMeta::from_slice(val.user_meta()));
-                kvs.push((
-                    tag.clone(),
-                    key.clone(),
-                    um.map(|um| (um.start_ts, um.commit_ts)),
-                    val.version,
-                    val.is_deleted(),
-                ));
+                let (start_ts, commit_ts) =
+                    um.map(|um| (um.start_ts, um.commit_ts)).unwrap_or_default();
+                kvs.push(WriteCfItem {
+                    tag: tag.clone(),
+                    key,
+                    ver: val.version,
+                    is_deleted: val.is_deleted(),
+                    start_ts,
+                    commit_ts,
+                });
                 iter.next_all_version();
             }
         };
@@ -1708,6 +1705,30 @@ impl ShardDataCore {
             "txn_files" => ?txn_files,
             "read_ts" => read_ts,
         );
+    }
+}
+
+struct WriteCfItem {
+    tag: String,
+    key: Bytes,
+    ver: u64,
+    is_deleted: bool,
+    start_ts: u64,
+    commit_ts: u64,
+}
+
+impl std::fmt::Debug for WriteCfItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}:{}:{}, {}->{}",
+            self.tag,
+            log_wrappers::hex_encode_upper(self.key.chunk()),
+            self.ver,
+            self.is_deleted,
+            self.start_ts,
+            self.commit_ts
+        )
     }
 }
 
