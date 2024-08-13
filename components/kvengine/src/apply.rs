@@ -1006,6 +1006,7 @@ impl EngineCore {
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
         let schema_file = if col_comp.get_snap_version() == 0 {
+            new_col_levels.unconverted_l0s.clear();
             None
         } else {
             old_data.schema_file.clone()
