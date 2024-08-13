@@ -353,8 +353,30 @@ pub mod test_util {
         }
 
         #[inline]
+        pub fn i_to_inner_table_key(&self, table_id: i64, i: usize) -> OwnedInnerKey {
+            OwnedInnerKey::new(encode_row_key(table_id, i as i64).into())
+        }
+
+        #[inline]
+        pub fn i_to_outer_table_key(&self, table_id: i64, i: usize) -> Vec<u8> {
+            let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+            key.extend_from_slice(&encode_row_key(table_id, i as i64));
+            key
+        }
+
+        #[inline]
+        pub fn i_to_table_key(&self, table_id: i64, i: usize) -> Vec<u8> {
+            encode_row_key(table_id, i as i64)
+        }
+
+        #[inline]
         pub fn i_to_val(&self, i: usize) -> String {
             format!("val{:06}", i)
+        }
+
+        #[inline]
+        pub fn i_to_val_with_ver(&self, i: usize, ver: u64) -> String {
+            format!("val{:06}-{}", i, ver)
         }
 
         pub fn get_enable_inner_key_off(&self) -> bool {

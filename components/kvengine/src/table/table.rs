@@ -257,12 +257,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn new_with_meta_version(
-        meta: u8,
-        version: u64,
-        user_meta_len: u8,
-        buf: &[u8],
-    ) -> Self {
+    pub fn new_with_meta_version(meta: u8, version: u64, user_meta_len: u8, buf: &[u8]) -> Self {
         assert!(buf.len() >= user_meta_len as usize);
         Self {
             ptr: buf.as_ptr(),
