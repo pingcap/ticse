@@ -4341,15 +4341,6 @@ impl CompactRunner {
             Some(Ok(resp)) => {
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
-                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    match shard.get_compaction_priority() {
-                        Some(CompactionPriority::L0ToColumnar)
-                        | Some(CompactionPriority::ColumnarMajor { .. }) => {
-                            shard.reset_schema_outdated();
-                        }
-                        _ => {}
-                    }
-                }
                 self.schedule_pending_compaction();
             }
             Some(Err(FallbackLocalCompactorDisabled)) => {
@@ -4361,7 +4352,9 @@ impl CompactRunner {
             Some(Err(TableError(table::Error::SchemaOutOfDate(e)))) => {
                 error!("shard {} decode row to columnar failed {}", tag, e);
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    shard.incr_schema_outdated();
+                    if let Some(schema_file) = shard.get_schema_file() {
+                        shard.set_outdated_schema_ver(schema_file.get_version());
+                    }
                 }
             }
             Some(Err(e)) => {
