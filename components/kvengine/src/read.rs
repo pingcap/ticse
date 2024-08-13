@@ -617,7 +617,9 @@ impl SnapAccessCore {
             }
         }
         for mem_tbl in &self.data.mem_tbls {
-            iters.extend_from_slice(&mem_tbl.get_cf(cf).new_iterators(reversed));
+            for iter in mem_tbl.get_cf(cf).new_iterators(reversed) {
+                iters.push(iter);
+            }
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
