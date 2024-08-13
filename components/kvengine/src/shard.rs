@@ -162,7 +162,7 @@ pub(crate) const NEW_DATA_UPDATE_COUNTER: u64 = 1;
 
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
-const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 128;
+const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
 impl Deref for Shard {
     type Target = ShardRange;
