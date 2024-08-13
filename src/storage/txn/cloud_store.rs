@@ -521,49 +521,62 @@ mod tests {
     use crate::storage::txn::CloudStoreScanner;
 
     const KEYSPACE_ID: u32 = 1;
-    const TABLE_ID: i64 = 0x66;
 
     #[test]
     fn test_check_locks() {
         init_log_for_test();
-        let kb = KeyBuilder::new(KEYSPACE_ID, true, "t_");
+
+        let enable_inner_key_off = false;
+        let table_id: i64 = 0x62;
+        let shard_outer_start = hex::decode("780000017480000000000000625F72").unwrap();
+        let shard_outer_end = hex::decode("78000001748000000000000063").unwrap();
+        let lower_bound = hex::decode("780000017480000000000000625F720000000000000000").unwrap();
+        let upper_bound = hex::decode("780000017480000000000000625F728000000000000004").unwrap();
+        let start_ts: u64 = 451816290382249990;
+
+        let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
+        kb.set_table_id(table_id);
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
 
-        let shard_outer_start = hex::decode("780000017480000000000000665F72").unwrap();
-        let shard_outer_end = hex::decode("78000001748000000000000067").unwrap();
-
         let lock_txn_file =
-            build_lock_txn_file(dfs.clone(), &kb, &shard_outer_start, &shard_outer_end);
+            build_lock_txn_file(dfs.clone(), &kb, &shard_outer_start, &shard_outer_end, enable_inner_key_off);
         let l0_table = build_l0_table(dfs.clone(), &kb);
         let l1_table = build_l1_table(&kb, dfs.clone());
-        let shard = build_shard(&shard_outer_start, &shard_outer_end);
+        let shard = build_shard(&shard_outer_start, &shard_outer_end, enable_inner_key_off);
 
         let data = ShardDataBuilder::new(shard.range.clone())
             .lock_txn_files(vec![lock_txn_file])
-            .l0_tbls(vec![l0_table])
+            // .l0_tbls(vec![l0_table])
             .lv_tbls(LOCK_CF, 1, vec![l1_table])
             .build();
         shard.set_data(data);
 
         let snap = shard.new_snap_access();
-        let mem_tbl = build_mem_data(&kb, &snap);
+        let mem_tbl = build_mem_tbl(&kb, &snap);
         let data = ShardDataBuilder::from_data(shard.get_data())
-            .mem_tbls(vec![mem_tbl])
+            .mem_tbls(vec![mem_tbl.clone()])
             .build();
         shard.set_data(data);
         let snap = shard.new_snap_access();
 
-        let lower_bound = hex::decode("780000017480000000000000665F728000000000000005").unwrap();
-        let upper_bound = hex::decode("780000017480000000000000665F72FFFFFFFFFFFFFFFF00").unwrap();
         let lower_bound_key = Key::from_raw(&lower_bound);
         let upper_bound_key = Key::from_raw(&upper_bound);
-        snap.print_lock_cf(
+        let has_lock = snap.print_lock_cf(
+            lower_bound.clone().into(),
+            upper_bound.clone().into(),
+            &txn_types::TsSet::Empty,
+        );
+        assert!(has_lock);
+
+        write_mem_tbl(&kb, &snap, mem_tbl, start_ts);
+        let snap = shard.new_snap_access();
+        let has_lock = snap.print_lock_cf(
             lower_bound.into(),
             upper_bound.into(),
             &txn_types::TsSet::Empty,
         );
+        assert!(has_lock);
 
-        let start_ts: u64 = 451814633721823237;
         let mut scanner = CloudStoreScanner::new(
             snap,
             false,
@@ -591,16 +604,17 @@ mod tests {
         kb: &KeyBuilder,
         outer_start: &[u8],
         outer_end: &[u8],
+        enable_inner_key_off: bool,
     ) -> TxnFile {
-        let keys = [3, 7];
-        let ver = 3344;
+        let keys = [1, 4];
+        let ver = 3123;
         let chunk_id = 100;
-        let start_ts = 451814633721823237;
+        let start_ts = 451816290369142788;
 
-        let mut builder = TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, true);
+        let mut builder = TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, enable_inner_key_off);
         for i in keys {
             builder.add_entry(
-                NoPrefixKey(&kb.i_to_table_key(TABLE_ID, i)),
+                NoPrefixKey(&kb.i_to_table_key(i)),
                 OP_PUT,
                 kb.i_to_val_with_ver(i, ver).as_bytes(),
             );
@@ -615,8 +629,8 @@ mod tests {
         let txn_chunk = TxnChunk::new(chunk_file, None, None).unwrap();
 
         let id = TxnFileId::new(1, 1, start_ts);
-        let lower_bound = InnerKey::from_outer_key(outer_start, KEYSPACE_PREFIX_LEN);
-        let upper_bound = InnerKey::from_outer_key(outer_end, KEYSPACE_PREFIX_LEN);
+        let lower_bound = InnerKey::from_outer_key(outer_start, KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize);
+        let upper_bound = InnerKey::from_outer_key(outer_end, KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize);
         let mut lock = i_to_lock(keys[0], ver, start_ts, kb);
         lock.is_txn_file = true;
         lock.min_commit_ts = TimeStamp::zero();
@@ -631,19 +645,35 @@ mod tests {
         TxnFile::new(id, vec![txn_chunk], txn_ctx).unwrap()
     }
 
-    fn build_mem_data(kb: &KeyBuilder, snap: &SnapAccess) -> CfTable {
+    fn build_mem_tbl(kb: &KeyBuilder, snap: &SnapAccess) -> CfTable {
         let data = [
             // i, ver, is_deleted, start_ts
-            (5, 3342, true, 0),
-            (9, 3342, true, 0),
-            (9, 3348, false, 451814633761669130),
-            (9, 3350, false, 451814633761669130),
-            (9, 3353, true, 0),
+            (0, 3107, true, 0),
+            (3, 3107, true, 0),
+            (6, 3135, true, 0),
+            (6, 3133, false, 451816290382250001),
+            (6, 3129, false, 451816290382250001),
+            (6, 3127, true, 0),
+            (6, 3124, false, 451816290106998788),
+            (6, 3122, false, 451816290106998788),
+            (6, 3121, true, 0),
+            (6, 3120, false, 451816290093891600),
+            (6, 3118, false, 451816290093891600),
+            (6, 3117, true, 0),
+            (6, 3116, false, 451816290093891589),
+            (6, 3111, false, 451816290093891589),
+            (9, 3137, false, 451816290395357187),
+            (9, 3134, true, 0),
+            (9, 3132, false, 451816290382250000),
+            (9, 3128, false, 451816290382250000),
+            (9, 3127, true, 0),
+            (9, 3125, false, 451816290106998788),
+            (9, 3124, false, 451816290106998788),
         ];
 
         let mut wb = WriteBatch::new();
         for (i, ver, is_deleted, start_ts) in data {
-            let key = kb.i_to_inner_table_key(TABLE_ID, i);
+            let key = kb.i_to_inner_table_key(i);
             if is_deleted {
                 wb.put(key.as_ref(), table::BIT_DELETE, &[], ver, &[]);
             } else {
@@ -659,6 +689,28 @@ mod tests {
         mem_tbl
     }
 
+    fn write_mem_tbl(kb: &KeyBuilder, snap: &SnapAccess, mem_tbl: CfTable, start_ts: u64) {
+        let data = [
+            (1, 4000, false, start_ts),
+            (4, 4000, false, start_ts),
+        ];
+
+        let mut wb = WriteBatch::new();
+        for (i, ver, is_deleted, start_ts) in data {
+            let key = kb.i_to_inner_table_key(i);
+            if is_deleted {
+                wb.put(key.as_ref(), table::BIT_DELETE, &[], ver, &[]);
+            } else {
+                let lock = i_to_lock(i, ver, start_ts, kb);
+                wb.put(key.as_ref(), 0, &[], ver, &lock.to_bytes());
+            }
+        }
+
+        mem_tbl
+            .get_cf(LOCK_CF)
+            .put_batch(&mut wb, Some(snap), LOCK_CF);
+    }
+
     fn build_l0_table(dfs: Arc<dyn Dfs>, kb: &KeyBuilder) -> L0Table {
         let data = [
             (0, 3340, true, 0u64),
@@ -670,7 +722,7 @@ mod tests {
 
         let mut builder = L0Builder::new(file_id, 1024, 3340, ChecksumType::Crc32, None);
         for (i, ver, is_deleted, start_ts) in data {
-            let key = kb.i_to_inner_table_key(TABLE_ID, i);
+            let key = kb.i_to_inner_table_key(i);
             if is_deleted {
                 let val = Value::new_with_meta_version(BIT_DELETE, ver, 0, &[]);
                 builder.add(LOCK_CF, key.as_ref(), &val, None);
@@ -693,16 +745,16 @@ mod tests {
 
     fn build_l1_table(kb: &KeyBuilder, dfs: Arc<dyn Dfs>) -> SsTable {
         let data = [
-            (0, 3294, false, 451814633590751237u64),
-            (1, 3294, false, 451814633590751237),
-            (2, 2906, true, 0),
-            (3, 2732, true, 0),
-            (4, 2820, true, 0),
-            (5, 3247, true, 0),
-            (6, 3189, true, 0),
-            (7, 3113, true, 0),
-            (8, 3255, true, 0),
-            (9, 3286, true, 0),
+            (0, 3106, false, 451816290159427589),
+            (1, 2853, true, 0),
+            (2, 3082, true, 0),
+            (3, 3106, false, 451816290159427589),
+            (4, 2638, true, 0),
+            (5, 2940, true, 0),
+            (6, 3085, false, 451816290093891589),
+            (7, 3095, true, 0),
+            (8, 2969, true, 0),
+            (9, 3094, false, 451816290106998788),
         ];
         let file_id = 2000;
 
@@ -715,7 +767,7 @@ mod tests {
             None,
         );
         for (i, ver, is_deleted, start_ts) in data {
-            let key = kb.i_to_inner_table_key(TABLE_ID, i);
+            let key = kb.i_to_inner_table_key(i);
             if is_deleted {
                 let val = table::Value::new_with_meta_version(BIT_DELETE, ver, 0, &[]);
                 builder.add(key.as_ref(), &val, None);
@@ -738,13 +790,13 @@ mod tests {
         SsTable::new(Arc::new(file), None, true, None).unwrap()
     }
 
-    fn build_shard(outer_start: &[u8], outer_end: &[u8]) -> Shard {
+    fn build_shard(outer_start: &[u8], outer_end: &[u8], enable_inner_key_off: bool) -> Shard {
         let engine_id = 1;
         let shard_id = 1;
         let shard_ver = 10;
 
         let master_key = MasterKey::new(&[1u8; 32]);
-        let range = ShardRange::new(outer_start, outer_end, KEYSPACE_PREFIX_LEN);
+        let range = ShardRange::new(outer_start, outer_end, KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize);
         let opt = Arc::new(options::Options::default());
 
         let props = kvenginepb::Properties {
@@ -757,7 +809,7 @@ mod tests {
     fn i_to_lock(i: usize, ver: u64, start_ts: u64, kb: &KeyBuilder) -> txn_types::Lock {
         txn_types::Lock::new(
             LockType::Put,
-            kb.i_to_outer_table_key(TABLE_ID, i),
+            kb.i_to_outer_table_key(i),
             TimeStamp::from(start_ts),
             3000,
             Some(kb.i_to_val_with_ver(i, ver).into_bytes()),

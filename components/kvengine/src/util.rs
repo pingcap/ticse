@@ -320,6 +320,7 @@ pub mod test_util {
     pub struct KeyBuilder {
         keyspace_id: u32,
         enable_inner_key_off: bool,
+        table_id: Option<i64>,
         prefix: String,
     }
 
@@ -328,6 +329,7 @@ pub mod test_util {
             Self {
                 keyspace_id,
                 enable_inner_key_off,
+                table_id: None,
                 prefix: prefix.to_string(),
             }
         }
@@ -338,7 +340,7 @@ pub mod test_util {
             } else {
                 self.i_to_outer_key(i)
             };
-            OwnedInnerKey::new(Bytes::from(v))
+            OwnedInnerKey::new(v.into())
         }
 
         pub fn i_to_outer_key(&self, i: usize) -> Vec<u8> {
@@ -352,21 +354,28 @@ pub mod test_util {
             format!("{}key{:06}", self.prefix, i).into_bytes()
         }
 
-        #[inline]
-        pub fn i_to_inner_table_key(&self, table_id: i64, i: usize) -> OwnedInnerKey {
-            OwnedInnerKey::new(encode_row_key(table_id, i as i64).into())
+        pub fn set_table_id(&mut self, table_id: i64) {
+            self.table_id = Some(table_id);
         }
 
-        #[inline]
-        pub fn i_to_outer_table_key(&self, table_id: i64, i: usize) -> Vec<u8> {
+        // `set_table_id` before use.
+        pub fn i_to_inner_table_key(&self, i: usize) -> OwnedInnerKey {
+            let v = if self.enable_inner_key_off {
+                self.i_to_table_key(i)
+            } else {
+                self.i_to_outer_table_key(i)
+            };
+            OwnedInnerKey::new(v.into())
+        }
+
+        pub fn i_to_outer_table_key(&self, i: usize) -> Vec<u8> {
             let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
-            key.extend_from_slice(&encode_row_key(table_id, i as i64));
+            key.extend_from_slice(&encode_row_key(self.table_id.unwrap(), i as i64));
             key
         }
 
-        #[inline]
-        pub fn i_to_table_key(&self, table_id: i64, i: usize) -> Vec<u8> {
-            encode_row_key(table_id, i as i64)
+        pub fn i_to_table_key(&self, i: usize) -> Vec<u8> {
+            encode_row_key(self.table_id.unwrap(), i as i64)
         }
 
         #[inline]

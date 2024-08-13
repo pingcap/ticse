@@ -1435,7 +1435,7 @@ impl ShardDataCore {
         lower_bound: InnerKey<'_>,
         upper_bound: InnerKey<'_>,
         bypass_locks: &txn_types::TsSet,
-    ) {
+    ) -> bool /* has_lock */ {
         use txn_types::Lock;
 
         use crate::table::Iterator as _;
@@ -1536,6 +1536,8 @@ impl ShardDataCore {
             "lower_bound" => ?lower_bound,
             "upper_bound" => ?upper_bound,
             "bypass_locks" => ?bypass_locks);
+
+        has_lock
     }
 
     #[allow(dead_code)]
