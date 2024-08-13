@@ -247,7 +247,7 @@ async fn handle_remote_coprocessor(
     let response = result.unwrap();
     info!(
         "finished remote coprocessor";
-        "tag" => tag,
+        "tag" => tag.clone(),
         "req_size" => req_body.len(),
         "resp_size" => response.data.len(),
         "timeout" => ?timeout,
