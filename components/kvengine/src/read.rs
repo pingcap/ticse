@@ -301,7 +301,6 @@ impl SnapAccess {
         Ok(vec![mem_tbl])
     }
 
-    #[allow(dead_code)]
     pub fn print_lock_cf(
         &self,
         outer_lower_bound: Bytes,
@@ -329,7 +328,11 @@ impl Deref for SnapAccess {
 
 impl Debug for SnapAccess {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "snap access {}, seq: {}", self.tag, self.write_sequence,)
+        write!(
+            f,
+            "snap access {}, seq: {}, meta: {}, data: {:?}",
+            self.tag, self.write_sequence, self.meta_seq, self.data
+        )
     }
 }
 
@@ -1531,22 +1534,53 @@ impl Iterator {
 const SNAP_HISTORY_SIZE: usize = 50;
 
 lazy_static::lazy_static! {
-    pub static ref SNAP_HISTORY: Mutex<VecDeque<(u64, SnapAccess)>> = Mutex::new(VecDeque::with_capacity(SNAP_HISTORY_SIZE));
+    pub static ref SNAP_HISTORY: Mutex<VecDeque<SnapHistoryItem>> = Mutex::new(VecDeque::with_capacity(SNAP_HISTORY_SIZE));
 }
 
-pub fn add_snap_to_history(read_ts: u64, snap: SnapAccess) {
+pub struct SnapHistoryItem {
+    pub read_ts: u64,
+    pub lower_bound: Bytes,
+    pub upper_bound: Bytes,
+    pub bypass_locks: txn_types::TsSet,
+    pub snap: SnapAccess,
+}
+
+impl std::fmt::Debug for SnapHistoryItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapHistoryItem")
+            .field("read_ts", &self.read_ts)
+            .field(
+                "lower_bound",
+                &log_wrappers::hex_encode_upper(&self.lower_bound),
+            )
+            .field(
+                "upper_bound",
+                &log_wrappers::hex_encode_upper(&self.upper_bound),
+            )
+            .field("bypass_locks", &self.bypass_locks)
+            .field("snap", &self.snap)
+            .finish()
+    }
+}
+
+pub fn add_snap_to_history(item: SnapHistoryItem) {
     let mut history = SNAP_HISTORY.lock().unwrap();
     if history.len() >= SNAP_HISTORY_SIZE {
         history.pop_front();
     }
-    history.push_back((read_ts, snap));
+    history.push_back(item);
 }
 
 pub fn print_snap_history() {
     let history = SNAP_HISTORY.lock().unwrap();
-    for (i, (read_ts, snap)) in history.iter().rev().enumerate() {
-        info!("snap history[{}]: read_ts: {}", i, read_ts);
-        snap.print_write_cf(*read_ts);
+    for (i, item) in history.iter().rev().enumerate() {
+        info!("snap history[{}]: {:?}", i, item);
+        item.snap.print_write_cf(item.read_ts);
+        item.snap.print_lock_cf(
+            item.lower_bound.clone(),
+            item.upper_bound.clone(),
+            &item.bypass_locks,
+        );
     }
 }
 

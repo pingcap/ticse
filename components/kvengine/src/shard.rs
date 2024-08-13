@@ -21,6 +21,7 @@ use moka::sync::SegmentedCache;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::codec::number::U64_SIZE;
+use txn_types::{LockType, TimeStamp};
 
 use crate::{
     limiter::RegionLimiter,
@@ -1428,7 +1429,6 @@ impl ShardDataCore {
                 .any(|l| !l.tables.is_empty())
     }
 
-    #[allow(dead_code)]
     pub fn print_lock_cf(
         &self,
         shard_tag: &ShardTag,
@@ -1436,17 +1436,11 @@ impl ShardDataCore {
         upper_bound: InnerKey<'_>,
         bypass_locks: &txn_types::TsSet,
     ) {
-        use txn_types::{Lock, LockType, TimeStamp};
+        use txn_types::Lock;
 
         use crate::table::Iterator as _;
 
-        let mut locks: Vec<(
-            String,
-            Bytes,
-            Option<(LockType, TimeStamp, TimeStamp)>, // (lock_type, ts, min_commit_ts)
-            u64,                                      // ver
-            bool,                                     // is_deleted
-        )> = vec![];
+        let mut locks: Vec<LockCfItem> = vec![];
 
         let mut locks_map: HashMap<Bytes, (u64 /* version */, bool /* is_deleted */)> =
             HashMap::new();
@@ -1472,13 +1466,13 @@ impl ShardDataCore {
                 let key = iter.key();
                 if lower_bound <= key && key < upper_bound {
                     let key = Bytes::copy_from_slice(key.deref());
-                    locks.push((
-                        tag.clone(),
-                        key.clone(),
-                        Some((lock.lock_type, lock.ts, lock.min_commit_ts)),
-                        txn_file.version(),
-                        false,
-                    ));
+                    locks.push(LockCfItem {
+                        tag: tag.clone(),
+                        key: key.clone(),
+                        ver: txn_file.version(),
+                        is_deleted: false,
+                        lock_info: Some((lock.lock_type, lock.ts, lock.min_commit_ts)),
+                    });
                     insert_locks_map(key, txn_file.version(), false);
                 }
                 iter.next();
@@ -1496,13 +1490,13 @@ impl ShardDataCore {
                         let l = Lock::parse(val.get_value()).unwrap();
                         (l.lock_type, l.ts, l.min_commit_ts)
                     });
-                    locks.push((
-                        tag.clone(),
-                        key.clone(),
+                    locks.push(LockCfItem {
+                        tag: tag.clone(),
+                        key: key.clone(),
+                        ver: val.version,
+                        is_deleted: val.is_deleted(),
                         lock_info,
-                        val.version,
-                        val.is_deleted(),
-                    ));
+                    });
                     insert_locks_map(key, val.version, val.is_deleted());
                 }
                 iter.next_all_version();
@@ -1723,11 +1717,33 @@ impl std::fmt::Debug for WriteCfItem {
             f,
             "{}: {}:{}:{}, {}->{}",
             self.tag,
-            log_wrappers::hex_encode_upper(self.key.chunk()),
+            log_wrappers::hex_encode_upper(&self.key),
             self.ver,
             self.is_deleted,
             self.start_ts,
             self.commit_ts
+        )
+    }
+}
+
+struct LockCfItem {
+    tag: String,
+    key: Bytes,
+    ver: u64,
+    is_deleted: bool,
+    lock_info: Option<(LockType, TimeStamp, TimeStamp)>, // (lock_type, ts, min_commit_ts)
+}
+
+impl std::fmt::Debug for LockCfItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {}:{}:{}, {:?}",
+            self.tag,
+            log_wrappers::hex_encode_upper(&self.key),
+            self.ver,
+            self.is_deleted,
+            self.lock_info
         )
     }
 }
