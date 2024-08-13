@@ -8,7 +8,7 @@ use load_data::{
     check_point_storage::LoadDataCheckPointCtx,
     task::{
         LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker,
-        TaskContext,
+        TaskContext, FlushStates,
     },
 };
 use tikv_util::{error, time::Instant};
@@ -151,9 +151,31 @@ where
                 "task canceled: {}",
                 scheduler.error_msg()
             );
-            let (cb, fut) = tikv_util::future::paired_future_callback();
-            scheduler.sender.send(LoadTaskMsg::Flush { cb }).unwrap();
-            let flushed_res = block_on(fut).unwrap();
+            let flushed_res = block_on(async {
+                let interval = Duration::from_secs(3);
+                let mut ticker = tokio::time::interval(interval);
+                let mut file_idx = 0;
+                loop {
+                    let (cb, fut) = tikv_util::future::paired_future_callback();
+                    scheduler
+                        .sender
+                        .send(LoadTaskMsg::Flush {
+                            flush_file_idx: file_idx,
+                            cb,
+                        })
+                        .unwrap();
+                    let flush_states = fut.await.unwrap();
+                    match flush_states {
+                        FlushStates::FlushFileIdx { flush_file_idx } => {
+                            file_idx = flush_file_idx;
+                            ticker.tick().await;
+                        }
+                        FlushStates::FlushResult { flush_result } => {
+                            return flush_result;
+                        }
+                    }
+                }
+            });
             !flushed_res.canceled
                 && !flushed_res.finished
                 && flushed_res.error.is_empty()
