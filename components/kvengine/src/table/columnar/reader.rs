@@ -44,12 +44,13 @@ use crate::{
             },
             get_primary_key,
         },
-        search,
-        sstable::File,
-        InnerKey,
+        file::File,
+        search, InnerKey,
     },
     UserMeta,
 };
+
+pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 
 pub trait ColumnarReader: Send {
     fn schema(&self) -> &Schema;
@@ -68,29 +69,15 @@ pub(crate) struct ColumnarTableReader {
 
 #[allow(dead_code)]
 impl ColumnarTableReader {
-    pub fn new(
-        columnar_file: &ColumnarFile,
-        table_id: i64,
-        columns: Vec<ColumnInfo>,
-        need_txn_id: bool,
-    ) -> ColumnarTableReader {
-        let table_meta = columnar_file.get_table(table_id);
-        debug_assert_eq!(table_meta.table_id, table_id);
+    pub fn new(columnar_file: &ColumnarFile, schema: Schema) -> ColumnarTableReader {
+        let table_meta = columnar_file.get_table(schema.table_id);
+        debug_assert_eq!(table_meta.table_id, schema.table_id);
         let file = columnar_file.get_file();
-        let mut schema = Schema {
-            table_id,
-            handle_column: table_meta.handle_column.col_info.clone(),
-            version_column: table_meta.version_column.col_info.clone(),
-            txn_id_column: need_txn_id.then(|| table_meta.txn_id_column.col_info.clone()),
-            columns,
-            pk_col_ids: table_meta.pk_col_ids.clone(),
-        };
-        schema.remove_pk_col_from_columns();
         let handle_reader =
             ColumnarColumnReader::new(file.clone(), table_meta.handle_column.clone(), false);
         let version_reader =
             ColumnarColumnReader::new(file.clone(), table_meta.version_column.clone(), false);
-        let txn_id_reader = need_txn_id.then(|| {
+        let txn_id_reader = schema.txn_id_column.is_some().then(|| {
             ColumnarColumnReader::new(file.clone(), table_meta.txn_id_column.clone(), false)
         });
         let columns_readers = schema
@@ -336,15 +323,89 @@ pub trait ColumnarFilterReader: Send {
     ) -> crate::table::Result<()>;
     fn get_schema(&self) -> &Schema;
     fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize>;
+    fn set_unbounded_handle_range(&mut self) -> crate::table::Result<()> {
+        if self.get_schema().is_common_handle() {
+            self.set_handle_range(&[], GLOBAL_COMMON_HANDLE_END)?;
+        } else {
+            self.set_int_handle_range(i64::MIN, None)?;
+        }
+        Ok(())
+    }
+}
+
+struct ColumnarFilter {
+    ranges: Vec<(usize, usize)>,
+    in_range: bool,
+    range_start: usize,
+    filter_block: Block,
+}
+
+impl ColumnarFilter {
+    fn new(schema: &Schema) -> Self {
+        Self {
+            ranges: vec![],
+            in_range: false,
+            range_start: 0,
+            filter_block: Block::new(schema),
+        }
+    }
+
+    fn finish_range(&mut self, i: usize) {
+        if self.in_range {
+            self.ranges.push((self.range_start, i));
+            self.in_range = false;
+        }
+    }
+
+    fn start_range(&mut self, i: usize) {
+        if !self.in_range {
+            self.range_start = i;
+            self.in_range = true;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ranges.clear();
+        self.in_range = false;
+    }
+
+    fn do_filter(&mut self, read_row: usize, block: &mut Block) -> usize {
+        if self.ranges.len() == 1 {
+            let (start, end) = self.ranges[0];
+            if start == 0 {
+                return if end == read_row {
+                    // All rows are valid, no need to filter.
+                    read_row
+                } else {
+                    block.truncate(end);
+                    end
+                };
+            }
+        }
+        self.filter_block.reset();
+        let mut filtered_rows = 0;
+        for &(start, end) in &self.ranges {
+            self.filter_block.handles.append(&block.handles, start, end);
+            self.filter_block
+                .versions
+                .append(&block.versions, start, end);
+            if let Some(filter_txn_ids) = &mut self.filter_block.txn_ids {
+                filter_txn_ids.append(block.txn_ids.as_ref().unwrap(), start, end);
+            }
+            for (i, col) in self.filter_block.columns.iter_mut().enumerate() {
+                col.append(&block.columns[i], start, end);
+            }
+            filtered_rows += end - start;
+        }
+        mem::swap(block, &mut self.filter_block);
+        filtered_rows
+    }
 }
 
 pub struct ColumnarMvccReader {
     src: Box<dyn ColumnarReader>,
     read_ts: u64,
-    ranges: Vec<(usize, usize)>,
-    in_range: bool,
-    range_start: usize,
-    filter_block: Block,
+    filter: ColumnarFilter,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
     prev_int_handle: Option<i64>,
@@ -355,11 +416,8 @@ impl ColumnarMvccReader {
     pub fn new(src: Box<dyn ColumnarReader>, schema: &Schema, read_ts: u64) -> ColumnarMvccReader {
         ColumnarMvccReader {
             src,
-            filter_block: Block::new(schema),
+            filter: ColumnarFilter::new(schema),
             read_ts,
-            ranges: vec![],
-            in_range: false,
-            range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
             prev_int_handle: None,
@@ -376,7 +434,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
     ) -> crate::table::Result<()> {
         self.end_handle = end_handle.to_vec();
         self.src.seek(start_handle)?;
-        self.ranges.clear();
+        self.filter.clear();
         Ok(())
     }
 
@@ -387,7 +445,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
     ) -> crate::table::Result<()> {
         self.end_int_handle = end_handle;
         self.src.seek(&start_handle.to_le_bytes())?;
-        self.ranges.clear();
+        self.filter.clear();
         Ok(())
     }
 
@@ -396,8 +454,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
     }
 
     fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        self.ranges.clear();
-        self.in_range = false;
+        self.filter.clear();
         block.reset();
         let read_row = self.src.read(block, limit)?;
         if read_row == 0 {
@@ -410,19 +467,19 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                 if version > self.read_ts
                     || (self.prev_int_handle.is_some() && handle == self.prev_int_handle.unwrap())
                 {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if block.versions.is_null(i) {
                     self.prev_int_handle = Some(handle);
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     break;
                 }
-                self.start_range(i);
+                self.filter.start_range(i);
                 self.prev_int_handle = Some(handle);
             }
         } else {
@@ -433,69 +490,24 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
                 if version > self.read_ts || handle == self.prev_common_handle {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if block.versions.is_null(i) {
                     self.prev_common_handle = handle.to_vec();
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if check_handle && handle >= self.end_handle.as_slice() {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     break;
                 }
-                self.start_range(i);
+                self.filter.start_range(i);
                 self.prev_common_handle = handle.to_vec();
             }
         }
-        self.finish_range(read_row);
-        if self.ranges.len() == 1 {
-            let (start, end) = self.ranges[0];
-            if start == 0 {
-                return if end == read_row {
-                    // All rows are valid, no need to filter.
-                    Ok(read_row)
-                } else {
-                    block.truncate(end);
-                    Ok(end)
-                };
-            }
-        }
-        // filter invalid rows.
-        self.filter_block.reset();
-        let mut filtered_rows = 0;
-        for &(start, end) in &self.ranges {
-            self.filter_block.handles.append(&block.handles, start, end);
-            self.filter_block
-                .versions
-                .append(&block.versions, start, end);
-            if let Some(filter_txn_ids) = &mut self.filter_block.txn_ids {
-                filter_txn_ids.append(block.txn_ids.as_ref().unwrap(), start, end);
-            }
-            for (i, col) in self.filter_block.columns.iter_mut().enumerate() {
-                col.append(&block.columns[i], start, end);
-            }
-            filtered_rows += end - start;
-        }
-        mem::swap(block, &mut self.filter_block);
-        Ok(filtered_rows)
-    }
-}
-
-impl ColumnarMvccReader {
-    fn finish_range(&mut self, i: usize) {
-        if self.in_range {
-            self.ranges.push((self.range_start, i));
-            self.in_range = false;
-        }
-    }
-
-    fn start_range(&mut self, i: usize) {
-        if !self.in_range {
-            self.range_start = i;
-            self.in_range = true;
-        }
+        self.filter.finish_range(read_row);
+        Ok(self.filter.do_filter(read_row, block))
     }
 }
 
@@ -503,10 +515,7 @@ pub struct ColumnarCompactReader {
     src: Box<dyn ColumnarReader>,
     level: u32,
     safe_ts: u64,
-    ranges: Vec<(usize, usize)>,
-    in_range: bool,
-    range_start: usize,
-    filter_block: Block,
+    filter: ColumnarFilter,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
     prev_int_handle: Option<i64>,
@@ -523,11 +532,8 @@ impl ColumnarCompactReader {
         ColumnarCompactReader {
             src,
             level,
-            filter_block: Block::new(schema),
+            filter: ColumnarFilter::new(schema),
             safe_ts,
-            ranges: vec![],
-            in_range: false,
-            range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
             prev_int_handle: None,
@@ -544,7 +550,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
     ) -> crate::table::Result<()> {
         self.end_handle = end_handle.to_vec();
         self.src.seek(start_handle)?;
-        self.ranges.clear();
+        self.filter.clear();
         Ok(())
     }
 
@@ -555,7 +561,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
     ) -> crate::table::Result<()> {
         self.end_int_handle = end_handle;
         self.src.seek(&start_handle.to_le_bytes())?;
-        self.ranges.clear();
+        self.filter.clear();
         Ok(())
     }
 
@@ -564,8 +570,7 @@ impl ColumnarFilterReader for ColumnarCompactReader {
     }
 
     fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        self.ranges.clear();
-        self.in_range = false;
+        self.filter.clear();
         block.reset();
         let read_row = self.src.read(block, limit)?;
         if read_row == 0 {
@@ -579,19 +584,19 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                     && handle == self.prev_int_handle.unwrap()
                     && version < self.safe_ts
                 {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if self.level == 2 && version < self.safe_ts && block.versions.is_null(i) {
                     self.prev_int_handle = Some(handle);
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     break;
                 }
-                self.start_range(i);
+                self.filter.start_range(i);
                 self.prev_int_handle = Some(handle);
             }
         } else {
@@ -602,79 +607,31 @@ impl ColumnarFilterReader for ColumnarCompactReader {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
                 if handle == self.prev_common_handle && version < self.safe_ts {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if self.level == 2 && version < self.safe_ts && block.versions.is_null(i) {
                     self.prev_common_handle = handle.to_vec();
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if check_handle && handle >= self.end_handle.as_slice() {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     break;
                 }
-                self.start_range(i);
+                self.filter.start_range(i);
                 self.prev_common_handle = handle.to_vec();
             }
         }
-        self.finish_range(read_row);
-        if self.ranges.len() == 1 {
-            let (start, end) = self.ranges[0];
-            if start == 0 {
-                return if end == read_row {
-                    // All rows are valid, no need to filter.
-                    Ok(read_row)
-                } else {
-                    block.truncate(end);
-                    Ok(end)
-                };
-            }
-        }
-        // filter invalid rows.
-        self.filter_block.reset();
-        let mut filtered_rows = 0;
-        for &(start, end) in &self.ranges {
-            self.filter_block.handles.append(&block.handles, start, end);
-            self.filter_block
-                .versions
-                .append(&block.versions, start, end);
-            if let Some(filter_txn_ids) = &mut self.filter_block.txn_ids {
-                filter_txn_ids.append(block.txn_ids.as_ref().unwrap(), start, end);
-            }
-            for (i, col) in self.filter_block.columns.iter_mut().enumerate() {
-                col.append(&block.columns[i], start, end);
-            }
-            filtered_rows += end - start;
-        }
-        mem::swap(block, &mut self.filter_block);
-        Ok(filtered_rows)
-    }
-}
-
-impl ColumnarCompactReader {
-    fn finish_range(&mut self, i: usize) {
-        if self.in_range {
-            self.ranges.push((self.range_start, i));
-            self.in_range = false;
-        }
-    }
-
-    fn start_range(&mut self, i: usize) {
-        if !self.in_range {
-            self.range_start = i;
-            self.in_range = true;
-        }
+        self.filter.finish_range(read_row);
+        Ok(self.filter.do_filter(read_row, block))
     }
 }
 
 pub struct ColumnarTruncateTsReader {
     src: Box<dyn ColumnarReader>,
     truncate_ts: u64,
-    ranges: Vec<(usize, usize)>,
-    in_range: bool,
-    range_start: usize,
-    filter_block: Block,
+    filter: ColumnarFilter,
     end_handle: Vec<u8>,
     end_int_handle: Option<i64>,
 }
@@ -687,11 +644,8 @@ impl ColumnarTruncateTsReader {
     ) -> ColumnarTruncateTsReader {
         ColumnarTruncateTsReader {
             src,
-            filter_block: Block::new(schema),
+            filter: ColumnarFilter::new(schema),
             truncate_ts,
-            ranges: vec![],
-            in_range: false,
-            range_start: 0,
             end_handle: vec![],
             end_int_handle: None,
         }
@@ -706,7 +660,7 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
     ) -> crate::table::Result<()> {
         self.end_handle = end_handle.to_vec();
         self.src.seek(start_handle)?;
-        self.ranges.clear();
+        self.filter.clear();
         Ok(())
     }
 
@@ -717,7 +671,7 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
     ) -> crate::table::Result<()> {
         self.end_int_handle = end_handle;
         self.src.seek(&start_handle.to_le_bytes())?;
-        self.ranges.clear();
+        self.filter.clear();
         Ok(())
     }
 
@@ -726,8 +680,7 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
     }
 
     fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        self.ranges.clear();
-        self.in_range = false;
+        self.filter.clear();
         block.reset();
         let read_row = self.src.read(block, limit)?;
         if read_row == 0 {
@@ -738,14 +691,14 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
                 let handle = block.handles.get_int_handle_value(i);
                 let version = block.versions.get_version(i);
                 if version > self.truncate_ts {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     break;
                 }
-                self.start_range(i);
+                self.filter.start_range(i);
             }
         } else {
             let length = block.handles.length();
@@ -755,63 +708,18 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
                 let handle = block.handles.get_not_null_value(i);
                 let version = block.versions.get_version(i);
                 if version > self.truncate_ts {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     continue;
                 }
                 if check_handle && handle >= self.end_handle.as_slice() {
-                    self.finish_range(i);
+                    self.filter.finish_range(i);
                     break;
                 }
-                self.start_range(i);
+                self.filter.start_range(i);
             }
         }
-        self.finish_range(read_row);
-        if self.ranges.len() == 1 {
-            let (start, end) = self.ranges[0];
-            if start == 0 {
-                return if end == read_row {
-                    // All rows are valid, no need to filter.
-                    Ok(read_row)
-                } else {
-                    block.truncate(end);
-                    Ok(end)
-                };
-            }
-        }
-        // filter invalid rows.
-        self.filter_block.reset();
-        let mut filtered_rows = 0;
-        for &(start, end) in &self.ranges {
-            self.filter_block.handles.append(&block.handles, start, end);
-            self.filter_block
-                .versions
-                .append(&block.versions, start, end);
-            if let Some(filter_txn_ids) = &mut self.filter_block.txn_ids {
-                filter_txn_ids.append(block.txn_ids.as_ref().unwrap(), start, end);
-            }
-            for (i, col) in self.filter_block.columns.iter_mut().enumerate() {
-                col.append(&block.columns[i], start, end);
-            }
-            filtered_rows += end - start;
-        }
-        mem::swap(block, &mut self.filter_block);
-        Ok(filtered_rows)
-    }
-}
-
-impl ColumnarTruncateTsReader {
-    fn finish_range(&mut self, i: usize) {
-        if self.in_range {
-            self.ranges.push((self.range_start, i));
-            self.in_range = false;
-        }
-    }
-
-    fn start_range(&mut self, i: usize) {
-        if !self.in_range {
-            self.range_start = i;
-            self.in_range = true;
-        }
+        self.filter.finish_range(read_row);
+        Ok(self.filter.do_filter(read_row, block))
     }
 }
 
@@ -1074,11 +982,10 @@ impl ColumnarRowTableReader {
     pub fn new(
         keyspace_id: u32,
         inner_key_off: usize,
-        mut schema: Schema,
+        schema: Schema,
         iter: Box<dyn table::Iterator>,
         check_schema: bool,
     ) -> ColumnarRowTableReader {
-        schema.remove_pk_col_from_columns();
         let mut prefix = if inner_key_off > 0 {
             encode_row_key(schema.table_id, 0)
         } else {
@@ -1371,12 +1278,7 @@ impl ColumnarReader for ColumnarConcatReader {
             if file.get_biggest().deref() < row_key.as_slice() {
                 continue;
             }
-            let mut reader = ColumnarTableReader::new(
-                file,
-                self.schema.table_id,
-                self.schema.columns.clone(),
-                self.schema.txn_id_column.is_some(),
-            );
+            let mut reader = ColumnarTableReader::new(file, self.schema.clone());
             reader.seek(handle)?;
             self.reader = Some(reader);
             self.idx = i;
@@ -1395,12 +1297,7 @@ impl ColumnarReader for ColumnarConcatReader {
                 self.idx += 1;
                 if self.idx < self.files.len() {
                     let file = &self.files[self.idx];
-                    let mut reader = ColumnarTableReader::new(
-                        file,
-                        self.schema.table_id,
-                        self.schema.columns.clone(),
-                        self.schema.txn_id_column.is_some(),
-                    );
+                    let mut reader = ColumnarTableReader::new(file, self.schema.clone());
                     reader.seek(&[])?;
                     self.reader = Some(reader);
                 }
@@ -1437,9 +1334,10 @@ pub mod tests {
                 },
                 columnar::ColumnarFile,
                 reader::{ColumnarMvccReader, ColumnarReader, ColumnarTableReader},
+                SchemaBuf,
             },
+            file::{File, InMemFile},
             memtable::{CfTable, WriteBatch},
-            sstable::InMemFile,
         },
         UserMeta, WRITE_CF,
     };
@@ -1489,23 +1387,23 @@ pub mod tests {
     }
 
     pub fn new_schema(table_id: i64, common_handle: bool) -> Schema {
-        let mut schema = Schema::default();
-        schema.table_id = table_id;
+        let mut schema_buf = SchemaBuf::default();
+        schema_buf.table_id = table_id;
         if common_handle {
-            schema.handle_column = new_common_handle_column_info();
+            schema_buf.handle_column = new_common_handle_column_info();
         } else {
-            schema.handle_column = new_int_handle_column_info();
+            schema_buf.handle_column = new_int_handle_column_info();
         }
-        schema.version_column = new_version_column_info();
-        schema.txn_id_column = Some(new_txn_id_column_info());
+        schema_buf.version_column = new_version_column_info();
+        schema_buf.txn_id_column = Some(new_txn_id_column_info());
         let mut col_1 = new_column_info(1);
         col_1.set_tp(FieldTypeTp::LongLong as i32);
         let mut col_2 = new_column_info(2);
         col_2.set_tp(FieldTypeTp::VarChar as i32);
         col_2.set_collation(Utf8Mb4GeneralCi as i32);
-        schema.columns.push(col_1);
-        schema.columns.push(col_2);
-        schema
+        schema_buf.columns.push(col_1);
+        schema_buf.columns.push(col_2);
+        Schema::new(schema_buf)
     }
 
     pub fn build_table(
@@ -1635,8 +1533,7 @@ pub mod tests {
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, true, &schema, 100, 150, 100);
             let columnar_file = ColumnarFile::open(file).unwrap();
-            let mut reader =
-                ColumnarTableReader::new(&columnar_file, 1, schema.columns.clone(), true);
+            let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone());
             reader.seek(&0u64.to_le_bytes()).unwrap();
             let mut block = Block::new(&schema);
             reader.read(&mut block, 100).unwrap();
@@ -1652,12 +1549,7 @@ pub mod tests {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
             let columnar_file = ColumnarFile::open(file.clone()).unwrap();
-            let reader = ColumnarTableReader::new(
-                &columnar_file,
-                schema.table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
+            let reader = ColumnarTableReader::new(&columnar_file, schema.clone());
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -1673,12 +1565,7 @@ pub mod tests {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
             let columnar_file = ColumnarFile::open(file.clone()).unwrap();
-            let reader = ColumnarTableReader::new(
-                &columnar_file,
-                schema.table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
+            let reader = ColumnarTableReader::new(&columnar_file, schema.clone());
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);

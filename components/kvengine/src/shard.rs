@@ -28,10 +28,11 @@ use crate::{
         self,
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, SchemaFile},
+        file::InMemFile,
         get_tables_in_range,
         memtable::{self, CfTable},
         search,
-        sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
+        sstable::{BlockCacheKey, L0Table, SsTable},
         InnerKey, TableExt, TxnFile,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -668,6 +669,18 @@ impl Shard {
     pub fn get_txn_chunks(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_txn_chunks()
+    }
+
+    pub fn get_all_col_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        let mut col_ids = vec![];
+        data.for_each_columnar_level(|cl| {
+            for tbl in cl.files.iter() {
+                col_ids.push(tbl.id());
+            }
+            false
+        });
+        col_ids
     }
 
     #[inline]
@@ -2568,6 +2581,12 @@ impl ColumnarLevel {
     pub(crate) fn sort(&mut self) {
         if self.level < 2 {
             self.files.sort_by(|a, b| {
+                if a.get_l0_version().is_none() {
+                    info!("columnar file {} has no l0 version", a.id());
+                }
+                if b.get_l0_version().is_none() {
+                    info!("columnar file {} has no l0 version", b.id());
+                }
                 let a_l0_version = a.get_l0_version().unwrap();
                 let b_l0_version = b.get_l0_version().unwrap();
                 b_l0_version.cmp(&a_l0_version)
