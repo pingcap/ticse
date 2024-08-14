@@ -869,6 +869,16 @@ impl LoadTaskWorker {
         // before build. TODO: remove it after all remote backend upgraded.
         self.flush(&mut check_point_store_guard)?;
 
+        if let Some(db) = &self.db {
+            match db.lock().unwrap().flush(true) {
+                Ok(_) => {}
+                Err(e) => {
+                    error!("{} flush db failed {:?}", self.task_ctx.task_id, e);
+                    return Err(Error::RocksDBError(e));
+                }
+            }
+        }
+
         let mut sst_metas = vec![];
 
         if check_point_store_guard.get_state() < LoadDataWorkerState::BuildingSst {
