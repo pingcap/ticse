@@ -1380,6 +1380,7 @@ impl LoadTaskWorker {
                 Err(e) => return Err(Error::RocksDBError(e)),
                 Ok(false) => return Ok(buf),
                 Ok(true) => {
+                    // TODO: handle unique index (row_id is encripted in key)
                     let key = db_iter.key();
                     let key_len = key.len();
                     let val = db_iter.value();
@@ -1987,12 +1988,17 @@ fn flush_to_local_file(
 }
 
 fn flush_to_rocksdb(kv_pairs: Vec<KvPair>, _task_ctx: TaskContext, db: &DB) -> Result<()> {
+    // TOOD: encription.
     let batch = WriteBatch::default();
     for pair in &kv_pairs {
-        let mut b = vec![];
-        b.encode_bytes(&pair.key, false).unwrap();
-        b.encode_bytes(&pair.row_id, false).unwrap();
-        let res = batch.put(&b, &pair.val);
+        let res = if pair.row_id.is_empty() {
+            batch.put(&pair.key, &pair.val)
+        } else {
+            let mut b = vec![];
+            b.encode_bytes(&pair.key, false).unwrap();
+            b.encode_bytes(&pair.row_id, false).unwrap();
+            batch.put(&b, &pair.val)
+        };
         if let Err(err) = res {
             return Err(Error::RocksDBError(err.to_string()));
         }
