@@ -1261,12 +1261,19 @@ impl SnapAccessCore {
         }
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
-                let concat_reader =
-                    ColumnarConcatReader::new(&columnar_level.files, schema.clone());
+                let concat_reader = ColumnarConcatReader::new(
+                    &columnar_level.files,
+                    schema.clone(),
+                    self.encryption_key.clone(),
+                );
                 readers.push(Box::new(concat_reader));
             } else {
                 for col_file in &columnar_level.files {
-                    let col_reader = ColumnarTableReader::new(col_file, schema.clone());
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema.clone(),
+                        self.encryption_key.clone(),
+                    );
                     readers.push(Box::new(col_reader));
                 }
             }
