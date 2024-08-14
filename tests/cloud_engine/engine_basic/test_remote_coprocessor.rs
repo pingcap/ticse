@@ -35,7 +35,11 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
-use tikv_util::{config::ReadableSize, info, quota_limiter::QuotaLimiter};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    info,
+    quota_limiter::QuotaLimiter,
+};
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 
 use crate::alloc_node_id;
@@ -2277,7 +2281,10 @@ impl<'a> DagTest<'a> {
             cluster.get_dfs().unwrap(),
             None,
             with_pool_size(2),
-            TxnChunkManagerConfig::default(),
+            TxnChunkManagerConfig {
+                gc_interval: ReadableDuration::secs(1),
+                gc_ttl: ReadableDuration::secs(1),
+            },
         );
 
         Self {
