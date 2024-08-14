@@ -40,4 +40,4 @@ tidb_query_datatype = { path = "../tidb_query_datatype" }
 tikv-client = { workspace = true }
 tikv_util = { path = "../tikv_util" }
 tokio = { version = "1.12", features = ["full"] }
-
+rocksdb = { git = "https://github.com/tikv/rust-rocksdb.git" }

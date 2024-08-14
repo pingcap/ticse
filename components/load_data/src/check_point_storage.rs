@@ -142,6 +142,8 @@ pub struct LoadDataCheckPointCtx {
     // progress from LoadTaskStates.
     pub canceled: bool,
     pub error: String,
+
+    pub use_rocksdb: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -174,6 +176,7 @@ impl LoadDataCheckPointCtx {
             new_client: task_ctx.new_client,
             canceled: false,
             error: "".to_string(),
+            use_rocksdb: true,
         }
     }
 

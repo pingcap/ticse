@@ -26,6 +26,11 @@ impl KvPair {
     }
 }
 
+pub enum ChunkReader {
+    KvPairsReader(KvPairsReader),
+    RocksDBReader,
+}
+
 pub struct KvPairsReader {
     key_buf: Vec<u8>,
     val_buf: Vec<u8>,

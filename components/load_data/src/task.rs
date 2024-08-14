@@ -31,11 +31,12 @@ use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
+use rocksdb::{Writable, WriteBatch, DB};
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
-    codec::bytes::{decode_bytes, encode_bytes},
+    codec::bytes::{decode_bytes, encode_bytes, BytesEncoder},
     debug, error, info,
     merge_range::MergeRanges,
     mpsc::{Receiver, Sender},
@@ -48,7 +49,7 @@ use crate::{
         LoadDataCheckPointCtx, LoadDataWorkerState, LocalFileCheckPointStorage, LocalFileInfo,
     },
     error::{Error, Result},
-    kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
+    kv::{ChunkReader, DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
         LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
         LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS,
@@ -82,10 +83,11 @@ pub struct LoadTaskWorker {
     ctx: LoadDataContext,
     task_ctx: TaskContext,
     task_dir: PathBuf,
+    db: Option<Arc<Mutex<DB>>>,
     kv_pairs: Vec<KvPair>,
     in_mem_size: usize,
     file_idx: usize,
-    readers: Vec<KvPairsReader>,
+    readers: Vec<ChunkReader>,
     reader_errs: Vec<Error>,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
@@ -97,7 +99,7 @@ pub struct LoadTaskWorker {
 }
 
 pub struct UnhandledReader {
-    pub reader: Result<KvPairsReader>,
+    pub reader: Result<ChunkReader>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
     pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
@@ -177,6 +179,7 @@ pub struct LoadDataConfig {
     pub enable_check_point: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
+    pub use_rocksdb: bool,
 }
 
 impl Default for LoadDataConfig {
@@ -189,6 +192,7 @@ impl Default for LoadDataConfig {
             enable_check_point: DEFAULT_ENABLE_CHECK_POINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32c,
+            use_rocksdb: true,
         }
     }
 }
@@ -441,11 +445,20 @@ impl LoadTaskWorker {
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
 
+        let db = if config.use_rocksdb {
+            let db_path = task_dir.join("db");
+            let db = DB::open_default(db_path.to_str().unwrap()).unwrap();
+            Some(Arc::new(Mutex::new(db)))
+        } else {
+            None
+        };
+
         Self {
             config,
             ctx: context,
             task_ctx,
             task_dir,
+            db,
             kv_pairs: vec![],
             in_mem_size: 0,
             file_idx,
@@ -842,7 +855,7 @@ impl LoadTaskWorker {
         let paths = check_point_ctx.get_local_file_infos();
         for local_file_info in paths.iter() {
             let reader = reload_reader(local_file_info, self.task_ctx.clone());
-            self.readers.push(reader);
+            self.readers.push(ChunkReader::KvPairsReader(reader));
         }
     }
 
@@ -949,24 +962,48 @@ impl LoadTaskWorker {
         let file_idx = self.file_idx;
         self.file_idx += 1;
         self.scheduler.set_flushed_files(self.file_idx);
+        let db = match &self.db {
+            Some(db) => Some(Arc::clone(&db)),
+            None => None,
+        };
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
-            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
-            info!(
-                "{} flush to local file {} takes {:?}",
-                task_id,
-                file_idx,
-                start.saturating_elapsed()
-            );
-            tx.send(UnhandledReader {
-                reader: res,
-                handled_chunk_ids,
-                file_idx,
-                path: file_path.clone(),
-                kv_count,
-            })
-            .unwrap();
+            if db.is_some() {
+                let res: std::prelude::v1::Result<(), Error> =
+                    flush_to_rocksdb(kv_pairs, task_ctx, &db.unwrap().lock().unwrap());
+                info!(
+                    "{} flush to rocksdb {} takes {:?}",
+                    task_id,
+                    file_idx,
+                    start.saturating_elapsed()
+                );
+                tx.send(UnhandledReader {
+                    reader: res.map(|_| ChunkReader::RocksDBReader),
+                    handled_chunk_ids,
+                    file_idx,
+                    path: PathBuf::new(),
+                    kv_count,
+                })
+                .unwrap();
+            } else {
+                let res: std::prelude::v1::Result<KvPairsReader, Error> =
+                    flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
+                info!(
+                    "{} flush to local file {} takes {:?}",
+                    task_id,
+                    file_idx,
+                    start.saturating_elapsed()
+                );
+                tx.send(UnhandledReader {
+                    reader: res.map(|reader| ChunkReader::KvPairsReader(reader)),
+                    handled_chunk_ids,
+                    file_idx,
+                    path: file_path.clone(),
+                    kv_count,
+                })
+                .unwrap();
+            }
         });
     }
 
@@ -1037,8 +1074,18 @@ impl LoadTaskWorker {
         let mut sent_count = 0;
         let mut recv_count = 0;
         let readers = mem::take(&mut self.readers);
-        let mut merge_iter =
-            MergeIterator::new(readers, &self.task_ctx.key_prefix, self.task_ctx.new_client);
+        let file_readers = readers
+            .into_iter()
+            .map(|e| match e {
+                ChunkReader::KvPairsReader(reader) => reader,
+                _ => unreachable!(),
+            })
+            .collect();
+        let mut merge_iter = MergeIterator::new(
+            file_readers,
+            &self.task_ctx.key_prefix,
+            self.task_ctx.new_client,
+        );
 
         let mut errs = vec![];
         while merge_iter.valid() {
@@ -1785,6 +1832,21 @@ fn flush_to_local_file(
         kv_pairs.len(),
         reader,
     ))
+}
+
+fn flush_to_rocksdb(kv_pairs: Vec<KvPair>, _task_ctx: TaskContext, db: &DB) -> Result<()> {
+    let batch = WriteBatch::default();
+    for pair in &kv_pairs {
+        let mut b = vec![];
+        b.encode_bytes(&pair.key, false).unwrap();
+        b.encode_bytes(&pair.row_id, false).unwrap();
+        let res = batch.put(&b, &pair.val);
+        if let Err(err) = res {
+            return Err(Error::RocksDBError(err.to_string()));
+        }
+    }
+    db.write(&batch)
+        .map_err(|err| Error::RocksDBError(err.to_string()))
 }
 
 fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
