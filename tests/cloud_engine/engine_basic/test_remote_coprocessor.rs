@@ -7,7 +7,7 @@ use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
     table::table::Row,
-    txn_chunk_manager::{with_pool_size, TxnChunkManager},
+    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     SnapAccess,
 };
 use kvproto::{
@@ -2272,8 +2272,13 @@ impl<'a> DagTest<'a> {
         });
         client.split_keyspace(1);
         let master_key = cluster.get_kvengine(node_id).get_master_key();
-        let txn_chunk_manager =
-            TxnChunkManager::new(None, cluster.get_dfs().unwrap(), None, with_pool_size(2));
+        let txn_chunk_manager = TxnChunkManager::new(
+            None,
+            cluster.get_dfs().unwrap(),
+            None,
+            with_pool_size(2),
+            TxnChunkManagerConfig::default(),
+        );
 
         Self {
             table,
