@@ -7,8 +7,8 @@ use futures::executor::block_on;
 use load_data::{
     check_point_storage::LoadDataCheckPointCtx,
     task::{
-        LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskWorker,
-        TaskContext, FlushStates,
+        FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
+        LoadTaskWorker, TaskContext,
     },
 };
 use tikv_util::{error, time::Instant};
