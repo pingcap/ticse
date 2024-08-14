@@ -464,9 +464,12 @@ async fn run_gc_worker(
         tokio::time::sleep(config.gc_interval.0).await;
         let now = Instant::now_coarse();
         let chunk_ids: Vec<_> = txn_chunks.iter().map(|x| *x.key()).collect();
+        let mut removed_count = 0;
         for chunk_id in chunk_ids {
-            gc_single_txn_chunk(&txn_chunks, chunk_id, config.gc_ttl.0, now).await;
+            removed_count +=
+                gc_single_txn_chunk(&txn_chunks, chunk_id, config.gc_ttl.0, now).await as usize;
         }
+        info!("remove expired txn chunks: {removed_count}");
     }
 }
 
@@ -475,19 +478,20 @@ async fn gc_single_txn_chunk(
     chunk_id: u64,
     ttl: Duration,
     now: Instant,
-) {
+) -> bool {
     let Some(entry) = txn_chunks.get(&chunk_id) else {
-        return;
+        return false;
     };
     let entry = entry.clone();
     let txn_chunk = entry.chunk_data.read().await;
-    let is_expired = txn_chunk
-        .as_ref()
-        .map_or(true, |x| now.duration_since(x.prepare_time) >= ttl);
+    let is_expired = txn_chunk.as_ref().map_or(true, |x| {
+        now.saturating_duration_since(x.prepare_time) >= ttl
+    });
     if is_expired {
-        info!("txn chunk manager: gc expired txn chunk"; "chunk_id" => chunk_id);
+        info!("remove expired txn chunk"; "chunk_id" => chunk_id);
         txn_chunks.remove(&chunk_id);
     }
+    is_expired
 }
 
 #[cfg(test)]
