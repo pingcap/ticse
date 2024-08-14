@@ -59,7 +59,7 @@ static TIKV_WORKER_IDX_ALLOCATOR: AtomicU16 = AtomicU16::new(0);
 const TIKV_WORKER_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 
 const TXN_CHUNK_MGR_GC_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
-const TXN_CHUNK_MGR_GC_TTL: ReadableDuration = ReadableDuration::secs(30);
+const TXN_CHUNK_MGR_GC_TTL: ReadableDuration = ReadableDuration::secs(10);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 

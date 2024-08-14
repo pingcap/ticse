@@ -91,7 +91,7 @@ pub struct TxnChunkManagerConfig {
 impl Default for TxnChunkManagerConfig {
     fn default() -> Self {
         Self {
-            gc_interval: ReadableDuration::minutes(1),
+            gc_interval: ReadableDuration::minutes(10),
             gc_ttl: ReadableDuration::minutes(10),
         }
     }
@@ -119,7 +119,7 @@ pub fn with_pool_size(pool_size: usize) -> WorkerPool {
     WorkerPool::Pool(
         tokio::runtime::Builder::new_multi_thread()
             .thread_name("txn-chunk-worker")
-            .worker_threads(1) // currently not used.
+            .worker_threads(1) // for gc worker.
             .max_blocking_threads(pool_size)
             .enable_all()
             .build()
@@ -184,8 +184,8 @@ impl TxnChunkManagerCore {
                 fs::create_dir_all(local_path).ctx("txn_chunk_mgr.init.create_dir")?;
             }
             if local_path.is_dir() {
-                let now = Instant::now_coarse();
                 let read_dir = fs::read_dir(local_path).ctx("txn_chunk_mgr.init.read_dir")?;
+                let now = Instant::now_coarse();
                 for entry in read_dir.flatten() {
                     let file_name = entry.file_name();
                     if let Some(txn_file_id) = parse_txn_chunk_id(file_name.to_str().unwrap()) {
@@ -267,10 +267,10 @@ impl TxnChunkManagerCore {
         txn_chunks_id.sort();
         info!("prepare txn chunks: {:?}", txn_chunks_id);
 
-        let now = Instant::now_coarse();
         let (tx, rx) = tikv_util::mpsc::bounded(READ_DFS_CONCURRENCY);
         let runtime = self.dfs.get_runtime();
         let mut msg_count: usize = 0;
+        let now = Instant::now_coarse();
         for chunk_id in txn_chunks_id {
             let entry = self.txn_chunks.entry(chunk_id).or_default().clone();
             let mut guard = block_on(entry.chunk_data.write_owned());
@@ -463,14 +463,15 @@ async fn run_gc_worker(
     info!("run gc worker"; "config" => ?config);
     loop {
         tokio::time::sleep(config.gc_interval.0).await;
-        let now = Instant::now_coarse();
         let chunk_ids: Vec<_> = txn_chunks.iter().map(|x| *x.key()).collect();
         let mut removed_count = 0;
+        let total_count = chunk_ids.len();
+        let now = Instant::now_coarse();
         for chunk_id in chunk_ids {
             removed_count +=
                 gc_single_txn_chunk(&txn_chunks, chunk_id, config.gc_ttl.0, now).await as usize;
         }
-        info!("remove expired txn chunks: {removed_count}");
+        info!("remove expired txn chunks: {removed_count}/{total_count}");
     }
 }
 
@@ -480,16 +481,16 @@ async fn gc_single_txn_chunk(
     ttl: Duration,
     now: Instant,
 ) -> bool {
-    let Some(entry) = txn_chunks.get(&chunk_id) else {
+    let Some(entry_ref) = txn_chunks.get(&chunk_id) else {
         return false;
     };
-    let entry = entry.clone();
+    let entry = entry_ref.clone();
+    drop(entry_ref);
     let txn_chunk = entry.chunk_data.read().await;
     let is_expired = txn_chunk.as_ref().map_or(true, |x| {
         now.saturating_duration_since(x.prepare_time) >= ttl
     });
     if is_expired {
-        info!("remove expired txn chunk"; "chunk_id" => chunk_id);
         txn_chunks.remove(&chunk_id);
     }
     is_expired
