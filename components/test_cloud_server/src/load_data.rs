@@ -144,6 +144,7 @@ where
         );
     }
 
+    let mut file_count = 0;
     let ok = try_wait(
         || {
             assert!(
@@ -151,35 +152,27 @@ where
                 "task canceled: {}",
                 scheduler.error_msg()
             );
-            let flushed_res = block_on(async {
-                let interval = Duration::from_secs(3);
-                let mut ticker = tokio::time::interval(interval);
-                let mut file_idx = 0;
-                loop {
-                    let (cb, fut) = tikv_util::future::paired_future_callback();
-                    scheduler
-                        .sender
-                        .send(LoadTaskMsg::Flush {
-                            flush_file_idx: file_idx,
-                            cb,
-                        })
-                        .unwrap();
-                    let flush_states = fut.await.unwrap();
-                    match flush_states {
-                        FlushStates::FlushFileIdx { flush_file_idx } => {
-                            file_idx = flush_file_idx;
-                            ticker.tick().await;
-                        }
-                        FlushStates::FlushResult { flush_result } => {
-                            return flush_result;
-                        }
-                    }
+            let (cb, fut) = tikv_util::future::paired_future_callback();
+            scheduler
+                .sender
+                .send(LoadTaskMsg::Flush {
+                    flush_file_count: file_count,
+                    cb,
+                })
+                .unwrap();
+            let flush_states = block_on(fut).unwrap();
+            match flush_states {
+                FlushStates::FlushFileCount { flush_file_count } => {
+                    file_count = flush_file_count;
+                    false
                 }
-            });
-            !flushed_res.canceled
-                && !flushed_res.finished
-                && flushed_res.error.is_empty()
-                && flushed_res.flushed_chunk_ids.eq(&chunk_ids)
+                FlushStates::FlushResult { flush_result } => {
+                    !flush_result.canceled
+                        && !flush_result.finished
+                        && flush_result.error.is_empty()
+                        && flush_result.flushed_chunk_ids.eq(&chunk_ids)
+                }
+            }
         },
         timeout.as_secs() as usize,
     );

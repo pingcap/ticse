@@ -461,20 +461,20 @@ impl LoadDataManager {
 
         let interval = Duration::from_secs(3);
         let mut ticker = tokio::time::interval(interval);
-        let mut file_idx = 0;
+        let mut file_count = 0;
         loop {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             scheduler
                 .sender
                 .send(LoadTaskMsg::Flush {
-                    flush_file_idx: file_idx,
+                    flush_file_count: file_count,
                     cb,
                 })
                 .unwrap();
             let flush_states = fut.await.unwrap();
             match flush_states {
-                FlushStates::FlushFileIdx { flush_file_idx } => {
-                    file_idx = flush_file_idx;
+                FlushStates::FlushFileCount { flush_file_count } => {
+                    file_count = flush_file_count;
                     ticker.tick().await;
                 }
                 FlushStates::FlushResult { flush_result } => {

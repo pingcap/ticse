@@ -115,7 +115,7 @@ pub enum LoadTaskMsg {
         compression_type: u8,
     },
     Flush {
-        flush_file_idx: usize,
+        flush_file_count: usize,
         cb: Box<dyn FnOnce(FlushStates) + Send>,
     },
     Cleanup,
@@ -126,7 +126,7 @@ pub enum LoadTaskMsg {
 }
 
 pub enum FlushStates {
-    FlushFileIdx { flush_file_idx: usize },
+    FlushFileCount { flush_file_count: usize },
     FlushResult { flush_result: FlushResult },
 }
 
@@ -519,8 +519,8 @@ impl LoadTaskWorker {
                         self.scheduler.cancel(err.to_string());
                     }
                 }
-                LoadTaskMsg::Flush { flush_file_idx, cb } => {
-                    let mut flush_file_idx = flush_file_idx;
+                LoadTaskMsg::Flush { flush_file_count, cb } => {
+                    let mut flush_file_count = flush_file_count;
 
                     if self.scheduler.is_canceled() {
                         warn!("{} is canceled, skip flush", self.task_ctx.task_id);
@@ -547,7 +547,7 @@ impl LoadTaskWorker {
 
                     let check_point_store_mutex = Arc::clone(&self.check_point_store);
                     let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-                    if flush_file_idx != 0 {
+                    if flush_file_count != 0 {
                         if let Err(err) = self.try_recv_reader(&mut check_point_store_guard) {
                             error!("{} failed to flush {:?}", self.task_ctx.task_id, err);
                             self.scheduler.cancel(err.to_string());
@@ -574,27 +574,27 @@ impl LoadTaskWorker {
                             cb(FlushStates::FlushResult { flush_result });
                             continue;
                         }
-                        flush_file_idx = result.unwrap();
+                        flush_file_count = result.unwrap();
                         info!(
-                            "{} flush memory buffer, got file index {}",
-                            self.task_ctx.task_id, flush_file_idx
+                            "{} flush memory buffer, got file count {}",
+                            self.task_ctx.task_id, flush_file_count
                         );
                     }
 
-                    if self.readers.len() + self.reader_errs.len() >= flush_file_idx {
+                    if self.readers.len() + self.reader_errs.len() >= flush_file_count {
                         info!(
-                            "{} file {} is flushed",
-                            self.task_ctx.task_id, flush_file_idx
+                            "{} has flushed file count {}",
+                            self.task_ctx.task_id, flush_file_count
                         );
                         let flush_result = FlushResult {
                             flushed_chunk_ids: self.scheduler.get_flushed_chunks(),
                             canceled: false,
-                            finished: true,
+                            finished: false,
                             error: self.scheduler.error_msg(),
                         };
                         cb(FlushStates::FlushResult { flush_result });
                     } else {
-                        cb(FlushStates::FlushFileIdx { flush_file_idx });
+                        cb(FlushStates::FlushFileCount { flush_file_count });
                     }
                 }
                 LoadTaskMsg::Cleanup => {
