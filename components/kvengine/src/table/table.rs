@@ -262,7 +262,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn new_tombstone(version: u64) -> Self {
+    pub fn new_tombstone(version: u64) -> Self {
         Self {
             ptr: ptr::null(),
             meta: BIT_DELETE,

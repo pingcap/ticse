@@ -710,8 +710,20 @@ impl Shard {
         self.base_version.load(Ordering::Acquire)
     }
 
+    // For test only.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_base_version(&self, ver: u64) {
+        self.base_version.store(ver, Ordering::Release);
+    }
+
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence.load(Ordering::Acquire)
+    }
+
+    // For test only.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_write_sequence(&self, seq: u64) {
+        self.write_sequence.store(seq, Ordering::Release);
     }
 
     pub fn get_snap_version(&self) -> u64 {
@@ -983,11 +995,11 @@ impl Shard {
         false
     }
 
-    pub(crate) fn get_data(&self) -> ShardData {
+    pub fn get_data(&self) -> ShardData {
         self.data.read().unwrap().clone()
     }
 
-    pub(crate) fn set_data(&self, data: ShardData) {
+    pub fn set_data(&self, data: ShardData) {
         self.set_data_opt(data, true);
     }
 
@@ -1136,7 +1148,7 @@ impl Shard {
 }
 
 #[derive(Clone)]
-pub(crate) struct ShardData {
+pub struct ShardData {
     pub(crate) core: Arc<ShardDataCore>,
 }
 
@@ -1213,7 +1225,7 @@ impl ShardData {
     }
 }
 
-pub(crate) struct ShardDataCore {
+pub struct ShardDataCore {
     pub(crate) range: ShardRange,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) lock_txn_files: Vec<TxnFile>,
@@ -1465,9 +1477,9 @@ impl ShardDataCore {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Default)]
-pub(crate) struct ShardDataBuilder {
+pub struct ShardDataBuilder {
     range: ShardRange,
     mem_tbls: Vec<memtable::CfTable>,
     l0_tbls: Vec<L0Table>,
@@ -1481,7 +1493,7 @@ pub(crate) struct ShardDataBuilder {
     col_levels: Option<ColumnarLevels>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
 impl ShardDataBuilder {
     pub fn new(range: ShardRange) -> Self {
         Self {
@@ -1490,7 +1502,27 @@ impl ShardDataBuilder {
         }
     }
 
-    pub fn build(self) -> ShardData {
+    pub fn from_data(data: ShardData) -> Self {
+        Self {
+            range: data.range.clone(),
+            mem_tbls: data.mem_tbls.clone(),
+            l0_tbls: data.l0_tbls.clone(),
+            blob_tbl_map: data.blob_tbl_map.clone(),
+            cfs: Some(data.cfs.clone()),
+            unloaded_tbls: data.unloaded_tbls.clone(),
+            lock_txn_files: data.lock_txn_files.clone(),
+            limiter: Some(data.limiter.clone()),
+            update_counter: Some(data.update_counter + 1),
+            schema_file: data.schema_file.clone(),
+            col_levels: Some(data.col_levels.clone()),
+        }
+    }
+
+    pub fn build(mut self) -> ShardData {
+        if self.mem_tbls.is_empty() {
+            self.mem_tbls = vec![CfTable::new()];
+        }
+
         ShardData::new(
             self.range,
             self.mem_tbls,
@@ -1509,6 +1541,24 @@ impl ShardDataBuilder {
 
     pub fn mem_tbls(mut self, mem_tbls: Vec<CfTable>) -> Self {
         self.mem_tbls = mem_tbls;
+        self
+    }
+
+    pub fn lock_txn_files(mut self, lock_txn_files: Vec<TxnFile>) -> Self {
+        self.lock_txn_files = lock_txn_files;
+        self
+    }
+
+    pub fn l0_tbls(mut self, l0_tbls: Vec<L0Table>) -> Self {
+        self.l0_tbls = l0_tbls;
+        self
+    }
+
+    pub fn lv_tbls(mut self, cf: usize, level: usize, tbls: Vec<SsTable>) -> Self {
+        let cfs = self
+            .cfs
+            .get_or_insert_with(|| [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]);
+        cfs[cf].set_level(LevelHandler::new(level, tbls));
         self
     }
 }
