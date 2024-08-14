@@ -47,16 +47,15 @@ use crate::{
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader, SchemaFile,
             GLOBAL_COMMON_HANDLE_END,
         },
+        file::{File, InMemFile, LocalFile},
         get_tables_in_range,
-        sstable::{
-            self, builder::TableBuilderOptions, File, InMemFile, L0Builder, LocalFile, SsTable,
-        },
+        sstable::{self, builder::TableBuilderOptions, L0Builder, SsTable},
         table::TableExt,
         ChecksumType, InnerKey,
     },
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        RemoteCompaction,
+        RemoteCompaction, TableError,
     },
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
 };
@@ -568,6 +567,9 @@ impl Engine {
             }
             Some(CompactionPriority::ColumnarMajor { .. }) => {
                 self.trigger_columnar_major_compaction(&shard)
+            }
+            Some(CompactionPriority::ColumnarClear) => {
+                self.trigger_remove_columnar_compaction(&shard)
             }
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
@@ -1408,6 +1410,38 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
+    pub(crate) fn trigger_remove_columnar_compaction(
+        &self,
+        shard: &Shard,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        let data = shard.get_data();
+        if data.col_levels.levels.iter().all(|l| l.files.is_empty()) {
+            store_bool(&shard.compacting, false);
+            return None;
+        }
+        let mut old_columnar_tables = vec![];
+        data.col_levels.levels.iter().for_each(|l| {
+            l.files.iter().for_each(|f| {
+                old_columnar_tables.push((l.level, f.id()));
+            })
+        });
+        let mut req = self.new_compact_request_with_shard(shard);
+        let columnar_major_compaction = ColumnarMajorCompaction {
+            safe_ts: 0,
+            l0_tables: vec![],
+            ln_tables: vec![],
+            blob_tables: vec![],
+            old_columnar_tables,
+            schema_file_id: 0,
+            snap_version: 0,
+            columnar_config: self.opts.columnar_build_options,
+        };
+        req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
+        info!("start remove columnar for {}", tag);
+        Some(self.comp_client.compact(req))
+    }
+
     pub(crate) fn trigger_l0_to_columnar(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -1450,6 +1484,7 @@ impl Engine {
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
         if data.schema_file.is_none() {
+            store_bool(&shard.compacting, false);
             warn!(
                 "trigger_major_compaction: no schema file found for {}, skip",
                 shard.tag()
@@ -1680,6 +1715,7 @@ pub(crate) enum CompactionPriority {
     ColumnarL0 { score: f64 },
     ColumnarL1 { score: f64 },
     ColumnarMajor { score: f64 },
+    ColumnarClear,
 }
 
 impl CompactionPriority {
@@ -1695,6 +1731,7 @@ impl CompactionPriority {
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
             CompactionPriority::ColumnarMajor { score } => *score,
+            CompactionPriority::ColumnarClear => f64::MAX,
         }
     }
 
@@ -1710,6 +1747,7 @@ impl CompactionPriority {
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
             CompactionPriority::ColumnarMajor { .. } => -1,
+            CompactionPriority::ColumnarClear => -1,
         }
     }
 
@@ -1725,6 +1763,7 @@ impl CompactionPriority {
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
             CompactionPriority::ColumnarMajor { .. } => -1,
+            CompactionPriority::ColumnarClear => -1,
         }
     }
 }
@@ -2416,12 +2455,7 @@ fn compact_destroy_range_for_columnar(
                 continue;
             }
             let schema = schema_file.get_table(table_id).unwrap();
-            let reader = ColumnarTableReader::new(
-                &columnar_file,
-                table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
+            let reader = ColumnarTableReader::new(&columnar_file, schema.clone());
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             compact_reader.set_unbounded_handle_range()?;
@@ -2659,12 +2693,7 @@ fn compact_truncate_ts_for_columnar(
         );
         for table_id in overlap_tables {
             let schema = schema_file.get_table(table_id).unwrap();
-            let reader = ColumnarTableReader::new(
-                &columnar_file,
-                table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
+            let reader = ColumnarTableReader::new(&columnar_file, schema.clone());
             let mut truncate_ts_reader =
                 ColumnarTruncateTsReader::new(Box::new(reader), schema, truncate_ts);
             truncate_ts_reader.set_unbounded_handle_range()?;
@@ -2925,12 +2954,7 @@ fn compact_trim_over_bound_for_columnar(
                 continue;
             }
             let schema = schema_file.get_table(table_id).unwrap();
-            let reader = ColumnarTableReader::new(
-                &columnar_file,
-                table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
+            let reader = ColumnarTableReader::new(&columnar_file, schema.clone());
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
             if schema.is_common_handle() {
@@ -3657,6 +3681,17 @@ fn columnar_major_compact(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version);
+    if major_compaction.snap_version == 0 {
+        let columnar_changes = ret.mut_columnar_change();
+        for &(level, file_id) in major_compaction.old_columnar_tables.iter() {
+            let mut tbl_delete = pb::TableDelete::new();
+            tbl_delete.set_cf(0);
+            tbl_delete.set_level(level as u32);
+            tbl_delete.set_id(file_id);
+            columnar_changes.mut_table_deletes().push(tbl_delete);
+        }
+        return Ok(ret);
+    }
     // Set row l0s for filter the new flushed l0 tables during apply major
     // compaction
     ret.set_row_l0s(major_compaction.l0_tables.clone());
@@ -3961,12 +3996,7 @@ fn compact_columnar_l0_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &col_tbls {
-            let reader = ColumnarTableReader::new(
-                columnar_file,
-                table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
+            let reader = ColumnarTableReader::new(columnar_file, schema.clone());
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -4092,12 +4122,7 @@ fn compact_columnar_l1_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {
-            let reader = ColumnarTableReader::new(
-                columnar_file,
-                table_id,
-                schema.columns.clone(),
-                schema.txn_id_column.is_some(),
-            );
+            let reader = ColumnarTableReader::new(columnar_file, schema.clone());
             readers.push(Box::new(reader));
         }
         let concat_reader = ColumnarConcatReader::new(&l2_tbls, schema.clone());
@@ -4323,6 +4348,14 @@ impl CompactRunner {
             }
             Some(Err(CompactionNotRetryable(e))) => {
                 error!("shard {} compaction failed {}, not retryable", tag, e);
+            }
+            Some(Err(TableError(table::Error::SchemaOutOfDate(e)))) => {
+                error!("shard {} decode row to columnar failed {}", tag, e);
+                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if let Some(schema_file) = shard.get_schema_file() {
+                        shard.set_outdated_schema_ver(schema_file.get_version());
+                    }
+                }
             }
             Some(Err(e)) => {
                 error!("shard {} compaction failed {}, retrying", tag, e);
