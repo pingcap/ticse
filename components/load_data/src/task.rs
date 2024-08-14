@@ -1024,6 +1024,7 @@ impl LoadTaskWorker {
         }
 
         self.try_recv_reader(check_point_store_guard)?;
+        if !self.reader_errs.is_empty() {
             return Err(self.reader_errs.pop().unwrap());
         }
         Ok(())
