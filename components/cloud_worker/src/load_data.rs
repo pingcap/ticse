@@ -461,7 +461,7 @@ impl LoadDataManager {
 
         let interval = Duration::from_secs(3);
         let mut ticker = tokio::time::interval(interval);
-        let mut file_count = 0;
+        let mut file_count: Option<usize> = None;
         loop {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             scheduler
@@ -474,7 +474,7 @@ impl LoadDataManager {
             let flush_states = fut.await.unwrap();
             match flush_states {
                 FlushStates::FlushFileCount { flush_file_count } => {
-                    file_count = flush_file_count;
+                    file_count = Some(flush_file_count);
                     ticker.tick().await;
                 }
                 FlushStates::FlushResult { flush_result } => {

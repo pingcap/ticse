@@ -115,7 +115,7 @@ pub enum LoadTaskMsg {
         compression_type: u8,
     },
     Flush {
-        flush_file_count: usize,
+        flush_file_count: Option<usize>,
         cb: Box<dyn FnOnce(FlushStates) + Send>,
     },
     Cleanup,
@@ -523,8 +523,7 @@ impl LoadTaskWorker {
                     flush_file_count,
                     cb,
                 } => {
-                    let mut flush_file_count = flush_file_count;
-
+                    let file_count;
                     if self.scheduler.is_canceled() {
                         warn!("{} is canceled, skip flush", self.task_ctx.task_id);
                         let flush_result = FlushResult {
@@ -548,46 +547,41 @@ impl LoadTaskWorker {
                         continue;
                     }
 
-                    let check_point_store_mutex = Arc::clone(&self.check_point_store);
-                    let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-                    if flush_file_count != 0 {
-                        if let Err(err) = self.try_recv_reader(&mut check_point_store_guard) {
-                            error!("{} failed to flush {:?}", self.task_ctx.task_id, err);
-                            self.scheduler.cancel(err.to_string());
-                            let flush_result = FlushResult {
-                                flushed_chunk_ids: HashMap::new(),
-                                canceled: true,
-                                finished: false,
-                                error: self.scheduler.error_msg(),
-                            };
-                            cb(FlushStates::FlushResult { flush_result });
-                            continue;
+                    match flush_file_count {
+                        Some(flush_file_count) => {
+                            if self.file_idx < flush_file_count {
+                                let checkpoint_store_mutex = Arc::clone(&self.check_point_store);
+                                let mut checkpoint_store_guard =
+                                    checkpoint_store_mutex.lock().unwrap();
+                                if let Err(err) = self.flush(&mut checkpoint_store_guard) {
+                                    error!("{} failed to flush {:?}", self.task_ctx.task_id, err);
+                                    self.scheduler.cancel(err.to_string());
+                                    let flush_result = FlushResult {
+                                        flushed_chunk_ids: HashMap::new(),
+                                        canceled: true,
+                                        finished: false,
+                                        error: self.scheduler.error_msg(),
+                                    };
+                                    cb(FlushStates::FlushResult { flush_result });
+                                    continue;
+                                }
+                            }
+                            file_count = flush_file_count;
                         }
-                    } else {
-                        let result = self.flush(&mut check_point_store_guard);
-                        if let Err(err) = result {
-                            error!("{} failed to flush {:?}", self.task_ctx.task_id, err);
-                            self.scheduler.cancel(err.to_string());
-                            let flush_result = FlushResult {
-                                flushed_chunk_ids: HashMap::new(),
-                                canceled: true,
-                                finished: false,
-                                error: self.scheduler.error_msg(),
-                            };
-                            cb(FlushStates::FlushResult { flush_result });
-                            continue;
+                        None => {
+                            file_count =
+                                self.file_idx + if self.kv_pairs.is_empty() { 0 } else { 1 };
+                            info!(
+                                "{} flush memory buffer, got file count {}",
+                                self.task_ctx.task_id, file_count
+                            );
                         }
-                        flush_file_count = result.unwrap();
-                        info!(
-                            "{} flush memory buffer, got file count {}",
-                            self.task_ctx.task_id, flush_file_count
-                        );
                     }
 
-                    if self.readers.len() + self.reader_errs.len() >= flush_file_count {
+                    if self.readers.len() + self.reader_errs.len() >= file_count {
                         info!(
                             "{} has flushed file count {}",
-                            self.task_ctx.task_id, flush_file_count
+                            self.task_ctx.task_id, file_count
                         );
                         let flush_result = FlushResult {
                             flushed_chunk_ids: self.scheduler.get_flushed_chunks(),
@@ -597,7 +591,9 @@ impl LoadTaskWorker {
                         };
                         cb(FlushStates::FlushResult { flush_result });
                     } else {
-                        cb(FlushStates::FlushFileCount { flush_file_count });
+                        cb(FlushStates::FlushFileCount {
+                            flush_file_count: file_count,
+                        });
                     }
                 }
                 LoadTaskMsg::Cleanup => {

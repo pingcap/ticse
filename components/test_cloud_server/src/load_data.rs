@@ -144,7 +144,7 @@ where
         );
     }
 
-    let mut file_count = 0;
+    let mut file_count: Option<usize> = None;
     let ok = try_wait(
         || {
             assert!(
@@ -163,7 +163,7 @@ where
             let flush_states = block_on(fut).unwrap();
             match flush_states {
                 FlushStates::FlushFileCount { flush_file_count } => {
-                    file_count = flush_file_count;
+                    file_count = Some(flush_file_count);
                     false
                 }
                 FlushStates::FlushResult { flush_result } => {
