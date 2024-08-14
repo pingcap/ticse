@@ -460,6 +460,7 @@ async fn run_gc_worker(
     txn_chunks: Arc<DashMap<u64, TxnChunkEntry>>,
     config: TxnChunkManagerConfig,
 ) {
+    info!("run gc worker"; "config" => ?config);
     loop {
         tokio::time::sleep(config.gc_interval.0).await;
         let now = Instant::now_coarse();
