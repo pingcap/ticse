@@ -464,7 +464,7 @@ test-cloud-engine:
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client \
 		--tests
-	carge test -p tikv cse_tests --tests
+	cargo test -p tikv cse_tests --tests
 
 test-cloud-engine-integration:
 	# --test-threads=2 to limit work loads for stability.

@@ -686,7 +686,7 @@ mod cse_tests {
         ];
 
         let mem_tbl = CfTable::new();
-        write_mem_tbl(&kb, snap, &mem_tbl, &data);
+        write_mem_tbl(kb, snap, &mem_tbl, &data);
         mem_tbl
     }
 
@@ -696,7 +696,7 @@ mod cse_tests {
     /// 3. `min_commit_ts` > `start_ts.
     fn write_more_mem_data(kb: &KeyBuilder, snap: &SnapAccess, mem_tbl: &CfTable, start_ts: u64) {
         let data = [(3, 4000, false, start_ts), (7, 4000, false, start_ts)];
-        write_mem_tbl(&kb, snap, mem_tbl, &data);
+        write_mem_tbl(kb, snap, mem_tbl, &data);
     }
 
     fn write_mem_tbl(
