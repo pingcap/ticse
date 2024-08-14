@@ -462,6 +462,8 @@ impl SnapAccessCore {
             ts
         } else if CF_MANAGED[cf] && self.managed_ts != 0 {
             self.managed_ts
+        } else if !CF_MANAGED[cf] {
+            self.get_mem_table_version()
         } else {
             u64::MAX
         }

@@ -166,13 +166,9 @@ impl<S: Snapshot> CloudStore<S> {
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
         let mut stats = Statistics::default();
-        let mut iter = self.snapshot.new_iterator(
-            LOCK_CF,
-            false,
-            false,
-            Some(self.snapshot.get_mem_table_version()),
-            self.fill_cache,
-        );
+        let mut iter = self
+            .snapshot
+            .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
         if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
         }
@@ -303,13 +299,7 @@ impl CloudStoreScanner {
         output_delete: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
-        let lock_iter = snap.new_iterator(
-            LOCK_CF,
-            desc,
-            false,
-            Some(snap.get_mem_table_version()),
-            fill_cache,
-        );
+        let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
         let iter = snap.new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache);
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         Ok(Self {
