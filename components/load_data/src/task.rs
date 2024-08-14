@@ -877,6 +877,7 @@ impl LoadTaskWorker {
                     return Err(Error::RocksDBError(e));
                 }
             }
+            db.lock().unwrap().compact_range(None, None);
         }
 
         let mut sst_metas = vec![];
