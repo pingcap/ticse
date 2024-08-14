@@ -83,7 +83,7 @@ pub struct LoadTaskWorker {
     ctx: LoadDataContext,
     task_ctx: TaskContext,
     task_dir: PathBuf,
-    db: Option<Arc<Mutex<DB>>>,
+    db: Option<Arc<DB>>,
     kv_pairs: Vec<KvPair>,
     in_mem_size: usize,
     file_idx: usize,
@@ -447,8 +447,9 @@ impl LoadTaskWorker {
 
         let db = if config.use_rocksdb {
             let db_path = task_dir.join("db");
-            let db = DB::open_default(db_path.to_str().unwrap()).unwrap();
-            Some(Arc::new(Mutex::new(db)))
+            Some(Arc::new(
+                DB::open_default(db_path.to_str().unwrap()).unwrap(),
+            ))
         } else {
             None
         };
@@ -870,14 +871,14 @@ impl LoadTaskWorker {
         self.flush(&mut check_point_store_guard)?;
 
         if let Some(db) = &self.db {
-            match db.lock().unwrap().flush(true) {
+            match db.flush(true) {
                 Ok(_) => {}
                 Err(e) => {
                     error!("{} flush db failed {:?}", self.task_ctx.task_id, e);
                     return Err(Error::RocksDBError(e));
                 }
             }
-            db.lock().unwrap().compact_range(None, None);
+            db.compact_range(None, None);
         }
 
         let mut sst_metas = vec![];
@@ -981,16 +982,13 @@ impl LoadTaskWorker {
         let file_idx = self.file_idx;
         self.file_idx += 1;
         self.scheduler.set_flushed_files(self.file_idx);
-        let db = match &self.db {
-            Some(db) => Some(Arc::clone(&db)),
-            None => None,
-        };
+        let db = self.db.as_ref().map(|db| db.clone());
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
             if db.is_some() {
                 let res: std::prelude::v1::Result<(), Error> =
-                    flush_to_rocksdb(kv_pairs, task_ctx, &db.unwrap().lock().unwrap());
+                    flush_to_rocksdb(kv_pairs, task_ctx, &db.unwrap());
                 info!(
                     "{} flush to rocksdb {} takes {:?}",
                     task_id,
@@ -1196,8 +1194,7 @@ impl LoadTaskWorker {
         let mut sent_count = 0;
         let mut recv_count = 0;
         let db = self.db.clone().unwrap();
-        let lock_db = db.lock().unwrap();
-        let mut db_iter = lock_db.iter();
+        let mut db_iter = db.iter();
 
         let mut errs = vec![];
         loop {
