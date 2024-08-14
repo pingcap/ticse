@@ -519,7 +519,10 @@ impl LoadTaskWorker {
                         self.scheduler.cancel(err.to_string());
                     }
                 }
-                LoadTaskMsg::Flush { flush_file_count, cb } => {
+                LoadTaskMsg::Flush {
+                    flush_file_count,
+                    cb,
+                } => {
                     let mut flush_file_count = flush_file_count;
 
                     if self.scheduler.is_canceled() {
