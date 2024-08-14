@@ -330,8 +330,12 @@ impl Debug for SnapAccess {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "snap access {}, seq: {}, meta: {}, data: {:?}",
-            self.tag, self.write_sequence, self.meta_seq, self.data
+            "snap access {}, seq: {}, meta: {}, data: {:?}, mem_tbl_ver: {}",
+            self.tag,
+            self.write_sequence,
+            self.meta_seq,
+            self.data,
+            self.get_mem_table_version()
         )
     }
 }
@@ -641,9 +645,7 @@ impl SnapAccessCore {
             }
         }
         for mem_tbl in &self.data.mem_tbls {
-            for iter in mem_tbl.get_cf(cf).new_iterators(reversed) {
-                iters.push(iter);
-            }
+            iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {

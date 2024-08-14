@@ -368,12 +368,14 @@ pub mod test_util {
             OwnedInnerKey::new(v.into())
         }
 
+        // `set_table_id` before use.
         pub fn i_to_outer_table_key(&self, i: usize) -> Vec<u8> {
             let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
             key.extend_from_slice(&encode_row_key(self.table_id.unwrap(), i as i64));
             key
         }
 
+        // `set_table_id` before use.
         pub fn i_to_table_key(&self, i: usize) -> Vec<u8> {
             encode_row_key(self.table_id.unwrap(), i as i64)
         }
