@@ -31,7 +31,7 @@ use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
-use rocksdb::{Writable, WriteBatch, DB};
+use rocksdb::{DBIterator, Writable, WriteBatch, DB};
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
 use tikv_util::{
@@ -877,11 +877,19 @@ impl LoadTaskWorker {
 
         if check_point_store_guard.get_state() == LoadDataWorkerState::BuildingSst {
             // Begin to build sst.
-            self.build_sst(
-                &mut check_point_store_guard,
-                &mut sst_metas,
-                compression_type,
-            )?;
+            if self.config.use_rocksdb {
+                self.build_sst_from_rocksdb(
+                    &mut check_point_store_guard,
+                    &mut sst_metas,
+                    compression_type,
+                )?;
+            } else {
+                self.build_sst(
+                    &mut check_point_store_guard,
+                    &mut sst_metas,
+                    compression_type,
+                )?;
+            }
             check_point_store_guard
                 .flush_check_point_ctx_with_state(LoadDataWorkerState::IngestingSst)?;
         }
@@ -1145,6 +1153,106 @@ impl LoadTaskWorker {
         Ok(())
     }
 
+    fn build_sst_from_rocksdb(
+        &mut self,
+        check_point_store_guard: &mut MutexGuard<'_, LocalFileCheckPointStorage>,
+        sst_metas: &mut Vec<SstMeta>,
+        compression_type: u8,
+    ) -> Result<()> {
+        if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
+            debug!(
+                "{} has {} not yet flushed kv pairs, {} unhandled files",
+                self.task_ctx.task_id,
+                self.kv_pairs.len(),
+                self.file_idx - self.readers.len()
+            );
+            return Err(Error::CheckError(format!(
+                "{} has {} not yet flushed kv pairs, {} unhandled files",
+                self.task_ctx.task_id,
+                self.kv_pairs.len(),
+                self.file_idx - self.readers.len()
+            )));
+        }
+
+        if self.readers.is_empty() {
+            info!("{} build empty data", self.task_ctx.task_id);
+            self.scheduler.set_finished(vec![]);
+            return Ok(());
+        }
+
+        info!("{} start build sst", self.task_ctx.task_id);
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let mut sent_count = 0;
+        let mut recv_count = 0;
+        let db = self.db.clone().unwrap();
+        let lock_db = db.lock().unwrap();
+        let mut db_iter = lock_db.iter();
+
+        let mut errs = vec![];
+        loop {
+            match db_iter.valid() {
+                Err(e) => return Err(Error::RocksDBError(e)),
+                Ok(valid) => {
+                    if !valid {
+                        break;
+                    }
+                }
+            }
+            let batch = self.read_batch_from_rocksdb(&mut db_iter)?;
+            if self.scheduler.is_canceled() {
+                break;
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let file_id = self.alloc_file_id();
+            if let Err(err) = file_id {
+                errs.push(err);
+                break;
+            }
+            self.spawn_build_file(file_id.unwrap(), batch, tx.clone(), compression_type);
+            sent_count += 1;
+            if sent_count > CREATE_FILE_CONCURRENCY {
+                recv_count += 1;
+                match rx.recv().unwrap() {
+                    Err(err) => {
+                        errs.push(err);
+                        break;
+                    }
+                    Ok(sst_meta) => {
+                        sst_metas.push(sst_meta);
+                        self.scheduler.add_created_files_count();
+                    }
+                }
+            }
+        }
+        for _ in 0..(sent_count - recv_count) {
+            match rx.recv().unwrap() {
+                Err(err) => {
+                    error!("{} create file failed {}", self.task_ctx.task_id, err);
+                    errs.push(err);
+                }
+                Ok(sst_meta) => {
+                    sst_metas.push(sst_meta);
+                    self.scheduler.add_created_files_count();
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs.pop().unwrap());
+        }
+        // if !merge_iter.duplicated_entries.is_empty() {
+        //     info!(
+        //         "got {} duplicated entries, size {}",
+        //         merge_iter.duplicated_entries.len(),
+        //         merge_iter.duplicated_entries_size
+        //     );
+        // }
+        info!("{} finish build", self.task_ctx.task_id);
+        check_point_store_guard.update_build_result(sst_metas.clone(), vec![])?;
+        Ok(())
+    }
+
     fn spawn_build_file(
         &self,
         file_id: u64,
@@ -1252,6 +1360,40 @@ impl LoadTaskWorker {
             merge_iter.next()?;
         }
         Ok(buf)
+    }
+
+    fn read_batch_from_rocksdb(&mut self, db_iter: &mut DBIterator<&DB>) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(self.config.sst_file_size);
+        let mut pre_table_id = 0;
+        loop {
+            match db_iter.valid() {
+                Err(e) => return Err(Error::RocksDBError(e)),
+                Ok(false) => return Ok(buf),
+                Ok(true) => {
+                    let key = db_iter.key();
+                    let key_len = key.len();
+                    let val = db_iter.value();
+                    let val_len = val.len();
+                    if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
+                        return Ok(buf);
+                    }
+                    let table_id = if key.starts_with(table::TABLE_PREFIX) {
+                        table::decode_table_id(key).unwrap()
+                    } else {
+                        table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
+                    };
+                    if pre_table_id != 0 && pre_table_id != table_id {
+                        return Ok(buf);
+                    }
+                    pre_table_id = table_id;
+                    buf.put_u16_le(key_len as u16);
+                    buf.extend_from_slice(key);
+                    buf.put_u32_le(val_len as u32);
+                    buf.extend_from_slice(val);
+                    _ = db_iter.next();
+                }
+            }
+        }
     }
 
     fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
