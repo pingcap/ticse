@@ -126,7 +126,7 @@ impl<S: Snapshot> CloudStore<S> {
         tikv_util::set_current_region(snap.get_id());
 
         let raw_key = user_key.to_raw()?;
-        let item = snap.get(LOCK_CF, &raw_key, 0);
+        let item = snap.get(LOCK_CF, &raw_key, snap.get_mem_table_version());
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -181,9 +181,13 @@ impl<S: Snapshot> CloudStore<S> {
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
         let mut stats = Statistics::default();
-        let mut iter =
-            self.snapshot
-                .new_iterator(LOCK_CF, false, false, Some(self.start_ts), self.fill_cache);
+        let mut iter = self.snapshot.new_iterator(
+            LOCK_CF,
+            false,
+            false,
+            Some(self.snapshot.get_mem_table_version()),
+            self.fill_cache,
+        );
         if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
         }
@@ -314,7 +318,13 @@ impl CloudStoreScanner {
         output_delete: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
-        let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
+        let lock_iter = snap.new_iterator(
+            LOCK_CF,
+            desc,
+            false,
+            Some(snap.get_mem_table_version()),
+            fill_cache,
+        );
         let iter = snap.new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache);
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         Ok(Self {
@@ -494,7 +504,7 @@ impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
 }
 
 #[cfg(test)]
-mod tests {
+mod cse_tests {
     use std::sync::Arc;
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
@@ -533,6 +543,8 @@ mod tests {
         let lower_bound = hex::decode("780000017480000000000000665F728000000000000005").unwrap();
         let upper_bound = hex::decode("780000017480000000000000665F72FFFFFFFFFFFFFFFF00").unwrap();
         let start_ts: u64 = 451814633721823237;
+        let base_ver: u64 = 500;
+        let write_seq: u64 = 3152;
 
         let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
         kb.set_table_id(table_id);
@@ -547,7 +559,13 @@ mod tests {
         );
         let l0_table = build_l0_table(dfs.clone(), &kb);
         let l1_table = build_l1_table(&kb, dfs.clone());
-        let shard = build_shard(&shard_outer_start, &shard_outer_end, enable_inner_key_off);
+        let shard = build_shard(
+            &shard_outer_start,
+            &shard_outer_end,
+            enable_inner_key_off,
+            base_ver,
+            write_seq,
+        );
 
         let data = ShardDataBuilder::new(shard.range.clone())
             .lock_txn_files(vec![lock_txn_file])
@@ -786,7 +804,13 @@ mod tests {
         SsTable::new(Arc::new(file), None, true, None).unwrap()
     }
 
-    fn build_shard(outer_start: &[u8], outer_end: &[u8], enable_inner_key_off: bool) -> Shard {
+    fn build_shard(
+        outer_start: &[u8],
+        outer_end: &[u8],
+        enable_inner_key_off: bool,
+        base_ver: u64,
+        write_seq: u64,
+    ) -> Shard {
         let engine_id = 1;
         let shard_id = 1;
         let shard_ver = 10;
@@ -803,7 +827,10 @@ mod tests {
             shard_id,
             ..Default::default()
         };
-        Shard::new(engine_id, &props, shard_ver, range, opt, &master_key)
+        let shard = Shard::new(engine_id, &props, shard_ver, range, opt, &master_key);
+        shard.set_base_version(base_ver);
+        shard.set_write_sequence(write_seq);
+        shard
     }
 
     fn i_to_lock(i: usize, ver: u64, start_ts: u64, kb: &KeyBuilder) -> txn_types::Lock {

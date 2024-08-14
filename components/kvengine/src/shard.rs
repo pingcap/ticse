@@ -705,8 +705,20 @@ impl Shard {
         self.base_version.load(Ordering::Acquire)
     }
 
+    // For test only.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_base_version(&self, ver: u64) {
+        self.base_version.store(ver, Ordering::Release);
+    }
+
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence.load(Ordering::Acquire)
+    }
+
+    // For test only.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_write_sequence(&self, seq: u64) {
+        self.write_sequence.store(seq, Ordering::Release);
     }
 
     pub fn get_snap_version(&self) -> u64 {
