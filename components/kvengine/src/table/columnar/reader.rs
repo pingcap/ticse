@@ -1042,6 +1042,7 @@ pub struct ColumnarRowTableReader {
     keyspace_id: u32,
     max_col_id: i32,
     inner_key_off: usize,
+    encryption_key: Option<EncryptionKey>,
 }
 
 impl ColumnarRowTableReader {
@@ -1052,6 +1053,7 @@ impl ColumnarRowTableReader {
         iter: Box<dyn table::Iterator>,
         blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
         check_schema: bool,
+        encryption_key: Option<EncryptionKey>,
     ) -> ColumnarRowTableReader {
         let mut prefix = if inner_key_off > 0 {
             encode_row_key(schema.table_id, 0)
@@ -1089,6 +1091,7 @@ impl ColumnarRowTableReader {
             check_schema,
             max_col_id,
             inner_key_off,
+            encryption_key,
         }
     }
 
@@ -1290,7 +1293,11 @@ impl ColumnarReader for ColumnarRowTableReader {
             if value.is_blob_ref() {
                 let blob_ref = value.get_blob_ref();
                 let blob_tbl = self.blob_tbls.as_ref().unwrap().get(&blob_ref.fid).unwrap();
-                let row_value = blob_tbl.get(&blob_ref).unwrap();
+                // TODO: avoid reallocation
+                let mut decryption_buf = vec![];
+                let row_value = blob_tbl
+                    .get(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+                    .unwrap();
                 handle_row_value(&row_value)?
             } else {
                 let row_value = value.get_value();
@@ -1542,7 +1549,7 @@ pub mod tests {
         cf_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         let iter = cf_tbl.get_cf(WRITE_CF).new_iterator(false);
         let mut row_tbl_reader =
-            ColumnarRowTableReader::new(1, inner_key_off, schema.clone(), iter, None, false);
+            ColumnarRowTableReader::new(1, inner_key_off, schema.clone(), iter, None, false, None);
         let mut block = Block::new(schema);
         let mut opts = ColumnarTableBuildOptions::default();
         opts.pack_max_row_count = 8;

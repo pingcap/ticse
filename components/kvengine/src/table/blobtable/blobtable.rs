@@ -3,13 +3,14 @@ use std::{cmp, collections::HashMap, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
+use cloud_encryption::EncryptionKey;
 
 use super::{builder::*, BlobRef};
 use crate::{
     error::IoContext,
     table::{
-        file::File, ChecksumType, Error, InnerKey, Result, LZ4_COMPRESSION, NO_COMPRESSION,
-        ZSTD_COMPRESSION,
+        file::File, sstable::PROP_KEY_ENCRYPTION_VER, ChecksumType, Error, InnerKey, Result,
+        LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
     },
 };
 
@@ -20,6 +21,7 @@ pub struct BlobTable {
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
+    pub(crate) encryption_ver: u32,
 }
 
 impl BlobTable {
@@ -39,6 +41,7 @@ impl BlobTable {
         let mut prop_slice = props_data.chunk();
         let mut smallest_key = Bytes::new();
         let mut biggest_key = Bytes::new();
+        let mut encryption_ver = 0;
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
@@ -46,6 +49,8 @@ impl BlobTable {
                 smallest_key = Bytes::copy_from_slice(val);
             } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 biggest_key = Bytes::copy_from_slice(val);
+            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+                encryption_ver = LittleEndian::read_u32(val);
             }
         }
         Ok(Self {
@@ -54,6 +59,7 @@ impl BlobTable {
             footer,
             smallest_key,
             biggest_key,
+            encryption_ver,
         })
     }
 
@@ -69,6 +75,7 @@ impl BlobTable {
             ..footer.properties_offset as usize + footer.properties_len(size)];
         let mut smallest_key = Bytes::new();
         let mut biggest_key = Bytes::new();
+        let mut encryption_ver = 0;
         while !props_data.is_empty() {
             let (key, val, remain) = parse_prop_data(props_data);
             props_data = remain;
@@ -76,6 +83,8 @@ impl BlobTable {
                 smallest_key = Bytes::copy_from_slice(val);
             } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 biggest_key = Bytes::copy_from_slice(val);
+            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+                encryption_ver = LittleEndian::read_u32(val);
             }
         }
         Ok(Self {
@@ -84,10 +93,16 @@ impl BlobTable {
             footer,
             smallest_key,
             biggest_key,
+            encryption_ver,
         })
     }
 
-    pub fn get(&self, blob_ref: &BlobRef) -> Result<Vec<u8>> {
+    pub fn get(
+        &self,
+        blob_ref: &BlobRef,
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<u8>> {
         let data = self
             .file
             .as_ref()
@@ -96,16 +111,28 @@ impl BlobTable {
                 blob_ref.offset as u64,
                 blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
             )?;
+        let mut data_slice = data.chunk();
+        if let Some(encryption_key) = &encryption_key {
+            decryption_buf.truncate(0);
+            encryption_key.decrypt(
+                &data,
+                self.id(),
+                blob_ref.offset,
+                self.encryption_ver,
+                decryption_buf,
+            );
+            data_slice = decryption_buf;
+        }
         let mut decompressed = Vec::with_capacity(blob_ref.original_len as usize);
         if self.decompress(
-            &data,
+            data_slice,
             blob_ref.len,
             blob_ref.original_len,
             &mut decompressed,
         )? {
             Ok(decompressed)
         } else {
-            Ok(data[BLOB_ENTRY_VALUE_OFFSET..].to_vec())
+            Ok(data_slice[BLOB_ENTRY_VALUE_OFFSET..].to_vec())
         }
     }
 
@@ -117,10 +144,26 @@ impl BlobTable {
         &'a self,
         blob_ref: &BlobRef,
         need_decompress: bool,
+        need_decrypt: bool,
         buf: &'a mut Vec<u8>,
+        decryption_buf: &'a mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
     ) -> Result<&[u8]> {
-        let data = &self.preloaded_data.as_ref().unwrap()[blob_ref.offset as usize
+        let mut data = &self.preloaded_data.as_ref().unwrap()[blob_ref.offset as usize
             ..blob_ref.offset as usize + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
+        if let Some(encryption_key) = &encryption_key {
+            if need_decrypt {
+                decryption_buf.truncate(0);
+                encryption_key.decrypt(
+                    data,
+                    self.id(),
+                    blob_ref.offset,
+                    self.encryption_ver,
+                    decryption_buf,
+                );
+                data = decryption_buf;
+            }
+        }
         if need_decompress && self.decompress(data, blob_ref.len, blob_ref.original_len, buf)? {
             Ok(buf.as_slice())
         } else {
@@ -316,7 +359,7 @@ mod tests {
     #[test]
     fn test_basic() {
         let mut rng = rand::thread_rng();
-        let mut builder = super::BlobTableBuilder::new(0, NO_COMPRESSION, 0, 0);
+        let mut builder = super::BlobTableBuilder::new(0, NO_COMPRESSION, 0, 0, None);
         let mut test_data = Vec::new();
         let meta: u8 = 0;
 
@@ -332,9 +375,9 @@ mod tests {
 
         let file = InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
-
+        let mut decryption_buf = vec![];
         for td in test_data {
-            let blob = table.get(&td.blob_ref).unwrap();
+            let blob = table.get(&td.blob_ref, &mut decryption_buf, None).unwrap();
             assert_eq!(td.blob.as_bytes(), blob);
         }
 
@@ -344,7 +387,7 @@ mod tests {
 
     #[test]
     fn test_prefetcher() {
-        let mut builder = super::BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0);
+        let mut builder = super::BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, None);
         let mut offsets = Vec::new();
         for i in 0..100 {
             let key_str = format!("key_{:03}", i);

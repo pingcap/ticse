@@ -3158,6 +3158,7 @@ fn compact_for_cf(
     // Owns the decompressed blob value while reading from the orginal blob
     // table, to reduce the memory re-allocation.
     let mut decompressed_blob_buf = vec![];
+    let mut decryption_buf = vec![];
     let mut blob_table_builder = if let Some(config) = bt_config {
         cur_blob_table_id = allocate_id();
         Some((
@@ -3167,6 +3168,7 @@ fn compact_for_cf(
                 config.compression_type,
                 compression_lvl,
                 config.min_blob_size,
+                ctx.encryption_key.clone(),
             ),
         ))
     } else {
@@ -3274,6 +3276,13 @@ fn compact_for_cf(
                             shard_id, blob_ref.fid, key,
                         )
                     });
+                    // If the encryption ver is changed, we should decrypt the blob value and
+                    // encrypt with the new encryption ver.
+                    let need_re_encrypt = if let Some(encryption_key) = &ctx.encryption_key {
+                        blob_table.encryption_ver != encryption_key.current_ver
+                    } else {
+                        false
+                    };
                     if blob_table.compression_tp() != bt_config.compression_type
                         || blob_table.compression_lvl() != compression_lvl
                         || blob_table.min_blob_size() != bt_config.min_blob_size
@@ -3286,7 +3295,10 @@ fn compact_for_cf(
                         .get_from_preloaded(
                             &blob_ref,
                             need_recompress_blob,
+                            need_re_encrypt,
                             &mut decompressed_blob_buf,
+                            &mut decryption_buf,
+                            ctx.encryption_key.clone(),
                         )
                         .unwrap();
                     // The value needs to be added to the blob table, if:
@@ -3302,6 +3314,7 @@ fn compact_for_cf(
                             key,
                             blob_or_compressed_blob,
                             Some(blob_ref.original_len),
+                            need_re_encrypt,
                         );
                         sst_builder.add(key, &val, Some(new_blob_ref));
                     } else {
@@ -3668,6 +3681,7 @@ fn transform_for_columnar(
                 iter,
                 blob_tbls.clone(),
                 true,
+                ctx.encryption_key.clone(),
             );
             columnar_readers.push(Box::new(reader));
         }
@@ -3901,6 +3915,7 @@ fn convert_row_file_to_columnar_file(
                     iter,
                     None,
                     true,
+                    ctx.encryption_key.clone(),
                 );
                 columnar_readers.push(Box::new(reader));
             }

@@ -480,8 +480,10 @@ impl SnapAccessCore {
                     self.tag, key, blob_ref.fid
                 )
             });
+        // TODO: avoid reallocation
+        let mut decryption_buf = vec![];
         blob_table
-            .get(&blob_ref)
+            .get(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
             .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
@@ -1241,6 +1243,7 @@ impl SnapAccessCore {
                     iter,
                     None,
                     false,
+                    self.encryption_key.clone(),
                 );
                 readers.push(Box::new(row_reader));
             }
@@ -1255,6 +1258,7 @@ impl SnapAccessCore {
                     iter,
                     None,
                     false,
+                    self.encryption_key.clone(),
                 );
                 readers.push(Box::new(row_reader));
             }
