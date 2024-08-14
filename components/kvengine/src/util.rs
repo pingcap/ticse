@@ -385,7 +385,6 @@ pub mod test_util {
             format!("val{:06}", i)
         }
 
-        #[inline]
         pub fn i_to_val_with_ver(&self, i: usize, ver: u64) -> String {
             format!("val{:06}-{}", i, ver)
         }

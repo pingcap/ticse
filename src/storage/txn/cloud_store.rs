@@ -520,15 +520,21 @@ mod cse_tests {
             memtable::{CfTable, WriteBatch},
             sstable::{L0Builder, L0Table, SsTable},
             ChecksumType, InnerKey, NoPrefixKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
-            TxnFileId, Value, BIT_DELETE, LZ4_COMPRESSION, OP_PUT,
+            TxnFileId, Value, LZ4_COMPRESSION, OP_PUT,
         },
         util::test_util::KeyBuilder,
         Shard, ShardDataBuilder, ShardRange, SnapAccess, LOCK_CF,
     };
+    use rfstore::store::RegionSnapshot;
     use test_util::init_log_for_test;
-    use txn_types::{Key, LockType, TimeStamp};
+    use tikv_kv::Statistics;
+    use txn_types::{Key, LockType, TimeStamp, TsSet};
 
-    use crate::storage::txn::CloudStoreScanner;
+    use crate::storage::{
+        mvcc, txn,
+        txn::{ErrorInner, Result},
+        CloudStore, Store,
+    };
 
     const KEYSPACE_ID: u32 = 1;
 
@@ -549,6 +555,9 @@ mod cse_tests {
         let mut kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
         kb.set_table_id(table_id);
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+
+        let lower_bound_key = Key::from_raw(&lower_bound);
+        let upper_bound_key = Key::from_raw(&upper_bound);
 
         let lock_txn_file = build_lock_txn_file(
             dfs.clone(),
@@ -579,47 +588,108 @@ mod cse_tests {
         let data = ShardDataBuilder::from_data(shard.get_data())
             .mem_tbls(vec![mem_tbl.clone()])
             .build();
-        shard.set_data(data);
+        shard.set_data(data.clone());
         let snap = shard.new_snap_access();
 
-        let lower_bound_key = Key::from_raw(&lower_bound);
-        let upper_bound_key = Key::from_raw(&upper_bound);
-        let has_lock = snap.print_lock_cf(
-            lower_bound.clone().into(),
-            upper_bound.clone().into(),
-            &txn_types::TsSet::Empty,
-        );
-        assert!(has_lock);
+        let mut stats = Statistics::default();
+        let key7 = kb.i_to_outer_table_key(7);
+        let key7_ts: u64 = 451814633721823237;
 
+        // Check txn file lock.
+        {
+            let store = CloudStore::new(
+                RegionSnapshot::from_snapshot(snap.clone()),
+                start_ts,
+                TsSet::default(),
+                false,
+            );
+
+            let res = store.get(&Key::from_raw(&key7), &mut stats);
+            assert_is_txn_file_locked(res, &key7, key7_ts, "get");
+
+            let res = store.check_locks_in_range(&lower_bound, &upper_bound);
+            assert_is_txn_file_locked(res, &key7, key7_ts, "check_locks_in_range");
+
+            let mut scanner = store
+                .scanner(
+                    false,
+                    false,
+                    false,
+                    Some(lower_bound_key.clone()),
+                    Some(upper_bound_key.clone()),
+                )
+                .unwrap();
+            let res = scanner.init();
+            assert_is_txn_file_locked(res, &key7, key7_ts, "scan");
+        }
+
+        // Write more locks to mem table.
         write_more_mem_data(&kb, &snap, &mem_tbl, start_ts);
         let snap = shard.new_snap_access();
-        let has_lock = snap.print_lock_cf(
-            lower_bound.into(),
-            upper_bound.into(),
-            &txn_types::TsSet::Empty,
-        );
-        assert!(has_lock);
 
-        let mut scanner = CloudStoreScanner::new(
-            snap,
-            false,
-            false,
-            txn_types::TsSet::Empty,
-            start_ts,
-            Some(lower_bound_key),
-            Some(upper_bound_key),
-            false,
-        )
-        .unwrap();
-        let err = scanner.init().unwrap_err();
-        info!("err: {:?}", err);
-        let err_str = err.to_string();
-        assert!(
-            err_str.starts_with("key is locked"),
-            "err: {:?}, str: {}",
-            err,
-            err_str
-        );
+        // Should get the same txn file lock as the new locks are newer than mem table
+        // version.
+        {
+            let store = CloudStore::new(
+                RegionSnapshot::from_snapshot(snap.clone()),
+                start_ts,
+                TsSet::default(),
+                false,
+            );
+
+            let res = store.get(&Key::from_raw(&key7), &mut stats);
+            assert_is_txn_file_locked(res, &key7, key7_ts, "more-get");
+
+            let res = store.check_locks_in_range(&lower_bound, &upper_bound);
+            assert_is_txn_file_locked(res, &key7, key7_ts, "more-check_locks_in_range");
+
+            let mut scanner = store
+                .scanner(
+                    false,
+                    false,
+                    false,
+                    Some(lower_bound_key.clone()),
+                    Some(upper_bound_key.clone()),
+                )
+                .unwrap();
+            let res = scanner.init();
+            assert_is_txn_file_locked(res, &key7, key7_ts, "more-scan");
+        }
+
+        // Commit the txn file, and change to larger mem table version.
+        // `start_ts` is unchanged.
+        // The normal locks should be ignored as `min_commit_ts` > `start_ts`.
+        {
+            let data = ShardDataBuilder::from_data(data)
+                .lock_txn_files(vec![])
+                .build();
+            shard.set_data(data);
+            shard.set_write_sequence(write_seq + 10000);
+            let snap = shard.new_snap_access();
+
+            let store = CloudStore::new(
+                RegionSnapshot::from_snapshot(snap.clone()),
+                start_ts,
+                TsSet::default(),
+                false,
+            );
+
+            store.get(&Key::from_raw(&key7), &mut stats).unwrap();
+            store
+                .check_locks_in_range(&lower_bound, &upper_bound)
+                .unwrap();
+
+            let mut scanner = store
+                .scanner(
+                    false,
+                    false,
+                    false,
+                    Some(lower_bound_key.clone()),
+                    Some(upper_bound_key.clone()),
+                )
+                .unwrap();
+            scanner.init().unwrap();
+        }
     }
 
     fn build_lock_txn_file(
@@ -673,6 +743,23 @@ mod cse_tests {
             upper_bound,
         );
         TxnFile::new(id, vec![txn_chunk], txn_ctx).unwrap()
+    }
+
+    fn assert_is_txn_file_locked<T: std::fmt::Debug>(
+        res: Result<T>,
+        key: &[u8],
+        start_ts: u64,
+        msg: &str,
+    ) {
+        let Err(txn::Error(box ErrorInner::Mvcc(mvcc::Error(box mvcc::ErrorInner::KeyIsLocked(
+            lock_info,
+        ))))) = res
+        else {
+            panic!("{}: expect key is locked, but got {:?}", msg, res);
+        };
+        assert_eq!(lock_info.key.as_slice(), key);
+        assert_eq!(lock_info.lock_version, start_ts);
+        assert!(lock_info.is_txn_file);
     }
 
     fn build_mem_tbl(kb: &KeyBuilder, snap: &SnapAccess) -> CfTable {
@@ -738,7 +825,7 @@ mod cse_tests {
         for (i, ver, is_deleted, start_ts) in data {
             let key = kb.i_to_inner_table_key(i);
             if is_deleted {
-                let val = Value::new_with_meta_version(BIT_DELETE, ver, 0, &[]);
+                let val = Value::new_tombstone(ver);
                 builder.add(LOCK_CF, key.as_ref(), &val, None);
             } else {
                 let lock = i_to_lock(i, ver, start_ts, kb);
@@ -783,7 +870,7 @@ mod cse_tests {
         for (i, ver, is_deleted, start_ts) in data {
             let key = kb.i_to_inner_table_key(i);
             if is_deleted {
-                let val = table::Value::new_with_meta_version(BIT_DELETE, ver, 0, &[]);
+                let val = table::Value::new_tombstone(ver);
                 builder.add(key.as_ref(), &val, None);
             } else {
                 let lock = i_to_lock(i, ver, start_ts, kb);
