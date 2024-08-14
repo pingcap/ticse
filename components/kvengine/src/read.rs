@@ -1253,7 +1253,7 @@ impl SnapAccessCore {
                     self.data.inner_key_off,
                     schema.clone(),
                     iter,
-                    Some(self.data.blob_tbl_map.clone()),
+                    None,
                     false,
                 );
                 readers.push(Box::new(row_reader));
