@@ -388,7 +388,7 @@ impl TxnChunkManagerCore {
             static ref TMP_FILE_ID: AtomicU64 = AtomicU64::default();
         }
         let tmp_id = TMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
-        format!("{}.{}.tmp", chunk_id.to_string(), tmp_id)
+        format!("{}.{}.tmp", chunk_id, tmp_id)
     }
 }
 
