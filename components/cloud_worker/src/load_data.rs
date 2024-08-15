@@ -9,10 +9,7 @@ use http::{header, Method, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
     dfs,
-    table::{
-        sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
-        ChecksumType,
-    },
+    table::{ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
 use load_data::{
     check_point_storage,
@@ -23,7 +20,7 @@ use load_data::{
         CLEAN_CHECK_POINT_FILE_INTERVAL_SEC,
     },
     task::{
-        FlushResult, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
+        FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
         LoadTaskStates, LoadTaskWorker, PutChunkResult, ResourceGroupConfig, TaskContext,
     },
 };
@@ -461,21 +458,29 @@ impl LoadDataManager {
 
     pub(crate) async fn flush(&self, task_id: &str) -> FlushResult {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
-        let interval = Duration::from_secs(5);
+
+        let interval = Duration::from_secs(3);
         let mut ticker = tokio::time::interval(interval);
-        let mut file_idx = 0;
+        let mut file_count: Option<usize> = None;
         loop {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             scheduler
                 .sender
-                .send(LoadTaskMsg::Flush { file_idx, cb })
+                .send(LoadTaskMsg::Flush {
+                    flush_file_count: file_count,
+                    cb,
+                })
                 .unwrap();
-            let flush_cb_res = fut.await.unwrap();
-            if flush_cb_res.result.is_some() {
-                return flush_cb_res.result.unwrap();
+            let flush_states = fut.await.unwrap();
+            match flush_states {
+                FlushStates::FlushFileCount { flush_file_count } => {
+                    file_count = Some(flush_file_count);
+                    ticker.tick().await;
+                }
+                FlushStates::FlushResult { flush_result } => {
+                    return flush_result;
+                }
             }
-            file_idx = flush_cb_res.file_idx;
-            ticker.tick().await;
         }
     }
 
