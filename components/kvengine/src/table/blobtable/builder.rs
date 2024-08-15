@@ -138,6 +138,7 @@ pub struct BlobTableBuilder {
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
     encryption_key: Option<EncryptionKey>,
+    compressed_buf: Vec<u8>,
 }
 
 impl BlobTableBuilder {
@@ -159,6 +160,7 @@ impl BlobTableBuilder {
             smallest_key: vec![],
             biggest_key: vec![],
             encryption_key,
+            compressed_buf: vec![],
         }
     }
 
@@ -169,6 +171,7 @@ impl BlobTableBuilder {
         self.smallest_key.clear();
         self.biggest_key.clear();
         self.smallest_key.clear();
+        self.compressed_buf.clear();
     }
 
     pub fn add_blob(
@@ -194,7 +197,7 @@ impl BlobTableBuilder {
         let begin_off = self.buf.len();
         self.buf.resize(self.buf.len() + BLOB_ENTRY_META_SIZE, 0);
         let mut original_len = blob.len() as ValueLength;
-        let mut compressed_buf = vec![];
+
         let compressed_blob = if let Some(len) = already_compressed {
             original_len = len;
             blob
@@ -202,12 +205,15 @@ impl BlobTableBuilder {
             match self.compression_tp {
                 NO_COMPRESSION => blob,
                 LZ4_COMPRESSION => {
-                    let _ = Self::compress_lz4(blob, &mut compressed_buf);
-                    &compressed_buf
+                    self.compressed_buf.clear();
+                    let _ = Self::compress_lz4(blob, &mut self.compressed_buf);
+                    &self.compressed_buf
                 }
                 ZSTD_COMPRESSION => {
-                    let _ = Self::compress_zstd(blob, self.compression_lvl, &mut compressed_buf);
-                    &compressed_buf
+                    self.compressed_buf.clear();
+                    let _ =
+                        Self::compress_zstd(blob, self.compression_lvl, &mut self.compressed_buf);
+                    &self.compressed_buf
                 }
                 _ => panic!("unexpected compression type {}", self.compression_tp),
             }
@@ -221,7 +227,7 @@ impl BlobTableBuilder {
         } else {
             self.buf.extend_from_slice(compressed_blob);
         }
-        let data_len = self.buf.len() - begin_off;
+        let data_len = self.buf.len() - begin_off - BLOB_ENTRY_VALUE_OFFSET;
         let checksum = ChecksumType::from(self.checksum_tp)
             .checksum(&self.buf[(begin_off + BLOB_ENTRY_VALUE_OFFSET)..]);
         let slice = self.buf.as_mut_slice();

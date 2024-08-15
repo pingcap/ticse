@@ -417,6 +417,7 @@ impl SnapAccessCore {
         let blob_prefetcher = Some(BlobPrefetcher::new(
             self.data.blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
+            self.encryption_key.clone(),
         ));
         let data = self.data.clone();
         let mut key = BytesMut::new();

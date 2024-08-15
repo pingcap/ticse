@@ -277,15 +277,23 @@ pub struct BlobPrefetcher {
     tbl_buffers: HashMap<u64, (u32, Vec<u8>)>,
     prefetch_size: usize,
     decompressed_buffer: Vec<u8>,
+    decryption_buffer: Vec<u8>,
+    encryption_key: Option<EncryptionKey>,
 }
 
 impl BlobPrefetcher {
-    pub fn new(tables: Arc<HashMap<u64, BlobTable>>, prefetch_size: usize) -> Self {
+    pub fn new(
+        tables: Arc<HashMap<u64, BlobTable>>,
+        prefetch_size: usize,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
         Self {
             tables,
             tbl_buffers: Default::default(),
             prefetch_size,
             decompressed_buffer: vec![],
+            decryption_buffer: vec![],
+            encryption_key,
         }
     }
 
@@ -294,7 +302,7 @@ impl BlobPrefetcher {
             .tables
             .get(&blob_ref.fid)
             .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", blob_ref.fid)))?;
-        let data_size = blob_ref.len as usize + BLOB_ENTRY_META_SIZE;
+        let mut data_size = blob_ref.len as usize + BLOB_ENTRY_META_SIZE;
         let (buffer_offset, buffer) = self
             .tbl_buffers
             .entry(blob_ref.fid)
@@ -318,7 +326,22 @@ impl BlobPrefetcher {
             file.read_at(buffer, blob_ref.offset as u64)?;
             *buffer_offset = blob_ref.offset;
         }
-        let data = &buffer[(blob_ref.offset - *buffer_offset) as usize..];
+        let start_off = (blob_ref.offset - *buffer_offset) as usize;
+        let mut data =
+            &buffer[start_off..start_off + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
+        if let Some(encryption_key) = &self.encryption_key {
+            let encryption_ver = blob_table.encryption_ver;
+            self.decryption_buffer.clear();
+            encryption_key.decrypt(
+                data,
+                blob_table.id(),
+                blob_ref.offset - *buffer_offset,
+                encryption_ver,
+                &mut self.decryption_buffer,
+            );
+            data = &self.decryption_buffer;
+            data_size = self.decryption_buffer.len();
+        }
         if blob_table.decompress(
             data,
             blob_ref.len,
@@ -327,10 +350,7 @@ impl BlobPrefetcher {
         )? {
             return Ok(&self.decompressed_buffer);
         }
-        Ok(
-            &buffer[(blob_ref.offset - *buffer_offset) as usize + BLOB_ENTRY_VALUE_OFFSET
-                ..(blob_ref.offset - *buffer_offset) as usize + data_size],
-        )
+        Ok(&data[BLOB_ENTRY_VALUE_OFFSET..data_size])
     }
 }
 
@@ -402,7 +422,7 @@ mod tests {
         let file = InMemFile::new(1, builder.finish());
         let table = super::BlobTable::new(Arc::new(file)).unwrap();
         let blob_tables: HashMap<u64, BlobTable> = [(1, table)].into();
-        let mut prefetcher = super::BlobPrefetcher::new(Arc::new(blob_tables), 1000);
+        let mut prefetcher = super::BlobPrefetcher::new(Arc::new(blob_tables), 1000, None);
         for i in 0..100 {
             let expected_val = format!("val_{:03}", i);
             let val = prefetcher.get(&offsets[i]).unwrap();
