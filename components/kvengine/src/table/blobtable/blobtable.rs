@@ -127,7 +127,8 @@ impl BlobTable {
         if self.footer.compression_type != NO_COMPRESSION {
             let mut decompressed = Vec::with_capacity(blob_ref.original_len as usize);
             self.decompress(
-                [meta_slice, data_slice].concat().as_slice(),
+                meta_slice,
+                data_slice,
                 blob_ref.len,
                 blob_ref.original_len,
                 &mut decompressed,
@@ -170,7 +171,8 @@ impl BlobTable {
         }
         if need_decompress
             && self.decompress(
-                [meta_slice, data_slice].concat().as_slice(),
+                meta_slice,
+                data_slice,
                 blob_ref.len,
                 blob_ref.original_len,
                 buf,
@@ -184,16 +186,15 @@ impl BlobTable {
 
     pub fn decompress(
         &self,
-        data: &[u8],
+        meta_slice: &[u8],
+        compressed_data: &[u8],
         size: u32,
         original_len: u32,
         decompressed_buf: &mut Vec<u8>,
     ) -> Result<bool> {
-        let checksum = LittleEndian::read_u32(data);
-        let compressed_len = LittleEndian::read_u32(&data[BLOB_ENTRY_LENGTH_OFFSET..]);
+        let checksum = LittleEndian::read_u32(meta_slice);
+        let compressed_len = LittleEndian::read_u32(&meta_slice[BLOB_ENTRY_LENGTH_OFFSET..]);
         assert_eq!(compressed_len, size);
-        let compressed_data =
-            &data[BLOB_ENTRY_VALUE_OFFSET..BLOB_ENTRY_VALUE_OFFSET + size as usize];
         let got_checksum = ChecksumType::from(self.footer.checksum_type).checksum(compressed_data);
         if checksum != got_checksum {
             return Err(Error::InvalidChecksum("blob checksum mismatch".to_owned()));
@@ -354,7 +355,8 @@ impl BlobPrefetcher {
             data_slice = &self.decryption_buffer;
         }
         if blob_table.decompress(
-            [meta_slice, data_slice].concat().as_slice(),
+            meta_slice,
+            data_slice,
             blob_ref.len,
             blob_ref.original_len,
             &mut self.decompressed_buffer,
