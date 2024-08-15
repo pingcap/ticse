@@ -482,6 +482,7 @@ impl WorkerScaler {
             }))
             .unwrap(),
         );
+        pvc_template_spec.storage_class_name = Some("gp3-1000".to_string());
         info!("create sts {:?}", sts_name);
         self.sts_api.create(&PostParams::default(), &sts).await?;
         Ok(())

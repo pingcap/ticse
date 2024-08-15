@@ -61,6 +61,14 @@ pub fn decompress_lz4(content: &[u8]) -> std::io::Result<Vec<u8>> {
     lz4::block::decompress(content, None)
 }
 
+pub fn decompress_lz4_to_buffer(
+    content: &[u8],
+    uncompressed_size: Option<i32>,
+    uncompressed_buf: &mut [u8],
+) -> std::io::Result<usize> {
+    lz4::block::decompress_to_buffer(content, uncompressed_size, uncompressed_buf)
+}
+
 pub fn get_region_keyspace_id_str(region: &metapb::Region) -> Option<String> {
     if is_api_v2_region(region) {
         let keyspace_id_str = ApiV2::get_keyspace_id_str(region.start_key.as_slice());

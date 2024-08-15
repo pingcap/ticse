@@ -30,6 +30,7 @@ use kvengine::{
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
 use protobuf::Message;
+use rfengine::compress_lz4;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
@@ -247,11 +248,6 @@ pub struct LoadTaskScheduler {
     pub ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
                                                                    * Option<keyspace_id>) */
     pub keyspace_id: Arc<Mutex<Option<String>>>,
-}
-
-pub struct FlushCbResult {
-    pub file_idx: usize,
-    pub result: Option<FlushResult>,
 }
 
 impl LoadTaskScheduler {
@@ -805,7 +801,7 @@ impl LoadTaskWorker {
             return Ok(());
         }
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
-        let mut max_file_idx = handled_file_idx + need_handled;
+        let mut max_file_idx = 0;
         let mut local_file_infos = vec![];
         for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
             match unhandled_reader.reader {
@@ -1801,6 +1797,8 @@ fn flush_to_local_file(
         .read(true)
         .open(path.as_path())?;
     let mut buf: Vec<u8> = Vec::with_capacity(in_mem_size);
+    let mut compressed_buf: Vec<u8> = Vec::with_capacity(in_mem_size);
+
     let iv = if task_ctx.encryption_key.is_some() {
         let mut iv_buf = Vec::with_capacity(16);
         iv_buf.put_u64(task_ctx.start_ts);
@@ -1822,13 +1820,18 @@ fn flush_to_local_file(
         buf.extend_from_slice(pair.val.chunk());
         buf.put_u16_le(pair.row_id.len() as u16);
         buf.extend_from_slice(pair.row_id.chunk());
-        if buf.len() >= 128 * 1024 {
-            writer.write_all(&buf)?;
+        if buf.len() >= 4 * 1024 * 1024 {
+            let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
+            writer.write_all(&compressed_size.to_le_bytes())?;
+            writer.write_all(&compressed_buf)?;
             buf.clear();
+            compressed_buf.clear();
         }
     }
     if !buf.is_empty() {
-        writer.write_all(&buf)?;
+        let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
+        writer.write_all(&compressed_size.to_le_bytes())?;
+        writer.write_all(&compressed_buf)?;
     }
     writer.flush()?;
     let file = fs::File::open(path)?;

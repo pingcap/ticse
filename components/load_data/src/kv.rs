@@ -1,13 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    fs::File,
-    io::{BufReader, Read},
-};
+use std::{fs::File, io::Read};
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
+use rfengine::decompress_lz4_to_buffer;
 use serde_derive::{Deserialize, Serialize};
 
 use crate::error::Error;
@@ -27,68 +25,124 @@ impl KvPair {
 }
 
 pub struct KvPairsReader {
-    key_buf: Vec<u8>,
+    key_buf_len: usize,
     val_buf: Vec<u8>,
-    row_id_buf: Vec<u8>,
+    val_buf_len: usize,
+    row_id_buf_len: usize,
     val_base_len: usize,
     count: usize,
     idx: usize,
-    buf_reader: BufReader<DecrypterReader<File>>,
+    buf_readers: Option<Vec<Vec<u8>>>,
+    buf_reader_idx: usize,
+    offset: usize,
+    reader: DecrypterReader<File>,
 }
 
 impl KvPairsReader {
     pub fn new(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>) -> Self {
-        let buf_reader = BufReader::with_capacity(64 * 1024 * 1024, reader);
         let um = UserMeta::new(start_ts, commit_ts);
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
         let val_base_len = val_buf.len();
         Self {
-            key_buf: vec![],
+            key_buf_len: 0,
             val_buf,
-            row_id_buf: vec![],
+            val_buf_len: 0,
+            row_id_buf_len: 0,
             val_base_len,
             count,
             idx: 0,
-            buf_reader,
+            // lazy init
+            buf_readers: None,
+            buf_reader_idx: 0,
+            offset: 0,
+            reader,
         }
     }
 
+    fn init(&mut self) -> crate::Result<()> {
+        let buf_reader0 = Vec::with_capacity(4 * 1024 * 1024);
+        let buf_reader1 = Vec::with_capacity(4 * 1024 * 1024);
+        self.buf_readers = Some(vec![buf_reader0, buf_reader1]);
+
+        for i in 0..2 {
+            let mut compressed_size_buf = [0u8; 4];
+            self.reader
+                .read_exact(&mut compressed_size_buf[..])
+                .unwrap();
+            let compressed_size = u32::from_le_bytes(compressed_size_buf);
+            let mut compressed_buf = Vec::with_capacity(compressed_size as usize);
+            self.reader.read_exact(&mut compressed_buf).unwrap();
+
+            let buf_reader = &mut self.buf_readers.as_mut().unwrap()[i];
+            decompress_lz4_to_buffer(&compressed_buf, Some(compressed_size as i32), buf_reader)?;
+        }
+        Ok(())
+    }
+
     fn key(&self) -> &[u8] {
-        &self.key_buf
+        &self.buf_readers.as_ref().unwrap()[self.buf_reader_idx]
+            [self.offset + 2..self.offset + 2 + self.key_buf_len]
     }
 
     fn row_id(&self) -> &[u8] {
-        &self.row_id_buf
+        let offset = self.offset + 2 + self.key_buf_len + 4 + self.val_buf_len + 2;
+        &self.buf_readers.as_ref().unwrap()[self.buf_reader_idx]
+            [offset..offset + self.row_id_buf_len]
     }
 
     fn valid(&self) -> bool {
         self.idx <= self.count
     }
 
-    fn next(&mut self) {
+    fn next(&mut self) -> crate::Result<()> {
         self.idx += 1;
         if self.idx > self.count {
-            return;
+            return Ok(());
         }
-        let mut key_len_buf = [0u8; 2];
-        self.buf_reader.read_exact(&mut key_len_buf[..]).unwrap();
-        let key_len = u16::from_le_bytes(key_len_buf);
-        self.key_buf.resize(key_len as usize, 0);
-        self.buf_reader.read_exact(&mut self.key_buf[..]).unwrap();
-        let mut val_len_buf = [0u8; 4];
-        self.buf_reader.read_exact(&mut val_len_buf[..]).unwrap();
-        let val_len = u32::from_le_bytes(val_len_buf);
-        self.val_buf.resize(self.val_base_len + val_len as usize, 0);
-        self.buf_reader
-            .read_exact(&mut self.val_buf[self.val_base_len..])
-            .unwrap();
-        let mut row_id_len_buf = [0u8; 2];
-        self.buf_reader.read_exact(&mut row_id_len_buf[..]).unwrap();
-        let row_id_len = u16::from_le_bytes(row_id_len_buf);
-        self.row_id_buf.resize(row_id_len as usize, 0);
-        self.buf_reader
-            .read_exact(&mut self.row_id_buf[..])
-            .unwrap();
+
+        self.offset += 2 + self.key_buf_len + 4 + self.val_buf_len + 2 + self.row_id_buf_len;
+        if self.offset == self.buf_readers.as_ref().unwrap()[self.buf_reader_idx].len() {
+            if self.buf_reader_idx == 1 {
+                for i in 0..2 {
+                    self.buf_readers.as_mut().unwrap()[i].clear();
+                    let mut compressed_size_buf = [0u8; 4];
+                    self.reader
+                        .read_exact(&mut compressed_size_buf[..])
+                        .unwrap();
+                    let compressed_size = u32::from_le_bytes(compressed_size_buf);
+                    let mut compressed_buf = Vec::with_capacity(compressed_size as usize);
+                    self.reader.read_exact(&mut compressed_buf).unwrap();
+
+                    let buf_reader = &mut self.buf_readers.as_mut().unwrap()[i];
+                    decompress_lz4_to_buffer(
+                        &compressed_buf,
+                        Some(compressed_size as i32),
+                        buf_reader,
+                    )?;
+                }
+                self.buf_reader_idx = 0;
+            } else {
+                self.buf_reader_idx += 1;
+            }
+            self.offset = 0;
+        }
+
+        let mut offset = self.offset;
+        let buf_reader = &self.buf_readers.as_ref().unwrap()[self.buf_reader_idx];
+        self.key_buf_len =
+            u16::from_le_bytes(buf_reader[offset..offset + 2].try_into().unwrap()) as usize;
+        offset += 2 + self.key_buf_len;
+        self.val_buf_len =
+            u32::from_le_bytes(buf_reader[offset..offset + 4].try_into().unwrap()) as usize;
+        self.val_buf.resize(self.val_base_len, 0);
+        self.val_buf
+            .extend_from_slice(&buf_reader[offset + 4..offset + 4 + self.val_buf_len]);
+
+        offset += 4 + self.val_buf_len;
+        self.row_id_buf_len =
+            u16::from_le_bytes(buf_reader[offset..offset + 2].try_into().unwrap()) as usize;
+
+        Ok(())
     }
 }
 
@@ -131,7 +185,8 @@ impl MergeIterator {
     pub fn new(readers: Vec<KvPairsReader>, key_prefix: &[u8], new_client: bool) -> Self {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
-            reader.next();
+            reader.init().unwrap();
+            reader.next().unwrap();
             heap.push(Box::new(reader));
         }
         let mut it = Self {
@@ -221,7 +276,7 @@ impl MergeIterator {
             return Ok(false);
         }
         let first = &mut self.heap[0];
-        first.next();
+        first.next()?;
         if !first.valid() {
             self.heap.swap(0, heap_len - 1);
             self.heap.pop();
