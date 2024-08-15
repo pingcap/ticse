@@ -357,6 +357,7 @@ impl PackLoader {
         if let Some(encryption_key) = &self.encryption_key {
             decryption_buf.resize(length, 0);
             self.file.read_at(decryption_buf, pack_offset as u64)?;
+            self.compressed_buf.clear();
             encryption_key.decrypt(
                 decryption_buf,
                 self.file.id(),
@@ -1505,6 +1506,30 @@ pub mod tests {
         end: i32,
         version: u64,
     ) -> (Arc<dyn File>, Vec<RefRow>) {
+        build_table_with_encryption(
+            file_id,
+            enable_inner_key_off,
+            schema,
+            start,
+            end,
+            version,
+            None,
+        )
+    }
+
+    fn new_test_encryption_key() -> EncryptionKey {
+        EncryptionKey::new(b"cipher".to_vec(), b"plain".to_vec(), 0)
+    }
+
+    pub fn build_table_with_encryption(
+        file_id: u64,
+        enable_inner_key_off: bool,
+        schema: &Schema,
+        start: i32,
+        end: i32,
+        version: u64,
+        encryption_key: Option<EncryptionKey>,
+    ) -> (Arc<dyn File>, Vec<RefRow>) {
         let mut rng = rand::thread_rng();
         let mut ref_rows: Vec<RefRow> = vec![];
         let inner_key_off = if enable_inner_key_off { 4 } else { 0 };
@@ -1555,7 +1580,7 @@ pub mod tests {
         opts.pack_max_row_count = 8;
         opts.pack_max_size = 256;
         let mut table_builder =
-            ColumnarTableBuilder::new(schema.clone(), opts, true, None, file_id);
+            ColumnarTableBuilder::new(schema.clone(), opts, true, encryption_key, file_id);
         row_tbl_reader.seek(&ref_rows[0].handle).unwrap();
         let mut append_rows = 0;
         let mut block_off = 0;
@@ -1638,11 +1663,13 @@ pub mod tests {
         schema: &Schema,
         files: &[Arc<dyn File>],
         read_ts: u64,
+        encryption_key: Option<EncryptionKey>,
     ) -> ColumnarMvccReader {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
             let columnar_file = ColumnarFile::open(file.clone()).unwrap();
-            let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None);
+            let reader =
+                ColumnarTableReader::new(&columnar_file, schema.clone(), encryption_key.clone());
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -1745,7 +1772,84 @@ pub mod tests {
             for read_ts in [90, 100, 110, 120] {
                 let start_handle = rng.gen_range(90i64..170i64);
                 let end_handle = start_handle + rng.gen_range(1i64..200i64);
-                let mut mvcc_reader = new_mvcc_reader(&schema, &files, read_ts);
+                let mut mvcc_reader = new_mvcc_reader(&schema, &files, read_ts, None);
+                if common_handle {
+                    let common_start_handle = i_to_common_handle(start_handle as i32);
+                    let common_end_handle = i_to_common_handle(end_handle as i32);
+                    mvcc_reader
+                        .set_handle_range(&common_start_handle, &common_end_handle)
+                        .unwrap();
+                } else {
+                    mvcc_reader
+                        .set_int_handle_range(start_handle, Some(end_handle))
+                        .unwrap();
+                }
+                mvcc_reader.read_block(&mut block, 500).unwrap();
+                let range_bound = if common_handle {
+                    (
+                        i_to_common_handle(start_handle as i32),
+                        i_to_common_handle(end_handle as i32),
+                    )
+                } else {
+                    (
+                        start_handle.to_le_bytes().to_vec(),
+                        end_handle.to_le_bytes().to_vec(),
+                    )
+                };
+                let merged_refs =
+                    merge_refs(ref_rows.clone(), 0, Some(read_ts), None, Some(range_bound));
+                verify_with_ref_rows(&block, &merged_refs);
+            }
+        }
+    }
+
+    #[test]
+    fn test_reader_with_encryption() {
+        init_log_for_test();
+        let mut options = vec![];
+        let mut rng = rand::thread_rng();
+        for _ in 0..100 {
+            options.push(rng.gen_bool(0.5))
+        }
+        let encryption_key = Some(new_test_encryption_key());
+        for common_handle in options {
+            let schema = new_schema(1, common_handle);
+            let (file_1, ref_1) = build_table_with_encryption(
+                1,
+                true,
+                &schema,
+                100,
+                150,
+                100,
+                encryption_key.clone(),
+            );
+            let (file_2, ref_2) = build_table_with_encryption(
+                2,
+                true,
+                &schema,
+                140,
+                190,
+                110,
+                encryption_key.clone(),
+            );
+            let (file_3, ref_3) = build_table_with_encryption(
+                3,
+                true,
+                &schema,
+                185,
+                240,
+                120,
+                encryption_key.clone(),
+            );
+            let files = vec![file_1, file_2, file_3];
+            let ref_rows = vec![ref_1, ref_2, ref_3];
+            let mut block = Block::new(&schema);
+            let mut rng = rand::thread_rng();
+            for read_ts in [90, 100, 110, 120] {
+                let start_handle = rng.gen_range(90i64..170i64);
+                let end_handle = start_handle + rng.gen_range(1i64..200i64);
+                let mut mvcc_reader =
+                    new_mvcc_reader(&schema, &files, read_ts, encryption_key.clone());
                 if common_handle {
                     let common_start_handle = i_to_common_handle(start_handle as i32);
                     let common_end_handle = i_to_common_handle(end_handle as i32);

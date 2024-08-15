@@ -111,28 +111,30 @@ impl BlobTable {
                 blob_ref.offset as u64,
                 blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
             )?;
-        let mut data_slice = data.chunk();
+        let meta_slice = &data.chunk()[..BLOB_ENTRY_META_SIZE];
+        let mut data_slice = &data.chunk()[BLOB_ENTRY_META_SIZE..];
         if let Some(encryption_key) = &encryption_key {
-            decryption_buf.truncate(0);
+            decryption_buf.clear();
             encryption_key.decrypt(
-                &data,
+                data_slice,
                 self.id(),
                 blob_ref.offset,
                 self.encryption_ver,
                 decryption_buf,
             );
-            data_slice = decryption_buf;
+            data_slice = &decryption_buf;
         }
-        let mut decompressed = Vec::with_capacity(blob_ref.original_len as usize);
-        if self.decompress(
-            data_slice,
-            blob_ref.len,
-            blob_ref.original_len,
-            &mut decompressed,
-        )? {
+        if self.footer.compression_type != NO_COMPRESSION {
+            let mut decompressed = Vec::with_capacity(blob_ref.original_len as usize);
+            self.decompress(
+                [meta_slice, data_slice].concat().as_slice(),
+                blob_ref.len,
+                blob_ref.original_len,
+                &mut decompressed,
+            )?;
             Ok(decompressed)
         } else {
-            Ok(data_slice[BLOB_ENTRY_VALUE_OFFSET..].to_vec())
+            Ok(data_slice.to_vec())
         }
     }
 
@@ -153,7 +155,7 @@ impl BlobTable {
             ..blob_ref.offset as usize + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
         if let Some(encryption_key) = &encryption_key {
             if need_decrypt {
-                decryption_buf.truncate(0);
+                decryption_buf.clear();
                 encryption_key.decrypt(
                     data,
                     self.id(),
@@ -185,7 +187,7 @@ impl BlobTable {
             &data[BLOB_ENTRY_VALUE_OFFSET..BLOB_ENTRY_VALUE_OFFSET + size as usize];
         let got_checksum = ChecksumType::from(self.footer.checksum_type).checksum(compressed_data);
         if checksum != got_checksum {
-            return Err(Error::InvalidChecksum("blob checkusm mismatch".to_owned()));
+            return Err(Error::InvalidChecksum("blob checksum mismatch".to_owned()));
         }
         match self.footer.compression_type {
             NO_COMPRESSION => Ok(false), // in place decoding
@@ -358,7 +360,9 @@ impl BlobPrefetcher {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
+    use cloud_encryption::EncryptionKey;
     use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
+    use test_util::init_log_for_test;
 
     use super::BlobTable;
     use crate::table::{blobtable::BlobRef, file::InMemFile, InnerKey, Value, NO_COMPRESSION};
@@ -398,6 +402,47 @@ mod tests {
         let mut decryption_buf = vec![];
         for td in test_data {
             let blob = table.get(&td.blob_ref, &mut decryption_buf, None).unwrap();
+            assert_eq!(td.blob.as_bytes(), blob);
+        }
+
+        assert_eq!(table.smallest_key, format!("key_{:03}", 0));
+        assert_eq!(table.biggest_key, format!("key_{:03}", 127));
+    }
+
+    fn new_test_encryption_key() -> EncryptionKey {
+        EncryptionKey::new(b"cipher".to_vec(), b"plain".to_vec(), 0)
+    }
+
+    #[test]
+    fn test_encryption() {
+        init_log_for_test();
+        let mut rng = rand::thread_rng();
+        let encryption_key = new_test_encryption_key();
+        let mut builder =
+            super::BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, Some(encryption_key.clone()));
+        let mut test_data = Vec::new();
+        let meta: u8 = 0;
+
+        for i in 0..128 {
+            let key = format!("key_{:03}", i);
+            let blob = get_blob_text(64, &mut rng);
+            let encoded = Value::encode_buf(meta, &[0], 0, blob.as_bytes());
+            let value = Value::decode(encoded.as_slice());
+            let blob_ref = builder.add(InnerKey::from_inner_buf(key.as_bytes()), &value);
+            test_data.push(TestData { blob, blob_ref });
+        }
+
+        let file = InMemFile::new(1, builder.finish());
+        let table = super::BlobTable::new(Arc::new(file)).unwrap();
+        let mut decryption_buf = vec![];
+        for td in test_data {
+            let blob = table
+                .get(
+                    &td.blob_ref,
+                    &mut decryption_buf,
+                    Some(encryption_key.clone()),
+                )
+                .unwrap();
             assert_eq!(td.blob.as_bytes(), blob);
         }
 
