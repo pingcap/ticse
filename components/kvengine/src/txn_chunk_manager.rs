@@ -91,7 +91,7 @@ pub struct TxnChunkManagerConfig {
 impl Default for TxnChunkManagerConfig {
     fn default() -> Self {
         Self {
-            gc_interval: ReadableDuration::minutes(10),
+            gc_interval: ReadableDuration::minutes(1),
             gc_ttl: ReadableDuration::minutes(10),
         }
     }
@@ -464,14 +464,24 @@ async fn run_gc_worker(
     loop {
         tokio::time::sleep(config.gc_interval.0).await;
         let chunk_ids: Vec<_> = txn_chunks.iter().map(|x| *x.key()).collect();
+
         let mut removed_count = 0;
+        let mut removed_size = 0;
         let total_count = chunk_ids.len();
+        let mut total_size = 0;
         let now = Instant::now_coarse();
         for chunk_id in chunk_ids {
-            removed_count +=
-                gc_single_txn_chunk(&txn_chunks, chunk_id, config.gc_ttl.0, now).await as usize;
+            let (is_expired, size) =
+                gc_single_txn_chunk(&txn_chunks, chunk_id, config.gc_ttl.0, now).await;
+            total_size += size;
+            if is_expired {
+                removed_count += 1;
+                removed_size += size;
+            }
         }
-        info!("remove expired txn chunks: {removed_count}/{total_count}");
+        info!(
+            "run gc worker: total: {total_count}/{total_size}, removed: {removed_count}/{removed_size} (count/size)"
+        );
     }
 }
 
@@ -480,20 +490,23 @@ async fn gc_single_txn_chunk(
     chunk_id: u64,
     ttl: Duration,
     now: Instant,
-) -> bool {
+) -> (bool /* is_expired */, u64 /* size */) {
     let Some(entry_ref) = txn_chunks.get(&chunk_id) else {
-        return false;
+        return (false, 0);
     };
     let entry = entry_ref.clone();
-    drop(entry_ref);
+    drop(entry_ref); // Release the lock. Otherwise, it will cause deadlock when remove entry.
     let txn_chunk = entry.chunk_data.read().await;
-    let is_expired = txn_chunk.as_ref().map_or(true, |x| {
-        now.saturating_duration_since(x.prepare_time) >= ttl
+    let (is_expired, size) = txn_chunk.as_ref().map_or((true, 0), |x| {
+        (
+            now.saturating_duration_since(x.prepare_time) >= ttl,
+            x.chunk.size() as u64,
+        )
     });
     if is_expired {
         txn_chunks.remove(&chunk_id);
     }
-    is_expired
+    (is_expired, size)
 }
 
 #[cfg(test)]
