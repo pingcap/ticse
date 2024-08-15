@@ -91,7 +91,9 @@ const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key o
 const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
 const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
-const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
+// Set env var `REMOTE_COP_MIN_SIZE_ENV_KEY` as 0 to disable remote cop.
+const REMOTE_COP_MIN_SIZE_ENV_KEY: &str = "REMOTE_COP_MIN_SIZE";
+const REMOTE_COP_MIN_SIZE_DEFAULT: usize = 64 * 1024;
 
 const PREPARE_ONLY_ENV_KEY: &str = "PREPARE_ONLY";
 
@@ -108,10 +110,12 @@ fn test_random_with_tidb() {
     let _guard = runtime.enter();
 
     let enable_inner_key_off: bool = thread_rng().gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
-    let use_remote_cop = env_switch(USE_REMOTE_COP_ENV_KEY);
+    let remote_cop_min_size: usize = std::env::var(REMOTE_COP_MIN_SIZE_ENV_KEY)
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(REMOTE_COP_MIN_SIZE_DEFAULT);
     info!("switches";
         "enable_inner_key_off" => enable_inner_key_off,
-        "use_remote_cop" => use_remote_cop,
+        "remote_cop_min_size" => remote_cop_min_size,
     );
 
     // Prepare.
@@ -124,7 +128,7 @@ fn test_random_with_tidb() {
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
         enable_inner_key_off,
-        use_remote_cop,
+        remote_cop_min_size,
         Some(&tc),
     );
     let pd_client = cluster.get_pd_client_ext();
@@ -399,7 +403,7 @@ fn prepare_cluster(
     nodes_count: usize,
     initial_keyspace_count: usize,
     enable_inner_key_off: bool,
-    use_remote_cop: bool,
+    remote_cop_min_size: usize,
     tc: Option<&TidbCluster>,
 ) -> ServerCluster {
     let mut rng = rand::thread_rng();
@@ -427,11 +431,11 @@ fn prepare_cluster(
         conf.storage.flow_control.enable = true;
         conf.gc.enable_safe_point_v2 = true;
 
-        if use_remote_cop {
+        if remote_cop_min_size > 0 {
             let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
             conf.kvengine.remote_worker_addr = cop_worker_url.clone();
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
-            conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
+            conf.kvengine.remote_coprocessor_min_blocks_size = remote_cop_min_size;
         }
     };
 

@@ -14,7 +14,8 @@ MEMORY_PROFILE=0
 
 USE_TIFLASH=1
 GLOBAL_TXN_FILE=1
-USE_REMOTE_COP=1
+# Set to 0 to disable remote cop
+REMOTE_COP_MIN_SIZE=65536
 
 TPC_WORKLOAD=1
 JEPSEN_WORKLOAD=1
@@ -39,8 +40,9 @@ while [ $# -gt 0 ]; do
     --no-txn-file)
         GLOBAL_TXN_FILE=0
         ;;
-    --no-remote-cop)
-        USE_REMOTE_COP=0
+    --remote-cop-min-size)
+        REMOTE_COP_MIN_SIZE="$2"
+        shift
         ;;
     --no-tpc)
         TPC_WORKLOAD=0
@@ -71,7 +73,7 @@ export MEMORY_PROFILE
 
 export USE_TIFLASH
 export GLOBAL_TXN_FILE
-export USE_REMOTE_COP
+export REMOTE_COP_MIN_SIZE
 
 export TPC_WORKLOAD
 export JEPSEN_WORKLOAD
