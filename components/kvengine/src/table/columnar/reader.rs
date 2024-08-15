@@ -1044,6 +1044,7 @@ pub struct ColumnarRowTableReader {
     max_col_id: i32,
     inner_key_off: usize,
     encryption_key: Option<EncryptionKey>,
+    decryption_buf: Vec<u8>,
 }
 
 impl ColumnarRowTableReader {
@@ -1093,6 +1094,7 @@ impl ColumnarRowTableReader {
             max_col_id,
             inner_key_off,
             encryption_key,
+            decryption_buf: vec![],
         }
     }
 
@@ -1275,7 +1277,7 @@ impl ColumnarReader for ColumnarRowTableReader {
                 };
                 txn_id_col.push_value(&txn_id.to_le_bytes());
             }
-            let mut handle_row_value = |row_value: &[u8]| -> table::Result<()> {
+            let mut handle_row_value = |reader: &mut Self, row_value: &[u8]| -> table::Result<()> {
                 let is_deleted = row_value.is_empty();
                 block.versions.push_version(version, is_deleted);
                 if is_deleted {
@@ -1287,22 +1289,24 @@ impl ColumnarReader for ColumnarRowTableReader {
                         }
                     }
                 } else {
-                    self.decode_row_columns(block, row_value)?;
+                    reader.decode_row_columns(block, row_value)?;
                 }
                 Ok(())
             };
             if value.is_blob_ref() {
                 let blob_ref = value.get_blob_ref();
                 let blob_tbl = self.blob_tbls.as_ref().unwrap().get(&blob_ref.fid).unwrap();
-                // TODO: avoid reallocation
-                let mut decryption_buf = vec![];
                 let row_value = blob_tbl
-                    .get(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+                    .get(
+                        &blob_ref,
+                        &mut self.decryption_buf,
+                        self.encryption_key.clone(),
+                    )
                     .unwrap();
-                handle_row_value(&row_value)?
+                handle_row_value(self, &row_value)?
             } else {
                 let row_value = value.get_value();
-                handle_row_value(row_value)?
+                handle_row_value(self, row_value)?
             };
             read_rows += 1;
             self.iter.next_all_version();
