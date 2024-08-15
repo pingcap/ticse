@@ -712,19 +712,13 @@ impl Shard {
     }
 
     // For test only.
-    #[cfg(any(test, feature = "testexport"))]
+    #[cfg(test)]
     pub fn set_base_version(&self, ver: u64) {
         self.base_version.store(ver, Ordering::Release);
     }
 
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence.load(Ordering::Acquire)
-    }
-
-    // For test only.
-    #[cfg(any(test, feature = "testexport"))]
-    pub fn set_write_sequence(&self, seq: u64) {
-        self.write_sequence.store(seq, Ordering::Release);
     }
 
     pub fn get_snap_version(&self) -> u64 {
@@ -1860,26 +1854,21 @@ impl ShardDataBuilder {
         )
     }
 
-    pub fn mem_tbls(mut self, mem_tbls: Vec<CfTable>) -> Self {
+    pub fn mem_tables(mut self, mem_tbls: Vec<CfTable>) -> Self {
         self.mem_tbls = mem_tbls;
         self
     }
 
-    pub fn lock_txn_files(mut self, lock_txn_files: Vec<TxnFile>) -> Self {
-        self.lock_txn_files = lock_txn_files;
-        self
-    }
-
-    pub fn l0_tbls(mut self, l0_tbls: Vec<L0Table>) -> Self {
+    pub fn l0_tables(mut self, l0_tbls: Vec<L0Table>) -> Self {
         self.l0_tbls = l0_tbls;
         self
     }
 
-    pub fn lv_tbls(mut self, cf: usize, level: usize, tbls: Vec<SsTable>) -> Self {
+    pub(crate) fn lv_tables(mut self, cf: usize, shard_cf: ShardCf) -> Self {
         let cfs = self
             .cfs
             .get_or_insert_with(|| [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]);
-        cfs[cf].set_level(LevelHandler::new(level, tbls));
+        cfs[cf] = shard_cf;
         self
     }
 }

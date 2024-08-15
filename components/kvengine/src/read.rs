@@ -1357,6 +1357,10 @@ impl Iterator {
         self.val.get_value()
     }
 
+    pub fn version(&self) -> u64 {
+        self.val.version
+    }
+
     pub fn meta(&self) -> u8 {
         self.val.meta
     }
@@ -1829,7 +1833,7 @@ mod tests {
                     opt,
                     &master_key,
                 );
-                let data = ShardDataBuilder::new(shard.range.clone()).mem_tbls(mem_tbls).build();
+                let data = ShardDataBuilder::new(shard.range.clone()).mem_tables(mem_tbls).build();
                 shard.set_data(data);
                 let snap_access = shard.new_snap_access();
 
