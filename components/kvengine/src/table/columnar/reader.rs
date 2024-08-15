@@ -1411,6 +1411,7 @@ pub mod tests {
 
     use proptest::{arbitrary::any, proptest};
     use rand::Rng;
+    use rstest::rstest;
     use test_util::init_log_for_test;
     use tidb_query_datatype::{
         codec::row::v2::encoder_for_test::{Column, RowEncoder},
@@ -1756,66 +1757,21 @@ pub mod tests {
         merged
     }
 
-    #[test]
-    fn test_reader() {
+    #[rstest]
+    #[case::enable_encryption(true)]
+    #[case::disable_encryption(false)]
+    fn test_reader(#[case] enable_encryption: bool) {
         init_log_for_test();
+        let encryption_key = if enable_encryption {
+            Some(new_test_encryption_key())
+        } else {
+            None
+        };
         let mut options = vec![];
         let mut rng = rand::thread_rng();
         for _ in 0..100 {
             options.push(rng.gen_bool(0.5))
         }
-        for common_handle in options {
-            let schema = new_schema(1, common_handle);
-            let (file_1, ref_1) = build_table(1, true, &schema, 100, 150, 100);
-            let (file_2, ref_2) = build_table(2, true, &schema, 140, 190, 110);
-            let (file_3, ref_3) = build_table(3, true, &schema, 185, 240, 120);
-            let files = vec![file_1, file_2, file_3];
-            let ref_rows = vec![ref_1, ref_2, ref_3];
-            let mut block = Block::new(&schema);
-            let mut rng = rand::thread_rng();
-            for read_ts in [90, 100, 110, 120] {
-                let start_handle = rng.gen_range(90i64..170i64);
-                let end_handle = start_handle + rng.gen_range(1i64..200i64);
-                let mut mvcc_reader = new_mvcc_reader(&schema, &files, read_ts, None);
-                if common_handle {
-                    let common_start_handle = i_to_common_handle(start_handle as i32);
-                    let common_end_handle = i_to_common_handle(end_handle as i32);
-                    mvcc_reader
-                        .set_handle_range(&common_start_handle, &common_end_handle)
-                        .unwrap();
-                } else {
-                    mvcc_reader
-                        .set_int_handle_range(start_handle, Some(end_handle))
-                        .unwrap();
-                }
-                mvcc_reader.read_block(&mut block, 500).unwrap();
-                let range_bound = if common_handle {
-                    (
-                        i_to_common_handle(start_handle as i32),
-                        i_to_common_handle(end_handle as i32),
-                    )
-                } else {
-                    (
-                        start_handle.to_le_bytes().to_vec(),
-                        end_handle.to_le_bytes().to_vec(),
-                    )
-                };
-                let merged_refs =
-                    merge_refs(ref_rows.clone(), 0, Some(read_ts), None, Some(range_bound));
-                verify_with_ref_rows(&block, &merged_refs);
-            }
-        }
-    }
-
-    #[test]
-    fn test_reader_with_encryption() {
-        init_log_for_test();
-        let mut options = vec![];
-        let mut rng = rand::thread_rng();
-        for _ in 0..100 {
-            options.push(rng.gen_bool(0.5))
-        }
-        let encryption_key = Some(new_test_encryption_key());
         for common_handle in options {
             let schema = new_schema(1, common_handle);
             let (file_1, ref_1) = build_table_with_encryption(
