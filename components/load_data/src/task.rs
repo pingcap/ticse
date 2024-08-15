@@ -25,18 +25,18 @@ use kvengine::{
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, ChecksumType, InnerKey, Value},
-    IdVer, ShardTag, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
+    IdVer, ShardTag, UserMeta, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
-use rocksdb::{DBIterator, Writable, WriteBatch, DB};
+use rocksdb::{DBIterator, SeekKey, Writable, WriteBatch, DB};
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
-    codec::bytes::{decode_bytes, encode_bytes, BytesEncoder},
+    codec::bytes::{decode_bytes, encode_bytes},
     debug, error, info,
     merge_range::MergeRanges,
     mpsc::{Receiver, Sender},
@@ -1195,6 +1195,10 @@ impl LoadTaskWorker {
         let mut recv_count = 0;
         let db = self.db.clone().unwrap();
         let mut db_iter = db.iter();
+        match db_iter.seek(SeekKey::Start) {
+            Err(e) => return Err(Error::RocksDBError(e)),
+            Ok(_) => {}
+        }
 
         let mut errs = vec![];
         loop {
@@ -1985,18 +1989,14 @@ fn flush_to_local_file(
     ))
 }
 
-fn flush_to_rocksdb(kv_pairs: Vec<KvPair>, _task_ctx: TaskContext, db: &DB) -> Result<()> {
+fn flush_to_rocksdb(kv_pairs: Vec<KvPair>, task_ctx: TaskContext, db: &DB) -> Result<()> {
     // TOOD: encription.
     let batch = WriteBatch::default();
     for pair in &kv_pairs {
-        let res = if pair.row_id.is_empty() {
-            batch.put(&pair.key, &pair.val)
-        } else {
-            let mut b = vec![];
-            b.encode_bytes(&pair.key, false).unwrap();
-            b.encode_bytes(&pair.row_id, false).unwrap();
-            batch.put(&b, &pair.val)
-        };
+        // TODO: handle unique index (row_id is encripted in key)
+        let um = UserMeta::new(task_ctx.start_ts, task_ctx.commit_ts);
+        let val_buf = Value::encode_buf(0, &um.to_array(), task_ctx.commit_ts, &pair.val);
+        let res = batch.put(&pair.key, &val_buf);
         if let Err(err) = res {
             return Err(Error::RocksDBError(err.to_string()));
         }
