@@ -93,6 +93,8 @@ const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
 const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
 
+const PREPARE_ONLY_ENV_KEY: &str = "PREPARE_ONLY";
+
 #[test]
 fn test_random_with_tidb() {
     let prepare_time = Instant::now_coarse();
@@ -171,6 +173,7 @@ fn test_random_with_tidb() {
     let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
     let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
+    let prepare_only = env_switch_opt(PREPARE_ONLY_ENV_KEY, 0);
 
     let mut rng = thread_rng();
     let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
@@ -209,51 +212,53 @@ fn test_random_with_tidb() {
     }
     runtime.block_on(futures::future::join_all(prepare_tasks));
 
-    let mut async_handles = vec![];
-    if tpc_switch_on {
-        for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
-            async_handles.push(spawn_tpcc(
-                tc.clone(),
-                keyspace_manager.clone(),
-                &tpc_bin,
-                tpc_idx,
-                TPCC_RUN_DURATION,
-                TEST_DURATION,
-            ));
-        }
-    }
-    if jepsen_switch_on {
-        let kv_engines = cluster.get_kvengines_holder();
-        async_handles.push(runtime.spawn(run_jepsen_bank(
-            tc.clone(),
-            keyspace_manager,
-            JEPSEN_WORKLOAD_KEYSPACE,
-            global_use_txn_file && jepsen_use_txn_file,
-            tiflash_switch_on,
-            kv_engines,
-            TEST_DURATION,
-        )));
-    }
-
-    assert!(!async_handles.is_empty(), "no workload to run");
-    async_handles.push(spawn_restart_tso_svc(
-        tc.clone(),
-        Duration::from_secs(10),
-        TEST_DURATION,
-    ));
-
-    // Main loop.
     let start_time = Instant::now();
-    while start_time.saturating_elapsed() < TEST_DURATION {
-        // Restart nodes.
-        random_node_restart(&mut cluster);
+    if !prepare_only {
+        let mut async_handles = vec![];
+        if tpc_switch_on {
+            for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+                async_handles.push(spawn_tpcc(
+                    tc.clone(),
+                    keyspace_manager.clone(),
+                    &tpc_bin,
+                    tpc_idx,
+                    TPCC_RUN_DURATION,
+                    TEST_DURATION,
+                ));
+            }
+        }
+        if jepsen_switch_on {
+            let kv_engines = cluster.get_kvengines_holder();
+            async_handles.push(runtime.spawn(run_jepsen_bank(
+                tc.clone(),
+                keyspace_manager,
+                JEPSEN_WORKLOAD_KEYSPACE,
+                global_use_txn_file && jepsen_use_txn_file,
+                tiflash_switch_on,
+                kv_engines,
+                TEST_DURATION,
+            )));
+        }
+
+        assert!(!async_handles.is_empty(), "no workload to run");
+        async_handles.push(spawn_restart_tso_svc(
+            tc.clone(),
+            Duration::from_secs(10),
+            TEST_DURATION,
+        ));
+
+        // Main loop.
+        while start_time.saturating_elapsed() < TEST_DURATION {
+            // Restart nodes.
+            random_node_restart(&mut cluster);
+        }
+
+        info!("test finished, stopping all workers");
+        runtime.block_on(futures::future::join_all(async_handles));
     }
 
     // Finish.
     runtime.block_on(async {
-        info!("test finished, stopping all workers");
-        futures::future::join_all(async_handles).await;
-
         // Make stats stable
         info!("stop TiDB and schedulers");
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
@@ -264,7 +269,12 @@ fn test_random_with_tidb() {
         stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
-        verify_cluster(&mut cluster, tpc_switch_on, jepsen_switch_on).await;
+        verify_cluster(
+            &mut cluster,
+            tpc_switch_on && !prepare_only,
+            jepsen_switch_on && !prepare_only,
+        )
+        .await;
     });
 
     // Stop cluster.

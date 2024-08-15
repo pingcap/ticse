@@ -257,7 +257,12 @@ impl Value {
         }
     }
 
-    pub fn new_with_meta_version(meta: u8, version: u64, user_meta_len: u8, buf: &[u8]) -> Self {
+    pub(crate) fn new_with_meta_version(
+        meta: u8,
+        version: u64,
+        user_meta_len: u8,
+        buf: &[u8],
+    ) -> Self {
         assert!(buf.len() >= user_meta_len as usize);
         Self {
             ptr: buf.as_ptr(),
@@ -269,7 +274,7 @@ impl Value {
         }
     }
 
-    pub fn new_tombstone(version: u64) -> Self {
+    pub(crate) fn new_tombstone(version: u64) -> Self {
         Self {
             ptr: ptr::null(),
             meta: BIT_DELETE,

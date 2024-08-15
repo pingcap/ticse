@@ -990,11 +990,11 @@ impl Shard {
         false
     }
 
-    pub fn get_data(&self) -> ShardData {
+    pub(crate) fn get_data(&self) -> ShardData {
         self.data.read().unwrap().clone()
     }
 
-    pub fn set_data(&self, data: ShardData) {
+    pub(crate) fn set_data(&self, data: ShardData) {
         self.set_data_opt(data, true);
     }
 
@@ -1143,7 +1143,7 @@ impl Shard {
 }
 
 #[derive(Clone)]
-pub struct ShardData {
+pub(crate) struct ShardData {
     pub(crate) core: Arc<ShardDataCore>,
 }
 
@@ -1220,7 +1220,7 @@ impl ShardData {
     }
 }
 
-pub struct ShardDataCore {
+pub(crate) struct ShardDataCore {
     pub(crate) range: ShardRange,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
     pub(crate) lock_txn_files: Vec<TxnFile>,
@@ -1792,9 +1792,9 @@ impl std::fmt::Debug for LockCfItem {
     }
 }
 
-#[cfg(any(test, feature = "testexport"))]
+#[cfg(test)]
 #[derive(Default)]
-pub struct ShardDataBuilder {
+pub(crate) struct ShardDataBuilder {
     range: ShardRange,
     mem_tbls: Vec<memtable::CfTable>,
     l0_tbls: Vec<L0Table>,
@@ -1808,7 +1808,7 @@ pub struct ShardDataBuilder {
     col_levels: Option<ColumnarLevels>,
 }
 
-#[cfg(any(test, feature = "testexport"))]
+#[cfg(test)]
 impl ShardDataBuilder {
     pub fn new(range: ShardRange) -> Self {
         Self {

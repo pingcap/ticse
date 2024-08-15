@@ -1096,8 +1096,8 @@ impl ClusterDataStats {
 }
 
 #[derive(Default, Debug)]
+#[allow(dead_code)]
 pub struct RegionShardStats {
-    #[allow(dead_code)]
     region_id: u64,
     // store_id -> ShardStats
     shard_stats: HashMap<u64, ShardStats>,

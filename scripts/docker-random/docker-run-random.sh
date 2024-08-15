@@ -87,6 +87,9 @@ while [[ $# -gt 0 ]]; do
 	--jepsen-no-txn-file)
 		RUN_ARGS+=("--jepsen-no-txn-file")
 		;;
+	--prepare-only)
+		RUN_ARGS+=("--prepare-only")
+		;;
 	--help)
 		show_help
 		exit 0

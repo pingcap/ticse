@@ -526,9 +526,13 @@ pub(crate) fn new_security_config() -> SecurityConfig {
 
 // Switch acquired from env variable, `0` for false, `>0` for true.
 pub(crate) fn env_switch(env_key: &str) -> bool {
+    env_switch_opt(env_key, 1)
+}
+
+pub(crate) fn env_switch_opt(env_key: &str, default: i32) -> bool {
     std::env::var(env_key)
         .map(|s| s.parse().unwrap())
-        .unwrap_or(1)
+        .unwrap_or(default)
         > 0
 }
 
