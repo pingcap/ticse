@@ -459,13 +459,14 @@ impl TxnFileCommand {
         commit_ts: TimeStamp,
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<()> {
-        if snap_access.key_is_in_range(&lock.primary) {
-            let is_primary_txn_file = || {
-                let primary_inner =
-                    InnerKey::from_outer_key(&lock.primary, snap_access.get_inner_key_offset());
-                lock_txn_file.lower_bound() <= primary_inner
-                    && primary_inner < lock_txn_file.upper_bound()
-            };
+        let is_primary_txn_file = || {
+            let primary_inner =
+                InnerKey::from_outer_key(&lock.primary, snap_access.get_inner_key_offset());
+            lock_txn_file.lower_bound() <= primary_inner
+                && primary_inner < lock_txn_file.upper_bound()
+        };
+
+        if snap_access.key_is_in_range(&lock.primary) && !is_primary_txn_file() {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
                     start_ts,
@@ -480,31 +481,15 @@ impl TxnFileCommand {
                 .get_txn_commit_record(&Key::from_raw(&lock.primary), start_ts)?
                 .info();
             return match record {
-                Some((_, WriteType::Rollback)) => Err(txn_lock_not_found()),
-                None if !is_primary_txn_file() => {
-                    warn!("commit record not found";
-                        "start_ts" => start_ts,
-                        "commit_ts" => commit_ts,
-                        "primary" => &LogValue::key(&lock.primary),
-                    );
-                    Err(txn_lock_not_found())
-                }
+                Some((_, WriteType::Rollback)) | None => Err(txn_lock_not_found()),
                 Some((committed_ts, WriteType::Put | WriteType::Delete | WriteType::Lock)) => {
                     if committed_ts != commit_ts {
-                        debug_assert!(
-                            false,
-                            "commit_ts mismatch, start_ts {}, commit_ts {}, committed_ts {}",
-                            start_ts, commit_ts, committed_ts
-                        );
-                        warn!("commit_ts mismatch";
-                            "start_ts" => start_ts,
-                            "commit_ts" => commit_ts,
-                            "committed_ts" => committed_ts,
-                        );
+                        // Current transaction is rollback and another transaction has committed.
+                        Err(txn_lock_not_found())
+                    } else {
+                        Ok(())
                     }
-                    Ok(())
                 }
-                None => Ok(()),
             };
         }
         Ok(())
