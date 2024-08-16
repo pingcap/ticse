@@ -31,7 +31,7 @@ use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
-use rocksdb::{DBIterator, SeekKey, Writable, WriteBatch, DB};
+use rocksdb::{DBIterator, SeekKey, Writable, WriteBatch, WriteOptions, DB};
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
 use tikv_util::{
@@ -2001,7 +2001,10 @@ fn flush_to_rocksdb(kv_pairs: Vec<KvPair>, task_ctx: TaskContext, db: &DB) -> Re
             return Err(Error::RocksDBError(err.to_string()));
         }
     }
-    db.write(&batch)
+    let mut write_options = WriteOptions::default();
+    write_options.set_sync(false);
+    write_options.disable_wal(true);
+    db.write_opt(&batch, &write_options)
         .map_err(|err| Error::RocksDBError(err.to_string()))
 }
 
