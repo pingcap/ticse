@@ -201,15 +201,12 @@ fn test_coprocessor() {
             }
             paging_count += 1;
             let scanned_range = cop_resp.get_range();
-
             if scanned_range.get_end().is_empty() && scanned_range.get_start().is_empty() {
                 break;
             }
             key_range.set_start(scanned_range.get_end().to_vec());
-
             req.set_ranges(vec![key_range.clone()].into());
         }
-
         assert_eq!(count, total_cnt);
     }
 }
