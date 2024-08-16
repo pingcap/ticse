@@ -98,7 +98,7 @@ pub struct LoadTaskWorker {
 }
 
 pub struct UnhandledReader {
-    pub reader: Result<KvPairsReader>,
+    pub reader: Result<(KvPairsReader,usize)>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
     pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
@@ -804,8 +804,10 @@ impl LoadTaskWorker {
         let mut max_file_idx = 0;
         let mut local_file_infos = vec![];
         for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
+            let batch_count;
             match unhandled_reader.reader {
-                Ok(reader) => {
+                Ok((reader, count)) => {
+                    batch_count = count;
                     self.readers.push(reader);
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
                 }
@@ -822,6 +824,7 @@ impl LoadTaskWorker {
             local_file_infos.push(LocalFileInfo {
                 path: unhandled_reader.path,
                 kv_count: unhandled_reader.kv_count,
+                batch_count,
             })
         }
         for (writer_id, chunk_id) in handled_chunk_ids.clone() {
@@ -1774,7 +1777,7 @@ fn flush_to_local_file(
     path: PathBuf,
     in_mem_size: usize,
     file_idx: usize,
-) -> Result<KvPairsReader> {
+) -> Result<(KvPairsReader, usize)> {
     let start = Instant::now();
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
@@ -1813,6 +1816,7 @@ fn flush_to_local_file(
         (EncryptionMethod::Plaintext, "".as_bytes())
     };
     let mut writer = EncrypterWriter::new(file, method, key, iv).unwrap();
+    let mut batch_count = 0;
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
         buf.extend_from_slice(pair.key.chunk());
@@ -1820,10 +1824,11 @@ fn flush_to_local_file(
         buf.extend_from_slice(pair.val.chunk());
         buf.put_u16_le(pair.row_id.len() as u16);
         buf.extend_from_slice(pair.row_id.chunk());
-        if buf.len() >= 8 * 1024 * 1024 {
+        if buf.len() >= 4 * 1024 * 1024 {
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
             writer.write_all(&compressed_size.to_le_bytes())?;
             writer.write_all(&compressed_buf)?;
+            batch_count += 1;
             buf.clear();
             compressed_buf.clear();
         }
@@ -1832,16 +1837,18 @@ fn flush_to_local_file(
         let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
         writer.write_all(&compressed_size.to_le_bytes())?;
         writer.write_all(&compressed_buf)?;
+        batch_count += 1;
     }
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    Ok(KvPairsReader::new(
+    Ok((KvPairsReader::new(
         task_ctx.start_ts,
         task_ctx.commit_ts,
         kv_pairs.len(),
+        batch_count,
         reader,
-    ))
+    ), batch_count))
 }
 
 fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
@@ -1867,6 +1874,7 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
         task_ctx.clone().start_ts,
         task_ctx.clone().commit_ts,
         local_file_info.kv_count,
+        local_file_info.batch_count,
         reader,
     )
 }

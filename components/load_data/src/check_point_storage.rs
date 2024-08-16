@@ -148,6 +148,7 @@ pub struct LoadDataCheckPointCtx {
 pub struct LocalFileInfo {
     pub path: PathBuf,
     pub kv_count: usize,
+    pub batch_count: usize,
 }
 
 impl LoadDataCheckPointCtx {
@@ -588,14 +589,17 @@ mod tests {
             LocalFileInfo {
                 path: PathBuf::from("/path/to/file1"),
                 kv_count: 10,
+                batch_count: 3,
             },
             LocalFileInfo {
                 path: PathBuf::from("/path/to/file2"),
                 kv_count: 20,
+                batch_count: 6,
             },
             LocalFileInfo {
                 path: PathBuf::from("/path/to/file3"),
                 kv_count: 30,
+                batch_count: 9,
             },
         ];
 
@@ -613,6 +617,10 @@ mod tests {
             assert_eq!(
                 local_file_infos[i].kv_count,
                 get_local_file_infos[i].kv_count
+            );
+            assert_eq!(
+                local_file_infos[i].batch_count,
+                get_local_file_infos[i].batch_count,
             );
         }
 

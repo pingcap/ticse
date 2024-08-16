@@ -1,61 +1,17 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    fs::File,
-    io::Read,
-    sync::{Arc, Mutex},
-    thread,
-};
+use std::{fs::File, io::Read, thread};
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::error;
+use tikv_util::mpsc::{unbounded, Receiver};
 
 use crate::error::Error;
 
 const MAX_DUP_SIZE: usize = 64 * 1024 * 1024;
-
-pub struct Prefetcher {
-    pub reader: Arc<Mutex<DecrypterReader<File>>>,
-    pub thread_handle: Option<thread::JoinHandle<Vec<u8>>>,
-}
-
-impl Prefetcher {
-    pub fn new(reader: DecrypterReader<File>) -> Prefetcher {
-        Self {
-            reader: Arc::new(Mutex::new(reader)),
-            thread_handle: None,
-        }
-    }
-
-    pub fn receive(&mut self) -> Vec<u8> {
-        let buf = self.thread_handle.take().unwrap().join().unwrap();
-        self.thread_handle = None;
-        buf
-    }
-
-    fn async_fetch(&mut self) {
-        let reader = self.reader.clone();
-        let thread_handle = thread::spawn(move || {
-            let mut compressed_size_buf = [0u8; 4];
-            let mut reader_guard = reader.lock().unwrap();
-            if let Err(err) = reader_guard.read_exact(&mut compressed_size_buf[..]) {
-                error!("async_fetch met error, {}", err);
-                return vec![];
-            }
-            let compressed_size = u32::from_le_bytes(compressed_size_buf);
-            let mut compressed_buf = vec![0; compressed_size as usize];
-            reader_guard.read_exact(&mut compressed_buf).unwrap();
-
-            decompress_lz4(&compressed_buf).unwrap()
-        });
-
-        self.thread_handle = Some(thread_handle);
-    }
-}
 
 pub struct KvPair {
     pub key: Bytes,
@@ -80,15 +36,50 @@ pub struct KvPairsReader {
     buf: Vec<u8>,
     offset: usize,
     next_offset: usize,
-    prefetcher: Prefetcher,
+    buf_rx: Receiver<Vec<u8>>,
 }
 
 impl KvPairsReader {
-    pub fn new(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>) -> Self {
+    pub fn new(
+        start_ts: u64,
+        commit_ts: u64,
+        count: usize,
+        batch_count: usize,
+        mut reader: DecrypterReader<File>,
+    ) -> Self {
         let um = UserMeta::new(start_ts, commit_ts);
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
         let val_base_len = val_buf.len();
-        let prefetcher = Prefetcher::new(reader);
+
+        let (buf_tx, buf_rx) = unbounded();
+        thread::spawn(move || {
+            let mut compressed_size_buf = [0u8; 4];
+            let mut batch_count = batch_count;
+            let mut compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+            let mut compressed_buf: Vec<u8> = vec![];
+            reader.read_exact(&mut compressed_size_buf[..]).unwrap();
+            loop {
+                let mut offset = 0;
+                if batch_count != 1 {
+                    offset = 4;
+                }
+                compressed_buf.resize(compressed_size + offset, 0);
+
+                reader.read_exact(&mut compressed_buf).unwrap();
+                let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+                batch_count -= 1;
+                if batch_count == 0 {
+                    return;
+                }
+                compressed_size_buf = compressed_buf[compressed_size..compressed_size + offset]
+                    .try_into()
+                    .unwrap();
+                compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+
+                buf_tx.send(buf).unwrap();
+            }
+        });
+
         Self {
             key_buf_len: 0,
             val_buf,
@@ -101,14 +92,12 @@ impl KvPairsReader {
             buf: vec![],
             offset: 0,
             next_offset: 0,
-            prefetcher,
+            buf_rx,
         }
     }
 
     fn init(&mut self) {
-        self.prefetcher.async_fetch();
-        self.buf = self.prefetcher.receive();
-        self.prefetcher.async_fetch();
+        self.buf = self.buf_rx.recv().unwrap();
     }
 
     fn key(&self) -> &[u8] {
@@ -132,8 +121,7 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            self.buf = self.prefetcher.receive();
-            self.prefetcher.async_fetch();
+            self.buf = self.buf_rx.recv().unwrap();
             self.offset = 0;
         }
 
