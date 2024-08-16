@@ -451,6 +451,13 @@ impl TxnFileCommand {
         Ok(None)
     }
 
+    /// Check the transaction status when a "not primary txn file lock" commit
+    /// to primary region (i.e. the region contains primary key).
+    ///
+    /// This condition will happen when the primary txn file lock is committed
+    /// or rollback, and then the primary region is merged.
+    ///
+    /// See https://github.com/tidbcloud/cloud-storage-engine/issues/1800.
     fn check_commit_primary_region(
         &self,
         lock: &txn_types::Lock,
