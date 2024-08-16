@@ -465,8 +465,8 @@ async fn run_gc_worker(
         tokio::time::sleep(config.gc_interval.0).await;
         let chunk_ids: Vec<_> = txn_chunks.iter().map(|x| *x.key()).collect();
 
-        let mut removed_count = 0;
-        let mut removed_size = 0;
+        let mut expired_count = 0;
+        let mut expired_size = 0;
         let total_count = chunk_ids.len();
         let mut total_size = 0;
         let now = Instant::now_coarse();
@@ -475,13 +475,16 @@ async fn run_gc_worker(
                 gc_single_txn_chunk(&txn_chunks, chunk_id, config.gc_ttl.0, now).await;
             total_size += size;
             if is_expired {
-                removed_count += 1;
-                removed_size += size;
+                expired_count += 1;
+                expired_size += size;
             }
         }
-        info!(
-            "run gc worker: total: {total_count}/{total_size}, removed: {removed_count}/{removed_size} (count/size)"
-        );
+
+        if total_count > 0 {
+            info!(
+                "run gc worker: total: {total_count}/{total_size}, expired: {expired_count}/{expired_size} (count/size)"
+            );
+        }
     }
 }
 
