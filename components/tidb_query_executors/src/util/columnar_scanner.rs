@@ -78,7 +78,7 @@ impl ColumnarScanner {
                 table_id,
                 self.working_end_handle.as_ref().unwrap_or(&vec![]),
             );
-            if end.len() > 0 {
+            if !end.is_empty() {
                 convert_to_prefix_next(&mut end);
             }
             range.lower_inclusive = [keyspace_prefix.as_slice(), start.as_slice()].concat();
