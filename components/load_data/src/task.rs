@@ -1820,7 +1820,7 @@ fn flush_to_local_file(
         buf.extend_from_slice(pair.val.chunk());
         buf.put_u16_le(pair.row_id.len() as u16);
         buf.extend_from_slice(pair.row_id.chunk());
-        if buf.len() >= 4 * 1024 * 1024 {
+        if buf.len() >= 8 * 1024 * 1024 {
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
             writer.write_all(&compressed_size.to_le_bytes())?;
             writer.write_all(&compressed_buf)?;
