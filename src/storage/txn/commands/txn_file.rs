@@ -451,6 +451,13 @@ impl TxnFileCommand {
         Ok(None)
     }
 
+    /// Check the transaction status when a "not primary txn file lock" commit
+    /// to primary region (i.e. the region contains primary key).
+    ///
+    /// This condition will happen when the primary txn file lock is committed
+    /// or rollback, and then the primary region is merged.
+    ///
+    /// See https://github.com/tidbcloud/cloud-storage-engine/issues/1800.
     fn check_commit_primary_region(
         &self,
         lock: &txn_types::Lock,
@@ -459,13 +466,14 @@ impl TxnFileCommand {
         commit_ts: TimeStamp,
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<()> {
-        if snap_access.key_is_in_range(&lock.primary) {
-            let is_primary_txn_file = || {
-                let primary_inner =
-                    InnerKey::from_outer_key(&lock.primary, snap_access.get_inner_key_offset());
-                lock_txn_file.lower_bound() <= primary_inner
-                    && primary_inner < lock_txn_file.upper_bound()
-            };
+        let is_primary_txn_file = || {
+            let primary_inner =
+                InnerKey::from_outer_key(&lock.primary, snap_access.get_inner_key_offset());
+            lock_txn_file.lower_bound() <= primary_inner
+                && primary_inner < lock_txn_file.upper_bound()
+        };
+
+        if snap_access.key_is_in_range(&lock.primary) && !is_primary_txn_file() {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
                     start_ts,
@@ -480,31 +488,15 @@ impl TxnFileCommand {
                 .get_txn_commit_record(&Key::from_raw(&lock.primary), start_ts)?
                 .info();
             return match record {
-                Some((_, WriteType::Rollback)) => Err(txn_lock_not_found()),
-                None if !is_primary_txn_file() => {
-                    warn!("commit record not found";
-                        "start_ts" => start_ts,
-                        "commit_ts" => commit_ts,
-                        "primary" => &LogValue::key(&lock.primary),
-                    );
-                    Err(txn_lock_not_found())
-                }
+                Some((_, WriteType::Rollback)) | None => Err(txn_lock_not_found()),
                 Some((committed_ts, WriteType::Put | WriteType::Delete | WriteType::Lock)) => {
-                    if committed_ts != commit_ts {
-                        debug_assert!(
-                            false,
-                            "commit_ts mismatch, start_ts {}, commit_ts {}, committed_ts {}",
-                            start_ts, commit_ts, committed_ts
-                        );
-                        warn!("commit_ts mismatch";
-                            "start_ts" => start_ts,
-                            "commit_ts" => commit_ts,
-                            "committed_ts" => committed_ts,
-                        );
-                    }
+                    debug_assert_eq!(
+                        committed_ts, commit_ts,
+                        "commit_ts mismatch: start_ts {}, commit_ts {}, committed_ts {}",
+                        start_ts, commit_ts, committed_ts
+                    );
                     Ok(())
                 }
-                None => Ok(()),
             };
         }
         Ok(())
