@@ -490,12 +490,12 @@ impl TxnFileCommand {
             return match record {
                 Some((_, WriteType::Rollback)) | None => Err(txn_lock_not_found()),
                 Some((committed_ts, WriteType::Put | WriteType::Delete | WriteType::Lock)) => {
-                    if committed_ts != commit_ts {
-                        // Current transaction is rollback and another transaction has committed.
-                        Err(txn_lock_not_found())
-                    } else {
-                        Ok(())
-                    }
+                    debug_assert_eq!(
+                        committed_ts, commit_ts,
+                        "commit_ts mismatch: start_ts {}, commit_ts {}, committed_ts {}",
+                        start_ts, commit_ts, committed_ts
+                    );
+                    Ok(())
                 }
             };
         }
