@@ -21,7 +21,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
     EvalType, FieldTypeTp,
 };
-use tikv_util::{buffer_vec::BufferVec, info};
+use tikv_util::buffer_vec::BufferVec;
 use tipb::ColumnInfo;
 
 pub struct ColumnarScanner {
@@ -107,7 +107,6 @@ impl ColumnarScanner {
             range.lower_inclusive = [keyspace_prefix.as_slice(), start.as_slice()].concat();
             range.upper_exclusive = [keyspace_prefix.as_slice(), end.as_slice()].concat();
         }
-        info!("take scanned range: {:?}", range);
         range
     }
 
@@ -121,25 +120,16 @@ impl ColumnarScanner {
         if read_size > 0 {
             let schema = self.reader.get_schema();
             let mut eval_ctx = EvalContext::default();
+            let col_buf = self.block.get_handle_buf();
+            let begin = col_buf.get_value(0);
+            let end = col_buf.get_value(read_size - 1);
+            if self.working_begin_handle.is_none() {
+                self.working_begin_handle = begin.map(|v| v.to_vec());
+            }
+            self.working_end_handle = end.map(|v| v.to_vec());
             for (i, &output_off) in self.output_offsets.iter().enumerate() {
                 let (column_buf, column_info) = if output_off < 0 {
-                    let col_buf = self.block.get_handle_buf();
-                    let begin = col_buf.get_value(0);
-                    let end = col_buf.get_value(read_size - 1);
-                    if self.working_begin_handle.is_none() {
-                        self.working_begin_handle = begin.map(|v| v.to_vec());
-                    }
-                    self.working_end_handle = end.map(|v| v.to_vec());
-                    info!(
-                        "update scanned range: begin: {:?} end: {:?}, working_begin_handle: {:?}, working_end_handle: {:?}, read_size: {}, scan_rows: {}",
-                        begin,
-                        end,
-                        self.working_begin_handle,
-                        self.working_end_handle,
-                        read_size,
-                        scan_rows
-                    );
-                    (col_buf, &schema.handle_column)
+                    (self.block.get_handle_buf(), &schema.handle_column)
                 } else {
                     (
                         &self.block.get_columns()[output_off as usize],
