@@ -98,7 +98,7 @@ pub struct LoadTaskWorker {
 }
 
 pub struct UnhandledReader {
-    pub reader: Result<(KvPairsReader,usize)>,
+    pub reader: Result<(KvPairsReader, usize)>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
     pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
@@ -1842,13 +1842,16 @@ fn flush_to_local_file(
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    Ok((KvPairsReader::new(
-        task_ctx.start_ts,
-        task_ctx.commit_ts,
-        kv_pairs.len(),
+    Ok((
+        KvPairsReader::new(
+            task_ctx.start_ts,
+            task_ctx.commit_ts,
+            kv_pairs.len(),
+            batch_count,
+            reader,
+        ),
         batch_count,
-        reader,
-    ), batch_count))
+    ))
 }
 
 fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {

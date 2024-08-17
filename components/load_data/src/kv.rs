@@ -44,7 +44,7 @@ impl KvPairsReader {
         start_ts: u64,
         commit_ts: u64,
         count: usize,
-        batch_count: usize,
+        mut batch_count: usize,
         mut reader: DecrypterReader<File>,
     ) -> Self {
         let um = UserMeta::new(start_ts, commit_ts);
@@ -54,10 +54,9 @@ impl KvPairsReader {
         let (buf_tx, buf_rx) = unbounded();
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
-            let mut batch_count = batch_count;
-            let mut compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
             let mut compressed_buf: Vec<u8> = vec![];
             reader.read_exact(&mut compressed_size_buf[..]).unwrap();
+            let mut compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
             loop {
                 let mut offset = 0;
                 if batch_count != 1 {
@@ -67,16 +66,17 @@ impl KvPairsReader {
 
                 reader.read_exact(&mut compressed_buf).unwrap();
                 let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+
+                buf_tx.send(buf).unwrap();
                 batch_count -= 1;
                 if batch_count == 0 {
                     return;
                 }
+
                 compressed_size_buf = compressed_buf[compressed_size..compressed_size + offset]
                     .try_into()
                     .unwrap();
                 compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
-
-                buf_tx.send(buf).unwrap();
             }
         });
 
