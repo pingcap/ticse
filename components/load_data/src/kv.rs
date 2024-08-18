@@ -51,7 +51,7 @@ impl KvPairsReader {
         let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
         let val_base_len = val_buf.len();
 
-        let (buf_tx, buf_rx) = bounded(2);
+        let (buf_tx, buf_rx) = bounded(4);
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
