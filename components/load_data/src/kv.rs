@@ -7,11 +7,7 @@ use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{
-    info,
-    mpsc::{bounded, Receiver},
-    time::Instant,
-};
+use tikv_util::mpsc::{bounded, Receiver};
 
 use crate::error::Error;
 
@@ -131,14 +127,7 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            let start = Instant::now();
             self.buf = self.buf_rx.recv().unwrap();
-            info!(
-                "{} receive a buff from file {} takes {:?}",
-                self.task_id,
-                self.file_idx,
-                start.saturating_elapsed()
-            );
             self.offset = 0;
         }
 
