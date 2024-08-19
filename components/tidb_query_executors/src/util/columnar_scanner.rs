@@ -71,18 +71,16 @@ impl ColumnarScanner {
 
     pub fn take_scanned_range(&mut self) -> IntervalRange {
         let mut range = IntervalRange::default();
+        range.lower_inclusive = self.start_range.clone();
         let schema = self.reader.get_schema();
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
         let table_id = schema.table_id;
-        if schema.is_common_handle() {
-            let mut end = encode_common_handle_for_test(
+        let mut upper = if schema.is_common_handle() {
+            let end = encode_common_handle_for_test(
                 table_id,
                 self.working_end_handle.as_ref().unwrap_or(&vec![]),
             );
-            if !end.is_empty() {
-                convert_to_prefix_next(&mut end);
-            }
-            range.upper_exclusive = [keyspace_prefix.as_slice(), end.as_slice()].concat();
+            [keyspace_prefix.as_slice(), end.as_slice()].concat()
         } else {
             let end_handle = if self.working_end_handle.is_none() {
                 i64::MIN
@@ -91,12 +89,13 @@ impl ColumnarScanner {
                     self.working_end_handle.as_ref().unwrap()[..8]
                         .try_into()
                         .unwrap(),
-                ) + 1
+                )
             };
             let end = encode_row_key(table_id, end_handle);
-            range.upper_exclusive = [keyspace_prefix.as_slice(), end.as_slice()].concat();
-        }
-        range.lower_inclusive = self.start_range.clone();
+            [keyspace_prefix.as_slice(), end.as_slice()].concat()
+        };
+        convert_to_prefix_next(&mut upper);
+        range.upper_exclusive = upper;
         range
     }
 
