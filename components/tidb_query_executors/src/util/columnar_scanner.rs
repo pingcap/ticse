@@ -31,7 +31,7 @@ pub struct ColumnarScanner {
     output_offsets: Vec<i32>,
     eval_types: Vec<EvalType>,
     block: Block,
-    working_begin_handle: Vec<u8>,
+    start_range: Vec<u8>,
     working_end_handle: Option<Vec<u8>>,
     // TODO: support backward scan
     _scan_backward_in_range: bool,
@@ -42,7 +42,7 @@ impl ColumnarScanner {
         reader: ColumnarMvccReader,
         output_offsets: Vec<i32>,
         keyspace_id: u32,
-        start_handle: Vec<u8>,
+        start_range: Vec<u8>,
     ) -> Self {
         let schema = reader.get_schema();
         let mut eval_types = vec![];
@@ -63,7 +63,7 @@ impl ColumnarScanner {
             output_offsets,
             eval_types,
             block,
-            working_begin_handle: start_handle,
+            start_range,
             working_end_handle: None,
             _scan_backward_in_range: false,
         }
@@ -75,7 +75,6 @@ impl ColumnarScanner {
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
         let table_id = schema.table_id;
         if schema.is_common_handle() {
-            let start = encode_common_handle_for_test(table_id, self.working_begin_handle.as_ref());
             let mut end = encode_common_handle_for_test(
                 table_id,
                 self.working_end_handle.as_ref().unwrap_or(&vec![]),
@@ -83,11 +82,8 @@ impl ColumnarScanner {
             if !end.is_empty() {
                 convert_to_prefix_next(&mut end);
             }
-            range.lower_inclusive = [keyspace_prefix.as_slice(), start.as_slice()].concat();
             range.upper_exclusive = [keyspace_prefix.as_slice(), end.as_slice()].concat();
         } else {
-            let start_handle =
-                i64::from_le_bytes(self.working_begin_handle[..8].try_into().unwrap());
             let end_handle = if self.working_end_handle.is_none() {
                 i64::MIN
             } else {
@@ -97,11 +93,10 @@ impl ColumnarScanner {
                         .unwrap(),
                 ) + 1
             };
-            let start = encode_row_key(table_id, start_handle);
             let end = encode_row_key(table_id, end_handle);
-            range.lower_inclusive = [keyspace_prefix.as_slice(), start.as_slice()].concat();
             range.upper_exclusive = [keyspace_prefix.as_slice(), end.as_slice()].concat();
         }
+        range.lower_inclusive = self.start_range.clone();
         range
     }
 
@@ -273,11 +268,10 @@ pub fn build_columnar_scanner(
             col_offset += 1;
         }
     }
-    let start_handle = if reader.get_schema().is_common_handle() {
+    if reader.get_schema().is_common_handle() {
         let start_handle = table::decode_common_handle(start).ok()?;
         let end_handle = table::decode_common_handle(end).ok()?;
         reader.set_handle_range(start_handle, end_handle).ok()?;
-        start_handle.to_vec()
     } else {
         let start_handle = table::decode_int_handle(start).unwrap_or(i64::MIN);
         let end_handle = {
@@ -291,12 +285,11 @@ pub fn build_columnar_scanner(
             }
         };
         reader.set_int_handle_range(start_handle, end_handle).ok()?;
-        start_handle.to_le_bytes().to_vec()
     };
     Some(ColumnarScanner::new(
         reader,
         output_offsets,
         keyspace_id,
-        start_handle,
+        key_range.start.clone(),
     ))
 }
