@@ -1824,7 +1824,7 @@ fn flush_to_local_file(
         buf.extend_from_slice(pair.val.chunk());
         buf.put_u16_le(pair.row_id.len() as u16);
         buf.extend_from_slice(pair.row_id.chunk());
-        if buf.len() >= 16 * 1024 * 1024 {
+        if buf.len() >= 8 * 1024 * 1024 {
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
             writer.write_all(&compressed_size.to_le_bytes())?;
             writer.write_all(&compressed_buf)?;
@@ -1846,6 +1846,8 @@ fn flush_to_local_file(
         KvPairsReader::new(
             task_ctx.start_ts,
             task_ctx.commit_ts,
+            task_ctx.task_id,
+            file_idx,
             kv_pairs.len(),
             batch_count,
             reader,
@@ -1876,6 +1878,8 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
     KvPairsReader::new(
         task_ctx.clone().start_ts,
         task_ctx.clone().commit_ts,
+        task_ctx.task_id,
+        0,
         local_file_info.kv_count,
         local_file_info.batch_count,
         reader,

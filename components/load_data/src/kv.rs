@@ -7,7 +7,11 @@ use encryption::DecrypterReader;
 use kvengine::{table::Value, UserMeta};
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::mpsc::{bounded, Receiver};
+use tikv_util::{
+    info,
+    mpsc::{bounded, Receiver},
+    time::Instant,
+};
 
 use crate::error::Error;
 
@@ -37,12 +41,16 @@ pub struct KvPairsReader {
     offset: usize,
     next_offset: usize,
     buf_rx: Receiver<Vec<u8>>,
+    task_id: String,
+    file_idx: usize,
 }
 
 impl KvPairsReader {
     pub fn new(
         start_ts: u64,
         commit_ts: u64,
+        task_id: String,
+        file_idx: usize,
         count: usize,
         mut batch_count: usize,
         mut reader: DecrypterReader<File>,
@@ -93,6 +101,8 @@ impl KvPairsReader {
             offset: 0,
             next_offset: 0,
             buf_rx,
+            task_id,
+            file_idx,
         }
     }
 
@@ -121,7 +131,14 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
+            let start = Instant::now();
             self.buf = self.buf_rx.recv().unwrap();
+            info!(
+                "{} receive a buff from file {} takes {:?}",
+                self.task_id,
+                self.file_idx,
+                start.saturating_elapsed()
+            );
             self.offset = 0;
         }
 
