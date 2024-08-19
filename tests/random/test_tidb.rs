@@ -14,7 +14,9 @@ use pd_client::{
 };
 use rand::prelude::*;
 use security::SecurityConfig;
-use test_cloud_server::{oss::prepare_dfs, tidb::*, tpc::*, try_wait_async, ServerCluster};
+use test_cloud_server::{
+    oss::prepare_dfs, tidb::*, tikv_worker_cop_url, tpc::*, try_wait_async, ServerCluster,
+};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
@@ -67,7 +69,6 @@ const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
 const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
-const TPC_USE_TXN_FILE_RATIO: f64 = 0.5;
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
@@ -80,7 +81,12 @@ const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
-const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset
+const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset.
+
+const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
+const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
+
+const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
 
 #[test]
 fn test_random_with_tidb() {
@@ -94,7 +100,11 @@ fn test_random_with_tidb() {
     let _guard = runtime.enter();
 
     let enable_inner_key_off: bool = thread_rng().gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
-    info!("enable_inner_key_off: {}", enable_inner_key_off);
+    let use_remote_cop = env_switch(USE_REMOTE_COP_ENV_KEY);
+    info!("switches";
+        "enable_inner_key_off" => enable_inner_key_off,
+        "use_remote_cop" => use_remote_cop,
+    );
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
@@ -106,6 +116,7 @@ fn test_random_with_tidb() {
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
         enable_inner_key_off,
+        use_remote_cop,
         Some(&tc),
     );
     let pd_client = cluster.get_pd_client_ext();
@@ -151,9 +162,23 @@ fn test_random_with_tidb() {
     let tpc_switch_on = env_switch(TPC_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
+    let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
 
     let mut rng = thread_rng();
-    let tpc_use_txn_file = rng.gen_bool(TPC_USE_TXN_FILE_RATIO);
+    let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
+
+    info!("global_use_txn_file: {}", global_use_txn_file);
+    if global_use_txn_file {
+        runtime.block_on(async {
+            for keyspace_id in keyspace_manager.get_all_keyspaces() {
+                let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
+                sqlx::query("SET GLOBAL tidb_enable_txn_file = 'ON'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        });
+    }
 
     let mut prepare_tasks = vec![];
     if tpc_switch_on {
@@ -163,7 +188,7 @@ fn test_random_with_tidb() {
             keyspace_manager.clone(),
             tpc_bin.clone(),
             all_keyspaces,
-            tpc_use_txn_file,
+            global_use_txn_file,
         )));
     }
     if jepsen_switch_on {
@@ -194,7 +219,7 @@ fn test_random_with_tidb() {
             tc.clone(),
             keyspace_manager,
             JEPSEN_WORKLOAD_KEYSPACE,
-            jepsen_use_txn_file,
+            global_use_txn_file && jepsen_use_txn_file,
             tiflash_switch_on,
             TEST_DURATION,
         )));
@@ -336,12 +361,13 @@ fn prepare_cluster(
     nodes_count: usize,
     initial_keyspace_count: usize,
     enable_inner_key_off: bool,
+    use_remote_cop: bool,
     tc: Option<&TidbCluster>,
 ) -> ServerCluster {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
-    let update_conf_fn = move |_, conf: &mut TikvConfig| {
+    let update_conf_fn = move |node_id: u16, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
@@ -361,6 +387,13 @@ fn prepare_cluster(
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.storage.flow_control.enable = true;
+
+        if use_remote_cop {
+            let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
+            conf.kvengine.remote_worker_addr = cop_worker_url.clone();
+            conf.kvengine.remote_coprocessor_addr = cop_worker_url;
+            conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
+        }
     };
 
     let pd_wrapper = match tc {
@@ -532,7 +565,6 @@ async fn prepare_tpcc(
                 let mut sqls = vec![format!("CREATE DATABASE IF NOT EXISTS `{}`", db)];
                 if use_txn_file {
                     sqls.push("SET GLOBAL tidb_txn_mode = 'optimistic'".to_string());
-                    sqls.push("SET GLOBAL tidb_enable_txn_file = 'ON'".to_string());
                 }
                 for sql in sqls {
                     info!("{} executing sql", tag; "sql" => &sql);
@@ -685,4 +717,19 @@ fn spawn_restart_tso_svc(
         }
     };
     tokio::spawn(task)
+}
+
+async fn connect_tidb(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    keyspace_id: u32,
+) -> sqlx::Pool<sqlx::MySql> {
+    let keyspace_name = keyspace_manager
+        .get_keyspace_meta(keyspace_id)
+        .unwrap()
+        .name();
+    let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
+    let params = tc.tidb.conn_params(tidb_idx);
+    let conn_string = params.conn_string("test");
+    sqlx::MySqlPool::connect(&conn_string).await.unwrap()
 }

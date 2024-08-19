@@ -28,8 +28,8 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            ColumnarMergeReader, ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader,
-            ColumnarTableReader, Schema, HANDLE_COL_ID,
+            ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
+            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
@@ -242,7 +242,13 @@ impl SnapAccess {
         })?;
         for row in rows {
             let key = InnerKey::from_outer_key(&row.key, inner_key_off);
-            wb.put(key, 0, &row.user_meta.to_array(), 0, &row.value);
+            wb.put(
+                key,
+                0,
+                &row.user_meta.to_array(),
+                row.user_meta.commit_ts,
+                &row.value,
+            );
         }
         mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         Ok(())
@@ -312,7 +318,7 @@ impl Debug for SnapAccess {
 pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
-    _base_version: u64,
+    base_version: u64,
     meta_seq: u64,
     write_sequence: u64,
     columnar_snap_version: u64,
@@ -335,7 +341,7 @@ impl SnapAccessCore {
             write_sequence,
             columnar_snap_version,
             meta_seq,
-            _base_version: base_version,
+            base_version,
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
@@ -411,6 +417,7 @@ impl SnapAccessCore {
         let blob_prefetcher = Some(BlobPrefetcher::new(
             self.data.blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
+            self.encryption_key.clone(),
         ));
         let data = self.data.clone();
         let mut key = BytesMut::new();
@@ -456,6 +463,8 @@ impl SnapAccessCore {
             ts
         } else if CF_MANAGED[cf] && self.managed_ts != 0 {
             self.managed_ts
+        } else if !CF_MANAGED[cf] {
+            self.get_mem_table_version()
         } else {
             u64::MAX
         }
@@ -474,8 +483,10 @@ impl SnapAccessCore {
                     self.tag, key, blob_ref.fid
                 )
             });
+        // TODO: avoid reallocation
+        let mut decryption_buf = vec![];
         blob_table
-            .get(&blob_ref)
+            .get(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
             .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
@@ -533,6 +544,9 @@ impl SnapAccessCore {
     ) -> table::Value {
         if cf == LOCK_CF && !ignore_txn_file {
             for txn_file in &self.data.lock_txn_files {
+                if txn_file.version() > version {
+                    continue;
+                }
                 let (_, val) = txn_file.get_value(inner_key, out_val_owner);
                 if val.is_valid() {
                     return val;
@@ -674,6 +688,10 @@ impl SnapAccessCore {
 
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence
+    }
+
+    pub fn get_mem_table_version(&self) -> u64 {
+        self.base_version + self.write_sequence
     }
 
     pub fn get_start_key(&self) -> &[u8] {
@@ -1211,7 +1229,7 @@ impl SnapAccessCore {
         }
         let schema_file = self.data.schema_file.as_ref()?;
         let table_schema = schema_file.get_table(table_id)?;
-        let mut schema = Schema {
+        let mut schema_buf = SchemaBuf {
             table_id,
             handle_column: table_schema.handle_column.clone(),
             version_column: table_schema.version_column.clone(),
@@ -1219,9 +1237,10 @@ impl SnapAccessCore {
             columns: columns.to_vec(),
             pk_col_ids: table_schema.pk_col_ids.clone(),
         };
-        schema
+        schema_buf
             .columns
             .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        let schema = Schema::new(schema_buf);
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for mem in &self.data.mem_tbls {
             let skl = mem.get_cf(WRITE_CF);
@@ -1232,7 +1251,9 @@ impl SnapAccessCore {
                     self.data.inner_key_off,
                     schema.clone(),
                     iter,
+                    None,
                     false,
+                    self.encryption_key.clone(),
                 );
                 readers.push(Box::new(row_reader));
             }
@@ -1245,20 +1266,30 @@ impl SnapAccessCore {
                     self.data.inner_key_off,
                     schema.clone(),
                     iter,
+                    None,
                     false,
+                    self.encryption_key.clone(),
                 );
                 readers.push(Box::new(row_reader));
             }
         }
         for columnar_level in &self.data.col_levels.levels {
-            for col_file in &columnar_level.files {
-                let col_reader = ColumnarTableReader::new(
-                    col_file,
-                    schema.table_id,
-                    schema.columns.clone(),
-                    false,
+            if columnar_level.level == 2 {
+                let concat_reader = ColumnarConcatReader::new(
+                    &columnar_level.files,
+                    schema.clone(),
+                    self.encryption_key.clone(),
                 );
-                readers.push(Box::new(col_reader));
+                readers.push(Box::new(concat_reader));
+            } else {
+                for col_file in &columnar_level.files {
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema.clone(),
+                        self.encryption_key.clone(),
+                    );
+                    readers.push(Box::new(col_reader));
+                }
             }
         }
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -1298,6 +1329,10 @@ impl Iterator {
             }
         }
         self.val.get_value()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.val.version
     }
 
     pub fn meta(&self) -> u8 {
@@ -1511,13 +1546,11 @@ mod tests {
         read::MEM_DATA_FORMAT_V1,
         shard::{ShardData, NEW_DATA_UPDATE_COUNTER},
         table::{
-            self,
-            memtable::CfTable,
-            sstable::{build_test_table_with_kvs, InMemFile},
-            InnerKey, NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
-            TxnFileId, OP_PUT,
+            self, file::InMemFile, memtable::CfTable, sstable::build_test_table_with_kvs, InnerKey,
+            NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+            OP_PUT,
         },
-        txn_chunk_manager::{with_pool_size, TxnChunkManager},
+        txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
         util::test_util::KeyBuilder,
         ChangeSet, Shard, ShardDataBuilder, ShardRange, SnapAccess, UserMeta, ENCRYPTION_KEY,
         GLOBAL_SHARD_END_KEY, WRITE_CF,
@@ -1683,7 +1716,7 @@ mod tests {
 
             let kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
             let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
-            let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), None, with_pool_size(2));
+            let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), None, with_pool_size(2), TxnChunkManagerConfig::default());
 
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
@@ -1721,7 +1754,7 @@ mod tests {
                     opt,
                     &master_key,
                 );
-                let data = ShardDataBuilder::new(shard.range.clone()).mem_tbls(mem_tbls).build();
+                let data = ShardDataBuilder::new(shard.range.clone()).mem_tables(mem_tbls).build();
                 shard.set_data(data);
                 let snap_access = shard.new_snap_access();
 
@@ -1817,7 +1850,7 @@ mod tests {
                 MemTableOp::WriteBatch(is, switch) => {
                     for i in is {
                         let key = kb.i_to_inner_key(i);
-                        let val = kb.i_to_val(i);
+                        let val = kb.i_to_val(start_ts as usize + i);
                         wb.put(
                             key.as_ref(),
                             0,
@@ -1850,7 +1883,7 @@ mod tests {
                         );
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
-                            let val = kb.i_to_val(i);
+                            let val = kb.i_to_val(start_ts as usize + i);
                             builder.add_entry(NoPrefixKey(&kb.i_to_key(i)), OP_PUT, val.as_bytes());
                             ref_store.put(key, val);
                         }

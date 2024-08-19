@@ -53,6 +53,7 @@ pub(crate) async fn handle_txn_chunk(
         }
         Some(keyspace_id) => keyspace_id,
     };
+    let _keyspace_permit = ctx.worker_limiter.acquire_permit(keyspace_id).await;
     let keyspace_info = match ctx
         .txn_chunk_handler
         .acquire_keyspace_info(ctx.clone(), keyspace_id)
@@ -225,9 +226,7 @@ mod tests {
     use kvengine::{
         dfs,
         dfs::{Dfs, FileType, InMemFs},
-        table::{
-            sstable::InMemFile, InnerKey, TxnChunk, TxnCtx, TxnFile, TxnFileId, TxnFileIterator,
-        },
+        table::{file::InMemFile, InnerKey, TxnChunk, TxnCtx, TxnFile, TxnFileId, TxnFileIterator},
         Iterator, UserMeta, GLOBAL_SHARD_END_KEY,
     };
 

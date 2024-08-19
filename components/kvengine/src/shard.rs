@@ -28,10 +28,11 @@ use crate::{
         self,
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, SchemaFile},
+        file::InMemFile,
         get_tables_in_range,
         memtable::{self, CfTable},
         search,
-        sstable::{BlockCacheKey, InMemFile, L0Table, SsTable},
+        sstable::{BlockCacheKey, L0Table, SsTable},
         InnerKey, TableExt, TxnFile,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -104,6 +105,10 @@ pub struct Shard {
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
     pub(crate) encryption_key: Option<EncryptionKey>,
+
+    // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
+    // columnar if the schema is not updated, we skip retrying the convert.
+    pub(crate) outdated_schema_ver: AtomicI64,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -157,6 +162,7 @@ pub(crate) const NEW_DATA_UPDATE_COUNTER: u64 = 1;
 
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
+const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -205,6 +211,7 @@ impl Shard {
             col_snap_version: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_key,
+            outdated_schema_ver: Default::default(),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -670,6 +677,18 @@ impl Shard {
         data.get_txn_chunks()
     }
 
+    pub fn get_all_col_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        let mut col_ids = vec![];
+        data.for_each_columnar_level(|cl| {
+            for tbl in cl.files.iter() {
+                col_ids.push(tbl.id());
+            }
+            false
+        });
+        col_ids
+    }
+
     #[inline]
     pub fn has_txn_file_locks(&self) -> bool {
         self.get_data().has_txn_file_locks()
@@ -689,6 +708,12 @@ impl Shard {
 
     pub fn get_base_version(&self) -> u64 {
         self.base_version.load(Ordering::Acquire)
+    }
+
+    // For test only.
+    #[cfg(test)]
+    pub fn set_base_version(&self, ver: u64) {
+        self.base_version.store(ver, Ordering::Release);
     }
 
     pub fn get_write_sequence(&self) -> u64 {
@@ -816,8 +841,30 @@ impl Shard {
             *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
             return;
         }
+        if data.schema_file.is_none() && self.get_columnar_snap_version() > 0 {
+            let mut lock = self.compaction_priority.write().unwrap();
+            *lock = Some(CompactionPriority::ColumnarClear);
+            return;
+        }
         // ColumnarMajor compaction must be done before converting L0 to columnar.
         if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+            // Schema is outdated, wait for update or clear columnar if there are too many
+            // unconverted L0.
+            if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
+                if data.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
+                    let mut lock = self.compaction_priority.write().unwrap();
+                    *lock = Some(CompactionPriority::ColumnarClear);
+                    return;
+                } else {
+                    // Do nothing, give it a chance to update schema file.
+                    return;
+                }
+            }
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::L0ToColumnar);
             return;
@@ -1084,6 +1131,14 @@ impl Shard {
             info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
         }
     }
+
+    pub(crate) fn get_outdated_schema_ver(&self) -> i64 {
+        self.outdated_schema_ver.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_outdated_schema_ver(&self, ver: i64) {
+        self.outdated_schema_ver.store(ver, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -1311,8 +1366,7 @@ impl ShardDataCore {
         let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
-                stats.data_size +=
-                    tbl.estimated_size_in_range(self.inner_start(), self.inner_end());
+                stats.data_size += tbl.size() / 2;
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
@@ -1361,14 +1415,7 @@ impl ShardDataCore {
         for mem_tbl in &self.mem_tbls {
             for cf in 0..NUM_CFS {
                 let skl = mem_tbl.get_cf(cf);
-                let mut iter = skl.new_iterator(false);
-                iter.rewind();
-                if iter.valid() && iter.key() < self.inner_start() {
-                    return true;
-                }
-                let mut rev_iter = skl.new_iterator(true);
-                rev_iter.rewind();
-                if rev_iter.valid() && rev_iter.key() >= self.inner_end() {
+                if skl.has_over_bound_data(self.inner_start(), self.inner_end()) {
                     return true;
                 }
             }
@@ -1449,7 +1496,27 @@ impl ShardDataBuilder {
         }
     }
 
-    pub fn build(self) -> ShardData {
+    pub fn from_data(data: ShardData) -> Self {
+        Self {
+            range: data.range.clone(),
+            mem_tbls: data.mem_tbls.clone(),
+            l0_tbls: data.l0_tbls.clone(),
+            blob_tbl_map: data.blob_tbl_map.clone(),
+            cfs: Some(data.cfs.clone()),
+            unloaded_tbls: data.unloaded_tbls.clone(),
+            lock_txn_files: data.lock_txn_files.clone(),
+            limiter: Some(data.limiter.clone()),
+            update_counter: Some(data.update_counter + 1),
+            schema_file: data.schema_file.clone(),
+            col_levels: Some(data.col_levels.clone()),
+        }
+    }
+
+    pub fn build(mut self) -> ShardData {
+        if self.mem_tbls.is_empty() {
+            self.mem_tbls = vec![CfTable::new()];
+        }
+
         ShardData::new(
             self.range,
             self.mem_tbls,
@@ -1466,8 +1533,21 @@ impl ShardDataBuilder {
         )
     }
 
-    pub fn mem_tbls(mut self, mem_tbls: Vec<CfTable>) -> Self {
+    pub fn mem_tables(mut self, mem_tbls: Vec<CfTable>) -> Self {
         self.mem_tbls = mem_tbls;
+        self
+    }
+
+    pub fn l0_tables(mut self, l0_tbls: Vec<L0Table>) -> Self {
+        self.l0_tbls = l0_tbls;
+        self
+    }
+
+    pub(crate) fn lv_tables(mut self, cf: usize, shard_cf: ShardCf) -> Self {
+        let cfs = self
+            .cfs
+            .get_or_insert_with(|| [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]);
+        cfs[cf] = shard_cf;
         self
     }
 }
@@ -2294,6 +2374,12 @@ impl ColumnarLevel {
     pub(crate) fn sort(&mut self) {
         if self.level < 2 {
             self.files.sort_by(|a, b| {
+                if a.get_l0_version().is_none() {
+                    info!("columnar file {} has no l0 version", a.id());
+                }
+                if b.get_l0_version().is_none() {
+                    info!("columnar file {} has no l0 version", b.id());
+                }
                 let a_l0_version = a.get_l0_version().unwrap();
                 let b_l0_version = b.get_l0_version().unwrap();
                 b_l0_version.cmp(&a_l0_version)

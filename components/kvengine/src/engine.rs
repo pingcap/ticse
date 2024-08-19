@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    env,
+    env, fmt,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
     ops::Deref,
@@ -36,10 +36,10 @@ use crate::{
     table::{
         columnar::SchemaFile,
         memtable::CfTable,
-        sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
-        InnerKey,
+        sstable::{BlockCacheKey, MAGIC_NUMBER},
+        InnerKey, ZSTD_COMPRESSION,
     },
-    txn_chunk_manager::TxnChunkManager,
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
     *,
 };
 
@@ -120,6 +120,7 @@ impl Engine {
             fs.clone(),
             Some(cache.clone()),
             with_pool_size(opts.txn_file_worker_pool_size),
+            TxnChunkManagerConfig::default(),
         );
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
         let core = EngineCore {
@@ -145,7 +146,6 @@ impl Engine {
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
-            tmp_file_id: AtomicU64::new(0),
             rate_limiter,
             store_limiter,
             free_tx,
@@ -299,7 +299,6 @@ pub struct EngineCore {
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) managed_safe_ts: AtomicU64,
-    pub(crate) tmp_file_id: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
     pub(crate) store_limiter: Arc<StoreLimiter>,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
@@ -512,13 +511,17 @@ impl EngineCore {
         }
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
+        let mut tasks = Vec::with_capacity(mem_tbls.len() - 1);
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_version() != 0 {
-                self.send_flush_msg(FlushMsg::Task(Box::new(FlushTask::new_normal(
-                    shard, mem_tbl,
-                ))));
+                tasks.push(FlushTask::new_normal(shard, mem_tbl));
             }
+        }
+        if !tasks.is_empty() {
+            // Send all flush tasks in one message to avoid interleaving with clear.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1764.
+            self.send_flush_msg(FlushMsg::Tasks(tasks));
         }
         Ok(())
     }
@@ -560,7 +563,7 @@ impl EngineCore {
                 }
             }
         }
-        self.send_flush_msg(FlushMsg::Task(Box::new(FlushTask::new_initial(
+        self.send_flush_msg(FlushMsg::Tasks(vec![FlushTask::new_initial(
             shard,
             InitialFlush {
                 mem_tbls,
@@ -570,7 +573,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        ))));
+        )]));
         Ok(())
     }
 
@@ -875,6 +878,12 @@ impl Display for ShardTag {
 pub struct IdVer {
     pub id: u64,
     pub ver: u64,
+}
+
+impl fmt::Display for IdVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.id, self.ver)
+    }
 }
 
 impl IdVer {
