@@ -4,7 +4,6 @@ use std::{fs::File, io::Read, thread};
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
-use kvengine::{table::Value, UserMeta};
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::mpsc::{bounded, Receiver};
@@ -27,10 +26,8 @@ impl KvPair {
 
 pub struct KvPairsReader {
     key_buf_len: usize,
-    val_buf: Vec<u8>,
     val_buf_len: usize,
     row_id_buf_len: usize,
-    val_base_len: usize,
     count: usize,
     idx: usize,
     buf: Vec<u8>,
@@ -40,17 +37,7 @@ pub struct KvPairsReader {
 }
 
 impl KvPairsReader {
-    pub fn new(
-        start_ts: u64,
-        commit_ts: u64,
-        count: usize,
-        mut batch_count: usize,
-        mut reader: DecrypterReader<File>,
-    ) -> Self {
-        let um = UserMeta::new(start_ts, commit_ts);
-        let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
-        let val_base_len = val_buf.len();
-
+    pub fn new(count: usize, mut batch_count: usize, mut reader: DecrypterReader<File>) -> Self {
         let (buf_tx, buf_rx) = bounded(4);
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
@@ -82,10 +69,8 @@ impl KvPairsReader {
 
         Self {
             key_buf_len: 0,
-            val_buf,
             val_buf_len: 0,
             row_id_buf_len: 0,
-            val_base_len,
             count,
             idx: 0,
             // lazy init
@@ -102,6 +87,11 @@ impl KvPairsReader {
 
     fn key(&self) -> &[u8] {
         &self.buf[self.offset + 2..self.offset + 2 + self.key_buf_len]
+    }
+
+    fn value(&self) -> &[u8] {
+        let offset = self.offset + 2 + self.key_buf_len + 4;
+        &self.buf[offset..offset + self.val_buf_len]
     }
 
     fn row_id(&self) -> &[u8] {
@@ -130,13 +120,9 @@ impl KvPairsReader {
         self.key_buf_len = u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap()) as usize;
         offset += 2 + self.key_buf_len;
         self.val_buf_len = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
-        self.val_buf.resize(self.val_base_len, 0);
-        self.val_buf
-            .extend_from_slice(&buf[offset + 4..offset + 4 + self.val_buf_len]);
         offset += 4 + self.val_buf_len;
         self.row_id_buf_len =
             u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap()) as usize;
-
         offset += 2 + self.row_id_buf_len;
         self.next_offset = offset;
     }
@@ -246,7 +232,7 @@ impl MergeIterator {
     }
 
     pub fn value(&self) -> &[u8] {
-        &self.heap[0].val_buf
+        self.heap[0].value()
     }
 
     pub fn row_id(&self) -> &[u8] {
@@ -282,9 +268,8 @@ impl MergeIterator {
         }
         self.down(0);
         let key = self.heap[0].key();
-        let val = self.heap[0].val_buf.as_slice();
+        let val = self.heap[0].value();
         let row_id = self.heap[0].row_id();
-        let val_base_len = self.heap[0].val_base_len;
         if key == self.prev_key.as_slice() {
             // For old load data client, the row_id is empty. So we only need
             // to compare row_id when it's not empty.
@@ -299,7 +284,7 @@ impl MergeIterator {
                     self.duplicated_entries.len().to_string(),
                 ));
             }
-            let val_str = hex::encode(&val[val_base_len..]);
+            let val_str = hex::encode(val);
             if let Some(entry) = self.duplicated_entries.last_mut() {
                 // For old client, the row_id always is empty, and no repeated keys in
                 // KvPairsReader. So we don't need to compare row_id.
@@ -322,7 +307,7 @@ impl MergeIterator {
             dup_key.extend_from_slice(key);
             let dup_entry = DuplicateEntry {
                 key: hex::encode(dup_key),
-                values: vec![hex::encode(&self.prev_val[val_base_len..]), val_str],
+                values: vec![hex::encode(&self.prev_val), val_str],
             };
             self.duplicated_entries.push(dup_entry);
             self.last_dup_entry_key = key.to_vec();

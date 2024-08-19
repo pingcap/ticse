@@ -22,6 +22,7 @@ use http::Request;
 use hyper::Body;
 use kvengine::{
     dfs,
+    UserMeta,
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, ChecksumType, InnerKey, Value},
@@ -1156,6 +1157,9 @@ impl LoadTaskWorker {
         let task_id = self.task_ctx.task_id.clone();
         let checksum_type = self.config.checksum_type;
         let encryption_key = self.task_ctx.encryption_key.clone();
+        let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
+        let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
+        let base_val_len = val_buf.len();
 
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", task_id, file_id);
@@ -1181,9 +1185,12 @@ impl LoadTaskWorker {
                 let val = &batch[offset..offset + val_len];
                 offset += val_len;
                 uncompressed_size += val_len;
+                val_buf.resize(base_val_len, 0);
+                val_buf.extend_from_slice(val);
+
                 // The key is already trimmed prefix, so we can use `from_inner_buf` here.
                 let inner_key = InnerKey::from_inner_buf(key);
-                builder.add(inner_key, &Value::decode(val), None);
+                builder.add(inner_key, &Value::decode(&val_buf), None);
                 entries += 1;
             }
             batch.clear();
@@ -1844,8 +1851,6 @@ fn flush_to_local_file(
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
     Ok((
         KvPairsReader::new(
-            task_ctx.start_ts,
-            task_ctx.commit_ts,
             kv_pairs.len(),
             batch_count,
             reader,
@@ -1874,8 +1879,6 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
 
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
     KvPairsReader::new(
-        task_ctx.clone().start_ts,
-        task_ctx.clone().commit_ts,
         local_file_info.kv_count,
         local_file_info.batch_count,
         reader,
