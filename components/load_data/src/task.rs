@@ -1846,8 +1846,6 @@ fn flush_to_local_file(
         KvPairsReader::new(
             task_ctx.start_ts,
             task_ctx.commit_ts,
-            task_ctx.task_id,
-            file_idx,
             kv_pairs.len(),
             batch_count,
             reader,
@@ -1878,8 +1876,6 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
     KvPairsReader::new(
         task_ctx.clone().start_ts,
         task_ctx.clone().commit_ts,
-        task_ctx.task_id,
-        0,
         local_file_info.kv_count,
         local_file_info.batch_count,
         reader,

@@ -37,16 +37,12 @@ pub struct KvPairsReader {
     offset: usize,
     next_offset: usize,
     buf_rx: Receiver<Vec<u8>>,
-    task_id: String,
-    file_idx: usize,
 }
 
 impl KvPairsReader {
     pub fn new(
         start_ts: u64,
         commit_ts: u64,
-        task_id: String,
-        file_idx: usize,
         count: usize,
         mut batch_count: usize,
         mut reader: DecrypterReader<File>,
@@ -97,8 +93,6 @@ impl KvPairsReader {
             offset: 0,
             next_offset: 0,
             buf_rx,
-            task_id,
-            file_idx,
         }
     }
 
