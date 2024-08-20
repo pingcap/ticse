@@ -33,7 +33,9 @@ use crate::{
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
-        table, InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
+        table,
+        vector_index::VectorIndex,
+        InnerKey, SkipOpTxnFileIterator, TableExt, TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -1240,6 +1242,7 @@ impl SnapAccessCore {
             txn_id_column: None,
             columns: columns.to_vec(),
             pk_col_ids: table_schema.pk_col_ids.clone(),
+            vector_indexes: table_schema.vector_indexes.clone(),
         };
         schema_buf
             .columns
@@ -1299,6 +1302,14 @@ impl SnapAccessCore {
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
+    }
+
+    pub fn get_vector_index(&self, table_id: i64, index_id: i64) -> Option<VectorIndex> {
+        self.data
+            .vector_indexes
+            .iter()
+            .find(|idx| idx.table_id == table_id && idx.index_id == index_id)
+            .cloned()
     }
 }
 

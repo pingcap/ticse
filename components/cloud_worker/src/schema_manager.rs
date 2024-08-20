@@ -22,7 +22,7 @@ use kvengine::{
         columnar,
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_txn_id_column_info,
-            new_version_column_info, Schema, SchemaBuf, SchemaFile,
+            new_version_column_info, Schema, SchemaBuf, SchemaFile, VectorIndexDef,
         },
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
@@ -31,15 +31,16 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
-use schema::schema::{convert_column_infos_to_tipb, TableInfo};
+use schema::schema::{convert_column_infos_to_tipb, ColumnInfo, TableInfo};
 use security::SecurityManager;
+use tidb_query_datatype::{VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC, VECTOR_INDEX_TYPE_VECTOR32_HNSW};
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info};
 
 use crate::{error::Result, get_all_stores_except_tiflash, server::Context};
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
-const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(60);
+const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
 const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
@@ -674,6 +675,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
     } else {
         new_int_handle_column_info()
     };
+    let vector_indexes = parse_vector_indexes(ti_cols);
     SchemaBuf {
         table_id: ti.id,
         handle_column,
@@ -681,6 +683,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
         txn_id_column: Some(new_txn_id_column_info()),
         columns,
         pk_col_ids,
+        vector_indexes,
     }
     .into()
 }
@@ -792,6 +795,25 @@ impl schema::KvGetter for SchemaManager {
         }
         Ok(vals)
     }
+}
+
+fn parse_vector_indexes(cols: &[ColumnInfo]) -> Vec<VectorIndexDef> {
+    let mut vec_idxes = vec![];
+    for col in cols {
+        if let Some(vector_index) = &col.vector_index {
+            let mut vec_idx = VectorIndexDef::default();
+            vec_idx.index_id = col.id;
+            vec_idx.col_id = col.id;
+            vec_idx.dimension = col.field_type.flen as usize;
+            vec_idx.index_kind = VECTOR_INDEX_TYPE_VECTOR32_HNSW.to_string();
+            vec_idx.specs.insert(
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
+                vector_index.distance_metric.as_bytes().to_vec(),
+            );
+            vec_idxes.push(vec_idx);
+        }
+    }
+    vec_idxes
 }
 
 fn find_latest_schema_file<P: AsRef<Path>>(dir_path: P) -> Result<Option<String>> {
@@ -990,6 +1012,7 @@ mod tests {
                 txn_id_column: None,
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
+                vector_indexes: vec![],
             }
             .into();
             schemas.push(schema);
@@ -1004,6 +1027,7 @@ mod tests {
                 txn_id_column: None,
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
+                vector_indexes: vec![],
             }
             .into(),
         );

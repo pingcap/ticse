@@ -29,6 +29,7 @@ use crate::{
         columnar::SchemaFile,
         file::{InMemFile, LocalFile},
         table::TableExt,
+        vector_index::VectorIndexFile,
     },
     EngineCore, *,
 };
@@ -51,6 +52,7 @@ impl EngineCore {
     ) -> Result<ChangeSet> {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
+        let mut vec_idx_files = vec![];
         let mut schema_file = None;
         let mut cs = ChangeSet::new(cs);
         let mut snap = None;
@@ -132,6 +134,12 @@ impl EngineCore {
                 ids.insert(tbl.get_id(), FileMeta::from_table(tbl));
             }
         }
+        if cs.has_update_vector_index() {
+            let update_vec_idx = cs.get_update_vector_index();
+            for added in update_vec_idx.get_added() {
+                vec_idx_files.push(added.clone());
+            }
+        }
         let mut encryption_key = encryption_key;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
@@ -140,6 +148,11 @@ impl EngineCore {
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
+            }
+            for vec_idx in snap.get_vector_indexes() {
+                for file in vec_idx.get_files() {
+                    vec_idx_files.push(file.clone());
+                }
             }
         }
         if let Some(schema_meta) = schema_meta {
@@ -192,6 +205,12 @@ impl EngineCore {
                 "lock_txn_files" => ?cs.lock_txn_files,
                 "encryption_key" => ?encryption_key,
             );
+        }
+        if !vec_idx_files.is_empty() {
+            for file in vec_idx_files {
+                let vec_idx_file = self.fs.get_runtime().block_on(self.load_vector_index_file(file))?;
+                cs.vec_index_files.insert(vec_idx_file.file_id(), vec_idx_file);
+            }
         }
         cs.schema_file = schema_file;
         Ok(cs)
@@ -480,6 +499,21 @@ impl EngineCore {
         fs::rename(&tmp_file_name, local_schema_file_path.as_path())
             .table_ctx(id, "load_schema_file.rename")?;
         Ok(schema_file)
+    }
+
+    pub async fn load_vector_index_file(
+        &self,
+        vector_index_pb: kvenginepb::VectorIndexFile,
+    ) -> Result<VectorIndexFile> {
+        let opts = dfs::Options::default().with_type(FileType::VectorIndex);
+        let data = self.fs.read_file(vector_index_pb.id, opts).await?;
+        let in_mem_file = Arc::new(InMemFile::new(vector_index_pb.id, data.clone()));
+        Ok(VectorIndexFile::new(
+            vector_index_pb.snap_version,
+            vector_index_pb.inner_lower_bound.clone(),
+            vector_index_pb.inner_upper_bound.clone(),
+            in_mem_file,
+        ))
     }
 
     pub(crate) fn local_sst_file_path(&self, file_id: u64) -> PathBuf {

@@ -70,6 +70,7 @@ message ColumnarCompaction {
   TableChange columnar_change = 1;
   uint64 snap_version = 2;
   repeated uint64 row_l0s = 3;
+  uint32 target_level = 4;
 }
 
 message UpdateVectorIndex {

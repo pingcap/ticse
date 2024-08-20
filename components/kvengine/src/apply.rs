@@ -20,6 +20,7 @@ use crate::{
         columnar::{ColumnarFile, SchemaFile},
         file::LocalFile,
         sstable::{BlockCacheKey, L0Table, SsTable},
+        vector_index::{VectorIndex, VectorIndexFile},
         InnerKey, TableExt, TxnFile,
     },
     *,
@@ -35,6 +36,7 @@ pub struct ChangeSet {
     pub lock_txn_files: Vec<TxnFile>,
     pub schema_file: Option<SchemaFile>,
     pub col_files: HashMap<u64, ColumnarFile>,
+    pub vec_index_files: HashMap<u64, VectorIndexFile>,
 }
 
 impl Deref for ChangeSet {
@@ -62,6 +64,7 @@ impl ChangeSet {
             lock_txn_files: vec![],
             schema_file: None,
             col_files: HashMap::new(),
+            vec_index_files: HashMap::new(),
         }
     }
 
@@ -175,11 +178,22 @@ pub(crate) fn create_snapshot_tables(
         col_levels.unconverted_l0s.push(unconverted_l0);
     }
     col_levels.sort();
+    let mut vector_indexes = vec![];
+    for vec_idx_pb in snap.get_vector_indexes() {
+        let mut vector_index = VectorIndex::new(vec_idx_pb.table_id, vec_idx_pb.index_id);
+        for vec_idx_file_pb in vec_idx_pb.get_files() {
+            vector_index.files.push(tables.vec_index_files.get(&vec_idx_file_pb.get_id()).unwrap().clone());
+        }
+        info!("snapshot has vec idx pb {:?}", vec_idx_pb);
+        vector_index.sort();
+        vector_indexes.push(vector_index);
+    }
     builder.set_l0_tbls(l0_tbls);
     builder.set_blob_tbls(blob_tbl_map);
     builder.set_cfs(scfs);
     builder.set_lock_txn_files(tables.lock_txn_files.clone());
     builder.set_columnar_levels(col_levels);
+    builder.set_vector_indexes(vector_indexes);
 }
 
 impl EngineCore {
@@ -222,6 +236,7 @@ impl EngineCore {
             || cs.has_trim_over_bound()
             || cs.has_major_compaction()
             || cs.has_columnar_compaction()
+            || cs.has_update_vector_index()
         {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, &cs);
@@ -235,6 +250,8 @@ impl EngineCore {
                 self.apply_major_compaction(&shard, &cs);
             } else if cs.has_columnar_compaction() {
                 self.apply_columnar_compaction(&shard, &cs);
+            } else if cs.has_update_vector_index() {
+                self.apply_update_vector_index(&shard, &cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
@@ -855,6 +872,9 @@ impl EngineCore {
         let col_change = col_comp.get_columnar_change();
         let old_data = shard.get_data();
         let mut new_col_levels = old_data.col_levels.clone();
+        if col_comp.target_level == 2 {
+            new_col_levels.l2_snap_version = col_comp.get_snap_version();
+        }
         let deletes: HashSet<u64> = col_change
             .get_table_deletes()
             .iter()
@@ -888,6 +908,38 @@ impl EngineCore {
         builder.set_schema_file(schema_file);
         builder.set_columnar_levels(new_col_levels);
         shard.set_data(builder.build());
-        store_u64(&shard.col_snap_version, col_comp.get_snap_version());
+        if shard.get_columnar_snap_version() < col_comp.get_snap_version()
+            || col_comp.get_snap_version() == 0
+        {
+            store_u64(&shard.col_snap_version, col_comp.get_snap_version());
+        }
+    }
+
+    fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {
+        let update_vector_index = cs.get_update_vector_index();
+        let mut vector_indexes = shard.get_data().vector_indexes.clone();
+        let mut vector_index = vector_indexes
+            .extract_if(|idx| {
+                idx.table_id == update_vector_index.table_id
+                    && idx.index_id == update_vector_index.index_id
+            })
+            .next()
+            .unwrap_or_else(|| {
+                VectorIndex::new(update_vector_index.table_id, update_vector_index.index_id)
+            });
+        for added in &update_vector_index.added {
+            let vec_idx_file = cs.vec_index_files.get(&added.id).unwrap().clone();
+            vector_index.files.push(vec_idx_file);
+        }
+        vector_index
+            .files
+            .retain(|file| !update_vector_index.removed.contains(&file.file_id()));
+        vector_index.sort();
+        if !vector_index.files.is_empty() {
+            vector_indexes.push(vector_index);
+        }
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_vector_indexes(vector_indexes);
+        shard.set_data(builder.build());
     }
 }

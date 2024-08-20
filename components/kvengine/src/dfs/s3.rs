@@ -198,6 +198,9 @@ impl S3FsCore {
             FileType::Columnar => {
                 format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
             }
+            FileType::VectorIndex => {
+                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
+            }
         }
     }
 

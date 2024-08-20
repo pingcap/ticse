@@ -50,11 +50,15 @@ pub struct TableInfo {
     pub version: u16,
     pub is_columnar: bool,
     pub tiflash_replica: Option<TiFlashReplica>,
+    pub has_vector_index: bool,
 }
 
 impl TableInfo {
     pub fn build_columnar(&self) -> bool {
         if self.comment.contains("columnar_engine") {
+            return true;
+        }
+        if self.has_vector_index {
             return true;
         }
         if let Some(tiflash_replica) = &self.tiflash_replica {
@@ -106,6 +110,13 @@ pub struct ColumnInfo {
     // fix bug in version 0. For compatibility with version 0, we add version field in column info
     // struct.
     pub version: u64,
+    pub vector_index: Option<VectorIndex>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VectorIndex {
+    pub kind: String,
+    pub distance_metric: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,7 +283,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Optio
     // return None if origin_default is none.
     c.origin_default.as_ref()?;
 
-    let field_type_tp = FieldTypeTp::from_u8(c.field_type.tp as u8).unwrap();
+    let field_type_tp = FieldTypeTp::from_i32(c.field_type.tp as i32).unwrap();
     let field_flag = c.field_type.flag;
 
     let default = c.origin_default.as_ref().unwrap();

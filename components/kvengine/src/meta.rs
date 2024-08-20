@@ -41,6 +41,7 @@ pub struct ShardMeta {
     pub schema_file_ver: i64,
     pub columnar_snap_version: u64,
     pub unconverted_l0s: Vec<u64>,
+    pub vector_indexes: Vec<kvenginepb::VectorIndex>,
 
     /// The following are memory-based field(s).
     ///
@@ -110,6 +111,9 @@ impl ShardMeta {
             let sm = snap.get_schema_meta();
             meta.schema_file_id = sm.get_file_id();
             meta.schema_file_ver = sm.get_version();
+        }
+        for vec_idx in snap.get_vector_indexes() {
+            meta.vector_indexes.push(vec_idx.clone());
         }
         meta
     }
@@ -259,6 +263,10 @@ impl ShardMeta {
         }
         if cs.has_columnar_compaction() {
             self.apply_columnar_compaction(cs.get_columnar_compaction());
+            return;
+        }
+        if cs.has_update_vector_index() {
+            self.apply_update_vector_index(cs.get_update_vector_index());
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -806,6 +814,26 @@ impl ShardMeta {
         }
     }
 
+    pub fn apply_update_vector_index(&mut self, update_vec_idx: &pb::UpdateVectorIndex) {
+        if let Some(old_idx) =  self.vector_indexes.iter_mut().find(|vec_idx| {
+            vec_idx.table_id == update_vec_idx.table_id
+                && vec_idx.index_id == update_vec_idx.index_id
+        }) {
+            let mut old_files = old_idx.take_files().into_vec();
+            old_files.retain(|f| !update_vec_idx.removed.contains(&f.id));
+            old_files.extend_from_slice(update_vec_idx.get_added());
+            old_idx.set_files(old_files.into());
+            return;
+        }
+        let mut vec_idx = kvenginepb::VectorIndex::new();
+        vec_idx.table_id = update_vec_idx.table_id;
+        vec_idx.index_id = update_vec_idx.index_id;
+        for file in update_vec_idx.get_added() {
+            vec_idx.mut_files().push(file.clone());
+        }
+        self.vector_indexes.push(vec_idx)
+    }
+
     pub fn to_change_set(&self) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
@@ -854,6 +882,7 @@ impl ShardMeta {
             snap.set_schema_meta(sm);
         }
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
+        snap.set_vector_indexes(self.vector_indexes.clone().into());
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.to_change_set());
