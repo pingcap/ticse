@@ -34,6 +34,7 @@ pub struct KvPairsReader {
     offset: usize,
     next_offset: usize,
     buf_rx: Receiver<Vec<u8>>,
+    base_key_len: usize,
 }
 
 impl KvPairsReader {
@@ -78,15 +79,17 @@ impl KvPairsReader {
             offset: 0,
             next_offset: 0,
             buf_rx,
+            base_key_len: 0,
         }
     }
 
-    fn init(&mut self) {
+    fn init(&mut self, base_key_len: usize) {
+        self.base_key_len = base_key_len;
         self.buf = self.buf_rx.recv().unwrap();
     }
 
     fn key(&self) -> &[u8] {
-        &self.buf[self.offset + 2..self.offset + 2 + self.key_buf_len]
+        &self.buf[self.offset + 2 + self.base_key_len..self.offset + 2 + self.key_buf_len]
     }
 
     fn value(&self) -> &[u8] {
@@ -164,10 +167,15 @@ pub struct DuplicateEntry {
 }
 
 impl MergeIterator {
-    pub fn new(readers: Vec<KvPairsReader>, key_prefix: &[u8], new_client: bool) -> Self {
+    pub fn new(
+        readers: Vec<KvPairsReader>,
+        key_prefix: &[u8],
+        base_key_len: usize,
+        new_client: bool,
+    ) -> Self {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
-            reader.init();
+            reader.init(base_key_len);
             reader.next();
             heap.push(Box::new(reader));
         }

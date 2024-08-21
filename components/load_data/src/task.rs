@@ -22,11 +22,10 @@ use http::Request;
 use hyper::Body;
 use kvengine::{
     dfs,
-    UserMeta,
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, ChecksumType, InnerKey, Value},
-    IdVer, ShardTag, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
+    IdVer, ShardTag, UserMeta, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
@@ -96,10 +95,11 @@ pub struct LoadTaskWorker {
     file_tx: Sender<UnhandledReader>,
     file_rx: Receiver<UnhandledReader>,
     check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+    prefix: Option<Vec<u8>>,
 }
 
 pub struct UnhandledReader {
-    pub reader: Result<(KvPairsReader, usize)>,
+    pub reader: Result<(KvPairsReader, usize, Vec<u8>)>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
     pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
@@ -466,6 +466,7 @@ impl LoadTaskWorker {
             file_tx,
             file_rx,
             check_point_store: check_point_store_arc.clone(),
+            prefix: None,
         }
     }
 
@@ -804,13 +805,22 @@ impl LoadTaskWorker {
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
         let mut max_file_idx = 0;
         let mut local_file_infos = vec![];
+        let mut last_prefix = self.prefix.clone();
         for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
             let batch_count;
             match unhandled_reader.reader {
-                Ok((reader, count)) => {
+                Ok((reader, count, prefix)) => {
                     batch_count = count;
                     self.readers.push(reader);
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
+                    if last_prefix.is_none() {
+                        last_prefix = Some(prefix);
+                    } else {
+                        last_prefix = Some(get_prefix(
+                            &last_prefix.unwrap().as_slice(),
+                            &prefix.as_slice(),
+                        ));
+                    }
                 }
                 Err(err) => {
                     let err_str = err.to_string();
@@ -828,6 +838,7 @@ impl LoadTaskWorker {
                 batch_count,
             })
         }
+        self.prefix = last_prefix;
         for (writer_id, chunk_id) in handled_chunk_ids.clone() {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
         }
@@ -842,7 +853,10 @@ impl LoadTaskWorker {
             local_file_infos,
         )?;
 
-        info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
+        info!(
+            "{} handle {} readers, prefix {:?}",
+            self.task_ctx.task_id, need_handled, self.prefix
+        );
         Ok(())
     }
 
@@ -1072,13 +1086,20 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        info!("{} start build sst", self.task_ctx.task_id);
+        info!(
+            "{} start build sst with prefix {:?}",
+            self.task_ctx.task_id, self.prefix
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
         let readers = mem::take(&mut self.readers);
-        let mut merge_iter =
-            MergeIterator::new(readers, &self.task_ctx.key_prefix, self.task_ctx.new_client);
+        let mut merge_iter = MergeIterator::new(
+            readers,
+            &self.task_ctx.key_prefix,
+            self.prefix.as_ref().unwrap().len(),
+            self.task_ctx.new_client,
+        );
 
         let mut errs = vec![];
         while merge_iter.valid() {
@@ -1160,6 +1181,8 @@ impl LoadTaskWorker {
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
         let base_val_len = val_buf.len();
+        let mut key_buf = self.prefix.as_ref().unwrap().clone();
+        let base_key_len = key_buf.len();
 
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", task_id, file_id);
@@ -1180,6 +1203,9 @@ impl LoadTaskWorker {
                 let key = &batch[offset..offset + key_len];
                 offset += key_len;
                 uncompressed_size += key_len;
+                key_buf.resize(base_key_len, 0);
+                key_buf.extend_from_slice(key);
+
                 let val_len = (&batch[offset..]).get_u32_le() as usize;
                 offset += 4;
                 let val = &batch[offset..offset + val_len];
@@ -1188,8 +1214,7 @@ impl LoadTaskWorker {
                 val_buf.resize(base_val_len, 0);
                 val_buf.extend_from_slice(val);
 
-                // The key is already trimmed prefix, so we can use `from_inner_buf` here.
-                let inner_key = InnerKey::from_inner_buf(key);
+                let inner_key = InnerKey::from_inner_buf(&key_buf);
                 builder.add(inner_key, &Value::decode(&val_buf), None);
                 entries += 1;
             }
@@ -1232,7 +1257,7 @@ impl LoadTaskWorker {
 
     fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(self.config.sst_file_size);
-        let mut pre_table_id = 0;
+        // let mut pre_table_id = 0;
         while merge_iter.valid() {
             let key = merge_iter.key();
             let key_len = key.len();
@@ -1241,15 +1266,15 @@ impl LoadTaskWorker {
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
                 return Ok(buf);
             }
-            let table_id = if key.starts_with(table::TABLE_PREFIX) {
-                table::decode_table_id(key).unwrap()
-            } else {
-                table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
-            };
-            if pre_table_id != 0 && pre_table_id != table_id {
-                return Ok(buf);
-            }
-            pre_table_id = table_id;
+            // let table_id = if key.starts_with(table::TABLE_PREFIX) {
+            // table::decode_table_id(key).unwrap()
+            // } else {
+            // table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
+            // };
+            // if pre_table_id != 0 && pre_table_id != table_id {
+            // return Ok(buf);
+            // }
+            // pre_table_id = table_id;
             buf.put_u16_le(key_len as u16);
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
@@ -1778,13 +1803,25 @@ fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -
     matched
 }
 
+fn get_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
+    let len = std::cmp::min(k1.len(), k2.len());
+    let mut offset = len;
+    for i in 0..len {
+        if k1[i] != k2[i] {
+            offset = i;
+            break;
+        }
+    }
+    return k1[..offset].to_vec();
+}
+
 fn flush_to_local_file(
     mut kv_pairs: Vec<KvPair>,
     task_ctx: TaskContext,
     path: PathBuf,
     in_mem_size: usize,
     file_idx: usize,
-) -> Result<(KvPairsReader, usize)> {
+) -> Result<(KvPairsReader, usize, Vec<u8>)> {
     let start = Instant::now();
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
@@ -1799,6 +1836,10 @@ fn flush_to_local_file(
         file_idx,
         start.saturating_elapsed()
     );
+
+    let first = &kv_pairs.first().unwrap().key;
+    let last = &kv_pairs.last().unwrap().key;
+    let prefix = get_prefix(first.chunk(), last.chunk());
 
     let file = fs::OpenOptions::new()
         .create(true)
@@ -1850,12 +1891,9 @@ fn flush_to_local_file(
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
     Ok((
-        KvPairsReader::new(
-            kv_pairs.len(),
-            batch_count,
-            reader,
-        ),
+        KvPairsReader::new(kv_pairs.len(), batch_count, reader),
         batch_count,
+        prefix,
     ))
 }
 
