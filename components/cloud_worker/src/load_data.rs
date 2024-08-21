@@ -502,9 +502,9 @@ impl LoadDataManager {
                 cb,
             })
             .unwrap();
-        PutChunkResult{
-            handled_chunk_id: chunk_id,
-            flushed_chunk_id: chunk_id,
+        PutChunkResult {
+            handled_chunk_id: scheduler.get_handled_chunk(&writer_id),
+            flushed_chunk_id: scheduler.get_handled_chunk(&writer_id),
             canceled: scheduler.is_canceled(),
             finished: scheduler.is_finished(),
             error: scheduler.error_msg().to_string(),
