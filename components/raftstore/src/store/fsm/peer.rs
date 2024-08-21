@@ -88,6 +88,7 @@ use crate::{
             UnsafeRecoveryFillOutReportSyncer, UnsafeRecoveryForceLeaderSyncer,
             UnsafeRecoveryState, UnsafeRecoveryWaitApplySyncer, TRANSFER_LEADER_COMMAND_REPLY_CTX,
         },
+        peer_storage::decode_snap_data,
         region_meta::RegionMeta,
         transport::Transport,
         util,
@@ -2508,18 +2509,10 @@ where
 
         // TODO: spin off the I/O code (delete_snapshot)
         let regions_to_destroy = match self.check_snapshot(&msg)? {
-            Either::Left(key) => {
-                if let Some(key) = key {
-                    // If the snapshot file is not used again, then it's OK to
-                    // delete them here. If the snapshot file will be reused when
-                    // receiving, then it will fail to pass the check again, so
-                    // missing snapshot files should not be noticed.
-                    let s = self.ctx.snap_mgr.get_snapshot_for_applying(&key)?;
-                    self.ctx.snap_mgr.delete_snapshot(&key, s.as_ref(), false);
-                }
+            None => {
                 return Ok(());
             }
-            Either::Right(v) => v,
+            Some(v) => v,
         };
 
         if util::is_vote_msg(msg.get_message()) || msg_type == MessageType::MsgTimeoutNow {
@@ -3034,80 +3027,19 @@ where
 
     // Returns `Vec<(u64, bool)>` indicated (source_region_id, merge_to_this_peer)
     // if the `msg` doesn't contain a snapshot or this snapshot doesn't conflict
-    // with any other snapshots or regions. Otherwise a `SnapKey` is returned.
-    fn check_snapshot(
-        &mut self,
-        msg: &RaftMessage,
-    ) -> Result<Either<Option<SnapKey>, Vec<(u64, bool)>>> {
+    // with any other snapshots or regions. Otherwise a None is returned.
+    fn check_snapshot(&mut self, msg: &RaftMessage) -> Result<Option<Vec<(u64, bool)>>> {
         if !msg.get_message().has_snapshot() {
-            return Ok(Either::Right(vec![]));
+            return Ok(Some(vec![]));
         }
 
         let region_id = msg.get_region_id();
         let snap = msg.get_message().get_snapshot();
-        let mut snap_data = RaftSnapshotData::default();
-        snap_data.merge_from_bytes(snap.get_data())?;
+        let (snap_region, _) = decode_snap_data(snap.get_data())?;
 
-        let key = if !snap_data.get_meta().get_for_witness() {
-            // Check if snapshot file exists.
-            // No need to get snapshot for witness, as witness's empty snapshot bypass
-            // snapshot manager.
-            let key = SnapKey::from_region_snap(region_id, snap);
-            self.ctx.snap_mgr.get_snapshot_for_applying(&key)?;
-            Some(key)
-        } else {
-            None
-        };
-
-        // If the index of snapshot is not newer than peer's apply index, it
-        // is possibly because there is witness -> non-witness switch, and the peer
-        // requests snapshot from leader but leader doesn't applies the switch yet.
-        // In that case, the snapshot is a witness snapshot whereas non-witness snapshot
-        // is expected.
-        if snap.get_metadata().get_index() < self.fsm.peer.get_store().applied_index()
-            && snap_data.get_meta().get_for_witness() != self.fsm.peer.is_witness()
-        {
-            info!(
-                "mismatch witness snapshot";
-                "region_id" => region_id,
-                "peer_id" => self.fsm.peer_id(),
-                "for_witness" => snap_data.get_meta().get_for_witness(),
-                "is_witness" => self.fsm.peer.is_witness(),
-                "index" => snap.get_metadata().get_index(),
-                "applied_index" => self.fsm.peer.get_store().applied_index(),
-            );
-            self.ctx
-                .raft_metrics
-                .message_dropped
-                .mismatch_witness_snapshot
-                .inc();
-            return Ok(Either::Left(key));
-        }
-
-        let snap_region = snap_data.take_region();
         let peer_id = msg.get_to_peer().get_id();
         let snap_enc_start_key = enc_start_key(&snap_region);
         let snap_enc_end_key = enc_end_key(&snap_region);
-
-        let before_check_snapshot_1_2_fp = || -> bool {
-            fail_point!(
-                "before_check_snapshot_1_2",
-                self.fsm.region_id() == 1 && self.store_id() == 2,
-                |_| true
-            );
-            false
-        };
-        let before_check_snapshot_1000_2_fp = || -> bool {
-            fail_point!(
-                "before_check_snapshot_1000_2",
-                self.fsm.region_id() == 1000 && self.store_id() == 2,
-                |_| true
-            );
-            false
-        };
-        if before_check_snapshot_1_2_fp() || before_check_snapshot_1000_2_fp() {
-            return Ok(Either::Left(key));
-        }
 
         if snap_region
             .get_peers()
@@ -3122,7 +3054,7 @@ where
                 "to_peer" => ?msg.get_to_peer(),
             );
             self.ctx.raft_metrics.message_dropped.region_no_peer.inc();
-            return Ok(Either::Left(key));
+            return Ok(None);
         }
 
         let mut meta = self.ctx.store_meta.lock().unwrap();
@@ -3134,7 +3066,7 @@ where
                     "peer_id" => self.fsm.peer_id(),
                 );
                 self.ctx.raft_metrics.message_dropped.stale_msg.inc();
-                return Ok(Either::Left(key));
+                return Ok(None);
             } else {
                 panic!(
                     "{} meta corrupted: {:?} != {:?}",
@@ -3151,7 +3083,7 @@ where
                 "region_id" => self.fsm.region_id(),
                 "peer_id" => self.fsm.peer_id(),
             );
-            return Ok(Either::Left(key));
+            return Ok(None);
         }
 
         for region in &meta.pending_snapshot_regions {
@@ -3168,7 +3100,7 @@ where
                     "snap" => ?snap_region,
                 );
                 self.ctx.raft_metrics.message_dropped.region_overlap.inc();
-                return Ok(Either::Left(key));
+                return Ok(None);
             }
         }
 
@@ -3231,7 +3163,7 @@ where
         }
         if is_overlapped {
             self.ctx.raft_metrics.message_dropped.region_overlap.inc();
-            return Ok(Either::Left(key));
+            return Ok(None);
         }
 
         // WARNING: The checking code must be above this line.
@@ -3257,7 +3189,7 @@ where
         }
         meta.pending_snapshot_regions.push(snap_region);
 
-        Ok(Either::Right(regions_to_destroy))
+        Ok(Some(regions_to_destroy))
     }
 
     fn destroy_regions_for_snapshot(&mut self, regions_to_destroy: Vec<(u64, bool)>) {
