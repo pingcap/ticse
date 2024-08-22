@@ -1130,7 +1130,6 @@ pub(crate) struct ShardDataBuilder {
     lock_txn_files: Option<Vec<TxnFile>>,
     schema_file: Option<Option<SchemaFile>>,
     columnar_levels: Option<ColumnarLevels>,
-    update_counter: Option<u64>,
 }
 
 impl ShardDataBuilder {
@@ -1146,7 +1145,6 @@ impl ShardDataBuilder {
             lock_txn_files: None,
             schema_file: None,
             columnar_levels: None,
-            update_counter: None,
         }
     }
 
@@ -1206,8 +1204,7 @@ impl ShardDataBuilder {
                 .take()
                 .unwrap_or_else(|| self.old.lock_txn_files.clone()),
             self.old.limiter.clone(),
-            self.update_counter
-                .unwrap_or_else(|| self.old.update_counter + 1),
+            self.old.update_counter + 1,
             self.schema_file
                 .take()
                 .unwrap_or_else(|| self.old.schema_file.clone()),
