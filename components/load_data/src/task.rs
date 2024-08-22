@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use chrono::Utc;
 use cloud_encryption::{EncryptionKey, MasterKey};
@@ -33,6 +33,7 @@ use protobuf::Message;
 use rfengine::compress_lz4;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
+use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -82,7 +83,7 @@ pub struct LoadTaskWorker {
     ctx: LoadDataContext,
     task_ctx: TaskContext,
     task_dir: PathBuf,
-    chucks: Vec<Bytes>,
+    kv_pairs: Vec<KvPair>,
     in_mem_size: usize,
     file_idx: usize,
     readers: Vec<KvPairsReader>,
@@ -453,7 +454,7 @@ impl LoadTaskWorker {
             ctx: context,
             task_ctx,
             task_dir,
-            chucks: vec![],
+            kv_pairs: vec![],
             in_mem_size: 0,
             file_idx,
             readers: vec![],
@@ -623,7 +624,7 @@ impl LoadTaskWorker {
                 file_count = flush_file_count;
             }
             None => {
-                file_count = self.file_idx + if self.chucks.is_empty() { 0 } else { 1 };
+                file_count = self.file_idx + if self.kv_pairs.is_empty() { 0 } else { 1 };
                 info!(
                     "{} flush memory buffer, got file count {}",
                     self.task_ctx.task_id, file_count
@@ -729,9 +730,40 @@ impl LoadTaskWorker {
             let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
             check_point_store_guard.update_first_key(first_key)?;
         }
-        let len = chunk_data.len();
-        self.chucks.push(chunk_data);
-        self.in_mem_size += len;
+        let inner_key_off = self.task_ctx.inner_key_off.unwrap();
+        let mut offset = 0;
+        while offset < chunk_data.len() {
+            let key_len = (&chunk_data[offset..]).get_u16_le();
+            offset += 2;
+            let key = chunk_data.slice(offset..offset + key_len as usize);
+            offset += key_len as usize;
+            let val_len = (&chunk_data[offset..]).get_u32_le();
+            offset += 4;
+            let val = chunk_data.slice(offset..offset + val_len as usize);
+            offset += val_len as usize;
+            let mut row_id = Bytes::default();
+            if self.task_ctx.new_client {
+                let row_id_len = (&chunk_data[offset..]).get_u16_le();
+                offset += 2;
+                row_id = chunk_data.slice(offset..offset + row_id_len as usize);
+                offset += row_id_len as usize;
+            }
+            let key_prefix = key.slice(..inner_key_off);
+            if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
+                let err_msg = format!(
+                    "{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
+                    self.task_ctx.task_id,
+                    self.task_ctx.key_prefix,
+                    key_prefix.chunk()
+                );
+                error!("{}", err_msg);
+                return Err(Error::CheckError(err_msg));
+            }
+
+            let inner_key = key.slice(inner_key_off..);
+            self.kv_pairs.push(KvPair::new(inner_key, val, row_id));
+            self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
+        }
 
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
@@ -785,8 +817,8 @@ impl LoadTaskWorker {
                         last_prefix = Some(prefix);
                     } else {
                         last_prefix = Some(get_prefix(
-                            last_prefix.unwrap().as_slice(),
-                            prefix.as_slice(),
+                            &last_prefix.unwrap().as_slice(),
+                            &prefix.as_slice(),
                         ));
                     }
                 }
@@ -974,7 +1006,8 @@ impl LoadTaskWorker {
             "{} flush to local file on in_mem_size {}",
             self.task_ctx.task_id, self.in_mem_size
         );
-        let chucks = mem::take(&mut self.chucks);
+        let kv_pairs = mem::take(&mut self.kv_pairs);
+        let kv_count = kv_pairs.len();
         let tx = self.file_tx.clone();
         let task_ctx = self.task_ctx.clone();
         let file_path = self.file_path(self.file_idx);
@@ -988,27 +1021,20 @@ impl LoadTaskWorker {
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
-
             let res =
-                flush_to_local_file(chucks, task_ctx, file_path.clone(), in_mem_size, file_idx);
+                flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size, file_idx);
             info!(
                 "{} flush to local file {} takes {:?}",
                 task_id,
                 file_idx,
                 start.saturating_elapsed()
             );
-
-            let mut c = 0;
-            if let Ok((reader, ..)) = res.as_ref() {
-                c = reader.count
-            }
-
             tx.send(UnhandledReader {
                 reader: res,
                 handled_chunk_ids,
                 file_idx,
                 path: file_path.clone(),
-                kv_count: c,
+                kv_count,
             })
             .unwrap();
         });
@@ -1022,7 +1048,7 @@ impl LoadTaskWorker {
             return Err(self.reader_errs.pop().unwrap());
         }
 
-        if !self.chucks.is_empty() {
+        if !self.kv_pairs.is_empty() {
             self.flush_mem_buf();
         }
 
@@ -1039,17 +1065,17 @@ impl LoadTaskWorker {
         sst_metas: &mut Vec<SstMeta>,
         compression_type: u8,
     ) -> Result<()> {
-        if !self.chucks.is_empty() || self.readers.len() < self.file_idx {
+        if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
             debug!(
-                "{} has {} not yet flushed chucks, {} unhandled files",
+                "{} has {} not yet flushed kv pairs, {} unhandled files",
                 self.task_ctx.task_id,
-                self.chucks.len(),
+                self.kv_pairs.len(),
                 self.file_idx - self.readers.len()
             );
             return Err(Error::CheckError(format!(
-                "{} has {} not yet flushed chucks, {} unhandled files",
+                "{} has {} not yet flushed kv pairs, {} unhandled files",
                 self.task_ctx.task_id,
-                self.chucks.len(),
+                self.kv_pairs.len(),
                 self.file_idx - self.readers.len()
             )));
         }
@@ -1786,53 +1812,17 @@ fn get_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    k1[..offset].to_vec()
+    return k1[..offset].to_vec();
 }
 
 fn flush_to_local_file(
-    chucks: Vec<Bytes>,
+    mut kv_pairs: Vec<KvPair>,
     task_ctx: TaskContext,
     path: PathBuf,
     in_mem_size: usize,
     file_idx: usize,
 ) -> Result<(KvPairsReader, usize, Vec<u8>)> {
     let start = Instant::now();
-    let mut kv_pairs = vec![];
-    for chunk_data in chucks {
-        let inner_key_off = task_ctx.inner_key_off.unwrap();
-        let mut offset = 0;
-        while offset < chunk_data.len() {
-            let key_len = (&chunk_data[offset..]).get_u16_le();
-            offset += 2;
-            let key = chunk_data.slice(offset..offset + key_len as usize);
-            offset += key_len as usize;
-            let val_len = (&chunk_data[offset..]).get_u32_le();
-            offset += 4;
-            let val = chunk_data.slice(offset..offset + val_len as usize);
-            offset += val_len as usize;
-            let mut row_id = Bytes::default();
-            if task_ctx.new_client {
-                let row_id_len = (&chunk_data[offset..]).get_u16_le();
-                offset += 2;
-                row_id = chunk_data.slice(offset..offset + row_id_len as usize);
-                offset += row_id_len as usize;
-            }
-            let key_prefix = key.slice(..inner_key_off);
-            if key_prefix.chunk() != task_ctx.key_prefix.as_slice() {
-                let err_msg = format!(
-                    "{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
-                    task_ctx.task_id,
-                    task_ctx.key_prefix,
-                    key_prefix.chunk()
-                );
-                error!("{}", err_msg);
-                return Err(box_err!(err_msg));
-            }
-
-            let inner_key = key.slice(inner_key_off..);
-            kv_pairs.push(KvPair::new(inner_key, val, row_id));
-        }
-    }
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
         if order == Ordering::Equal {

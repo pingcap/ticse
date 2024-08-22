@@ -28,7 +28,7 @@ pub struct KvPairsReader {
     key_buf_len: usize,
     val_buf_len: usize,
     row_id_buf_len: usize,
-    pub(crate) count: usize,
+    count: usize,
     idx: usize,
     buf: Vec<u8>,
     offset: usize,
