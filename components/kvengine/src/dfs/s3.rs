@@ -225,11 +225,25 @@ impl S3FsCore {
     }
 
     // Try to parse the sst file id from file key.
-    // Expected file key format: "/{prefix}/{idx}/{file_id}.sst".
     // Note: do NOT use in performance critical path as regex is used.
-    pub fn try_parse_file_id(&self, key: &str) -> Option<u64> {
+    pub fn try_parse_all_file_id(&self, key: &str) -> Option<u64> {
+        self.try_parse_sst_file_id(key)
+            .or_else(|| self.try_parse_txn_chunk_id(key))
+    }
+
+    // Expected file key format: "/{prefix}/{idx}/{file_id}.sst".
+    pub fn try_parse_sst_file_id(&self, key: &str) -> Option<u64> {
         lazy_static::lazy_static! {
             static ref RE: Regex = Regex::new(r"/[0-9a-f]{2}/([0-9a-f]{16})\.sst$").unwrap();
+        }
+        let caps = RE.captures(key)?;
+        Some(u64::from_str_radix(&caps[1], 16).unwrap())
+    }
+
+    // Expected file key format: "/{prefix}/txn/{idx}/{file_id}.txn".
+    pub fn try_parse_txn_chunk_id(&self, key: &str) -> Option<u64> {
+        lazy_static::lazy_static! {
+            static ref RE: Regex = Regex::new(r"/txn/[0-9a-f]{2}/([0-9a-f]{16})\.txn$").unwrap();
         }
         let caps = RE.captures(key)?;
         Some(u64::from_str_radix(&caps[1], 16).unwrap())
@@ -1259,7 +1273,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_sst_file() {
+    fn test_parse_file_id() {
         let s3fs = new_test_s3fs(b"abcdefgh");
 
         let file_key = s3fs.file_key(random(), FileType::Sst);
@@ -1270,14 +1284,30 @@ mod tests {
 
         for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
             let file_key = s3fs.file_key(file_id, FileType::Sst);
-            assert_eq!(s3fs.try_parse_file_id(&file_key), Some(file_id));
+            assert_eq!(s3fs.try_parse_sst_file_id(&file_key), Some(file_id));
+            assert_eq!(s3fs.try_parse_all_file_id(&file_key), Some(file_id));
         }
 
         for file_key in [
-            "",
-            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal",
+            "".to_string(),
+            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+            s3fs.file_key(42, FileType::TxnChunk),
         ] {
-            assert_eq!(s3fs.try_parse_file_id(file_key), None);
+            assert_eq!(s3fs.try_parse_sst_file_id(&file_key), None);
+        }
+
+        for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+            let file_key = s3fs.file_key(file_id, FileType::TxnChunk);
+            assert_eq!(s3fs.try_parse_txn_chunk_id(&file_key), Some(file_id));
+            assert_eq!(s3fs.try_parse_all_file_id(&file_key), Some(file_id));
+        }
+
+        for file_key in [
+            "".to_string(),
+            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+            s3fs.file_key(42, FileType::Sst),
+        ] {
+            assert_eq!(s3fs.try_parse_txn_chunk_id(&file_key), None);
         }
     }
 

@@ -230,6 +230,8 @@ struct Stats {
     all_stat: ObjectStat,
     sst_stat: ObjectStat,
     in_used_sst_stat: ObjectStat,
+    txn_chunk_stat: ObjectStat,
+    in_used_txn_chunk_stat: ObjectStat,
     wal_stat: ObjectStat,
     rlog_stat: ObjectStat,
     meta_stat: ObjectStat,
@@ -246,6 +248,9 @@ impl Stats {
         self.all_stat.append(stats.all_stat);
         self.sst_stat.append(stats.sst_stat);
         self.in_used_sst_stat.append(stats.in_used_sst_stat);
+        self.txn_chunk_stat.append(stats.txn_chunk_stat);
+        self.in_used_txn_chunk_stat
+            .append(stats.in_used_txn_chunk_stat);
         self.wal_stat.append(stats.wal_stat);
         self.rlog_stat.append(stats.rlog_stat);
         self.meta_stat.append(stats.meta_stat);
@@ -438,11 +443,16 @@ impl StatsWorker {
                     stats.meta_stat.add(duration, size);
                 } else if obj.key.ends_with(".pack") {
                     stats.pack_stat.add(duration, size);
-                } else if let Some(file_id) = self.s3fs.try_parse_file_id(&obj.key) {
+                } else if let Some(file_id) = self.s3fs.try_parse_sst_file_id(&obj.key) {
                     if self.valid_files.contains(&file_id) {
                         stats.in_used_sst_stat.add(duration, size);
                     }
                     stats.sst_stat.add(duration, size);
+                } else if let Some(chunk_id) = self.s3fs.try_parse_txn_chunk_id(&obj.key) {
+                    if self.valid_files.contains(&chunk_id) {
+                        stats.in_used_txn_chunk_stat.add(duration, size);
+                    }
+                    stats.txn_chunk_stat.add(duration, size);
                 }
                 stats.all_stat.add(duration, size);
             }

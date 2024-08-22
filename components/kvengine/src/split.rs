@@ -187,7 +187,7 @@ impl Engine {
             } else {
                 self.shards.insert(id, shard.clone());
             }
-            let all_files = shard.get_all_files();
+            let all_files = shard.get_all_sst_files();
             let all_col_files = shard.get_all_col_files();
             info!(
                 "split new shard {}, start {:x}, end {:x}, all files {:?}, all col_files: {:?}",
@@ -467,7 +467,7 @@ impl Engine {
         debug_assert_eq!(new_shard.range, new_shard.get_data().range);
 
         new_shard.parent_id = shard_id;
-        let all_files = new_shard.get_all_files();
+        let all_files = new_shard.get_all_sst_files();
         info!(
             "merged new shard {}, start {:x}, end {:x}, all files {:?}",
             new_shard.tag(),

@@ -75,7 +75,7 @@ impl GcRunner {
         let mut all_file_ids = HashSet::default();
         for &id_ver in &shard_id_vers {
             let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
-            all_file_ids.extend(shard.get_all_files());
+            all_file_ids.extend(shard.get_all_sst_files());
         }
         Some(all_file_ids)
     }
