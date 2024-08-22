@@ -502,14 +502,33 @@ impl LoadDataManager {
                 cb,
             })
             .unwrap();
-        PutChunkResult {
-            handled_chunk_id: scheduler.get_handled_chunk(&writer_id),
-            flushed_chunk_id: scheduler.get_handled_chunk(&writer_id),
-            canceled: scheduler.is_canceled(),
-            finished: scheduler.is_finished(),
-            error: scheduler.error_msg().to_string(),
+
+        std::thread::spawn(async move || {
+            fut.await.unwrap();
+        });
+        if scheduler.get_handled_chunk(&writer_id) != chunk_id - 1 {
+            let handled_chunk_id = scheduler.get_handled_chunk(&writer_id);
+            PutChunkResult {
+                handled_chunk_id,
+                flushed_chunk_id: scheduler.get_handled_chunk(&writer_id),
+                canceled: scheduler.is_canceled(),
+                finished: scheduler.is_finished(),
+                error:  format!(
+                    "skip chunk {} for writer {}, expect chunk {}",
+                    chunk_id,
+                    writer_id,
+                    handled_chunk_id + 1
+                ),
+            }
+        } else {
+            PutChunkResult {
+                handled_chunk_id: scheduler.get_handled_chunk(&writer_id),
+                flushed_chunk_id: scheduler.get_handled_chunk(&writer_id),
+                canceled: scheduler.is_canceled(),
+                finished: scheduler.is_finished(),
+                error: scheduler.error_msg().to_string(),
+            }
         }
-        // fut.await.unwrap()
     }
 
     pub(crate) fn delete(&self, task_id: &str) {
