@@ -500,6 +500,10 @@ impl LoadTaskWorker {
                         }
                     }
                     let elapsed = start_time.elapsed();
+                    info!(
+                        "{} handle add chuck {} takes {:?}",
+                        writer_id, chunk_id, elapsed
+                    );
                     LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS
                         .with_label_values(&[&self.task_ctx.task_id])
                         .inc_by(elapsed.as_millis() as u64);
@@ -735,6 +739,7 @@ impl LoadTaskWorker {
 
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+        let start = Instant::now();
         if self.in_mem_size > self.ctx.max_in_mem_size {
             self.flush_mem_buf();
             if self.file_idx
@@ -744,9 +749,21 @@ impl LoadTaskWorker {
                     + FLUSH_FILE_CONCURRENCY
             {
                 self.recv_reader(1, &mut check_point_store_guard)?;
+                info!(
+                    "writer {} chuck {} recv_reader cost {:?}",
+                    writer_id,
+                    chunk_id,
+                    start.saturating_elapsed()
+                )
             }
         }
         self.try_recv_reader(&mut check_point_store_guard)?;
+        info!(
+            "writer {} chuck {} try_recv_reader cost {:?}",
+            writer_id,
+            chunk_id,
+            start.saturating_elapsed()
+        );
         Ok(())
     }
 
