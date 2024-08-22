@@ -502,14 +502,7 @@ impl LoadDataManager {
                 cb,
             })
             .unwrap();
-        PutChunkResult {
-            handled_chunk_id: scheduler.get_handled_chunk(&writer_id),
-            flushed_chunk_id: scheduler.get_handled_chunk(&writer_id),
-            canceled: scheduler.is_canceled(),
-            finished: scheduler.is_finished(),
-            error: scheduler.error_msg().to_string(),
-        }
-        // fut.await.unwrap()
+        fut.await.unwrap()
     }
 
     pub(crate) fn delete(&self, task_id: &str) {
