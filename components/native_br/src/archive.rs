@@ -1045,14 +1045,9 @@ impl ArchiveIndex {
         self.meta_address.marshal(buf);
         let num_files = self.table_files.len();
         buf.put_u32_le(num_files as u32);
-        for i in 0..num_files {
-            assert_eq!(
-                self.table_files[i].ftype,
-                FileType::Sst,
-                "file type unsupported: {:?}",
-                self.table_files[i]
-            );
-            buf.put_u64_le(self.table_files[i].id);
+        for f in &self.table_files {
+            assert_eq!(f.ftype, FileType::Sst, "file type unsupported: {:?}", f);
+            buf.put_u64_le(f.id);
         }
         for i in 0..num_files {
             self.table_file_addresses[i].marshal(buf);
@@ -1080,14 +1075,11 @@ impl ArchiveIndex {
         }
         let num_files = self.table_files.len();
         buf.put_u32_le(num_files as u32);
-        for i in 0..num_files {
-            assert_eq!(
-                self.table_files[i].ftype,
-                FileType::Sst,
-                "file type unsupported: {:?}",
-                self.table_files[i]
-            );
-            buf.put_u64_le(self.table_files[i].id);
+        for f in &self.table_files {
+            if self.version < ARCHIVE_INDEX_FORMAT_V3 {
+                assert_eq!(f.ftype, FileType::Sst, "file type unsupported: {:?}", f);
+            }
+            buf.put_u64_le(f.id);
         }
         for i in 0..num_files {
             self.table_file_addresses[i].marshal(buf);
@@ -1096,8 +1088,8 @@ impl ArchiveIndex {
 
     pub fn marshal_v3(&self, buf: &mut Vec<u8>) {
         self.marshal_v2(buf);
-        for i in 0..self.table_files.len() {
-            buf.put_u8(self.table_files[i].ftype as u8);
+        for f in &self.table_files {
+            buf.put_u8(f.ftype as u8);
         }
     }
 
