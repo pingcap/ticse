@@ -98,7 +98,7 @@ pub struct LoadTaskWorker {
 }
 
 pub struct UnhandledReader {
-    pub reader: Result<(KvPairsReader, usize)>,
+    pub reader: Result<KvPairsReader>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
     pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
@@ -617,6 +617,16 @@ impl LoadTaskWorker {
                         error: self.scheduler.error_msg(),
                     };
                     cb(FlushStates::FlushResult { flush_result });
+                    if self.file_idx > self.reader_errs.len() + self.readers.len() {
+                        let recv_count = self.file_idx
+                            - self.reader_errs.len()
+                            - self.readers.len()
+                            - self.unhandled_readers.len();
+                        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+                        let mut check_point_store_guard =
+                            check_point_store_mutex.lock().unwrap();
+                        let _ = self.recv_reader(recv_count, &mut check_point_store_guard);
+                    }
                     return;
                 }
                 file_count = flush_file_count;
@@ -804,16 +814,10 @@ impl LoadTaskWorker {
         let mut max_file_idx = 0;
         let mut local_file_infos = vec![];
         for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
-            let file_info;
             match unhandled_reader.reader {
-                Ok((reader, batch_count)) => {
+                Ok(reader) => {
                     self.readers.push(reader);
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
-                    file_info = LocalFileInfo {
-                        path: unhandled_reader.path,
-                        kv_count: unhandled_reader.kv_count,
-                        batch_count,
-                    };
                 }
                 Err(err) => {
                     let err_str = err.to_string();
@@ -825,7 +829,10 @@ impl LoadTaskWorker {
             if max_file_idx < unhandled_reader.file_idx {
                 max_file_idx = unhandled_reader.file_idx;
             }
-            local_file_infos.push(file_info)
+            local_file_infos.push(LocalFileInfo {
+                path: unhandled_reader.path,
+                kv_count: unhandled_reader.kv_count,
+            })
         }
         for (writer_id, chunk_id) in handled_chunk_ids.clone() {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
@@ -1075,7 +1082,7 @@ impl LoadTaskWorker {
         let mut recv_count = 0;
         let readers = mem::take(&mut self.readers);
         let mut merge_iter =
-            MergeIterator::new(readers, &self.task_ctx.key_prefix, self.task_ctx.new_client);
+            MergeIterator::new(readers, &self.task_ctx.key_prefix, self.task_ctx.new_client)?;
 
         let mut errs = vec![];
         while merge_iter.valid() {
@@ -1774,7 +1781,7 @@ fn flush_to_local_file(
     task_ctx: TaskContext,
     path: PathBuf,
     in_mem_size: usize,
-) -> Result<(KvPairsReader, usize /* batch count */)> {
+) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
         if order == Ordering::Equal {
@@ -1805,7 +1812,6 @@ fn flush_to_local_file(
         (EncryptionMethod::Plaintext, "".as_bytes())
     };
     let mut writer = EncrypterWriter::new(file, method, key, iv).unwrap();
-    let mut batch_count = 0;
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
         buf.extend_from_slice(pair.key.chunk());
@@ -1818,7 +1824,6 @@ fn flush_to_local_file(
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
             writer.write_all(&compressed_size.to_le_bytes())?;
             writer.write_all(&compressed_buf)?;
-            batch_count += 1;
             buf.clear();
             compressed_buf.clear();
         }
@@ -1827,15 +1832,11 @@ fn flush_to_local_file(
         let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
         writer.write_all(&compressed_size.to_le_bytes())?;
         writer.write_all(&compressed_buf)?;
-        batch_count += 1;
     }
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    Ok((
-        KvPairsReader::new(kv_pairs.len(), batch_count, reader),
-        batch_count,
-    ))
+    Ok(KvPairsReader::new(kv_pairs.len(), reader))
 }
 
 fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
@@ -1857,11 +1858,7 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
     };
 
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    KvPairsReader::new(
-        local_file_info.kv_count,
-        local_file_info.batch_count,
-        reader,
-    )
+    KvPairsReader::new(local_file_info.kv_count, reader)
 }
 
 fn verify_regions_boundary(
