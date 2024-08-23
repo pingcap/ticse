@@ -77,7 +77,7 @@ const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
-const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
+const TPCC_RUN_DURATION: Duration = Duration::from_secs(30); // Duration of each TPCC run.
 const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
 const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
