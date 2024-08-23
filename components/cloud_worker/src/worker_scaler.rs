@@ -46,6 +46,7 @@ const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/
 const NETWORK_PROTOCOL: &str = "TCP";
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
+pub const LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV: &str = "TIKV_LOAD_DATA_WORKER_MAX_IN_MEM_SIZE";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -438,6 +439,12 @@ impl WorkerScaler {
         let request_memory = format!("{}Gi", num_cores * 2.0);
         let limit_cpu = format!("{}", num_cores * 2.0);
         let limit_memory = format!("{}Gi", num_cores * 4.0);
+        let max_in_mem_size: usize = if num_cores >= 8.0 {
+            512 * 1024 * 1024
+        } else {
+            256 * 1024 * 1024
+        };
+
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
@@ -459,6 +466,11 @@ impl WorkerScaler {
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_ENV.to_string(),
             value: Some("true".to_string()),
+            value_from: None,
+        });
+        env.push(EnvVar {
+            name: LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV.to_string(),
+            value: Some(max_in_mem_size.to_string()),
             value_from: None,
         });
         let pvc_template = spec
@@ -567,7 +579,7 @@ impl WorkerScaler {
         worker_pod_name: &str,
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
-        for _ in 0..100 {
+        for _ in 0..12 {
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
                 return tasks;
@@ -760,8 +772,12 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 }
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
-    let cores: f64 = if data_size_gb > 100 {
-        50.0
+    let cores: f64 = if data_size_gb > 500 {
+        14.0
+    } else if data_size_gb > 100 {
+        8.0
+    } else if data_size_gb > 50 {
+        4.0
     } else if data_size_gb > 10 {
         2.0
     } else if data_size_gb > 1 {

@@ -64,7 +64,7 @@ const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-const FLUSH_FILE_CONCURRENCY: usize = 16;
+const FLUSH_FILE_CONCURRENCY: usize = 8;
 const CREATE_FILE_CONCURRENCY: usize = 32;
 const INGEST_CONCURRENCY: usize = 4;
 
@@ -95,7 +95,7 @@ pub struct LoadTaskWorker {
     file_tx: Sender<UnhandledReader>,
     file_rx: Receiver<UnhandledReader>,
     check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
-    prefix: Option<Vec<u8>>,
+    key_prefix: Option<Vec<u8>>,
 }
 
 pub struct UnhandledReader {
@@ -233,7 +233,7 @@ pub struct TaskContext {
     pub start_ts: u64,
     pub commit_ts: u64,
     pub inner_key_off: Option<usize>,
-    pub key_prefix: Vec<u8>,
+    pub keyspace_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     // TODO(zeminzhou): remove new_client field when the old client is deprecated.
     pub new_client: bool,
@@ -466,7 +466,7 @@ impl LoadTaskWorker {
             file_tx,
             file_rx,
             check_point_store: check_point_store_arc.clone(),
-            prefix: None,
+            key_prefix: None,
         }
     }
 
@@ -558,7 +558,7 @@ impl LoadTaskWorker {
             ))?;
             let snapshot = shard_meta.get_snapshot();
             self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
-            self.task_ctx.key_prefix = first_key.slice(..snapshot.inner_key_off as usize).to_vec();
+            self.task_ctx.keyspace_prefix = first_key.slice(..snapshot.inner_key_off as usize).to_vec();
             self.task_ctx.encryption_key =
                 get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
                     self.ctx
@@ -748,13 +748,13 @@ impl LoadTaskWorker {
                 row_id = chunk_data.slice(offset..offset + row_id_len as usize);
                 offset += row_id_len as usize;
             }
-            let key_prefix = key.slice(..inner_key_off);
-            if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
+            let keyspace_prefix = key.slice(..inner_key_off);
+            if keyspace_prefix.chunk() != self.task_ctx.keyspace_prefix.as_slice() {
                 let err_msg = format!(
                     "{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
                     self.task_ctx.task_id,
-                    self.task_ctx.key_prefix,
-                    key_prefix.chunk()
+                    self.task_ctx.keyspace_prefix,
+                    keyspace_prefix.chunk()
                 );
                 error!("{}", err_msg);
                 return Err(Error::CheckError(err_msg));
@@ -805,20 +805,20 @@ impl LoadTaskWorker {
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
         let mut max_file_idx = 0;
         let mut local_file_infos = vec![];
-        let mut last_prefix = self.prefix.clone();
+        let mut last_key_prefix = self.key_prefix.clone();
         for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
             let batch_count;
             match unhandled_reader.reader {
-                Ok((reader, count, prefix)) => {
+                Ok((reader, count, key_prefix)) => {
                     batch_count = count;
                     self.readers.push(reader);
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
-                    if last_prefix.is_none() {
-                        last_prefix = Some(prefix);
+                    if last_key_prefix.is_none() {
+                        last_key_prefix = Some(key_prefix);
                     } else {
-                        last_prefix = Some(get_prefix(
-                            &last_prefix.unwrap().as_slice(),
-                            &prefix.as_slice(),
+                        last_key_prefix = Some(get_common_prefix(
+                            &last_key_prefix.unwrap().as_slice(),
+                            &key_prefix.as_slice(),
                         ));
                     }
                 }
@@ -838,7 +838,7 @@ impl LoadTaskWorker {
                 batch_count,
             })
         }
-        self.prefix = last_prefix;
+        self.key_prefix = last_key_prefix.clone();
         for (writer_id, chunk_id) in handled_chunk_ids.clone() {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
         }
@@ -851,11 +851,12 @@ impl LoadTaskWorker {
             handled_chunk_ids,
             max_file_idx,
             local_file_infos,
+            last_key_prefix.unwrap(),
         )?;
 
         info!(
             "{} handle {} readers, prefix {:?}",
-            self.task_ctx.task_id, need_handled, self.prefix
+            self.task_ctx.task_id, need_handled, self.key_prefix
         );
         Ok(())
     }
@@ -946,10 +947,10 @@ impl LoadTaskWorker {
                 sst_metas = check_point_store_guard.get_sst_meta();
             }
             let keyspace_id = if !sst_metas.is_empty() {
-                let key = if self.task_ctx.key_prefix.is_empty() {
+                let key = if self.task_ctx.keyspace_prefix.is_empty() {
                     sst_metas.first().unwrap().smallest.as_slice()
                 } else {
-                    self.task_ctx.key_prefix.as_slice()
+                    self.task_ctx.keyspace_prefix.as_slice()
                 };
                 ApiV2::get_keyspace_id_str(key)
             } else {
@@ -1066,7 +1067,7 @@ impl LoadTaskWorker {
         compression_type: u8,
     ) -> Result<()> {
         if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
-            debug!(
+            error!(
                 "{} has {} not yet flushed kv pairs, {} unhandled files",
                 self.task_ctx.task_id,
                 self.kv_pairs.len(),
@@ -1088,7 +1089,7 @@ impl LoadTaskWorker {
 
         info!(
             "{} start build sst with prefix {:?}",
-            self.task_ctx.task_id, self.prefix
+            self.task_ctx.task_id, self.key_prefix
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -1096,8 +1097,8 @@ impl LoadTaskWorker {
         let readers = mem::take(&mut self.readers);
         let mut merge_iter = MergeIterator::new(
             readers,
-            &self.task_ctx.key_prefix,
-            self.prefix.as_ref().unwrap().len(),
+            &self.task_ctx.keyspace_prefix,
+            self.key_prefix.as_ref().unwrap().len(),
             self.task_ctx.new_client,
         );
 
@@ -1181,7 +1182,7 @@ impl LoadTaskWorker {
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
         let base_val_len = val_buf.len();
-        let mut key_buf = self.prefix.as_ref().unwrap().clone();
+        let mut key_buf = self.key_prefix.as_ref().unwrap().clone();
         let base_key_len = key_buf.len();
 
         self.ctx.runtime.spawn(async move {
@@ -1260,22 +1261,28 @@ impl LoadTaskWorker {
         // let mut pre_table_id = 0;
         while merge_iter.valid() {
             let key = merge_iter.key();
-            let key_len = key.len();
+
+            let key_suffix = merge_iter.key_suffix();
+            let key_suffix_len = key_suffix.len();
             let val = merge_iter.value();
             let val_len = val.len();
-            if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
+            if buf.len() + 2 + key_suffix_len + 4 + val_len > buf.capacity() {
                 return Ok(buf);
             }
-            // let table_id = if key.starts_with(table::TABLE_PREFIX) {
-            // table::decode_table_id(key).unwrap()
-            // } else {
-            // table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
-            // };
-            // if pre_table_id != 0 && pre_table_id != table_id {
-            // return Ok(buf);
-            // }
-            // pre_table_id = table_id;
-            buf.put_u16_le(key_len as u16);
+
+            /*
+            let table_id = if key.starts_with(table::TABLE_PREFIX) {
+                table::decode_table_id(key).unwrap()
+            } else {
+                table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
+            };
+            if pre_table_id != 0 && pre_table_id != table_id {
+                return Ok(buf);
+            }
+            pre_table_id = table_id;
+            */
+
+            buf.put_u16_le(key_suffix_len as u16);
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
             buf.extend_from_slice(val);
@@ -1350,10 +1357,10 @@ impl LoadTaskWorker {
         }
         info!("{} start ingest", self.task_ctx.task_id);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let key_prefix = self.task_ctx.key_prefix.to_vec();
+        let keyspace_prefix = self.task_ctx.keyspace_prefix.to_vec();
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let coarse_split_keys =
-            gen_split_keys(&key_prefix, &sst_metas, self.config.coarse_split_size, true);
+            gen_split_keys(&keyspace_prefix, &sst_metas, self.config.coarse_split_size, true);
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
         if let Err(err) = result {
@@ -1399,7 +1406,7 @@ impl LoadTaskWorker {
     }
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
-        let key_prefix = self.task_ctx.key_prefix.to_vec();
+        let key_prefix = self.task_ctx.keyspace_prefix.to_vec();
         let split_keys = gen_split_keys(&key_prefix, &sst_metas, self.config.region_size, false);
         if !split_keys.is_empty() {
             self.split_regions(&split_keys)?;
@@ -1803,7 +1810,7 @@ fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -
     matched
 }
 
-fn get_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
+fn get_common_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
     let len = std::cmp::min(k1.len(), k2.len());
     let mut offset = len;
     for i in 0..len {
@@ -1821,7 +1828,7 @@ fn flush_to_local_file(
     path: PathBuf,
     in_mem_size: usize,
     file_idx: usize,
-) -> Result<(KvPairsReader, usize, Vec<u8>)> {
+) -> Result<(KvPairsReader, usize /* batch count */, Vec<u8> /* key common prefix */)> {
     let start = Instant::now();
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
@@ -1839,7 +1846,7 @@ fn flush_to_local_file(
 
     let first = &kv_pairs.first().unwrap().key;
     let last = &kv_pairs.last().unwrap().key;
-    let prefix = get_prefix(first.chunk(), last.chunk());
+    let key_prefix = get_common_prefix(first.chunk(), last.chunk());
 
     let file = fs::OpenOptions::new()
         .create(true)
@@ -1893,7 +1900,7 @@ fn flush_to_local_file(
     Ok((
         KvPairsReader::new(kv_pairs.len(), batch_count, reader),
         batch_count,
-        prefix,
+        key_prefix,
     ))
 }
 

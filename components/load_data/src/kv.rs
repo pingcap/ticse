@@ -39,7 +39,7 @@ pub struct KvPairsReader {
 
 impl KvPairsReader {
     pub fn new(count: usize, mut batch_count: usize, mut reader: DecrypterReader<File>) -> Self {
-        let (buf_tx, buf_rx) = bounded(4);
+        let (buf_tx, buf_rx) = bounded(1);
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
@@ -86,6 +86,10 @@ impl KvPairsReader {
     fn init(&mut self, base_key_len: usize) {
         self.base_key_len = base_key_len;
         self.buf = self.buf_rx.recv().unwrap();
+    }
+
+    fn key_suffix(&self) -> &[u8] {
+        &self.buf[self.offset + 2 + self.base_key_len..self.offset + 2 + self.key_buf_len]
     }
 
     fn key(&self) -> &[u8] {
@@ -146,10 +150,10 @@ pub struct SstMeta {
 pub struct MergeIterator {
     #[allow(clippy::vec_box)]
     heap: Vec<Box<KvPairsReader>>,
-    prev_key: Vec<u8>,
+    prev_key_suffix: Vec<u8>,
     prev_val: Vec<u8>,
     prev_row_id: Vec<u8>,
-    key_prefix: Vec<u8>,
+    keyspace_prefix: Vec<u8>,
     pub(crate) duplicated_entries: Vec<DuplicateEntry>,
     pub(crate) duplicated_entries_size: usize,
     last_dup_entry_key: Vec<u8>,
@@ -169,22 +173,22 @@ pub struct DuplicateEntry {
 impl MergeIterator {
     pub fn new(
         readers: Vec<KvPairsReader>,
-        key_prefix: &[u8],
-        base_key_len: usize,
+        keyspace_prefix: &[u8],
+        key_prefix_len: usize,
         new_client: bool,
     ) -> Self {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
-            reader.init(base_key_len);
+            reader.init(key_prefix_len);
             reader.next();
             heap.push(Box::new(reader));
         }
         let mut it = Self {
             heap,
-            prev_key: vec![],
+            prev_key_suffix: vec![],
             prev_val: vec![],
             prev_row_id: vec![],
-            key_prefix: key_prefix.to_vec(),
+            keyspace_prefix: keyspace_prefix.to_vec(),
             duplicated_entries: vec![],
             duplicated_entries_size: 0,
             last_dup_entry_key: vec![],
@@ -192,7 +196,7 @@ impl MergeIterator {
             new_client,
         };
         it.init_heap();
-        it.prev_key = it.key().to_vec();
+        it.prev_key_suffix = it.key_suffix().to_vec();
         it.prev_val = it.value().to_vec();
         it.prev_row_id = it.row_id().to_vec();
         it
@@ -228,7 +232,7 @@ impl MergeIterator {
     }
 
     fn less(&mut self, a: usize, b: usize) -> bool {
-        match self.heap[a].key().cmp(self.heap[b].key()) {
+        match self.heap[a].key_suffix().cmp(self.heap[b].key_suffix()) {
             std::cmp::Ordering::Less => true,
             std::cmp::Ordering::Equal => self.heap[a].row_id() < self.heap[b].row_id(),
             std::cmp::Ordering::Greater => false,
@@ -236,6 +240,10 @@ impl MergeIterator {
     }
 
     pub fn key(&self) -> &[u8] {
+        self.heap[0].key()
+    }
+
+    pub fn key_suffix(&self) -> &[u8] {
         self.heap[0].key()
     }
 
@@ -275,10 +283,10 @@ impl MergeIterator {
             }
         }
         self.down(0);
-        let key = self.heap[0].key();
+        let key_suffix = self.heap[0].key_suffix();
         let val = self.heap[0].value();
         let row_id = self.heap[0].row_id();
-        if key == self.prev_key.as_slice() {
+        if key_suffix == self.prev_key_suffix.as_slice() {
             // For old load data client, the row_id is empty. So we only need
             // to compare row_id when it's not empty.
             //
@@ -287,6 +295,7 @@ impl MergeIterator {
                 return Ok(true);
             }
 
+            let key = self.heap[0].key();
             if self.duplicated_entries_size > MAX_DUP_SIZE {
                 return Err(Error::TooManyDuplicatedKeys(
                     self.duplicated_entries.len().to_string(),
@@ -311,7 +320,7 @@ impl MergeIterator {
                 }
             }
             self.duplicated_entries_size += key.len() + self.prev_val.len() + val.len();
-            let mut dup_key = self.key_prefix.clone();
+            let mut dup_key = self.keyspace_prefix.clone();
             dup_key.extend_from_slice(key);
             let dup_entry = DuplicateEntry {
                 key: hex::encode(dup_key),
@@ -322,8 +331,8 @@ impl MergeIterator {
             self.last_dup_entry_row_id = row_id.to_vec();
             return Ok(true);
         }
-        self.prev_key.truncate(0);
-        self.prev_key.extend_from_slice(key);
+        self.prev_key_suffix.truncate(0);
+        self.prev_key_suffix.extend_from_slice(key_suffix);
         self.prev_val.truncate(0);
         self.prev_val.extend_from_slice(val);
         self.prev_row_id.truncate(0);

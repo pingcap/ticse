@@ -32,7 +32,7 @@ use crate::{
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
-pub(crate) const MAX_IN_MEM_SIZE: usize = 512 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024;
 
 /// Remote load data worker API:
 ///
@@ -211,7 +211,7 @@ pub(crate) async fn handle_load_data(
                     start_ts,
                     commit_ts,
                     inner_key_off: None,
-                    key_prefix: vec![],
+                    keyspace_prefix: vec![],
                     encryption_key: None,
                     new_client,
                 };
@@ -389,7 +389,7 @@ impl LoadDataManager {
             start_ts: check_point_ctx.get_start_ts(),
             commit_ts: check_point_ctx.get_commit_ts(),
             inner_key_off: None,
-            key_prefix: vec![],
+            keyspace_prefix: vec![],
             encryption_key: None,
             new_client: check_point_ctx.new_client,
         };

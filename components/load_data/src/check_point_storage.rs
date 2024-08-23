@@ -134,6 +134,7 @@ pub struct LoadDataCheckPointCtx {
 
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     flushed_file_idx: usize,
+    key_prefix: Option<Vec<u8>>,
 
     // TODO(zeminzhou): remove new_client field when the old client is deprecated.
     pub new_client: bool,
@@ -172,6 +173,7 @@ impl LoadDataCheckPointCtx {
             first_key: Default::default(),
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
+            key_prefix: None,
             new_client: task_ctx.new_client,
             canceled: false,
             error: "".to_string(),
@@ -343,6 +345,7 @@ impl LocalFileCheckPointStorage {
         handled_chunk_ids: HashMap<u64, u64>,
         file_idx: usize,
         local_file_infos: Vec<LocalFileInfo>,
+        key_prefix: Vec<u8>,
     ) -> Result<()> {
         // Update flushed chunk ids.
         for (writer_id, chunk_id) in handled_chunk_ids {
@@ -367,6 +370,7 @@ impl LocalFileCheckPointStorage {
                 self.check_point_ctx.local_file_infos.clone()
             );
         }
+        self.check_point_ctx.key_prefix = Some(key_prefix);
 
         self.flush_check_point_ctx_with_state(LoadDataWorkerState::AddingChunks)?;
         Ok(())
@@ -536,7 +540,7 @@ mod tests {
             start_ts: 1_u64,
             commit_ts: 1_u64,
             inner_key_off: None,
-            key_prefix: vec![],
+            keyspace_prefix: vec![],
             encryption_key: None,
             new_client: true,
         };
@@ -584,7 +588,7 @@ mod tests {
         handled_chunk_ids.insert(3, 300);
 
         let max_file_idx = 10;
-
+        let key_prefix = vec![1, 2, 3];
         let local_file_infos: Vec<LocalFileInfo> = vec![
             LocalFileInfo {
                 path: PathBuf::from("/path/to/file1"),
@@ -604,10 +608,16 @@ mod tests {
         ];
 
         store
-            .update_flushed_info(handled_chunk_ids, max_file_idx, local_file_infos.clone())
+            .update_flushed_info(
+                handled_chunk_ids,
+                max_file_idx,
+                local_file_infos.clone(),
+                key_prefix.clone(),
+            )
             .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
         assert_eq!(max_file_idx, loaddata_checkpoint_msg.flushed_file_idx);
+        assert_eq!(key_prefix, loaddata_checkpoint_msg.key_prefix.unwrap());
 
         let get_local_file_infos = loaddata_checkpoint_msg.local_file_infos;
         assert_eq!(local_file_infos.len(), get_local_file_infos.len());
@@ -733,7 +743,7 @@ mod tests {
             start_ts: 1_u64,
             commit_ts: 1_u64,
             inner_key_off: None,
-            key_prefix: vec![],
+            keyspace_prefix: vec![],
             encryption_key: None,
             new_client: true,
         };
