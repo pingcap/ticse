@@ -2,7 +2,6 @@
 
 use core::panic;
 use std::{
-    collections::VecDeque,
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
@@ -300,22 +299,6 @@ impl SnapAccess {
         );
         Ok(vec![mem_tbl])
     }
-
-    pub fn print_lock_cf(
-        &self,
-        outer_lower_bound: Bytes,
-        outer_upper_bound: Bytes,
-        bypass_locks: &txn_types::TsSet,
-    ) -> bool {
-        let lower_bound = InnerKey::from_outer_key(&outer_lower_bound, self.data.inner_key_off);
-        let upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound, self.data.inner_key_off);
-        self.data
-            .print_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks)
-    }
-
-    pub fn print_write_cf(&self, read_ts: u64) {
-        self.data.print_write_cf(&self.tag, read_ts);
-    }
 }
 
 impl Deref for SnapAccess {
@@ -337,6 +320,24 @@ impl Debug for SnapAccess {
             self.data,
             self.get_mem_table_version()
         )
+    }
+}
+
+impl SnapAccess {
+    pub fn print_lock_cf(
+        &self,
+        outer_lower_bound: Bytes,
+        outer_upper_bound: Bytes,
+        bypass_locks: &txn_types::TsSet,
+    ) -> bool {
+        let lower_bound = InnerKey::from_outer_key(&outer_lower_bound, self.data.inner_key_off);
+        let upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound, self.data.inner_key_off);
+        self.data
+            .print_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks)
+    }
+
+    pub fn print_write_cf(&self, read_ts: u64) {
+        self.data.print_write_cf(&self.tag, read_ts);
     }
 }
 
@@ -1561,59 +1562,6 @@ impl Iterator {
         } else {
             self.inner.key() >= self.data.inner_end()
         }
-    }
-}
-
-const SNAP_HISTORY_SIZE: usize = 50;
-
-lazy_static::lazy_static! {
-    pub static ref SNAP_HISTORY: Mutex<VecDeque<SnapHistoryItem>> = Mutex::new(VecDeque::with_capacity(SNAP_HISTORY_SIZE));
-}
-
-pub struct SnapHistoryItem {
-    pub read_ts: u64,
-    pub lower_bound: Bytes,
-    pub upper_bound: Bytes,
-    pub bypass_locks: txn_types::TsSet,
-    pub snap: SnapAccess,
-}
-
-impl std::fmt::Debug for SnapHistoryItem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SnapHistoryItem")
-            .field("read_ts", &self.read_ts)
-            .field(
-                "lower_bound",
-                &log_wrappers::hex_encode_upper(&self.lower_bound),
-            )
-            .field(
-                "upper_bound",
-                &log_wrappers::hex_encode_upper(&self.upper_bound),
-            )
-            .field("bypass_locks", &self.bypass_locks)
-            .field("snap", &self.snap)
-            .finish()
-    }
-}
-
-pub fn add_snap_to_history(item: SnapHistoryItem) {
-    let mut history = SNAP_HISTORY.lock().unwrap();
-    if history.len() >= SNAP_HISTORY_SIZE {
-        history.pop_front();
-    }
-    history.push_back(item);
-}
-
-pub fn print_snap_history() {
-    let history = SNAP_HISTORY.lock().unwrap();
-    for (i, item) in history.iter().rev().enumerate() {
-        info!("snap history[{}]: {:?}", i, item);
-        item.snap.print_write_cf(item.read_ts);
-        item.snap.print_lock_cf(
-            item.lower_bound.clone(),
-            item.upper_bound.clone(),
-            &item.bypass_locks,
-        );
     }
 }
 

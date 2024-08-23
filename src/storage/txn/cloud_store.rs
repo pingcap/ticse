@@ -3,7 +3,7 @@
 use std::{borrow::Cow, marker::PhantomData};
 
 use bytes::{Buf, Bytes};
-use kvengine::{add_snap_to_history, read, Item, SnapAccess, SnapHistoryItem, UserMeta};
+use kvengine::{read, Item, SnapAccess, UserMeta};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
 use txn_types::{is_short_value, Key, Lock, OldValue, TimeStamp, TsSet, Value, Write, WriteType};
@@ -343,14 +343,6 @@ impl CloudStoreScanner {
         } else {
             self.init()?;
             self.is_started = true;
-
-            add_snap_to_history(SnapHistoryItem {
-                read_ts: self.start_ts,
-                lower_bound: self.lower_bound.clone(),
-                upper_bound: self.upper_bound.clone(),
-                bypass_locks: self.bypass_locks.clone(),
-                snap: self.snap.clone(),
-            });
         }
         loop {
             if !self.iter.valid() {
