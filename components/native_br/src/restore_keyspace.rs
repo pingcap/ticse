@@ -21,7 +21,7 @@ use http::Request;
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    dfs::{self, S3Fs},
+    dfs::{self, FileType, S3Fs},
     limiter::StoreLimiter,
     table::{InnerKey, TableExt},
     IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
@@ -49,7 +49,7 @@ use crate::{
     common::{
         collect_store_wal_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
         replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        StorePeer,
+        StorePeer, TableFile,
     },
     error::{
         Error,
@@ -1212,7 +1212,7 @@ impl BackupCluster {
     }
 
     // Should be called after load_shard.
-    pub fn get_all_shard_files(&self, skip_shards: Option<HashSet<u64>>) -> Vec<u64> {
+    pub fn get_all_shard_files(&self, skip_shards: Option<HashSet<u64>>) -> Vec<TableFile> {
         let mut files = vec![];
         for shard in self.shards.values() {
             if let Some(skip_shards) = &skip_shards {
@@ -1220,7 +1220,20 @@ impl BackupCluster {
                     continue;
                 }
             }
-            files.append(&mut shard.meta.all_file_keys());
+            files.extend(shard.meta.all_file_keys().into_iter().map(|id| TableFile {
+                id,
+                ftype: FileType::Sst,
+            }));
+            files.extend(
+                shard
+                    .meta
+                    .all_txn_chunk_ids()
+                    .into_iter()
+                    .map(|id| TableFile {
+                        id,
+                        ftype: FileType::TxnChunk,
+                    }),
+            );
         }
         files
     }

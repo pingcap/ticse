@@ -16,12 +16,12 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use tikv_util::{error, info, mpsc::Receiver, time::Instant, warn};
+use tikv_util::{codec::number::U8_SIZE, error, info, mpsc::Receiver, time::Instant, warn};
 
 use crate::{
     backup::{backup_file_full_path, IncrementalBackupFile},
     common::{
-        collect_store_wal_rlog_files, create_pd_client, StoreWalRlog,
+        collect_store_wal_rlog_files, create_pd_client, StoreWalRlog, TableFile,
         INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, Result},
@@ -42,6 +42,7 @@ const ARCHIVE_MAGIC_NUMBER: u32 = 0x923d4deb;
 
 pub const ARCHIVE_INDEX_FORMAT_V1: u32 = 1;
 pub const ARCHIVE_INDEX_FORMAT_V2: u32 = 2;
+pub const ARCHIVE_INDEX_FORMAT_V3: u32 = 3;
 
 // Object address format:
 //
@@ -173,6 +174,25 @@ pub const ARCHIVE_INDEX_FORMAT_V2: u32 = 2;
 // |       sst object address n      |
 // +---------------------------------+
 //
+// Archive index format v3:
+//
+// Additional file types to v2:
+// +---------------------------------+
+// |             ...                 |
+// |             ...                 |
+// |             ...                 |
+// +---------------------------------+
+// |       sst object address n      |
+// +---------------------------------+
+// |         file type 1: u64        |
+// +---------------------------------+
+// |         file type 2: u64        |
+// +---------------------------------+
+// |             ...                 |
+// +---------------------------------+
+// |         file type n: u64        |
+// +---------------------------------+
+//
 // Archive package format:
 //
 // +---------------------------------+
@@ -270,11 +290,11 @@ impl ArchiveConfig {
 pub struct ArchiveBackup {
     pub date: NaiveDate,
     pub meta_data: Bytes,
-    pub files: HashSet<u64>,
+    pub files: HashMap<u64, FileType>,
 }
 
 impl ArchiveBackup {
-    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashSet<u64>) -> Self {
+    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashMap<u64, FileType>) -> Self {
         Self {
             date,
             meta_data,
@@ -404,7 +424,7 @@ fn write_archive_packages_and_index(
     config: ArchiveConfig,
     s3fs: Arc<S3Fs>,
     archive_backup: ArchiveBackup,
-    next_day_files: &HashSet<u64>,
+    next_day_files: &HashMap<u64, FileType>,
 ) -> Result<()> {
     let deleted = get_sorted_deleted_files(&archive_backup.files, next_day_files);
     info!(
@@ -460,15 +480,23 @@ fn write_archive_packages_and_index(
         for _ in 0..msg_count {
             recv_store_wal_rlog_files(&result_rx)?;
         }
-        writer.append_sst_files(deleted)?;
+        writer.append_table_files(deleted)?;
         writer.finish();
     }
     Ok(())
 }
 
-fn get_sorted_deleted_files(old: &HashSet<u64>, new: &HashSet<u64>) -> Vec<u64> {
-    let mut deleted: Vec<u64> = old.iter().filter(|x| !new.contains(*x)).copied().collect();
-    deleted.sort();
+fn get_sorted_deleted_files(
+    old: &HashMap<u64, FileType>,
+    new: &HashMap<u64, FileType>,
+) -> Vec<TableFile> {
+    let mut deleted: Vec<_> = old
+        .iter()
+        .filter_map(|(&file_id, &ftype)| {
+            (!new.contains_key(&file_id)).then_some(TableFile { id: file_id, ftype })
+        })
+        .collect();
+    deleted.sort_by_key(|f| f.id);
     deleted
 }
 
@@ -481,7 +509,7 @@ fn get_cluster_backup_files(
     skip_shards: Option<HashSet<u64>>,
     path: PathBuf,
     security_conf: SecurityConfig,
-) -> Result<HashSet<u64>> {
+) -> Result<HashMap<u64, FileType>> {
     if cluster_backup.cluster_id != cluster_id {
         return Err(Error::ArchiveError(format!(
             "cluster id not match, pd cluster id {}, meta cluster id {}",
@@ -511,7 +539,12 @@ fn get_cluster_backup_files(
         true,
         None,
     )?;
-    let all_files = HashSet::from_iter(cluster.get_all_shard_files(skip_shards).drain(..));
+    let all_files = HashMap::from_iter(
+        cluster
+            .get_all_shard_files(skip_shards)
+            .into_iter()
+            .map(|f| (f.id, f.ftype)),
+    );
     let shards_count = cluster.shards_count();
     drop(cluster);
     info!(
@@ -769,27 +802,30 @@ pub fn get_archived_wals(
     Ok(wals)
 }
 
-pub fn get_not_found_files(s3fs: &S3Fs, file_ids: Vec<u64>) -> Result<Vec<u64>> {
-    let (result_tx, result_rx) = tikv_util::mpsc::bounded(file_ids.len());
+pub fn get_not_found_files(s3fs: &S3Fs, files: Vec<TableFile>) -> Result<Vec<TableFile>> {
+    let (result_tx, result_rx) = tikv_util::mpsc::bounded(files.len());
     let mut not_found_files = Vec::default();
-    let recv_sst_existence = |not_found_files: &mut Vec<u64>,
-                              result_tx: &Receiver<dfs::Result<(u64, bool)>>|
+    let recv_sst_existence = |not_found_files: &mut Vec<TableFile>,
+                              result_tx: &Receiver<dfs::Result<(TableFile, bool)>>|
      -> Result<()> {
-        let (file_id, exist) = result_tx.recv().unwrap()?;
+        let (f, exist) = result_tx.recv().unwrap()?;
         if !exist {
-            not_found_files.push(file_id);
+            not_found_files.push(f);
         }
         Ok(())
     };
     let mut msg_count = 0;
-    for file_id in file_ids {
+    for f in files {
         let dfs = s3fs.clone();
         let tx = result_tx.clone();
         s3fs.get_runtime().spawn(async move {
             let res = dfs
-                .exist(dfs.file_key(file_id, FileType::Sst), format!("{}", file_id))
+                .exist(
+                    dfs.file_key(f.id, f.ftype),
+                    format!("{}.{}", f.id, f.ftype.suffix()),
+                )
                 .await;
-            let _ = tx.send(res.map(|exist| (file_id, exist)));
+            let _ = tx.send(res.map(|exist| (f, exist)));
         });
         if msg_count < LOAD_FILE_CONCURRENCY {
             msg_count += 1;
@@ -959,8 +995,8 @@ pub struct ArchiveIndex {
     version: u32,
     meta_address: ObjectAddress,
     store_metas: Vec<StoreMeta>,
-    sst_file_ids: Vec<u64>,
-    sst_addresses: Vec<ObjectAddress>,
+    table_files: Vec<TableFile>,
+    table_file_addresses: Vec<ObjectAddress>,
 }
 
 #[allow(dead_code)]
@@ -970,8 +1006,8 @@ impl ArchiveIndex {
             version,
             meta_address,
             store_metas: Vec::new(),
-            sst_file_ids: Vec::new(),
-            sst_addresses: Vec::new(),
+            table_files: Vec::new(),
+            table_file_addresses: Vec::new(),
         }
     }
 
@@ -979,9 +1015,9 @@ impl ArchiveIndex {
         self.store_metas.push(store_meta);
     }
 
-    pub fn append_sst_meta(&mut self, file_id: u64, file_address: ObjectAddress) {
-        self.sst_file_ids.push(file_id);
-        self.sst_addresses.push(file_address);
+    pub fn append_table_file_meta(&mut self, f: TableFile, file_address: ObjectAddress) {
+        self.table_files.push(f);
+        self.table_file_addresses.push(file_address);
     }
 
     pub fn marshal(&self, buf: &mut Vec<u8>) {
@@ -995,24 +1031,31 @@ impl ArchiveIndex {
                 buf.put_u32_le(ARCHIVE_INDEX_FORMAT_V2);
                 self.marshal_v2(buf);
             }
+            ARCHIVE_INDEX_FORMAT_V3 => {
+                buf.put_u32_le(ARCHIVE_INDEX_FORMAT_V3);
+                self.marshal_v3(buf);
+            }
             _ => {
-                panic!(
-                    "archive version is not match, got {}, expect {} or {}",
-                    self.version, ARCHIVE_INDEX_FORMAT_V1, ARCHIVE_INDEX_FORMAT_V2
-                )
+                panic!("unexpected archive version: {}", self.version)
             }
         }
     }
 
     pub fn marshal_v1(&self, buf: &mut Vec<u8>) {
         self.meta_address.marshal(buf);
-        let num_file_ids = self.sst_file_ids.len();
-        buf.put_u32_le(num_file_ids as u32);
-        for i in 0..num_file_ids {
-            buf.put_u64_le(self.sst_file_ids[i]);
+        let num_files = self.table_files.len();
+        buf.put_u32_le(num_files as u32);
+        for i in 0..num_files {
+            assert_eq!(
+                self.table_files[i].ftype,
+                FileType::Sst,
+                "file type unsupported: {:?}",
+                self.table_files[i]
+            );
+            buf.put_u64_le(self.table_files[i].id);
         }
-        for i in 0..num_file_ids {
-            self.sst_addresses[i].marshal(buf);
+        for i in 0..num_files {
+            self.table_file_addresses[i].marshal(buf);
         }
     }
 
@@ -1035,13 +1078,26 @@ impl ArchiveIndex {
         for i in 0..num_store_metas {
             length_buf.put_u32_le(lengths[i] as u32);
         }
-        let num_file_ids = self.sst_file_ids.len();
-        buf.put_u32_le(num_file_ids as u32);
-        for i in 0..num_file_ids {
-            buf.put_u64_le(self.sst_file_ids[i]);
+        let num_files = self.table_files.len();
+        buf.put_u32_le(num_files as u32);
+        for i in 0..num_files {
+            assert_eq!(
+                self.table_files[i].ftype,
+                FileType::Sst,
+                "file type unsupported: {:?}",
+                self.table_files[i]
+            );
+            buf.put_u64_le(self.table_files[i].id);
         }
-        for i in 0..num_file_ids {
-            self.sst_addresses[i].marshal(buf);
+        for i in 0..num_files {
+            self.table_file_addresses[i].marshal(buf);
+        }
+    }
+
+    pub fn marshal_v3(&self, buf: &mut Vec<u8>) {
+        self.marshal_v2(buf);
+        for i in 0..self.table_files.len() {
+            buf.put_u8(self.table_files[i].ftype as u8);
         }
     }
 
@@ -1055,10 +1111,11 @@ impl ArchiveIndex {
         let version = buf.get_u32_le();
         match version {
             ARCHIVE_INDEX_FORMAT_V1 => ArchiveIndex::unmarshal_v1(buf),
-            ARCHIVE_INDEX_FORMAT_V2 => ArchiveIndex::unmarshal_v2(buf),
+            ARCHIVE_INDEX_FORMAT_V2 => ArchiveIndex::unmarshal_v2(&mut buf),
+            ARCHIVE_INDEX_FORMAT_V3 => ArchiveIndex::unmarshal_v3(buf),
             _ => Err(Error::ArchiveError(format!(
-                "archive version is not match, got {}, expect {} or {}",
-                version, ARCHIVE_INDEX_FORMAT_V1, ARCHIVE_INDEX_FORMAT_V2
+                "unexpected archive version: {}",
+                version
             ))),
         }
     }
@@ -1066,26 +1123,30 @@ impl ArchiveIndex {
     pub fn unmarshal_v1(mut buf: &[u8]) -> Result<Self> {
         let meta_address = ObjectAddress::unmarshal(buf);
         buf.advance(OBJECT_ADDR_SIZE);
-        let num_file_ids = buf.get_u32_le();
-        let mut sst_file_ids = Vec::new();
-        for _i in 0..num_file_ids {
-            sst_file_ids.push(buf.get_u64_le());
+        let num_files = buf.get_u32_le();
+        let mut table_files = Vec::new();
+        for _i in 0..num_files {
+            let f = TableFile {
+                id: buf.get_u64_le(),
+                ftype: FileType::Sst,
+            };
+            table_files.push(f);
         }
-        let mut sst_addresses = Vec::new();
-        for _i in 0..num_file_ids {
-            sst_addresses.push(ObjectAddress::unmarshal(buf));
+        let mut table_file_addresses = Vec::new();
+        for _i in 0..num_files {
+            table_file_addresses.push(ObjectAddress::unmarshal(buf));
             buf.advance(OBJECT_ADDR_SIZE);
         }
         Ok(Self {
             version: ARCHIVE_INDEX_FORMAT_V1,
             meta_address,
             store_metas: Vec::new(),
-            sst_file_ids,
-            sst_addresses,
+            table_files,
+            table_file_addresses,
         })
     }
 
-    pub fn unmarshal_v2(mut buf: &[u8]) -> Result<Self> {
+    pub fn unmarshal_v2(buf: &mut &[u8]) -> Result<Self> {
         let meta_address = ObjectAddress::unmarshal(buf);
         buf.advance(OBJECT_ADDR_SIZE);
         let num_store_metas = buf.get_u32_le() as usize;
@@ -1099,23 +1160,49 @@ impl ArchiveIndex {
             store_metas.push(store_meta);
             buf.advance(lengths[i]);
         }
-        let num_file_ids = buf.get_u32_le();
-        let mut sst_file_ids = Vec::new();
-        for _i in 0..num_file_ids {
-            sst_file_ids.push(buf.get_u64_le());
+        let num_files = buf.get_u32_le();
+        let mut table_files = Vec::new();
+        for _i in 0..num_files {
+            let f = TableFile {
+                id: buf.get_u64_le(),
+                ftype: FileType::Sst,
+            };
+            table_files.push(f);
         }
-        let mut sst_addresses = Vec::new();
-        for _i in 0..num_file_ids {
-            sst_addresses.push(ObjectAddress::unmarshal(buf));
+        let mut table_file_addresses = Vec::new();
+        for _i in 0..num_files {
+            table_file_addresses.push(ObjectAddress::unmarshal(buf));
             buf.advance(OBJECT_ADDR_SIZE);
         }
         Ok(Self {
             version: ARCHIVE_INDEX_FORMAT_V2,
             meta_address,
             store_metas,
-            sst_file_ids,
-            sst_addresses,
+            table_files,
+            table_file_addresses,
         })
+    }
+
+    pub fn unmarshal_v3(mut buf: &[u8]) -> Result<Self> {
+        let mut archive_index = ArchiveIndex::unmarshal_v2(&mut buf)?;
+
+        let num_files = archive_index.table_files.len();
+        if buf.remaining() != num_files * U8_SIZE {
+            return Err(Error::ArchiveError(format!(
+                "archive index file type length mismatch, expect {}, got {}",
+                num_files * U8_SIZE,
+                buf.remaining()
+            )));
+        }
+        for i in 0..num_files {
+            let t = buf.get_u8();
+            let ftype = FileType::from_u8(t)
+                .ok_or(Error::ArchiveError(format!("unknown file type {}", t)))?;
+            archive_index.table_files[i].ftype = ftype;
+        }
+
+        archive_index.version = ARCHIVE_INDEX_FORMAT_V3;
+        Ok(archive_index)
     }
 }
 
@@ -1146,22 +1233,27 @@ impl ArchiveWriter {
             max_size,
             concurrency,
             package_id,
-            index: ArchiveIndex::new(ARCHIVE_INDEX_FORMAT_V2, meta_address),
+            index: ArchiveIndex::new(ARCHIVE_INDEX_FORMAT_V3, meta_address),
             buf,
             s3fs,
             date,
         }
     }
 
+    #[cfg(test)]
+    fn set_index_format(&mut self, format: u32) {
+        self.index.version = format;
+    }
+
     fn append_store_wal_rlog_files(&mut self, store_wal_rlog: StoreWalRlog) {
         info!("append {}", store_wal_rlog);
-        let snap_meta_address = self.append_file(store_wal_rlog.snap_meta);
-        let snap_rlog_address = self.append_file(store_wal_rlog.snap_rlog);
+        let snap_meta_address = self.append_file_data(store_wal_rlog.snap_meta);
+        let snap_rlog_address = self.append_file_data(store_wal_rlog.snap_rlog);
         let mut wal_metas: Vec<WalMeta> = Vec::with_capacity(store_wal_rlog.wals.len());
         for (epoch_id, wal_chunks) in store_wal_rlog.wals {
             let mut wal_chunk_addresses = Vec::with_capacity(wal_chunks.len());
             for wal_chunk in wal_chunks {
-                let wal_chunk_address = self.append_file(wal_chunk);
+                let wal_chunk_address = self.append_file_data(wal_chunk);
                 wal_chunk_addresses.push(wal_chunk_address);
             }
             let wal_meta = WalMeta::new(epoch_id, wal_chunk_addresses);
@@ -1177,40 +1269,45 @@ impl ArchiveWriter {
         self.index.append_store_meta(store_meta);
     }
 
-    fn append_sst_files(&mut self, file_ids: Vec<u64>) -> Result<()> {
-        let (result_tx, result_rx) = tikv_util::mpsc::bounded(file_ids.len());
+    fn append_table_files(&mut self, files: Vec<TableFile>) -> Result<()> {
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(files.len());
         let mut msg_count = 0;
-        for file_id in file_ids {
+        for f in files {
             let s3fs = self.s3fs.clone();
             let tx = result_tx.clone();
             self.s3fs.get_runtime().spawn(async move {
-                let res = s3fs.read_file(file_id, Options::default()).await;
-                let _ = tx.send(res.map(|sst_data| (file_id, sst_data)));
+                let res = s3fs
+                    .read_file(f.id, Options::default().with_type(f.ftype))
+                    .await;
+                let _ = tx.send(res.map(|sst_data| (f, sst_data)));
             });
             if msg_count < self.concurrency {
                 msg_count += 1;
             } else {
-                self.recv_sst_data(&result_rx)?;
+                self.recv_table_file_data(&result_rx)?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_sst_data(&result_rx)?;
+            self.recv_table_file_data(&result_rx)?;
         }
         Ok(())
     }
 
-    fn recv_sst_data(&mut self, result_tx: &Receiver<dfs::Result<(u64, Bytes)>>) -> Result<()> {
+    fn recv_table_file_data(
+        &mut self,
+        result_tx: &Receiver<dfs::Result<(TableFile, Bytes)>>,
+    ) -> Result<()> {
         let (file_id, sst_data) = result_tx.recv().unwrap()?;
-        self.append_sst_file(file_id, sst_data);
+        self.append_table_file(file_id, sst_data);
         Ok(())
     }
 
-    fn append_sst_file(&mut self, file_id: u64, sst_data: Bytes) {
-        let object_address = self.append_file(sst_data);
-        self.index.append_sst_meta(file_id, object_address);
+    fn append_table_file(&mut self, f: TableFile, sst_data: Bytes) {
+        let object_address = self.append_file_data(sst_data);
+        self.index.append_table_file_meta(f, object_address);
     }
 
-    fn append_file(&mut self, file_data: Bytes) -> ObjectAddress {
+    fn append_file_data(&mut self, file_data: Bytes) -> ObjectAddress {
         if self.should_rotate() {
             self.rotate();
         }
@@ -1279,6 +1376,8 @@ pub struct ArchiveReader {
     meta_archive_address: Option<ArchiveAddress>,
     store_metas: Vec<StoreMeta>,
     archive_addresses: HashMap<u64, ArchiveAddress>,
+    #[allow(dead_code)]
+    table_files: HashMap<u64, FileType>,
     s3fs: Arc<S3Fs>,
 }
 
@@ -1299,6 +1398,7 @@ impl ArchiveReader {
         let mut meta_archive_address: Option<ArchiveAddress> = None;
         let mut store_metas: Vec<StoreMeta> = Vec::new();
         let mut archive_addresses: HashMap<u64, ArchiveAddress> = HashMap::new();
+        let mut table_files = HashMap::new();
         for index_key in index_keys {
             let date = parse_index_date(&index_key.clone());
             let (archive_index, _) = get_archive_index(&s3fs, date.clone())?;
@@ -1310,11 +1410,15 @@ impl ArchiveReader {
                 store_metas = archive_index.store_metas;
             }
 
-            let num_file_ids = archive_index.sst_addresses.len();
+            let num_file_ids = archive_index.table_file_addresses.len();
             for i in 0..num_file_ids {
                 archive_addresses.insert(
-                    archive_index.sst_file_ids[i],
-                    ArchiveAddress::new(date.clone(), archive_index.sst_addresses[i]),
+                    archive_index.table_files[i].id,
+                    ArchiveAddress::new(date.clone(), archive_index.table_file_addresses[i]),
+                );
+                table_files.insert(
+                    archive_index.table_files[i].id,
+                    archive_index.table_files[i].ftype,
                 );
             }
         }
@@ -1323,6 +1427,7 @@ impl ArchiveReader {
             meta_archive_address,
             store_metas,
             archive_addresses,
+            table_files,
             s3fs,
         })
     }
@@ -1434,26 +1539,26 @@ impl ArchiveReader {
             });
     }
 
-    pub fn restore_files(&self, file_ids: Vec<u64>) -> Result<()> {
+    pub fn restore_files(&self, files: Vec<TableFile>) -> Result<()> {
         let mut archive_addrs = Vec::default();
-        for file_id in file_ids {
-            if let Some(archive_addr) = self.get_file_archive_addr(file_id) {
-                archive_addrs.push((file_id, archive_addr));
+        for f in files {
+            if let Some(archive_addr) = self.get_file_archive_addr(f.id) {
+                archive_addrs.push((f, archive_addr));
             } else {
                 return Err(Error::ArchiveError(format!(
-                    "failed to find archive file {}",
-                    file_id,
+                    "failed to find archive file {:?}",
+                    f,
                 )));
             }
         }
-        let recv_restore_file = |result_tx: &Receiver<Result<u64>>| -> Result<()> {
-            let file_id = result_tx.recv().unwrap()?;
-            info!("restore archived sst {} done", file_id);
+        let recv_restore_file = |result_tx: &Receiver<Result<TableFile>>| -> Result<()> {
+            let f = result_tx.recv().unwrap()?;
+            info!("restore archived table file {:?} done", f);
             Ok(())
         };
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(archive_addrs.len());
         let mut msg_count = 0;
-        for (file_id, archive_addr) in archive_addrs {
+        for (f, archive_addr) in archive_addrs {
             let s3fs = self.s3fs.clone();
             let tx = result_tx.clone();
             self.s3fs.get_runtime().spawn(async move {
@@ -1461,31 +1566,31 @@ impl ArchiveReader {
                     .await
                     .map_err(|e| {
                         error!(
-                            "{}, file id {}, archive addr {:?}",
+                            "{}, file {:?}, archive addr {:?}",
                             e.to_string(),
-                            file_id,
+                            f,
                             archive_addr
                         );
                         e
                     });
                 if res.is_err() {
-                    let _ = tx.send(res.map(|_| file_id));
+                    let _ = tx.send(res.map(|_| f));
                     return;
                 }
                 let data = res.unwrap();
                 let res = s3fs
-                    .create(file_id, data, Options::default())
+                    .create(f.id, data, Options::default().with_type(f.ftype))
                     .await
                     .map_err(|e| {
                         error!(
-                            "{}, file id {}, archive addr {:?}",
+                            "{}, file {:?}, archive addr {:?}",
                             e.to_string(),
-                            file_id,
+                            f,
                             archive_addr
                         );
                         Error::DfsError(e)
                     });
-                let _ = tx.send(res.map(|_| file_id));
+                let _ = tx.send(res.map(|_| f));
             });
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
@@ -1501,6 +1606,11 @@ impl ArchiveReader {
 
     pub fn get_file_ids(&self) -> Vec<u64> {
         self.archive_addresses.keys().copied().collect::<Vec<_>>()
+    }
+
+    #[cfg(test)]
+    pub fn get_file_type(&self, file_id: u64) -> Option<FileType> {
+        self.table_files.get(&file_id).cloned()
     }
 }
 
@@ -1537,13 +1647,15 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_archive_writer() {
+    #[rstest::rstest]
+    #[case::v2(ARCHIVE_INDEX_FORMAT_V2)]
+    #[case::v3(ARCHIVE_INDEX_FORMAT_V3)]
+    fn test_archive_writer(#[case] index_format: u32) {
         test_util::init_log_for_test();
 
         const CLUSTER_ID: u64 = 1;
         const NUM_STORES: u64 = 4;
-        const NUM_FILE_IDS: u64 = 24;
+        const NUM_FILES: u64 = 24;
 
         let base_dir = tempfile::Builder::new()
             .prefix("test_archive_writer_")
@@ -1562,12 +1674,24 @@ mod tests {
             "bkt".to_string(),
         ));
         let get_file_id = |i: u64| i;
-        let get_sst_data = |file_id: u64| Bytes::from(b"x".repeat(100 + file_id as usize).to_vec());
+        let get_file_data =
+            |file_id: u64| Bytes::from(b"x".repeat(100 + file_id as usize).to_vec());
+        let get_file_type = |file_id: u64| -> FileType {
+            if index_format < ARCHIVE_INDEX_FORMAT_V3 {
+                FileType::Sst
+            } else {
+                if file_id % 2 == 0 {
+                    FileType::Sst
+                } else {
+                    FileType::TxnChunk
+                }
+            }
+        };
         s3fs.get_runtime().block_on(async {
-            for i in 0..NUM_FILE_IDS {
+            for i in 0..NUM_FILES {
                 let file_id = get_file_id(i);
-                let opts = dfs::Options::default();
-                let sst_data = get_sst_data(file_id);
+                let opts = dfs::Options::default().with_type(get_file_type(file_id));
+                let sst_data = get_file_data(file_id);
                 s3fs.create(file_id, sst_data, opts).await.unwrap();
             }
         });
@@ -1586,6 +1710,7 @@ mod tests {
         let backup_date = chrono::Utc::now().date_naive();
         let format_date = archive_format_date(&backup_date);
         let mut writer = ArchiveWriter::new(1024, 16, s3fs.clone(), format_date.clone(), meta_data);
+        writer.set_index_format(index_format);
 
         let get_snap_epoch = |i: u64| (i + 10) as u32;
         let get_wal_epoch = |i: u64| (i + 11) as u32;
@@ -1607,25 +1732,28 @@ mod tests {
             writer.append_store_wal_rlog_files(store_wal_rlog_files)
         }
 
-        let mut file_ids = Vec::with_capacity(NUM_FILE_IDS as usize);
-        for file_id in 0..NUM_FILE_IDS {
-            file_ids.push(file_id)
+        let mut files = Vec::with_capacity(NUM_FILES as usize);
+        for file_id in 0..NUM_FILES {
+            files.push(TableFile {
+                id: file_id,
+                ftype: get_file_type(file_id),
+            });
         }
-        writer.append_sst_files(file_ids).unwrap();
+        writer.append_table_files(files).unwrap();
         writer.finish();
         let num_packages = writer.package_id;
         s3fs.get_runtime().block_on(async {
             let (objects, ..) = s3fs.list("", None, None).await.unwrap();
             assert_eq!(
                 objects.len(),
-                NUM_FILE_IDS as usize + 1 /* archive_index */+ num_packages as usize
+                NUM_FILES as usize + 1 /* archive_index */ + num_packages as usize
             );
         });
         let (archive_index, data) = get_archive_index(&s3fs, format_date.clone()).unwrap();
         assert!(!data.is_empty());
-        assert_eq!(archive_index.version, ARCHIVE_INDEX_FORMAT_V2);
+        assert_eq!(archive_index.version, index_format);
         assert_eq!(archive_index.store_metas.len(), NUM_STORES as usize);
-        assert_eq!(archive_index.sst_file_ids.len(), NUM_FILE_IDS as usize);
+        assert_eq!(archive_index.table_files.len(), NUM_FILES as usize);
         {
             let meta_address = archive_index.meta_address;
             let archive_address = ArchiveAddress::new(format_date.clone(), meta_address);
@@ -1654,24 +1782,27 @@ mod tests {
             );
         }
 
-        for i in 0..NUM_FILE_IDS as usize {
-            let file_id = archive_index.sst_file_ids[i];
-            let address = archive_index.sst_addresses[i];
+        for i in 0..NUM_FILES as usize {
+            let file_id = archive_index.table_files[i].id;
+            assert_eq!(archive_index.table_files[i].ftype, get_file_type(file_id));
+            let address = archive_index.table_file_addresses[i];
             let archive_address = ArchiveAddress::new(format_date.clone(), address);
             let data = s3fs
                 .get_runtime()
                 .block_on(get_archived_object(&s3fs, archive_address))
                 .unwrap();
             assert_eq!(data.len(), address.length as usize);
-            let sst_data = get_sst_data(file_id);
-            assert!(data.eq(&sst_data));
+            let file_data = get_file_data(file_id);
+            assert!(data.eq(&file_data));
         }
 
         oss.shutdown();
     }
 
-    #[test]
-    fn test_archive_reader() {
+    #[rstest::rstest]
+    #[case::v2(ARCHIVE_INDEX_FORMAT_V2)]
+    #[case::v3(ARCHIVE_INDEX_FORMAT_V3)]
+    fn test_archive_reader(#[case] index_format: u32) {
         test_util::init_log_for_test();
 
         const CLUSTER_ID: u64 = 1;
@@ -1700,17 +1831,28 @@ mod tests {
         let get_snap_rlog = |j: u64| Bytes::from(b"r".repeat(j as usize + 10).to_vec());
         let get_wal_epoch = |j: u64| (j + 11) as u32;
         let get_wal_chunk = |j: u64| Bytes::from(b"r".repeat(j as usize + 11).to_vec());
-        let get_num_file_ids = |j: u64| j + 3;
+        let get_num_files = |j: u64| j + 3;
         let get_file_id = |j: u64, i: u64| j * 1000 + i + 200;
-        let get_sst_data =
+        let get_file_type = |file_id: u64| -> FileType {
+            if index_format < ARCHIVE_INDEX_FORMAT_V3 {
+                FileType::Sst
+            } else {
+                if file_id % 2 == 0 {
+                    FileType::Sst
+                } else {
+                    FileType::TxnChunk
+                }
+            }
+        };
+        let get_file_data =
             |file_id: u64| Bytes::from(b"x".repeat(file_id as usize % 1000).to_vec());
         for j in 0..NUM_DATES {
-            let num_file_ids = get_num_file_ids(j);
+            let num_files = get_num_files(j);
             s3fs.get_runtime().block_on(async {
-                for i in 0..num_file_ids {
+                for i in 0..num_files {
                     let file_id = get_file_id(j, i);
-                    let opts = dfs::Options::default();
-                    let sst_data = get_sst_data(file_id);
+                    let opts = dfs::Options::default().with_type(get_file_type(file_id));
+                    let sst_data = get_file_data(file_id);
                     s3fs.create(file_id, sst_data, opts).await.unwrap();
                 }
             });
@@ -1728,6 +1870,7 @@ mod tests {
             let format_date = archive_format_date(&backup_date);
             let mut writer =
                 ArchiveWriter::new(512, 16, s3fs.clone(), format_date.clone(), meta_data);
+            writer.set_index_format(index_format);
 
             for i in 0..num_stores {
                 let store_id = i;
@@ -1743,12 +1886,15 @@ mod tests {
                 writer.append_store_wal_rlog_files(store_wal_rlog_files)
             }
 
-            let mut file_ids = Vec::with_capacity(num_file_ids as usize);
-            for i in 0..num_file_ids {
+            let mut files = Vec::with_capacity(num_files as usize);
+            for i in 0..num_files {
                 let file_id = get_file_id(j, i);
-                file_ids.push(file_id)
+                files.push(TableFile {
+                    id: file_id,
+                    ftype: get_file_type(file_id),
+                });
             }
-            writer.append_sst_files(file_ids).unwrap();
+            writer.append_table_files(files).unwrap();
             writer.finish();
         }
         let start_date = get_date(0);
@@ -1786,12 +1932,16 @@ mod tests {
             }
         }
         for j in 0..NUM_DATES {
-            let num_file_ids = get_num_file_ids(j);
-            for i in 0..num_file_ids {
+            let num_files = get_num_files(j);
+            for i in 0..num_files {
                 let file_id = get_file_id(j, i);
+                assert_eq!(
+                    reader.get_file_type(file_id).unwrap(),
+                    get_file_type(file_id)
+                );
                 let data = reader.read_file(file_id).unwrap();
-                let sst_data = get_sst_data(file_id);
-                assert!(data.eq(&sst_data));
+                let file_data = get_file_data(file_id);
+                assert!(data.eq(&file_data));
             }
         }
 
