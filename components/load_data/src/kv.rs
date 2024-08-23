@@ -1,14 +1,12 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    fs::File,
-    io::{BufReader, Read},
-};
+use std::{fs::File, io::Read, thread};
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
-use kvengine::{table::Value, UserMeta};
+use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
+use tikv_util::mpsc::{bounded, Receiver};
 
 use crate::error::Error;
 
@@ -27,38 +25,78 @@ impl KvPair {
 }
 
 pub struct KvPairsReader {
-    key_buf: Vec<u8>,
-    val_buf: Vec<u8>,
-    row_id_buf: Vec<u8>,
-    val_base_len: usize,
+    key_buf_len: usize,
+    val_buf_len: usize,
+    row_id_buf_len: usize,
     count: usize,
     idx: usize,
-    buf_reader: BufReader<DecrypterReader<File>>,
+    buf: Vec<u8>,
+    offset: usize,
+    next_offset: usize,
+    buf_rx: Receiver<Vec<u8>>,
 }
 
 impl KvPairsReader {
-    pub fn new(start_ts: u64, commit_ts: u64, count: usize, reader: DecrypterReader<File>) -> Self {
-        let buf_reader = BufReader::with_capacity(64 * 1024, reader);
-        let um = UserMeta::new(start_ts, commit_ts);
-        let val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
-        let val_base_len = val_buf.len();
+    pub fn new(count: usize, mut batch_count: usize, mut reader: DecrypterReader<File>) -> Self {
+        let (buf_tx, buf_rx) = bounded(1);
+        thread::spawn(move || {
+            let mut compressed_size_buf = [0u8; 4];
+            let mut compressed_buf: Vec<u8> = vec![];
+            reader.read_exact(&mut compressed_size_buf[..]).unwrap();
+            let mut compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+            loop {
+                let mut offset = 0;
+                if batch_count != 1 {
+                    offset = 4;
+                }
+                compressed_buf.resize(compressed_size + offset, 0);
+
+                reader.read_exact(&mut compressed_buf).unwrap();
+                let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+
+                buf_tx.send(buf).unwrap();
+                batch_count -= 1;
+                if batch_count == 0 {
+                    return;
+                }
+
+                compressed_size_buf = compressed_buf[compressed_size..compressed_size + offset]
+                    .try_into()
+                    .unwrap();
+                compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+            }
+        });
+
         Self {
-            key_buf: vec![],
-            val_buf,
-            row_id_buf: vec![],
-            val_base_len,
+            key_buf_len: 0,
+            val_buf_len: 0,
+            row_id_buf_len: 0,
             count,
             idx: 0,
-            buf_reader,
+            // lazy init
+            buf: vec![],
+            offset: 0,
+            next_offset: 0,
+            buf_rx,
         }
     }
 
+    fn init(&mut self) {
+        self.buf = self.buf_rx.recv().unwrap();
+    }
+
     fn key(&self) -> &[u8] {
-        &self.key_buf
+        &self.buf[self.offset + 2..self.offset + 2 + self.key_buf_len]
+    }
+
+    fn value(&self) -> &[u8] {
+        let offset = self.offset + 2 + self.key_buf_len + 4;
+        &self.buf[offset..offset + self.val_buf_len]
     }
 
     fn row_id(&self) -> &[u8] {
-        &self.row_id_buf
+        let offset = self.offset + 2 + self.key_buf_len + 4 + self.val_buf_len + 2;
+        &self.buf[offset..offset + self.row_id_buf_len]
     }
 
     fn valid(&self) -> bool {
@@ -70,25 +108,23 @@ impl KvPairsReader {
         if self.idx > self.count {
             return;
         }
-        let mut key_len_buf = [0u8; 2];
-        self.buf_reader.read_exact(&mut key_len_buf[..]).unwrap();
-        let key_len = u16::from_le_bytes(key_len_buf);
-        self.key_buf.resize(key_len as usize, 0);
-        self.buf_reader.read_exact(&mut self.key_buf[..]).unwrap();
-        let mut val_len_buf = [0u8; 4];
-        self.buf_reader.read_exact(&mut val_len_buf[..]).unwrap();
-        let val_len = u32::from_le_bytes(val_len_buf);
-        self.val_buf.resize(self.val_base_len + val_len as usize, 0);
-        self.buf_reader
-            .read_exact(&mut self.val_buf[self.val_base_len..])
-            .unwrap();
-        let mut row_id_len_buf = [0u8; 2];
-        self.buf_reader.read_exact(&mut row_id_len_buf[..]).unwrap();
-        let row_id_len = u16::from_le_bytes(row_id_len_buf);
-        self.row_id_buf.resize(row_id_len as usize, 0);
-        self.buf_reader
-            .read_exact(&mut self.row_id_buf[..])
-            .unwrap();
+
+        self.offset = self.next_offset;
+        if self.offset == self.buf.len() {
+            self.buf = self.buf_rx.recv().unwrap();
+            self.offset = 0;
+        }
+
+        let mut offset = self.offset;
+        let buf = &self.buf;
+        self.key_buf_len = u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap()) as usize;
+        offset += 2 + self.key_buf_len;
+        self.val_buf_len = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4 + self.val_buf_len;
+        self.row_id_buf_len =
+            u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap()) as usize;
+        offset += 2 + self.row_id_buf_len;
+        self.next_offset = offset;
     }
 }
 
@@ -131,6 +167,7 @@ impl MergeIterator {
     pub fn new(readers: Vec<KvPairsReader>, key_prefix: &[u8], new_client: bool) -> Self {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
+            reader.init();
             reader.next();
             heap.push(Box::new(reader));
         }
@@ -195,7 +232,7 @@ impl MergeIterator {
     }
 
     pub fn value(&self) -> &[u8] {
-        &self.heap[0].val_buf
+        self.heap[0].value()
     }
 
     pub fn row_id(&self) -> &[u8] {
@@ -231,9 +268,8 @@ impl MergeIterator {
         }
         self.down(0);
         let key = self.heap[0].key();
-        let val = self.heap[0].val_buf.as_slice();
+        let val = self.heap[0].value();
         let row_id = self.heap[0].row_id();
-        let val_base_len = self.heap[0].val_base_len;
         if key == self.prev_key.as_slice() {
             // For old load data client, the row_id is empty. So we only need
             // to compare row_id when it's not empty.
@@ -248,7 +284,7 @@ impl MergeIterator {
                     self.duplicated_entries.len().to_string(),
                 ));
             }
-            let val_str = hex::encode(&val[val_base_len..]);
+            let val_str = hex::encode(val);
             if let Some(entry) = self.duplicated_entries.last_mut() {
                 // For old client, the row_id always is empty, and no repeated keys in
                 // KvPairsReader. So we don't need to compare row_id.
@@ -271,7 +307,7 @@ impl MergeIterator {
             dup_key.extend_from_slice(key);
             let dup_entry = DuplicateEntry {
                 key: hex::encode(dup_key),
-                values: vec![hex::encode(&self.prev_val[val_base_len..]), val_str],
+                values: vec![hex::encode(&self.prev_val), val_str],
             };
             self.duplicated_entries.push(dup_entry);
             self.last_dup_entry_key = key.to_vec();
