@@ -1235,6 +1235,7 @@ impl BackupCluster {
                     }),
             );
         }
+        info!("get_all_shard_files: {:?}", files);
         files
     }
 
