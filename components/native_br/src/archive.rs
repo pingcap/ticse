@@ -1441,21 +1441,16 @@ impl ArchiveReader {
 
     pub fn restore_file(&self, f: TableFile) -> Result<()> {
         let date = self.read_file(f.id)?;
-        return self
-            .s3fs
+        self.s3fs
             .get_runtime()
             .block_on(
                 self.s3fs
                     .create(f.id, date, Options::default().with_type(f.ftype)),
             )
             .map_err(|e| {
-                error!(
-                    "failed to restore archive file {:?}, err {}",
-                    f,
-                    e.to_string()
-                );
+                error!("failed to restore archive file {:?}, err {:?}", f, e);
                 Error::DfsError(e)
-            });
+            })
     }
 
     pub fn restore_files(&self, files: Vec<TableFile>) -> Result<()> {

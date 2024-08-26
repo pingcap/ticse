@@ -110,7 +110,7 @@ fn test_restore_keyspace_regression() {
 #[rstest::rstest]
 #[case::disable_inner_key_off(false, false)]
 #[case::enable_inner_key_off(true, false)]
-#[case::enc(true, true)]
+#[case::encrytion(true, true)]
 fn test_restore_keyspace_with_archive(
     #[case] enable_inner_key_off: bool,
     #[case] enable_encryption: bool,
@@ -118,8 +118,8 @@ fn test_restore_keyspace_with_archive(
     test_util::init_log_for_test();
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
         enable_inner_key_off,
-        lightweight: true,
         enable_encryption,
+        lightweight: true,
         ..Default::default()
     });
 }
@@ -128,8 +128,8 @@ struct TestRestoreKeyspaceOptions {
     loop_count: usize,
     target_regions: usize,
     enable_inner_key_off: bool,
-    lightweight: bool,
     enable_encryption: bool,
+    lightweight: bool,
 }
 
 impl Default for TestRestoreKeyspaceOptions {
@@ -138,8 +138,8 @@ impl Default for TestRestoreKeyspaceOptions {
             loop_count: DEFAULT_LOOP_COUNT,
             target_regions: DEFAULT_TARGET_REGIONS,
             enable_inner_key_off: true,
-            lightweight: true,
             enable_encryption: false,
+            lightweight: true,
         }
     }
 }
@@ -667,17 +667,10 @@ fn test_restore_archived_keyspace_impl(
     let mut last_ref_store = client.dump_ref_store();
     for idx in 0..BACKUP_DAYS {
         // Import data.
-        let commit_action = [
-            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-            // CommitAction::NoCommit,
-        ]
-        .choose(&mut rng)
-        .unwrap()
-        .clone();
+        let commit_action = CommitAction::AsyncCommitSecondaryKeys(Duration::MAX);
         let write_method = [TxnWriteMethod::Normal, TxnWriteMethod::FileBased]
             .choose(&mut rng)
-            .unwrap()
-            .clone();
+            .unwrap();
         client
             .try_put_kv(
                 0..data_count,
@@ -685,7 +678,7 @@ fn test_restore_archived_keyspace_impl(
                 i_to_val(IMPORT_DATA_LEN + idx),
                 MutateOptions {
                     commit_action,
-                    write_method,
+                    write_method: *write_method,
                     ..Default::default()
                 },
             )
@@ -795,7 +788,6 @@ fn test_restore_archived_keyspace_impl(
             }
         }
         let old_file_ids = archive_reader.get_file_ids();
-        let old_file_ids_len = old_file_ids.len();
         let mut deleted_old_wal_rlog_cnt = 0;
         s3fs.get_runtime().block_on(async {
             for idx in 0..BACKUP_DAYS - 1 {
@@ -827,27 +819,30 @@ fn test_restore_archived_keyspace_impl(
                 let mut err = None;
                 // There is no file type in archive, so we need to try all types.
                 for ftype in [FileType::Sst, FileType::TxnChunk] {
-                    let Err(e) = s3fs
+                    match s3fs
                         .delete_object(
                             s3fs.file_key(file_id, ftype),
                             format!("{}.{}", file_id, ftype.suffix()),
                         )
                         .await
-                    else {
-                        err = None;
-                        break;
-                    };
-                    err = Some(e);
+                    {
+                        Ok(_) => {
+                            err = None;
+                            break;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                        }
+                    }
                 }
                 assert!(err.is_none(), "err: {:?}", err.unwrap());
             }
         });
         let old_rlog_len = (deleted_old_wal_rlog_cnt - old_wal_chunks_len) / 2;
         step!(
-            "delete old backup meta, snap rlog {}, wal chunks {} and table files {}:{:?} done. case: {}:{}",
+            "delete old backup meta, snap rlog {}, wal chunks {} and table files {:?} done. case: {}:{}",
             old_rlog_len,
             old_wal_chunks_len,
-            old_file_ids_len,
             old_file_ids,
             case_idx,
             loop_idx,

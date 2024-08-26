@@ -1242,18 +1242,17 @@ impl BackupCluster {
                         ftype: FileType::TxnChunk,
                     }),
             );
-            files.extend(
-                self.txn_chunk_ids_in_wal
-                    .as_ref()
-                    .unwrap()
-                    .iter()
-                    .map(|&id| TableFile {
-                        id,
-                        ftype: FileType::TxnChunk,
-                    }),
-            );
         }
-        info!("get_all_shard_files: {:?}", files);
+        files.extend(
+            self.txn_chunk_ids_in_wal
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|&id| TableFile {
+                    id,
+                    ftype: FileType::TxnChunk,
+                }),
+        );
         files
     }
 
