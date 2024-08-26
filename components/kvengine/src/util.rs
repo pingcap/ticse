@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use collections::{HashMap, HashMapEntry};
+use collections::HashMap;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
@@ -10,7 +10,7 @@ use tikv_util::{
     codec::number::{U32_SIZE, U64_SIZE},
 };
 
-use crate::{DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
+use crate::{table::TxnFile, DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -189,14 +189,7 @@ impl TxnFileRefPropertyHelper {
         tag: &ShardTag,
         wb_ref: &kvenginepb::TxnFileRef,
     ) -> (bool /* is_commit */, bool /* is_rollback */) {
-        let (is_commit, is_rollback) = if wb_ref.get_user_meta().is_empty() {
-            (false, false)
-        } else {
-            let user_meta = UserMeta::from_slice(&wb_ref.user_meta);
-            let is_rollback = user_meta.is_rollback();
-            (!is_rollback, is_rollback)
-        };
-
+        let (is_commit, is_rollback) = wb_ref.get_commit_or_rollback();
         let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
         if let Some(idx) = refs.iter().position(|x| x.start_ts == wb_ref.start_ts) {
             if is_rollback {
@@ -224,14 +217,37 @@ impl TxnFileRefPropertyHelper {
         refs.retain(|r| r.get_version() > version || !r.get_lock_val_prefix().is_empty());
         self.txn_file_refs.set_txn_file_refs(refs.into());
     }
+
+    pub fn into_txn_file_locks(self, seq: u64) -> TxnFileLocks {
+        let locks: HashMap<u64, Bytes> = self
+            .txn_file_refs
+            .txn_file_refs
+            .into_iter()
+            .filter_map(|r| {
+                r.is_locked()
+                    .then(|| (r.start_ts, Bytes::from(r.lock_val_prefix)))
+            })
+            .collect();
+        TxnFileLocks { seq, inner: locks }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct TxnFileLocks {
+    // Log index on changed. Only used for (debug) assert that seq is increasing.
+    seq: u64,
     inner: HashMap<u64 /* txn start_ts */, Bytes /* lock_val_prefix */>,
 }
 
 impl TxnFileLocks {
+    pub fn from_lock_txn_files(seq: u64, lock_txn_files: &[TxnFile]) -> Self {
+        let locks = lock_txn_files
+            .iter()
+            .map(|t| (t.start_ts(), t.lock_val_prefix()))
+            .collect();
+        Self { seq, inner: locks }
+    }
+
     pub fn marshall(&self) -> Bytes {
         let size = self
             .inner
@@ -257,16 +273,10 @@ impl TxnFileLocks {
             let lock = buf.split_to(lock_len);
             locks.insert(start_ts, lock);
         }
-        Self { inner: locks }
-    }
-
-    pub fn from_lock_txn_file_refs(txn_file_refs: &kvenginepb::TxnFileRefs) -> Self {
-        let locks = txn_file_refs
-            .get_txn_file_refs()
-            .iter()
-            .map(|t| (t.start_ts, Bytes::from(t.lock_val_prefix.clone())))
-            .collect();
-        Self { inner: locks }
+        Self {
+            seq: 0,
+            inner: locks,
+        }
     }
 
     #[inline]
@@ -274,25 +284,26 @@ impl TxnFileLocks {
         self.inner.is_empty()
     }
 
-    // Return whether modified, i.e., `start_ts` is newly inserted.
     #[inline]
-    pub fn insert(&mut self, start_ts: u64, lock_val_prefix: &[u8]) -> bool /* modified */ {
-        match self.inner.entry(start_ts) {
-            HashMapEntry::Vacant(e) => {
-                e.insert(Bytes::copy_from_slice(lock_val_prefix));
-                true
-            }
-            HashMapEntry::Occupied(_) => {
-                // Value of `lock_val_prefix` may be different (for `min_commit_ts`), but can be
-                // ignored, as it does not affect resolving the lock.
-                false
-            }
-        }
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
-    // Return whether modified, i.e., an existed `start_ts` is removed.
+    // Duplication should be checked before insert.
     #[inline]
-    pub fn remove(&mut self, start_ts: u64) -> bool /* modified */ {
+    pub fn insert(&mut self, seq: u64, start_ts: u64, lock_val_prefix: &[u8]) {
+        self.seq = seq;
+        // Value of `lock_val_prefix` may be different (for `min_commit_ts`), but can be
+        // ignored, as it does not affect resolving the lock.
+        self.inner
+            .entry(start_ts)
+            .or_insert_with(|| Bytes::copy_from_slice(lock_val_prefix));
+    }
+
+    // Duplication should be checked before remove.
+    #[inline]
+    pub fn remove(&mut self, seq: u64, start_ts: u64) -> bool {
+        self.seq = seq;
         self.inner.remove(&start_ts).is_some()
     }
 
@@ -318,6 +329,101 @@ impl TxnFileLocks {
             key_errors.push(key_err);
         }
         Ok(key_errors)
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util {
+    use std::sync::Mutex;
+
+    use api_version::ApiV2;
+    use bytes::Bytes;
+    use tidb_query_datatype::{
+        codec::{
+            row::v2::encoder_for_test::{Column, RowEncoder},
+            table::encode_row_key,
+        },
+        expr::EvalContext,
+    };
+
+    use crate::table::OwnedInnerKey;
+
+    #[derive(Debug)]
+    pub struct KeyBuilder {
+        keyspace_id: u32,
+        enable_inner_key_off: bool,
+        prefix: String,
+    }
+
+    impl KeyBuilder {
+        pub fn new(keyspace_id: u32, enable_inner_key_off: bool, prefix: &str) -> Self {
+            Self {
+                keyspace_id,
+                enable_inner_key_off,
+                prefix: prefix.to_string(),
+            }
+        }
+
+        pub fn i_to_inner_key(&self, i: usize) -> OwnedInnerKey {
+            let v = if self.enable_inner_key_off {
+                self.i_to_key(i)
+            } else {
+                self.i_to_outer_key(i)
+            };
+            OwnedInnerKey::new(Bytes::from(v))
+        }
+
+        pub fn i_to_outer_key(&self, i: usize) -> Vec<u8> {
+            let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+            key.extend_from_slice(&self.i_to_key(i));
+            key
+        }
+
+        #[inline]
+        pub fn i_to_key(&self, i: usize) -> Vec<u8> {
+            format!("{}key{:06}", self.prefix, i).into_bytes()
+        }
+
+        #[inline]
+        pub fn i_to_val(&self, i: usize) -> String {
+            format!("val{:06}", i)
+        }
+
+        pub fn get_enable_inner_key_off(&self) -> bool {
+            self.enable_inner_key_off
+        }
+
+        pub fn gen_row_inner_key(&self, table_id: i64, i: usize) -> OwnedInnerKey {
+            let v = if self.enable_inner_key_off {
+                self.gen_row_key(table_id, i)
+            } else {
+                self.gen_row_outer_key(table_id, i)
+            };
+            OwnedInnerKey::new(Bytes::from(v))
+        }
+
+        pub fn gen_row_outer_key(&self, table_id: i64, i: usize) -> Vec<u8> {
+            let table_key = self.gen_row_key(table_id, i);
+            let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+            key.extend_from_slice(&table_key);
+            key
+        }
+
+        pub fn gen_row_key(&self, table_id: i64, i: usize) -> Vec<u8> {
+            encode_row_key(table_id, i as i64)
+        }
+
+        pub fn gen_row_val(&self, ctx: &Mutex<EvalContext>, i: usize) -> Vec<u8> {
+            let mut row_val = vec![];
+            let str_val = format!("abc_{}", 1).repeat(1 + i % 16).into_bytes();
+            let cols = vec![
+                Column::new(1, Some(i as i64)),
+                Column::new(2, Some(str_val)),
+            ];
+            let mut guard = ctx.lock().unwrap();
+            row_val.write_row(&mut guard, cols).unwrap();
+            row_val
+        }
     }
 }
 
@@ -385,23 +491,5 @@ mod tests {
                 b"x0201077".to_vec(),
             ]
         );
-    }
-
-    #[test]
-    fn test_txn_file_locks() {
-        let mut locks = TxnFileLocks::default();
-        assert!(locks.insert(1, "a".as_bytes()));
-        assert!(locks.insert(2, "b".as_bytes()));
-        assert!(!locks.insert(1, "c".as_bytes()));
-
-        let data = locks.marshall();
-        let locks1 = TxnFileLocks::unmarshall(data);
-        assert_eq!(locks.inner, locks1.inner);
-
-        assert!(locks.remove(1));
-        assert!(!locks.remove(1));
-        assert!(locks.remove(2));
-        assert!(!locks.remove(2));
-        assert!(locks.is_empty());
     }
 }

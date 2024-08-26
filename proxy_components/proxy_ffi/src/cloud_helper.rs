@@ -84,13 +84,14 @@ impl CloudHelper {
 
         let entry = self.shard_map.entry((id_ver, meta_seq)).or_insert_with(|| {
             let shard = runtime.block_on(Shard::from_change_set(
+                format!("{:?}", id_ver),
                 self.dfs.clone(),
                 cs_pb,
-                None,
+                vec![],
                 false,
                 &master_key.unwrap(),
                 None,
-                Some(self.txn_chunk_mgr.clone()),
+                self.txn_chunk_mgr.clone(),
             ));
             let arc_shard = Arc::new(shard);
             arc_shard

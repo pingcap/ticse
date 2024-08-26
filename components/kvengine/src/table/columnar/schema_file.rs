@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Deref, sync::Arc};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
@@ -15,9 +15,10 @@ use crate::table::{
     columnar::{
         builder::{new_txn_id_column_info, new_version_column_info},
         columnar::Schema,
+        get_primary_key, SchemaBuf,
     },
-    sstable::{File, NO_COMPRESSION},
-    ChecksumType,
+    file::File,
+    ChecksumType, InnerKey, NO_COMPRESSION,
 };
 
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
@@ -110,15 +111,21 @@ impl SchemaFile {
             data.advance(table_info_len);
             let table_id = table_info.get_table_id();
             let mut columns = table_info.take_columns().into_vec();
+            let pk_col_ids: Vec<i64> = columns
+                .iter()
+                .filter(|c| get_primary_key(c))
+                .map(|c| c.get_column_id())
+                .collect();
             let handle_column = columns.pop().unwrap();
-            let schema = Schema {
+            let schema_buf = SchemaBuf {
                 table_id,
                 handle_column,
                 version_column: new_version_column_info(),
                 txn_id_column: Some(new_txn_id_column_info()),
                 columns,
+                pk_col_ids,
             };
-            tables.insert(table_id, schema);
+            tables.insert(table_id, Schema::new(schema_buf));
         }
         let core = SchemaFileCore {
             file_id,
@@ -200,6 +207,17 @@ impl SchemaFile {
         false
     }
 
+    pub fn overlap_tables(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> Vec<i64> {
+        let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
+        let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
+        self.core
+            .tables
+            .keys()
+            .filter(|&&tid| start_table_id <= tid && tid <= end_table_id)
+            .copied()
+            .collect()
+    }
+
     pub fn contains(&self, others: &[Schema]) -> bool {
         for schema in others {
             if self.get_table(schema.table_id).is_none()
@@ -262,7 +280,7 @@ mod tests {
     use super::*;
     use crate::table::{
         columnar::builder::{new_common_handle_column_info, new_int_handle_column_info},
-        sstable::InMemFile,
+        file::InMemFile,
     };
 
     fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
@@ -281,20 +299,22 @@ mod tests {
     fn test_schema_file() {
         let keyspace_id = 1;
         let schema_version = 1234i64;
-        let schema_1 = Schema {
+        let schema_1 = Schema::new(SchemaBuf {
             table_id: 10,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
-        };
-        let schema_2 = Schema {
+            pk_col_ids: vec![],
+        });
+        let schema_2 = Schema::new(SchemaBuf {
             table_id: 20,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
-        };
+            pk_col_ids: vec![],
+        });
         let schemas = vec![schema_1, schema_2];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
         let file = Arc::new(InMemFile::new(100, data.into()));
@@ -373,27 +393,30 @@ mod tests {
     fn test_contains_schema() {
         let keyspace_id = 1;
         let schema_version = 1234i64;
-        let schema_1 = Schema {
+        let schema_1 = Schema::new(SchemaBuf {
             table_id: 10,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
-        };
-        let schema_2 = Schema {
+            pk_col_ids: vec![],
+        });
+        let schema_2 = Schema::new(SchemaBuf {
             table_id: 20,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
-        };
-        let schema_3 = Schema {
+            pk_col_ids: vec![],
+        });
+        let schema_3 = Schema::new(SchemaBuf {
             table_id: 30,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
-        };
+            pk_col_ids: vec![],
+        });
         let schemas = vec![schema_1.clone(), schema_2.clone()];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
         let file = Arc::new(InMemFile::new(100, data.into()));

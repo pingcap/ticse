@@ -20,7 +20,8 @@ use crate::{
     error::IoContext,
     table::{
         self,
-        sstable::{BlockCacheKey, InMemFile, LocalFile},
+        file::{InMemFile, LocalFile},
+        sstable::BlockCacheKey,
         txn_file::TxnChunk,
         TxnCtx, TxnFile, TxnFileId,
     },
@@ -36,9 +37,9 @@ pub struct TxnChunkManager {
 
 impl TxnChunkManager {
     pub fn new(
-        local_path: PathBuf,
+        local_path: Option<PathBuf>,
         dfs: Arc<dyn Dfs>,
-        cache: SegmentedCache<BlockCacheKey, Bytes>,
+        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         worker_pool_size: usize,
     ) -> Self {
         info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
@@ -51,32 +52,10 @@ impl TxnChunkManager {
             .unwrap();
         let manager = Self {
             core: Arc::new(TxnChunkManagerCore {
-                local_path: Some(local_path),
+                local_path,
                 dfs,
                 txn_chunks: DashMap::new(),
-                cache: Some(cache),
-                worker_pool,
-            }),
-        };
-        manager.init().unwrap();
-        manager
-    }
-
-    pub fn new_in_mem(dfs: Arc<dyn Dfs>, worker_pool_size: usize) -> Self {
-        info!("create txn chunk manager"; "worker_pool_size" => worker_pool_size);
-        let worker_pool = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("txn-chunk-worker")
-            .worker_threads(1) // currently not used.
-            .max_blocking_threads(worker_pool_size)
-            .enable_all()
-            .build()
-            .unwrap();
-        let manager = Self {
-            core: Arc::new(TxnChunkManagerCore {
-                local_path: None,
-                dfs,
-                txn_chunks: DashMap::new(),
-                cache: None,
+                cache,
                 worker_pool,
             }),
         };
@@ -408,11 +387,16 @@ impl TxnChunkManagerCore {
             .flat_map(|txn_file_ref| txn_file_ref.chunk_ids.iter())
             .copied()
             .collect::<Vec<_>>();
-        self.prepare_txn_chunks(&txn_chunks_id, encryption_key)?;
+        self.prepare_txn_chunks(&txn_chunks_id, encryption_key.clone())?;
         let mut txn_files = Vec::with_capacity(txn_file_refs.len());
         for txn_file_ref in txn_file_refs {
             let txn_file = self
-                .load_txn_file_from_ref_async(shard_id, shard_ver, txn_file_ref, None)
+                .load_txn_file_from_ref_async(
+                    shard_id,
+                    shard_ver,
+                    txn_file_ref,
+                    encryption_key.clone(),
+                )
                 .await?;
             txn_files.push(txn_file);
         }
@@ -448,12 +432,16 @@ mod tests {
             .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
             .max_capacity(1024 * 1024u64)
             .build();
-        let txn_chunk_manager =
-            TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs.clone(), cache.clone(), 2);
+        let txn_chunk_manager = TxnChunkManager::new(
+            Some(tmp_dir.path().to_path_buf()),
+            dfs.clone(),
+            Some(cache.clone()),
+            2,
+        );
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         for chunk_id in 1u64..=3 {
-            let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
+            let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None, 1, true);
             for i in 0..100 {
                 let key = format!("{:02}/{:02}", chunk_id, i);
                 chunk_builder.add_entry(key.as_bytes(), OP_PUT, key.as_bytes());
@@ -472,7 +460,8 @@ mod tests {
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
         // After process restart, the remained txn chunks are all loaded.
-        let txn_chunk_manager = TxnChunkManager::new(tmp_dir.path().to_path_buf(), dfs, cache, 2);
+        let txn_chunk_manager =
+            TxnChunkManager::new(Some(tmp_dir.path().to_path_buf()), dfs, Some(cache), 2);
         assert!(txn_chunk_manager.get(1).is_none());
         assert!(txn_chunk_manager.all_chunks_exists(&[2, 3]));
     }

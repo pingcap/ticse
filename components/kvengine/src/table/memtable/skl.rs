@@ -131,6 +131,7 @@ impl WriteBatchEntry {
     }
 }
 
+#[repr(C)]
 pub struct Node {
     pub addr: ArenaAddr,
     pub value_addr: AtomicU64,
@@ -200,6 +201,20 @@ impl SkipList {
             reversed,
         }
     }
+
+    pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+        let mut iter = self.new_iterator(false);
+        iter.rewind();
+        if iter.valid() && iter.key() < start {
+            return true;
+        }
+        let mut rev_iter = self.new_iterator(true);
+        rev_iter.rewind();
+        if rev_iter.valid() && rev_iter.key() >= end {
+            return true;
+        }
+        false
+    }
 }
 
 pub struct SkipListCore {
@@ -212,7 +227,6 @@ pub struct SkipListCore {
     user_data_size: AtomicU64,
 }
 
-#[allow(dead_code)]
 impl SkipListCore {
     pub fn new(arena: Option<Arc<Arena>>) -> Self {
         let a = arena.unwrap_or_else(|| Arc::new(Arena::new()));
@@ -228,6 +242,7 @@ impl SkipListCore {
         }
     }
 
+    #[allow(dead_code)]
     fn get_head(&self) -> *mut Node {
         self.arena.get_node(self.head)
     }
@@ -299,6 +314,7 @@ impl SkipListCore {
         }
     }
 
+    #[allow(dead_code)]
     fn put(&self, buf: &[u8], entry: &WriteBatchEntry) {
         let h = &mut Hint::new();
         self.put_with_hint(buf, entry, h)
@@ -695,7 +711,15 @@ impl SkipListCore {
                 }
             }
         } else {
-            node_addr = h.next[0];
+            // Even the recomputeHeight is 0, we still need to check match or we would
+            // delete a different key.
+            let next_addr = h.next[0];
+            if !next_addr.is_null() {
+                let node = deref(self.arena.get_node(next_addr));
+                if self.arena.get_key(node).eq(key) {
+                    node_addr = next_addr;
+                }
+            }
         }
         if node_addr.is_null() {
             return false;
@@ -1332,6 +1356,38 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_with_hint() {
+        let l = SkipList::new(None);
+        let mut wb = WriteBatch::new();
+        for i in 0..1000 {
+            let key = format!("key{:04}", i);
+            wb.put(
+                InnerKey::from_inner_buf(key.as_bytes()),
+                0,
+                &[],
+                0,
+                key.as_bytes(),
+            );
+        }
+        l.put_batch_impl(&mut wb, None, 0);
+        let mut h = l.hint.lock().unwrap();
+        for i in (0..1000).step_by(10) {
+            let del_key = format!("key{:04}", i);
+            l.delete_with_hint(del_key.as_bytes(), &mut h);
+            l.delete_with_hint(del_key.as_bytes(), &mut h);
+            l.delete_with_hint(del_key.as_bytes(), &mut h);
+        }
+        let mut cnt = 0;
+        let mut it = l.new_iterator(false);
+        it.rewind();
+        while it.valid() {
+            cnt += 1;
+            it.next();
+        }
+        assert_eq!(cnt, 900);
+    }
+
+    #[test]
     fn test_arena_size() {
         let l = SkipList::new(None);
         let mut wb = WriteBatch::new();
@@ -1386,6 +1442,54 @@ mod tests {
                 new_key.store(i, Ordering::Release);
                 wb.reset();
             }
+        }
+    }
+
+    #[test]
+    fn test_has_over_bound_data() {
+        let l = SkipList::new(None);
+        assert!(!l.has_over_bound_data(
+            InnerKey::from_inner_buf(b"0"),
+            InnerKey::from_inner_buf(b"1"),
+        ));
+
+        let val = new_value(42);
+        let mut wb = WriteBatch::new();
+        wb.put(
+            InnerKey::from_inner_buf("k10".as_bytes()),
+            0,
+            &[0],
+            0,
+            val.as_bytes(),
+        );
+        wb.put(
+            InnerKey::from_inner_buf("k19".as_bytes()),
+            0,
+            &[0],
+            0,
+            val.as_bytes(),
+        );
+        l.put_batch_impl(&mut wb, None, 0);
+
+        let cases = [
+            ("k00", "k99", false),
+            ("k10", "k20", false),
+            ("k11", "k20", true),
+            ("k10", "k19", true),
+            ("k11", "k19", true),
+        ];
+        for (start, end, expect) in cases {
+            assert_eq!(
+                l.has_over_bound_data(
+                    InnerKey::from_inner_buf(start.as_bytes()),
+                    InnerKey::from_inner_buf(end.as_bytes()),
+                ),
+                expect,
+                "start: {}, end: {}, expect {}",
+                start,
+                end,
+                expect,
+            );
         }
     }
 }

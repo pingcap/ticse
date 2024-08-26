@@ -142,6 +142,7 @@ impl Engine {
             data.limiter.clone(),
             data.update_counter + 1,
             data.schema_file.clone(),
+            data.col_levels.clone(),
         );
         new_data.refresh_for_limiter(&shard.tag());
         shard.set_data(new_data);
@@ -239,10 +240,7 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    let need_switch = self.write_txn_file_ref(&shard, v.chunk());
-                    if need_switch {
-                        wb.set_switch_mem_table();
-                    }
+                    self.write_txn_file_ref(&shard, v.chunk());
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();
@@ -269,7 +267,7 @@ impl Engine {
         }
     }
 
-    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) -> bool {
+    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) {
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.merge_from_bytes(v).unwrap();
         debug_assert_eq!(txn_file_refs.txn_file_refs.len(), 1);
@@ -292,7 +290,7 @@ impl Engine {
         if is_commit {
             mem_tbls[0] = old_data
                 .get_writable_mem_table()
-                .add_write_cf_txn_files(txn_file);
+                .add_write_cf_txn_files(&[txn_file]);
         }
         let data = ShardData::new(
             old_data.range.clone(),
@@ -305,9 +303,9 @@ impl Engine {
             old_data.limiter.clone(),
             old_data.update_counter + 1,
             old_data.schema_file.clone(),
+            old_data.col_levels.clone(),
         );
         shard.set_data(data);
-        is_commit
     }
 
     fn merge_txn_file_ref(
@@ -319,7 +317,7 @@ impl Engine {
             TxnFileRefPropertyHelper::from_property(shard.get_property(TXN_FILE_REF)).unwrap();
         let (is_commit, is_rollback) = prop.merge_txn_file_ref(&tag, &wb_ref);
         shard.properties.set(TXN_FILE_REF, &prop.marshall());
-        info!("{} merge txn file ref", tag; "wb_ref" => ?wb_ref, "prop" => ?prop);
+        debug!("{} merge txn file ref", tag; "wb_ref" => ?wb_ref, "prop" => ?prop);
         (is_commit, is_rollback)
     }
 

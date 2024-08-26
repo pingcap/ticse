@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
-use kvenginepb::L0Create;
+use kvenginepb::{L0Create, SchemaMeta};
 use tikv_util::{
     info, mpsc,
     time::{monotonic_raw_now, timespec_to_ns},
@@ -20,11 +20,7 @@ use tikv_util::{
 
 use crate::{
     table::{
-        memtable,
-        memtable::CfTable,
-        sstable,
-        sstable::{Builder, NO_COMPRESSION},
-        InnerKey, TableExt,
+        memtable, memtable::CfTable, sstable, sstable::Builder, InnerKey, TableExt, NO_COMPRESSION,
     },
     util::TxnFileRefPropertyHelper,
     *,
@@ -258,6 +254,28 @@ impl Engine {
             blob_create.set_biggest(blob.biggest_key().to_vec());
             initial_flush.mut_blob_creates().push(blob_create);
         }
+        if let Some(schema_file) = &flush.shard_data.schema_file {
+            // After split, the schema file may not overlap the schema file anymore.
+            if schema_file.overlap(
+                &task.range.outer_start,
+                &task.range.outer_end,
+                task.range.keyspace_id,
+            ) {
+                let mut schema_meta = SchemaMeta::new();
+                schema_meta.set_file_id(schema_file.get_file_id());
+                schema_meta.set_version(schema_file.get_version());
+                schema_meta.set_keyspace_id(schema_file.get_keyspace_id());
+                initial_flush.set_schema_meta(schema_meta);
+                let unconverted_l0s = flush
+                    .shard_data
+                    .col_levels
+                    .unconverted_l0s
+                    .iter()
+                    .map(|l0| l0.id())
+                    .collect();
+                initial_flush.set_unconverted_l0s(unconverted_l0s);
+            }
+        }
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
@@ -271,6 +289,9 @@ impl Engine {
         for _ in 0..send_cnt {
             match rx.recv().unwrap() {
                 Ok(l0_create) => {
+                    if initial_flush.has_schema_meta() {
+                        initial_flush.mut_unconverted_l0s().push(l0_create.get_id());
+                    }
                     initial_flush.mut_l0_creates().push(l0_create);
                 }
                 Err(err) => {
@@ -423,8 +444,9 @@ impl Engine {
 }
 
 pub(crate) enum FlushMsg {
-    /// Task is send when trigger_flush is called.
-    Task(Box<FlushTask>),
+    /// Tasks is send when trigger_flush is called.
+    /// Flush tasks must be in ascending order by version of mem tables.
+    Tasks(Vec<FlushTask>),
 
     /// Result is sent from the background flush thread when a flush task is
     /// finished.
@@ -455,11 +477,13 @@ impl FlushWorker {
     fn run(&mut self) {
         while let Ok(msg) = self.receiver.recv() {
             match msg {
-                FlushMsg::Task(task) => {
-                    let task_manager = self.get_shard_task_manager(task.id_ver.id);
-                    if task_manager.enqueue_task(&task) {
-                        let term = task_manager.term;
-                        self.spawn_flush_task(*task, term);
+                FlushMsg::Tasks(tasks) => {
+                    for task in tasks {
+                        let task_manager = self.get_shard_task_manager(task.id_ver.id);
+                        if task_manager.enqueue_task(&task) {
+                            let term = task_manager.term;
+                            self.spawn_flush_task(task, term);
+                        }
                     }
                 }
                 FlushMsg::Result(res) => {
@@ -556,6 +580,12 @@ impl ShardTaskManager {
 
     fn enqueue_task(&mut self, task: &FlushTask) -> bool {
         if task.table_version() <= self.last_enqueued_table_version() {
+            debug!("{} flush task dropped", task.id_ver;
+                "task.table_version" => task.table_version(),
+                "last_task" => self.task_queue.back().map(|t| t.table_version()),
+                "notified" => self.notified.as_ref().map(|cs| change_set_table_version(cs)),
+                "committed" => self.committed_table_version,
+            );
             return false;
         }
         self.task_queue.push_back(task.clone());

@@ -7,12 +7,16 @@ use std::{
     ops::Deref,
     path::Path,
     rc::Rc,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::Duration,
-    vec,
+    u64, vec,
 };
 
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use file_system::IoRateLimiter;
@@ -20,17 +24,31 @@ use kvenginepb as pb;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rand::prelude::*;
+use rstest::rstest;
 use security::SecurityManager;
+use table::columnar::{
+    tests::{i_to_common_handle, merge_refs},
+    Block, ColumnarFile, ColumnarReader, ColumnarRowTableReader,
+};
 use tempfile::TempDir;
+use tidb_query_datatype::{codec::table::encode_row_key, expr::EvalContext};
 use tikv_util::{mpsc, time::Instant};
+use util::test_util::KeyBuilder;
 
 use crate::{
     dfs::{FileType, InMemFs},
     limiter::{RegionLimiter, StoreLimiter},
     table::{
+        columnar::{
+            build_schema_file,
+            tests::{build_table, new_schema, verify_with_ref_rows},
+            ColumnarFilterReader, Schema, SchemaFile,
+        },
+        file::{File, InMemFile},
         memtable::CfTable,
-        sstable::{File, InMemFile, L0Builder, L0Table, SsTable},
-        ChecksumType, InnerKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, BIT_DELETE, OP_PUT,
+        sstable::{L0Builder, L0Table, SsTable},
+        ChecksumType, InnerKey, NoPrefixKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+        BIT_DELETE, OP_PUT,
     },
     *,
 };
@@ -47,6 +65,8 @@ macro_rules! unwrap_or_return {
     };
 }
 
+const KEYSPACE_ID: u32 = 1;
+
 const DEF_BLOCK_SIZE: usize = 4 << 10;
 const DEF_MIN_BLOB_SIZE: u32 = 64;
 
@@ -54,10 +74,13 @@ const DEF_MIN_BLOB_SIZE: u32 = 64;
 // starts from NEW_DATA_UPDATE_COUNTER + 1.
 const TEST_ENGINE_NEW_DATA_UPDATE_COUNTER: u64 = NEW_DATA_UPDATE_COUNTER + 1;
 
+const TABLE_KEY_PREFIX: &str = "t_";
+
 /// Wrap `Engine` to make sure that it will be closed after the test, and not
 /// interfere with other tests.
 struct TestEngine {
     engine: Engine,
+    key_builder: KeyBuilder,
 }
 
 impl std::ops::Deref for TestEngine {
@@ -74,13 +97,24 @@ impl Drop for TestEngine {
     }
 }
 
+impl TestEngine {
+    fn inner_key_off(&self) -> usize {
+        KEYSPACE_PREFIX_LEN * self.key_builder.get_enable_inner_key_off() as usize
+    }
+
+    fn key_builder(&self) -> &KeyBuilder {
+        &self.key_builder
+    }
+}
+
 fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    new_test_engine_opt(false, DEF_BLOCK_SIZE)
+    new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
 }
 
 fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
+    key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(enable_inner_key_off, block_size);
@@ -118,7 +152,14 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    (TestEngine { engine }, applier_tx)
+    let key_builder = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, key_prefix);
+    (
+        TestEngine {
+            engine,
+            key_builder,
+        },
+        applier_tx,
+    )
 }
 
 #[test]
@@ -593,7 +634,7 @@ fn test_lost_tombstone_issue() {
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     cf_builder.add_table(
         new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
@@ -618,6 +659,7 @@ fn test_lost_tombstone_issue() {
         RegionLimiter::dummy(),
         TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
         None,
+        ColumnarLevels::new(),
     );
     shard.set_data(data);
     let pri = CompactionPriority::L1Plus {
@@ -645,7 +687,7 @@ fn test_read_iterator_all_versions() {
     let cf = 0;
 
     let mut cf_builder = ShardCfBuilder::new(cf);
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     // 0..50 has only version 101
     // 50..70 has version 101 and 102
@@ -676,6 +718,7 @@ fn test_read_iterator_all_versions() {
         RegionLimiter::dummy(),
         TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
         None,
+        ColumnarLevels::new(),
     );
     shard.set_data(data);
 
@@ -704,26 +747,160 @@ fn test_read_iterator_all_versions() {
     let mut expected_keys_iter = expected_keys.iter();
 
     while iter.valid() {
-        let key = i_to_key(expected_keys_iter.next().unwrap().to_owned(), 0);
-        assert_eq!(iter.key(), key.as_bytes());
-        assert_eq!(iter.val(), key.repeat(2).as_bytes());
+        let key = engine
+            .key_builder
+            .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
+        assert_eq!(iter.key(), key.as_slice());
+        assert_eq!(iter.val(), key.repeat(2).as_slice());
         iter.next();
     }
 }
 
 #[test]
-fn test_level_overlapping_tables() {
+fn test_lock_cf_repeatable_read() {
+    let enable_inner_key_off = true;
+
     ::test_util::init_log_for_test();
-    test_level_overlapping_tables_impl(false);
-    test_level_overlapping_tables_impl(true);
+    let (engine, applier_tx) =
+        new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let kb = engine.key_builder();
+    let shard = engine.get_shard(1).unwrap();
+
+    let verify_locks = |snap: &SnapAccess, start: usize, end: usize, version: u64, del: bool| {
+        let tag = format!("{start}->{end}, {version}, {del}");
+        let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
+        it.seek(&kb.i_to_outer_key(start));
+
+        if del {
+            assert!(
+                !it.valid() || it.key() >= kb.i_to_outer_key(end).as_slice(),
+                "{}",
+                tag
+            );
+            return;
+        }
+
+        for i in start..end {
+            assert!(it.valid(), "{}", tag);
+            assert_eq!(it.key(), kb.i_to_outer_key(i).as_slice(), "{}", tag);
+            assert_eq!(it.version(), version, "{}", tag);
+            assert_eq!(table::is_deleted(it.meta()), del, "{}", tag);
+            it.next();
+        }
+    };
+
+    // Prepare level data.
+    {
+        let mut cf_builder = ShardCfBuilder::new(LOCK_CF);
+        let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+        cf_builder.add_table(
+            new_table(&engine, 1000, 100, 300, 1000, false, &mut saved_vals),
+            2,
+        );
+        cf_builder.add_table(
+            new_table(&engine, 2000, 110, 300, 2000, true, &mut saved_vals),
+            1,
+        );
+
+        let l0_file3 = new_l0table_file(
+            &engine,
+            3000,
+            [0, 120, 0],
+            [0, 300, 0],
+            3000,
+            [false, false, false],
+        );
+        let l0_tbl3 = L0Table::new(l0_file3, None, false, None).unwrap().unwrap();
+        let l0_file4 = new_l0table_file(
+            &engine,
+            4000,
+            [0, 130, 0],
+            [0, 300, 0],
+            4000,
+            [false, true, false],
+        );
+        let l0_tbl4 = L0Table::new(l0_file4, None, false, None).unwrap().unwrap();
+
+        let data = ShardDataBuilder::from_data(shard.get_data())
+            .lv_tables(LOCK_CF, cf_builder.build())
+            .l0_tables(vec![l0_tbl4, l0_tbl3])
+            .build();
+        shard.set_data(data);
+        shard.set_base_version(10000);
+    }
+
+    let base_ver = shard.get_base_version();
+
+    // Write mem table.
+    let mem_tbl_ver5 = load_data_ext(
+        &engine,
+        [0, 140, 0],
+        [0, 300, 0],
+        5000, // useless
+        [false, false, false],
+        &applier_tx,
+    ) + base_ver;
+
+    // Write txn file lock.
+    let txn_file_ver6 = {
+        let chunk_id = 6000;
+        build_txn_chunk(&engine, 150, 300, chunk_id, None, enable_inner_key_off);
+        let primary = kb.i_to_outer_key(150);
+        let mut wb = WriteBatch::new(1, engine.inner_key_off());
+        let txn_file_refs = make_txn_file_refs(
+            6000, // useless
+            vec![chunk_id],
+            make_lock_prefix(primary.clone(), 6000),
+            vec![],
+        );
+        wb.set_property(TXN_FILE_REF, &txn_file_refs);
+        engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+        write_data(wb, &applier_tx)
+    } + base_ver;
+
+    let snap = shard.new_snap_access();
+    print_locks(&snap, false, None);
+    verify_locks(&snap, 100, 110, 1000, false);
+    verify_locks(&snap, 110, 120, 2000, true);
+    verify_locks(&snap, 120, 130, 3000, false);
+    verify_locks(&snap, 130, 140, 4000, true);
+    verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
+    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+
+    // Write more mem table data.
+    {
+        switch_mem_table(&engine, &applier_tx);
+        load_data_ext(
+            &engine,
+            [0, 160, 0],
+            [0, 300, 0],
+            7000, // useless
+            [false, false, false],
+            &applier_tx,
+        );
+    }
+
+    // Verify repeatable read.
+    verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
+    verify_locks(&snap, 150, 300, snap.get_mem_table_version(), false);
+
+    // Check latest snapshot.
+    let snap = shard.new_snap_access();
+    verify_locks(&snap, 140, 150, mem_tbl_ver5, false);
+    verify_locks(&snap, 150, 160, txn_file_ver6, false);
+    verify_locks(&snap, 160, 300, snap.get_mem_table_version(), false);
 }
 
-fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE);
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     let table_ranges: Vec<(usize, usize)> = vec![(10, 20), (50, 100), (120, 200)];
     for (i, (start, end)) in table_ranges.into_iter().enumerate() {
@@ -751,14 +928,15 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
         RegionLimiter::dummy(),
         TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
         None,
+        ColumnarLevels::new(),
     );
 
     let cf0 = data.get_cf(0);
     let level1 = cf0.get_level(1);
-    let get_overlapping_tables = |start: i32, end: i32| -> (usize, usize) {
+    let get_overlapping_tables = |start: usize, end: usize| -> (usize, usize) {
         level1.overlapping_tables_exclusive_end(
-            InnerKey::from_inner_buf(&i_to_key(start, 0).into_bytes()),
-            InnerKey::from_inner_buf(&i_to_key(end, 0).into_bytes()),
+            engine.key_builder.i_to_inner_key(start).as_ref(),
+            engine.key_builder.i_to_inner_key(end).as_ref(),
         )
     };
 
@@ -798,20 +976,17 @@ fn test_level_overlapping_tables_impl(enable_inner_key_off: bool) {
     assert_eq!(get_overlapping_tables(200, 300), (3, 3));
 }
 
-#[test]
-fn test_get_suggest_split_key() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    test_get_suggest_split_key_impl(false);
-    test_get_suggest_split_key_impl(true);
-}
-
-fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096, "");
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(30, 0).into_bytes(),
-        &i_to_key(600, 0).into_bytes(),
+        &engine.key_builder.i_to_outer_key(30),
+        &engine.key_builder.i_to_outer_key(600),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -825,11 +1000,16 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
 
     let cases: Vec<(
         Vec<(usize, usize)>,
-        Vec<(i32, i32)>, // table ranges
-        Option<i32>,     // expected suggest split key,
+        Vec<(usize, usize)>, // table ranges
+        // expected suggest split key, inner key off (enable,disable)
+        (Option<usize>, Option<usize>),
     )> = vec![
-        (vec![], vec![(20, 50)], None),
-        (vec![], vec![(20, 50), (100, 150), (150, 180)], Some(150)),
+        (vec![], vec![(20, 50)], (None, None)),
+        (
+            vec![],
+            vec![(20, 50), (100, 150), (150, 180)],
+            (Some(150), Some(150)),
+        ),
         (
             vec![],
             vec![
@@ -839,7 +1019,7 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (180, 300), // in range
                 (300, 400),
             ],
-            Some(180),
+            (Some(180), Some(180)),
         ),
         (
             vec![],
@@ -847,22 +1027,22 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
                 (20, 50),
                 (100, 150), // in range, key in block
             ],
-            Some(100),
+            (Some(100), Some(100)),
         ),
         (
             vec![(50, 400), (60, 460), (70, 670)], // L0 only
             vec![],
-            Some(320),
+            (Some(320), Some(270)),
         ),
         (
             vec![(70, 370)], // L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            Some(100),
+            (Some(100), Some(100)),
         ),
         (
             vec![(80, 380), (190, 570)], // more L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            Some(333),
+            (Some(333), Some(280)),
         ),
     ];
     let mut id_alloc = 1000;
@@ -881,15 +1061,15 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
             l0_tables.push(l0_tbl);
         }
         let mut cf_builder = ShardCfBuilder::new(idx % 2);
-        let mut saved_vals: Vec<Rc<String>> = Vec::new();
+        let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
             cf_builder.add_table(
                 new_table(
                     &engine,
                     i as u64 + 1,
-                    start as usize,
-                    end as usize,
+                    start,
+                    end,
                     100 + i as u64,
                     false,
                     &mut saved_vals,
@@ -909,33 +1089,36 @@ fn test_get_suggest_split_key_impl(enable_inner_key_off: bool) {
             RegionLimiter::dummy(),
             TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
             None,
+            ColumnarLevels::new(),
         );
         shard.set_data_opt(data, false);
 
         let key = shard.get_suggest_split_key();
+        let expect_split_key = if enable_inner_key_off {
+            expect_split_key.0
+        } else {
+            expect_split_key.1
+        };
         assert_eq!(
             key.map(|k| k.to_vec()),
-            expect_split_key.map(|i| i_to_key(i, 0).into_bytes()),
+            expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
             "case {}",
             idx
         );
     }
 }
 
-#[test]
-fn test_get_evenly_split_keys() {
+#[rstest]
+#[case::enable_key_off(true)]
+#[case::disable_key_off(false)]
+fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    test_get_evenly_split_keys_impl(false);
-    test_get_evenly_split_keys_impl(true);
-}
-
-fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096);
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096, "");
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
-        &i_to_key(30, 0).into_bytes(),
-        &i_to_key(600, 0).into_bytes(),
+        &engine.key_builder.i_to_outer_key(30),
+        &engine.key_builder.i_to_outer_key(600),
         shard.inner_key_off,
     );
     let shard = Shard::new(
@@ -949,17 +1132,18 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
 
     let cases: Vec<(
         Vec<(usize, usize)>, // l0 ranges
-        Vec<(i32, i32)>,     // table ranges
+        Vec<(usize, usize)>, // table ranges
         usize,               // split count
-        Option<Vec<i32>>,    // expected evenly split keys,
+        // expected evenly split keys, inner key off (enable,disable)
+        (Option<Vec<usize>>, Option<Vec<usize>>),
     )> = vec![
-        (vec![], vec![(20, 50), (50, 100)], 1, None),
-        (vec![], vec![(20, 50), (50, 100)], 2, None),
+        (vec![], vec![(20, 50), (50, 100)], 1, (None, None)),
+        (vec![], vec![(20, 50), (50, 100)], 2, (None, None)),
         (
             vec![],
             vec![(0, 20), (20, 50), (100, 150), (150, 180)],
             2,
-            Some(vec![150]),
+            (Some(vec![150]), Some(vec![150])),
         ),
         (
             vec![],
@@ -971,7 +1155,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             1,
-            None,
+            (None, None),
         ),
         (
             vec![],
@@ -982,7 +1166,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             2,
-            Some(vec![180]),
+            (Some(vec![180]), Some(vec![180])),
         ),
         (
             vec![],
@@ -993,7 +1177,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             3,
-            Some(vec![150, 180]),
+            (Some(vec![150, 180]), Some(vec![150, 180])),
         ),
         (
             vec![],
@@ -1005,7 +1189,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            Some(vec![150, 180, 300]),
+            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
         ),
         (
             vec![],
@@ -1017,7 +1201,7 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            Some(vec![150, 180, 300]),
+            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
         ),
         (
             vec![],
@@ -1029,25 +1213,25 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            Some(vec![150, 180, 300]),
+            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
         ),
         (
             vec![(100, 400), (200, 500), (300, 600), (400, 700)], // L0 only
             vec![],
             4,
-            Some(vec![456, 556]),
+            (Some(vec![456, 556]), Some(vec![406, 506])),
         ),
         (
             vec![(100, 400), (150, 550), (300, 700), (200, 800)], // L0 only
             vec![],
             4,
-            Some(vec![400, 456, 556]),
+            (Some(vec![400, 456, 556]), Some(vec![350, 406, 506])),
         ),
         (
             vec![(100, 800), (200, 900)], // L0 + L1+
             vec![(30, 80), (80, 100), (100, 130)],
             4,
-            Some(vec![100, 356, 456]),
+            (Some(vec![100, 356, 456]), Some(vec![306, 406, 512])),
         ),
     ];
     let mut id_alloc = 1000;
@@ -1068,15 +1252,15 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             l0_tables.push(l0_tbl);
         }
         let mut cf_builder = ShardCfBuilder::new(idx % 2);
-        let mut saved_vals: Vec<Rc<String>> = Vec::new();
+        let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
         for (i, (start, end)) in table_ranges.into_iter().enumerate() {
             cf_builder.add_table(
                 new_table(
                     &engine,
                     i as u64 + 1,
-                    start as usize,
-                    end as usize,
+                    start,
+                    end,
                     100 + i as u64,
                     false,
                     &mut saved_vals,
@@ -1096,15 +1280,21 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
             RegionLimiter::dummy(),
             TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
             None,
+            ColumnarLevels::new(),
         );
         shard.set_data_opt(data, false);
 
         let split_keys = shard.get_evenly_split_keys(split_count);
+        let expect_split_keys = if enable_inner_key_off {
+            expect_split_keys.0
+        } else {
+            expect_split_keys.1
+        };
         assert_eq!(
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
                 .into_iter()
-                .map(|i| i_to_key(i, 0).into_bytes())
+                .map(|i| engine.key_builder.i_to_outer_key(i))
                 .collect::<Vec<_>>()),
             "case {}",
             idx
@@ -1115,10 +1305,10 @@ fn test_get_evenly_split_keys_impl(enable_inner_key_off: bool) {
 #[test]
 fn test_refresh_stats() {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine();
+    let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
     let shard = engine.get_shard(1).unwrap();
 
-    let mut saved_vals: Vec<Rc<String>> = Vec::new();
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
 
     let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
     write_cf_builder.add_table(
@@ -1161,6 +1351,7 @@ fn test_refresh_stats() {
         RegionLimiter::dummy(),
         TEST_ENGINE_NEW_DATA_UPDATE_COUNTER,
         None,
+        ColumnarLevels::new(),
     );
     shard.set_data(data);
     shard.refresh_states();
@@ -1196,26 +1387,980 @@ fn test_l0table_ignore_lock() {
     assert!(l0table_ignore_lock.is_none());
 }
 
-#[test]
-fn test_txn_file() {
+#[rstest]
+#[case::inner_key_off_enable(true)]
+#[case::inner_key_off_disable(false)]
+fn test_columnar_l0_compaction(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    test_txn_file_impl(None);
-    test_txn_file_impl(Some(&generate_encryption_key()));
+    let keyspace_id = 1;
+    let table_id = 30;
+    let mut file_id = 100;
+    let mut allocate_id = || {
+        file_id += 1;
+        file_id
+    };
+    let (engine, apply_tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, true);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (l0_tbl_0, l0_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l0_tbl_1, l0_tbl_1_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l0_tbl_2, l0_tbl_2_ref) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        400,
+    );
+    let (l1_tbl_0, l1_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 100, 100);
+    for file in [&l0_tbl_0, &l0_tbl_1, &l0_tbl_2, &l1_tbl_0] {
+        info!("build file_id: {}, file size: {}", file.id(), file.size());
+        fs.get_runtime()
+            .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
+            .unwrap()
+    }
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0).unwrap());
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        shard.get_data().update_counter + 1,
+        Some(schema_file),
+        col_levels,
+    );
+    shard.set_data(data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let id_ver = shard.id_ver();
+    *shard.compaction_priority.write().unwrap() =
+        Some(CompactionPriority::ColumnarL0 { score: 2.0 });
+    engine.trigger_compact(id_ver);
+    info!("trigger columnar l0 compaction {}", shard.tag());
+    let ok = try_wait(
+        || {
+            info!(
+                "wait columnar l0 compaction {} l0 files: {}, l1 files: {}",
+                shard.tag(),
+                shard.get_data().col_levels.levels[0].files.len(),
+                shard.get_data().col_levels.levels[1].files.len()
+            );
+            shard.get_data().col_levels.levels[0].files.is_empty()
+        },
+        5,
+    );
+    assert!(ok, "columnar l0 compaction failed");
+    let snap = shard.new_snap_access();
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, 500)
+        .unwrap();
+    mvcc_reader
+        .set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100))
+        .unwrap();
+    let mut without_txn_id_schema_buf = schema.to_schema_buf();
+    without_txn_id_schema_buf.txn_id_column = None;
+    let without_txn_id_schema = without_txn_id_schema_buf.into();
+    let mut block = Block::new(&without_txn_id_schema);
+    mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+    let tbl_refs = merge_refs(
+        vec![l0_tbl_0_ref, l0_tbl_1_ref, l0_tbl_2_ref, l1_tbl_0_ref],
+        1,
+        Some(500),
+        None,
+        Some((i_to_common_handle(0), i_to_common_handle(2100))),
+    );
+    assert_eq!(block.length(), tbl_refs.len());
+    verify_with_ref_rows(&block, &tbl_refs);
 }
 
-fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
-    let (engine, tx) = new_test_engine();
+#[rstest]
+#[case::inner_key_off_enable(true)]
+#[case::inner_key_off_disable(false)]
+fn test_columnar_l1_compaction(#[case] enable_inner_key_off: bool) {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 30;
+    let mut file_id = 100;
+    let mut allocate_id = || {
+        file_id += 1;
+        file_id
+    };
+    let (engine, apply_tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, true);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (l1_tbl_0, l1_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l1_tbl_1, l1_tbl_1_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l1_tbl_2, l1_tbl_2_ref) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        1500,
+        400,
+    );
+    let (l2_tbl_0, l2_tbl_0_ref) =
+        build_table(allocate_id(), enable_inner_key_off, &schema, 0, 1000, 100);
+    let (l2_tbl_1, l2_tbl_1_ref) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        100,
+    );
+    for file in [&l1_tbl_0, &l1_tbl_1, &l1_tbl_2, &l2_tbl_0, &l2_tbl_1] {
+        info!("build file_id: {}, file size: {}", file.id(), file.size());
+        fs.get_runtime()
+            .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
+            .unwrap()
+    }
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1).unwrap());
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        shard.get_data().update_counter + 1,
+        Some(schema_file),
+        col_levels,
+    );
+    shard.set_data(data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let id_ver = shard.id_ver();
+    *shard.compaction_priority.write().unwrap() =
+        Some(CompactionPriority::ColumnarL1 { score: 2.0 });
+    engine.trigger_compact(id_ver);
+    info!("trigger columnar l1 compaction {}", shard.tag());
+    let ok = try_wait(
+        || {
+            info!(
+                "wait columnar l1 compaction {} l1 files: {}, l2 files: {}",
+                shard.tag(),
+                shard.get_data().col_levels.levels[1].files.len(),
+                shard.get_data().col_levels.levels[2].files.len()
+            );
+            shard.get_data().col_levels.levels[1].files.is_empty()
+        },
+        5,
+    );
+    assert!(ok, "columnar l1 compaction failed");
+    let snap = shard.new_snap_access();
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, 500)
+        .unwrap();
+    mvcc_reader
+        .set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100))
+        .unwrap();
+    let mut without_txn_id_schema = schema.to_schema_buf();
+    without_txn_id_schema.txn_id_column = None;
+    let mut block = Block::new(&without_txn_id_schema.into());
+    mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+    let tbl_refs = merge_refs(
+        vec![
+            l1_tbl_0_ref,
+            l1_tbl_1_ref,
+            l1_tbl_2_ref,
+            l2_tbl_0_ref,
+            l2_tbl_1_ref,
+        ],
+        2,
+        Some(500),
+        None,
+        Some((i_to_common_handle(0), i_to_common_handle(2100))),
+    );
+    assert_eq!(block.length(), tbl_refs.len());
+    verify_with_ref_rows(&block, &tbl_refs);
+}
+
+#[rstest]
+#[case::inner_key_off_enable(true)]
+#[case::inner_key_off_disable(false)]
+fn test_columnar_major_compaction(#[case] enable_inner_key_off: bool) {
+    use table::columnar::{ColumnarMergeReader, ColumnarMvccReader};
+
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 30;
+    let mut file_id = 100;
+    let mut allocate_id = || {
+        file_id += 1;
+        file_id
+    };
+    let (engine, apply_tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let mut saved_vals = vec![];
+    let l1_tbl_0 = new_sst_table_for_columnar(
+        &engine,
+        allocate_id(),
+        table_id,
+        300,
+        900,
+        350,
+        &mut saved_vals,
+    );
+    let l1_tbl_1 = new_sst_table_for_columnar(
+        &engine,
+        allocate_id(),
+        table_id,
+        1000,
+        1500,
+        350,
+        &mut saved_vals,
+    );
+    let l2_tbl_0 = new_sst_table_for_columnar(
+        &engine,
+        allocate_id(),
+        table_id,
+        0,
+        1000,
+        100,
+        &mut saved_vals,
+    );
+    let l2_tbl_1 = new_sst_table_for_columnar(
+        &engine,
+        allocate_id(),
+        table_id,
+        1000,
+        2000,
+        100,
+        &mut saved_vals,
+    );
+
+    let level_handler_1 = LevelHandler::new(1, vec![l1_tbl_0.clone(), l1_tbl_1.clone()]);
+    let level_handler_2 = LevelHandler::new(2, vec![l2_tbl_0.clone(), l2_tbl_1.clone()]);
+    let mut write_cf = ShardCf::new(WRITE_CF);
+    write_cf.set_level(level_handler_1);
+    write_cf.set_level(level_handler_2);
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)],
+        HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        shard.get_data().update_counter + 1,
+        Some(schema_file),
+        ColumnarLevels::new(),
+    );
+    shard.set_data(data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let id_ver = shard.id_ver();
+    *shard.compaction_priority.write().unwrap() =
+        Some(CompactionPriority::ColumnarMajor { score: 2.0 });
+    engine.trigger_compact(id_ver);
+    info!("trigger columnar major compaction {}", shard.tag());
+    let ok = try_wait(
+        || {
+            info!(
+                "wait columnar major compaction {} l0 files: {}, l1 files: {}, l2 files: {}",
+                shard.tag(),
+                shard.get_data().col_levels.levels[0].files.len(),
+                shard.get_data().col_levels.levels[1].files.len(),
+                shard.get_data().col_levels.levels[2].files.len()
+            );
+            !shard.get_data().col_levels.levels[2].files.is_empty()
+        },
+        5,
+    );
+    assert!(ok, "columnar major compaction failed");
+    let snap = shard.new_snap_access();
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, 500)
+        .unwrap();
+    // Use a random end int handle
+    let end_handle = thread_rng().gen_range(500..2100);
+    mvcc_reader
+        .set_int_handle_range(0, Some(end_handle))
+        .unwrap();
+    let mut no_txn_id_schema_buf = schema.to_schema_buf();
+    no_txn_id_schema_buf.txn_id_column = None;
+    let no_txn_id_schema = Schema::new(no_txn_id_schema_buf);
+    let mut block = Block::new(&no_txn_id_schema);
+    let mvcc_reader_counts = mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+    info!("mvcc_reader read block with {} rows", mvcc_reader_counts);
+    let inner_key_off = if enable_inner_key_off { 4 } else { 0 };
+    let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
+    for tbl in [l1_tbl_0, l1_tbl_1, l2_tbl_0, l2_tbl_1] {
+        let iter = tbl.new_iterator(false, false);
+        let reader = ColumnarRowTableReader::new(
+            keyspace_id,
+            inner_key_off,
+            no_txn_id_schema.clone(),
+            iter,
+            None,
+            false,
+            None,
+        );
+        columnar_readers.push(Box::new(reader));
+    }
+    let merged_reader = ColumnarMergeReader::new(no_txn_id_schema.clone(), columnar_readers);
+    let mut mvcc_row_reader =
+        ColumnarMvccReader::new(Box::new(merged_reader), &no_txn_id_schema, 500);
+    mvcc_row_reader
+        .set_int_handle_range(0, Some(end_handle))
+        .unwrap();
+    let mut row_block = Block::new(&no_txn_id_schema);
+    let merge_reader_counts = mvcc_row_reader
+        .read_block(&mut row_block, usize::MAX)
+        .unwrap();
+    info!("merge_reader read block with {} rows", merge_reader_counts);
+    verify_columnar_with_blocks(&row_block, &block);
+
+    // Remove columnar compaction.
+    let data = shard.get_data();
+    let new_data = ShardData::new(
+        data.range.clone(),
+        data.mem_tbls.clone(),
+        data.l0_tbls.clone(),
+        data.blob_tbl_map.clone(),
+        data.cfs.clone(),
+        data.unloaded_tbls.clone(),
+        data.lock_txn_files.clone(),
+        data.limiter.clone(),
+        data.update_counter + 1,
+        data.schema_file.clone(), // schema file will be cleared after compaction
+        data.col_levels.clone(),
+    );
+    shard.set_data(new_data);
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarClear);
+    engine.trigger_compact(id_ver);
+    info!("trigger remove columnar compaction {}", shard.tag());
+    let ok = try_wait(
+        || {
+            info!(
+                "wait remove columnar compaction {} l0 files: {}, l1 files: {}, l2 files: {}",
+                shard.tag(),
+                shard.get_data().col_levels.levels[0].files.len(),
+                shard.get_data().col_levels.levels[1].files.len(),
+                shard.get_data().col_levels.levels[2].files.len()
+            );
+            shard.get_data().col_levels.levels[2].files.is_empty()
+        },
+        5,
+    );
+    assert!(ok);
+    assert_eq!(shard.get_columnar_snap_version(), 0);
+    assert!(shard.get_data().schema_file.is_none());
+}
+
+#[rstest]
+#[case::inner_key_off_enable(true)]
+#[case::inner_key_off_disable(false)]
+fn test_columnar_destroy_range(#[case] enable_inner_key_off: bool) {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 30;
+    let mut file_id = 100;
+    let mut allocate_id = || {
+        file_id += 1;
+        file_id
+    };
+    let (engine, apply_tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, true);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (l0_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 500);
+    let (l0_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 500);
+    let (l0_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        500,
+    );
+    let (l1_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l1_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l1_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        1500,
+        400,
+    );
+    let (l2_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 1000, 100);
+    let (l2_tbl_1, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        100,
+    );
+    for file in [
+        &l0_tbl_0, &l0_tbl_1, &l0_tbl_2, &l1_tbl_0, &l1_tbl_1, &l1_tbl_2, &l2_tbl_0, &l2_tbl_1,
+    ] {
+        info!("build file_id: {}, file size: {}", file.id(), file.size());
+        fs.get_runtime()
+            .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
+            .unwrap()
+    }
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1).unwrap());
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        shard.get_data().update_counter + 1,
+        Some(schema_file),
+        col_levels,
+    );
+    shard.set_data(data);
+    let mut del_prefixes = DeletePrefixes::new_with_inner_key_off(shard.inner_key_off);
+    let mut table_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    table_prefix.extend_from_slice(b"t");
+    del_prefixes.merge_prefix_in_place(&table_prefix);
+    shard.set_property(DEL_PREFIXES_KEY, &del_prefixes.marshal());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let id_ver = shard.id_ver();
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+    shard.col_snap_version.store(1, Ordering::SeqCst);
+    engine.trigger_compact(id_ver);
+    info!("trigger columnar destroy range compaction {}", shard.tag());
+    let ok = try_wait(
+        || {
+            shard
+                .get_data()
+                .col_levels
+                .levels
+                .iter()
+                .any(|l| l.files.is_empty())
+        },
+        5,
+    );
+    assert!(ok, "columnar destroy range compaction failed");
+}
+
+#[rstest]
+#[case::inner_key_off_enable(true)]
+#[case::inner_key_off_disable(false)]
+fn test_columnar_truncate_ts(#[case] enable_inner_key_off: bool) {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 30;
+    let mut file_id = 100;
+    let mut allocate_id = || {
+        file_id += 1;
+        file_id
+    };
+    let (engine, apply_tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (l0_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 500);
+    let (l0_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 500);
+    let (l0_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        500,
+    );
+    let (l1_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l1_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 400);
+    let (l1_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        1500,
+        400,
+    );
+    let (l2_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 1000, 100);
+    let (l2_tbl_1, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        100,
+    );
+    for file in [
+        &l0_tbl_0, &l0_tbl_1, &l0_tbl_2, &l1_tbl_0, &l1_tbl_1, &l1_tbl_2, &l2_tbl_0, &l2_tbl_1,
+    ] {
+        info!("build file_id: {}, file size: {}", file.id(), file.size());
+        fs.get_runtime()
+            .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
+            .unwrap()
+    }
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1).unwrap());
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        shard.get_data().update_counter + 1,
+        Some(schema_file),
+        col_levels,
+    );
+    shard.set_data(data);
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let id_ver = shard.id_ver();
+    shard.pending_ops.write().unwrap().truncate_ts = Some(TruncateTs::from(200));
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
+    shard.col_snap_version.store(1, Ordering::SeqCst);
+    engine.trigger_compact(id_ver);
+    info!("trigger columnar truncate ts compaction {}", shard.tag());
+    let ok = try_wait(
+        || {
+            shard.get_data().col_levels.levels[0].files.is_empty()
+                && shard.get_data().col_levels.levels[1].files.is_empty()
+                && shard.get_data().col_levels.levels[2].files.len() == 2
+        },
+        5,
+    );
+    assert!(ok, "columnar truncate_ts compaction failed");
+    let snap = shard.new_snap_access();
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, u64::MAX)
+        .unwrap();
+    mvcc_reader.set_int_handle_range(0, Some(3000)).unwrap();
+    let mut no_txn_id_schema_buf = schema.to_schema_buf();
+    no_txn_id_schema_buf.txn_id_column = None;
+    let mut block = Block::new(&no_txn_id_schema_buf.into());
+    let counts = mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+    for i in 0..counts {
+        assert_eq!(100, block.versions.get_version(i));
+    }
+}
+
+#[rstest]
+#[case::inner_key_off_enable(true)]
+#[case::inner_key_off_disable(false)]
+fn test_columnar_trim_over_bound(#[case] enable_inner_key_off: bool) {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 30;
+    let mut file_id = 100;
+    let mut allocate_id = || {
+        file_id += 1;
+        file_id
+    };
+    let (engine, apply_tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schemas = vec![schema.clone()];
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let fs = engine.fs.clone();
+    let schema_raw_file = Arc::new(InMemFile::new(allocate_id(), Bytes::from(schema_file_data)));
+    fs.get_runtime()
+        .block_on(
+            fs.create(
+                schema_raw_file.id(),
+                schema_raw_file
+                    .read(0, schema_raw_file.size() as usize)
+                    .unwrap(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ),
+        )
+        .unwrap();
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let (l0_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 500);
+    let (l0_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 600);
+    let (l0_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        510,
+    );
+    let (l1_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 600, 300);
+    let (l1_tbl_1, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 300, 900, 410);
+    let (l1_tbl_2, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        1500,
+        420,
+    );
+    let (l2_tbl_0, _) = build_table(allocate_id(), enable_inner_key_off, &schema, 0, 1000, 100);
+    let (l2_tbl_1, _) = build_table(
+        allocate_id(),
+        enable_inner_key_off,
+        &schema,
+        1000,
+        2000,
+        110,
+    );
+    for file in [
+        &l0_tbl_0, &l0_tbl_1, &l0_tbl_2, &l1_tbl_0, &l1_tbl_1, &l1_tbl_2, &l2_tbl_0, &l2_tbl_1,
+    ] {
+        info!("build file_id: {}, file size: {}", file.id(), file.size());
+        fs.get_runtime()
+            .block_on(fs.create(file.id(), file.read(0, file.size() as usize).unwrap(), opts))
+            .unwrap()
+    }
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_0).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_1).unwrap());
+    col_levels.add_file(0, ColumnarFile::open(l0_tbl_2).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_0).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_1).unwrap());
+    col_levels.add_file(1, ColumnarFile::open(l1_tbl_2).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_0).unwrap());
+    col_levels.add_file(2, ColumnarFile::open(l2_tbl_1).unwrap());
+
+    let data = ShardData::new(
+        shard.range.clone(),
+        vec![CfTable::new()],
+        vec![],
+        Arc::new(HashMap::default()),
+        [
+            ShardCf::new(WRITE_CF),
+            ShardCf::new(LOCK_CF),
+            ShardCf::new(EXTRA_CF),
+        ],
+        HashMap::new(),
+        vec![],
+        RegionLimiter::dummy(),
+        shard.get_data().update_counter + 1,
+        Some(schema_file),
+        col_levels,
+    );
+    shard.set_data(data);
+    // Split shard by handle key 800
+    let split_key = [keyspace_prefix(keyspace_id), encode_row_key(table_id, 800)].concat();
+    let mut splitter = Splitter::new(vec![split_key], IdVer::new(4, 4), 5, apply_tx);
+    let handle = thread::spawn(move || {
+        splitter.run();
+    });
+    let ok = try_wait(|| engine.shards.len() == 6, 2);
+    assert!(ok, "split failed");
+    handle.join().unwrap();
+
+    let shard = engine.get_shard(shard_id).unwrap();
+    // Read before trim over bound data.
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    shard.col_snap_version.store(1, Ordering::SeqCst);
+    let snap = shard.new_snap_access();
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, u64::MAX)
+        .unwrap();
+    mvcc_reader.set_int_handle_range(0, Some(3000)).unwrap();
+    let mut no_txn_id_schema_buf = schema.to_schema_buf();
+    no_txn_id_schema_buf.txn_id_column = None;
+    let no_txn_id_schema = Schema::new(no_txn_id_schema_buf);
+    let mut block = Block::new(&no_txn_id_schema);
+    let read_before_trim = mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+
+    let id_ver = shard.id_ver();
+    shard.pending_ops.write().unwrap().trim_over_bound = true;
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
+    engine.trigger_compact(id_ver);
+    info!(
+        "trigger columnar trim over bound compaction {}",
+        shard.tag()
+    );
+    let ok = try_wait(|| shard.get_data().get_col_table_counts(0) == 2, 5);
+    assert!(ok, "columnar trim over bound compaction failed");
+    std::thread::sleep(Duration::from_secs(2));
+    shard.col_snap_version.store(1, Ordering::SeqCst);
+    let snap = shard.new_snap_access();
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, u64::MAX)
+        .unwrap();
+    mvcc_reader.set_int_handle_range(0, Some(3000)).unwrap();
+    let mut block = Block::new(&no_txn_id_schema);
+    let read_after_trim = mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+    info!(
+        "read_before_trim: {}, read_after_trim: {}",
+        read_before_trim, read_after_trim
+    );
+    assert!(read_before_trim > read_after_trim);
+    for i in 0..read_after_trim {
+        let handle = i64::from_le_bytes(
+            std::convert::TryInto::try_into(block.handles.get_not_null_value(i)).unwrap(),
+        );
+        assert!(handle >= 800);
+        let version = block.versions.get_version(i);
+        if handle == 800 {
+            assert!(version == 600 || version == 599 || version == 598);
+        }
+    }
+    // Check old version exists
+    let mut mvcc_reader = snap
+        .new_columnar_mvcc_reader(table_id, &schema.columns, 300)
+        .unwrap();
+    mvcc_reader.set_int_handle_range(0, Some(3000)).unwrap();
+    let mut block = Block::new(&no_txn_id_schema);
+    let read_old_version = mvcc_reader.read_block(&mut block, usize::MAX).unwrap();
+    for i in 0..read_old_version {
+        let handle = i64::from_le_bytes(
+            std::convert::TryInto::try_into(block.handles.get_not_null_value(i)).unwrap(),
+        );
+        if handle == 800 {
+            assert!(block.versions.get_version(i) <= 100);
+        }
+    }
+}
+
+fn verify_columnar_with_blocks(b1: &Block, b2: &Block) {
+    assert_eq!(b1.length(), b2.length());
+    let len = b1.length();
+    for i in 0..len {
+        assert_eq!(
+            b1.handles.get_not_null_value(i),
+            b2.handles.get_not_null_value(i),
+            "{}",
+            i
+        );
+        assert_eq!(b1.versions.get_version(i), b2.versions.get_version(i));
+        assert_eq!(b1.versions.is_null(i), b2.versions.is_null(i));
+        assert_eq!(b1.columns[0].is_null(i), b2.columns[0].is_null(i));
+        assert_eq!(b1.columns[1].is_null(i), b2.columns[1].is_null(i));
+        assert_eq!(
+            b1.columns[0].get_value(i).unwrap().get_i64_le(),
+            b2.columns[0].get_value(i).unwrap().get_i64_le()
+        );
+        assert_eq!(
+            b1.columns[1].get_value(i).unwrap(),
+            b2.columns[1].get_value(i).unwrap()
+        );
+    }
+}
+
+fn new_sst_table_for_columnar(
+    engine: &TestEngine,
+    id: u64,
+    table_id: i64,
+    begin: usize,
+    end: usize,
+    version: u64,
+    saved_vals: &mut Vec<Rc<Vec<u8>>>,
+) -> SsTable {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+    let fs = engine.fs.clone();
+
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        block_size,
+        comp_tp,
+        comp_lvl,
+        ChecksumType::Crc32c,
+        None,
+    );
+    let ctx = Mutex::new(EvalContext::default());
+    for i in begin..end {
+        let key = engine.key_builder.gen_row_inner_key(table_id, i);
+        let val = Rc::new(engine.key_builder.gen_row_val(&ctx, i));
+        // Save the val with Rc, make sure the val_rc stay valid during the iterator
+        // lifecycle.
+        saved_vals.push(val.clone());
+        let val = table::Value::new_with_meta_version(0, version, 0, &val);
+        builder.add(key.as_ref(), &val, None);
+    }
+    let mut data_buf = Vec::new();
+    builder.finish(0, &mut data_buf);
+    let data = Bytes::from(data_buf);
+    let opts = dfs::Options::default();
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
+    let file = InMemFile::new(id, data);
+    SsTable::new(Arc::new(file), None, true, None).unwrap()
+}
+
+#[rstest]
+#[case::base(None, true)]
+#[case::enc(Some(generate_encryption_key()), true)]
+#[case::disable_key_off(None, false)]
+#[case::enc_disable_key_off(Some(generate_encryption_key()), false)]
+fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
+    ::test_util::init_log_for_test();
+    let enc_key = enc_key.as_ref();
+    let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let kb = engine.key_builder();
     let chunk_id = 200;
-    build_txn_chunk(&engine, 200, 300, chunk_id, enc_key);
+    build_txn_chunk(&engine, 200, 300, chunk_id, enc_key, enable_inner_key_off);
+    let primary = kb.i_to_outer_key(0);
     let mut wb = WriteBatch::new(1, 0);
-    let txn_file_refs = make_txn_file_refs(1000, vec![chunk_id], make_lock_prefix(200), vec![]);
+    let txn_file_refs = make_txn_file_refs(
+        1000,
+        vec![chunk_id],
+        make_lock_prefix(primary.clone(), 200),
+        vec![],
+    );
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
     engine
         .txn_chunk_mgr
         .prepare(chunk_id, enc_key.cloned())
         .unwrap();
     write_data(wb, &tx);
-    verify_lock(&engine, 200, 300);
+    verify_lock(&engine, 200, 300, kb);
 
     // rollback the txn file.
     let txn_file_refs = make_txn_file_refs(1000, vec![chunk_id], vec![], make_user_meta(1000, 0));
@@ -1228,38 +2373,52 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
 
     // concurrent txn files.
     let txn1_chunk_id = 201;
-    build_txn_chunk(&engine, 200, 300, txn1_chunk_id, enc_key);
+    build_txn_chunk(
+        &engine,
+        200,
+        300,
+        txn1_chunk_id,
+        enc_key,
+        enable_inner_key_off,
+    );
     let txn1_start_ts = 1003;
     let txn1_lock = make_txn_file_refs(
         txn1_start_ts,
         vec![txn1_chunk_id],
-        make_lock_prefix(txn1_start_ts),
+        make_lock_prefix(primary.clone(), txn1_start_ts),
         vec![],
     );
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn1_lock);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(&[txn1_chunk_id], enc_key.cloned())
+        .prepare_txn_chunks(vec![txn1_chunk_id], enc_key.cloned())
         .unwrap();
     write_data(wb, &tx);
     let txn2_chunk_id = 202;
-    build_txn_chunk(&engine, 300, 400, txn2_chunk_id, enc_key);
+    build_txn_chunk(
+        &engine,
+        300,
+        400,
+        txn2_chunk_id,
+        enc_key,
+        enable_inner_key_off,
+    );
     let txn2_start_ts = 1004;
     let txn2_lock = make_txn_file_refs(
         txn2_start_ts,
         vec![txn2_chunk_id],
-        make_lock_prefix(txn2_start_ts),
+        make_lock_prefix(primary.clone(), txn2_start_ts),
         vec![],
     );
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn2_lock);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(&[txn2_chunk_id], enc_key.cloned())
+        .prepare_txn_chunks(vec![txn2_chunk_id], enc_key.cloned())
         .unwrap();
     write_data(wb, &tx);
-    verify_lock(&engine, 200, 400);
+    verify_lock(&engine, 200, 400, kb);
 
     let txn1_commit = make_txn_file_refs(
         txn1_start_ts,
@@ -1270,12 +2429,19 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn1_commit);
     write_data(wb, &tx);
-    verify_write(&engine, 200, 300);
-    verify_lock(&engine, 300, 400);
+    verify_write(&engine, 200, 300, kb);
+    verify_lock(&engine, 300, 400, kb);
 
     let conflict_chunk_id = 203;
     let conflict_start_ts = 999;
-    build_txn_chunk(&engine, 250, 350, conflict_chunk_id, enc_key);
+    build_txn_chunk(
+        &engine,
+        250,
+        350,
+        conflict_chunk_id,
+        enc_key,
+        enable_inner_key_off,
+    );
     engine
         .txn_chunk_mgr
         .prepare(conflict_chunk_id, enc_key.cloned())
@@ -1285,7 +2451,7 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
     let conflict_ctx = TxnCtx::new(
         vec![].into(),
-        make_lock_prefix(conflict_start_ts).into(),
+        make_lock_prefix(primary, conflict_start_ts).into(),
         conflict_start_ts,
         lower_bound,
         upper_bound,
@@ -1300,10 +2466,10 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let (key, um) = snap
         .get_txn_file_conflict_write(&conflict_txn_file)
         .unwrap();
-    assert_eq!(key, i_to_key(250, 0).into_bytes());
+    assert_eq!(key, kb.i_to_outer_key(250));
     assert_eq!(um.start_ts, txn1_start_ts);
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
-    assert_eq!(key, i_to_key(300, 0).into_bytes());
+    assert_eq!(key, kb.i_to_outer_key(300));
     assert_eq!(lock.ts.into_inner(), txn2_start_ts);
 
     let empty_txn_file = TxnFile::new(
@@ -1315,22 +2481,8 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     assert!(snap.get_txn_file_conflict_write(&empty_txn_file).is_none());
     assert!(snap.get_txn_file_conflict_lock(&empty_txn_file).is_none());
 
-    let mut flushed = false;
-    for _ in 0..10 {
-        let shard = engine.get_shard(1).unwrap();
-        let prop_val = shard.get_property(TXN_FILE_REF).unwrap();
-        let mut txn_file_refs = TxnFileRefs::default();
-        txn_file_refs.merge_from_bytes(&prop_val).unwrap();
-        if txn_file_refs.get_txn_file_refs().len() == 1 {
-            assert_eq!(txn_file_refs.get_txn_file_refs()[0].start_ts, txn2_start_ts);
-            flushed = true;
-            break;
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-    assert!(flushed);
-    verify_write(&engine, 200, 300);
-    verify_lock(&engine, 300, 400);
+    verify_write(&engine, 200, 300, kb);
+    verify_lock(&engine, 300, 400, kb);
 
     let txn2_commit = make_txn_file_refs(
         txn2_start_ts,
@@ -1341,51 +2493,51 @@ fn test_txn_file_impl(enc_key: Option<&EncryptionKey>) {
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn2_commit);
     write_data(wb, &tx);
-    verify_write(&engine, 200, 400);
-    flushed = false;
-    for _ in 0..10 {
-        let shard = engine.get_shard(1).unwrap();
-        let prop_val = shard.get_property(TXN_FILE_REF).unwrap();
-        if prop_val.is_empty() {
-            flushed = true;
-            break;
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-    assert!(flushed);
-    verify_write(&engine, 200, 400);
+    verify_write(&engine, 200, 400, kb);
 }
 
-#[test]
-fn test_txn_file_multiple() {
+#[rstest]
+#[case::base(None, true)]
+#[case::enc(Some(generate_encryption_key()), true)]
+#[case::disable_key_off(None, false)]
+#[case::enc_disable_key_off(Some(generate_encryption_key()), false)]
+fn test_txn_file_multiple(
+    #[case] enc_key: Option<EncryptionKey>,
+    #[case] enable_inner_key_off: bool,
+) {
     ::test_util::init_log_for_test();
-    test_txn_file_multiple_impl(None);
-    test_txn_file_multiple_impl(Some(&generate_encryption_key()));
-}
-
-fn test_txn_file_multiple_impl(enc_key: Option<&EncryptionKey>) {
-    let (engine, tx) = new_test_engine();
+    let enc_key = enc_key.as_ref();
+    let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let kb = engine.key_builder();
 
     let chunks_id: Vec<u64> = (100..500).step_by(10).collect();
+    let primary = kb.i_to_outer_key(0);
     let start_ts = 2000;
     for &chunk_id in &chunks_id {
         let start = chunk_id as usize;
-        build_txn_chunk(&engine, start, start + 10, chunk_id, enc_key);
+        build_txn_chunk(
+            &engine,
+            start,
+            start + 10,
+            chunk_id,
+            enc_key,
+            enable_inner_key_off,
+        );
     }
     let mut wb = WriteBatch::new(1, 0);
     let txn_file_refs = make_txn_file_refs(
         start_ts,
         chunks_id.clone(),
-        make_lock_prefix(start_ts),
+        make_lock_prefix(primary, start_ts),
         vec![],
     );
     wb.set_property(TXN_FILE_REF, &txn_file_refs);
     engine
         .txn_chunk_mgr
-        .prepare_txn_chunks(&chunks_id, enc_key.cloned())
+        .prepare_txn_chunks(chunks_id.clone(), enc_key.cloned())
         .unwrap();
     write_data(wb, &tx);
-    verify_lock(&engine, 100, 500);
+    verify_lock(&engine, 100, 500, kb);
 
     let txn4_commit = make_txn_file_refs(
         start_ts,
@@ -1396,7 +2548,7 @@ fn test_txn_file_multiple_impl(enc_key: Option<&EncryptionKey>) {
     let mut wb = WriteBatch::new(1, 0);
     wb.set_property(TXN_FILE_REF, &txn4_commit);
     write_data(wb, &tx);
-    verify_write(&engine, 100, 500);
+    verify_write(&engine, 100, 500, kb);
 }
 
 fn build_txn_chunk(
@@ -1405,11 +2557,14 @@ fn build_txn_chunk(
     end: usize,
     id: u64,
     enc_key: Option<&EncryptionKey>,
+    enable_inner_key_off: bool,
 ) {
-    let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned());
+    let kb = engine.key_builder();
+    let mut chunk_builder =
+        TxnChunkBuilder::new(id, 10, enc_key.cloned(), KEYSPACE_ID, enable_inner_key_off);
     for i in start..end {
-        let key_str = i_to_key(i as i32, 0);
-        chunk_builder.add_entry(key_str.as_bytes(), OP_PUT, key_str.as_bytes());
+        let key = kb.i_to_key(i);
+        chunk_builder.add_entry(NoPrefixKey(&key), OP_PUT, &key);
     }
     let mut buf = vec![];
     chunk_builder.finish(&mut buf);
@@ -1442,11 +2597,11 @@ fn make_txn_file_refs(
     txn_file_refs.write_to_bytes().unwrap()
 }
 
-fn make_lock_prefix(start_ts: u64) -> Vec<u8> {
+fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
     let min_commit_ts = start_ts + 1;
     let mut lock = txn_types::Lock::new(
         txn_types::LockType::Put,
-        b"key".to_vec(),
+        primary,
         start_ts.into(),
         3000,
         None,
@@ -1462,47 +2617,112 @@ fn make_user_meta(start_ts: u64, commit_ts: u64) -> Vec<u8> {
     UserMeta::new(start_ts, commit_ts).to_array().to_vec()
 }
 
-fn verify_lock(engine: &TestEngine, start: usize, end: usize) {
+fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     let snap = engine.get_snap_access(1).unwrap();
     for i in start..end {
-        let key = i_to_key(i as i32, 0);
-        let item = snap.get(LOCK_CF, key.as_bytes(), 0);
+        let key = kb.i_to_outer_key(i);
+        let val = kb.i_to_key(i);
+        let item = snap.get(LOCK_CF, &key, 0);
         assert!(item.is_valid());
         let lock = txn_types::Lock::parse(item.get_value()).unwrap();
-        assert_eq!(lock.primary, b"key".to_vec());
+        assert_eq!(lock.primary, kb.i_to_outer_key(0));
         assert!(lock.is_txn_file);
-        assert_eq!(lock.short_value.unwrap().as_slice(), key.as_bytes());
+        assert_eq!(lock.short_value.unwrap(), val.as_slice());
     }
     let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
     it.rewind();
     let mut i = start;
     while it.valid() {
         let lock = txn_types::Lock::parse(it.val()).unwrap();
-        let key = i_to_key(i as i32, 0);
-        assert_eq!(lock.short_value.unwrap().as_slice(), key.as_bytes());
+        let val = kb.i_to_key(i);
+        assert_eq!(lock.short_value.unwrap(), val.as_slice());
         it.next();
         i += 1;
     }
     assert_eq!(i, end);
 }
 
-fn verify_write(engine: &TestEngine, start: usize, end: usize) {
+fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     let snap = engine.get_snap_access(1).unwrap();
     for i in start..end {
-        let key = i_to_key(i as i32, 0);
-        let item = snap.get(WRITE_CF, key.as_bytes(), u64::MAX);
-        assert_eq!(item.get_value(), key.as_bytes());
+        let key = kb.i_to_outer_key(i);
+        let val = kb.i_to_key(i);
+        let item = snap.get(WRITE_CF, &key, u64::MAX);
+        assert_eq!(item.get_value(), val.as_slice());
     }
     let mut it = snap.new_iterator(WRITE_CF, false, false, None, false);
     it.rewind();
     let mut i = start;
     while it.valid() {
-        let key = i_to_key(i as i32, 0);
-        assert_eq!(it.val(), key.as_bytes());
+        let val = kb.i_to_key(i);
+        assert_eq!(it.val(), val.as_slice());
         it.next();
         i += 1;
     }
     assert_eq!(i, end);
+}
+
+fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
+    let mut it = snap.new_iterator(LOCK_CF, false, all_versions, read_ts, false);
+    it.rewind();
+    while it.valid() {
+        debug!(
+            "key: {:?}, version: {:?}, meta: {:?}",
+            tikv_util::escape(it.key()),
+            it.version(),
+            it.meta()
+        );
+        it.next();
+    }
+}
+
+fn keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
+    let mut prefix = keyspace_id.to_be_bytes().to_vec();
+    prefix[0] = b'x';
+    prefix
+}
+
+#[inline]
+fn encode_i64_to_comparable_u64(v: i64) -> u64 {
+    (v as u64) ^ 1 << 63_u64
+}
+
+fn prepare_table_region(
+    engine: &TestEngine,
+    apply_tx: &mpsc::Sender<ApplyTask>,
+    keyspace_id: u32,
+    table_id: i64,
+) -> u64 {
+    // Split keyspace
+    let keyspace_1_prefix = keyspace_prefix(keyspace_id);
+    let mut table_1_prefix = keyspace_1_prefix.clone();
+    table_1_prefix.extend_from_slice(&[b't']);
+    table_1_prefix.extend_from_slice(
+        encode_i64_to_comparable_u64(table_id)
+            .to_be_bytes()
+            .as_slice(),
+    );
+    let mut table_2_prefix = keyspace_1_prefix;
+    table_2_prefix.extend_from_slice(&[b't']);
+    table_2_prefix.extend_from_slice(
+        encode_i64_to_comparable_u64(table_id + 1)
+            .to_be_bytes()
+            .as_slice(),
+    );
+    let split_keys = vec![
+        keyspace_prefix(keyspace_id),
+        table_1_prefix,
+        table_2_prefix,
+        keyspace_prefix(keyspace_id + 1),
+    ];
+    let mut splitter = Splitter::new(split_keys, IdVer::new(1, 1), 1, apply_tx.clone());
+    let handle = thread::spawn(move || {
+        splitter.run();
+    });
+    let ok = try_wait(|| engine.shards.len() == 5, 2);
+    assert!(ok, "split failed");
+    handle.join().unwrap();
+    4
 }
 
 #[derive(Clone)]
@@ -1531,7 +2751,7 @@ impl Deref for EngineTester {
 
 impl EngineTester {
     fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
-        let initial_cs = new_initial_cs();
+        let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
@@ -1667,7 +2887,7 @@ impl Applier {
                     );
                 }
             }
-            task.result_tx.send(Ok(())).unwrap();
+            task.result_tx.send(Ok(seq)).unwrap();
         }
     }
 }
@@ -1675,11 +2895,11 @@ impl Applier {
 struct ApplyTask {
     wb: Option<WriteBatch>,
     cs: Option<pb::ChangeSet>,
-    result_tx: mpsc::Sender<Result<()>>,
+    result_tx: mpsc::Sender<Result<u64 /* write_sequence */>>,
 }
 
 impl ApplyTask {
-    fn new_cs(cs: pb::ChangeSet, result_tx: mpsc::Sender<Result<()>>) -> Self {
+    fn new_cs(cs: pb::ChangeSet, result_tx: mpsc::Sender<Result<u64>>) -> Self {
         Self {
             wb: None,
             cs: Some(cs),
@@ -1687,7 +2907,7 @@ impl ApplyTask {
         }
     }
 
-    fn new_wb(wb: WriteBatch, result_tx: mpsc::Sender<Result<()>>) -> Self {
+    fn new_wb(wb: WriteBatch, result_tx: mpsc::Sender<Result<u64>>) -> Self {
         Self {
             wb: Some(wb),
             cs: None,
@@ -1699,18 +2919,25 @@ impl ApplyTask {
 struct Splitter {
     apply_sender: mpsc::Sender<ApplyTask>,
     keys: Vec<Vec<u8>>,
+    current_shard_id: u64,
     shard_ver: u64,
     new_id: u64,
 }
 
 #[allow(dead_code)]
 impl Splitter {
-    fn new(keys: Vec<Vec<u8>>, apply_sender: mpsc::Sender<ApplyTask>) -> Self {
+    fn new(
+        keys: Vec<Vec<u8>>,
+        current_shard_id_ver: IdVer,
+        new_id_base: u64,
+        apply_sender: mpsc::Sender<ApplyTask>,
+    ) -> Self {
         Self {
             keys,
             apply_sender,
-            shard_ver: 1,
-            new_id: 1,
+            current_shard_id: current_shard_id_ver.id,
+            shard_ver: current_shard_id_ver.ver,
+            new_id: new_id_base,
         }
     }
 
@@ -1719,7 +2946,7 @@ impl Splitter {
         for key in keys {
             thread::sleep(Duration::from_millis(200));
             self.new_id += 1;
-            self.split(key.clone(), vec![self.new_id, 1]);
+            self.split(key.clone(), vec![self.new_id, self.current_shard_id]);
         }
     }
 
@@ -1737,10 +2964,10 @@ impl Splitter {
 
     fn split(&mut self, key: Vec<u8>, new_ids: Vec<u64>) {
         let mut cs = pb::ChangeSet::new();
-        cs.set_shard_id(1);
+        cs.set_shard_id(self.current_shard_id);
         cs.set_shard_ver(self.shard_ver);
         let mut finish_split = pb::Split::new();
-        finish_split.set_keys(protobuf::RepeatedField::from_vec(vec![key.clone()]));
+        finish_split.set_keys(protobuf::RepeatedField::from_vec(vec![key]));
         let mut new_shards = Vec::new();
         for new_id in &new_ids {
             let mut new_shard = pb::Properties::new();
@@ -1750,23 +2977,25 @@ impl Splitter {
         finish_split.set_new_shards(protobuf::RepeatedField::from_vec(new_shards));
         cs.set_split(finish_split);
         self.send_task(cs);
-        info!(
-            "splitter sent split task to applier, ids {:?} key {}",
-            new_ids,
-            String::from_utf8_lossy(key.as_slice())
-        );
         self.shard_ver += 1;
     }
 }
 
-fn new_initial_cs() -> pb::ChangeSet {
+fn new_initial_cs(enable_inner_key_off: bool) -> pb::ChangeSet {
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(1);
     cs.set_shard_ver(1);
     cs.set_sequence(1);
     let mut snap = pb::Snapshot::new();
     snap.set_base_version(1);
-    snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+    if enable_inner_key_off {
+        let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+        snap.set_outer_start(start);
+        snap.set_outer_end(end);
+        snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+    } else {
+        snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+    }
     let props = snap.mut_properties();
     props.shard_id = 1;
     cs.set_snapshot(snap);
@@ -1795,6 +3024,8 @@ fn new_test_options(
     opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 8 << 10;
     opts.table_builder_options.flush_split_l0 = true;
+    opts.columnar_build_options.max_columnar_table_size = 1024;
+    opts.columnar_build_options.pack_max_row_count = 9;
     opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.
     opts.num_compactors = 2;
     opts.blob_table_build_options.min_blob_size = min_blob_size;
@@ -1813,13 +3044,13 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
 }
 
 fn new_table(
-    engine: &Engine,
+    engine: &TestEngine,
     id: u64,
     begin: usize,
     end: usize,
     version: u64,
     del: bool,
-    saved_vals: &mut Vec<Rc<String>>,
+    saved_vals: &mut Vec<Rc<Vec<u8>>>,
 ) -> SsTable {
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
@@ -1835,17 +3066,17 @@ fn new_table(
         None,
     );
     for i in begin..end {
-        let key = i_to_key(i as i32, 0);
+        let key = engine.key_builder.i_to_inner_key(i);
         let val = if del {
             table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
         } else {
-            let val = Rc::new(key.repeat(2));
+            let val = Rc::new(key.as_ref().repeat(2));
             // Save the val with Rc, make sure the val_rc stay valid during the iterator
-            // liftcycle.
+            // lifecycle.
             saved_vals.push(val.clone());
-            table::Value::new_with_meta_version(0, version, 0, val.as_bytes())
+            table::Value::new_with_meta_version(0, version, 0, &val)
         };
-        builder.add(InnerKey::from_inner_buf(key.as_bytes()), &val, None);
+        builder.add(key.as_ref(), &val, None);
     }
     let mut data_buf = Vec::new();
     builder.finish(0, &mut data_buf);
@@ -1858,7 +3089,7 @@ fn new_table(
 }
 
 fn new_l0table_file(
-    engine: &Engine,
+    engine: &TestEngine,
     id: u64,
     begin: [usize; NUM_CFS],
     end: [usize; NUM_CFS],
@@ -1871,13 +3102,15 @@ fn new_l0table_file(
     let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32c, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
-            let key = i_to_key(i as i32, 0);
-            let val = if del[cf] {
-                table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
+            let key = engine.key_builder.i_to_inner_key(i);
+            if del[cf] {
+                let val = table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[]);
+                builder.add(cf, key.as_ref(), &val, None);
             } else {
-                table::Value::new_with_meta_version(0, version, 0, key.repeat(2).as_bytes())
-            };
-            builder.add(cf, InnerKey::from_inner_buf(key.as_bytes()), &val, None);
+                let val_buf = key.as_ref().repeat(2);
+                let val = table::Value::new_with_meta_version(0, version, 0, &val_buf);
+                builder.add(cf, key.as_ref(), &val, None);
+            }
         }
     }
     let (_, data) = builder.finish();
@@ -1914,13 +3147,47 @@ fn load_data(
     }
 }
 
-fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
+fn load_data_ext(
+    engine: &TestEngine,
+    begin: [usize; NUM_CFS],
+    end: [usize; NUM_CFS],
+    version: u64,
+    del: [bool; NUM_CFS],
+    tx: &mpsc::Sender<ApplyTask>,
+) -> u64 {
+    let mut wb = WriteBatch::new(1, engine.inner_key_off());
+    for cf in 0..NUM_CFS {
+        for i in begin[cf]..end[cf] {
+            let key = engine.key_builder.i_to_outer_key(i);
+            let version = if cf == 1 { 0 } else { version };
+            if del[cf] {
+                wb.put(cf, &key, &[], BIT_DELETE, &[], version);
+            } else {
+                let val = key.repeat(2);
+                wb.put(cf, &key, &val, 0, &[], version);
+            }
+        }
+    }
+    if wb.num_entries() > 0 {
+        write_data(wb, tx)
+    } else {
+        0
+    }
+}
+
+fn switch_mem_table(engine: &TestEngine, tx: &mpsc::Sender<ApplyTask>) {
+    let mut wb = WriteBatch::new(1, engine.inner_key_off());
+    wb.set_switch_mem_table();
+    write_data(wb, tx);
+}
+
+fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* write_sequence */ {
     let (result_tx, result_rx) = mpsc::bounded(1);
     let task = ApplyTask::new_wb(wb, result_tx);
     if let Err(err) = applier_tx.send(task) {
         panic!("{:?}", err);
     }
-    result_rx.recv().unwrap().unwrap();
+    result_rx.recv().unwrap().unwrap()
 }
 
 fn check_get(

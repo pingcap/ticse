@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryFrom, mem, ops::Deref, slice};
+use std::{convert::TryFrom, mem, ops::Deref};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
@@ -10,7 +10,8 @@ use xorf::BinaryFuse8;
 
 use super::super::table::Value;
 use crate::table::{
-    blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN,
+    blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,
+    NO_COMPRESSION, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
 };
 pub const PROP_KEY_SMALLEST: &str = "smallest";
 pub const PROP_KEY_BIGGEST: &str = "biggest";
@@ -25,9 +26,6 @@ pub const PROP_KEY_L0_VERSION: &str = "l0_ver";
 pub const AUX_INDEX_BINARY_FUSE8: u32 = 1;
 pub const INDEX_FORMAT_V1: u32 = 1;
 pub const BLOCK_FORMAT_V1: u32 = 1;
-pub const NO_COMPRESSION: u8 = 0;
-pub const LZ4_COMPRESSION: u8 = 1;
-pub const ZSTD_COMPRESSION: u8 = 2;
 pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
 pub const MAGIC_NUMBER_SPLIT_L0: u32 = 2940551258;
@@ -315,7 +313,7 @@ impl Builder {
         } else {
             MAGIC_NUMBER
         };
-        data_buf.extend_from_slice(footer.marshal());
+        footer.marshal(data_buf);
 
         BuildResult {
             id: self.sst_fid,
@@ -442,14 +440,28 @@ impl Footer {
         table_size - self.properties_offset as usize - FOOTER_SIZE
     }
 
-    pub fn unmarshal(&mut self, data: &[u8]) {
-        let footer_ptr = data.as_ptr() as *const Footer;
-        *self = unsafe { *footer_ptr };
+    pub fn unmarshal(&mut self, mut data: &[u8]) {
+        self.old_data_offset = data.get_u32_le();
+        self.index_offset = data.get_u32_le();
+        self.old_index_offset = data.get_u32_le();
+        self.aux_index_offset = data.get_u32_le();
+        self.properties_offset = data.get_u32_le();
+        self.compression_type = data.get_u8();
+        self.checksum_type = data.get_u8();
+        self.table_format_version = data.get_u16_le();
+        self.magic = data.get_u32_le();
     }
 
-    pub fn marshal(&self) -> &[u8] {
-        let footer_ptr = self as *const Footer as *const u8;
-        unsafe { slice::from_raw_parts(footer_ptr, FOOTER_SIZE) }
+    pub fn marshal(&self, buf: &mut Vec<u8>) {
+        buf.put_u32_le(self.old_data_offset);
+        buf.put_u32_le(self.index_offset);
+        buf.put_u32_le(self.old_index_offset);
+        buf.put_u32_le(self.aux_index_offset);
+        buf.put_u32_le(self.properties_offset);
+        buf.put_u8(self.compression_type);
+        buf.put_u8(self.checksum_type);
+        buf.put_u16_le(self.table_format_version);
+        buf.put_u32_le(self.magic);
     }
 }
 

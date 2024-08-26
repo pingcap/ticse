@@ -3,6 +3,7 @@
 use std::cmp::max;
 
 use bytes::{Buf, BufMut};
+use cloud_encryption::EncryptionKey;
 use tidb_query_datatype::{
     codec::table::{encode_common_handle_for_test, encode_row_key},
     Collation, FieldTypeFlag, FieldTypeTp,
@@ -15,8 +16,8 @@ use crate::table::{
         compress_pack, get_unsigned, Block, ColumnBuffer, ColumnMeta, ColumnarFileFooter, Schema,
         COLUMNAR_MAGIC, HANDLE_COL_ID, TXN_ID_COL_ID, VERSION_COL_ID,
     },
-    sstable::LZ4_COMPRESSION,
-    ChecksumType,
+    sstable::PROP_KEY_ENCRYPTION_VER,
+    ChecksumType, LZ4_COMPRESSION,
 };
 
 pub const PACK_MAX_ROW_COUNT: usize = 8192;
@@ -68,6 +69,12 @@ pub struct ColumnarFileBuilder {
     pub file_id: u64,
     snap_version: Option<u64>,
     tables: Vec<ColumnarTableBuilder>,
+    pub(crate) estimated_size: usize,
+    pub(crate) smallest: Vec<u8>,
+    pub(crate) biggest: Vec<u8>,
+    pub(crate) keyspace_prefix: Vec<u8>,
+    pub(crate) inner_key_off: usize,
+    encryption_key: Option<EncryptionKey>,
 }
 
 #[derive(Debug)]
@@ -140,19 +147,35 @@ impl Default for ColumnarTableBuildOptions {
 
 #[allow(dead_code)]
 impl ColumnarFileBuilder {
-    pub fn new(file_id: u64, snap_version: Option<u64>) -> Self {
+    pub fn new(
+        file_id: u64,
+        keyspace_id: u32,
+        inner_key_off: usize,
+        snap_version: Option<u64>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
         ColumnarFileBuilder {
             file_id,
             snap_version,
+            estimated_size: 0,
             tables: vec![],
+            smallest: vec![],
+            biggest: vec![],
+            keyspace_prefix: api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
+            inner_key_off,
+            encryption_key,
         }
     }
 
     pub fn add_table(&mut self, table: ColumnarTableBuilder) {
+        self.estimated_size += table.get_estimated_size();
         self.tables.push(table);
     }
 
     pub fn build(&mut self) -> Vec<u8> {
+        if self.tables.is_empty() {
+            return vec![];
+        }
         self.tables
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
         let mut tables_offsets = vec![];
@@ -169,8 +192,18 @@ impl ColumnarFileBuilder {
         }
         let mut property_buf = vec![];
         let (smallest, biggest) = self.build_smallest_biggest();
-        add_property(&mut property_buf, PROP_KEY_SMALLEST.as_bytes(), &smallest);
-        add_property(&mut property_buf, PROP_KEY_BIGGEST.as_bytes(), &biggest);
+        self.smallest = smallest;
+        self.biggest = biggest;
+        add_property(
+            &mut property_buf,
+            PROP_KEY_SMALLEST.as_bytes(),
+            &self.smallest,
+        );
+        add_property(
+            &mut property_buf,
+            PROP_KEY_BIGGEST.as_bytes(),
+            &self.biggest,
+        );
         add_property(
             &mut property_buf,
             PROP_KEY_MAX_VERSION.as_bytes(),
@@ -181,6 +214,13 @@ impl ColumnarFileBuilder {
                 &mut property_buf,
                 PROP_KEY_SNAP_VERSION.as_bytes(),
                 &snap_version.to_le_bytes(),
+            );
+        }
+        if let Some(encryption_key) = &self.encryption_key {
+            add_property(
+                &mut property_buf,
+                PROP_KEY_ENCRYPTION_VER.as_bytes(),
+                &encryption_key.current_ver.to_le_bytes(),
             );
         }
         total_size += property_buf.len();
@@ -228,7 +268,24 @@ impl ColumnarFileBuilder {
         } else {
             encode_common_handle_for_test(biggest_table_id, biggest_handle)
         };
-        (smallest_key, biggest_key)
+        if self.inner_key_off == 0 {
+            (
+                [self.keyspace_prefix.clone(), smallest_key].concat(),
+                [self.keyspace_prefix.clone(), biggest_key].concat(),
+            )
+        } else {
+            (smallest_key, biggest_key)
+        }
+    }
+
+    pub(crate) fn num_tables(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub(crate) fn reset(&mut self, id: u64) {
+        self.file_id = id;
+        self.estimated_size = 0;
+        self.tables.clear();
     }
 }
 
@@ -241,11 +298,19 @@ pub struct ColumnarTableBuilder {
     compressed_handle_index: Vec<u8>,
     properties: Vec<u8>,
     max_version: u64,
+    encryption_key: Option<EncryptionKey>,
+    file_id: u64, // Used for encryption
 }
 
 #[allow(dead_code)]
 impl ColumnarTableBuilder {
-    pub fn new(schema: Schema, opts: ColumnarTableBuildOptions, need_min_max: bool) -> Self {
+    pub fn new(
+        schema: Schema,
+        opts: ColumnarTableBuildOptions,
+        need_min_max: bool,
+        encryption_key: Option<EncryptionKey>,
+        file_id: u64,
+    ) -> Self {
         let pack_max_row_count = opts.pack_max_row_count;
         let pack_max_size = opts.pack_max_size;
         let mut column_builders = vec![];
@@ -279,15 +344,15 @@ impl ColumnarTableBuilder {
             compressed_handle_index: vec![],
             properties: vec![],
             max_version: 0,
+            encryption_key,
+            file_id,
         }
     }
 
-    pub(crate) fn add_block(&mut self, block: &Block) {
-        self.append_block(block, 0, block.handles.length());
-    }
-
-    fn append_block(&mut self, block: &Block, start_offset: usize, end_offset: usize) {
-        self.handle_builder
+    pub(crate) fn append_block(&mut self, block: &Block, start_offset: usize) -> usize {
+        let mut end_offset = block.length();
+        end_offset = self
+            .handle_builder
             .append_handle(&block.handles, start_offset, end_offset);
         self.version_builder
             .append(&block.versions, start_offset, end_offset);
@@ -301,6 +366,7 @@ impl ColumnarTableBuilder {
         for i in start_offset..end_offset {
             self.max_version = max(self.max_version, block.versions.get_version(i))
         }
+        end_offset
     }
 
     fn finish_table(&mut self) {
@@ -338,6 +404,9 @@ impl ColumnarTableBuilder {
 
     pub(crate) fn compute_size(&self) -> DataSizeTuple {
         let mut total_size = DataSizeTuple::default();
+        if self.handle_builder.row_count == 0 {
+            return total_size;
+        }
         let handle_col_size = self.handle_builder.compute_size();
         total_size.add(handle_col_size);
         let version_col_size = self.version_builder.compute_size();
@@ -362,7 +431,11 @@ impl ColumnarTableBuilder {
             .pack_offsets
             .update_base(output_buf.len() as u32);
         for pack in &self.handle_builder.compressed_packs {
-            output_buf.extend_from_slice(pack);
+            if let Some(encryption_key) = &self.encryption_key {
+                encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
+            } else {
+                output_buf.extend_from_slice(pack);
+            }
         }
 
         self.version_builder
@@ -370,7 +443,11 @@ impl ColumnarTableBuilder {
             .pack_offsets
             .update_base(output_buf.len() as u32);
         for pack in &self.version_builder.compressed_packs {
-            output_buf.extend_from_slice(pack);
+            if let Some(encryption_key) = &self.encryption_key {
+                encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
+            } else {
+                output_buf.extend_from_slice(pack);
+            }
         }
 
         self.txn_id_builder
@@ -378,7 +455,11 @@ impl ColumnarTableBuilder {
             .pack_offsets
             .update_base(output_buf.len() as u32);
         for pack in &self.txn_id_builder.compressed_packs {
-            output_buf.extend_from_slice(pack);
+            if let Some(encryption_key) = &self.encryption_key {
+                encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
+            } else {
+                output_buf.extend_from_slice(pack);
+            }
         }
 
         for column in &mut self.column_builders {
@@ -387,7 +468,11 @@ impl ColumnarTableBuilder {
                 .pack_offsets
                 .update_base(output_buf.len() as u32);
             for pack in &column.compressed_packs {
-                output_buf.extend_from_slice(pack);
+                if let Some(encryption_key) = &self.encryption_key {
+                    encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
+                } else {
+                    output_buf.extend_from_slice(pack);
+                }
             }
         }
 
@@ -404,6 +489,16 @@ impl ColumnarTableBuilder {
         output_buf.extend_from_slice(&self.compressed_handle_index);
         output_buf.put_u32_le(self.properties.len() as u32);
         output_buf.extend_from_slice(&self.properties);
+    }
+
+    pub(crate) fn get_estimated_size(&self) -> usize {
+        let mut estimated_size = self.handle_builder.estimated_size
+            + self.version_builder.estimated_size
+            + self.txn_id_builder.estimated_size;
+        for cb in &self.column_builders {
+            estimated_size += cb.estimated_size;
+        }
+        estimated_size
     }
 }
 
@@ -489,7 +584,7 @@ impl ColumnarColumnBuilder {
         input: &ColumnBuffer,
         row_offset: usize,
         row_end_off: usize,
-    ) {
+    ) -> usize {
         debug_assert!(self.is_handle);
         for i in row_offset..row_end_off {
             let handle = input.get_not_null_value(i);
@@ -498,11 +593,13 @@ impl ColumnarColumnBuilder {
                 let last_handle = self.pack_buffer.get_not_null_value(current_length - 1);
                 if last_handle != handle {
                     self.finish_pack();
+                    return i;
                 }
             }
             self.pack_buffer.push_value(handle);
             self.row_count += 1;
         }
+        row_end_off
     }
 
     fn finish_pack(&mut self) {

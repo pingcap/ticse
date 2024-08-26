@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    env,
+    env, fmt,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
     ops::Deref,
@@ -33,10 +33,10 @@ use crate::{
     limiter::{RegionLimiter, StoreLimiter},
     meta::ShardMeta,
     table::{
-        columnar::schema_file::SchemaFile,
+        columnar::SchemaFile,
         memtable::CfTable,
-        sstable::{BlockCacheKey, MAGIC_NUMBER, ZSTD_COMPRESSION},
-        InnerKey,
+        sstable::{BlockCacheKey, MAGIC_NUMBER},
+        InnerKey, ZSTD_COMPRESSION,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -115,9 +115,9 @@ impl Engine {
         let file_locks = (0..FILE_LOCK_SLOTS).map(|_| Mutex::new(())).collect();
         let per_keyspace_configs = Arc::new(config.get_per_keyspace_configs());
         let txn_chunk_mgr = TxnChunkManager::new(
-            opts.local_dir.join("txn"),
+            Some(opts.local_dir.join("txn")),
             fs.clone(),
-            cache.clone(),
+            Some(cache.clone()),
             opts.txn_file_worker_pool_size,
         );
         let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
@@ -144,7 +144,6 @@ impl Engine {
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
-            tmp_file_id: AtomicU64::new(0),
             rate_limiter,
             store_limiter,
             free_tx,
@@ -298,7 +297,6 @@ pub struct EngineCore {
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) managed_safe_ts: AtomicU64,
-    pub(crate) tmp_file_id: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
     pub(crate) store_limiter: Arc<StoreLimiter>,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
@@ -393,7 +391,7 @@ impl EngineCore {
             shard.load_mem_table_version(),
             &cs,
         );
-        let (l0s, blob_tbls, scfs, lock_txn_files) =
+        let (l0s, blob_tbls, scfs, lock_txn_files, col_lvls) =
             create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
         let schema_file = cs.get_snapshot().has_schema_meta().then(|| {
             let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
@@ -413,6 +411,7 @@ impl EngineCore {
             RegionLimiter::new((&shard.opt.flow_control).into()),
             NEW_DATA_UPDATE_COUNTER,
             schema_file,
+            col_lvls,
         );
         shard.set_data(data);
         shard
@@ -510,13 +509,17 @@ impl EngineCore {
         }
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
+        let mut tasks = Vec::with_capacity(mem_tbls.len() - 1);
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_version() != 0 {
-                self.send_flush_msg(FlushMsg::Task(Box::new(FlushTask::new_normal(
-                    shard, mem_tbl,
-                ))));
+                tasks.push(FlushTask::new_normal(shard, mem_tbl));
             }
+        }
+        if !tasks.is_empty() {
+            // Send all flush tasks in one message to avoid interleaving with clear.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1764.
+            self.send_flush_msg(FlushMsg::Tasks(tasks));
         }
         Ok(())
     }
@@ -558,7 +561,7 @@ impl EngineCore {
                 }
             }
         }
-        self.send_flush_msg(FlushMsg::Task(Box::new(FlushTask::new_initial(
+        self.send_flush_msg(FlushMsg::Tasks(vec![FlushTask::new_initial(
             shard,
             InitialFlush {
                 mem_tbls,
@@ -568,7 +571,7 @@ impl EngineCore {
                 max_ts,
                 properties,
             },
-        ))));
+        )]));
         Ok(())
     }
 
@@ -712,9 +715,18 @@ impl EngineCore {
     // group.
     pub fn meta_committed(&self, cs: &kvenginepb::ChangeSet, rejected: bool) {
         if cs.has_flush() || cs.has_initial_flush() {
-            let table_version = change_set_table_version(cs);
-            let id_ver = IdVer::new(cs.shard_id, cs.shard_ver);
-            self.send_flush_msg(FlushMsg::Committed((id_ver, table_version)));
+            if rejected {
+                self.send_flush_msg(FlushMsg::Clear(cs.shard_id));
+                if let Some(shard) = self.get_shard(cs.shard_id) {
+                    if let Err(err) = self.trigger_flush(&shard) {
+                        warn!("{} trigger_flush error: {:?}", shard.tag(), err);
+                    }
+                }
+            } else {
+                let table_version = change_set_table_version(cs);
+                let id_ver = IdVer::new(cs.shard_id, cs.shard_ver);
+                self.send_flush_msg(FlushMsg::Committed((id_ver, table_version)));
+            }
         }
         if rejected
             && (cs.has_compaction()
@@ -737,15 +749,18 @@ impl EngineCore {
         if let Some(shard) = self.get_shard(shard_id) {
             info!("shard {} set active {}", shard.tag(), active);
             shard.set_active(active);
+
+            // Shard will become active from a previous active state, without an inactive
+            // state in between. So always clear the flags.
+            store_bool(&shard.compacting, false);
+            self.send_flush_msg(FlushMsg::Clear(shard_id));
+            self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
+
             if active {
                 self.refresh_shard_states(&shard);
                 if let Err(err) = self.trigger_flush(&shard) {
                     warn!("{} trigger_flush error: {:?}", shard.tag(), err);
                 }
-            } else {
-                store_bool(&shard.compacting, false);
-                self.send_flush_msg(FlushMsg::Clear(shard_id));
-                self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
             }
         }
     }
@@ -761,6 +776,11 @@ impl EngineCore {
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
+    }
+
+    #[inline]
+    pub fn pause_compaction(&self, id_ver: IdVer, seq: u64) {
+        self.send_compact_msg(CompactMsg::Pause { id_ver, seq });
     }
 
     pub fn get_cache_size(&self) -> u64 {
@@ -858,6 +878,12 @@ pub struct IdVer {
     pub ver: u64,
 }
 
+impl fmt::Display for IdVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.id, self.ver)
+    }
+}
+
 impl IdVer {
     pub fn new(id: u64, ver: u64) -> Self {
         Self { id, ver }
@@ -884,6 +910,10 @@ pub fn new_schema_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.schema", file_id))
 }
 
+pub fn new_columnar_filename(file_id: u64) -> PathBuf {
+    PathBuf::from(format!("{:016x}.col", file_id))
+}
+
 pub(crate) enum FreeMemMsg {
     /// Free CfTable
     FreeMem(CfTable),
@@ -899,7 +929,7 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
         for _ in 0..cnt {
             match free_rx.recv().unwrap() {
                 FreeMemMsg::FreeMem(tbl) => {
-                    if let Some(txn_file) = tbl.get_cf(WRITE_CF).get_txn_file() {
+                    for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
                         txn_files.push(txn_file);
                     }
                     tables.push(tbl);

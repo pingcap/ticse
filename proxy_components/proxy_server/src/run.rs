@@ -151,8 +151,10 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
 
     let master_key = runtime.block_on(security_config.new_master_key());
 
-    let txn_chunk_mgr = TxnChunkManager::new_in_mem(
+    let txn_chunk_mgr = TxnChunkManager::new(
+        None,
         tikv.dfs.clone(),
+        None,
         tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
     );
 
@@ -284,8 +286,10 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
     let tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
     let runtime = tikv.dfs.get_runtime();
 
-    let txn_chunk_mgr = TxnChunkManager::new_in_mem(
+    let txn_chunk_mgr = TxnChunkManager::new(
+        None,
         tikv.dfs.clone(),
+        None,
         tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
     );
 

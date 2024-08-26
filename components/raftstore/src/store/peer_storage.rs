@@ -22,7 +22,11 @@ use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBat
 use fail::fail_point;
 use into_other::into_other;
 use keys::{self, enc_end_key, enc_start_key};
-use kvengine::{get_shard_property, util::TxnFileLocks, ShardMeta, ENCRYPTION_KEY, TXN_FILE_REF};
+use kvengine::{
+    get_shard_property,
+    util::{TxnFileLocks, TxnFileRefPropertyHelper},
+    ENCRYPTION_KEY, TXN_FILE_REF,
+};
 use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::{self, Region},
@@ -681,15 +685,12 @@ where
         let shard_ver = change_set.get_shard_ver();
         let encryption_key =
             get_shard_property(ENCRYPTION_KEY, change_set.get_snapshot().get_properties());
-        let mut txn_file_refs = TxnFileRefs::new();
         let txn_file_ref_data =
             get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties());
-        if txn_file_ref_data.is_some() && !txn_file_ref_data.as_ref().unwrap().is_empty() {
-            txn_file_refs
-                .merge_from_bytes(&txn_file_ref_data.unwrap())
-                .unwrap();
-        }
-        self.txn_file_locks = TxnFileLocks::from_lock_txn_file_refs(&txn_file_refs);
+        self.txn_file_locks =
+            TxnFileRefPropertyHelper::from_property(txn_file_ref_data.map(|v| Bytes::from(v)))
+                .unwrap()
+                .into_txn_file_locks(change_set.get_snapshot().get_data_sequence());
         self.shard_ver = shard_ver;
 
         if task.raft_wb.is_none() {

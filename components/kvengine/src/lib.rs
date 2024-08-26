@@ -1,8 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![feature(hash_drain_filter)]
 #![feature(is_sorted)]
+#![feature(core_intrinsics)]
+#![allow(clippy::diverging_sub_expression)]
 #![cfg_attr(test, feature(test))]
+#![feature(is_some_and)]
 #[cfg(test)]
 extern crate test;
 
@@ -67,5 +69,7 @@ pub use write::*;
 pub const NUM_CFS: usize = 3;
 pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
 const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
+
+pub const COLUMNAR_LEVELS: usize = 3;
 
 pub const WRITE_CF_BOTTOM_LEVEL: u32 = 3;

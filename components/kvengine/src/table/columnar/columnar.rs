@@ -1,11 +1,11 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
-use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use crate::table::{
@@ -13,24 +13,78 @@ use crate::table::{
         TableOffset, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
         PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
     },
+    file::File,
     parse_prop_data, search,
-    sstable::{File, LZ4_COMPRESSION},
-    InnerKey,
+    sstable::PROP_KEY_ENCRYPTION_VER,
+    InnerKey, LZ4_COMPRESSION,
 };
 
-pub(crate) const HANDLE_COL_ID: i32 = -1;
+pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
 pub(crate) const TXN_ID_COL_ID: i32 = -1034;
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
 #[derive(Default, Clone, Debug, PartialEq)]
-pub struct Schema {
+pub struct SchemaBuf {
     pub table_id: i64,
     pub handle_column: ColumnInfo,
     pub version_column: ColumnInfo,
     pub txn_id_column: Option<ColumnInfo>,
     pub columns: Vec<ColumnInfo>,
+    pub pk_col_ids: Vec<i64>,
+}
+
+impl SchemaBuf {
+    pub fn remove_pk_col_from_columns(&mut self) {
+        let handle_col_id = self.handle_column.get_column_id();
+        self.columns.retain(|c| c.get_column_id() != handle_col_id);
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Schema {
+    core: Arc<SchemaBuf>,
+}
+
+impl Deref for Schema {
+    type Target = SchemaBuf;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl From<SchemaBuf> for Schema {
+    fn from(buf: SchemaBuf) -> Self {
+        Self::new(buf)
+    }
+}
+
+impl Schema {
+    pub fn new(buf: SchemaBuf) -> Self {
+        Self {
+            core: Arc::new(buf),
+        }
+    }
+
+    pub fn is_common_handle(&self) -> bool {
+        get_fixed_size(&self.handle_column) == 0
+    }
+
+    pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
+        if let Some(c) = self.columns.iter().find(|c| c.get_column_id() == id) {
+            return Some(c);
+        }
+        if self.handle_column.get_column_id() == id {
+            return Some(&self.handle_column);
+        }
+        None
+    }
+
+    pub fn to_schema_buf(&self) -> SchemaBuf {
+        self.deref().clone()
+    }
 }
 
 #[repr(C)]
@@ -85,7 +139,9 @@ impl HandleIndex {
     }
 
     pub(crate) fn search_pack_idx(&self, mut handle: &[u8]) -> usize {
-        let idx = if self.buf.fixed_size > 0 {
+        let idx = if handle.is_empty() {
+            0
+        } else if self.buf.fixed_size > 0 {
             let int_handle = handle.get_i64_le();
             search(self.buf.length(), |i| {
                 self.buf.get_int_handle_value(i) > int_handle
@@ -118,9 +174,13 @@ impl TableMeta {
         let (txn_id_column, remained) = ColumnMeta::parse(buf);
         buf = remained;
         let mut columns = HashMap::default();
+        let mut pk_col_ids = vec![];
         for _ in 0..(num_cols - 3) {
             let (col, remained) = ColumnMeta::parse(buf);
             buf = remained;
+            if get_primary_key(&col.col_info) {
+                pk_col_ids.push(col.col_info.get_column_id());
+            }
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
         let mut uncompressed_buf = vec![];
@@ -327,6 +387,7 @@ impl PackOffsets {
     }
 }
 
+#[derive(Clone)]
 pub struct ColumnarFile {
     core: Arc<ColumnarFileCore>,
 }
@@ -353,6 +414,7 @@ impl ColumnarFile {
         let mut biggest_key = vec![];
         let mut max_version = 0;
         let mut l0_version = None;
+        let mut encryption_ver = 0;
         let property_offset = table_offsets_offset - footer.properties_size as u64;
         let mut property_buf = vec![0; footer.properties_size as usize];
         file.read_at(&mut property_buf, property_offset)?;
@@ -367,6 +429,8 @@ impl ColumnarFile {
                 max_version = val.get_u64_le();
             } else if key == PROP_KEY_SNAP_VERSION.as_bytes() {
                 l0_version = Some(val.get_u64_le());
+            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+                encryption_ver = val.get_u32_le();
             }
             prop_remain = remain;
         }
@@ -386,6 +450,7 @@ impl ColumnarFile {
                 max_version,
                 l0_version,
                 tables,
+                encryption_ver,
             }),
         })
     }
@@ -394,8 +459,16 @@ impl ColumnarFile {
         self.core.tables.get(&table_id).unwrap().clone()
     }
 
+    pub(crate) fn has_table(&self, table_id: i64) -> bool {
+        self.core.tables.contains_key(&table_id)
+    }
+
     pub fn get_file(&self) -> Arc<dyn File> {
         self.core.file.clone()
+    }
+
+    pub fn id(&self) -> u64 {
+        self.core.file.id()
     }
 
     pub fn get_smallest(&self) -> InnerKey<'_> {
@@ -406,12 +479,28 @@ impl ColumnarFile {
         InnerKey::from_inner_buf(&self.core.biggest_key)
     }
 
+    pub fn has_data_in_range(&self, start_key: InnerKey<'_>, end_key: InnerKey<'_>) -> bool {
+        self.get_smallest() < end_key && self.get_biggest() >= start_key
+    }
+
     pub fn get_max_version(&self) -> u64 {
         self.core.max_version
     }
 
     pub fn get_l0_version(&self) -> Option<u64> {
         self.core.l0_version
+    }
+
+    pub fn size(&self) -> u64 {
+        self.core.file.size()
+    }
+
+    pub fn table_count(&self) -> usize {
+        self.core.tables.len()
+    }
+
+    pub fn get_encryption_ver(&self) -> u32 {
+        self.core.encryption_ver
     }
 }
 
@@ -422,9 +511,10 @@ struct ColumnarFileCore {
     max_version: u64,
     l0_version: Option<u64>,
     tables: HashMap<i64, Arc<TableMeta>>,
+    encryption_ver: u32,
 }
 
-pub(crate) struct ColumnBuffer {
+pub struct ColumnBuffer {
     pub(crate) col_id: i32,
     pub(crate) nullable: bool,
     pub(crate) fixed_size: usize,
@@ -481,7 +571,7 @@ impl ColumnBuffer {
         self.length()
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         if self.fixed_size == 0 {
             self.offsets.truncate(1);
         }
@@ -504,7 +594,7 @@ impl ColumnBuffer {
     }
 
     // version is not 0 and delete is true represents mvcc delete.
-    // version is 0 and delete is true represents tombstone.
+    // version < safe_ts when delete is true represents tombstone.
     #[allow(dead_code)]
     pub(crate) fn push_version(&mut self, version: u64, is_delete: bool) {
         debug_assert_eq!(self.col_id, VERSION_COL_ID);
@@ -524,25 +614,8 @@ impl ColumnBuffer {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn get_nullable_value(&self, idx: usize) -> Option<&[u8]> {
-        debug_assert!(self.nullable);
-        if self.nulls[idx] == 1 {
-            return None;
-        }
-        if self.fixed_size == 0 {
-            let start = self.offsets[idx] as usize;
-            let end = self.offsets[idx + 1] as usize;
-            Some(&self.data_buf[start..end])
-        } else {
-            let start = idx * self.fixed_size;
-            let end = (idx + 1) * self.fixed_size;
-            Some(&self.data_buf[start..end])
-        }
-    }
-
     #[inline]
-    pub(crate) fn get_not_null_value(&self, idx: usize) -> &[u8] {
+    pub fn get_not_null_value(&self, idx: usize) -> &[u8] {
         debug_assert!(
             !self.nullable || self.nulls[idx] == 0,
             "id: {}, nulls: {:?}, idx {}",
@@ -561,22 +634,37 @@ impl ColumnBuffer {
         }
     }
 
+    pub fn get_value(&self, idx: usize) -> Option<&[u8]> {
+        if self.nullable && self.nulls[idx] == 1 {
+            return None;
+        }
+        Some(self.get_not_null_value(idx))
+    }
+
     #[inline]
-    pub(crate) fn get_int_handle_value(&self, idx: usize) -> i64 {
+    pub fn get_int_handle_value(&self, idx: usize) -> i64 {
         debug_assert!(self.fixed_size == 8);
         let start = idx * self.fixed_size;
         let end = (idx + 1) * self.fixed_size;
         (&self.data_buf[start..end]).get_i64_le()
     }
 
-    pub(crate) fn get_version(&self, idx: usize) -> u64 {
+    pub fn get_version(&self, idx: usize) -> u64 {
         debug_assert!(self.col_id == VERSION_COL_ID || self.col_id == TXN_ID_COL_ID);
         (&self.data_buf[idx * 8..]).get_u64_le()
     }
 
-    pub(crate) fn is_null(&self, idx: usize) -> bool {
+    pub fn is_null(&self, idx: usize) -> bool {
         debug_assert!(self.nullable);
         self.nulls[idx] == 1
+    }
+
+    pub fn is_nullable(&self) -> bool {
+        self.nullable
+    }
+
+    pub fn get_fixed_size(&self) -> usize {
+        self.fixed_size
     }
 
     pub(crate) fn append(
@@ -675,7 +763,7 @@ pub struct Block {
 }
 
 impl Block {
-    pub(crate) fn new(schema: &Schema) -> Self {
+    pub fn new(schema: &Schema) -> Self {
         let handles = ColumnBuffer::new_from_col_info(&schema.handle_column);
         let versions = ColumnBuffer::new_from_col_info(&schema.version_column);
         let txn_ids = schema
@@ -684,6 +772,9 @@ impl Block {
             .map(|x| ColumnBuffer::new_from_col_info(x));
         let mut columns = vec![];
         for col_info in &schema.columns {
+            if col_info.get_column_id() == schema.handle_column.get_column_id() {
+                continue;
+            }
             columns.push(ColumnBuffer::new_from_col_info(col_info));
         }
         Self {
@@ -726,17 +817,33 @@ impl Block {
             col.append(other_col, row_offset, row_end_offset);
         }
     }
+
+    pub fn length(&self) -> usize {
+        self.handles.length()
+    }
+
+    pub fn get_handle_buf(&self) -> &ColumnBuffer {
+        &self.handles
+    }
+
+    pub fn get_version_buf(&self) -> &ColumnBuffer {
+        &self.versions
+    }
+
+    pub fn get_columns(&self) -> &[ColumnBuffer] {
+        &self.columns
+    }
 }
 
 pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {
     let tp = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
     match tp {
+        FieldTypeTp::Float => 4,
         FieldTypeTp::Tiny
         | FieldTypeTp::Short
         | FieldTypeTp::Int24
         | FieldTypeTp::Long
-        | FieldTypeTp::Float => 4,
-        FieldTypeTp::Double
+        | FieldTypeTp::Double
         | FieldTypeTp::Timestamp
         | FieldTypeTp::LongLong
         | FieldTypeTp::Date
@@ -775,11 +882,15 @@ pub(crate) fn can_build_min_max(col_info: &ColumnInfo) -> bool {
 }
 
 pub(crate) fn get_nullable(col_info: &ColumnInfo) -> bool {
-    col_info.get_flag() as u32 & FieldTypeFlag::NOT_NULL.bits() == 0
+    !col_info.flag().contains(FieldTypeFlag::NOT_NULL)
 }
 
 pub(crate) fn get_unsigned(col_info: &ColumnInfo) -> bool {
-    col_info.get_flag() as u32 & FieldTypeFlag::UNSIGNED.bits() == 1
+    col_info.flag().contains(FieldTypeFlag::UNSIGNED)
+}
+
+pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
+    col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
 pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut Vec<u8>) {
