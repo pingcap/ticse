@@ -9,6 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use engine_traits::ObjectStorage;
 use kvengine::{
@@ -50,7 +51,7 @@ use tikv_util::{
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
-use crate::{alloc_node_id_vec, request_major_compact_on_store};
+use crate::{alloc_node_id_vec, new_security_config, request_major_compact_on_store};
 
 const BASIC_DATA_COUNT: usize = 10;
 const RANDOM_VALUE_LEN: usize = 64;
@@ -86,6 +87,7 @@ fn test_restore_keyspace() {
         target_regions,
         enable_inner_key_off: true,
         lightweight: true,
+        ..Default::default()
     });
 }
 
@@ -106,13 +108,18 @@ fn test_restore_keyspace_regression() {
 }
 
 #[rstest::rstest]
-#[case::disable_inner_key_off(false)]
-#[case::enable_inner_key_off(true)]
-fn test_restore_keyspace_with_archive(#[case] enable_inner_key_off: bool) {
+#[case::disable_inner_key_off(false, false)]
+#[case::enable_inner_key_off(true, false)]
+#[case::enc(true, true)]
+fn test_restore_keyspace_with_archive(
+    #[case] enable_inner_key_off: bool,
+    #[case] enable_encryption: bool,
+) {
     test_util::init_log_for_test();
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
         enable_inner_key_off,
         lightweight: true,
+        enable_encryption,
         ..Default::default()
     });
 }
@@ -122,6 +129,7 @@ struct TestRestoreKeyspaceOptions {
     target_regions: usize,
     enable_inner_key_off: bool,
     lightweight: bool,
+    enable_encryption: bool,
 }
 
 impl Default for TestRestoreKeyspaceOptions {
@@ -131,6 +139,7 @@ impl Default for TestRestoreKeyspaceOptions {
             target_regions: DEFAULT_TARGET_REGIONS,
             enable_inner_key_off: true,
             lightweight: true,
+            enable_encryption: false,
         }
     }
 }
@@ -515,12 +524,17 @@ fn test_restore_keyspace_impl(
 }
 
 fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
-    // keyspace_id, data_count, loop_count
-    let cases = [(1, 1, 1), (1, 100, options.loop_count), (2, 1, 1)];
+    let cases = [
+        // keyspace_id, data_count, loop_count
+        (1, 1, 1),
+        (1, 100, options.loop_count),
+        (2, 1, 1),
+    ];
     let max_data_count = cases.iter().map(|x| x.1).max().unwrap();
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let security_config = new_security_config();
+    let pd_wrapper = PdWrapper::new_test(1, &security_config, None);
     let mut cluster = ServerCluster::new_opt(
         alloc_node_id_vec(NODES_COUNT),
         |_, conf: &mut TikvConfig| {
@@ -534,6 +548,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.lightweight_backup = options.lightweight;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(32);
             conf.enable_inner_key_offset = options.enable_inner_key_off;
+            conf.security = security_config.clone();
         },
         pd_wrapper,
     );
@@ -548,8 +563,12 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     ));
 
     // Split keyspaces.
-    for keyspace_id in 0..=KEYSPACE_COUNT {
-        client.split(&get_keyspace_prefix(keyspace_id as u32));
+    for keyspace_id in 0..=KEYSPACE_COUNT as u32 {
+        if options.enable_encryption {
+            let cfg = KeyspaceEncryptionConfig { enabled: true };
+            pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
+        }
+        client.split(&get_keyspace_prefix(keyspace_id));
     }
     cluster.wait_pd_region_count(KEYSPACE_COUNT + 2);
 
@@ -581,6 +600,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
                 loop_idx,
                 &mut cluster,
                 &dfs_config,
+                security_config.clone(),
                 keyspace_id,
                 data_count,
                 options.lightweight,
@@ -598,6 +618,7 @@ fn test_restore_archived_keyspace_impl(
     loop_idx: usize,
     cluster: &mut ServerCluster,
     dfs_config: &DFSConfig,
+    security_config: SecurityConfig,
     keyspace_id: u32,
     data_count: usize,
     lightweight: bool,
@@ -613,6 +634,7 @@ fn test_restore_archived_keyspace_impl(
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        security: security_config.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -631,6 +653,7 @@ fn test_restore_archived_keyspace_impl(
         dfs: dfs_config.clone(),
         max_archive_file_size: 1024 * 32,
         dry_run: false,
+        security: security_config.clone(),
         ..Default::default()
     };
     archive_config.check_data_dir();
@@ -801,9 +824,22 @@ fn test_restore_archived_keyspace_impl(
             }
 
             for &file_id in &old_file_ids {
-                s3fs.delete_object(s3fs.file_key(file_id, FileType::Sst), file_id.to_string())
-                    .await
-                    .unwrap();
+                let mut err = None;
+                // There is no file type in archive, so we need to try all types.
+                for ftype in [FileType::Sst, FileType::TxnChunk] {
+                    let Err(e) = s3fs
+                        .delete_object(
+                            s3fs.file_key(file_id, ftype),
+                            format!("{}.{}", file_id, ftype.suffix()),
+                        )
+                        .await
+                    else {
+                        err = None;
+                        break;
+                    };
+                    err = Some(e);
+                }
+                assert!(err.is_none(), "err: {:?}", err.unwrap());
             }
         });
         let old_rlog_len = (deleted_old_wal_rlog_cnt - old_wal_chunks_len) / 2;
@@ -824,13 +860,17 @@ fn test_restore_archived_keyspace_impl(
             let snapshot_backup_ts = backup_ts_list[idx];
             let snapshot_backup_name =
                 backup::IncrementalBackupFile::from_backup_ts(snapshot_backup_ts).into_name();
+            let restore_config = RestoreConfig {
+                security: security_config.clone(),
+                ..Default::default()
+            };
             restore_keyspace::restore_keyspace(
                 keyspace_id,
                 keyspace_id,
                 &snapshot_backup_name,
                 None,
                 s3fs.clone(),
-                RestoreConfig::default(),
+                restore_config,
                 cluster.get_pd_client(),
                 runtime,
                 None,
