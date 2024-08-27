@@ -10,10 +10,7 @@ use bytes::Bytes;
 use encryption::DecrypterReader;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{
-    error,
-    mpsc::{bounded, Receiver},
-};
+use tikv_util::mpsc::{bounded, Receiver};
 
 use crate::error::{Error, Result};
 
@@ -177,7 +174,6 @@ impl MergeIterator {
     pub fn new(readers: Vec<KvPairsReader>, key_prefix: &[u8], new_client: bool) -> Result<Self> {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
-            error!("init reader");
             reader.next()?;
             heap.push(Box::new(reader));
         }
