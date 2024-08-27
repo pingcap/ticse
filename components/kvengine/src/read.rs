@@ -1158,7 +1158,7 @@ impl SnapAccessCore {
                     &mut val,
                     &other_lock_txn_files,
                 );
-                if !lock_val.is_deleted() {
+                if lock_val.is_valid() && !lock_val.is_deleted() {
                     let conflict_lock = Lock::parse(lock_val.get_value()).unwrap();
                     // Return outer key.
                     let mut key = self.data.prefix().to_vec();
