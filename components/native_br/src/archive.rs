@@ -976,7 +976,7 @@ pub struct ArchiveIndex {
     meta_address: ObjectAddress,
     store_metas: Vec<StoreMeta>,
     table_file_ids: Vec<u64>,
-    table_file_addresses: Vec<ObjectAddress>,
+    table_file_addrs: Vec<ObjectAddress>,
 }
 
 #[allow(dead_code)]
@@ -987,7 +987,7 @@ impl ArchiveIndex {
             meta_address,
             store_metas: Vec::new(),
             table_file_ids: Vec::new(),
-            table_file_addresses: Vec::new(),
+            table_file_addrs: Vec::new(),
         }
     }
 
@@ -997,7 +997,7 @@ impl ArchiveIndex {
 
     pub fn append_table_file_meta(&mut self, f: TableFile, file_address: ObjectAddress) {
         self.table_file_ids.push(f.id);
-        self.table_file_addresses.push(file_address);
+        self.table_file_addrs.push(file_address);
     }
 
     pub fn marshal(&self, buf: &mut Vec<u8>) {
@@ -1028,7 +1028,7 @@ impl ArchiveIndex {
             buf.put_u64_le(self.table_file_ids[i]);
         }
         for i in 0..num_file_ids {
-            self.table_file_addresses[i].marshal(buf);
+            self.table_file_addrs[i].marshal(buf);
         }
     }
 
@@ -1057,7 +1057,7 @@ impl ArchiveIndex {
             buf.put_u64_le(self.table_file_ids[i]);
         }
         for i in 0..num_file_ids {
-            self.table_file_addresses[i].marshal(buf);
+            self.table_file_addrs[i].marshal(buf);
         }
     }
 
@@ -1087,9 +1087,9 @@ impl ArchiveIndex {
         for _i in 0..num_file_ids {
             table_file_ids.push(buf.get_u64_le());
         }
-        let mut table_file_addresses = Vec::new();
+        let mut table_file_addrs = Vec::new();
         for _i in 0..num_file_ids {
-            table_file_addresses.push(ObjectAddress::unmarshal(buf));
+            table_file_addrs.push(ObjectAddress::unmarshal(buf));
             buf.advance(OBJECT_ADDR_SIZE);
         }
         Ok(Self {
@@ -1097,7 +1097,7 @@ impl ArchiveIndex {
             meta_address,
             store_metas: Vec::new(),
             table_file_ids,
-            table_file_addresses,
+            table_file_addrs,
         })
     }
 
@@ -1120,9 +1120,9 @@ impl ArchiveIndex {
         for _i in 0..num_file_ids {
             table_file_ids.push(buf.get_u64_le());
         }
-        let mut table_file_addresses = Vec::new();
+        let mut table_file_addrs = Vec::new();
         for _i in 0..num_file_ids {
-            table_file_addresses.push(ObjectAddress::unmarshal(buf));
+            table_file_addrs.push(ObjectAddress::unmarshal(buf));
             buf.advance(OBJECT_ADDR_SIZE);
         }
         Ok(Self {
@@ -1130,7 +1130,7 @@ impl ArchiveIndex {
             meta_address,
             store_metas,
             table_file_ids,
-            table_file_addresses,
+            table_file_addrs,
         })
     }
 }
@@ -1331,11 +1331,11 @@ impl ArchiveReader {
                 store_metas = archive_index.store_metas;
             }
 
-            let num_file_ids = archive_index.table_file_addresses.len();
+            let num_file_ids = archive_index.table_file_addrs.len();
             for i in 0..num_file_ids {
                 archive_addresses.insert(
                     archive_index.table_file_ids[i],
-                    ArchiveAddress::new(date.clone(), archive_index.table_file_addresses[i]),
+                    ArchiveAddress::new(date.clone(), archive_index.table_file_addrs[i]),
                 );
             }
         }
@@ -1480,10 +1480,8 @@ impl ArchiveReader {
                     .await
                     .map_err(|e| {
                         error!(
-                            "{}, file {:?}, archive addr {:?}",
-                            e.to_string(),
-                            f,
-                            archive_addr
+                            "get archived object failed: {:?}, file {:?}, archive addr {:?}",
+                            e, f, archive_addr
                         );
                         e
                     });
@@ -1497,10 +1495,8 @@ impl ArchiveReader {
                     .await
                     .map_err(|e| {
                         error!(
-                            "{}, file {:?}, archive addr {:?}",
-                            e.to_string(),
-                            f,
-                            archive_addr
+                            "create file failed: {:?}, file {:?}, archive addr {:?}",
+                            e, f, archive_addr
                         );
                         Error::DfsError(e)
                     });
@@ -1583,13 +1579,6 @@ mod tests {
         let get_file_id = |i: u64| i;
         let get_file_data =
             |file_id: u64| Bytes::from(b"x".repeat(100 + file_id as usize).to_vec());
-        let get_file_type = |file_id: u64| -> FileType {
-            if file_id % 2 == 0 {
-                FileType::Sst
-            } else {
-                FileType::TxnChunk
-            }
-        };
         s3fs.get_runtime().block_on(async {
             for i in 0..NUM_FILE_IDS {
                 let file_id = get_file_id(i);
@@ -1686,7 +1675,7 @@ mod tests {
 
         for i in 0..NUM_FILE_IDS as usize {
             let file_id = archive_index.table_file_ids[i];
-            let address = archive_index.table_file_addresses[i];
+            let address = archive_index.table_file_addrs[i];
             let archive_address = ArchiveAddress::new(format_date.clone(), address);
             let data = s3fs
                 .get_runtime()
@@ -1732,13 +1721,6 @@ mod tests {
         let get_wal_chunk = |j: u64| Bytes::from(b"r".repeat(j as usize + 11).to_vec());
         let get_num_file_ids = |j: u64| j + 3;
         let get_file_id = |j: u64, i: u64| j * 1000 + i + 200;
-        let get_file_type = |file_id: u64| -> FileType {
-            if file_id % 2 == 0 {
-                FileType::Sst
-            } else {
-                FileType::TxnChunk
-            }
-        };
         let get_file_data =
             |file_id: u64| Bytes::from(b"x".repeat(file_id as usize % 1000).to_vec());
         for j in 0..NUM_DATES {
@@ -1883,5 +1865,9 @@ mod tests {
         });
 
         oss.shutdown();
+    }
+
+    fn get_file_type(file_id: u64) -> FileType {
+        FileType::from_u8(file_id as u8 % 2).unwrap()
     }
 }

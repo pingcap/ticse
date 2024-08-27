@@ -572,7 +572,6 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     }
     cluster.wait_pd_region_count(KEYSPACE_COUNT + 2);
 
-    // Import basic data.
     for keyspace_id in 0..KEYSPACE_COUNT {
         let i_to_key = gen_keyspace_key(keyspace_id as u32);
 
@@ -582,6 +581,7 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             client.try_split(&i_to_key(max_data_count / 2), 5).unwrap();
         }
 
+        // Import basic data.
         client.put_kv(0..BASIC_DATA_COUNT, &i_to_key, i_to_val(BASIC_DATA_LEN));
     }
 
@@ -816,8 +816,8 @@ fn test_restore_archived_keyspace_impl(
             }
 
             for &file_id in &old_file_ids {
-                let mut err = None;
-                // There is no file type in archive, so we need to try all types.
+                let mut errs = vec![];
+                // There is no file type in archive, so we try all types.
                 for ftype in [FileType::Sst, FileType::TxnChunk] {
                     match s3fs
                         .delete_object(
@@ -827,15 +827,13 @@ fn test_restore_archived_keyspace_impl(
                         .await
                     {
                         Ok(_) => {
-                            err = None;
+                            errs.clear();
                             break;
                         }
-                        Err(e) => {
-                            err = Some(e);
-                        }
+                        Err(e) => errs.push(e),
                     }
                 }
-                assert!(err.is_none(), "err: {:?}", err.unwrap());
+                assert!(errs.is_empty(), "errs: {:?}", errs);
             }
         });
         let old_rlog_len = (deleted_old_wal_rlog_cnt - old_wal_chunks_len) / 2;

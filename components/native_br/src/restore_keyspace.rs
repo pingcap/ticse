@@ -41,7 +41,7 @@ use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
-use tikv_util::{box_err, merge_range::MergeRanges, mpsc, time::Instant, HandyRwLock};
+use tikv_util::{box_err, box_try, merge_range::MergeRanges, mpsc, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -1988,7 +1988,7 @@ impl BackupCluster {
 
     // Should be called after `load_shards`.
     fn collect_txn_chunks_in_wal(&mut self) -> Result<()> {
-        let mut total_txn_chunk_ids = Vec::new();
+        let mut total_chunk_ids = Vec::new();
 
         let master_key = self
             .dfs
@@ -2017,6 +2017,16 @@ impl BackupCluster {
                 let preprocessed_index = shard.raft_state.get_last_preprocessed_index();
                 let low_idx = applied_index + 1;
                 let high_idx = preprocessed_index + 1;
+                debug_assert!(
+                    low_idx <= high_idx,
+                    "invalid entry index, low_idx {}, high_idx {}",
+                    low_idx,
+                    high_idx
+                );
+                if low_idx >= high_idx {
+                    continue;
+                }
+
                 let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
                 rf_engine
                     .fetch_raft_entries_to(shard.peer_id, low_idx, high_idx, None, &mut entries)
@@ -2030,7 +2040,7 @@ impl BackupCluster {
                         )
                     })?;
 
-                let mut txn_chunk_ids = Vec::new();
+                let mut chunk_ids = Vec::new();
                 for e in entries {
                     if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
                         continue;
@@ -2044,23 +2054,23 @@ impl BackupCluster {
 
                     if let Some(custom) = rlog::get_custom_log(&req) {
                         if custom.is_txn_file_ref() {
-                            let mut txn_file_ref = custom.get_txn_file_ref().unwrap();
-                            txn_chunk_ids.extend(txn_file_ref.take_chunk_ids());
+                            let mut txn_file_ref = box_try!(custom.get_txn_file_ref());
+                            chunk_ids.extend(txn_file_ref.take_chunk_ids());
                         }
                     }
                 }
 
-                if !txn_chunk_ids.is_empty() {
+                if !chunk_ids.is_empty() {
                     info!("{} collect txn chunks in wal [{}, {})", tag, low_idx, high_idx;
-                        "chunk_ids" => ?txn_chunk_ids);
-                    total_txn_chunk_ids.extend(txn_chunk_ids);
+                        "chunk_ids" => ?chunk_ids);
+                    total_chunk_ids.extend(chunk_ids);
                 }
             }
         }
 
-        total_txn_chunk_ids.sort();
-        total_txn_chunk_ids.dedup();
-        self.txn_chunk_ids_in_wal = Some(total_txn_chunk_ids);
+        total_chunk_ids.sort();
+        total_chunk_ids.dedup();
+        self.txn_chunk_ids_in_wal = Some(total_chunk_ids);
         Ok(())
     }
 }
