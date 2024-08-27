@@ -341,15 +341,16 @@ mod tests {
     use crate::task::{flush_to_local_file, TaskContext};
 
     #[test]
-    fn test_kv_pair_reader() {
+    fn test_kv_pairs_reader() {
         let kv_pairs = vec![
             KvPair::new(Bytes::from("k1"), Bytes::from("v1"), Bytes::from("")),
             KvPair::new(Bytes::from("k3"), Bytes::from("v3"), Bytes::from("")),
             KvPair::new(Bytes::from("k2"), Bytes::from("v2"), Bytes::from("")),
         ];
-        let path = current_dir()
-            .unwrap()
-            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let path = current_dir().unwrap().join(format!(
+            "test_kv_pairs_reader_{}",
+            Utc::now().timestamp_millis()
+        ));
         let mut reader = generate_reader(kv_pairs, path.clone(), 12);
         reader.next().unwrap();
         assert_eq!("k1".as_bytes(), reader.key());
@@ -376,9 +377,10 @@ mod tests {
             KvPair::new(Bytes::from("k7"), Bytes::from("v7"), Bytes::from("")),
             KvPair::new(Bytes::from("k8"), Bytes::from("v8"), Bytes::from("")),
         ];
-        let path0 = current_dir()
-            .unwrap()
-            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let path0 = current_dir().unwrap().join(format!(
+            "test_merge_iterator_{}",
+            Utc::now().timestamp_millis()
+        ));
         let reader0 = generate_reader(kv_pairs0, path0.clone(), 12);
         sleep(Duration::from_millis(3));
 
@@ -387,9 +389,10 @@ mod tests {
             KvPair::new(Bytes::from("k3"), Bytes::from("v3"), Bytes::from("")),
             KvPair::new(Bytes::from("k6"), Bytes::from("v6"), Bytes::from("")),
         ];
-        let path1 = current_dir()
-            .unwrap()
-            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let path1 = current_dir().unwrap().join(format!(
+            "test_merge_iterator_{}",
+            Utc::now().timestamp_millis()
+        ));
         let reader1 = generate_reader(kv_pairs1, path1.clone(), 12);
         sleep(Duration::from_millis(3));
 
@@ -398,9 +401,10 @@ mod tests {
             KvPair::new(Bytes::from("k5"), Bytes::from("v5"), Bytes::from("")),
             KvPair::new(Bytes::from("k2"), Bytes::from("v2"), Bytes::from("")),
         ];
-        let path2 = current_dir()
-            .unwrap()
-            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let path2 = current_dir().unwrap().join(format!(
+            "test_merge_iterator_{}",
+            Utc::now().timestamp_millis()
+        ));
         let reader2 = generate_reader(kv_pairs2, path2.clone(), 12);
 
         let mut merge_iter =
