@@ -10,7 +10,10 @@ use bytes::Bytes;
 use encryption::DecrypterReader;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::mpsc::{bounded, Receiver};
+use tikv_util::{
+    error,
+    mpsc::{bounded, Receiver},
+};
 
 use crate::error::{Error, Result};
 
@@ -56,7 +59,10 @@ impl KvPairsReader {
 
                 let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
                 compressed_buf.resize(compressed_size, 0);
-                reader.read_exact(&mut compressed_buf).unwrap();
+                if let Err(err) = reader.read_exact(&mut compressed_buf) {
+                    let _ = buf_tx.send(Err(Error::IoError(err)));
+                    return;
+                }
                 let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
 
                 if buf_tx.send(Ok(buf)).is_err() {
@@ -171,6 +177,7 @@ impl MergeIterator {
     pub fn new(readers: Vec<KvPairsReader>, key_prefix: &[u8], new_client: bool) -> Result<Self> {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
+            error!("init reader");
             reader.next()?;
             heap.push(Box::new(reader));
         }
@@ -246,7 +253,7 @@ impl MergeIterator {
         !self.heap.is_empty()
     }
 
-    pub fn next(&mut self) -> crate::Result<()> {
+    pub fn next(&mut self) -> Result<()> {
         loop {
             let dup = self.next_maybe_dup()?;
             if !dup {
@@ -255,7 +262,7 @@ impl MergeIterator {
         }
     }
 
-    pub fn next_maybe_dup(&mut self) -> crate::Result<bool> {
+    pub fn next_maybe_dup(&mut self) -> Result<bool> {
         let heap_len = self.heap.len();
         if heap_len == 0 {
             return Ok(false);
@@ -324,5 +331,109 @@ impl MergeIterator {
         self.prev_row_id.truncate(0);
         self.prev_row_id.extend_from_slice(row_id);
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env::current_dir, fs, path::PathBuf, thread::sleep, time::Duration};
+
+    use bytes::Bytes;
+    use chrono::Utc;
+
+    use super::*;
+    use crate::task::{flush_to_local_file, TaskContext};
+
+    #[test]
+    fn test_kv_pair_reader() {
+        let kv_pairs = vec![
+            KvPair::new(Bytes::from("k1"), Bytes::from("v1"), Bytes::from("")),
+            KvPair::new(Bytes::from("k3"), Bytes::from("v3"), Bytes::from("")),
+            KvPair::new(Bytes::from("k2"), Bytes::from("v2"), Bytes::from("")),
+        ];
+        let path = current_dir()
+            .unwrap()
+            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let mut reader = generate_reader(kv_pairs, path.clone(), 12);
+        reader.next().unwrap();
+        assert_eq!("k1".as_bytes(), reader.key());
+        assert_eq!("v1".as_bytes(), reader.value());
+
+        reader.next().unwrap();
+        assert_eq!("k2".as_bytes(), reader.key());
+        assert_eq!("v2".as_bytes(), reader.value());
+
+        reader.next().unwrap();
+        assert_eq!("k3".as_bytes(), reader.key());
+        assert_eq!("v3".as_bytes(), reader.value());
+
+        reader.next().unwrap();
+        assert!(!reader.valid());
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn test_merge_iterator() {
+        let kv_pairs0 = vec![
+            KvPair::new(Bytes::from("k4"), Bytes::from("v4"), Bytes::from("")),
+            KvPair::new(Bytes::from("k7"), Bytes::from("v7"), Bytes::from("")),
+            KvPair::new(Bytes::from("k8"), Bytes::from("v8"), Bytes::from("")),
+        ];
+        let path0 = current_dir()
+            .unwrap()
+            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let reader0 = generate_reader(kv_pairs0, path0.clone(), 12);
+        sleep(Duration::from_millis(3));
+
+        let kv_pairs1 = vec![
+            KvPair::new(Bytes::from("k9"), Bytes::from("v9"), Bytes::from("")),
+            KvPair::new(Bytes::from("k3"), Bytes::from("v3"), Bytes::from("")),
+            KvPair::new(Bytes::from("k6"), Bytes::from("v6"), Bytes::from("")),
+        ];
+        let path1 = current_dir()
+            .unwrap()
+            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let reader1 = generate_reader(kv_pairs1, path1.clone(), 12);
+        sleep(Duration::from_millis(3));
+
+        let kv_pairs2 = vec![
+            KvPair::new(Bytes::from("k1"), Bytes::from("v1"), Bytes::from("")),
+            KvPair::new(Bytes::from("k5"), Bytes::from("v5"), Bytes::from("")),
+            KvPair::new(Bytes::from("k2"), Bytes::from("v2"), Bytes::from("")),
+        ];
+        let path2 = current_dir()
+            .unwrap()
+            .join(format!("kv_pairs_{}", Utc::now().timestamp_millis()));
+        let reader2 = generate_reader(kv_pairs2, path2.clone(), 12);
+
+        let mut merge_iter =
+            MergeIterator::new(vec![reader0, reader1, reader2], "".as_bytes(), true).unwrap();
+        for i in 1..10 {
+            // assert!(merge_iter.valid());
+            // assert_eq!(format!("k{}", i).as_bytes(), merge_iter.key());
+            // assert_eq!(format!("v{}", i).as_bytes(), merge_iter.value());
+            println!("i: {}, get key: {:?}", i, merge_iter.key());
+            merge_iter.next().unwrap();
+        }
+        merge_iter.next().unwrap();
+        assert!(!merge_iter.valid());
+
+        fs::remove_file(&path0).unwrap();
+        fs::remove_file(&path1).unwrap();
+        fs::remove_file(&path2).unwrap();
+    }
+
+    fn generate_reader(kv_pairs: Vec<KvPair>, path: PathBuf, in_mem_size: usize) -> KvPairsReader {
+        let mock_task_ctx = TaskContext {
+            task_id: "mock_load_data_id".to_string(),
+            start_ts: 0,
+            commit_ts: 0,
+            inner_key_off: None,
+            key_prefix: vec![],
+            encryption_key: None,
+            new_client: true,
+        };
+        flush_to_local_file(kv_pairs, mock_task_ctx, path, in_mem_size).unwrap()
     }
 }

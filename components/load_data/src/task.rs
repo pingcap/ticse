@@ -623,8 +623,7 @@ impl LoadTaskWorker {
                             - self.readers.len()
                             - self.unhandled_readers.len();
                         let check_point_store_mutex = Arc::clone(&self.check_point_store);
-                        let mut check_point_store_guard =
-                            check_point_store_mutex.lock().unwrap();
+                        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
                         let _ = self.recv_reader(recv_count, &mut check_point_store_guard);
                     }
                     return;
@@ -1776,7 +1775,7 @@ fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -
     matched
 }
 
-fn flush_to_local_file(
+pub fn flush_to_local_file(
     mut kv_pairs: Vec<KvPair>,
     task_ctx: TaskContext,
     path: PathBuf,
