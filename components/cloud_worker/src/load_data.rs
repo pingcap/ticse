@@ -503,7 +503,7 @@ impl LoadDataManager {
             })
             .unwrap();
 
-        std::thread::spawn(async move || {
+        tokio::spawn(async {
             fut.await.unwrap();
         });
         if scheduler.get_handled_chunk(&writer_id) != chunk_id - 1 {
