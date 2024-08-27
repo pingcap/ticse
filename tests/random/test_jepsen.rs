@@ -323,7 +323,7 @@ async fn verify_bank_accounts(
         if let Some(kv_engines) = kv_engines {
             print_kv_engines(kv_engines);
         }
-        kvengine::print_snap_history();
+        kvengine::debug::print_snap_history();
 
         panic!(
             "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}, sum2: {} (tso:{}), sum3: {} (tso:{})",
