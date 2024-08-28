@@ -570,7 +570,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     /// tikv-worker uses this to load data.
-    fn split_regions(&self, _keys: Vec<Vec<u8>>) -> BoxFuture<Result<Vec<u64>>> {
+    fn split_regions(&self, _keys: Vec<Vec<u8>>) -> BoxFuture<'_, Result<Vec<u64>>> {
         unimplemented!();
     }
 
@@ -578,7 +578,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         &self,
         keys: Vec<Vec<u8>>,
         timeout: Duration,
-    ) -> BoxFuture<Result<Vec<u64>>> {
+    ) -> BoxFuture<'_, Result<Vec<u64>>> {
         let timer = GLOBAL_TIMER_HANDLE.clone();
         let start = Instant::now_coarse();
         let mut retry_ms = 0;
