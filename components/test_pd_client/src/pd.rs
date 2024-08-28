@@ -1794,7 +1794,7 @@ impl PdClient for TestPdClient {
     // The number of returned region_ids would be less then number of keys.
     // Since split_regions is not an atomic operation, a latter splitted region
     // would has the same region id with a former one.
-    fn split_regions(&self, keys: Vec<Vec<u8>>) -> BoxFuture<Result<Vec<u64>>> {
+    fn split_regions(&self, keys: Vec<Vec<u8>>) -> BoxFuture<'_, Result<Vec<u64>>> {
         let mut keys_set: HashSet<Vec<u8>> = HashSet::from_iter(keys);
         let mut region_ids: HashSet<u64> = HashSet::default();
 
