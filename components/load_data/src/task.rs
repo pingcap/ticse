@@ -57,6 +57,8 @@ use crate::{
     },
 };
 
+const DEFAULT_MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024; // 256MB
+const DEFAULT_FLUSH_BATCH_SIZE: usize = 8 * 1024 * 1024; // 8MB
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
@@ -177,6 +179,8 @@ pub struct LoadTaskStates {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct LoadDataConfig {
+    pub max_in_mem_size: usize,
+    pub flush_batch_size: usize,
     pub block_size: usize,
     pub sst_file_size: usize,
     pub region_size: usize,
@@ -189,6 +193,8 @@ pub struct LoadDataConfig {
 impl Default for LoadDataConfig {
     fn default() -> Self {
         Self {
+            max_in_mem_size: DEFAULT_MAX_IN_MEM_SIZE,
+            flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE,
             block_size: DEFAULT_BLOCK_SIZE,
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
@@ -222,7 +228,6 @@ pub struct LoadDataContext {
     pub dfs: Arc<dyn dfs::Dfs>,
     pub pd: Arc<dyn PdClient>,
     pub runtime: Arc<tokio::runtime::Runtime>,
-    pub max_in_mem_size: usize,
     pub master_key: MasterKey,
 }
 
@@ -774,7 +779,7 @@ impl LoadTaskWorker {
 
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        if self.in_mem_size > self.ctx.max_in_mem_size {
+        if self.in_mem_size > self.config.max_in_mem_size {
             self.flush_mem_buf();
             if self.file_idx
                 > self.readers.len()
@@ -1003,6 +1008,7 @@ impl LoadTaskWorker {
         let task_ctx = self.task_ctx.clone();
         let file_path = self.file_path(self.file_idx);
         let in_mem_size = self.in_mem_size;
+        let batch_size = self.config.flush_batch_size;
         let handled_chunk_ids = self.scheduler.get_handled_chunks();
         let file_idx = self.file_idx;
         self.in_mem_size = 0;
@@ -1011,7 +1017,7 @@ impl LoadTaskWorker {
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
-            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
+            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size, batch_size);
             info!(
                 "{} flush to local file {} takes {:?}",
                 task_id,
@@ -1780,6 +1786,7 @@ pub fn flush_to_local_file(
     task_ctx: TaskContext,
     path: PathBuf,
     in_mem_size: usize,
+    batch_size: usize,
 ) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
@@ -1819,7 +1826,7 @@ pub fn flush_to_local_file(
         buf.put_u16_le(pair.row_id.len() as u16);
         buf.extend_from_slice(pair.row_id.chunk());
 
-        if buf.len() >= 8 * 1024 * 1024 {
+        if buf.len() >= batch_size {
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
             writer.write_all(&compressed_size.to_le_bytes())?;
             writer.write_all(&compressed_buf)?;
