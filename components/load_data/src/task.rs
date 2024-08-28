@@ -1017,7 +1017,13 @@ impl LoadTaskWorker {
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
-            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size, batch_size);
+            let res = flush_to_local_file(
+                kv_pairs,
+                task_ctx,
+                file_path.clone(),
+                in_mem_size,
+                batch_size,
+            );
             info!(
                 "{} flush to local file {} takes {:?}",
                 task_id,
