@@ -147,6 +147,7 @@ impl TxnFileChunk {
         end: &[u8],
     ) -> (Option<Bytes> /* first data key */, bool) {
         let is_in_range = |pos| self.keys.get(pos).is_some_and(|k: &Bytes| k.as_ref() < end);
+        let is_primary = |pos| pos == 0 && self.keys[pos] == primary;
         let is_op_for_write = |op| {
             op != kvrpcpb::Op::CheckNotExists
                 && op != kvrpcpb::Op::Lock
@@ -155,15 +156,11 @@ impl TxnFileChunk {
 
         let mut pos = search(self.keys.len(), |i| self.keys[i].as_ref() >= start);
         if is_in_range(pos) {
-            // Always return primary as first data key if it's in range.
-            // The `op` of primary would not be for write.
-            if start <= primary.as_ref() && primary.as_ref() < end {
-                return (Some(primary.clone()), true);
-            }
-
             let mut first_data_key = None;
             loop {
-                if is_op_for_write(self.ops[pos]) {
+                // Always return primary as first data key if it's in range.
+                // The `op` of primary would not be for write.
+                if is_primary(pos) || is_op_for_write(self.ops[pos]) {
                     first_data_key = Some(self.keys[pos].clone());
                     break;
                 }
