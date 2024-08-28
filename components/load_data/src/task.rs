@@ -1263,10 +1263,11 @@ impl LoadTaskWorker {
                 break;
             }
 
-            let result = self
-                .ctx
-                .runtime
-                .block_on(self.ctx.pd.split_regions(unprocessed_keys.clone()));
+            let result = self.ctx.runtime.block_on(
+                self.ctx
+                    .pd
+                    .split_regions_with_retry(unprocessed_keys.clone(), Duration::from_secs(60)),
+            );
             match result {
                 Err(e) => {
                     error!("{} split failed {:?}", self.task_ctx.task_id, e);
