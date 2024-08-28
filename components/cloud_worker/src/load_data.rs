@@ -7,6 +7,7 @@ use cloud_encryption::MasterKey;
 use dashmap::{mapref::entry::Entry, DashMap};
 use http::{header, Method, Response, StatusCode};
 use hyper::Body;
+use slog::log;
 use kvengine::{
     dfs,
     table::{ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
@@ -26,7 +27,7 @@ use load_data::{
 };
 use pd_client::PdClient;
 use tikv_util::{debug, info};
-
+use tikv_util::time::InstantExt;
 use crate::{
     common::{get_body, get_param, make_response},
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
@@ -493,6 +494,7 @@ impl LoadDataManager {
     ) -> PutChunkResult {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         let (cb, fut) = tikv_util::future::paired_future_callback();
+        let start = std::time::Instant::now();
         scheduler
             .sender
             .send(LoadTaskMsg::AddChunk {
@@ -502,7 +504,21 @@ impl LoadDataManager {
                 cb,
             })
             .unwrap();
-        fut.await.unwrap()
+        info!(
+            "put chunk send {}-{} cost {:?}",
+            writer_id,
+            chunk_id,
+            start.saturating_elapsed()
+        );
+        let start = std::time::Instant::now();
+        let res = fut.await.unwrap();
+        info!(
+            "put chunk wait {}-{} cost {:?}",
+            writer_id,
+            chunk_id,
+            start.saturating_elapsed()
+        );
+        res
     }
 
     pub(crate) fn delete(&self, task_id: &str) {

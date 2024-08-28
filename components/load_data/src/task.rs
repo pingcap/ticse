@@ -33,6 +33,7 @@ use protobuf::Message;
 use rfengine::compress_lz4;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
+use slog::log;
 use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
@@ -501,6 +502,12 @@ impl LoadTaskWorker {
                         }
                     }
                     let elapsed = start_time.elapsed();
+                    info!(
+                        "add chunk {}-{} cost {:?}",
+                        writer_id,
+                        chunk_id,
+                        elapsed
+                    );
                     LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS
                         .with_label_values(&[&self.task_ctx.task_id])
                         .inc_by(elapsed.as_millis() as u64);
@@ -722,6 +729,7 @@ impl LoadTaskWorker {
         // call `cb` early to avoid waiting for flush
         cb(put_chunk_res);
 
+        let start = Instant::now();
         if self.task_ctx.inner_key_off.is_none() {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
@@ -764,21 +772,48 @@ impl LoadTaskWorker {
             self.kv_pairs.push(KvPair::new(inner_key, val, row_id));
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
+        info!(
+                  "parse pairs {}-{} cost {:?}",
+                    writer_id,
+                    chunk_id,
+                    start.saturating_elapsed()
+                );
 
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
         if self.in_mem_size > self.ctx.max_in_mem_size {
+            let start = Instant::now();
             self.flush_mem_buf();
+            info!(
+                  "flush_mem_buf {}-{} cost {:?}",
+                    writer_id,
+                    chunk_id,
+                    start.saturating_elapsed()
+                );
             if self.file_idx
                 > self.readers.len()
                     + self.reader_errs.len()
                     + self.unhandled_readers.len()
                     + FLUSH_FILE_CONCURRENCY
             {
+                let start = Instant::now();
                 self.recv_reader(1, &mut check_point_store_guard)?;
+                info!(
+                  "recv_reader {}-{} cost {:?}",
+                    writer_id,
+                    chunk_id,
+                    start.saturating_elapsed()
+                );
             }
         }
+        let start = Instant::now();
         self.try_recv_reader(&mut check_point_store_guard)?;
+        info!(
+                  "try_recv_reader {}-{} cost {:?}",
+                    writer_id,
+                    chunk_id,
+                    start.saturating_elapsed()
+                );
         Ok(())
     }
 
