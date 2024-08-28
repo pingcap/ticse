@@ -24,7 +24,7 @@ use crate::{generate_random_string, i_to_key, LOAD_DATA_COUNTER, TABLE_COUNTER};
 
 const MAX_IN_MEM_SIZE: usize = 10 * 1024; // 10KiB
 const COMPRESSION_TYPE: u8 = ZSTD_COMPRESSION;
-const LOAD_DATA_TIMEOUT: Duration = Duration::from_secs(30);
+const LOAD_DATA_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn spawn_load_data(
     pd_client: Arc<dyn PdClient>,

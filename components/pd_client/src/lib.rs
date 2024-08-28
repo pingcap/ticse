@@ -26,14 +26,17 @@ use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Dura
 use async_trait::async_trait;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use dashmap::DashMap;
-use futures::future::BoxFuture;
+use futures::{compat::Future01CompatExt, future::BoxFuture};
 use grpcio::ClientSStreamReceiver;
 use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
-use tikv_util::time::{Instant, UnixSecs};
+use tikv_util::{
+    time::{Instant, UnixSecs},
+    timer::GLOBAL_TIMER_HANDLE,
+};
 use txn_types::TimeStamp;
 
 pub use self::{
@@ -567,8 +570,33 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     /// tikv-worker uses this to load data.
-    fn split_regions(&self, _keys: Vec<Vec<u8>>) -> PdFuture<Vec<u64>> {
+    fn split_regions(&self, _keys: Vec<Vec<u8>>) -> BoxFuture<Result<Vec<u64>>> {
         unimplemented!();
+    }
+
+    fn split_regions_with_retry(
+        &self,
+        keys: Vec<Vec<u8>>,
+        timeout: Duration,
+    ) -> BoxFuture<Result<Vec<u64>>> {
+        let timer = GLOBAL_TIMER_HANDLE.clone();
+        let start = Instant::now_coarse();
+        let mut retry_ms = 0;
+        Box::pin(async move {
+            loop {
+                match self.split_regions(keys.clone()).await {
+                    Ok(region_ids) => return Ok(region_ids),
+                    Err(e) => {
+                        if start.saturating_elapsed() >= timeout {
+                            return Err(e);
+                        }
+                        retry_ms += 100;
+                        let deadline = std::time::Instant::now() + Duration::from_millis(retry_ms);
+                        timer.delay(deadline).compat().await.unwrap();
+                    }
+                }
+            }
+        })
     }
 
     fn split_and_scatter_regions(&self, _keys: Vec<Vec<u8>>) -> PdFuture<()> {
