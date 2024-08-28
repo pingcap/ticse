@@ -399,7 +399,7 @@ impl LoadTaskWorker {
         ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
                                                                    * Option<keyspace_id>) */
     ) -> Self {
-        let (sender, receiver) = tikv_util::mpsc::bounded(1024);
+        let (sender, receiver) = tikv_util::mpsc::bounded(180);
         let mut states = LoadTaskStates::default();
         let mut writers = WritersStates::default();
         let mut file_idx = 0;
