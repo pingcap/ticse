@@ -2014,9 +2014,9 @@ impl BackupCluster {
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));
 
                 let applied_index = snap.get_data_sequence();
-                let preprocessed_index = shard.raft_state.get_last_preprocessed_index();
+                let commit_index = shard.raft_state.get_commit();
                 let low_idx = applied_index + 1;
-                let high_idx = preprocessed_index + 1;
+                let high_idx = commit_index + 1;
                 debug_assert!(
                     low_idx <= high_idx,
                     "invalid entry index, low_idx {}, high_idx {}",
