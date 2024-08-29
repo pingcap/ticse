@@ -31,7 +31,7 @@ pub struct KvPairsReader {
     val_buf: Vec<u8>,
     row_id_buf: Vec<u8>,
     val_base_len: usize,
-    count: usize,
+    pub(crate) count: usize,
     idx: usize,
     buf_reader: BufReader<DecrypterReader<File>>,
 }
