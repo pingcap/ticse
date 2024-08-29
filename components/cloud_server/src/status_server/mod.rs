@@ -35,7 +35,7 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::{dfs::DFSConfig, Shard, ShardStats};
+use kvengine::{dfs::DFSConfig, encode_snapshot_to_bytes, Shard, ShardStats};
 use kvproto::raft_serverpb::StoreIdent;
 use online_config::OnlineConfig;
 use openssl::{
@@ -506,6 +506,46 @@ impl StatusServer {
             }
             Err(err) => Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         }
+    }
+
+    // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx
+    // dump kvengine shard snapshot with start_ts
+    async fn dump_kvengine_snapshot(
+        req: Request<Body>,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let path = req.uri().path();
+        let last = get_last_path_segment(path);
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if !query_pairs.contains_key("start_ts") {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "start_ts is required".to_string(),
+            ));
+        }
+        let snap_data = u64::from_str(last)
+            .map(|id| {
+                engine
+                    .get_shard(id)
+                    .map(|shard| {
+                        let snap_access = shard.new_snap_access();
+                        let outer_ranges =
+                            vec![(shard.outer_start.clone(), shard.outer_end.clone())];
+                        let start_ts =
+                            u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap_or(u64::MAX);
+                        let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
+                        let (_, meta_data) = shard.new_snap_access().marshal(
+                            &[(shard.outer_start.clone(), shard.outer_end.clone())],
+                            false,
+                            false,
+                        );
+                        encode_snapshot_to_bytes(&mem_data, &meta_data)
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        Ok(Response::builder().body(Body::from(snap_data)).unwrap())
     }
 
     async fn dump_kvengine_meta(
@@ -1677,7 +1717,9 @@ impl StatusServer {
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
-                                if path.starts_with("/kvengine/meta/") {
+                                if path.starts_with("/kvengine/snapshot/") {
+                                    Self::dump_kvengine_snapshot(req, engine).await
+                                } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, engine).await
                                 } else {
                                     Self::dump_kvengine_stats(req, engine).await
