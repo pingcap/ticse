@@ -502,15 +502,22 @@ impl LoadDataManager {
                 cb,
             })
             .unwrap();
-        let start = Instant::now();
-        let res = fut.await.unwrap();
-        info!(
-            "put chunk wait {}-{} cost {:?}",
-            writer_id,
-            chunk_id,
-            start.saturating_elapsed()
-        );
-        res
+        // let start = Instant::now();
+        // let res = fut.await.unwrap();
+        // info!(
+        //     "put chunk wait {}-{} cost {:?}",
+        //     writer_id,
+        //     chunk_id,
+        //     start.saturating_elapsed()
+        // );
+        // res
+        PutChunkResult{
+            handled_chunk_id: chunk_id,
+            flushed_chunk_id: chunk_id,
+            canceled: scheduler.is_canceled(),
+            finished: scheduler.is_finished(),
+            error: scheduler.error_msg(),
+        }
     }
 
     pub(crate) fn delete(&self, task_id: &str) {
