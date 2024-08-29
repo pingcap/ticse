@@ -27,11 +27,11 @@ const TIDB_TXN_RETRYABLE_MARK: &str = "[try again later]";
 const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     TIDB_TXN_RETRYABLE_MARK,
     "Write conflict",
-    "9005 (HY000): Region is unavailable", // Happens when region merged but PD is low.
-    "Deadlock found",                      // TODO: verify this error
-    "8027 (HY000): Information schema is out of date", // TODO: verify this error
-    "1205 (HY000): Lock wait timeout exceeded", // TODO: verify this error
-    "1105 (HY000): tikv aborts txn",       // TODO: verify this error
+    "Region is unavailable", // Happens when region merged but PD is low.
+    "Deadlock found",        // TODO: verify this error
+    "Information schema is out of date", // TODO: verify this error
+    "Lock wait timeout exceeded", // TODO: verify this error
+    "tikv aborts txn",       // TODO: verify this error
 ];
 
 const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -538,5 +538,22 @@ impl Drop for Transaction {
             };
             let _ = tokio::spawn(task);
         }
+    }
+}
+
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn test_is_error_retryable() {
+        let res: Result<()> = Err(sqlx::Error::Io(io::Error::new(
+            io::ErrorKind::Other,
+            "test",
+        )))
+        .context("io");
+        let Err(err) = res else { panic!("unexpect") };
+        assert!(is_error_retryable(&err));
     }
 }
