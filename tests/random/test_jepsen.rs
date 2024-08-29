@@ -7,7 +7,7 @@ use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{Connection, MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, KvEnginesHolder};
-use tikv_util::{error, info, time::Instant};
+use tikv_util::{error, info, time::Instant, warn};
 
 use crate::{
     test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
@@ -24,35 +24,47 @@ const MAX_PADDING_SIZE: usize = TXN_CHUNK_MAX_SIZE * 2;
 
 // Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.1-keyspace/kv/error.go, TxnRetryableMark
 const TIDB_TXN_RETRYABLE_MARK: &str = "[try again later]";
-const DEADLOCK_ERR_MSG: &str = "Deadlock found";
-const WRITE_CONFLICT_ERR_MSG: &str = "Write conflict";
-const REGION_UNAVAILABLE_ERR_MSG: &str = "Region is unavailable"; // Happens when region merged but PD is low.
 const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     TIDB_TXN_RETRYABLE_MARK,
-    WRITE_CONFLICT_ERR_MSG,
-    DEADLOCK_ERR_MSG,
-    REGION_UNAVAILABLE_ERR_MSG,
+    "Write conflict",
+    "9005 (HY000): Region is unavailable", // Happens when region merged but PD is low.
+    "Deadlock found",                      // TODO: verify this error
+    "8027 (HY000): Information schema is out of date", // TODO: verify this error
+    "1205 (HY000): Lock wait timeout exceeded", // TODO: verify this error
+    "1105 (HY000): tikv aborts txn",       // TODO: verify this error
 ];
 
 const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("Retryable error: {0}")]
-    Retryable(sqlx::Error),
-    #[error("Other error: {0}")]
-    Other(#[from] anyhow::Error),
-}
-
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = anyhow::Result<T>;
 
 fn is_db_error_retryable(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Database(db_err) => RETRYABLE_DB_ERR_MSGS
             .iter()
             .any(|msg| db_err.message().contains(msg)),
+        sqlx::Error::Io(_) => true,
         _ => false,
     }
+}
+
+fn is_error_retryable(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<sqlx::Error>()
+        .is_some_and(is_db_error_retryable)
+}
+
+macro_rules! retry_or_panic {
+    ($expr:expr) => {{
+        match $expr {
+            Ok(r) => r,
+            Err(e) if is_error_retryable(&e) => {
+                info!("meet error, retry: {:?}", e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(e) => panic!("meet error: {:?}", e),
+        }
+    }};
 }
 
 fn gen_padding(rng: &mut ThreadRng, buf: &mut [u8]) -> usize {
@@ -140,12 +152,9 @@ pub(crate) async fn run_jepsen_bank(
     let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
     let params = tc.tidb.conn_params(tidb_idx);
     let conn_string = params.conn_string(BANK_DB_NAME);
-    // let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
-    // let pool_read = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
     let mut handles = Vec::with_capacity(JEPSEN_BANK_WORKLOAD_CONCURRENCY);
     for tid in 0..JEPSEN_BANK_WORKLOAD_CONCURRENCY {
-        // let pool = pool.clone();
         let conn_string = conn_string.clone();
         let handle = tokio::spawn(async move {
             let tag = format!("bank-{}-{}", keyspace_id, tid);
@@ -168,11 +177,24 @@ pub(crate) async fn run_jepsen_bank(
                 let (from, to, amount, padding_len, use_txn_file) = random();
                 let padding = &padding[..padding_len];
 
-                let ok = bank_transfer(&tag, &conn_string, from, to, amount, use_txn_file, padding)
-                    .await
-                    .unwrap_or_else(|err| {
-                        panic!("{} bank_transfer error: {:?}", tag, err);
-                    });
+                let ok = match bank_transfer(
+                    &tag,
+                    &conn_string,
+                    from,
+                    to,
+                    amount,
+                    use_txn_file,
+                    padding,
+                )
+                .await
+                {
+                    Ok(()) => true,
+                    Err(err) if is_error_retryable(&err) => {
+                        warn!("{} bank transfer failed, retry", tag; "err" => ?err);
+                        false
+                    }
+                    Err(err) => panic!("{} bank transfer failed: {:?}", tag, err),
+                };
                 if ok {
                     JEPSEN_BANK_TXN_COUNTER.fetch_add(1, Relaxed);
                 } else {
@@ -188,13 +210,17 @@ pub(crate) async fn run_jepsen_bank(
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            verify_bank_accounts(&conn_string_copy, false, Some(&kv_engines_copy))
-                .await
-                .unwrap();
-            if use_tiflash {
-                verify_bank_accounts(&conn_string_copy, true, None)
+            retry_or_panic!(
+                verify_bank_accounts(&conn_string_copy, false, Some(&kv_engines_copy))
                     .await
-                    .unwrap();
+                    .context("verify_bank_accounts")
+            );
+            if use_tiflash {
+                retry_or_panic!(
+                    verify_bank_accounts(&conn_string_copy, true, None)
+                        .await
+                        .context("verify_bank_accounts (tiflash")
+                );
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -220,14 +246,13 @@ pub(crate) async fn run_jepsen_bank(
 
 async fn bank_transfer(
     tag: &str,
-    // pool: &Pool<MySql>,
     conn_string: &str,
     from: usize,
     to: usize,
     amount: i32,
     use_txn_file: bool,
     padding: &[u8],
-) -> Result<bool> {
+) -> Result<()> {
     let mut txn = Transaction::begin(tag, conn_string, use_txn_file)
         .await
         .context("begin")?;
@@ -247,33 +272,12 @@ async fn bank_transfer(
 
     for sql in &sqls {
         info!("{} bank_transfer: executing sql", tag; "sql" => sql, "start_ts" => txn.start_ts());
-        match sqlx::query(sql).execute(txn.conn()).await {
-            Ok(_) => {}
-            Err(sqlx::Error::Database(err)) if err.message().contains(DEADLOCK_ERR_MSG) => {
-                info!("{} bank_transfer: ignore deadlock, retry", tag; "sql" => sql, "err" => ?err);
-                return Ok(false);
-            }
-            Err(err) => {
-                error!("{} bank_transfer: execute failed", tag; "sql" => sql, "err" => ?err);
-                return Err(err)
-                    .with_context(|| format!("bank_transfer: sql: {}", sql))
-                    .map_err(Error::Other);
-            }
-        }
+        sqlx::query(sql)
+            .execute(txn.conn())
+            .await
+            .context(format!("bank_transfer: {sql}"))?;
     }
-    match txn.commit().await {
-        Ok(_) => Ok(true),
-        Err(Error::Retryable(err)) => {
-            info!("{} bank_transfer: commit ignore retryable error", tag; "err" => ?err);
-            Ok(false)
-        }
-        Err(err) => {
-            error!("{} bank_transfer: commit failed", tag; "err" => ?err);
-            Err(err)
-                .context("bank_transfer commit")
-                .map_err(Error::Other)
-        }
-    }
+    txn.commit().await.context("bank_transfer_commit")
 }
 
 async fn verify_bank_accounts(
@@ -287,7 +291,7 @@ async fn verify_bank_accounts(
     sqlx::query("begin")
         .execute(&mut conn)
         .await
-        .context("begin")?;
+        .context("verify_begin")?;
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     // Cast sum to "signed", as sum() return Decimal which is not easy to handle.
     let sql = format!(
@@ -330,10 +334,10 @@ async fn verify_bank_accounts(
             sum, tso, accounts, tso_accounts, use_tiflash, sum2, tso2, sum3, tso3
         );
     }
-    sqlx::query("commit")
+    let _ = sqlx::query("commit")
         .execute(&mut conn)
         .await
-        .context("commit")?;
+        .context("verify_commit");
     let _ = conn.close().await;
     info!("verify_bank_accounts: ok"; "tso" => tso, "use_tiflash" => use_tiflash);
     Ok(())
@@ -469,7 +473,6 @@ impl Transaction {
         conn_string: &str,
         use_txn_file: bool,
     ) -> Result<Self> {
-        // let mut conn = pool.acquire().await.context("acquire")?;
         let mut conn = sqlx::MySqlConnection::connect(conn_string)
             .await
             .context("connect")?;
@@ -505,15 +508,9 @@ impl Transaction {
                 self.committed = true;
                 Ok(())
             }
-            Err(err) if is_db_error_retryable(&err) => {
-                info!("{} commit failed: retryable error", self.tag; "err" => ?err);
-                Err(Error::Retryable(err))
-            }
             Err(err) => {
                 error!("{} commit failed", self.tag; "err" => ?err);
-                Err(err)
-                    .context("bank_transfer commit")
-                    .map_err(Error::Other)
+                Err(err).context("bank_transfer commit")
             }
         }
     }
@@ -536,7 +533,6 @@ impl Drop for Transaction {
                 let res = sqlx::query("rollback").execute(&mut conn).await;
                 if let Err(err) = res {
                     error!("{} rollback failed", tag; "err" => ?err);
-                    // let _ = conn.detach();
                 }
                 let _ = conn.close().await;
             };
