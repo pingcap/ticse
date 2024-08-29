@@ -25,7 +25,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, info};
+use tikv_util::{debug, info, time::Instant};
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -502,7 +502,15 @@ impl LoadDataManager {
                 cb,
             })
             .unwrap();
-        fut.await.unwrap()
+        let start = Instant::now();
+        let res = fut.await.unwrap();
+        info!(
+            "put chunk wait {}-{} cost {:?}",
+            writer_id,
+            chunk_id,
+            start.saturating_elapsed()
+        );
+        res
     }
 
     pub(crate) fn delete(&self, task_id: &str) {
