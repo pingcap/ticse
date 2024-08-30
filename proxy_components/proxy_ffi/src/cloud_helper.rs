@@ -3,6 +3,7 @@
 use std::{
     convert::TryInto,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use api_version::{ApiV2, KeyMode, KvFormat};
@@ -10,19 +11,29 @@ use byteorder::{ByteOrder, LittleEndian};
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use engine_traits::CF_RAFT;
+use hyper::Body;
 use kvengine::{
-    dfs::Dfs, table::is_deleted, txn_chunk_manager::TxnChunkManager, IdVer, Shard, SnapAccess,
-    GLOBAL_SHARD_END_KEY,
+    decode_snapshot_from_bytes,
+    dfs::Dfs,
+    table::{
+        columnar::{Block, ColumnarMergeReader, ColumnarReader, Schema},
+        is_deleted,
+    },
+    txn_chunk_manager::TxnChunkManager,
+    IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::raft_serverpb::RegionLocalState;
+use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
+use security::SecurityManager;
 use tikv_util::{
     codec::{
         bytes::{encode_bytes, BytesEncoder},
         number::NumberEncoder,
     },
-    info,
+    error, info,
 };
+use tipb::ColumnInfo;
 use txn_types::{Key, WriteType};
 
 use crate::{
@@ -38,14 +49,21 @@ pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
     shard_map: Arc<DashMap<(IdVer, u64), Arc<Shard>>>,
     txn_chunk_mgr: TxnChunkManager,
+    pd_client: Option<Arc<dyn PdClient>>,
+    // snapshot_cache:
 }
 
 impl CloudHelper {
-    pub fn new(dfs: Arc<dyn Dfs>, txn_chunk_mgr: TxnChunkManager) -> Self {
+    pub fn new(
+        dfs: Arc<dyn Dfs>,
+        txn_chunk_mgr: TxnChunkManager,
+        pd_client: Option<Arc<RpcClient>>,
+    ) -> Self {
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
+            pd_client,
         }
     }
 }
@@ -187,6 +205,110 @@ impl CloudHelper {
             cs.set_snapshot(snap);
             cs
         }
+    }
+
+    pub fn make_columnar_reader(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        table_id: i64,
+        start_ts: u64,
+        columns: &[ColumnInfo],
+        master_key: Option<MasterKey>,
+    ) -> Option<CloudColumnarReader> {
+        let runtime = self.dfs.get_runtime();
+        let resp = runtime.block_on(
+            self.pd_client
+                .as_ref()
+                .unwrap()
+                .get_region_leader_by_id(shard_id),
+        );
+        if let Ok(Some((_, leader))) = resp {
+            let store_id = leader.get_store_id();
+            if let Ok(store) = self.pd_client.as_ref().unwrap().get_store(store_id) {
+                let status_address = store.get_status_address();
+                let security_mgr = self.pd_client.as_ref().unwrap().get_security_mgr();
+                let snap = runtime.block_on(request_snapshot_from_leader(
+                    security_mgr,
+                    self.dfs.clone(),
+                    self.txn_chunk_mgr.clone(),
+                    status_address,
+                    shard_id,
+                    shard_ver,
+                    start_ts,
+                    Duration::from_secs(10),
+                    &maser_key.unwrap(),
+                ));
+                if let Some(snap) = snap {
+                    return Some(CloudColumnarReader::new(snap, table_id, columns));
+                }
+            } else {
+                return None;
+            }
+        } else {
+            error!("get region failed"; "err" => ?resp);
+            return None;
+        }
+        None
+    }
+}
+
+async fn request_snapshot_from_leader(
+    security_mgr: Arc<SecurityManager>,
+    dfs: Arc<dyn dfs::Dfs>,
+    txn_chunk_manager: TxnChunkManager,
+    addr: &str,
+    shard_id: u64,
+    shard_ver: u64,
+    start_ts: u64,
+    timeout: Duration,
+    master_key: &MasterKey,
+) -> Option<SnapAccess> {
+    let uri = security_mgr
+        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}", addr, shard_id, start_ts});
+    let req = || Request::get(uri.clone()).body(vec![]).unwrap();
+    let start_time = Instant::now_coarse();
+    let mut last_err = None;
+    let tag = format!("{}:{}", shard_id, shard_ver);
+    while start_time.saturating_elapsed() < timeout {
+        let req = req();
+        match send_req_to_store(req, security_mgr.clone()).await {
+            Ok(resp) => {
+                let (mem_data, snap_data) = decode_snapshot_from_bytes(&resp).unwrap();
+                Some(SnapAccess::construct_snapshot(
+                    tag,
+                    dfs,
+                    mem_data,
+                    snap_data,
+                    master_key,
+                    None,
+                    txn_chunk_manager,
+                ))
+            }
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+    None
+}
+
+async fn send_req_to_store(
+    req: Request<Body>,
+    security_mgr: Arc<SecurityManager>,
+) -> Result<Bytes> {
+    let client = security_mgr.http_client(hyper::Client::builder())?;
+    let uri = req.uri().clone();
+    let resp = client.request(req).await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        return Err(format!("{:?} {:?}: {:?}", uri, status, body));
+    }
+    match hyper::body::to_bytes(resp.into_body()).await {
+        Ok(body) => Ok(body),
+        Err(e) => Err(format!("{:?}: {:?}" uri, e)),
     }
 }
 
@@ -348,6 +470,81 @@ impl Drop for CloudSstReader {
         // real one.
         self.shard = None;
         self.helper.on_drop_reader(id_ver, seq);
+    }
+}
+
+pub struct CloudColumnarReader {
+    reader: ColumnarMergeReader,
+    block: Block,
+    schema: Schema,
+}
+
+impl CloudColumnarReader {
+    pub fn new(snap_access: SnapAccess, table_id: i64, columns: &[ColumnInfo]) -> Self {
+        let merge_reader = snap_access
+            .new_columnar_merge_reader(table_id, columns)
+            .unwrap();
+        let is_common_handle = merge_reader.schema().is_common_handle();
+        let schema_file = snap_access.get_schema_file().unwrap();
+        let mut table_schema = schema_file.get_table(table_id).unwrap();
+        let mut schema_buf = SchemaBuf {
+            table_id,
+            handle_column: table_schema.handle_column.clone(),
+            version_column: table_schema.version_column.clone(),
+            txn_id_column: None,
+            columns: columns.to_vec(),
+            pk_col_ids: table_schema.pk_col_ids.clone(),
+        };
+        schema_buf
+            .columns
+            .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        let schema = Schema::new(schema_buf);
+        let block = Block::new(&schema);
+
+        let mut reader = Self {
+            reader: merge_reader,
+            block,
+            schema: schema.clone(),
+        };
+        if is_common_handle {
+            reader.reader.seek(&vec![]).unwrap();
+        } else {
+            reader.reader.seek(&i64::MIN.to_le_bytes()).unwrap();
+        }
+        reader
+    }
+
+    pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
+        self.reader.read(&mut self.block, read_limit)
+    }
+
+    pub fn ffi_read_handle(&mut self) -> Vec<u8> {
+        let mut data = vec![];
+        let col_id = self.block.get_handle_buf().col_id();
+        let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
+        self.block
+            .get_handle_buf()
+            .serialize_for_tiflash(&mut data, col_info.get_tp() as i32);
+        data
+    }
+
+    pub fn ffi_read_version(&mut self) -> Vec<u8> {
+        let mut data = vec![];
+        let col_id = self.block.get_version_buf().col_id();
+        let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
+        self.block
+            .get_version_buf()
+            .serialize_for_tiflash(&mut data, col_info.get_tp() as i32);
+        data
+    }
+
+    pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        let mut data = vec![];
+        let col_info = self.schema.find_column_by_id(col_id).unwrap();
+        self.block
+            .get_column(col_id)
+            .serialize_for_tiflash(&mut data, col_info.get_tp() as i32);
+        data
     }
 }
 

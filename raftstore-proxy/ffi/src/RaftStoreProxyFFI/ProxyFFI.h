@@ -169,6 +169,10 @@ struct RaftStoreProxyPtr {
   ConstRawVoidPtr inner;
 };
 
+struct ColumnarReaderPtr {
+  RawVoidPtr inner;
+};
+
 struct SSTReaderPtr {
   RawVoidPtr inner;
   SSTFormatKind kind;

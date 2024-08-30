@@ -229,6 +229,11 @@ pub mod root {
         }
         #[repr(C)]
         #[derive(Debug)]
+        pub struct ColumnarReaderPtr {
+            pub inner: root::DB::RawVoidPtr,
+        }
+        #[repr(C)]
+        #[derive(Debug)]
         pub struct SSTReaderPtr {
             pub inner: root::DB::RawVoidPtr,
             pub kind: root::DB::SSTFormatKind,
@@ -322,6 +327,30 @@ pub mod root {
                 unsafe extern "C" fn(
                     arg1: root::DB::RaftStoreProxyPtr,
                 ) -> root::DB::RawCppStringPtr,
+            >,
+            pub fn_get_columnar_reader: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: u64,
+                    arg2: u64,
+                    arg3: u64,
+                    arg4: root::DB::BaseBuffView,
+                    arg5: root::DB::RaftStoreProxyPtr,
+                ) -> root::DB::ColumnarReaderPtr,
+            >,
+            pub fn_read_block: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr, arg2: u64) -> u64,
+            >,
+            pub fn_read_handle: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr) -> root::DB::BaseBuffView,
+            >,
+            pub fn_read_version: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr) -> root::DB::BaseBuffView,
+            >,
+            pub fn_read_column: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::ColumnarReaderPtr,
+                    arg2: u64,
+                ) -> root::DB::BaseBuffView,
             >,
         }
         #[repr(u32)]

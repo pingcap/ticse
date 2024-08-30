@@ -1,3 +1,4 @@
+use core::slice::SlicePattern;
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{cell::RefCell, sync::Arc};
 
@@ -16,7 +17,7 @@ use super::{
 };
 use crate::{
     build_from_vec_string,
-    interfaces_ffi::{EngineIteratorSeekType, SSTFormatKind},
+    interfaces_ffi::{ColumnarReaderPtr, EngineIteratorSeekType, SSTFormatKind},
 };
 
 #[allow(clippy::clone_on_copy)]
@@ -70,6 +71,82 @@ impl Clone for SSTView {
             path: self.path.clone(),
         }
     }
+}
+
+impl ColumnarReaderPtr {
+    unsafe fn as_mut(&mut self) -> &mut ColumnarReader {
+        &mut *(self.inner as *mut ColumnarReader)
+    }
+}
+
+impl From<RawVoidPtr> for ColumnarReaderPtr {
+    fn from(pre: RawVoidPtr) -> Self {
+        Self { inner: pre }
+    }
+}
+
+#[allow(clippy::clone_on_copy)]
+impl Clone for ColumnarReaderPtr {
+    fn clone(&self) -> ColumnarReaderPtr {
+        ColumnarReaderPtr {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+pub unsafe extern "C" fn ffi_make_columnar_reader(
+    shard_id: u64,
+    shard_ver: u64,
+    start_ts: u64,
+    columns: BaseBuffView, // columns is a serialized TableInfo message
+    proxy_ptr: RaftStoreProxyPtr,
+) -> ColumnarReaderPtr {
+    let cols = columns.to_slice();
+    let mut cols_pb = tipb::TableInfo::default();
+    cols_pb.merge_from_bytes(cols).unwrap();
+    let table_id = cols_pb.get_table_id();
+    let columns = cols_pb.take_columns();
+    let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
+    let master_key = proxy_ptr.as_ref().master_key.clone();
+    let reader = cloud_helper.make_columnar_reader(
+        shard_id,
+        shard_ver,
+        table_id,
+        start_ts,
+        columns.as_slice(),
+        master_key,
+    );
+    let ptr = match reader {
+        Some(reader) => {
+            Box::into_raw(reader) as RawVoidPtr;
+        }
+        None => {
+            std::ptr::null_mut() as RawVoidPtr;
+        }
+    };
+    ptr.into()
+}
+
+pub unsafe extern "C" fn ffi_read_block(&mut reader: ColumnarReaderPtr, limit: u64) -> usize {
+    reader.as_mut().ffi_read_block(limit as usize).unwrap()
+}
+
+pub unsafe extern "C" fn ffi_read_handle(&mut reader: ColumnarReaderPtr) -> BaseBuffView {
+    let buf = reader.as_mut().ffi_read_handle();
+    buf.as_slice().into()
+}
+
+pub unsafe extern "C" fn ffi_read_version(&mut reader: ColumnarReaderPtr) -> BaseBuffView {
+    let buf = reader.as_mut().ffi_read_version();
+    buf.as_slice().into()
+}
+
+pub unsafe extern "C" fn ffi_read_column(
+    &mut reader: ColumnarReaderPtr,
+    col_id: u64,
+) -> BaseBuffView {
+    let buf = reader.as_mut().ffi_read_column(col_id);
+    buf.as_slice().into()
 }
 
 pub unsafe extern "C" fn ffi_make_sst_reader(

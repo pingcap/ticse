@@ -85,6 +85,11 @@ impl RaftStoreProxyFFIHelper {
             cloud_storage_engine_interfaces: CloudStorageEngineInterfaces {
                 fn_get_keyspace_encryption: Some(ffi_get_keyspace_encryption),
                 fn_get_master_key: Some(ffi_get_master_key),
+                fn_get_columnar_reader: Some(ffi_make_columnar_reader),
+                fn_read_block: Some(ffi_read_block),
+                fn_read_handle: Some(ffi_read_handle),
+                fn_read_version: Some(ffi_read_handle),
+                fn_read_column: Some(ffi_read_column),
             },
             fn_server_info: None,
             fn_make_read_index_task: Some(ffi_make_read_index_task),

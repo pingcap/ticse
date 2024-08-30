@@ -48,7 +48,7 @@ impl RaftStoreProxy {
             key_manager,
             read_index_client,
             raftstore_proxy_engine: RwLock::new(raftstore_proxy_engine),
-            cloud_helper: CloudHelper::new(dfs, txn_chunk_mgr),
+            cloud_helper: CloudHelper::new(dfs, txn_chunk_mgr, pd_client.clone()),
             master_key,
             proxy_config_str,
             pd_client,
