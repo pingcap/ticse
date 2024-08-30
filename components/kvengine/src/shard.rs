@@ -1029,6 +1029,10 @@ impl Shard {
         SnapAccess::new(self)
     }
 
+    pub fn get_schema_file(&self) -> Option<SchemaFile> {
+        self.data.read().unwrap().schema_file.clone()
+    }
+
     pub fn get_writable_mem_table_size(&self) -> u64 {
         let guard = self.data.read().unwrap();
         guard.mem_tbls[0].size()
@@ -1060,10 +1064,6 @@ impl Shard {
 
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
-    }
-
-    pub fn get_schema_file(&self) -> Option<SchemaFile> {
-        self.data.read().unwrap().schema_file.clone()
     }
 
     pub(crate) fn ready_to_compact(&self) -> bool {
@@ -1240,7 +1240,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
     pub limiter: RegionLimiter,
     pub update_counter: u64,
-    pub(crate) schema_file: Option<SchemaFile>,
+    pub schema_file: Option<SchemaFile>,
     pub(crate) col_levels: ColumnarLevels,
 }
 

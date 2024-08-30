@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{ops::Deref, sync::Arc};
+use std::{convert::TryInto, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut};
 use collections::HashMap;
@@ -513,7 +513,6 @@ struct ColumnarFileCore {
     tables: HashMap<i64, Arc<TableMeta>>,
     encryption_ver: u32,
 }
-
 pub struct ColumnBuffer {
     pub(crate) col_id: i32,
     pub(crate) nullable: bool,
@@ -553,6 +552,10 @@ impl ColumnBuffer {
 
     pub fn data_size(&self) -> usize {
         self.data_buf.len()
+    }
+
+    pub fn col_id(&self) -> i32 {
+        self.col_id
     }
 
     pub fn get_end_idx_in_size_limit(&self, from_idx: usize, size_limit: usize) -> usize {
@@ -753,6 +756,87 @@ impl ColumnBuffer {
         buf.extend_from_slice(&self.data_buf);
         buf.extend_from_slice(&self.nulls);
     }
+
+    fn write_var_u64<B: BufMut>(buf: &mut B, mut value: u64) {
+        loop {
+            if value < 0x80 {
+                buf.put_u8(value as u8);
+                break;
+            } else {
+                buf.put_u8(((value & 0x7F) | 0x80) as u8);
+                value >>= 7;
+            }
+        }
+    }
+
+    pub fn serialize_for_tiflash(&self, buf: &mut Vec<u8>, tp: i32 /* column type */) {
+        buf.clear();
+        let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
+        match tp {
+            FieldTypeTp::NewDecimal => {
+                // TODO: Support Decimal32/Decimal64/Decimal128/Decimal256
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    buf.extend_from_slice(val);
+                }
+            }
+            FieldTypeTp::Enum => {
+                // TODO: Support Enum8/Enum16
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    buf.extend_from_slice(val);
+                }
+            }
+            FieldTypeTp::String => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    buf.extend_from_slice(val);
+                }
+            }
+            FieldTypeTp::VarChar | FieldTypeTp::VarString => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    let val_len = val.len() as u64;
+                    Self::write_var_u64(buf, val_len);
+                    buf.extend_from_slice(val);
+                }
+            }
+            FieldTypeTp::Tiny => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    let i_val = i8::from_le_bytes(val.try_into().unwrap());
+                    buf.extend_from_slice(&i_val.to_le_bytes());
+                }
+            }
+            FieldTypeTp::Short => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    let i_val = i16::from_le_bytes(val.try_into().unwrap());
+                    buf.extend_from_slice(&i_val.to_le_bytes());
+                }
+            }
+            FieldTypeTp::Long => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    let i_val = i32::from_le_bytes(val.try_into().unwrap());
+                    buf.extend_from_slice(&i_val.to_le_bytes());
+                }
+            }
+            FieldTypeTp::LongLong => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    let i_val = i64::from_le_bytes(val.try_into().unwrap());
+                    buf.extend_from_slice(&i_val.to_le_bytes());
+                }
+            }
+            FieldTypeTp::Null => {
+                buf.extend(b"0");
+            }
+
+            FieldTypeTp::Unspecified => {}
+            _ => unreachable!(),
+        }
+    }
 }
 
 pub struct Block {
@@ -832,6 +916,15 @@ impl Block {
 
     pub fn get_columns(&self) -> &[ColumnBuffer] {
         &self.columns
+    }
+
+    pub fn get_column(&self, col_id: i64) -> &ColumnBuffer {
+        for col in &self.columns {
+            if col.col_id() == col_id as i32 {
+                return col;
+            }
+        }
+        unreachable!()
     }
 }
 

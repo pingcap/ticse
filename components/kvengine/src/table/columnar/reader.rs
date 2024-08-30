@@ -789,7 +789,7 @@ impl ColumnarFilterReader for ColumnarTruncateTsReader {
     }
 }
 
-pub(crate) struct ColumnarMergeReader {
+pub struct ColumnarMergeReader {
     schema: Schema,
     #[allow(clippy::vec_box)]
     heap: Vec<Box<ColumnarReaderBuffer>>,
@@ -797,7 +797,7 @@ pub(crate) struct ColumnarMergeReader {
     first_batch_end_row_idx: usize,
 }
 
-pub(crate) struct ColumnarReaderBuffer {
+pub struct ColumnarReaderBuffer {
     reader: Box<dyn ColumnarReader>,
     block: Block,
     row_idx: usize,
