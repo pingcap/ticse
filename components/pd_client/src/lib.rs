@@ -23,6 +23,7 @@ use kvproto::{
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
 use pdpb::QueryStats;
+use security::GetSecurityManager;
 use tikv_util::time::{Instant, UnixSecs};
 use txn_types::TimeStamp;
 
@@ -275,7 +276,7 @@ pub const RESOURCE_CONTROL_CONFIG_PATH: &str = "resource_group/settings";
 /// cluster id in trait interface every time, so passing the cluster id when
 /// creating the PdClient is enough and the PdClient will use this cluster id
 /// all the time.
-pub trait PdClient: Send + Sync {
+pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Load a list of GlobalConfig
     fn load_global_config(
         &self,
