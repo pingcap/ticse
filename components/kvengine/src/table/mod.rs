@@ -8,6 +8,7 @@ pub mod merge_iterator;
 pub mod sstable;
 pub mod table;
 pub mod txn_file;
+pub mod ia_file;
 
 #[cfg(test)]
 mod tests;
