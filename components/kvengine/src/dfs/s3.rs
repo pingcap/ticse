@@ -309,8 +309,8 @@ impl S3FsCore {
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
-                let response = result.unwrap();
-                let body_res = self.read_body(response).await;
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -358,8 +358,8 @@ impl S3FsCore {
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
-                let response = result.unwrap();
-                let body_res = self.read_body(response).await;
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -399,8 +399,8 @@ impl S3FsCore {
                 .dispatch(req, GetObjectTaggingError::from_response)
                 .await;
             if result.is_ok() {
-                let resp = result.unwrap();
-                let body_res = self.read_body(resp).await;
+                let mut resp = result.unwrap();
+                let body_res = self.read_body(&mut resp).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -499,7 +499,7 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(&self, mut resp: Response) -> Result<Bytes, HttpDispatchError> {
+    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
         let cap = resp
             .headers
             .remove("Content-Length")
@@ -543,13 +543,8 @@ impl S3FsCore {
             let mut result = self.dispatch(req, GetObjectError::from_response).await;
 
             if result.is_ok() {
-                let resp = result.unwrap();
-                let content_range = if need_complete_length && !opts.is_full_range() {
-                    resp.headers.get(CONTENT_RANGE).cloned()
-                } else {
-                    None
-                };
-                let body = self.read_body(resp).await;
+                let mut resp = result.unwrap();
+                let body = self.read_body(&mut resp).await;
                 match body {
                     Ok(data) => {
                         info!(
@@ -564,7 +559,7 @@ impl S3FsCore {
                             if opts.is_full_range() {
                                 Some(data.len() as u64)
                             } else {
-                                parse_content_range(content_range)
+                                parse_content_range(resp.headers.get(CONTENT_RANGE))
                             }
                         } else {
                             None
@@ -1120,8 +1115,9 @@ impl Debug for Response {
 /// - bytes 0-499/1234
 /// - bytes 42-1233/*
 /// - bytes */1234 (when response with 416 Range Not Satisfiable)
-fn parse_content_range(content_range: Option<String>) -> Option<u64> {
+fn parse_content_range<S: AsRef<str>>(content_range: Option<S>) -> Option<u64> {
     let content_range = content_range?;
+    let content_range = content_range.as_ref();
     if content_range.starts_with("bytes ") {
         let parts: Vec<&str> = content_range.split('/').collect();
         if parts.len() == 2 {
@@ -1345,14 +1341,14 @@ mod tests {
     fn test_parse_content_range() {
         let cases = [
             (None, None),
-            (Some("".to_string()), None),
-            (Some("bytes".to_string()), None),
-            (Some("bytes 0-499/1234".to_string()), Some(1234)),
-            (Some("bytes 42-1233/*".to_string()), None),
-            (Some("bytes */1234".to_string()), Some(1234)),
+            (Some(""), None),
+            (Some("bytes"), None),
+            (Some("bytes 0-499/1234"), Some(1234)),
+            (Some("bytes 42-1233/*"), None),
+            (Some("bytes */1234"), Some(1234)),
         ];
-        for (content_range, expected) in &cases {
-            assert_eq!(parse_content_range(content_range.clone()), *expected);
+        for (content_range, expected) in cases {
+            assert_eq!(parse_content_range(content_range), expected);
         }
     }
 }

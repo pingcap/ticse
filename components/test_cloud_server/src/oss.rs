@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 use async_stream::{try_stream, AsyncStream};
 use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
@@ -22,6 +22,7 @@ use engine_traits::ListObjectContent;
 use futures::{future::ok, StreamExt, TryStreamExt};
 use glob::glob;
 use hyper::{
+    header,
     header::HeaderValue,
     service::{make_service_fn, service_fn},
     Body, HeaderMap, Method, Request, Response, Server, StatusCode,
@@ -42,7 +43,7 @@ use tokio::{
 use tokio_util::codec::{BytesCodec, FramedRead};
 use url::form_urlencoded;
 
-const GET_OBJECT_BATCH_SIZE: usize = 4096;
+const GET_OBJECT_BATCH_SIZE: usize = 16 * 1024;
 
 type Result<T> = std::result::Result<T, anyhow::Error>;
 type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
@@ -181,7 +182,7 @@ impl ObjectStorageService {
         Ok(resp)
     }
 
-    /// Parse "Range" in header and return the range to read.
+    /// Parse header "Range" and return the range to read.
     ///
     /// Note that the return `end` is exclusive, i.e. [start, end), while the
     /// "end" in "Range" header is inclusive.
@@ -189,16 +190,18 @@ impl ObjectStorageService {
     /// When `start` is None, it means read the last `end` bytes.
     ///
     /// Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.2, Byte Ranges.
-    fn parse_get_object_req_range(headers: &HeaderMap<HeaderValue>) -> (Option<u64>, Option<u64>) {
-        let Some(v) = headers.get("Range") else {
-            return (None, None);
-        };
-
+    fn parse_get_object_req_range(
+        headers: &HeaderMap<HeaderValue>,
+    ) -> Result<(Option<u64>, Option<u64>)> {
         lazy_static::lazy_static! {
             static ref RE: Regex = Regex::new(r"bytes=(\d*)-(\d*)").unwrap();
         }
+
+        let Some(v) = headers.get(header::RANGE) else {
+            return Ok((None, None));
+        };
         let Some(matches) = RE.captures(v.to_str().unwrap()) else {
-            return (None, None);
+            bail!("bad range: {:?}", v);
         };
 
         let start_str = matches.get(1).unwrap().as_str();
@@ -206,7 +209,7 @@ impl ObjectStorageService {
         let end_str = matches.get(2).unwrap().as_str();
         // Convert to exclusive end.
         let end = end_str.parse::<u64>().map(|x| x + 1).ok();
-        (start, end)
+        Ok((start, end))
     }
 
     async fn handle_head_object(
@@ -255,7 +258,9 @@ impl ObjectStorageService {
     ) -> Result<Response<Body>> {
         let (parts, _) = req.into_parts();
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
-        let (start, end) = Self::parse_get_object_req_range(&parts.headers);
+        let Ok((start, end)) = Self::parse_get_object_req_range(&parts.headers) else {
+            return Ok(Self::bad_request("bad range".to_string()));
+        };
         info!(
             "handle_get_object: file_path {}, range [{:?}, {:?})",
             file_path.to_str().unwrap(),
@@ -706,7 +711,8 @@ mod tests {
         dfs,
         dfs::{Dfs, FileType, Options, S3Fs},
     };
-    use rand::prelude::ThreadRng;
+    use rand::prelude::*;
+    use tikv_util::codec::number::U64_SIZE;
 
     use super::*;
 
@@ -1082,9 +1088,17 @@ mod tests {
             "cse_test".to_string(),
         );
 
+        let mut rng = thread_rng();
+        let data: Vec<u8> = (0..GET_OBJECT_BATCH_SIZE * 4 / U64_SIZE)
+            .map(|_| rng.gen::<u64>().to_be_bytes())
+            .flatten()
+            .collect();
+        let data = Bytes::from(data);
+        let data_len = data.len();
+        assert_eq!(data_len, GET_OBJECT_BATCH_SIZE * 4);
+
         let runtime = s3fs.get_runtime();
         runtime.block_on(async {
-            let data = Bytes::from((0u8..100).collect::<Vec<_>>());
             s3fs.create(1, data.clone(), Options::default())
                 .await
                 .unwrap();
@@ -1095,20 +1109,18 @@ mod tests {
                 (Some(10), None, data.slice(10..)),
                 (Some(10), Some(20), data.slice(10..20)),
                 (None, None, data.clone()),
-                (None, Some(10), data.slice(90..100)),
+                (None, Some(100), data.slice(data_len - 100..data_len)),
+                (None, Some(data_len as u64 + 1), data.clone()),
             ];
 
-            for (start_off, end_off, expected) in cases.iter() {
-                let opts = engine_traits::GetObjectOptions {
-                    start_off: *start_off,
-                    end_off: *end_off,
-                };
+            for (start_off, end_off, expected) in cases {
+                let opts = engine_traits::GetObjectOptions { start_off, end_off };
                 let (read_data, complete_length) = s3fs
                     .get_object_ext(s3fs.file_key(1, FileType::Sst), "1".to_string(), opts, true)
                     .await
                     .unwrap();
-                assert_eq!(read_data, *expected);
-                assert_eq!(complete_length.unwrap(), data.len() as u64);
+                assert_eq!(read_data, expected);
+                assert_eq!(complete_length.unwrap(), data_len as u64);
             }
         });
 

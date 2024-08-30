@@ -57,8 +57,8 @@ impl FileSystemInspector for EngineFileSystemInspector {
 }
 
 /// Note:
-/// - `start_off` is `None` and `end_off` is `Some(n)`: read last n bytes.
-/// - ` Both `start_off` & `end_off` are `None`: read total object.
+/// * `start_off` is `None` & `end_off` is `Some(n)`: read last n bytes.
+/// * ` Both `start_off` & `end_off` are `None`: read total object.
 #[derive(Debug, Default)]
 pub struct GetObjectOptions {
     pub start_off: Option<u64>,
@@ -72,8 +72,9 @@ impl GetObjectOptions {
 
     pub fn range_string(&self) -> String {
         // https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
-        // For example, the first 10 bytes:
-        // Range: bytes=0-9
+        // For example:
+        // The first 10 bytes: Range: bytes=0-9
+        // The last 10 bytes: Range: bytes=-10
         format!(
             "{}-{}",
             self.start_off.map_or(String::new(), |s| format!("{}", s)),
