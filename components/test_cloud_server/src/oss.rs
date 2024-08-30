@@ -371,8 +371,7 @@ impl ObjectStorageService {
                 "support copy from same source only, source {}, target {}",
                 copy_source,
                 target
-            )
-            .into());
+            ));
         }
 
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
