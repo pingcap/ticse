@@ -56,15 +56,18 @@ impl FileSystemInspector for EngineFileSystemInspector {
     }
 }
 
+/// Note:
+/// - `start_off` is `None` and `end_off` is `Some(n)`: read last n bytes.
+/// - ` Both `start_off` & `end_off` are `None`: read total object.
 #[derive(Debug, Default)]
 pub struct GetObjectOptions {
-    pub start_off: u64,
+    pub start_off: Option<u64>,
     pub end_off: Option<u64>,
 }
 
 impl GetObjectOptions {
     pub fn is_full_range(&self) -> bool {
-        self.start_off == 0 && self.end_off.is_none()
+        self.start_off.unwrap_or_default() == 0 && self.end_off.is_none()
     }
 
     pub fn range_string(&self) -> String {
@@ -73,7 +76,7 @@ impl GetObjectOptions {
         // Range: bytes=0-9
         format!(
             "{}-{}",
-            self.start_off,
+            self.start_off.map_or(String::new(), |s| format!("{}", s)),
             self.end_off.map_or(String::new(), |e| format!("{}", e - 1))
         )
     }

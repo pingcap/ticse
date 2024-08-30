@@ -13,7 +13,7 @@ use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use farmhash::fingerprint64;
 use futures::StreamExt;
-use http::StatusCode;
+use http::{header::CONTENT_RANGE, StatusCode};
 use hyper_tls::HttpsConnector;
 use regex::Regex;
 use rusoto_core::{
@@ -522,6 +522,17 @@ impl S3FsCore {
         file_name: String,
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
+        let (data, _) = self.get_object_ext(key, file_name, opts, false).await?;
+        Ok(data)
+    }
+
+    pub async fn get_object_ext(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        need_complete_length: bool,
+    ) -> crate::dfs::Result<(Bytes, Option<u64> /* complete_length */)> {
         let mut retry_cnt = 0;
         let start_time = Instant::now_coarse();
         loop {
@@ -533,6 +544,11 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let resp = result.unwrap();
+                let content_range = if need_complete_length && !opts.is_full_range() {
+                    resp.headers.get(CONTENT_RANGE).cloned()
+                } else {
+                    None
+                };
                 let body = self.read_body(resp).await;
                 match body {
                     Ok(data) => {
@@ -543,13 +559,24 @@ impl S3FsCore {
                             start_time.saturating_elapsed(),
                             retry_cnt
                         );
+
+                        let complete_length = if need_complete_length {
+                            if opts.is_full_range() {
+                                Some(data.len() as u64)
+                            } else {
+                                parse_content_range(content_range)
+                            }
+                        } else {
+                            None
+                        };
+
                         KVENGINE_DFS_THROUGHPUT_VEC
                             .with_label_values(&["read"])
                             .inc_by(data.len() as u64);
                         KVENGINE_DFS_LATENCY_VEC
                             .with_label_values(&["read"])
                             .observe(start_time.saturating_elapsed().as_millis() as f64);
-                        return Ok(data);
+                        return Ok((data, complete_length));
                     }
                     Err(err) => result = Err(err.into()),
                 }
@@ -1086,6 +1113,24 @@ impl Debug for Response {
     }
 }
 
+/// Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range
+///
+/// Examples:
+///
+/// - bytes 0-499/1234
+/// - bytes 42-1233/*
+/// - bytes */1234 (when response with 416 Range Not Satisfiable)
+fn parse_content_range(content_range: Option<String>) -> Option<u64> {
+    let content_range = content_range?;
+    if content_range.starts_with("bytes ") {
+        let parts: Vec<&str> = content_range.split('/').collect();
+        if parts.len() == 2 {
+            return parts[1].parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::str;
@@ -1294,5 +1339,20 @@ mod tests {
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
         );
+    }
+
+    #[test]
+    fn test_parse_content_range() {
+        let cases = [
+            (None, None),
+            (Some("".to_string()), None),
+            (Some("bytes".to_string()), None),
+            (Some("bytes 0-499/1234".to_string()), Some(1234)),
+            (Some("bytes 42-1233/*".to_string()), None),
+            (Some("bytes */1234".to_string()), Some(1234)),
+        ];
+        for (content_range, expected) in &cases {
+            assert_eq!(parse_content_range(content_range.clone()), *expected);
+        }
     }
 }
