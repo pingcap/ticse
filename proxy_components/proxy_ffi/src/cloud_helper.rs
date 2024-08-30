@@ -265,7 +265,7 @@ async fn request_snapshot_from_leader(
     master_key: &MasterKey,
 ) -> Option<SnapAccess> {
     let uri = security_mgr
-        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}", addr, shard_id, start_ts});
+        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}", addr, shard_id, start_ts, shard_ver});
     let req = || Request::get(uri.clone()).body(vec![]).unwrap();
     let start_time = Instant::now_coarse();
     let mut last_err = None;
