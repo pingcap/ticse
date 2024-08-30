@@ -508,7 +508,7 @@ impl StatusServer {
         }
     }
 
-    // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx
+    // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx[&shard_ver=xxx]
     // dump kvengine shard snapshot with start_ts
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
@@ -524,28 +524,44 @@ impl StatusServer {
                 "start_ts is required".to_string(),
             ));
         }
-        let snap_data = u64::from_str(last)
+        let mut shard_ver = 0;
+        if query_pairs.contains_key("shard_ver") {
+            match u64::from_str(query_pairs.get("shard_ver").unwrap()) {
+                Ok(ver) => shard_ver = ver,
+                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+            }
+        }
+        let resp = u64::from_str(last)
             .map(|id| {
-                engine
-                    .get_shard(id)
-                    .map(|shard| {
+                let shard = if shard_ver == 0 {
+                    engine.get_shard(id).ok_or(kvengine::Error::ShardNotFound)
+                } else {
+                    engine.get_shard_with_ver(id, shard_ver)
+                };
+                match shard {
+                    Ok(shard) => {
                         let snap_access = shard.new_snap_access();
                         let outer_ranges =
                             vec![(shard.outer_start.clone(), shard.outer_end.clone())];
-                        let start_ts =
-                            u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap_or(u64::MAX);
+                        let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
                         let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
                         let (_, meta_data) = shard.new_snap_access().marshal(
                             &[(shard.outer_start.clone(), shard.outer_end.clone())],
                             false,
                             false,
                         );
-                        encode_snapshot_to_bytes(&mem_data, &meta_data)
-                    })
-                    .unwrap_or_default()
+                        Response::builder()
+                            .body(Body::from(encode_snapshot_to_bytes(&mem_data, &meta_data)))
+                            .unwrap()
+                    }
+                    Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),
+                }
             })
-            .unwrap_or_default();
-        Ok(Response::builder().body(Body::from(snap_data)).unwrap())
+            .unwrap_or(make_response(
+                StatusCode::BAD_REQUEST,
+                "shard id is not number".to_string(),
+            ));
+        Ok(resp)
     }
 
     async fn dump_kvengine_meta(
