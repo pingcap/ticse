@@ -33,6 +33,7 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     "Information schema is out of date",
     "Lock wait timeout exceeded",
     "Region epoch not match for region",
+    "Region epoch not match after retries",
     "tikv aborts txn",
 ];
 
