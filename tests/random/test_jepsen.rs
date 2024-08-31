@@ -28,10 +28,12 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     TIDB_TXN_RETRYABLE_MARK,
     "Write conflict",
     "Region is unavailable", // Happens when region merged but PD is low.
-    "Deadlock found",        // TODO: verify this error
-    "Information schema is out of date", // TODO: verify this error
-    "Lock wait timeout exceeded", // TODO: verify this error
-    "tikv aborts txn",       // TODO: verify this error
+    // TODO: verify following errors.
+    "Deadlock found",
+    "Information schema is out of date",
+    "Lock wait timeout exceeded",
+    "Region epoch not match for region",
+    "tikv aborts txn",
 ];
 
 const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
