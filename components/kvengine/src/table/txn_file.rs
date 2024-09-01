@@ -274,7 +274,7 @@ impl TxnFile {
         }
         let mut self_it = self.chunks.iter();
         other.chunks.iter().all(|other| {
-            while let Some(x) = self_it.next() {
+            for x in self_it.by_ref() {
                 if x.id() == other.id() {
                     return true;
                 }
@@ -1833,7 +1833,7 @@ mod tests {
             for (other, expected) in cases {
                 let tf_other = TxnFile::new(
                     id,
-                    other.into_iter().map(|&i| chunks[i].clone()).collect(),
+                    other.iter().map(|&i| chunks[i].clone()).collect(),
                     txn_ctx.clone(),
                 )
                 .unwrap();
@@ -1860,13 +1860,13 @@ mod tests {
             for (left, right, expected, reverse_expected) in cases {
                 let left = TxnFile::new(
                     id,
-                    left.into_iter().map(|&i| chunks[i].clone()).collect(),
+                    left.iter().map(|&i| chunks[i].clone()).collect(),
                     txn_ctx.clone(),
                 )
                 .unwrap();
                 let right = TxnFile::new(
                     id,
-                    right.into_iter().map(|&i| chunks[i].clone()).collect(),
+                    right.iter().map(|&i| chunks[i].clone()).collect(),
                     txn_ctx.clone(),
                 )
                 .unwrap();
