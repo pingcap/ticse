@@ -222,7 +222,7 @@ pub(crate) async fn run_jepsen_bank(
                 retry_or_panic!(
                     verify_bank_accounts(&conn_string_copy, true, None)
                         .await
-                        .context("verify_bank_accounts (tiflash")
+                        .context("verify_bank_accounts (tiflash)")
                 );
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
