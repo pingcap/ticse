@@ -46,7 +46,7 @@ pub struct TxnFileCommand {
 impl TxnFileCommand {
     ///   Return a  `TypedCommand`  that encapsulates the result of executing
     /// this command.
-    pub fn new(inner_cmd: Command, txn_file_ref: TxnFileRef, txn_file: TxnFile) -> Command {
+    pub fn new(inner_cmd: Command, txn_file_ref: TxnFileRef, txn_file: TxnFile) -> Self {
         let lock_prefix = if txn_file_ref.lock_val_prefix.is_empty() {
             None
         } else {
@@ -56,13 +56,13 @@ impl TxnFileCommand {
             "new txn file command {:?}, txn_file_ref {:?}, lock {:?}",
             inner_cmd, txn_file_ref, lock_prefix
         );
-        Command::TxnFile(TxnFileCommand {
+        TxnFileCommand {
             inner_cmd: Some(Box::new(inner_cmd)),
             modified: false,
             txn_file_ref,
             lock_prefix,
             txn_file,
-        })
+        }
     }
 
     fn build_prewrite_txn_file_ref(req: &Prewrite, snap: &SnapAccess) -> TxnFileRef {
@@ -174,12 +174,11 @@ impl TxnFileCommand {
         })
     }
 
-    pub(crate) fn try_from<S: Snapshot>(
+    pub(crate) fn try_from(
         cmd: Command,
-        snapshot: S,
+        snap: &SnapAccess,
         txn_chunk_manager: TxnChunkManager,
-    ) -> Result<Command> {
-        let snap = snapshot.get_kvengine_snap().unwrap();
+    ) -> Result<Self> {
         let txn_file_ref = Self::try_build_txn_file_ref(&cmd, snap)?;
         let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         let start_ts = txn_file_ref.start_ts;
@@ -269,7 +268,7 @@ impl TxnFileCommand {
         Ok(())
     }
 
-    fn try_merge_txn_file_locks(
+    pub(crate) fn try_merge_existed_locks(
         &mut self,
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<bool /* is_existed_and_equal */> {
@@ -313,9 +312,18 @@ impl TxnFileCommand {
         Ok(false)
     }
 
+    fn check_full_cover_existed_locks(&self, snap_access: &SnapAccess) -> bool {
+        if let Some(existed) = snap_access.get_lock_txn_file(self.txn_file.start_ts()) {
+            self.txn_file.is_full_cover_chunks(&existed)
+        } else {
+            true
+        }
+    }
+
     fn process_prewrite(
         &mut self,
         snap_access: &SnapAccess,
+        prewrite: Prewrite,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         self.txn_file.validate()?;
 
@@ -327,10 +335,23 @@ impl TxnFileCommand {
             return Err(box_err!("txn file has no data in region"));
         }
 
-        let lock_is_existed_and_equal = self.try_merge_txn_file_locks(snap_access)?;
-        if lock_is_existed_and_equal {
-            info!("process_prewrite: ignore duplicated prewrite"; "start_ts" => self.ts());
-        } else if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
+        let ok = self.check_full_cover_existed_locks(snap_access);
+        if !ok {
+            // Note: it's NOT safe to process the command with merged txn
+            // chunks here, as we do not acquire all latches.
+            //
+            // Re-schedule the command to acquire all the latches.
+            //
+            // It is more efficient to generate and schedule the merged txn
+            // file command here, but we schedule the original prewrite to
+            // make it simple, as this scene rarely happens.
+            info!("txn file: not full cover existed locks, re-schedule"; "start_ts" => self.ts());
+            return Ok(ProcessResult::NextCommand {
+                cmd: Command::Prewrite(prewrite),
+            });
+        }
+
+        if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
             if conflict_lock.ts != self.ts() {
                 return Err(ErrorInner::KeyIsLocked(conflict_lock.into_lock_info(key)).into());
             }
@@ -847,7 +868,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
         debug!("txn file process write"; "cmd" => ?cmd, "txn_file_ref" => ?self.txn_file_ref, "ctx" => ?ctx, "snap" => ?snap);
 
         let pr = match *cmd {
-            Command::Prewrite(_) => self.process_prewrite(snap)?,
+            Command::Prewrite(prewrite) => self.process_prewrite(snap, prewrite)?,
             Command::Commit(commit) => {
                 self.process_commit(snap, commit.commit_ts, Some(commit.keys))?
             }
