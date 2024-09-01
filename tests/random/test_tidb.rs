@@ -204,6 +204,7 @@ fn test_random_with_tidb() {
             tpc_bin.clone(),
             all_keyspaces,
             global_use_txn_file,
+            false,
         )));
     }
     if jepsen_switch_on {
@@ -235,7 +236,7 @@ fn test_random_with_tidb() {
             let kv_engines = cluster.get_kvengines_holder();
             async_handles.push(runtime.spawn(run_jepsen_bank(
                 tc.clone(),
-                keyspace_manager,
+                keyspace_manager.clone(),
                 JEPSEN_WORKLOAD_KEYSPACE,
                 global_use_txn_file && jepsen_use_txn_file,
                 tiflash_switch_on,
@@ -263,6 +264,20 @@ fn test_random_with_tidb() {
 
     // Finish.
     runtime.block_on(async {
+        if tpc_switch_on {
+            info!("TPC-C check again");
+            let all_keyspaces = keyspace_manager.get_all_keyspaces();
+            prepare_tpcc(
+                tc.clone(),
+                keyspace_manager,
+                tpc_bin,
+                all_keyspaces,
+                global_use_txn_file,
+                true,
+            )
+            .await;
+        }
+
         // Make stats stable
         info!("stop TiDB and schedulers");
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
@@ -571,6 +586,7 @@ async fn prepare_tpcc(
     tpc_bin: String,
     keyspace_ids: Vec<u32>,
     use_txn_file: bool,
+    check_only: bool,
 ) {
     let mut handles = Vec::with_capacity(TPCC_WORKLOAD_CONCURRENCY);
     for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
@@ -600,6 +616,12 @@ async fn prepare_tpcc(
                     .warehouses(TPCC_WAREHOUSES)
                     .max_procs(TPCC_MAX_PROCS);
 
+                if check_only {
+                    info!("{} check_tpcc", tag; "use_txn_file" => use_txn_file);
+                    tpc.check(false).await.unwrap();
+                    continue;
+                }
+
                 let conn_string = params.conn_string("test");
                 let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
@@ -615,7 +637,7 @@ async fn prepare_tpcc(
                 }
 
                 tpc.prepare(TPCC_THREADS).await.unwrap();
-                tpc.check().await.unwrap();
+                tpc.check(false).await.unwrap();
 
                 // Use txn file during preparation only. As using optimistic transaction for
                 // TPC-C will meet lots of write conflicts.
@@ -680,12 +702,13 @@ fn spawn_tpcc(
                     .warehouses(TPCC_WAREHOUSES)
                     .max_procs(TPCC_MAX_PROCS);
 
+                let ignore_warning = true;
                 let txns = tpc
-                    .run(TPCC_THREADS, false, true, run_duration)
+                    .run(TPCC_THREADS, false, ignore_warning, run_duration)
                     .await
                     .unwrap();
                 TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-                tpc.check().await.unwrap();
+                tpc.check(ignore_warning).await.unwrap();
             }
         }
     })

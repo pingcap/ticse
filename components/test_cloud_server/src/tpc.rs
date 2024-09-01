@@ -7,6 +7,9 @@ use regex::Regex;
 use tikv_util::{box_err, info, warn};
 use tokio::process::Command;
 
+// "[DATA ERROR]" exists in https://github.com/pingyu/go-tpc/tree/small-size only.
+const DATA_ERROR_MARKERS: &[&str] = &["[DATA ERROR]", "data inconsistency"];
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Wrapper of go-tpc https://github.com/pingcap/go-tpc
@@ -79,7 +82,7 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("prepare", cmd).await?;
+        self.execute("prepare", cmd, false).await?;
         Ok(())
     }
 
@@ -106,7 +109,7 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        let output = self.execute("run", cmd).await?;
+        let output = self.execute("run", cmd, ignore_error).await?;
         let metrics = extract_metrics(&self.tag, &output.stdout)?;
         info!("{} tpcc metrics {:?}", self.tag, metrics);
         let tpmc = metrics
@@ -116,14 +119,14 @@ impl Tpc {
         Ok(get_trx_number_from_tpmc(tpmc, duration))
     }
 
-    pub async fn check(&self) -> Result<()> {
+    pub async fn check(&self, ignore_warning: bool) -> Result<()> {
         let mut cmd = Command::new(&self.path);
         cmd.arg(&self.workload).arg("check");
         for (k, v) in &self.arguments {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("check", cmd).await?;
+        self.execute("check", cmd, ignore_warning).await?;
         Ok(())
     }
 
@@ -134,11 +137,16 @@ impl Tpc {
             cmd.arg(format!("--{}={}", k, v));
         }
 
-        self.execute("cleanup", cmd).await?;
+        self.execute("cleanup", cmd, false).await?;
         Ok(())
     }
 
-    async fn execute(&self, cmd_name: &str, mut cmd: Command) -> Result<process::Output> {
+    async fn execute(
+        &self,
+        cmd_name: &str,
+        mut cmd: Command,
+        ignore_warning: bool,
+    ) -> Result<process::Output> {
         // Log for both start & finished to help looking for relevant txn requests.
         info!("{} tpc {} start", self.tag, cmd_name; "cmd" => ?cmd);
         let output = cmd.output().await.unwrap();
@@ -152,10 +160,9 @@ impl Tpc {
             .collect::<Vec<_>>();
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        // "[DATA ERROR]" exists in https://github.com/pingyu/go-tpc/tree/small-size only.
         let data_errs = stdout
             .split('\n')
-            .filter(|x| x.contains("[DATA ERROR]"))
+            .filter(|x| DATA_ERROR_MARKERS.iter().any(|&marker| x.contains(marker)))
             .collect::<Vec<_>>();
 
         let stdout_failed = stdout
@@ -163,17 +170,26 @@ impl Tpc {
             .filter(|x| x.contains("fail"))
             .collect::<Vec<_>>();
         if !stdout_failed.is_empty() {
-            warn!(
-                "{} tpc {} meet error: {:?}",
-                self.tag, cmd_name, stdout_failed
-            );
+            if ignore_warning {
+                warn!(
+                "{} tpc meet error", self.tag;
+                "cmd" => cmd_name,
+                "err" => ?stdout_failed);
+            } else {
+                return Err(box_err!(
+                    "{} tpc meet error, cmd: {}, err: {:?}",
+                    self.tag,
+                    cmd_name,
+                    stdout_failed
+                ));
+            }
         }
 
         if output.status.success() && data_errs.is_empty() && stderr.is_empty() {
             Ok(output)
         } else {
             Err(box_err!(
-                "{} tpc {} data_errs: {:?}, stderr {:?}",
+                "{} tpc meet fatal error, cmd: {}, data_errs: {:?}, stderr: {:?}",
                 self.tag,
                 cmd_name,
                 data_errs,
