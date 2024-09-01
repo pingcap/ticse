@@ -79,8 +79,8 @@ use crate::{
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
             commands::{
-                self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
-                ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
+                self, txn_file, txn_file::TxnFileCommand, Command, CommandExt, RawExt,
+                ReleasedLocks, ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -1783,9 +1783,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 {
                     Ok(snapshot) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+
+                        let start_ts = cmd.ts();
+                        let snap = snapshot.get_kvengine_snap().unwrap();
+
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let snap = snapshot.get_kvengine_snap().unwrap();
                             let encryption_key = snap.get_encryption_key();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
@@ -1815,22 +1818,60 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 .await;
                             tikv_util::set_current_region(region_id);
                             if let Err(err) = prepare_res.unwrap() {
+                                error!("txn file: prepare failed"; "start_ts" => start_ts, "cid" => cid, "err" => ?err);
                                 callback.execute(ProcessResult::Failed {
-                                    err: StorageErrorInner::Other(box_err!(err)).into(),
+                                    err: box_err!(err),
                                 });
                                 return;
                             }
                         }
 
-                        let txn_file_cmd = match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                        let is_prewrite = matches!(cmd, Command::Prewrite(_));
+                        let mut txn_file_cmd = match TxnFileCommand::try_from(cmd, snap, manager) {
                             Ok(txn_file_cmd) => txn_file_cmd,
                             Err(err) => {
+                                error!("txn file: build cmd failed";
+                                    "start_ts" => start_ts,
+                                    "cid" => cid,
+                                    "err" => ?err);
                                 callback.execute(ProcessResult::Failed {
-                                    err: StorageError::from(err),
+                                    err: err.into(),
                                 });
                                 return;
                             }
                         };
+
+                        if is_prewrite {
+                            match txn_file_cmd.try_merge_existed_locks(snap) {
+                                Ok(existed_and_equal) => {
+                                    if existed_and_equal {
+                                        info!("txn file: ignore duplicated prewrite";
+                                            "start_ts" => txn_file_cmd.ts(),
+                                            "cid" => cid);
+                                        callback.execute(ProcessResult::PrewriteResult {
+                                            result: crate::storage::types::PrewriteResult {
+                                                locks: vec![],
+                                                min_commit_ts: Default::default(),
+                                                one_pc_commit_ts: Default::default(),
+                                            },
+                                        });
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    error!("txn file: merge existed locks failed";
+                                        "start_ts" => txn_file_cmd.ts(),
+                                        "cid" => cid,
+                                        "err" => ?err);
+                                    callback.execute(ProcessResult::Failed {
+                                        err: Error::from_mvcc(err).into(),
+                                    });
+                                    return;
+                                }
+                            }
+                        }
+
+                        let txn_file_cmd = Command::TxnFile(txn_file_cmd);
                         txn_file_cmd.incr_cmd_metric();
                         sched.schedule_command(Some(cid), txn_file_cmd, callback, prepared_latches);
                     }
