@@ -1818,7 +1818,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                 .await;
                             tikv_util::set_current_region(region_id);
                             if let Err(err) = prepare_res.unwrap() {
-                                error!("txn file: prepare failed"; "start_ts" => start_ts, "cid" => cid, "err" => ?err);
+                                error!("txn file: prepare failed";
+                                    "start_ts" => start_ts,
+                                    "cid" => cid,
+                                    "err" => ?err);
                                 callback.execute(ProcessResult::Failed {
                                     err: box_err!(err),
                                 });

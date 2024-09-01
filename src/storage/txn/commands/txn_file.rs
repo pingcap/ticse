@@ -339,6 +339,7 @@ impl TxnFileCommand {
         if !ok {
             // Note: it's NOT safe to process the command with merged txn
             // chunks here, as we do not acquire all latches.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1826.
             //
             // Re-schedule the command to acquire all the latches.
             //
