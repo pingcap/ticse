@@ -1090,6 +1090,8 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, enable_inner_key_off: boo
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
     let primary_lock = gen_key(0);
 
+    // Note: the primary key should be prewrite first. But it's OK here, as long as
+    // there is no other command on primary.
     let mut handles = Vec::with_capacity(ranges.len());
     for range in ranges {
         let mut client = cluster.new_client();

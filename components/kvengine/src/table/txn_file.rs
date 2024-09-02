@@ -1780,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_chunk_merge_existed_locks() {
+    fn test_txn_chunk_merge_chunks() {
         let chunks = (0..5)
             .map(|i| build_txn_chunk(i * 10, (i + 1) * 10, i as u64, |_| OP_PUT, None, true))
             .collect::<Vec<_>>();
