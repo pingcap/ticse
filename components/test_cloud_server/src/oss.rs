@@ -1090,8 +1090,7 @@ mod tests {
 
         let mut rng = thread_rng();
         let data: Vec<u8> = (0..GET_OBJECT_BATCH_SIZE * 4 / U64_SIZE)
-            .map(|_| rng.gen::<u64>().to_be_bytes())
-            .flatten()
+            .flat_map(|_| rng.gen::<u64>().to_be_bytes())
             .collect();
         let data = Bytes::from(data);
         let data_len = data.len();
