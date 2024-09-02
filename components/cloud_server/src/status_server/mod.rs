@@ -508,7 +508,7 @@ impl StatusServer {
         }
     }
 
-    // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx[&shard_ver=xxx]
+    // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx&shard_ver=xxx
     // dump kvengine shard snapshot with start_ts
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
@@ -525,13 +525,16 @@ impl StatusServer {
                 "start_ts is required".to_string(),
             ));
         }
-        let mut shard_ver = 0;
-        if query_pairs.contains_key("shard_ver") {
-            match u64::from_str(query_pairs.get("shard_ver").unwrap()) {
-                Ok(ver) => shard_ver = ver,
-                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-            }
+        if !query_pairs.contains_key("shard_ver") {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "shard_ver is required".to_string(),
+            ));
         }
+        let shard_ver = match u64::from_str(query_pairs.get("shard_ver").unwrap()) {
+            Ok(ver) => ver,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
         let shard_id = match u64::from_str(last) {
             Ok(id) => id,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
