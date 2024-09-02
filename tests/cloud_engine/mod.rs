@@ -12,6 +12,7 @@ use bytes::Bytes;
 use http::Uri;
 use hyper::{Body, Request};
 use kvproto::{kvrpcpb::UnsafeDestroyRangeRequest, metapb::Store};
+use security::SecurityConfig;
 use test_cloud_server::client::ClusterClient;
 use tidb_query_common::util::convert_to_prefix_next;
 use tikv_util::info;
@@ -164,4 +165,11 @@ pub(crate) async fn request_dump_snapshot_on_store(
         hyper::body::to_bytes(resp.into_body()).await.unwrap()
     );
     hyper::body::to_bytes(resp.into_body()).await.unwrap()
+}
+
+pub(crate) fn new_security_config() -> SecurityConfig {
+    let mut conf = SecurityConfig::default();
+    conf.master_key.vendor = "test".to_string();
+    conf.master_key.key_id = "random".to_string();
+    conf
 }
