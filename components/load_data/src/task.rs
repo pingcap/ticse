@@ -1808,8 +1808,8 @@ pub fn flush_to_local_file(
         .write(true)
         .read(true)
         .open(path.as_path())?;
-    let mut buf: Vec<u8> = Vec::with_capacity(in_mem_size);
-    let mut compressed_buf: Vec<u8> = Vec::with_capacity(in_mem_size);
+    let mut buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
+    let mut compressed_buf: Vec<u8> = Vec::with_capacity(in_mem_size + batch_size / 8);
     let iv = if task_ctx.encryption_key.is_some() {
         let mut iv_buf = Vec::with_capacity(16);
         iv_buf.put_u64(task_ctx.start_ts);
