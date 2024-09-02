@@ -555,14 +555,9 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
         };
-        let error = res.response.get_header().get_error();
-        if error.has_not_leader() {
-            let leader = res
-                .response
-                .get_header()
-                .get_error()
-                .get_not_leader()
-                .get_leader();
+        let err = res.response.get_header().get_error();
+        if err.has_not_leader() {
+            let leader = err.get_not_leader().get_leader();
             return Ok(make_response(
                 StatusCode::NOT_ACCEPTABLE,
                 format!(
@@ -571,8 +566,8 @@ impl StatusServer {
                     leader.get_store_id()
                 ),
             ));
-        } else if error.has_epoch_not_match() {
-            if let Some(region) = error.get_epoch_not_match().get_current_regions().first() {
+        } else if err.has_epoch_not_match() {
+            if let Some(region) = err.get_epoch_not_match().get_current_regions().first() {
                 return Ok(make_response(
                     StatusCode::NOT_ACCEPTABLE,
                     format!("epoch not match, current region: {:?}", region),
