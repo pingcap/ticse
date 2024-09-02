@@ -19,7 +19,9 @@ use kvengine::{
     },
     SnapAccess, WRITE_CF,
 };
+use kvproto::raft_cmdpb::RaftResponseHeader;
 use pd_client::PdClient;
+use protobuf::Message;
 use test_cloud_server::{must_wait, ServerCluster};
 use tidb_query_datatype::{
     codec::{
@@ -297,13 +299,29 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let store_id = kvengine.get_engine_id();
     let store = pd_client.get_store(store_id).unwrap();
     let start_ts = client.get_ts().into_inner();
+
+    // return region epoch not match in header
+    let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
+        &store,
+        shard.id,
+        shard.region_epoch.as_ref().unwrap().version - 1,
+        start_ts,
+    ));
+    let (header_data, mem_data, snap_data) =
+        decode_snapshot_from_bytes(&snapshot_from_remote).unwrap();
+    let mut header = RaftResponseHeader::default();
+    header.merge_from_bytes(header_data).unwrap();
+    assert!(header.get_error().has_epoch_not_match());
+    assert!(mem_data.is_empty());
+    assert!(snap_data.is_empty());
+
     let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
         &store,
         shard.id,
         shard.region_epoch.unwrap().version,
         start_ts,
     ));
-    let (mem_data, snap_data) = decode_snapshot_from_bytes(&snapshot_from_remote).unwrap();
+    let (_, mem_data, snap_data) = decode_snapshot_from_bytes(&snapshot_from_remote).unwrap();
     let snap_access = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
@@ -316,6 +334,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
             kvengine.get_txn_chunk_manager(),
         ))
         .unwrap();
+
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
     iter.rewind();
     let mut i = 0;

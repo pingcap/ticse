@@ -555,24 +555,14 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
         };
+        let make_ok_response = |body: Vec<u8>| -> Response<Body> {
+            Response::builder().body(Body::from(body)).unwrap()
+        };
+        let header_data = res.response.get_header().write_to_bytes().unwrap();
         let err = res.response.get_header().get_error();
-        if err.has_not_leader() {
-            let leader = err.get_not_leader().get_leader();
-            return Ok(make_response(
-                StatusCode::NOT_ACCEPTABLE,
-                format!(
-                    "not leader, leader id: {} store_id: {}",
-                    leader.get_id(),
-                    leader.get_store_id()
-                ),
-            ));
-        } else if err.has_epoch_not_match() {
-            if let Some(region) = err.get_epoch_not_match().get_current_regions().first() {
-                return Ok(make_response(
-                    StatusCode::NOT_ACCEPTABLE,
-                    format!("epoch not match, current region: {:?}", region),
-                ));
-            }
+        if err.has_not_leader() || err.has_epoch_not_match() {
+            let body = encode_snapshot_to_bytes(&header_data, &[], &[]);
+            return Ok(make_ok_response(body));
         }
         let shard = if shard_ver == 0 {
             engine
@@ -593,7 +583,11 @@ impl StatusServer {
                     false,
                 );
                 Response::builder()
-                    .body(Body::from(encode_snapshot_to_bytes(&mem_data, &snap_data)))
+                    .body(Body::from(encode_snapshot_to_bytes(
+                        &header_data,
+                        &mem_data,
+                        &snap_data,
+                    )))
                     .unwrap()
             }
             Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),

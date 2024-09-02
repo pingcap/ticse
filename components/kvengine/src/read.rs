@@ -1372,9 +1372,11 @@ impl SnapAccessCore {
     }
 }
 
-pub fn encode_snapshot_to_bytes(mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
-    let mut data = Vec::with_capacity(mem_data.len() + snap_data.len() + 4 * 3);
+pub fn encode_snapshot_to_bytes(header: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(header.len() + mem_data.len() + snap_data.len() + 4 * 3);
     data.put_u32_le(SNAP_DATA_FORMAT_V1);
+    data.put_u32_le(header.len() as u32);
+    data.extend_from_slice(header);
     data.put_u32_le(mem_data.len() as u32);
     data.extend_from_slice(mem_data);
     data.put_u32_le(snap_data.len() as u32);
@@ -1382,7 +1384,7 @@ pub fn encode_snapshot_to_bytes(mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
     data
 }
 
-pub fn decode_snapshot_from_bytes(data: &[u8]) -> Result<(&[u8], &[u8])> {
+pub fn decode_snapshot_from_bytes(data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     let mut data_buf = data;
     if data_buf.len() < 4 {
         return Err(Error::RemoteRead("invalid snap data".to_string()));
@@ -1396,6 +1398,12 @@ pub fn decode_snapshot_from_bytes(data: &[u8]) -> Result<(&[u8], &[u8])> {
     if data_buf.len() < 4 {
         return Err(Error::RemoteRead("invalid snap data".to_string()));
     }
+    let header_len = data_buf.get_u32_le();
+    let header = &data_buf[..header_len as usize];
+    data_buf = &data_buf[header_len as usize..];
+    if data_buf.len() < 4 {
+        return Err(Error::RemoteRead("invalid snap data".to_string()));
+    }
     let mem_data_len = data_buf.get_u32_le();
     let mem_data = &data_buf[..mem_data_len as usize];
     data_buf = &data_buf[mem_data_len as usize..];
@@ -1404,7 +1412,7 @@ pub fn decode_snapshot_from_bytes(data: &[u8]) -> Result<(&[u8], &[u8])> {
     }
     let snap_data_len = data_buf.get_u32_le();
     let snap_data = &data_buf[..snap_data_len as usize];
-    Ok((mem_data, snap_data))
+    Ok((header, mem_data, snap_data))
 }
 
 pub struct Iterator {
@@ -2046,14 +2054,17 @@ mod tests {
     #[test]
     fn test_encode_decode_snapshot() {
         let mut rng = rand::thread_rng();
+        let header = (0..100).map(|_| rng.gen_range(0..10u8)).collect::<Vec<_>>();
         let mem_data = (0..rng.gen_range(0..1000))
             .map(|_| rng.gen_range(0..10u8))
             .collect::<Vec<_>>();
         let snap_data = (0..rng.gen_range(0..200))
             .map(|_| rng.gen_range(0..10u8))
             .collect::<Vec<_>>();
-        let encoded = encode_snapshot_to_bytes(&mem_data, &snap_data);
-        let (decoded_mem_data, decoded_snap_data) = decode_snapshot_from_bytes(&encoded).unwrap();
+        let encoded = encode_snapshot_to_bytes(&header, &mem_data, &snap_data);
+        let (header_data, decoded_mem_data, decoded_snap_data) =
+            decode_snapshot_from_bytes(&encoded).unwrap();
+        assert_eq!(header, header_data);
         assert_eq!(mem_data, decoded_mem_data);
         assert_eq!(snap_data, decoded_snap_data);
     }
