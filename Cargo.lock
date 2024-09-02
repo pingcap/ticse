@@ -245,6 +245,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-recursion"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b43422f69d8ff38f95f1b2bb76517c91589a924d1559a0e935d7c8ce0274c11"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.52",
+]
+
+[[package]]
 name = "async-speed-limit"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3659,6 +3670,7 @@ name = "kvengine"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "async-recursion 1.1.1",
  "async-trait",
  "aws",
  "base64 0.13.0",
@@ -8469,7 +8481,7 @@ name = "tikv-client"
 version = "0.3.0"
 source = "git+https://github.com/pingyu/client-rust.git?branch=txn-file#bc1ac81632507c8f3ed4b94f4fcafe02e5266114"
 dependencies = [
- "async-recursion",
+ "async-recursion 0.3.2",
  "async-trait",
  "derive-new",
  "either",

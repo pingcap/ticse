@@ -1,9 +1,22 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, ops, sync::Arc};
+use std::{
+    assert_matches::debug_assert_matches,
+    cmp, ops,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicI64, Ordering::Relaxed},
+        Arc,
+    },
+};
+
+use async_recursion::async_recursion;
 use crossbeam_queue::ArrayQueue;
 use dashmap::DashMap;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+use super::{Error, Result};
+use crate::dfs::{Dfs, FileType};
 
 /// Infrequent Access File.
 ///
@@ -20,14 +33,37 @@ use tokio::sync::Mutex;
 pub struct IaFile {
     id: u64,
     size: u64,
+    ftype: FileType,
     segments: Vec<FileSegmentId>,
+    manager: FileSegmentManager,
 }
 
-#[derive(Clone, PartialEq, Hash)]
+impl IaFile {
+    pub async fn open(id: u64, ftype: FileType, manager: FileSegmentManager) -> Self {}
+}
+
+#[repr(C)]
+#[derive(Clone, PartialEq, Hash, Debug)]
 pub struct FileSegmentId {
     pub file_id: u64,
     pub start_off: u64,
     pub end_off: u64,
+}
+
+impl FileSegmentId {
+    fn fingerprint(&self) -> u32 {
+        let ptr = unsafe {
+            std::slice::from_raw_parts(
+                self as *const _ as *const u8,
+                std::mem::size_of::<FileSegmentId>(),
+            )
+        };
+        farmhash::fingerprint32(ptr)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.end_off - self.start_off
+    }
 }
 
 pub struct FileSegmentManager {
@@ -42,9 +78,17 @@ impl ops::Deref for FileSegmentManager {
     }
 }
 
+pub struct FileSegmentManagerCore {
+    segments: DashMap<FileSegmentId, FileSegmentInfo>,
+    fifo: S3Fifo,
+    local_path: PathBuf,
+    dfs: Arc<dyn Dfs>,
+}
+
+#[derive(Clone)]
 pub struct FileSegmentInfo {
     total_size: u64,
-    queue_info: Mutex<FileSegmentQueueInfo>,
+    queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
 }
 
 struct FileSegmentQueueInfo {
@@ -52,62 +96,197 @@ struct FileSegmentQueueInfo {
     pos: S3FifoItemPos,
 }
 
-pub struct FileSegmentManagerCore {
-    segments: DashMap<FileSegmentId, Arc<FileSegmentInfo>>,
-
-}
-
 #[repr(u8)]
+#[derive(Debug)]
 pub enum S3FifoItemPos {
     Out,
-    Master,
+    Main,
     Small,
 }
 
-struct S3FifoItem {
+#[derive(Clone)]
+pub struct FifoItem {
     id: FileSegmentId,
-    info: Arc<FileSegmentInfo>,
+    info: FileSegmentInfo,
 }
 
+impl FifoItem {
+    async fn lock(&self) -> OwnedMutexGuard<FileSegmentQueueInfo> {
+        self.info.queue_info.clone().lock_owned().await
+    }
+}
+
+pub type EvictCallback = Box<dyn Fn(Vec<FifoItem>) + Send + Sync>;
+
 pub struct S3Fifo {
-    main_queue: ArrayQueue<S3FifoItem>,
-    small_queue: ArrayQueue<S3FifoItem>,
-    ghost_queue: Vec<Option<S3FifoItem>>,
+    main_queue: Queue,
+    small_queue: Queue,
+    ghost_queue: Vec<Mutex<Option<FileSegmentId>>>,
+    evict_cb: EvictCallback,
 }
 
 impl S3Fifo {
-    pub fn new(capacity: usize) -> Self {
+    /// `queue_length` is the length of Fifo queue. Normally it should be bigger
+    /// than `capacity / average item size`.
+    pub fn new(capacity: i64, queue_len: usize, evict_cb: EvictCallback) -> Self {
         let small_cap = capacity / 10;
+        let small_len = queue_len / 10;
+        let mut ghost_queue = vec![];
+        ghost_queue.resize_with(queue_len - small_len, || Mutex::new(None));
         Self {
-            main_queue: ArrayQueue::new(capacity - small_cap),
-            small_queue: ArrayQueue::new(small_cap),
-            ghost_queue: vec![None; capacity - small_cap],
+            main_queue: Queue::new(capacity - small_cap, queue_len - small_len),
+            small_queue: Queue::new(small_cap, small_len),
+            ghost_queue,
+            evict_cb,
         }
     }
 
-    pub async fn read(&self, item: S3FifoItem) -> Vec<S3FifoItem> {
-        let queue_info = item.info.queue_info.lock().await;
-        if matches!(queue_info.pos, S3FifoItemPos::Master | S3FifoItemPos::Small) {
-            queue_info.freq = cmp::min(queue_info.freq + 1, 3);
-            vec![]
+    pub async fn read(&self, item: FifoItem) -> Result<()> {
+        if item.id.size() > self.small_queue.capacity() as u64 / 2 {
+            return Err(Error::Other(format!(
+                "too large item, id: {:?}, size: {}",
+                item.id,
+                item.id.size()
+            )));
+        }
+        let mut guard = item.lock().await;
+        if matches!(guard.pos, S3FifoItemPos::Main | S3FifoItemPos::Small) {
+            guard.freq = cmp::min(guard.freq + 1, 3);
         } else {
-            self.insert(item).await
+            guard.freq = 0;
+            if self.is_in_ghost(&item.id).await {
+                self.insert_main(item, guard).await
+            } else {
+                self.insert_small(item, guard).await
+            }
+        }
+        Ok(())
+    }
+
+    async fn insert_small(&self, item: FifoItem, mut guard: OwnedMutexGuard<FileSegmentQueueInfo>) {
+        guard.pos = S3FifoItemPos::Small;
+        let tail_opt = self.small_queue.push(item);
+        drop(guard);
+
+        self.evict_small(tail_opt).await;
+    }
+
+    async fn evict_small(&self, mut tail_opt: Option<FifoItem>) {
+        let mut evicted_items = vec![];
+
+        while tail_opt.is_some() || self.small_queue.is_oversize() {
+            if tail_opt.is_none() {
+                tail_opt = self.small_queue.pop();
+            }
+            let Some(tail) = tail_opt.take() else {
+                break;
+            };
+            let mut guard = tail.lock().await;
+            debug_assert_matches!(guard.pos, S3FifoItemPos::Small);
+            if guard.freq > 1 {
+                self.insert_main(tail, guard).await;
+            } else {
+                self.insert_ghost(tail.id.clone()).await;
+                guard.pos = S3FifoItemPos::Out;
+                drop(guard);
+                evicted_items.push(tail);
+            };
+        }
+
+        if !evicted_items.is_empty() {
+            (self.evict_cb)(evicted_items);
         }
     }
 
-    async fn insert(&self, item: S3FifoItem) -> Vec<S3FifoItem> {
-        todo!();
+    #[async_recursion]
+    async fn insert_main(&self, item: FifoItem, mut guard: OwnedMutexGuard<FileSegmentQueueInfo>) {
+        guard.pos = S3FifoItemPos::Main;
+        let tail_opt = self.main_queue.push(item);
+        drop(guard);
+        self.evict_main(tail_opt).await;
     }
 
-    async fn evict(&self) -> S3FifoItem {
-        todo!();
+    async fn evict_main(&self, mut tail_opt: Option<FifoItem>) {
+        let mut evicted_items = vec![];
+
+        while tail_opt.is_some() || self.main_queue.is_oversize() {
+            if tail_opt.is_none() {
+                tail_opt = self.main_queue.pop();
+            }
+            let Some(tail) = tail_opt.take() else {
+                break;
+            };
+            let mut guard = tail.lock().await;
+            debug_assert_matches!(guard.pos, S3FifoItemPos::Main);
+            if guard.freq > 0 {
+                guard.freq -= 1;
+                self.insert_main(tail, guard).await;
+            } else {
+                guard.pos = S3FifoItemPos::Out;
+                drop(guard);
+                evicted_items.push(tail);
+            };
+        }
+
+        if !evicted_items.is_empty() {
+            (self.evict_cb)(evicted_items);
+        }
     }
 
-    async fn evict_small(&self) -> S3FifoItem {
-        todo!();
+    async fn is_in_ghost(&self, id: &FileSegmentId) -> bool {
+        let fingerprint = id.fingerprint();
+        self.ghost_queue[fingerprint as usize % self.ghost_queue.len()]
+            .lock()
+            .await
+            .as_ref()
+            .map_or(false, |x| x == id)
     }
 
-    async fn evict_master(&self) -> S3FifoItem {
-        todo!();
+    async fn insert_ghost(&self, id: FileSegmentId) {
+        let fingerprint = id.fingerprint();
+        let mut guard = self.ghost_queue[fingerprint as usize % self.ghost_queue.len()]
+            .lock()
+            .await;
+        *guard = Some(id);
+    }
+}
+
+struct Queue {
+    queue: ArrayQueue<FifoItem>,
+    cap: i64,
+    total_size: AtomicI64,
+}
+
+impl Queue {
+    fn new(cap: i64, queue_len: usize) -> Self {
+        Self {
+            queue: ArrayQueue::new(queue_len),
+            cap,
+            total_size: AtomicI64::new(0),
+        }
+    }
+
+    fn push(&self, item: FifoItem) -> Option<FifoItem> {
+        let mut delta = item.info.size as i64;
+        let tail = self.queue.force_push(item);
+        delta -= tail.as_ref().map_or(0, |tail| tail.info.size as i64);
+        self.total_size.fetch_add(delta, Relaxed);
+        tail
+    }
+
+    fn pop(&self) -> Option<FifoItem> {
+        let tail = self.queue.pop();
+        if let Some(item) = tail.as_ref() {
+            self.total_size.fetch_sub(item.info.size as i64, Relaxed);
+        }
+        tail
+    }
+
+    fn is_oversize(&self) -> bool {
+        self.total_size.load(Relaxed) > self.cap
+    }
+
+    fn capacity(&self) -> i64 {
+        self.cap
     }
 }
