@@ -545,13 +545,13 @@ impl StatusServer {
                             vec![(shard.outer_start.clone(), shard.outer_end.clone())];
                         let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
                         let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
-                        let (_, meta_data) = shard.new_snap_access().marshal(
+                        let (_, snap_data) = shard.new_snap_access().marshal(
                             &[(shard.outer_start.clone(), shard.outer_end.clone())],
                             false,
                             false,
                         );
                         Response::builder()
-                            .body(Body::from(encode_snapshot_to_bytes(&mem_data, &meta_data)))
+                            .body(Body::from(encode_snapshot_to_bytes(&mem_data, &snap_data)))
                             .unwrap()
                     }
                     Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),

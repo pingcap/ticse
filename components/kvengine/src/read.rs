@@ -1645,7 +1645,9 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
+        decode_snapshot_from_bytes,
         dfs::{self, Dfs, InMemFs},
+        encode_snapshot_to_bytes,
         read::MEM_DATA_FORMAT_V1,
         shard::ShardDataBuilder,
         table::{
@@ -2039,5 +2041,20 @@ mod tests {
         }
         prop_assert_eq!(count, ref_store.len());
         Ok(())
+    }
+
+    #[test]
+    fn test_encode_decode_snapshot() {
+        let mut rng = rand::thread_rng();
+        let mem_data = (0..rng.gen_range(0..1000))
+            .map(|_| rng.gen_range(0..10u8))
+            .collect::<Vec<_>>();
+        let snap_data = (0..rng.gen_range(0..200))
+            .map(|_| rng.gen_range(0..10u8))
+            .collect::<Vec<_>>();
+        let encoded = encode_snapshot_to_bytes(&mem_data, &snap_data);
+        let (decoded_mem_data, decoded_snap_data) = decode_snapshot_from_bytes(&encoded).unwrap();
+        assert_eq!(mem_data, decoded_mem_data);
+        assert_eq!(snap_data, decoded_snap_data);
     }
 }
