@@ -853,7 +853,6 @@ impl LoadTaskWorker {
             self.scheduler.update_flushed_chunk(writer_id, chunk_id);
         }
 
-
         info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
         Ok(())
     }
