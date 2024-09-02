@@ -567,14 +567,7 @@ impl StatusServer {
             let body = encode_snapshot_to_bytes(&header_data, &[], &[]);
             return Ok(make_ok_response(body));
         }
-        let shard = if shard_ver == 0 {
-            engine
-                .get_shard(shard_id)
-                .ok_or(kvengine::Error::ShardNotFound)
-        } else {
-            engine.get_shard_with_ver(shard_id, shard_ver)
-        };
-        Ok(match shard {
+        Ok(match engine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
                 let snap_access = shard.new_snap_access();
                 let outer_ranges = vec![(shard.outer_start.clone(), shard.outer_end.clone())];
