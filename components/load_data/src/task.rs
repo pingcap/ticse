@@ -1007,7 +1007,6 @@ impl LoadTaskWorker {
         let tx = self.file_tx.clone();
         let task_ctx = self.task_ctx.clone();
         let file_path = self.file_path(self.file_idx);
-        let in_mem_size = self.in_mem_size;
         let batch_size = self.config.flush_batch_size;
         let handled_chunk_ids = self.scheduler.get_handled_chunks();
         let file_idx = self.file_idx;
@@ -1017,13 +1016,7 @@ impl LoadTaskWorker {
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
-            let res = flush_to_local_file(
-                kv_pairs,
-                task_ctx,
-                file_path.clone(),
-                in_mem_size,
-                batch_size,
-            );
+            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), batch_size);
             info!(
                 "{} flush to local file {} takes {:?}",
                 task_id,
@@ -1791,7 +1784,6 @@ pub fn flush_to_local_file(
     mut kv_pairs: Vec<KvPair>,
     task_ctx: TaskContext,
     path: PathBuf,
-    in_mem_size: usize,
     batch_size: usize,
 ) -> Result<KvPairsReader> {
     kv_pairs.sort_by(|a, b| {

@@ -365,12 +365,7 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
 
-        let mut reader = generate_reader(
-            kv_pairs,
-            path.clone(),
-            kv_count * kv_pair_size,
-            kv_pair_size,
-        );
+        let mut reader = generate_reader(kv_pairs, path.clone(), kv_pair_size);
         ids.sort();
         for id in ids.iter() {
             reader.next().unwrap();
@@ -411,7 +406,6 @@ mod tests {
             let reader = generate_reader(
                 kv_pairs_part,
                 path.clone(),
-                kv_count_per_reader * kv_pair_size,
                 kv_pair_size * (kv_count_per_reader / 2),
             );
             readers.push(reader);
@@ -429,12 +423,7 @@ mod tests {
         assert!(!merge_iter.valid());
     }
 
-    fn generate_reader(
-        kv_pairs: Vec<KvPair>,
-        path: PathBuf,
-        in_mem_size: usize,
-        batch_size: usize,
-    ) -> KvPairsReader {
+    fn generate_reader(kv_pairs: Vec<KvPair>, path: PathBuf, batch_size: usize) -> KvPairsReader {
         let mock_task_ctx = TaskContext {
             task_id: "mock_load_data_id".to_string(),
             start_ts: 0,
@@ -444,7 +433,7 @@ mod tests {
             encryption_key: None,
             new_client: true,
         };
-        flush_to_local_file(kv_pairs, mock_task_ctx, path, in_mem_size, batch_size).unwrap()
+        flush_to_local_file(kv_pairs, mock_task_ctx, path, batch_size).unwrap()
     }
 
     fn i_to_key(table_id: i64, i: &usize) -> Vec<u8> {
