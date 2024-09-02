@@ -578,13 +578,8 @@ impl StatusServer {
                     false,
                     false,
                 );
-                Response::builder()
-                    .body(Body::from(encode_snapshot_to_bytes(
-                        &header_data,
-                        &mem_data,
-                        &snap_data,
-                    )))
-                    .unwrap()
+                let body = encode_snapshot_to_bytes(&header_data, &mem_data, &snap_data);
+                make_ok_response(body)
             }
             Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),
         })
