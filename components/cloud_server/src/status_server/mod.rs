@@ -513,6 +513,7 @@ impl StatusServer {
     async fn dump_kvengine_snapshot(
         req: Request<Body>,
         engine: kvengine::Engine,
+        router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
@@ -531,37 +532,53 @@ impl StatusServer {
                 Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
             }
         }
-        let resp = u64::from_str(last)
-            .map(|id| {
-                let shard = if shard_ver == 0 {
-                    engine.get_shard(id).ok_or(kvengine::Error::ShardNotFound)
-                } else {
-                    engine.get_shard_with_ver(id, shard_ver)
-                };
-                match shard {
-                    Ok(shard) => {
-                        let snap_access = shard.new_snap_access();
-                        let outer_ranges =
-                            vec![(shard.outer_start.clone(), shard.outer_end.clone())];
-                        let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
-                        let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
-                        let (_, snap_data) = shard.new_snap_access().marshal(
-                            &[(shard.outer_start.clone(), shard.outer_end.clone())],
-                            false,
-                            false,
-                        );
-                        Response::builder()
-                            .body(Body::from(encode_snapshot_to_bytes(&mem_data, &snap_data)))
-                            .unwrap()
-                    }
-                    Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),
-                }
-            })
-            .unwrap_or(make_response(
-                StatusCode::BAD_REQUEST,
-                "shard id is not number".to_string(),
+        let shard_id = match u64::from_str(last) {
+            Ok(id) => id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let (cb, fut) = paired_future_callback();
+        let callback = Callback::Read(Box::new(move |res| {
+            cb(res);
+        }));
+        router.send_casual_msg(shard_id, CasualMessage::CheckLeader(callback));
+        let res = match fut.await {
+            Ok(res) => res,
+            Err(e) => {
+                let err_msg = format!("{} check leader channel error: {:?}", shard_id, e);
+                error!("{}", err_msg);
+                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
+            }
+        };
+        if res.response.get_header().get_error().has_not_leader() {
+            return Ok(make_response(
+                StatusCode::NOT_ACCEPTABLE,
+                "not leader".to_string(),
             ));
-        Ok(resp)
+        }
+        let shard = if shard_ver == 0 {
+            engine
+                .get_shard(shard_id)
+                .ok_or(kvengine::Error::ShardNotFound)
+        } else {
+            engine.get_shard_with_ver(shard_id, shard_ver)
+        };
+        Ok(match shard {
+            Ok(shard) => {
+                let snap_access = shard.new_snap_access();
+                let outer_ranges = vec![(shard.outer_start.clone(), shard.outer_end.clone())];
+                let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
+                let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
+                let (_, snap_data) = shard.new_snap_access().marshal(
+                    &[(shard.outer_start.clone(), shard.outer_end.clone())],
+                    false,
+                    false,
+                );
+                Response::builder()
+                    .body(Body::from(encode_snapshot_to_bytes(&mem_data, &snap_data)))
+                    .unwrap()
+            }
+            Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),
+        })
     }
 
     async fn dump_kvengine_meta(
@@ -1734,7 +1751,7 @@ impl StatusServer {
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
                                 if path.starts_with("/kvengine/snapshot/") {
-                                    Self::dump_kvengine_snapshot(req, engine).await
+                                    Self::dump_kvengine_snapshot(req, engine, router).await
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, engine).await
                                 } else {

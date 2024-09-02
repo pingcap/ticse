@@ -458,6 +458,7 @@ pub enum CasualMessage {
         callback: Callback,
     },
     UpdateSchemaFile(SchemaFile),
+    CheckLeader(Callback),
 }
 
 impl fmt::Debug for CasualMessage {
@@ -501,6 +502,9 @@ impl fmt::Debug for CasualMessage {
                     schema_file.get_file_id(),
                     schema_file.get_version()
                 )
+            }
+            CasualMessage::CheckLeader(_) => {
+                write!(fmt, "check leader")
             }
         }
     }

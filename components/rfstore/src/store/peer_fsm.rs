@@ -323,6 +323,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_manual_major_compact(major_compact, callback),
             CasualMessage::UpdateSchemaFile(schema_file) => self.on_update_schema_file(schema_file),
+            CasualMessage::CheckLeader(callback) => self.on_check_leader(callback),
         }
     }
 
@@ -1527,6 +1528,25 @@ impl<'a> PeerMsgHandler<'a> {
             schema_file.get_file_id()
         );
         self.propose_change_set(change_set);
+    }
+
+    fn on_check_leader(&mut self, callback: Callback) {
+        let mut resp = RaftCmdResponse::default();
+        if !self.peer.is_leader() {
+            let header = resp.mut_header();
+            let error = header.mut_error();
+            let not_leader = error.mut_not_leader();
+            not_leader.set_region_id(self.region_id());
+            let leader_id = self.peer.leader_id();
+            if leader_id != 0 {
+                if let Some(p) = self.region().get_peers().iter().find(|p| p.id == leader_id) {
+                    not_leader.set_leader(p.clone());
+                }
+            }
+            callback.invoke_with_response(resp);
+            return;
+        }
+        callback.invoke_with_response(resp);
     }
 
     fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
