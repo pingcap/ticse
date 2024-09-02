@@ -540,7 +540,13 @@ impl StatusServer {
         let callback = Callback::Read(Box::new(move |res| {
             cb(res);
         }));
-        router.send_casual_msg(shard_id, CasualMessage::CheckLeader(callback));
+        router.send_casual_msg(
+            shard_id,
+            CasualMessage::CheckLeader {
+                shard_ver,
+                callback,
+            },
+        );
         let res = match fut.await {
             Ok(res) => res,
             Err(e) => {
@@ -549,11 +555,29 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
         };
-        if res.response.get_header().get_error().has_not_leader() {
+        let error = res.response.get_header().get_error();
+        if error.has_not_leader() {
+            let leader = res
+                .response
+                .get_header()
+                .get_error()
+                .get_not_leader()
+                .get_leader();
             return Ok(make_response(
                 StatusCode::NOT_ACCEPTABLE,
-                "not leader".to_string(),
+                format!(
+                    "not leader, leader id: {} store_id: {}",
+                    leader.get_id(),
+                    leader.get_store_id()
+                ),
             ));
+        } else if error.has_epoch_not_match() {
+            if let Some(region) = error.get_epoch_not_match().get_current_regions().first() {
+                return Ok(make_response(
+                    StatusCode::NOT_ACCEPTABLE,
+                    format!("epoch not match, current region: {:?}", region),
+                ));
+            }
         }
         let shard = if shard_ver == 0 {
             engine
