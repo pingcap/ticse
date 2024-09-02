@@ -1090,8 +1090,6 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, enable_inner_key_off: boo
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
     let primary_lock = gen_key(0);
 
-    // Prewrite concurrently to trigger re-schedule prewrite.
-    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1826.
     let mut handles = Vec::with_capacity(ranges.len());
     for range in ranges {
         let mut client = cluster.new_client();
