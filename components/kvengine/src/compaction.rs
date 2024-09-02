@@ -4159,9 +4159,15 @@ fn compact_columnar_l0_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &col_tbls {
+            if !columnar_file.has_table(table_id) {
+                continue;
+            }
             let reader =
                 ColumnarTableReader::new(columnar_file, schema.clone(), ctx.encryption_key.clone());
             readers.push(Box::new(reader));
+        }
+        if readers.is_empty() {
+            continue;
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
@@ -4292,9 +4298,15 @@ fn compact_columnar_l1_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {
+            if !columnar_file.has_table(table_id) {
+                continue;
+            }
             let reader =
                 ColumnarTableReader::new(columnar_file, schema.clone(), ctx.encryption_key.clone());
             readers.push(Box::new(reader));
+        }
+        if readers.is_empty() {
+            continue;
         }
         let concat_reader =
             ColumnarConcatReader::new(&l2_tbls, schema.clone(), ctx.encryption_key.clone());
