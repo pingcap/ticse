@@ -264,6 +264,11 @@ fn test_random_with_tidb() {
 
     // Finish.
     runtime.block_on(async {
+        // Make cluster & stats stable
+        info!("stop schedulers");
+        stop_schedulers(pd_ctl).await;
+
+        // Verify workloads
         if tpc_switch_on {
             info!("TPC-C check again");
             let all_keyspaces = keyspace_manager.get_all_keyspaces();
@@ -278,14 +283,16 @@ fn test_random_with_tidb() {
             .await;
         }
 
-        // Make stats stable
-        info!("stop TiDB and schedulers");
+        // Verify components
+        info!("verify components alive");
         tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
         tc.tiflash.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
-        tc.tidb.stop_all(); // To stop background tasks.
+
+        // Stop background tasks.
+        info!("stop components");
+        tc.tidb.stop_all();
         tc.tiflash.stop_all();
-        stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
         verify_cluster(
@@ -297,7 +304,7 @@ fn test_random_with_tidb() {
     });
 
     // Stop cluster.
-    info!("stopping cluster");
+    info!("stop cluster");
     cluster.stop();
 
     // Statistics.
