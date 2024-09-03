@@ -743,12 +743,12 @@ impl LoadTaskWorker {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
             self.set_inner_key_off_and_encryption_key(first_key.clone())?;
-            self.key_comm_prefix = 
-                first_key
-                    .slice(..self.task_ctx.inner_key_off.unwrap())
-                    .to_vec();
+            self.key_comm_prefix = first_key
+                .slice(..self.task_ctx.inner_key_off.unwrap())
+                .to_vec();
             let mut checkpoint_store_gurad = self.check_point_store.lock().unwrap();
-            checkpoint_store_gurad.update_first_key_and_prefix(first_key, self.key_comm_prefix.clone())?;
+            checkpoint_store_gurad
+                .update_first_key_and_prefix(first_key, self.key_comm_prefix.clone())?;
         }
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
@@ -831,10 +831,8 @@ impl LoadTaskWorker {
                 Ok((reader, key_comm_prefix)) => {
                     self.readers.push(reader);
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
-                    last_key_comm_prefix = get_common_prefix(
-                        &last_key_comm_prefix,
-                        &key_comm_prefix,
-                    )
+                    last_key_comm_prefix =
+                        get_common_prefix(&last_key_comm_prefix, &key_comm_prefix)
                 }
                 Err(err) => {
                     let err_str = err.to_string();
@@ -868,7 +866,10 @@ impl LoadTaskWorker {
         }
         self.key_comm_prefix = last_key_comm_prefix;
 
-        info!("{} handle {} readers, current key common prefix: {:?}", self.task_ctx.task_id, need_handled, self.key_comm_prefix);
+        info!(
+            "{} handle {} readers, current key common prefix: {:?}",
+            self.task_ctx.task_id, need_handled, self.key_comm_prefix
+        );
         Ok(())
     }
 
@@ -1096,7 +1097,10 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        info!("{} start build sst with key common prefix: {:?}", self.task_ctx.task_id, self.key_comm_prefix);
+        info!(
+            "{} start build sst with key common prefix: {:?}",
+            self.task_ctx.task_id, self.key_comm_prefix
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
@@ -1264,7 +1268,9 @@ impl LoadTaskWorker {
             let key_suffix_len = key_suffix.len();
             let val = merge_iter.value();
             let val_len = val.len();
-            if buf.len() + 2 + key_suffix_len + 4 + val_len > buf.capacity() || merge_iter.table_prefix_key_changed() {
+            if buf.len() + 2 + key_suffix_len + 4 + val_len > buf.capacity()
+                || merge_iter.table_prefix_key_changed()
+            {
                 return Ok(buf);
             }
 
