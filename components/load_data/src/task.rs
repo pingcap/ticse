@@ -743,8 +743,9 @@ impl LoadTaskWorker {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
             self.set_inner_key_off_and_encryption_key(first_key.clone())?;
+
             self.key_comm_prefix = first_key
-                .slice(..self.task_ctx.inner_key_off.unwrap())
+                .slice(self.task_ctx.inner_key_off.unwrap()..)
                 .to_vec();
             let mut checkpoint_store_gurad = self.check_point_store.lock().unwrap();
             checkpoint_store_gurad
@@ -1263,6 +1264,7 @@ impl LoadTaskWorker {
 
     fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(self.config.sst_file_size);
+        merge_iter.reset_table_prefix_key_changed();
         while merge_iter.valid() {
             let key_suffix = merge_iter.key_suffix();
             let key_suffix_len = key_suffix.len();
