@@ -36,7 +36,7 @@ use hyper::{
     Body, Method, Request, Response, Server, StatusCode,
 };
 use kvengine::{dfs::DFSConfig, Shard, ShardStats};
-use kvproto::{coprocessor::DelegateResponse, kvrpcpb::LockInfo, raft_serverpb::StoreIdent};
+use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
 use openssl::{
     ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
@@ -583,9 +583,7 @@ impl StatusServer {
                 let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
-                if let Some(key) = snap_access.has_locks_in_ranges(&outer_ranges, start_ts) {
-                    let mut lock_info = LockInfo::default();
-                    lock_info.set_key(key);
+                if let Some(lock_info) = snap_access.has_locks_in_ranges(&outer_ranges, start_ts) {
                     delegate_resp.set_locked(lock_info);
                     let body = delegate_resp.write_to_bytes().unwrap();
                     return Ok(make_ok_response(body));

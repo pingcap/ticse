@@ -13,6 +13,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
+use kvproto::kvrpcpb::LockInfo;
 use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
 use pb::SchemaMeta;
@@ -945,21 +946,20 @@ impl SnapAccessCore {
         &self,
         outer_ranges: &[(Bytes, Bytes)],
         start_ts: u64,
-    ) -> Option<Vec<u8>> {
-        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = outer_ranges
-            .iter()
-            .map(|range| {
-                (
-                    InnerKey::from_outer_key(&range.0, self.data.inner_key_off),
-                    InnerKey::from_outer_key(&range.1, self.data.inner_key_off),
-                )
-            })
-            .collect();
-        let mut iter = self.new_iterator(LOCK_CF, false, true, Some(start_ts), false);
-        for inner_range in &inner_ranges {
-            iter.seek(inner_range.0.deref());
-            if iter.valid() && iter.key() < inner_range.1.deref() {
-                return Some(iter.key().to_vec());
+    ) -> Option<LockInfo> {
+        let mut iter = self.new_iterator(LOCK_CF, false, false, Some(start_ts), false);
+        for range in outer_ranges {
+            iter.seek(&range.0);
+            if iter.valid() && iter.key() < &range.1 {
+                match Lock::parse(iter.val()) {
+                    Ok(lock) => {
+                        return Some(lock.into_lock_info(iter.key().to_vec()));
+                    }
+                    Err(e) => {
+                        error!("{:?} parse lock error: {:?}", self.tag, e);
+                        return None;
+                    }
+                }
             }
         }
         None
