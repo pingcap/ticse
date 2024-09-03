@@ -154,7 +154,6 @@ impl CfTableCore {
         if self.is_empty() {
             return false;
         }
-        debug_assert!(!bound.upper_inclusive);
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
