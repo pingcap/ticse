@@ -1193,7 +1193,7 @@ impl Engine {
         let shard_bound = shard.data_bound();
         let upper_level_bound = upper_level.get_data_bound().unwrap();
         let upper_level_candidates = if !shard_bound.contains_bound(upper_level_bound) {
-            if upper_level.tables.first().unwrap().smallest() < shard_bound.upper_bound {
+            if upper_level.tables.first().unwrap().smallest() < shard_bound.lower_bound {
                 Arc::new(vec![upper_level.tables.first().unwrap().clone()])
             } else {
                 Arc::new(vec![upper_level.tables.last().unwrap().clone()])
