@@ -8,7 +8,7 @@ use api_version::ApiV2;
 use bytes::Buf;
 use hyper::Body;
 use kvengine::{
-    decode_snapshot_from_bytes, dfs,
+    dfs,
     dfs::FileType,
     table::{
         columnar,
@@ -19,7 +19,7 @@ use kvengine::{
     },
     SnapAccess, WRITE_CF,
 };
-use kvproto::raft_cmdpb::RaftResponseHeader;
+use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{must_wait, ServerCluster};
@@ -307,13 +307,13 @@ fn test_get_snapshot_from_leader_by_status_api() {
         shard.region_epoch.as_ref().unwrap().version - 1,
         start_ts,
     ));
-    let (header_data, mem_data, snap_data) =
-        decode_snapshot_from_bytes(&snapshot_from_remote).unwrap();
-    let mut header = RaftResponseHeader::default();
-    header.merge_from_bytes(header_data).unwrap();
-    assert!(header.get_error().has_epoch_not_match());
-    assert!(mem_data.is_empty());
-    assert!(snap_data.is_empty());
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(delegate_resp.get_region_error().has_epoch_not_match());
+    assert!(delegate_resp.get_mem_table_data().is_empty());
+    assert!(delegate_resp.get_snapshot().is_empty());
 
     let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
         &store,
@@ -321,14 +321,16 @@ fn test_get_snapshot_from_leader_by_status_api() {
         shard.region_epoch.unwrap().version,
         start_ts,
     ));
-    let (_, mem_data, snap_data) = decode_snapshot_from_bytes(&snapshot_from_remote).unwrap();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
     let snap_access = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
             "test".to_owned(),
             dfs.clone(),
-            mem_data,
-            snap_data,
+            delegate_resp.get_mem_table_data(),
+            delegate_resp.get_snapshot(),
             &master_key,
             None,
             kvengine.get_txn_chunk_manager(),

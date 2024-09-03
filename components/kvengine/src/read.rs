@@ -47,8 +47,6 @@ const MEM_DATA_FORMAT_V1: u32 = 1;
 /// format_ver,skls_length,skls_data,txn_file_refs_length,txn_file_refs_data
 const MEM_DATA_FORMAT_V2: u32 = 2;
 
-const SNAP_DATA_FORMAT_V1: u32 = 1;
-
 pub struct Item<'a> {
     val: table::Value,
     pub path: AccessPath,
@@ -941,6 +939,32 @@ impl SnapAccessCore {
         (key, cs.write_to_bytes().unwrap())
     }
 
+    // Check if there is any locks belongs to outer_ranges by start_ts. Return the
+    // first lock found if any, return None otherwise.
+    pub fn has_locks_in_ranges(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+    ) -> Option<Vec<u8>> {
+        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = outer_ranges
+            .iter()
+            .map(|range| {
+                (
+                    InnerKey::from_outer_key(&range.0, self.data.inner_key_off),
+                    InnerKey::from_outer_key(&range.1, self.data.inner_key_off),
+                )
+            })
+            .collect();
+        let mut iter = self.new_iterator(LOCK_CF, false, true, Some(start_ts), false);
+        for inner_range in &inner_ranges {
+            iter.seek(inner_range.0.deref());
+            if iter.valid() && iter.key() < inner_range.1.deref() {
+                return Some(iter.key().to_vec());
+            }
+        }
+        None
+    }
+
     pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
         let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = outer_ranges
             .iter()
@@ -1372,49 +1396,6 @@ impl SnapAccessCore {
     }
 }
 
-pub fn encode_snapshot_to_bytes(header: &[u8], mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
-    let mut data = Vec::with_capacity(header.len() + mem_data.len() + snap_data.len() + 4 * 3);
-    data.put_u32_le(SNAP_DATA_FORMAT_V1);
-    data.put_u32_le(header.len() as u32);
-    data.extend_from_slice(header);
-    data.put_u32_le(mem_data.len() as u32);
-    data.extend_from_slice(mem_data);
-    data.put_u32_le(snap_data.len() as u32);
-    data.extend_from_slice(snap_data);
-    data
-}
-
-pub fn decode_snapshot_from_bytes(data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
-    let mut data_buf = data;
-    if data_buf.len() < 4 {
-        return Err(Error::RemoteRead("invalid snap data".to_string()));
-    }
-    let ver = data_buf.get_u32_le();
-    if ver != SNAP_DATA_FORMAT_V1 {
-        return Err(Error::RemoteRead(
-            "snap data format version not match".to_string(),
-        ));
-    }
-    if data_buf.len() < 4 {
-        return Err(Error::RemoteRead("invalid snap data".to_string()));
-    }
-    let header_len = data_buf.get_u32_le();
-    let header = &data_buf[..header_len as usize];
-    data_buf = &data_buf[header_len as usize..];
-    if data_buf.len() < 4 {
-        return Err(Error::RemoteRead("invalid snap data".to_string()));
-    }
-    let mem_data_len = data_buf.get_u32_le();
-    let mem_data = &data_buf[..mem_data_len as usize];
-    data_buf = &data_buf[mem_data_len as usize..];
-    if data_buf.len() < 4 {
-        return Err(Error::RemoteRead("invalid snap data".to_string()));
-    }
-    let snap_data_len = data_buf.get_u32_le();
-    let snap_data = &data_buf[..snap_data_len as usize];
-    Ok((header, mem_data, snap_data))
-}
-
 pub struct Iterator {
     all_versions: bool,
     reversed: bool,
@@ -1653,9 +1634,7 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
-        decode_snapshot_from_bytes,
         dfs::{self, Dfs, InMemFs},
-        encode_snapshot_to_bytes,
         read::MEM_DATA_FORMAT_V1,
         shard::ShardDataBuilder,
         table::{
@@ -2049,23 +2028,5 @@ mod tests {
         }
         prop_assert_eq!(count, ref_store.len());
         Ok(())
-    }
-
-    #[test]
-    fn test_encode_decode_snapshot() {
-        let mut rng = rand::thread_rng();
-        let header = (0..100).map(|_| rng.gen_range(0..10u8)).collect::<Vec<_>>();
-        let mem_data = (0..rng.gen_range(0..1000))
-            .map(|_| rng.gen_range(0..10u8))
-            .collect::<Vec<_>>();
-        let snap_data = (0..rng.gen_range(0..200))
-            .map(|_| rng.gen_range(0..10u8))
-            .collect::<Vec<_>>();
-        let encoded = encode_snapshot_to_bytes(&header, &mem_data, &snap_data);
-        let (header_data, decoded_mem_data, decoded_snap_data) =
-            decode_snapshot_from_bytes(&encoded).unwrap();
-        assert_eq!(header, header_data);
-        assert_eq!(mem_data, decoded_mem_data);
-        assert_eq!(snap_data, decoded_snap_data);
     }
 }

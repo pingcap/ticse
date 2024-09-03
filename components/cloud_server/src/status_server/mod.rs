@@ -35,8 +35,8 @@ use hyper::{
     service::{make_service_fn, service_fn},
     Body, Method, Request, Response, Server, StatusCode,
 };
-use kvengine::{dfs::DFSConfig, encode_snapshot_to_bytes, Shard, ShardStats};
-use kvproto::raft_serverpb::StoreIdent;
+use kvengine::{dfs::DFSConfig, Shard, ShardStats};
+use kvproto::{coprocessor::DelegateResponse, kvrpcpb::LockInfo, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
 use openssl::{
     ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
@@ -550,7 +550,7 @@ impl StatusServer {
                 callback,
             },
         );
-        let res = match fut.await {
+        let mut res = match fut.await {
             Ok(res) => res,
             Err(e) => {
                 let err_msg = format!("{} check leader channel error: {:?}", shard_id, e);
@@ -561,10 +561,19 @@ impl StatusServer {
         let make_ok_response = |body: Vec<u8>| -> Response<Body> {
             Response::builder().body(Body::from(body)).unwrap()
         };
-        let header_data = res.response.get_header().write_to_bytes().unwrap();
-        let err = res.response.get_header().get_error();
-        if err.has_not_leader() || err.has_epoch_not_match() {
-            let body = encode_snapshot_to_bytes(&header_data, &[], &[]);
+        let mut delegate_resp = DelegateResponse::default();
+        let mut err = res.response.take_header().take_error();
+        if err.has_not_leader() {
+            delegate_resp
+                .mut_region_error()
+                .set_not_leader(err.take_not_leader());
+            let body = delegate_resp.write_to_bytes().unwrap();
+            return Ok(make_ok_response(body));
+        } else if err.has_epoch_not_match() {
+            delegate_resp
+                .mut_region_error()
+                .set_epoch_not_match(err.take_epoch_not_match());
+            let body = delegate_resp.write_to_bytes().unwrap();
             return Ok(make_ok_response(body));
         }
         Ok(match engine.get_shard_with_ver(shard_id, shard_ver) {
@@ -572,13 +581,24 @@ impl StatusServer {
                 let snap_access = shard.new_snap_access();
                 let outer_ranges = vec![(shard.outer_start.clone(), shard.outer_end.clone())];
                 let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
+                // Check if the shard contains locks belongs to the ranges. If there is any
+                // lock, return the first key as LockInfo. The client should retry in this case.
+                if let Some(key) = snap_access.has_locks_in_ranges(&outer_ranges, start_ts) {
+                    let mut lock_info = LockInfo::default();
+                    lock_info.set_key(key);
+                    delegate_resp.set_locked(lock_info);
+                    let body = delegate_resp.write_to_bytes().unwrap();
+                    return Ok(make_ok_response(body));
+                }
                 let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
                 let (_, snap_data) = shard.new_snap_access().marshal(
                     &[(shard.outer_start.clone(), shard.outer_end.clone())],
                     false,
                     false,
                 );
-                let body = encode_snapshot_to_bytes(&header_data, &mem_data, &snap_data);
+                delegate_resp.set_mem_table_data(mem_data);
+                delegate_resp.set_snapshot(snap_data);
+                let body = delegate_resp.write_to_bytes().unwrap();
                 make_ok_response(body)
             }
             Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),

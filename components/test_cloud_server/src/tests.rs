@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use futures::executor::block_on;
 use pd_client::{
     pd_control::{CreateKeyspaceParams, SchedulerStatus},
@@ -294,6 +295,40 @@ fn test_txn_client() {
                 .unwrap();
             assert_eq!(verified, 200);
         }
+    });
+
+    cluster.stop();
+}
+
+#[test]
+fn test_has_lock_in_ranges() {
+    test_util::init_log_for_test();
+    let node_ids = alloc_node_id_vec(3);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerCluster::new_opt(node_ids, |_, _| {}, pd_wrapper);
+
+    Runtime::new().unwrap().block_on(async {
+        // Prepare data without commit.
+        let mut client = cluster.new_client();
+        let mut opts = MutateOptions::default();
+        opts.commit_action = CommitAction::NoCommit;
+        client.try_put_kv(0..100, i_to_key, i_to_val, opts).unwrap();
+
+        let key0 = i_to_key(0);
+        let key100 = i_to_key(100);
+        let key200 = i_to_key(200);
+        let snap0 = cluster.get_active_snap(&key0).unwrap();
+
+        let start_ts = cluster
+            .get_pd_client()
+            .get_tso()
+            .await
+            .unwrap()
+            .into_inner();
+        let outer_ranges = vec![(Bytes::from(key0.clone()), Bytes::from(key100.clone()))];
+        assert!(snap0.has_locks_in_ranges(&outer_ranges, start_ts).is_some());
+        let outer_ranges = vec![(Bytes::from(key100), Bytes::from(key200))];
+        assert!(snap0.has_locks_in_ranges(&outer_ranges, start_ts).is_none());
     });
 
     cluster.stop();
