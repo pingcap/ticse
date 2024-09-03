@@ -296,7 +296,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     );
     let pd_client = cluster.get_pd_client();
     let shard = pd_client
-        .get_region(&gen_row_key(keyspace_id, table_id, 0))
+        .get_region(&encode_bytes(&gen_row_key(keyspace_id, table_id, 0)))
         .unwrap();
 
     let store_id = kvengine.get_engine_id();
@@ -349,6 +349,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         iter.next();
         i += 1;
     }
+    assert_eq!(i, 200);
 
     // write some locks
     let mut opts = MutateOptions::default();
@@ -384,7 +385,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     delegate_resp
         .merge_from_bytes(&snapshot_from_remote)
         .unwrap();
-    assert!(!delegate_resp.has_locked());
+    assert!(delegate_resp.has_locked());
 }
 
 fn gen_row_key(keyspace_id: u32, table_id: i64, i: usize) -> Vec<u8> {
