@@ -636,11 +636,11 @@ impl<'a> DataBound<'a> {
     }
 
     pub fn overlap_key(&self, key: InnerKey<'_>) -> bool {
-        self.lower_bound <= key && self.overlap_lower_bound(key)
+        self.lower_bound <= key && !self.less_than_key(key)
     }
 
     pub fn overlap_bound(&self, bound: DataBound<'_>) -> bool {
-        self.overlap_lower_bound(bound.lower_bound) && bound.overlap_lower_bound(self.lower_bound)
+        !self.less_than_key(bound.lower_bound) && !bound.less_than_key(self.lower_bound)
     }
 
     pub fn contains_bound(&self, other: DataBound<'_>) -> bool {
@@ -652,10 +652,10 @@ impl<'a> DataBound<'a> {
             }
     }
 
-    fn overlap_lower_bound(&self, lower_bound: InnerKey<'_>) -> bool {
-        match lower_bound.cmp(&self.upper_bound) {
+    fn less_than_key(&self, key: InnerKey<'_>) -> bool {
+        match self.upper_bound.cmp(&key) {
             Ordering::Less => true,
-            Ordering::Equal => self.upper_inclusive,
+            Ordering::Equal => !self.upper_inclusive,
             Ordering::Greater => false,
         }
     }
@@ -686,12 +686,10 @@ impl<'a> DataBound<'a> {
 
     pub fn get_overlap_data_sets<T: BoundedDataSet>(&self, data_sets: &[T]) -> (usize, usize) {
         let left = search(data_sets.len(), |i| {
-            data_sets[i]
-                .data_bound()
-                .overlap_lower_bound(self.lower_bound)
+            !data_sets[i].data_bound().less_than_key(self.lower_bound)
         });
         let right = search(data_sets.len(), |i| {
-            !self.overlap_lower_bound(data_sets[i].lower_bound())
+            self.less_than_key(data_sets[i].lower_bound())
         });
         (left, right)
     }
@@ -719,12 +717,10 @@ pub fn get_overlap_data_sets<T: BoundedDataSet>(
     bound: DataBound<'_>,
 ) -> (usize, usize) {
     let left = search(data_sets.len(), |i| {
-        data_sets[i]
-            .data_bound()
-            .overlap_lower_bound(bound.lower_bound)
+        data_sets[i].data_bound().less_than_key(bound.lower_bound)
     });
     let right = search(data_sets.len(), |i| {
-        bound.overlap_lower_bound(data_sets[i].lower_bound())
+        bound.less_than_key(data_sets[i].lower_bound())
     });
     (left, right)
 }
