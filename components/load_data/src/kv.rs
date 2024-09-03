@@ -194,6 +194,7 @@ impl MergeIterator {
     ) -> Result<Self> {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
+            reader.init(key_comm_prefix_len);
             reader.next()?;
             heap.push(Box::new(reader));
         }
@@ -255,10 +256,6 @@ impl MergeIterator {
             std::cmp::Ordering::Equal => self.heap[a].row_id() < self.heap[b].row_id(),
             std::cmp::Ordering::Greater => false,
         }
-    }
-
-    pub fn key(&self) -> &[u8] {
-        self.heap[0].key()
     }
 
     pub fn key_suffix(&self) -> &[u8] {
@@ -378,7 +375,7 @@ mod tests {
     use tidb_query_datatype::codec::table;
 
     use super::*;
-    use crate::task::{flush_to_local_file, TaskContext};
+    use crate::task::{flush_to_local_file, get_common_prefix, TaskContext};
 
     #[test]
     fn test_kv_pairs_reader() {
@@ -401,11 +398,17 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
 
-        let mut reader = generate_reader(kv_pairs, path.clone(), kv_pair_size);
+        let (mut reader, key_comm_prefix) = generate_reader(kv_pairs, path.clone(), kv_pair_size);
+        let key_comm_prefix_len = key_comm_prefix.len();
+        let mut key_buf = key_comm_prefix;
         ids.sort();
         for id in ids.iter() {
             reader.next().unwrap();
-            assert_eq!(i_to_key(1, id).as_slice(), reader.key());
+            key_buf.resize(key_comm_prefix_len, 0);
+            key_buf.extend_from_slice(reader.key_suffix());
+            let key = i_to_key(1, id);
+            assert_eq!(key.as_slice(), reader.key());
+            assert_eq!(key.as_slice(), key_buf.as_slice());
             assert_eq!(i_to_val(id).as_slice(), reader.value());
             assert_eq!(i_to_row_id(id).as_slice(), reader.row_id());
         }
@@ -418,11 +421,11 @@ mod tests {
         let reader_count = 3;
         let kv_count_per_reader = 5;
         let kv_pair_size = get_kv_pair_size();
-        let mut ids: Vec<usize> = (0..reader_count * kv_count_per_reader).collect();
-        ids.shuffle(&mut thread_rng());
+        let mut key_ids: Vec<usize> = (0..reader_count * kv_count_per_reader).collect();
+        key_ids.shuffle(&mut thread_rng());
 
-        let mut kv_pairs = Vec::with_capacity(ids.len());
-        for id in ids.iter() {
+        let mut kv_pairs = Vec::with_capacity(key_ids.len());
+        for id in key_ids.iter() {
             kv_pairs.push(KvPair::new(
                 Bytes::from(i_to_key(1, id)),
                 Bytes::from(i_to_val(id)),
@@ -432,6 +435,7 @@ mod tests {
 
         let tmp_dir = TempDir::new().unwrap();
         let mut readers = vec![];
+        let mut last_key_comm_prefix = i_to_key(1, &key_ids[0]);
         for i in 0..reader_count {
             let kv_pairs_part =
                 kv_pairs[i * kv_count_per_reader..(i + 1) * kv_count_per_reader].to_vec();
@@ -439,19 +443,26 @@ mod tests {
                 "test_merge_iterator_{}",
                 Utc::now().timestamp_millis()
             ));
-            let reader = generate_reader(
+            let (reader, key_comm_prefix) = generate_reader(
                 kv_pairs_part,
                 path.clone(),
                 kv_pair_size * (kv_count_per_reader / 2),
             );
             readers.push(reader);
+            last_key_comm_prefix = get_common_prefix(&last_key_comm_prefix, &key_comm_prefix);
+
             sleep(Duration::from_millis(3));
         }
-        let mut merge_iter = MergeIterator::new(readers, "".as_bytes(), 0, true).unwrap();
+        let key_comm_prefix_len = last_key_comm_prefix.len();
+        let mut merge_iter =
+            MergeIterator::new(readers, "".as_bytes(), key_comm_prefix_len, true).unwrap();
 
-        ids.sort();
-        for id in ids.iter() {
-            assert_eq!(i_to_key(1, id).as_slice(), merge_iter.key());
+        let mut key_buf = last_key_comm_prefix;
+        key_ids.sort();
+        for id in key_ids.iter() {
+            key_buf.resize(key_comm_prefix_len, 0);
+            key_buf.extend_from_slice(merge_iter.key_suffix());
+            assert_eq!(i_to_key(1, id).as_slice(), key_buf.as_slice());
             assert_eq!(i_to_val(id).as_slice(), merge_iter.value());
             assert_eq!(i_to_row_id(id).as_slice(), merge_iter.row_id());
             merge_iter.next().unwrap();
@@ -459,7 +470,11 @@ mod tests {
         assert!(!merge_iter.valid());
     }
 
-    fn generate_reader(kv_pairs: Vec<KvPair>, path: PathBuf, batch_size: usize) -> KvPairsReader {
+    fn generate_reader(
+        kv_pairs: Vec<KvPair>,
+        path: PathBuf,
+        batch_size: usize,
+    ) -> (KvPairsReader, Vec<u8>) {
         let mock_task_ctx = TaskContext {
             task_id: "mock_load_data_id".to_string(),
             start_ts: 0,
@@ -469,9 +484,7 @@ mod tests {
             encryption_key: None,
             new_client: true,
         };
-        flush_to_local_file(kv_pairs, mock_task_ctx, path, batch_size)
-            .unwrap()
-            .0
+        flush_to_local_file(kv_pairs, mock_task_ctx, path, batch_size).unwrap()
     }
 
     fn i_to_key(table_id: i64, i: &usize) -> Vec<u8> {

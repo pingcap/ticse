@@ -745,7 +745,7 @@ impl LoadTaskWorker {
             self.set_inner_key_off_and_encryption_key(first_key.clone())?;
             self.key_comm_prefix = 
                 first_key
-                    .slice(..self.task_ctx.inner_key_off.unwrap() as usize)
+                    .slice(..self.task_ctx.inner_key_off.unwrap())
                     .to_vec();
             let mut checkpoint_store_gurad = self.check_point_store.lock().unwrap();
             checkpoint_store_gurad.update_first_key_and_prefix(first_key, self.key_comm_prefix.clone())?;
@@ -832,8 +832,8 @@ impl LoadTaskWorker {
                     self.readers.push(reader);
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
                     last_key_comm_prefix = get_common_prefix(
-                        &last_key_comm_prefix.as_slice(),
-                        &key_comm_prefix.as_slice(),
+                        &last_key_comm_prefix,
+                        &key_comm_prefix,
                     )
                 }
                 Err(err) => {
@@ -1807,7 +1807,7 @@ fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -
     matched
 }
 
-fn get_common_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
+pub fn get_common_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
     let len = std::cmp::min(k1.len(), k2.len());
     let mut offset = len;
     for i in 0..len {
@@ -1816,7 +1816,7 @@ fn get_common_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    return k1[..offset].to_vec();
+    k1[..offset].to_vec()
 }
 
 pub fn flush_to_local_file(
@@ -1980,5 +1980,22 @@ mod tests {
             let res = verify_regions_boundary(&make_key(start), &make_key(end), regions);
             assert_eq!(res.is_ok(), expect_is_ok, "case {}: {:?}", idx, res);
         }
+    }
+
+    #[test]
+    fn test_get_common_prefix() {
+        let keys = vec![
+            vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 1],
+            vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 2],
+            vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 3],
+        ];
+        let mut key_comm_prefix = keys[0].clone();
+
+        for key in keys.iter() {
+            key_comm_prefix = get_common_prefix(&key_comm_prefix, key);
+        }
+
+        let target_key_comm_prefix = vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_'];
+        assert_eq!(key_comm_prefix, target_key_comm_prefix);
     }
 }

@@ -580,7 +580,9 @@ mod tests {
 
         // update_first_key
         let expect_first_key = Bytes::from_static(b"test_first_key");
-        store.update_first_key(expect_first_key.clone()).unwrap();
+        store
+            .update_first_key_and_prefix(expect_first_key.clone(), expect_first_key.to_vec())
+            .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
         assert_eq!(expect_first_key, loaddata_checkpoint_msg.first_key);
 
@@ -612,13 +614,14 @@ mod tests {
                 kv_count: 30,
             },
         ];
+        let key_comm_prefix = "test_".as_bytes().to_vec();
 
         store
             .update_flushed_info(
                 handled_chunk_ids,
                 max_file_idx,
                 local_file_infos.clone(),
-                vec![],
+                key_comm_prefix.clone(),
             )
             .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
@@ -634,6 +637,7 @@ mod tests {
                 get_local_file_infos[i].kv_count
             );
         }
+        assert_eq!(key_comm_prefix, loaddata_checkpoint_msg.key_comm_prefix);
 
         // build sst
         let compression_type = 1;
