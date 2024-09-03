@@ -58,7 +58,7 @@ impl FileSystemInspector for EngineFileSystemInspector {
 
 /// Note:
 /// * `start_off` is `None` & `end_off` is `Some(n)`: read last n bytes.
-/// * ` Both `start_off` & `end_off` are `None`: read total object.
+/// * Both `start_off` & `end_off` are `None`: read total object.
 #[derive(Debug, Default)]
 pub struct GetObjectOptions {
     pub start_off: Option<u64>,

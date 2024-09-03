@@ -17,7 +17,8 @@ use crate::{
         file::{File, TtlCache},
         search,
         sstable::{key_diff_idx, BlockCacheKey, EntrySlice},
-        ChecksumType, Error, InnerKey, Iterator, NoPrefixKey, Result, Value,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, NoPrefixKey, Result,
+        Value,
     },
     UserMeta, USER_META_SIZE,
 };
@@ -239,7 +240,9 @@ impl TxnFile {
         self.chunks.last().unwrap().index.biggest()
     }
 
+    // The chunks are expected to belong to the same transaction.
     pub fn merge_chunks(lhs: &Self, rhs: &Self) -> Vec<TxnChunk> {
+        debug_assert!(lhs.start_ts() == rhs.start_ts());
         let merge_iter =
             lhs.chunks
                 .clone()
@@ -273,10 +276,10 @@ impl TxnFile {
 
     pub fn to_txn_file_ref(
         &self,
-        ranges: Option<&[(InnerKey<'_>, InnerKey<'_>)]>,
+        bounds: Option<&[DataBound<'_>]>,
     ) -> Option<kvenginepb::TxnFileRef> {
-        let chunk_ids = if let Some(ranges) = ranges {
-            self.chunk_ids_in_ranges(ranges)
+        let chunk_ids = if let Some(bounds) = bounds {
+            self.chunk_ids_in_bounds(bounds)
         } else {
             self.chunk_ids()
         };
@@ -292,10 +295,10 @@ impl TxnFile {
         Some(txn_file_ref)
     }
 
-    pub fn has_data_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         let mut iter = TxnFileIterator::new(self.clone(), false);
-        iter.seek(start);
-        iter.valid() && iter.key() < end
+        iter.seek(bound.lower_bound);
+        iter.valid() && !bound.less_than_key(iter.key())
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
@@ -363,10 +366,13 @@ impl TxnFileInner {
         self.chunks.iter().map(|chunk| chunk.id()).collect()
     }
 
-    pub fn chunk_ids_in_ranges(&self, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) -> Vec<u64> {
+    pub fn chunk_ids_in_bounds(&self, bounds: &[DataBound<'_>]) -> Vec<u64> {
         self.chunks
             .iter()
-            .filter(|chunk| ranges.iter().any(|range| chunk.in_range(*range)))
+            .filter(|chunk| {
+                let chunk_bound = chunk.data_bound();
+                bounds.iter().any(|bound| bound.overlap_bound(chunk_bound))
+            })
             .map(|chunk| chunk.id())
             .collect()
     }
@@ -458,6 +464,12 @@ impl Deref for TxnChunk {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
+    }
+}
+
+impl BoundedDataSet for TxnChunk {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.index.smallest(), self.index.biggest(), true)
     }
 }
 
@@ -1646,8 +1658,8 @@ mod tests {
             txn_file::{
                 TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
             },
-            InnerKey, Iterator, NoPrefixKey, OwnedInnerKey, SkipOpTxnFileIterator, TxnCtx, TxnFile,
-            TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
+            DataBound, InnerKey, Iterator, NoPrefixKey, OwnedInnerKey, SkipOpTxnFileIterator,
+            TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
         util::test_util::KeyBuilder,
@@ -1775,6 +1787,50 @@ mod tests {
         assert!(iter.valid());
         assert_eq!(kb.i_to_inner_key(98).as_ref(), iter.key());
         assert_eq!(get_test_value(98).as_bytes(), iter.get_value());
+    }
+
+    #[test]
+    fn test_txn_chunk_merge_chunks() {
+        let chunks = (0..5)
+            .map(|i| build_txn_chunk(i * 10, (i + 1) * 10, i as u64, |_| OP_PUT, None, true))
+            .collect::<Vec<_>>();
+
+        let id = TxnFileId::new(10, 1, 3);
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_ctx = TxnCtx::new(
+            UserMeta::new(3, 5).to_array().to_vec().into(),
+            Default::default(),
+            3,
+            lower_bound,
+            upper_bound,
+        );
+
+        let tf = TxnFile::new(id, chunks[1..=2].to_vec(), txn_ctx.clone()).unwrap();
+
+        let cases: &[(&[usize], &[u64])] = &[
+            (&[0], &[0, 1, 2]),
+            (&[0, 1], &[0, 1, 2]),
+            (&[0, 1, 2], &[0, 1, 2]),
+            (&[0, 1, 3], &[0, 1, 2, 3]),
+            (&[1, 3], &[1, 2, 3]),
+            (&[2, 3], &[1, 2, 3]),
+            (&[4], &[1, 2, 4]),
+            (&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4]),
+        ];
+        for (other, expected) in cases {
+            let tf_other = TxnFile::new(
+                id,
+                other.iter().map(|&i| chunks[i].clone()).collect(),
+                txn_ctx.clone(),
+            )
+            .unwrap();
+            let merge_chunks = TxnFile::merge_chunks(&tf, &tf_other);
+            assert_eq!(
+                expected,
+                &merge_chunks.iter().map(|c| c.id()).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[rstest]
@@ -2104,11 +2160,11 @@ mod tests {
                 .into_iter()
                 .map(|(start, end)| (kb.i_to_inner_key(start), kb.i_to_inner_key(end)))
                 .collect::<Vec<_>>();
-            let ranges = owned_ranges
+            let bounds = owned_ranges
                 .iter()
-                .map(|(start, end)| (start.as_ref(), end.as_ref()))
+                .map(|(start, end)| DataBound::new(start.as_ref(), end.as_ref(), false))
                 .collect::<Vec<_>>();
-            assert_eq!(txn_file.chunk_ids_in_ranges(&ranges), expect_ids);
+            assert_eq!(txn_file.chunk_ids_in_bounds(&bounds), expect_ids);
         }
     }
 
@@ -2295,6 +2351,7 @@ mod tests {
                 let kb = new_key_builder(enable_inner_key_off);
                 let lower_bound_key = kb.i_to_inner_key(lower_bound);
                 let upper_bound_key = kb.i_to_inner_key(upper_bound);
+                let data_bound = DataBound::new(lower_bound_key.as_ref(), upper_bound_key.as_ref(), false);
 
                 let id = TxnFileId::new(10, 1, 3);
                 let txn_ctx = TxnCtx::new(
@@ -2307,7 +2364,7 @@ mod tests {
                 let txn_file = TxnFile::new(id, chunks.clone(), txn_ctx).unwrap();
 
                 let chunk_ref = chunk_ref.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
-                prop_assert_eq!(txn_file.has_data_in_range(lower_bound_key.as_ref(), upper_bound_key.as_ref()), !chunk_ref.is_empty());
+                prop_assert_eq!(txn_file.has_data_in_bound(data_bound), !chunk_ref.is_empty());
             });
         }
     }
