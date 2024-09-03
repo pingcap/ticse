@@ -652,7 +652,7 @@ impl<'a> DataBound<'a> {
             }
     }
 
-    fn less_than_key(&self, key: InnerKey<'_>) -> bool {
+    pub fn less_than_key(&self, key: InnerKey<'_>) -> bool {
         match self.upper_bound.cmp(&key) {
             Ordering::Less => true,
             Ordering::Equal => !self.upper_inclusive,
@@ -712,19 +712,6 @@ pub trait BoundedDataSet: Sized {
     }
 }
 
-pub fn get_overlap_data_sets<T: BoundedDataSet>(
-    data_sets: &[T],
-    bound: DataBound<'_>,
-) -> (usize, usize) {
-    let left = search(data_sets.len(), |i| {
-        data_sets[i].data_bound().less_than_key(bound.lower_bound)
-    });
-    let right = search(data_sets.len(), |i| {
-        bound.less_than_key(data_sets[i].lower_bound())
-    });
-    (left, right)
-}
-
 impl BoundedDataSet for kvenginepb::TableCreate {
     fn data_bound(&self) -> DataBound<'_> {
         DataBound::new(
@@ -763,7 +750,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_table_ext_is_overlap_with() {
+    fn test_data_bound_overlap() {
         let cases = vec![
             (
                 (1, 2), // t1,
@@ -802,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn test_table_ext_search_overlap() {
+    fn test_data_bound_search_overlap() {
         let sorted_tables = vec![(1, 1), (2, 5), (10, 10), (20, 30)]
             .into_iter()
             .map(make_table)

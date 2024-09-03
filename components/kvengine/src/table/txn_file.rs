@@ -298,7 +298,7 @@ impl TxnFile {
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         let mut iter = TxnFileIterator::new(self.clone(), false);
         iter.seek(bound.lower_bound);
-        iter.valid() && iter.key() < bound.upper_bound
+        iter.valid() && !bound.less_than_key(iter.key())
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {

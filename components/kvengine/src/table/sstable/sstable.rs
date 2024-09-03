@@ -129,11 +129,7 @@ impl SsTable {
         if !it.valid() {
             return it.error().is_some();
         }
-        match it.key().cmp(&data_bound.upper_bound) {
-            Ordering::Greater => false,
-            Ordering::Equal => data_bound.upper_inclusive,
-            _ => true,
-        }
+        !data_bound.less_than_key(it.key())
     }
 
     pub fn get_newer(
