@@ -950,7 +950,7 @@ impl SnapAccessCore {
         let mut iter = self.new_iterator(LOCK_CF, false, false, Some(start_ts), false);
         for range in outer_ranges {
             iter.seek(&range.0);
-            if iter.valid() && iter.key() < &range.1 {
+            if iter.valid() && iter.key() < range.1 {
                 match Lock::parse(iter.val()) {
                     Ok(lock) => {
                         return Some(lock.into_lock_info(iter.key().to_vec()));
