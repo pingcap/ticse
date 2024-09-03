@@ -13,7 +13,6 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
-use kvproto::kvrpcpb::LockInfo;
 use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
 use pb::SchemaMeta;
@@ -938,31 +937,6 @@ impl SnapAccessCore {
             "".to_string()
         };
         (key, cs.write_to_bytes().unwrap())
-    }
-
-    // Check if there is any locks belongs to outer_ranges by start_ts. Return the
-    // first lock found if any, return None otherwise.
-    pub fn has_locks_in_ranges(
-        &self,
-        outer_ranges: &[(Bytes, Bytes)],
-        start_ts: u64,
-    ) -> Option<LockInfo> {
-        let mut iter = self.new_iterator(LOCK_CF, false, false, Some(start_ts), false);
-        for range in outer_ranges {
-            iter.seek(&range.0);
-            if iter.valid() && iter.key() < range.1 {
-                match Lock::parse(iter.val()) {
-                    Ok(lock) => {
-                        return Some(lock.into_lock_info(iter.key().to_vec()));
-                    }
-                    Err(e) => {
-                        error!("{:?} parse lock error: {:?}", self.tag, e);
-                        return None;
-                    }
-                }
-            }
-        }
-        None
     }
 
     pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {

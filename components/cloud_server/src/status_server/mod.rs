@@ -54,7 +54,8 @@ use rfstore::{
     store::{
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
-        Callback, CasualMessage, StoreMsg, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
+        Callback, CasualMessage, RegionSnapshot, StoreMsg, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM,
+        TERM_KEY,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -63,6 +64,7 @@ use serde_json::Value;
 use tikv::{
     config::{ConfigController, LogLevel},
     server::status_server::profile::start_one_cpu_profile,
+    storage::CloudStore,
 };
 use tikv_util::{
     codec::bytes::decode_bytes,
@@ -79,6 +81,7 @@ use tokio::{
     sync::oneshot::{self, Receiver, Sender},
 };
 use tokio_openssl::SslStream;
+use txn_types::TsSet;
 
 use crate::{
     server::Result, status_server::metrics::STATUS_REQ_HISTOGRAM_STATIC,
@@ -581,9 +584,15 @@ impl StatusServer {
                 let snap_access = shard.new_snap_access();
                 let outer_ranges = vec![(shard.outer_start.clone(), shard.outer_end.clone())];
                 let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
+                let region_snapshot = RegionSnapshot::from_snapshot(snap_access.clone());
+                let cloud_store =
+                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true);
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
-                if let Some(lock_info) = snap_access.has_locks_in_ranges(&outer_ranges, start_ts) {
+                if let Err(tikv::coprocessor::Error::Locked(lock_info)) = cloud_store
+                    .check_locks_in_range(&shard.outer_start, &shard.outer_end)
+                    .map_err(tikv::coprocessor::Error::from)
+                {
                     delegate_resp.set_locked(lock_info);
                     let body = delegate_resp.write_to_bytes().unwrap();
                     return Ok(make_ok_response(body));

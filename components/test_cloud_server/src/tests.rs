@@ -7,13 +7,11 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use futures::executor::block_on;
 use pd_client::{
     pd_control::{CreateKeyspaceParams, SchedulerStatus},
     PdClient,
 };
-use rstest::rstest;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_pd_client::PdWrapper;
 use tikv_client::{IntoOwnedRange, TimestampExt};
@@ -296,48 +294,6 @@ fn test_txn_client() {
                 .unwrap();
             assert_eq!(verified, 200);
         }
-    });
-
-    cluster.stop();
-}
-
-#[rstest]
-#[case::enable_key_off(true)]
-#[case::disable_key_off(false)]
-fn test_has_lock_in_ranges(#[case] enable_inner_key_off: bool) {
-    test_util::init_log_for_test();
-    let node_ids = alloc_node_id_vec(3);
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    let mut cluster = ServerCluster::new_opt(
-        node_ids,
-        |_, conf| {
-            conf.enable_inner_key_offset = enable_inner_key_off;
-        },
-        pd_wrapper,
-    );
-
-    Runtime::new().unwrap().block_on(async {
-        // Prepare data without commit.
-        let mut client = cluster.new_client();
-        let mut opts = MutateOptions::default();
-        opts.commit_action = CommitAction::NoCommit;
-        client.try_put_kv(0..100, i_to_key, i_to_val, opts).unwrap();
-
-        let key0 = i_to_key(0);
-        let key100 = i_to_key(100);
-        let key200 = i_to_key(200);
-        let snap = cluster.get_active_snap(&key0).unwrap();
-
-        let start_ts = cluster
-            .get_pd_client()
-            .get_tso()
-            .await
-            .unwrap()
-            .into_inner();
-        let outer_ranges = vec![(Bytes::from(key0.clone()), Bytes::from(key100.clone()))];
-        assert!(snap.has_locks_in_ranges(&outer_ranges, start_ts).is_some());
-        let outer_ranges = vec![(Bytes::from(key100), Bytes::from(key200))];
-        assert!(snap.has_locks_in_ranges(&outer_ranges, start_ts).is_none());
     });
 
     cluster.stop();

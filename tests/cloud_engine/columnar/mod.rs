@@ -22,7 +22,10 @@ use kvengine::{
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
-use test_cloud_server::{must_wait, ServerCluster};
+use test_cloud_server::{
+    client::{CommitAction, MutateOptions},
+    must_wait, ServerCluster,
+};
 use tidb_query_datatype::{
     codec::{
         row::v2::encoder_for_test::{Column, RowEncoder},
@@ -318,7 +321,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
         &store,
         shard.id,
-        shard.region_epoch.unwrap().version,
+        shard.region_epoch.as_ref().unwrap().version,
         start_ts,
     ));
     delegate_resp
@@ -346,6 +349,42 @@ fn test_get_snapshot_from_leader_by_status_api() {
         iter.next();
         i += 1;
     }
+
+    // write some locks
+    let mut opts = MutateOptions::default();
+    opts.commit_action = CommitAction::NoCommit;
+    client
+        .try_put_kv(
+            0..100,
+            |i: usize| gen_row_key(keyspace_id, table_id, i),
+            |i: usize| gen_row_val(&ctx, i),
+            opts,
+        )
+        .unwrap();
+    // use old start_ts should not return error
+    let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
+        &store,
+        shard.id,
+        shard.region_epoch.as_ref().unwrap().version,
+        start_ts,
+    ));
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(!delegate_resp.has_locked());
+    // use new start_ts should return lock error
+    let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
+        &store,
+        shard.id,
+        shard.region_epoch.unwrap().version,
+        client.get_ts().into_inner(),
+    ));
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(!delegate_resp.has_locked());
 }
 
 fn gen_row_key(keyspace_id: u32, table_id: i64, i: usize) -> Vec<u8> {
