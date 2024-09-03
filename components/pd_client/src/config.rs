@@ -42,6 +42,10 @@ pub struct Config {
     ///
     /// Default is false.
     pub force_legacy_tso: bool,
+    /// The interval for checking whether we use new tso or legacy tso.
+    ///
+    /// Default is 3s.
+    pub update_tso_interval: ReadableDuration,
 }
 
 impl Default for Config {
@@ -54,6 +58,7 @@ impl Default for Config {
             update_interval: ReadableDuration::minutes(10),
             enable_forwarding: false,
             force_legacy_tso: false,
+            update_tso_interval: ReadableDuration::secs(3),
         }
     }
 }

@@ -187,6 +187,7 @@ impl RpcClient {
                     rpc_client.monitor.spawn(tso_check);
 
                     if !cfg.force_legacy_tso {
+                        let update_tso_interval = cfg.update_tso_interval.0;
                         // `new_tso_check`
                         let client = Arc::downgrade(&rpc_client.pd_client);
                         let new_tso_check = async move {
@@ -216,7 +217,7 @@ impl RpcClient {
                                     "failed to update new TSO server, will fallback to legacy TSO"
                                 );
                                 let _ = GLOBAL_TIMER_HANDLE
-                                    .delay(std::time::Instant::now() + duration)
+                                    .delay(std::time::Instant::now() + update_tso_interval)
                                     .compat()
                                     .await;
                             }
