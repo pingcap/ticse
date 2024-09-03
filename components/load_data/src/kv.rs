@@ -251,7 +251,7 @@ impl MergeIterator {
     }
 
     fn less(&mut self, a: usize, b: usize) -> bool {
-        match self.heap[a].key().cmp(self.heap[b].key_suffix()) {
+        match self.heap[a].key_suffix().cmp(self.heap[b].key_suffix()) {
             std::cmp::Ordering::Less => true,
             std::cmp::Ordering::Equal => self.heap[a].row_id() < self.heap[b].row_id(),
             std::cmp::Ordering::Greater => false,
@@ -401,6 +401,8 @@ mod tests {
         let (mut reader, key_comm_prefix) = generate_reader(kv_pairs, path.clone(), kv_pair_size);
         let key_comm_prefix_len = key_comm_prefix.len();
         let mut key_buf = key_comm_prefix;
+
+        reader.init(key_comm_prefix_len);
         ids.sort();
         for id in ids.iter() {
             reader.next().unwrap();
@@ -453,15 +455,17 @@ mod tests {
 
             sleep(Duration::from_millis(3));
         }
+
         let key_comm_prefix_len = last_key_comm_prefix.len();
         let mut merge_iter =
             MergeIterator::new(readers, "".as_bytes(), key_comm_prefix_len, true).unwrap();
-
         let mut key_buf = last_key_comm_prefix;
+
         key_ids.sort();
         for id in key_ids.iter() {
             key_buf.resize(key_comm_prefix_len, 0);
             key_buf.extend_from_slice(merge_iter.key_suffix());
+
             assert_eq!(i_to_key(1, id).as_slice(), key_buf.as_slice());
             assert_eq!(i_to_val(id).as_slice(), merge_iter.value());
             assert_eq!(i_to_row_id(id).as_slice(), merge_iter.row_id());
