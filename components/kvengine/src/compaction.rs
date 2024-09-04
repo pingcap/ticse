@@ -4439,6 +4439,7 @@ fn update_vector_index(
     let mut vec_builder = VectorIndexBuilder::new(dimension, metric.as_ref())?;
     while res > 0 {
         vec_builder.add_block(&block, 0)?;
+        block.reset();
         res = merge_reader.read(&mut block, 1024)?;
     }
     let buf = vec_builder.build()?;
