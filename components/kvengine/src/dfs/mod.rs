@@ -255,7 +255,7 @@ impl LocalFs {
         PathBuf::from(format!("{:016x}.col", file_id))
     }
     pub fn vector_index_filename(&self, file_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.vector", file_id))
+        PathBuf::from(format!("{:016x}.vec", file_id))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
