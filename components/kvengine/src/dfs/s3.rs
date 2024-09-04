@@ -189,6 +189,9 @@ impl S3FsCore {
             FileType::Sst => {
                 format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
             }
+            FileType::Blob => {
+                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
+            }
             FileType::TxnChunk => {
                 format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
             }
