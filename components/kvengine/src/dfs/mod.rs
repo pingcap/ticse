@@ -140,6 +140,8 @@ impl FileType {
             1 => Some(FileType::TxnChunk),
             2 => Some(FileType::Schema),
             3 => Some(FileType::Columnar),
+            4 => Some(FileType::Blob),
+            5 => Some(FileType::VectorIndex),
             _ => None,
         }
     }
