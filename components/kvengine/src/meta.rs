@@ -15,7 +15,8 @@ use util::TxnFileRefExt as _;
 
 use super::*;
 use crate::{
-    table::{InnerKey, TableExt},
+    dfs::FileType,
+    table::{BoundedDataSet, DataBound, InnerKey},
     util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
@@ -329,7 +330,7 @@ impl ShardMeta {
         let blobs_already_deleted = comp
             .get_old_blob_tables()
             .iter()
-            .any(|blob_tbl_delete| !self.has_file_at_level(*blob_tbl_delete, BLOB_LEVEL));
+            .any(|blob_tbl_delete| !self.has_file_at_level(*blob_tbl_delete, 0));
         if ssts_already_deleted || blobs_already_deleted {
             info!("{} skip duplicated major compaction {:?}", self.tag(), comp);
             // set compaction to be conflicted, so that newly created files will be GCed.
@@ -489,13 +490,17 @@ impl ShardMeta {
     )> {
         let ingest_tables = ingest_files.get_table_creates();
         // Ingest tables should be sorted, but we still check here for safety.
-        let is_sorted = ingest_tables.is_sorted_by(|x, y| x.smallest().partial_cmp(&y.smallest()));
+        let is_sorted =
+            ingest_tables.is_sorted_by(|x, y| x.lower_bound().partial_cmp(&y.lower_bound()));
 
         // Ingest files of load data will be in bottom level of WRITE_CF only.
         for (&existed_file_id, existed_file) in self.files.iter().filter(|(_, f)| {
             f.get_cf() == WRITE_CF as i32 && f.get_level() == WRITE_CF_BOTTOM_LEVEL
         }) {
-            if let Some(i) = existed_file.find_overlap(ingest_tables, is_sorted) {
+            if let Some(i) = existed_file
+                .data_bound()
+                .find_overlap(ingest_tables, is_sorted)
+            {
                 return Some((existed_file_id, ingest_tables[i].id));
             }
         }
@@ -578,7 +583,7 @@ impl ShardMeta {
             self.add_file(create.id, FileMeta::from_table(create));
         }
         for delete in comp.get_old_blob_tables() {
-            self.delete_file(*delete, BLOB_LEVEL);
+            self.delete_file(*delete, 0);
         }
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
@@ -761,8 +766,9 @@ impl ShardMeta {
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
+            let new_shard_bound = new_shard.range.data_bound();
             for (fid, fm) in &old.files {
-                if new_shard.overlap_table(fm.smallest(), fm.biggest()) {
+                if new_shard_bound.overlap_bound(fm.data_bound()) {
                     if fm.get_level() == 0
                         && new_shard.schema_file_id > 0
                         && old.unconverted_l0s.contains(fid)
@@ -819,32 +825,43 @@ impl ShardMeta {
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_snap_version(self.columnar_snap_version);
         for (k, v) in self.files.iter() {
-            if v.is_blob_file() {
-                let mut blob = pb::BlobCreate::new();
-                blob.set_id(*k);
-                blob.set_smallest(v.smallest.to_vec());
-                blob.set_biggest(v.biggest.to_vec());
-                snap.mut_blob_creates().push(blob);
-            } else if v.is_columnar_file() {
-                let mut col_file = pb::TableCreate::new();
-                col_file.set_id(*k);
-                col_file.set_level(v.get_level());
-                col_file.set_columnar_tables(v.columnar_tables);
-                snap.mut_columnar_creates().push(col_file);
-            } else if v.get_level() == 0 {
-                let mut l0 = pb::L0Create::new();
-                l0.set_id(*k);
-                l0.set_smallest(v.smallest.to_vec());
-                l0.set_biggest(v.biggest.to_vec());
-                snap.mut_l0_creates().push(l0);
-            } else {
-                let mut tbl = pb::TableCreate::new();
-                tbl.set_id(*k);
-                tbl.set_cf(v.cf as i32);
-                tbl.set_level(v.get_level());
-                tbl.set_smallest(v.smallest.to_vec());
-                tbl.set_biggest(v.biggest.to_vec());
-                snap.mut_table_creates().push(tbl);
+            match v.file_type {
+                FileType::Sst => {
+                    if v.get_level() == 0 {
+                        let mut l0 = pb::L0Create::new();
+                        l0.set_id(*k);
+                        l0.set_smallest(v.smallest.to_vec());
+                        l0.set_biggest(v.biggest.to_vec());
+                        snap.mut_l0_creates().push(l0);
+                    } else {
+                        let mut tbl = pb::TableCreate::new();
+                        tbl.set_id(*k);
+                        tbl.set_cf(v.cf as i32);
+                        tbl.set_level(v.get_level());
+                        tbl.set_smallest(v.smallest.to_vec());
+                        tbl.set_biggest(v.biggest.to_vec());
+                        snap.mut_table_creates().push(tbl);
+                    }
+                }
+                FileType::TxnChunk | FileType::Schema => unreachable!("not loaded to file meta"),
+                FileType::Columnar => {
+                    let mut col_file = pb::TableCreate::new();
+                    col_file.set_id(*k);
+                    col_file.set_level(v.get_level());
+                    col_file.set_columnar_tables(v.columnar_tables);
+                    snap.mut_columnar_creates().push(col_file);
+                }
+                FileType::Blob => {
+                    let mut blob = pb::BlobCreate::new();
+                    blob.set_id(*k);
+                    blob.set_smallest(v.smallest.to_vec());
+                    blob.set_biggest(v.biggest.to_vec());
+                    snap.mut_blob_creates().push(blob);
+                }
+                FileType::VectorIndex => {
+                    // TODO: support vector index
+                    unreachable!("todo")
+                }
             }
         }
         if self.schema_file_ver > 0 {
@@ -884,57 +901,26 @@ impl ShardMeta {
             .get_all_chunk_ids()
     }
 
-    pub fn overlap_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
-        // [start-----smallest-----biggest-----end)
-        // smallest-----[start-----biggest-----end)
-        // [start-----smallest-----end)-----biggest
-        // smallest-----[start-----end)-----biggest
-        self.range.inner_start() <= biggest && smallest < self.range.inner_end()
-    }
-
     pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
         let mut blob_files = vec![];
         for (id, file) in &self.files {
-            if !file.is_blob_file() {
-                continue;
+            if file.file_type == FileType::Blob {
+                blob_files.push((*id, file.smallest.to_vec(), file.biggest.to_vec()));
             }
-            blob_files.push((*id, file.smallest.to_vec(), file.biggest.to_vec()));
         }
         blob_files
-    }
-
-    pub(crate) fn entirely_over_bound_table(
-        &self,
-        smallest: InnerKey<'_>,
-        biggest: InnerKey<'_>,
-    ) -> bool {
-        // smallest-----biggest-----[start----------end)
-        // [start----------end)-----smallest-----biggest
-        !self.overlap_table(smallest, biggest)
-    }
-
-    pub(crate) fn partially_over_bound_table(
-        &self,
-        smallest: InnerKey<'_>,
-        biggest: InnerKey<'_>,
-    ) -> bool {
-        // smallest-----[start-----end)-----biggest
-        // smallest-----[start-----biggest-----end)
-        // [start-----smallest-----end)-----biggest
-        self.overlap_table(smallest, biggest)
-            && (smallest < self.range.inner_start() || self.range.inner_end() <= biggest)
     }
 
     // the ingest level never skip to lower level if upper level file exists, this
     // may not be optimal but prevent compaction generate conflicting files.
     // It find the top most existing file's level as ingest level, if there is
     // overlap with existing files, it will use the one level upper.
-    pub(crate) fn get_ingest_level(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> u32 {
+    pub(crate) fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
         // find the top most level as ingest level.
         let mut ingest_level = self
             .files
             .values()
-            .filter(|f| !f.is_blob_file())
+            .filter(|f| f.file_type == FileType::Sst)
             .map(|f| f.level)
             .min()
             .unwrap_or(3);
@@ -945,7 +931,7 @@ impl ShardMeta {
             .files
             .values()
             .filter(|f| f.level == ingest_level && f.cf == 0)
-            .any(|file| file.smallest() <= biggest && smallest <= file.biggest());
+            .any(|file| table_bound.overlap_bound(file.data_bound()));
         if overlap {
             ingest_level -= 1;
         }
@@ -1094,45 +1080,43 @@ impl ShardMeta {
     }
 }
 
+impl BoundedDataSet for ShardMeta {
+    fn data_bound(&self) -> DataBound<'_> {
+        self.range.data_bound()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileMeta {
     pub cf: i8,
     pub level: u8,
+    pub file_type: FileType,
     pub columnar_tables: u32,
     pub smallest: Bytes,
     pub biggest: Bytes,
 }
 
 impl FileMeta {
-    fn new(cf: i32, level: u32, smallest: &[u8], biggest: &[u8], columnar_tables: u32) -> Self {
-        let meta_level = if is_blob_file(level) {
-            1u8 << 7
-        } else {
-            level as u8
-        };
+    fn new(
+        cf: i32,
+        level: u32,
+        file_type: FileType,
+        smallest: &[u8],
+        biggest: &[u8],
+        columnar_tables: u32,
+    ) -> Self {
         Self {
             cf: cf as i8,
-            level: meta_level,
+            level: level as u8,
+            file_type,
             columnar_tables,
             smallest: Bytes::copy_from_slice(smallest),
             biggest: Bytes::copy_from_slice(biggest),
         }
     }
 
-    pub fn is_blob_file(&self) -> bool {
-        (self.level & (1u8 << 7)) > 0
-    }
-
-    pub fn is_columnar_file(&self) -> bool {
-        self.columnar_tables > 0
-    }
-
     pub fn get_level(&self) -> u32 {
-        if self.is_blob_file() {
-            BLOB_LEVEL
-        } else {
-            self.level as u32
-        }
+        self.level as u32
     }
 
     pub fn get_cf(&self) -> i32 {
@@ -1144,13 +1128,26 @@ impl FileMeta {
     }
 
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
-        Self::new(-1, 0, table.get_smallest(), table.get_biggest(), 0)
+        Self::new(
+            -1,
+            0,
+            FileType::Sst,
+            table.get_smallest(),
+            table.get_biggest(),
+            0,
+        )
     }
 
     pub fn from_table(table: &kvenginepb::TableCreate) -> Self {
+        let file_type = if table.columnar_tables > 0 {
+            FileType::Columnar
+        } else {
+            FileType::Sst
+        };
         Self::new(
             table.cf,
             table.level,
+            file_type,
             table.get_smallest(),
             table.get_biggest(),
             table.columnar_tables,
@@ -1158,23 +1155,41 @@ impl FileMeta {
     }
 
     pub fn from_blob_table(table: &kvenginepb::BlobCreate) -> Self {
-        Self::new(-1, BLOB_LEVEL, table.get_smallest(), table.get_biggest(), 0)
+        Self::new(
+            -1,
+            0,
+            FileType::Blob,
+            table.get_smallest(),
+            table.get_biggest(),
+            0,
+        )
+    }
+
+    pub fn from_vector_index_file(table: &kvenginepb::VectorIndexFile) -> Self {
+        Self::new(
+            0,
+            0,
+            FileType::VectorIndex,
+            table.get_smallest(),
+            table.get_biggest(),
+            0,
+        )
     }
 }
 
-impl TableExt for FileMeta {
-    fn smallest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.smallest)
-    }
-
-    fn biggest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.biggest)
+impl BoundedDataSet for FileMeta {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(&self.smallest),
+            InnerKey::from_inner_buf(&self.biggest),
+            true,
+        )
     }
 }
 
 impl Default for FileMeta {
     fn default() -> Self {
-        Self::new(0, 0, b"", b"", 0)
+        Self::new(0, 0, FileType::Sst, b"", b"", 0)
     }
 }
 
@@ -1227,10 +1242,11 @@ mod tests {
             assert_eq!(meta.max_ts, 100);
             let assert_get_ingest_level = |smallest: &str, biggest: &str, level| {
                 assert_eq!(
-                    meta.get_ingest_level(
+                    meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(smallest.as_bytes()),
-                        InnerKey::from_inner_buf(biggest.as_bytes())
-                    ),
+                        InnerKey::from_inner_buf(biggest.as_bytes()),
+                        true
+                    )),
                     level
                 );
             };
@@ -1251,13 +1267,13 @@ mod tests {
     fn test_delete_file_with_level() {
         let files = vec![
             // L0:
-            (1, FileMeta::new(0, 0, b"", b"", 0)),
+            (1, FileMeta::new(0, 0, FileType::Sst, b"", b"", 0)),
             // L1:
-            (101, FileMeta::new(0, 1, b"", b"", 0)),
-            (102, FileMeta::new(0, 1, b"", b"", 0)),
+            (101, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0)),
+            (102, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0)),
             // L2:
-            (201, FileMeta::new(0, 2, b"", b"", 0)),
-            (202, FileMeta::new(0, 2, b"", b"", 0)),
+            (201, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0)),
+            (202, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0)),
         ];
 
         // comp_level, top_deletes, bottom_deletes, is_duplicated, result_files
@@ -1408,46 +1424,39 @@ mod tests {
             ..Default::default()
         };
 
-        let cases: Vec<(u8, u8, bool, bool, bool)> = vec![
-            // smallest, biggest, overlap, entirely_over_bound, partially_over_bound
-            (3, 5, false, true, false),
-            (3, 10, true, false, true),
-            (3, 15, true, false, true),
-            (3, 20, true, false, true),
-            (3, 25, true, false, true),
-            (10, 15, true, false, false),
-            (10, 20, true, false, true),
-            (10, 25, true, false, true),
-            (13, 15, true, false, false),
-            (13, 20, true, false, true),
-            (13, 25, true, false, true),
-            (20, 25, false, true, false),
-            (23, 25, false, true, false),
+        let cases: Vec<(u8, u8, bool, bool)> = vec![
+            // smallest, biggest, overlap, contains
+            (3, 5, false, false),
+            (3, 10, true, false),
+            (3, 15, true, false),
+            (3, 20, true, false),
+            (3, 25, true, false),
+            (10, 15, true, true),
+            (10, 20, true, false),
+            (10, 25, true, false),
+            (13, 15, true, true),
+            (13, 20, true, false),
+            (13, 25, true, false),
+            (20, 25, false, false),
+            (23, 25, false, false),
         ];
 
-        for (idx, (smallest, biggest, overlap, entirely_over_bound, partially_over_bound)) in
-            cases.into_iter().enumerate()
-        {
+        for (idx, (smallest, biggest, overlap, contains_bound)) in cases.into_iter().enumerate() {
             let smallest_buf = [smallest];
             let smallest = InnerKey::from_inner_buf(&smallest_buf);
             let biggest_buf = [biggest];
             let biggest = InnerKey::from_inner_buf(&biggest_buf);
-
+            let table_bound = DataBound::new(smallest, biggest, true);
+            let shard_bound = meta.range.data_bound();
             assert_eq!(
-                meta.overlap_table(smallest, biggest),
+                shard_bound.overlap_bound(table_bound),
                 overlap,
                 "case {}",
                 idx
             );
             assert_eq!(
-                meta.entirely_over_bound_table(smallest, biggest),
-                entirely_over_bound,
-                "case {}",
-                idx
-            );
-            assert_eq!(
-                meta.partially_over_bound_table(smallest, biggest),
-                partially_over_bound,
+                shard_bound.contains_bound(table_bound),
+                contains_bound,
                 "case {}",
                 idx
             );
@@ -1549,7 +1558,7 @@ mod tests {
                 let (smallest, biggest) = make_smallest_biggest(t);
                 meta.files.insert(
                     id as u64,
-                    FileMeta::new(WRITE_CF as i32, 3, &smallest, &biggest, 0),
+                    FileMeta::new(WRITE_CF as i32, 3, FileType::Sst, &smallest, &biggest, 0),
                 );
             }
             meta
