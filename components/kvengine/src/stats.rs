@@ -510,7 +510,7 @@ impl super::Shard {
             columnar_levels[i].data_size = l.files.iter().map(|c| c.get_file().size()).sum();
         }
         let mut vector_indexes = VectorIndexStats::default();
-        for vi in &data.vector_indexes {
+        for vi in data.vector_indexes.get_all() {
             vector_indexes.num_files += vi.files.len();
             for f in &vi.files {
                 vector_indexes.data_size += f.file_size();

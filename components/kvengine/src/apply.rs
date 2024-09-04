@@ -21,7 +21,7 @@ use crate::{
         columnar::{ColumnarFile, SchemaFile},
         file::File,
         sstable::{BlockCacheKey, L0Table, SsTable},
-        vector_index::{VectorIndex, VectorIndexFile},
+        vector_index::{VectorIndexFile, VectorIndexes},
         BoundedDataSet, TxnFile,
     },
     *,
@@ -93,6 +93,10 @@ impl ChangeSet {
             }
             FileType::Columnar => {
                 self.col_files.insert(id, ColumnarFile::open(file)?);
+            }
+            FileType::VectorIndex => {
+                let file = VectorIndexFile::new(file)?;
+                self.vec_index_files.insert(id, file);
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }
@@ -180,22 +184,18 @@ pub(crate) fn create_snapshot_tables(
         col_levels.unconverted_l0s.push(unconverted_l0);
     }
     col_levels.sort();
-    let mut vector_indexes = vec![];
+    let mut vector_indexes = VectorIndexes::default();
     for vec_idx_pb in snap.get_vector_indexes() {
-        let mut vector_index = VectorIndex::new(vec_idx_pb.table_id, vec_idx_pb.index_id);
         for vec_idx_file_pb in vec_idx_pb.get_files() {
-            vector_index.files.push(
-                tables
-                    .vec_index_files
-                    .get(&vec_idx_file_pb.get_id())
-                    .unwrap()
-                    .clone(),
-            );
+            let vec_idx_file = tables
+                .vec_index_files
+                .get(&vec_idx_file_pb.get_id())
+                .unwrap()
+                .clone();
+            vector_indexes.add_index_file(vec_idx_file);
         }
-        info!("snapshot has vec idx pb {:?}", vec_idx_pb);
-        vector_index.sort();
-        vector_indexes.push(vector_index);
     }
+    vector_indexes.sort();
     builder.set_l0_tbls(l0_tbls);
     builder.set_blob_tbls(blob_tbl_map);
     builder.set_cfs(scfs);
@@ -908,26 +908,15 @@ impl EngineCore {
     fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {
         let update_vector_index = cs.get_update_vector_index();
         let mut vector_indexes = shard.get_data().vector_indexes.clone();
-        let mut vector_index = vector_indexes
-            .extract_if(|idx| {
-                idx.table_id == update_vector_index.table_id
-                    && idx.index_id == update_vector_index.index_id
-            })
-            .next()
-            .unwrap_or_else(|| {
-                VectorIndex::new(update_vector_index.table_id, update_vector_index.index_id)
-            });
         for added in &update_vector_index.added {
             let vec_idx_file = cs.vec_index_files.get(&added.id).unwrap().clone();
-            vector_index.files.push(vec_idx_file);
+            vector_indexes.add_index_file(vec_idx_file);
         }
-        vector_index
-            .files
-            .retain(|file| !update_vector_index.removed.contains(&file.file_id()));
-        vector_index.sort();
-        if !vector_index.files.is_empty() {
-            vector_indexes.push(vector_index);
-        }
+        vector_indexes.remove_index_file(
+            update_vector_index.table_id,
+            update_vector_index.index_id,
+            &update_vector_index.removed,
+        );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());

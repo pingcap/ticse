@@ -28,7 +28,6 @@ use crate::{
     table::{
         columnar::SchemaFile,
         file::{InMemFile, LocalFile},
-        vector_index::VectorIndexFile,
         BoundedDataSet,
     },
     EngineCore, *,
@@ -47,7 +46,6 @@ impl EngineCore {
     ) -> Result<ChangeSet> {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
-        let mut vec_idx_files = vec![];
         let mut schema_file = None;
         let mut cs = ChangeSet::new(cs);
         let mut snap = None;
@@ -131,8 +129,11 @@ impl EngineCore {
         }
         if cs.has_update_vector_index() {
             let update_vec_idx = cs.get_update_vector_index();
-            for added in update_vec_idx.get_added() {
-                vec_idx_files.push(added.clone());
+            for vec_idx_file in update_vec_idx.get_added() {
+                ids.insert(
+                    vec_idx_file.get_id(),
+                    FileMeta::from_vector_index_file(vec_idx_file),
+                );
             }
         }
         let mut encryption_key = encryption_key;
@@ -143,11 +144,6 @@ impl EngineCore {
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
-            }
-            for vec_idx in snap.get_vector_indexes() {
-                for file in vec_idx.get_files() {
-                    vec_idx_files.push(file.clone());
-                }
             }
         }
         if let Some(schema_meta) = schema_meta {
@@ -201,16 +197,6 @@ impl EngineCore {
                 "encryption_key" => ?encryption_key,
             );
         }
-        if !vec_idx_files.is_empty() {
-            for file in vec_idx_files {
-                let vec_idx_file = self
-                    .fs
-                    .get_runtime()
-                    .block_on(self.load_vector_index_file(file))?;
-                cs.vec_index_files
-                    .insert(vec_idx_file.file_id(), vec_idx_file);
-            }
-        }
         cs.schema_file = schema_file;
         Ok(cs)
     }
@@ -227,6 +213,14 @@ impl EngineCore {
         }
         for col in snap.get_columnar_creates() {
             ids.insert(col.id, FileMeta::from_table(col));
+        }
+        for vec_idx in snap.get_vector_indexes() {
+            for vec_idx_file in vec_idx.get_files() {
+                ids.insert(
+                    vec_idx_file.id,
+                    FileMeta::from_vector_index_file(vec_idx_file),
+                );
+            }
         }
     }
 
@@ -345,6 +339,8 @@ impl EngineCore {
                 }
             }
         }
+        // vector index
+        let mut new_vec_indexes = data.vector_indexes.clone();
         for (id, tbl) in load_tables.into_iter() {
             match tbl.file_type {
                 FileType::Sst => {
@@ -367,8 +363,8 @@ impl EngineCore {
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
                 FileType::VectorIndex => {
-                    // TODO: implement vector index file loading
-                    unreachable!("todo")
+                    let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
+                    new_vec_indexes.add_index_file(vec_idx_file);
                 }
             }
         }
@@ -379,11 +375,14 @@ impl EngineCore {
             scfs[cf] = scf.build();
         }
         new_columnar_levels.sort();
+        new_vec_indexes.sort();
+
         builder.set_l0_tbls(new_l0s);
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(scfs);
         builder.set_unloaded_tbls(HashMap::new());
         builder.set_columnar_levels(new_columnar_levels);
+        builder.set_vector_indexes(new_vec_indexes);
         shard.set_data(builder.build());
         Ok(())
     }

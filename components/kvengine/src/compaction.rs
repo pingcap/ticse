@@ -1747,11 +1747,7 @@ impl Engine {
             .iter()
             .find(|idx| idx.index_id == index_id)?;
         let mut remove_file_ids = vec![];
-        let old_idx_ver = if let Some(old_vec_idx) = data
-            .vector_indexes
-            .iter()
-            .find(|idx| idx.table_id == table_id && idx.index_id == index_id)
-        {
+        let old_idx_ver = if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id) {
             if rebuild {
                 for file in &old_vec_idx.files {
                     remove_file_ids.push(file.file_id());
@@ -4433,11 +4429,20 @@ fn update_vector_index(
         );
         readers.push(Box::new(reader));
     }
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&ctx.req.outer_start).unwrap_or_default();
+    let mut vec_builder = VectorIndexBuilder::new(
+        dimension,
+        metric.as_ref(),
+        keyspace_id,
+        ctx.req.inner_key_off,
+        update_vec_idx.snap_version,
+        update_vec_idx.table_id,
+        update_vec_idx.index_id,
+    )?;
     let mut block = Block::new(&vector_col_schema);
     let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
     merge_reader.seek(&[])?;
     let mut res = merge_reader.read(&mut block, 1024)?;
-    let mut vec_builder = VectorIndexBuilder::new(dimension, metric.as_ref())?;
     while res > 0 {
         vec_builder.add_block(&block, 0)?;
         block.reset();
@@ -4460,8 +4465,8 @@ fn update_vector_index(
     let mut vec_idx_file = pb::VectorIndexFile::new();
     vec_idx_file.id = file_id;
     vec_idx_file.snap_version = update_vec_idx.snap_version;
-    vec_idx_file.inner_lower_bound = ctx.req.outer_start[ctx.req.inner_key_off..].to_vec();
-    vec_idx_file.inner_upper_bound = ctx.req.outer_end[ctx.req.inner_key_off..].to_vec();
+    vec_idx_file.smallest = vec_builder.smallest.clone();
+    vec_idx_file.biggest = vec_builder.biggest.clone();
     let mut ret = pb::UpdateVectorIndex::new();
     ret.set_table_id(update_vec_idx.table_id);
     ret.set_index_id(update_vec_idx.index_id);

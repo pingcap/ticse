@@ -115,6 +115,12 @@ impl ShardMeta {
         }
         for vec_idx in snap.get_vector_indexes() {
             meta.vector_indexes.push(vec_idx.clone());
+            for vec_idx_file in vec_idx.get_files() {
+                meta.add_file(
+                    vec_idx_file.id,
+                    FileMeta::from_vector_index_file(vec_idx_file),
+                );
+            }
         }
         meta
     }
@@ -886,10 +892,7 @@ impl ShardMeta {
                     blob.set_biggest(v.biggest.to_vec());
                     snap.mut_blob_creates().push(blob);
                 }
-                FileType::VectorIndex => {
-                    // TODO: support vector index
-                    unreachable!("todo")
-                }
+                FileType::VectorIndex => {} // already handled in vector_indexes.
             }
         }
         if self.schema_file_ver > 0 {
@@ -1194,13 +1197,13 @@ impl FileMeta {
         )
     }
 
-    pub fn from_vector_index_file(table: &kvenginepb::VectorIndexFile) -> Self {
+    pub fn from_vector_index_file(vec_idx_file: &kvenginepb::VectorIndexFile) -> Self {
         Self::new(
             0,
             0,
             FileType::VectorIndex,
-            table.get_smallest(),
-            table.get_biggest(),
+            vec_idx_file.get_smallest(),
+            vec_idx_file.get_biggest(),
             0,
         )
     }

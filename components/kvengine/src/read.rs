@@ -1385,11 +1385,7 @@ impl SnapAccessCore {
     }
 
     pub fn get_vector_index(&self, table_id: i64, index_id: i64) -> Option<VectorIndex> {
-        self.data
-            .vector_indexes
-            .iter()
-            .find(|idx| idx.table_id == table_id && idx.index_id == index_id)
-            .cloned()
+        self.data.vector_indexes.get(table_id, index_id)
     }
 }
 

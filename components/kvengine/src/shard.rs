@@ -32,7 +32,7 @@ use crate::{
         memtable::{self, CfTable},
         search,
         sstable::{BlockCacheKey, L0Table, SsTable},
-        vector_index::VectorIndex,
+        vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, TxnFile,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -921,7 +921,7 @@ impl Shard {
         if !data.vector_indexes.is_empty() {
             let first_l1_columnar = data.col_levels.levels[1].files.first().unwrap();
             let l2_snap_after_compaction = first_l1_columnar.get_l0_version().unwrap();
-            for vec_idx in data.vector_indexes.iter() {
+            for vec_idx in data.vector_indexes.get_all() {
                 if vec_idx.snap_version() < l2_snap_after_compaction {
                     return Some(CompactionPriority::UpdateVectorIndex {
                         score: 2.0,
@@ -965,19 +965,16 @@ impl Shard {
         table_id: i64,
         vec_idx: &VectorIndexDef,
     ) -> (f64, bool) {
-        let snap_version = if let Some(vec_idx) = data
-            .vector_indexes
-            .iter()
-            .find(|vi| vi.table_id == table_id && vi.index_id == vec_idx.index_id)
-        {
-            if vec_idx.files.len() >= VECTOR_INDEX_REBUILD_FILE_COUNTS {
-                // rebuild for every 4 new files.
-                return (1.1, true);
-            }
-            vec_idx.files.first().unwrap().snap_version()
-        } else {
-            0
-        };
+        let snap_version =
+            if let Some(vec_idx) = data.vector_indexes.get(table_id, vec_idx.index_id) {
+                if vec_idx.files.len() >= VECTOR_INDEX_REBUILD_FILE_COUNTS {
+                    // rebuild for every 4 new files.
+                    return (1.1, true);
+                }
+                vec_idx.files.first().unwrap().snap_version()
+            } else {
+                0
+            };
         let mut total_row_count = 0usize;
         for col_level in &data.col_levels.levels {
             if col_level.level == 2 && snap_version > 0 {
@@ -1199,7 +1196,7 @@ pub(crate) struct ShardDataBuilder {
     lock_txn_files: Option<Vec<TxnFile>>,
     schema_file: Option<Option<SchemaFile>>,
     columnar_levels: Option<ColumnarLevels>,
-    vector_indexes: Option<Vec<VectorIndex>>,
+    vector_indexes: Option<VectorIndexes>,
 }
 
 impl ShardDataBuilder {
@@ -1255,7 +1252,7 @@ impl ShardDataBuilder {
         self.columnar_levels = Some(columnar_levels);
     }
 
-    pub(crate) fn set_vector_indexes(&mut self, vector_indexes: Vec<VectorIndex>) {
+    pub(crate) fn set_vector_indexes(&mut self, vector_indexes: VectorIndexes) {
         self.vector_indexes = Some(vector_indexes);
     }
 
@@ -1341,7 +1338,7 @@ impl ShardData {
             INITIAL_UPDATE_COUNTER,
             None,
             ColumnarLevels::new(),
-            vec![],
+            VectorIndexes::default(),
         )
     }
 
@@ -1357,7 +1354,7 @@ impl ShardData {
         update_counter: u64,
         schema_file: Option<SchemaFile>,
         col_levels: ColumnarLevels,
-        vector_indexes: Vec<VectorIndex>,
+        vector_indexes: VectorIndexes,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -1393,7 +1390,7 @@ pub(crate) struct ShardDataCore {
     pub update_counter: u64,
     pub(crate) schema_file: Option<SchemaFile>,
     pub(crate) col_levels: ColumnarLevels,
-    pub(crate) vector_indexes: Vec<VectorIndex>,
+    pub(crate) vector_indexes: VectorIndexes,
 }
 
 impl Deref for ShardDataCore {

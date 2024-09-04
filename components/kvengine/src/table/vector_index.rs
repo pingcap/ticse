@@ -2,12 +2,14 @@
 
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
+use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes};
+use tidb_query_datatype::codec::table::encode_row_key;
 use usearch::IndexOptions;
 
 use crate::{
     table,
-    table::{columnar::Block, file::File, Error::Other},
+    table::{columnar::Block, file::File, Error::Other, Result},
 };
 
 const CONNECTIVITY: usize = 16;
@@ -15,6 +17,62 @@ const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
 
 const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
+
+#[derive(Default, Clone)]
+pub struct VectorIndexes {
+    indexes: Vec<VectorIndex>,
+}
+
+impl VectorIndexes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.indexes.is_empty()
+    }
+
+    pub(crate) fn get_all(&self) -> &[VectorIndex] {
+        &self.indexes
+    }
+
+    pub fn add_index_file(&mut self, vec_idx_file: VectorIndexFile) {
+        for index in &mut self.indexes {
+            if index.table_id == vec_idx_file.table_id()
+                && index.index_id == vec_idx_file.index_id()
+            {
+                index.files.push(vec_idx_file);
+                return;
+            }
+        }
+        let mut index = VectorIndex::new(vec_idx_file.table_id(), vec_idx_file.index_id());
+        index.files.push(vec_idx_file);
+        self.indexes.push(index);
+    }
+
+    pub fn remove_index_file(&mut self, table_id: i64, index_id: i64, remove_file_ids: &[u64]) {
+        for index in &mut self.indexes {
+            if index.table_id == table_id && index.index_id == index_id {
+                index
+                    .files
+                    .retain(|f| !remove_file_ids.contains(&f.file_id));
+                break;
+            }
+        }
+        self.indexes.retain(|index| !index.files.is_empty());
+    }
+
+    pub fn get(&self, table_id: i64, index_id: i64) -> Option<VectorIndex> {
+        for index in &self.indexes {
+            if index.table_id == table_id && index.index_id == index_id {
+                return Some(index.clone());
+            }
+        }
+        None
+    }
+
+    pub fn sort(&mut self) {
+        for index in &mut self.indexes {
+            index.sort();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct VectorIndex {
@@ -38,15 +96,10 @@ impl VectorIndex {
     }
 
     pub fn snap_version(&self) -> u64 {
-        self.files[0].snap_version
+        self.files[0].snap_version()
     }
 
-    pub fn search(
-        &self,
-        target: &[f32],
-        count: usize,
-        start_ts: u64,
-    ) -> table::Result<Vec<VectorItem>> {
+    pub fn search(&self, target: &[f32], count: usize, start_ts: u64) -> Result<Vec<VectorItem>> {
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
         for file in &self.files {
@@ -64,6 +117,42 @@ impl VectorIndex {
     }
 }
 
+#[derive(Default)]
+#[repr(C)]
+pub struct VectorIndexFileHeader {
+    format_ver: u32,
+    num_rows: u32,
+    snap_version: u64,
+    table_id: i64,
+    index_id: i64,
+    metric_repr: i32,
+    props_len: u32,
+}
+
+impl VectorIndexFileHeader {
+    fn unmarshal(&mut self, mut data: &[u8]) {
+        self.format_ver = data.get_u32_le();
+        self.num_rows = data.get_u32_le();
+        self.snap_version = data.get_u64_le();
+        self.table_id = data.get_i64_le();
+        self.index_id = data.get_i64_le();
+        self.metric_repr = data.get_i32_le();
+        self.props_len = data.get_u32_le();
+    }
+
+    fn marshal(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(std::mem::size_of::<VectorIndexFileHeader>());
+        buf.put_u32_le(self.format_ver);
+        buf.put_u32_le(self.num_rows);
+        buf.put_u64_le(self.snap_version);
+        buf.put_i64_le(self.table_id);
+        buf.put_i64_le(self.index_id);
+        buf.put_i32_le(self.metric_repr);
+        buf.put_u32_le(self.props_len);
+        buf
+    }
+}
+
 #[derive(Clone)]
 pub struct VectorIndexFile {
     core: Arc<VectorIndexFileCore>,
@@ -78,8 +167,24 @@ impl VectorIndexFile {
         self.core.data.len() as u64
     }
 
-    pub(crate) fn snap_version(&self) -> u64 {
-        self.core.snap_version
+    pub fn snap_version(&self) -> u64 {
+        self.core.header.snap_version
+    }
+
+    pub fn table_id(&self) -> i64 {
+        self.core.header.table_id
+    }
+
+    pub fn index_id(&self) -> i64 {
+        self.core.header.index_id
+    }
+
+    pub fn smallest(&self) -> &[u8] {
+        self.core.smallest.chunk()
+    }
+
+    pub fn biggest(&self) -> &[u8] {
+        self.core.biggest.chunk()
     }
 }
 
@@ -93,9 +198,9 @@ impl Deref for VectorIndexFile {
 
 pub struct VectorIndexFileCore {
     file_id: u64,
-    snap_version: u64,
-    _inner_lower_bound: Vec<u8>,
-    _inner_upper_bound: Vec<u8>,
+    header: VectorIndexFileHeader,
+    smallest: Bytes,
+    biggest: Bytes,
     int_handles: Bytes,
     versions: Bytes,
     data: Bytes,
@@ -106,44 +211,58 @@ unsafe impl Send for VectorIndexFileCore {}
 unsafe impl Sync for VectorIndexFileCore {}
 
 impl VectorIndexFile {
-    pub fn new(
-        snap_version: u64,
-        _inner_lower_bound: Vec<u8>,
-        _inner_upper_bound: Vec<u8>,
-        file: Arc<dyn File>,
-    ) -> Self {
-        let mut opts = new_index_opts();
-        let data = file.read(0, file.size() as usize).unwrap();
-        let num_entries = (&data[..4]).get_u32_le() as usize;
-        opts.metric.repr = (&data[4..8]).get_i32_le();
-        let mut offset = 8;
-        let length = num_entries * 8;
+    pub fn new(file: Arc<dyn File>) -> Result<Self> {
+        let mut header = VectorIndexFileHeader::default();
+        let header_size = std::mem::size_of::<VectorIndexFileHeader>();
+        let header_data = file.read(0, header_size)?;
+        header.unmarshal(&header_data);
+        let data = file.read(0, file.size() as usize)?;
+        let mut offset = header_size;
+        let prop_len = header.props_len as usize;
+        let prop_data = data.slice(offset..offset + prop_len);
+        let mut prop_data_buf = prop_data.chunk();
+        let mut smallest = vec![];
+        let mut biggest = vec![];
+        while prop_data_buf.len() > 2 {
+            let prop_key_len = prop_data_buf.get_u16_le();
+            if prop_key_len == 0 {
+                break;
+            }
+            let prop_key = &prop_data_buf[..prop_key_len as usize];
+            prop_data_buf.advance(prop_key_len as usize);
+            let prop_val_len = prop_data_buf.get_u32_le();
+            let prop_value = &prop_data_buf[..prop_val_len as usize];
+            prop_data_buf.advance(prop_val_len as usize);
+            if prop_key == PROP_SMALLEST.as_bytes() {
+                smallest = prop_value.to_vec();
+            } else if prop_key == PROP_BIGGEST.as_bytes() {
+                biggest = prop_value.to_vec();
+            }
+        }
+        let length = header.num_rows as usize * 8;
         let int_handles = data.slice(offset..offset + length);
         offset += length;
         let versions = data.slice(offset..offset + length);
         offset += length;
+        let mut opts = new_index_opts();
+        opts.metric.repr = header.metric_repr;
         let index = usearch::Index::new(&opts).unwrap();
         index.load_from_buffer(&data[offset..]).unwrap();
-        VectorIndexFile {
+        Ok(VectorIndexFile {
             core: Arc::new(VectorIndexFileCore {
                 file_id: file.id(),
-                snap_version,
-                _inner_lower_bound,
-                _inner_upper_bound,
+                header,
+                smallest: Bytes::from(smallest),
+                biggest: Bytes::from(biggest),
                 int_handles,
                 versions,
                 data,
                 index,
             }),
-        }
+        })
     }
 
-    pub fn search(
-        &self,
-        target: &[f32],
-        count: usize,
-        start_ts: u64,
-    ) -> table::Result<Vec<VectorItem>> {
+    pub fn search(&self, target: &[f32], count: usize, start_ts: u64) -> Result<Vec<VectorItem>> {
         let int_handles: &[i64] = bytemuck::cast_slice(self.int_handles.chunk());
         let versions: &[u64] = bytemuck::cast_slice(self.versions.chunk());
         let mut results = vec![];
@@ -196,15 +315,26 @@ pub struct VectorItem {
 }
 
 pub struct VectorIndexBuilder {
-    opts: IndexOptions,
-    offset: u64,
     index: usearch::Index,
     int_handles: Vec<i64>,
     versions: Vec<i64>,
+    header: VectorIndexFileHeader,
+    smallest_int_handle: Option<i64>,
+    biggest_int_handle: i64,
+    pub(crate) smallest: Vec<u8>,
+    pub(crate) biggest: Vec<u8>,
 }
 
 impl VectorIndexBuilder {
-    pub fn new(dimension: usize, metric: &str) -> table::Result<Self> {
+    pub fn new(
+        dimension: usize,
+        metric: &str,
+        keyspace_id: u32,
+        inner_key_off: usize,
+        snap_version: u64,
+        table_id: i64,
+        index_id: i64,
+    ) -> Result<Self> {
         let mut opts = new_index_opts();
         opts.dimensions = dimension;
         opts.metric = match metric {
@@ -212,13 +342,26 @@ impl VectorIndexBuilder {
             "cosine" => usearch::MetricKind::Cos,
             _ => usearch::MetricKind::Cos,
         };
+        let mut header = VectorIndexFileHeader::default();
+        header.metric_repr = opts.metric.repr;
+        header.snap_version = snap_version;
+        header.table_id = table_id;
+        header.index_id = index_id;
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
+        let prefix = if inner_key_off == 0 {
+            ApiV2::get_txn_keyspace_prefix(keyspace_id)
+        } else {
+            vec![]
+        };
         Ok(VectorIndexBuilder {
-            opts,
-            offset: 0,
             index,
             int_handles: vec![],
             versions: vec![],
+            header,
+            smallest_int_handle: None,
+            biggest_int_handle: i64::MIN,
+            smallest: prefix.clone(),
+            biggest: prefix.clone(),
         })
     }
 
@@ -229,28 +372,58 @@ impl VectorIndexBuilder {
             .unwrap();
         for i in 0..vec_column.length() {
             let handle = block.handles.get_int_handle_value(i);
+            self.update_int_handle(handle);
             let version = block.versions.get_version(i);
             if let Some(vec_val) = vec_column.get_value(i) {
                 let vec_f32: &[f32] = bytemuck::cast_slice(&vec_val[4..]);
                 self.index
-                    .add(self.offset, vec_f32)
+                    .add(self.header.num_rows as u64, vec_f32)
                     .map_err(|e| Other(e.to_string()))?;
                 self.int_handles.push(handle);
                 self.versions.push(version as i64);
-                self.offset += 1;
+                self.header.num_rows += 1;
             }
         }
         Ok(())
     }
 
-    pub fn build(&mut self) -> table::Result<Vec<u8>> {
-        let entry_count = self.offset as usize;
+    fn update_int_handle(&mut self, handle: i64) {
+        if self.smallest_int_handle.is_none() {
+            self.smallest_int_handle = Some(handle);
+        }
+        self.biggest_int_handle = handle;
+    }
+
+    pub fn build(&mut self) -> Result<Vec<u8>> {
+        let entry_count = self.header.num_rows as usize;
         let handles_size = entry_count * 8;
         let versions_size = entry_count * 8;
         let index_size = self.index.serialized_length();
-        let mut buf = Vec::with_capacity(8 + handles_size + versions_size + index_size);
-        buf.put_u32_le(entry_count as u32);
-        buf.put_i32_le(self.opts.metric.repr);
+        let header_data = self.header.marshal();
+        self.smallest.extend_from_slice(&encode_row_key(
+            self.header.table_id,
+            self.smallest_int_handle.unwrap(),
+        ));
+        self.biggest.extend_from_slice(&encode_row_key(
+            self.header.table_id,
+            self.biggest_int_handle,
+        ));
+        let mut props_buf = vec![];
+        props_buf.put_u16_le(PROP_SMALLEST.len() as u16);
+        props_buf.extend_from_slice(PROP_SMALLEST.as_bytes());
+        props_buf.put_u32_le(self.smallest.len() as u32);
+        props_buf.extend_from_slice(&self.smallest);
+        props_buf.put_u16_le(PROP_BIGGEST.len() as u16);
+        props_buf.extend_from_slice(PROP_BIGGEST.as_bytes());
+        props_buf.put_u32_le(self.biggest.len() as u32);
+        props_buf.extend_from_slice(&self.biggest);
+        let aligned_props_len = (props_buf.len() + 7) & !7;
+        props_buf.resize(aligned_props_len, 0);
+        let mut buf = Vec::with_capacity(
+            header_data.len() + props_buf.len() + handles_size + versions_size + index_size,
+        );
+        buf.extend_from_slice(&header_data);
+        buf.extend_from_slice(&props_buf);
         buf.extend_from_slice(bytemuck::cast_slice(&self.int_handles));
         buf.extend_from_slice(bytemuck::cast_slice(&self.versions));
         let offset = buf.len();
@@ -262,6 +435,9 @@ impl VectorIndexBuilder {
         Ok(buf)
     }
 }
+
+const PROP_SMALLEST: &str = "smallest";
+const PROP_BIGGEST: &str = "biggest";
 
 fn new_index_opts() -> IndexOptions {
     let mut opts = IndexOptions::default();
