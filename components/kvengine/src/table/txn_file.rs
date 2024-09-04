@@ -457,6 +457,10 @@ impl TxnChunk {
     pub fn in_range(&self, range: (InnerKey<'_>, InnerKey<'_>)) -> bool {
         self.index.smallest() < range.1 && range.0 <= self.index.biggest()
     }
+
+    pub fn footer_size() -> usize {
+        TXN_FILE_CHUNK_FOOTER_SIZE
+    }
 }
 
 impl Deref for TxnChunk {

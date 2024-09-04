@@ -28,6 +28,8 @@ pub use s3::*;
 use thiserror::Error;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
+use crate::table::sstable::SsTable;
+use crate::table::TxnChunk;
 
 // DFS represents a distributed file system.
 #[async_trait]
@@ -148,6 +150,15 @@ impl FileType {
             FileType::TxnChunk => "txn",
             FileType::Schema => "schema",
             FileType::Columnar => "col",
+        }
+    }
+
+    pub fn footer_size(&self) -> usize {
+        match self {
+            FileType::Sst => SsTable::footer_size(),
+            FileType::TxnChunk => TxnChunk::footer_size(),
+            FileType::Schema => todo!(),
+            FileType::Columnar => todo!(),
         }
     }
 }

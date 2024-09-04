@@ -157,6 +157,10 @@ impl SsTable {
     pub(crate) fn clone_biggest(&self) -> Bytes {
         self.biggest_buf.clone()
     }
+
+    pub fn footer_size() -> usize {
+        FOOTER_SIZE
+    }
 }
 
 impl BoundedDataSet for SsTable {
