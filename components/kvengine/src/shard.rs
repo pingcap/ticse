@@ -1021,7 +1021,7 @@ impl Shard {
                 if !file.has_table(table_id) {
                     continue;
                 }
-                if file.get_l0_version().unwrap_or_default() < snap_version {
+                if file.get_l0_version().unwrap_or_default() <= snap_version {
                     continue;
                 }
                 let tbl_meta = file.get_table(table_id);
