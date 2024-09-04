@@ -28,8 +28,8 @@ use crate::{
     table::{
         columnar::SchemaFile,
         file::{InMemFile, LocalFile},
-        table::TableExt,
         vector_index::VectorIndexFile,
+        BoundedDataSet,
     },
     EngineCore, *,
 };
@@ -208,8 +208,12 @@ impl EngineCore {
         }
         if !vec_idx_files.is_empty() {
             for file in vec_idx_files {
-                let vec_idx_file = self.fs.get_runtime().block_on(self.load_vector_index_file(file))?;
-                cs.vec_index_files.insert(vec_idx_file.file_id(), vec_idx_file);
+                let vec_idx_file = self
+                    .fs
+                    .get_runtime()
+                    .block_on(self.load_vector_index_file(file))?;
+                cs.vec_index_files
+                    .insert(vec_idx_file.file_id(), vec_idx_file);
             }
         }
         cs.schema_file = schema_file;
@@ -321,7 +325,7 @@ impl EngineCore {
         let load_tables = data
             .unloaded_tbls
             .iter()
-            .filter(|&(_, tbl)| shard.overlap_table(tbl.smallest(), tbl.biggest()))
+            .filter(|&(_, tbl)| shard.overlap_bound(tbl.data_bound()))
             .map(|(id, tbl)| (*id, tbl.clone()))
             .collect();
         info!("{} load_unloaded_tables: {:?}", shard.tag(), load_tables);

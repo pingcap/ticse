@@ -122,13 +122,37 @@ impl Dfs for InMemFs {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
 pub enum FileType {
-    Sst,
-    TxnChunk,
-    Schema,
-    Columnar,
-    VectorIndex,
+    Sst = 0,
+    TxnChunk = 1,
+    Schema = 2,
+    Columnar = 3,
+    VectorIndex = 4,
+}
+
+impl FileType {
+    pub fn from_u8(t: u8) -> Option<FileType> {
+        match t {
+            0 => Some(FileType::Sst),
+            1 => Some(FileType::TxnChunk),
+            2 => Some(FileType::Schema),
+            3 => Some(FileType::Columnar),
+            4 => Some(FileType::VectorIndex),
+            _ => None,
+        }
+    }
+
+    pub fn suffix(&self) -> &'static str {
+        match self {
+            FileType::Sst => "sst",
+            FileType::TxnChunk => "txn",
+            FileType::Schema => "schema",
+            FileType::Columnar => "col",
+            FileType::VectorIndex => "vec",
+        }
+    }
 }
 
 #[derive(Clone)]
