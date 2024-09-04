@@ -817,7 +817,11 @@ impl BackupCluster {
         }
         cluster.check_all_shard_files()?;
 
-        let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
+        let mut stores_id: Vec<_> = cluster.get_all_stores_id().collect();
+        // Sort to always select the store with the smallest id as the kvengine. This
+        // will help to reuse downloaded table files when re-running the restoration
+        // process.
+        stores_id.sort();
         for store_id in stores_id {
             cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
         }
