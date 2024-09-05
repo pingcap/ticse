@@ -163,7 +163,7 @@ pub struct SstMeta {
 pub struct MergeIterator {
     #[allow(clippy::vec_box)]
     heap: Vec<Box<KvPairsReader>>,
-    prev_key: Vec<u8>,
+    prev_key_suffix: Vec<u8>,
     prev_val: Vec<u8>,
     prev_row_id: Vec<u8>,
     keyspace_prefix: Vec<u8>,
@@ -171,8 +171,14 @@ pub struct MergeIterator {
     pub(crate) duplicated_entries_size: usize,
     last_dup_entry_key: Vec<u8>,
     last_dup_entry_row_id: Vec<u8>,
-
+    key_comm_prefix_len: usize,
+    // For the keyspace with enabled `inner_key_off`, the `table_prefix_key_len` equals
+    // `TABLE_PREFIX_KEY_LEN`.
+    // For the keyspace without enable `inner_key_off`, the
+    // `table_prefix_key_len` equals `KEYSPACE_PREFIX_LEN` + `TABLE_PREFIX_KEY_LEN`.
     table_prefix_key_len: usize,
+    // The `table_prefix_key_changed` is used to detect table id between the previous and next keys
+    // has changed.
     table_prefix_key_changed: bool,
     // TODO(zeminzhou): remove this field after all clients are updated.
     new_client: bool,
@@ -205,7 +211,7 @@ impl MergeIterator {
 
         let mut it = Self {
             heap,
-            prev_key: vec![],
+            prev_key_suffix: vec![],
             prev_val: vec![],
             prev_row_id: vec![],
             keyspace_prefix: keyspace_prefix.to_vec(),
@@ -213,12 +219,13 @@ impl MergeIterator {
             duplicated_entries_size: 0,
             last_dup_entry_key: vec![],
             last_dup_entry_row_id: vec![],
+            key_comm_prefix_len,
             table_prefix_key_len,
             table_prefix_key_changed: false,
             new_client,
         };
         it.init_heap();
-        it.prev_key = it.key().to_vec();
+        it.prev_key_suffix = it.key_suffix().to_vec();
         it.prev_val = it.value().to_vec();
         it.prev_row_id = it.row_id().to_vec();
         Ok(it)
@@ -259,10 +266,6 @@ impl MergeIterator {
             std::cmp::Ordering::Equal => self.heap[a].row_id() < self.heap[b].row_id(),
             std::cmp::Ordering::Greater => false,
         }
-    }
-
-    pub fn key(&self) -> &[u8] {
-        self.heap[0].key()
     }
 
     pub fn key_suffix(&self) -> &[u8] {
@@ -315,10 +318,10 @@ impl MergeIterator {
         }
         self.down(0);
 
-        let key = self.heap[0].key();
+        let key_suffix = self.heap[0].key_suffix();
         let val = self.heap[0].value();
         let row_id = self.heap[0].row_id();
-        if key == self.prev_key.as_slice() {
+        if key_suffix == self.prev_key_suffix.as_slice() {
             // For old load data client, the row_id is empty. So we only need
             // to compare row_id when it's not empty.
             //
@@ -364,11 +367,13 @@ impl MergeIterator {
             return Ok(true);
         }
 
-        let offset = self.table_prefix_key_len;
-        self.table_prefix_key_changed = key[..offset] != self.prev_key[..offset];
+        if self.key_comm_prefix_len < self.table_prefix_key_len {
+            let offset = self.table_prefix_key_len - self.key_comm_prefix_len;
+            self.table_prefix_key_changed = key_suffix[..offset] != self.prev_key_suffix[..offset];
+        }
 
-        self.prev_key.truncate(0);
-        self.prev_key.extend_from_slice(key);
+        self.prev_key_suffix.truncate(0);
+        self.prev_key_suffix.extend_from_slice(key_suffix);
         self.prev_val.truncate(0);
         self.prev_val.extend_from_slice(val);
         self.prev_row_id.truncate(0);
@@ -478,10 +483,9 @@ mod tests {
         for id in key_ids.iter() {
             key_buf.resize(key_comm_prefix_len, 0);
             key_buf.extend_from_slice(merge_iter.key_suffix());
-            let key = i_to_key(1, id);
-            assert_eq!(key.as_slice(), merge_iter.key());
-            assert_eq!(key.as_slice(), key_buf.as_slice());
+            assert_eq!(i_to_key(1, id), key_buf.as_slice());
             assert_eq!(i_to_val(id).as_slice(), merge_iter.value());
+            assert_eq!(i_to_row_id(id).as_slice(), merge_iter.row_id());
             merge_iter.next().unwrap();
         }
         assert!(!merge_iter.valid());
