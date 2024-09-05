@@ -45,8 +45,6 @@ const MEM_DATA_FORMAT_V1: u32 = 1;
 /// format_ver,skls_length,skls_data,txn_file_refs_length,txn_file_refs_data
 const MEM_DATA_FORMAT_V2: u32 = 2;
 
-const SNAP_DATA_FORMAT_V1: u32 = 1;
-
 pub struct Item<'a> {
     val: table::Value,
     pub path: AccessPath,
@@ -1419,41 +1417,6 @@ impl SnapAccessCore {
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.data.schema_file.clone()
     }
-}
-
-pub fn encode_snapshot_to_bytes(mem_data: &[u8], snap_data: &[u8]) -> Vec<u8> {
-    let mut data = Vec::with_capacity(mem_data.len() + snap_data.len() + 4 * 3);
-    data.put_u32_le(SNAP_DATA_FORMAT_V1);
-    data.put_u32_le(mem_data.len() as u32);
-    data.extend_from_slice(mem_data);
-    data.put_u32_le(snap_data.len() as u32);
-    data.extend_from_slice(snap_data);
-    data
-}
-
-pub fn decode_snapshot_from_bytes(data: &[u8]) -> Result<(&[u8], &[u8])> {
-    let mut data_buf = data;
-    if data_buf.len() < 4 {
-        return Err(Error::RemoteRead("invalid snap data".to_string()));
-    }
-    let ver = data_buf.get_u32_le();
-    if ver != SNAP_DATA_FORMAT_V1 {
-        return Err(Error::RemoteRead(
-            "snap data format version not match".to_string(),
-        ));
-    }
-    if data_buf.len() < 4 {
-        return Err(Error::RemoteRead("invalid snap data".to_string()));
-    }
-    let mem_data_len = data_buf.get_u32_le();
-    let mem_data = &data_buf[..mem_data_len as usize];
-    data_buf = &data_buf[mem_data_len as usize..];
-    if data_buf.len() < 4 {
-        return Err(Error::RemoteRead("invalid snap data".to_string()));
-    }
-    let snap_data_len = data_buf.get_u32_le();
-    let snap_data = &data_buf[..snap_data_len as usize];
-    Ok((mem_data, snap_data))
 }
 
 pub struct Iterator {

@@ -91,6 +91,14 @@ enum class RaftstoreVer : uint8_t {
   V2,
 };
 
+enum class ColumnarReaderErrorType : uint8_t {
+  OK = 0,
+  RegionError,
+  LockedError,
+  PdClientError,
+  Other,
+};
+
 using RawCppPtrType = uint32_t;
 using RawRustPtrType = uint32_t;
 
@@ -171,6 +179,8 @@ struct RaftStoreProxyPtr {
 
 struct ColumnarReaderPtr {
   RawVoidPtr inner;
+  BaseBuffView error;
+  ColumnarReaderErrorType error_type;
 };
 
 struct SSTReaderPtr {

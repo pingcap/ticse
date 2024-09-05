@@ -1,4 +1,3 @@
-use core::slice::SlicePattern;
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{cell::RefCell, sync::Arc};
 
@@ -10,14 +9,15 @@ use protobuf::Message;
 
 use super::{
     interfaces_ffi::{
-        BaseBuffView, ColumnFamilyType, RaftStoreProxyPtr, RawVoidPtr, RustStrWithViewVec,
-        SSTReaderInterfaces, SSTReaderPtr, SSTView,
+        BaseBuffView, ColumnFamilyType, ColumnarReaderErrorType, RaftStoreProxyPtr, RawVoidPtr,
+        RustStrWithViewVec, SSTReaderInterfaces, SSTReaderPtr, SSTView,
     },
     CloudSstReader,
 };
 use crate::{
     build_from_vec_string,
     interfaces_ffi::{ColumnarReaderPtr, EngineIteratorSeekType, SSTFormatKind},
+    CloudColumnarReader,
 };
 
 #[allow(clippy::clone_on_copy)]
@@ -74,14 +74,45 @@ impl Clone for SSTView {
 }
 
 impl ColumnarReaderPtr {
-    unsafe fn as_mut(&mut self) -> &mut ColumnarReader {
-        &mut *(self.inner as *mut ColumnarReader)
+    unsafe fn as_mut(&mut self) -> &mut CloudColumnarReader {
+        &mut *(self.inner as *mut CloudColumnarReader)
     }
 }
 
 impl From<RawVoidPtr> for ColumnarReaderPtr {
     fn from(pre: RawVoidPtr) -> Self {
-        Self { inner: pre }
+        Self {
+            inner: pre,
+            error: Default::default(),
+            error_type: ColumnarReaderErrorType::OK,
+        }
+    }
+}
+
+impl From<crate::Error> for ColumnarReaderPtr {
+    fn from(error: crate::Error) -> Self {
+        match error {
+            crate::Error::RegionError(err) => Self {
+                inner: std::ptr::null_mut() as RawVoidPtr,
+                error: err.write_to_bytes().unwrap().as_slice().into(),
+                error_type: ColumnarReaderErrorType::RegionError,
+            },
+            crate::Error::KeyIsLocked(lock_info) => Self {
+                inner: std::ptr::null_mut() as RawVoidPtr,
+                error: lock_info.write_to_bytes().unwrap().as_slice().into(),
+                error_type: ColumnarReaderErrorType::LockedError,
+            },
+            crate::Error::PdClientError(pd_error) => Self {
+                inner: std::ptr::null_mut() as RawVoidPtr,
+                error: pd_error.to_string().as_bytes().into(),
+                error_type: ColumnarReaderErrorType::PdClientError,
+            },
+            crate::Error::Other(err) => Self {
+                inner: std::ptr::null_mut() as RawVoidPtr,
+                error: err.as_bytes().into(),
+                error_type: ColumnarReaderErrorType::Other,
+            },
+        }
     }
 }
 
@@ -90,6 +121,8 @@ impl Clone for ColumnarReaderPtr {
     fn clone(&self) -> ColumnarReaderPtr {
         ColumnarReaderPtr {
             inner: self.inner.clone(),
+            error: self.error.clone(),
+            error_type: self.error_type.clone(),
         }
     }
 }
@@ -116,34 +149,31 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         columns.as_slice(),
         master_key,
     );
+
     let ptr = match reader {
-        Some(reader) => {
-            Box::into_raw(reader) as RawVoidPtr;
-        }
-        None => {
-            std::ptr::null_mut() as RawVoidPtr;
-        }
+        Ok(reader) => Box::into_raw(Box::new(reader)) as RawVoidPtr,
+        Err(err) => return err.into(),
     };
     ptr.into()
 }
 
-pub unsafe extern "C" fn ffi_read_block(&mut reader: ColumnarReaderPtr, limit: u64) -> usize {
-    reader.as_mut().ffi_read_block(limit as usize).unwrap()
+pub unsafe extern "C" fn ffi_read_block(mut reader: ColumnarReaderPtr, limit: u64) -> u64 {
+    reader.as_mut().ffi_read_block(limit as usize).unwrap() as u64
 }
 
-pub unsafe extern "C" fn ffi_read_handle(&mut reader: ColumnarReaderPtr) -> BaseBuffView {
+pub unsafe extern "C" fn ffi_read_handle(mut reader: ColumnarReaderPtr) -> BaseBuffView {
     let buf = reader.as_mut().ffi_read_handle();
     buf.as_slice().into()
 }
 
-pub unsafe extern "C" fn ffi_read_version(&mut reader: ColumnarReaderPtr) -> BaseBuffView {
+pub unsafe extern "C" fn ffi_read_version(mut reader: ColumnarReaderPtr) -> BaseBuffView {
     let buf = reader.as_mut().ffi_read_version();
     buf.as_slice().into()
 }
 
 pub unsafe extern "C" fn ffi_read_column(
-    &mut reader: ColumnarReaderPtr,
-    col_id: u64,
+    mut reader: ColumnarReaderPtr,
+    col_id: i64,
 ) -> BaseBuffView {
     let buf = reader.as_mut().ffi_read_column(col_id);
     buf.as_slice().into()

@@ -8,30 +8,32 @@ use std::{
 
 use api_version::{ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
+use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use engine_traits::CF_RAFT;
-use hyper::Body;
+use hyper::{Body, Request};
 use kvengine::{
-    decode_snapshot_from_bytes,
-    dfs::Dfs,
+    dfs::{self, Dfs},
     table::{
-        columnar::{Block, ColumnarMergeReader, ColumnarReader, Schema},
+        columnar::{Block, ColumnarMergeReader, ColumnarReader, Schema, SchemaBuf, HANDLE_COL_ID},
         is_deleted,
     },
     txn_chunk_manager::TxnChunkManager,
     IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY,
 };
-use kvproto::raft_serverpb::RegionLocalState;
-use pd_client::{PdClient, RpcClient};
+use kvproto::{coprocessor::DelegateResponse, raft_serverpb::RegionLocalState};
+use pd_client::PdClient;
 use protobuf::Message;
 use security::SecurityManager;
+use thiserror::Error;
 use tikv_util::{
     codec::{
         bytes::{encode_bytes, BytesEncoder},
         number::NumberEncoder,
     },
     error, info,
+    time::Instant,
 };
 use tipb::ColumnInfo;
 use txn_types::{Key, WriteType};
@@ -43,6 +45,42 @@ use crate::{
 
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("pd client error {0}")]
+    PdClientError(#[from] pd_client::Error),
+    #[error("region error {0:?}")]
+    RegionError(kvproto::errorpb::Error),
+    #[error("key is locked {0:?}")]
+    KeyIsLocked(kvproto::kvrpcpb::LockInfo),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for Error {
+    fn from(error: String) -> Self {
+        Error::Other(error)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(error: &str) -> Self {
+        Error::Other(error.to_string())
+    }
+}
+
+impl From<hyper::Error> for Error {
+    fn from(error: hyper::Error) -> Self {
+        Error::Other(error.to_string())
+    }
+}
+
+impl From<kvengine::Error> for Error {
+    fn from(error: kvengine::Error) -> Self {
+        Error::Other(error.to_string())
+    }
+}
 
 #[derive(Clone)]
 pub struct CloudHelper {
@@ -57,7 +95,7 @@ impl CloudHelper {
     pub fn new(
         dfs: Arc<dyn Dfs>,
         txn_chunk_mgr: TxnChunkManager,
-        pd_client: Option<Arc<RpcClient>>,
+        pd_client: Option<Arc<dyn PdClient>>,
     ) -> Self {
         Self {
             dfs: dfs.clone(),
@@ -215,100 +253,123 @@ impl CloudHelper {
         start_ts: u64,
         columns: &[ColumnInfo],
         master_key: Option<MasterKey>,
-    ) -> Option<CloudColumnarReader> {
+    ) -> Result<CloudColumnarReader, Error> {
         let runtime = self.dfs.get_runtime();
-        let resp = runtime.block_on(
-            self.pd_client
-                .as_ref()
-                .unwrap()
-                .get_region_leader_by_id(shard_id),
-        );
-        if let Ok(Some((_, leader))) = resp {
-            let store_id = leader.get_store_id();
-            if let Ok(store) = self.pd_client.as_ref().unwrap().get_store(store_id) {
-                let status_address = store.get_status_address();
-                let security_mgr = self.pd_client.as_ref().unwrap().get_security_mgr();
-                let snap = runtime.block_on(request_snapshot_from_leader(
-                    security_mgr,
-                    self.dfs.clone(),
-                    self.txn_chunk_mgr.clone(),
-                    status_address,
-                    shard_id,
-                    shard_ver,
-                    start_ts,
-                    Duration::from_secs(10),
-                    &maser_key.unwrap(),
-                ));
-                if let Some(snap) = snap {
-                    return Some(CloudColumnarReader::new(snap, table_id, columns));
-                }
-            } else {
-                return None;
-            }
-        } else {
-            error!("get region failed"; "err" => ?resp);
-            return None;
-        }
-        None
+        let snap = runtime.block_on(request_snapshot_from_leader(
+            self.pd_client.as_ref().unwrap().clone(),
+            self.dfs.clone(),
+            self.txn_chunk_mgr.clone(),
+            shard_id,
+            shard_ver,
+            start_ts,
+            Duration::from_secs(10),
+            &master_key.unwrap(),
+        ))?;
+        CloudColumnarReader::new(snap, table_id, columns)
     }
 }
 
 async fn request_snapshot_from_leader(
-    security_mgr: Arc<SecurityManager>,
+    pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn dfs::Dfs>,
     txn_chunk_manager: TxnChunkManager,
-    addr: &str,
     shard_id: u64,
-    shard_ver: u64,
+    mut shard_ver: u64,
     start_ts: u64,
     timeout: Duration,
     master_key: &MasterKey,
-) -> Option<SnapAccess> {
-    let uri = security_mgr
-        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}", addr, shard_id, start_ts, shard_ver});
-    let req = || Request::get(uri.clone()).body(vec![]).unwrap();
+) -> Result<SnapAccess, Error> {
+    let runtime = dfs.get_runtime();
+    let resp = runtime.block_on(pd_client.get_region_leader_by_id(shard_id));
+    let mut leader_store_id: Option<u64>;
+    if let Ok(Some((_, leader))) = resp {
+        leader_store_id = Some(leader.get_store_id());
+    } else {
+        return Err(Error::Other("get region leader failed".into()));
+    }
     let start_time = Instant::now_coarse();
     let mut last_err = None;
+    let mut leader_changed = true;
     let tag = format!("{}:{}", shard_id, shard_ver);
+    let mut store = None;
     while start_time.saturating_elapsed() < timeout {
-        let req = req();
+        if leader_changed {
+            let store_res = pd_client.get_store(leader_store_id.unwrap());
+            if store_res.is_err() {
+                last_err = Some(Error::PdClientError(store_res.err().unwrap()));
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            store = Some(store_res.unwrap());
+        }
+
+        let security_mgr = pd_client.get_security_mgr();
+        let uri = security_mgr
+        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver}).unwrap();
+        let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(req, security_mgr.clone()).await {
             Ok(resp) => {
-                let (mem_data, snap_data) = decode_snapshot_from_bytes(&resp).unwrap();
-                Some(SnapAccess::construct_snapshot(
+                let mut delegate_resp = DelegateResponse::default();
+                delegate_resp.merge_from_bytes(&resp).unwrap();
+                if delegate_resp.get_region_error().has_not_leader() {
+                    let not_leader = delegate_resp.get_region_error().get_not_leader();
+                    leader_store_id = Some(not_leader.get_leader().get_store_id());
+                    leader_changed = true;
+                    last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                leader_changed = false;
+                if delegate_resp.get_region_error().has_epoch_not_match() {
+                    let epoch_not_match = delegate_resp.get_region_error().get_epoch_not_match();
+                    shard_ver = epoch_not_match
+                        .get_current_regions()
+                        .first()
+                        .unwrap()
+                        .get_region_epoch()
+                        .get_version();
+                    last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                if delegate_resp.has_locked() {
+                    let lock_info = delegate_resp.take_locked();
+                    return Err(Error::KeyIsLocked(lock_info));
+                }
+                return Ok(runtime.block_on(SnapAccess::construct_snapshot(
                     tag,
-                    dfs,
-                    mem_data,
-                    snap_data,
+                    dfs.clone(),
+                    delegate_resp.get_mem_table_data(),
+                    delegate_resp.get_snapshot(),
                     master_key,
                     None,
                     txn_chunk_manager,
-                ))
+                ))?);
             }
             Err(err) => {
                 last_err = Some(err);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
     }
-    None
+    Err(last_err.unwrap())
 }
 
 async fn send_req_to_store(
     req: Request<Body>,
     security_mgr: Arc<SecurityManager>,
-) -> Result<Bytes> {
-    let client = security_mgr.http_client(hyper::Client::builder())?;
+) -> Result<Bytes, Error> {
+    let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     let uri = req.uri().clone();
     let resp = client.request(req).await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-        return Err(format!("{:?} {:?}: {:?}", uri, status, body));
+        return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
         Ok(body) => Ok(body),
-        Err(e) => Err(format!("{:?}: {:?}" uri, e)),
+        Err(e) => Err(Error::Other(format!("{:?}", e))),
     }
 }
 
@@ -480,13 +541,17 @@ pub struct CloudColumnarReader {
 }
 
 impl CloudColumnarReader {
-    pub fn new(snap_access: SnapAccess, table_id: i64, columns: &[ColumnInfo]) -> Self {
+    pub fn new(
+        snap_access: SnapAccess,
+        table_id: i64,
+        columns: &[ColumnInfo],
+    ) -> Result<Self, crate::Error> {
         let merge_reader = snap_access
             .new_columnar_merge_reader(table_id, columns)
-            .unwrap();
+            .ok_or(crate::Error::Other("no columnar available".to_string()))?;
         let is_common_handle = merge_reader.schema().is_common_handle();
         let schema_file = snap_access.get_schema_file().unwrap();
-        let mut table_schema = schema_file.get_table(table_id).unwrap();
+        let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
             table_id,
             handle_column: table_schema.handle_column.clone(),
@@ -511,7 +576,7 @@ impl CloudColumnarReader {
         } else {
             reader.reader.seek(&i64::MIN.to_le_bytes()).unwrap();
         }
-        reader
+        Ok(reader)
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
