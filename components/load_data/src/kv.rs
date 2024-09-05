@@ -218,6 +218,9 @@ impl MergeIterator {
             new_client,
         };
         it.init_heap();
+        it.prev_key = it.key().to_vec();
+        it.prev_val = it.value().to_vec();
+        it.prev_row_id = it.row_id().to_vec();
         Ok(it)
     }
 
