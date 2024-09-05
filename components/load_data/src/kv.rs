@@ -163,13 +163,16 @@ pub struct SstMeta {
 pub struct MergeIterator {
     #[allow(clippy::vec_box)]
     heap: Vec<Box<KvPairsReader>>,
+    prev_key: Vec<u8>,
+    prev_val: Vec<u8>,
+    prev_row_id: Vec<u8>,
     keyspace_prefix: Vec<u8>,
     pub(crate) duplicated_entries: Vec<DuplicateEntry>,
     pub(crate) duplicated_entries_size: usize,
     last_dup_entry_key: Vec<u8>,
     last_dup_entry_row_id: Vec<u8>,
 
-    table_prefix_key_offset: usize,
+    table_prefix_key_len: usize,
     table_prefix_key_changed: bool,
     // TODO(zeminzhou): remove this field after all clients are updated.
     new_client: bool,
@@ -199,20 +202,18 @@ impl MergeIterator {
 
         let table_prefix_key_len =
             KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN - keyspace_prefix.len();
-        let table_prefix_key_offset = if table_prefix_key_len > key_comm_prefix_len {
-            table_prefix_key_len - key_comm_prefix_len
-        } else {
-            0
-        };
 
         let mut it = Self {
             heap,
+            prev_key: vec![],
+            prev_val: vec![],
+            prev_row_id: vec![],
             keyspace_prefix: keyspace_prefix.to_vec(),
             duplicated_entries: vec![],
             duplicated_entries_size: 0,
             last_dup_entry_key: vec![],
             last_dup_entry_row_id: vec![],
-            table_prefix_key_offset,
+            table_prefix_key_len,
             table_prefix_key_changed: false,
             new_client,
         };
@@ -292,9 +293,6 @@ impl MergeIterator {
             return Ok(false);
         }
         let first = &mut self.heap[0];
-        let prev_key_suffix = first.key_suffix().to_vec();
-        let prev_val = first.value().to_vec();
-        let prev_row_id = first.row_id().to_vec();
 
         first.next()?;
         if !first.valid() {
@@ -305,14 +303,16 @@ impl MergeIterator {
             }
         }
         self.down(0);
-        let key_suffix = self.heap[0].key_suffix();
-        if key_suffix == prev_key_suffix.as_slice() {
-            let row_id = self.heap[0].row_id();
+
+        let key = self.heap[0].key();
+        let val = self.heap[0].value();
+        let row_id = self.heap[0].row_id();
+        if key == self.prev_key.as_slice() {
             // For old load data client, the row_id is empty. So we only need
             // to compare row_id when it's not empty.
             //
             // TODO(zeminzhou): remove this check after all clients are updated.
-            if self.new_client && row_id == prev_row_id.as_slice() {
+            if self.new_client && row_id == self.prev_row_id.as_slice() {
                 return Ok(true);
             }
 
@@ -322,7 +322,6 @@ impl MergeIterator {
                 ));
             }
             let key = self.heap[0].key();
-            let val = self.heap[0].value();
             let val_str = hex::encode(val);
             if let Some(entry) = self.duplicated_entries.last_mut() {
                 // For old client, the row_id always is empty, and no repeated keys in
@@ -341,12 +340,12 @@ impl MergeIterator {
                     return Ok(true);
                 }
             }
-            self.duplicated_entries_size += key.len() + prev_val.len() + val.len();
+            self.duplicated_entries_size += key.len() + self.prev_val.len() + val.len();
             let mut dup_key = self.keyspace_prefix.clone();
             dup_key.extend_from_slice(key);
             let dup_entry = DuplicateEntry {
                 key: hex::encode(dup_key),
-                values: vec![hex::encode(prev_val), val_str],
+                values: vec![hex::encode(&self.prev_val), val_str],
             };
             self.duplicated_entries.push(dup_entry);
             self.last_dup_entry_key = key.to_vec();
@@ -354,10 +353,15 @@ impl MergeIterator {
             return Ok(true);
         }
 
-        if self.table_prefix_key_offset != 0 {
-            let offset = self.table_prefix_key_offset;
-            self.table_prefix_key_changed = key_suffix[..offset] != prev_key_suffix[..offset];
-        }
+        let offset = self.table_prefix_key_len;
+        self.table_prefix_key_changed = key[..offset] != self.prev_key[..offset];
+
+        self.prev_key.truncate(0);
+        self.prev_key.extend_from_slice(key);
+        self.prev_val.truncate(0);
+        self.prev_val.extend_from_slice(val);
+        self.prev_row_id.truncate(0);
+        self.prev_row_id.extend_from_slice(row_id);
         Ok(false)
     }
 }
