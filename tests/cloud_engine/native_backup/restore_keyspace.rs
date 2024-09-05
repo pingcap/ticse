@@ -1329,6 +1329,7 @@ fn test_restore_keyspace_with_schema() {
             data_stats.iter_shard_stats(|_, shard_stats| {
                 if shard_stats.schema_version > 0 {
                     schema_file_exists = true;
+                    return true;
                 }
                 false
             });
