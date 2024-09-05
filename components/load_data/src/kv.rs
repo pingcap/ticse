@@ -261,8 +261,24 @@ impl MergeIterator {
         }
     }
 
+    pub fn key(&self) -> &[u8] {
+        self.heap[0].key()
+    }
+
     pub fn key_suffix(&self) -> &[u8] {
         self.heap[0].key_suffix()
+    }
+
+    pub fn value(&self) -> &[u8] {
+        self.heap[0].value()
+    }
+
+    pub fn row_id(&self) -> &[u8] {
+        self.heap[0].row_id()
+    }
+
+    pub fn valid(&self) -> bool {
+        !self.heap.is_empty()
     }
 
     pub fn table_prefix_key_changed(&self) -> bool {
@@ -271,14 +287,6 @@ impl MergeIterator {
 
     pub fn reset_table_prefix_key_changed(&mut self) {
         self.table_prefix_key_changed = false
-    }
-
-    pub fn value(&self) -> &[u8] {
-        self.heap[0].value()
-    }
-
-    pub fn valid(&self) -> bool {
-        !self.heap.is_empty()
     }
 
     pub fn next(&mut self) -> Result<()> {
@@ -470,7 +478,9 @@ mod tests {
         for id in key_ids.iter() {
             key_buf.resize(key_comm_prefix_len, 0);
             key_buf.extend_from_slice(merge_iter.key_suffix());
-            assert_eq!(i_to_key(1, id).as_slice(), key_buf.as_slice());
+            let key = i_to_key(1, id);
+            assert_eq!(key.as_slice(), merge_iter.key());
+            assert_eq!(key.as_slice(), key_buf.as_slice());
             assert_eq!(i_to_val(id).as_slice(), merge_iter.value());
             merge_iter.next().unwrap();
         }
