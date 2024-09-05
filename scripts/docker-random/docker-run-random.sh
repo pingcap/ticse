@@ -75,6 +75,9 @@ while [[ $# -gt 0 ]]; do
 	--no-txn-file)
 		RUN_ARGS+=("--no-txn-file")
 		;;
+  --optimistic-txn-only)
+		RUN_ARGS+=("--optimistic-txn-only")
+		;;
 	--remote-cop-min-size)
 		RUN_ARGS+=("--remote-cop-min-size" "$2")
 		shift

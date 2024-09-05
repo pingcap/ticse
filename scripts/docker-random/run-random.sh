@@ -20,6 +20,7 @@ REMOTE_COP_MIN_SIZE=65536
 TPC_WORKLOAD=1
 JEPSEN_WORKLOAD=1
 JEPSEN_TXN_FILE=1
+OPTIMISTIC_TXN_ONLY=0
 PREPARE_ONLY=0
 
 while [ $# -gt 0 ]; do
@@ -39,6 +40,9 @@ while [ $# -gt 0 ]; do
         ;;
     --no-txn-file)
         GLOBAL_TXN_FILE=0
+        ;;
+    --optimistic-txn-only)
+        OPTIMISTIC_TXN_ONLY=1
         ;;
     --remote-cop-min-size)
         REMOTE_COP_MIN_SIZE="$2"
@@ -73,6 +77,7 @@ export MEMORY_PROFILE
 
 export USE_TIFLASH
 export GLOBAL_TXN_FILE
+export OPTIMISTIC_TXN_ONLY
 export REMOTE_COP_MIN_SIZE
 
 export TPC_WORKLOAD

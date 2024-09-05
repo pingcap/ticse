@@ -90,6 +90,7 @@ const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key o
 
 const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
 const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
+const OPTIMISTIC_TXN_ONLY_ENV_KEY: &str = "OPTIMISTIC_TXN_ONLY";
 
 // Set env var `REMOTE_COP_MIN_SIZE_ENV_KEY` as 0 to disable remote cop.
 const REMOTE_COP_MIN_SIZE_ENV_KEY: &str = "REMOTE_COP_MIN_SIZE";
@@ -177,6 +178,7 @@ fn test_random_with_tidb() {
     let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
     let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
+    let optimistic_txn_only = env_switch_opt(OPTIMISTIC_TXN_ONLY_ENV_KEY, 0);
     let prepare_only = env_switch_opt(PREPARE_ONLY_ENV_KEY, 0);
 
     let mut rng = thread_rng();
@@ -204,6 +206,7 @@ fn test_random_with_tidb() {
             tpc_bin.clone(),
             all_keyspaces,
             global_use_txn_file,
+            optimistic_txn_only,
             false,
         )));
     }
@@ -239,6 +242,7 @@ fn test_random_with_tidb() {
                 keyspace_manager.clone(),
                 JEPSEN_WORKLOAD_KEYSPACE,
                 global_use_txn_file && jepsen_use_txn_file,
+                optimistic_txn_only,
                 tiflash_switch_on,
                 kv_engines,
                 TEST_DURATION,
@@ -264,10 +268,6 @@ fn test_random_with_tidb() {
 
     // Finish.
     runtime.block_on(async {
-        // Make cluster & stats stable
-        info!("stop schedulers");
-        stop_schedulers(pd_ctl).await;
-
         // Verify workloads
         if tpc_switch_on {
             info!("TPC-C check again");
@@ -278,10 +278,15 @@ fn test_random_with_tidb() {
                 tpc_bin,
                 all_keyspaces,
                 global_use_txn_file,
+                optimistic_txn_only,
                 true,
             )
             .await;
         }
+
+        // Make cluster & stats stable
+        info!("stop schedulers");
+        stop_schedulers(pd_ctl).await;
 
         // Verify components
         info!("verify components alive");
@@ -593,6 +598,7 @@ async fn prepare_tpcc(
     tpc_bin: String,
     keyspace_ids: Vec<u32>,
     use_txn_file: bool,
+    optimistic_txn_only: bool,
     check_only: bool,
 ) {
     let mut handles = Vec::with_capacity(TPCC_WORKLOAD_CONCURRENCY);
@@ -635,7 +641,7 @@ async fn prepare_tpcc(
                 info!("{} prepare_tpcc", tag; "use_txn_file" => use_txn_file);
 
                 let mut sqls = vec![format!("CREATE DATABASE IF NOT EXISTS `{}`", db)];
-                if use_txn_file {
+                if use_txn_file || optimistic_txn_only {
                     sqls.push("SET GLOBAL tidb_txn_mode = 'optimistic'".to_string());
                 }
                 for sql in sqls {
@@ -648,7 +654,7 @@ async fn prepare_tpcc(
 
                 // Use txn file during preparation only. As using optimistic transaction for
                 // TPC-C will meet lots of write conflicts.
-                if use_txn_file {
+                if use_txn_file && !optimistic_txn_only {
                     let sql = "SET GLOBAL tidb_txn_mode = 'pessimistic'";
                     info!("{} executing sql", tag; "sql" => &sql);
                     sqlx::query(sql).execute(&pool).await.unwrap();

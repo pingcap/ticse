@@ -143,11 +143,15 @@ pub(crate) async fn run_jepsen_bank(
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     jepsen_use_txn_file: bool,
+    optimistic_txn_only: bool,
     use_tiflash: bool,
     kv_engines: KvEnginesHolder,
     timeout: Duration,
 ) {
-    info!("run_jepsen_bank"; "use_txn_file" => jepsen_use_txn_file, "use_tiflash" => use_tiflash);
+    info!("run_jepsen_bank";
+        "use_txn_file" => jepsen_use_txn_file,
+        "optimistic_txn_only" => optimistic_txn_only,
+        "use_tiflash" => use_tiflash);
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
@@ -186,7 +190,7 @@ pub(crate) async fn run_jepsen_bank(
                     from,
                     to,
                     amount,
-                    use_txn_file,
+                    use_txn_file || optimistic_txn_only,
                     padding,
                 )
                 .await
@@ -253,10 +257,10 @@ async fn bank_transfer(
     from: usize,
     to: usize,
     amount: i32,
-    use_txn_file: bool,
+    optimistic_txn: bool,
     padding: &[u8],
 ) -> Result<()> {
-    let mut txn = Transaction::begin(tag, conn_string, use_txn_file)
+    let mut txn = Transaction::begin(tag, conn_string, optimistic_txn)
         .await
         .context("begin")?;
     let hex_padding = hex::encode(padding);
@@ -470,17 +474,12 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub async fn begin(
-        tag: &str,
-        // pool: &Pool<MySql>
-        conn_string: &str,
-        use_txn_file: bool,
-    ) -> Result<Self> {
+    pub async fn begin(tag: &str, conn_string: &str, optimistic_txn: bool) -> Result<Self> {
         let mut conn = sqlx::MySqlConnection::connect(conn_string)
             .await
             .context("connect")?;
 
-        let txn_mode = if use_txn_file {
+        let txn_mode = if optimistic_txn {
             "optimistic"
         } else {
             "pessimistic"
