@@ -154,7 +154,7 @@ fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]
                             "{} prewrite log_idx:{} key:{} lock:{:?}",
                             tag,
                             e.index,
-                            hex::encode(k),
+                            log_wrappers::hex_encode_upper(k),
                             lock
                         ));
                     }
@@ -166,7 +166,7 @@ fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]
                             "{} pessimistic_lock log_idx:{} key:{} lock:{:?}",
                             tag,
                             e.index,
-                            hex::encode(k),
+                            log_wrappers::hex_encode_upper(k),
                             lock
                         ));
                     }
@@ -177,7 +177,7 @@ fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]
                             "{} commit log_idx:{} key:{}",
                             tag,
                             e.index,
-                            hex::encode(k)
+                            log_wrappers::hex_encode_upper(k)
                         ));
                     }
                 }),
@@ -187,7 +187,7 @@ fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]
                             "{} rollback log_idx:{} key:{} del_lock:{}",
                             tag,
                             e.index,
-                            hex::encode(k),
+                            log_wrappers::hex_encode_upper(k),
                             del_lock
                         ));
                     }
@@ -200,7 +200,7 @@ fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]
                                     "{} resolve_lock commit log_idx:{} key:{} _del_lock:{}",
                                     tag,
                                     e.index,
-                                    hex::encode(k),
+                                    log_wrappers::hex_encode_upper(k),
                                     del_lock
                                 ));
                             }
@@ -211,7 +211,7 @@ fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]
                                     "{} resolve_lock rollback log_idx:{} key:{}",
                                     tag,
                                     e.index,
-                                    hex::encode(k),
+                                    log_wrappers::hex_encode_upper(k),
                                 ));
                             }
                         }

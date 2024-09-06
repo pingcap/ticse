@@ -324,7 +324,8 @@ impl RfEngineCore {
     pub fn get_truncated_index(&self, peer_id: u64) -> u64 {
         self.peers
             .get(&peer_id)
-            .map(|data| data.read().unwrap().truncated_idx).unwrap()
+            .map(|data| data.read().unwrap().truncated_idx)
+            .unwrap()
     }
 
     pub fn get_last_index(&self, peer_id: u64) -> Option<u64> {
