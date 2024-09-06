@@ -108,7 +108,7 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
         let region_peer_map = rfengine.get_region_peer_map();
         for (region_id, peer_id) in region_peer_map {
             let peer_tag = PeerTag::new(store_id, RegionIdVer::new(region_id, 0));
-            let truncated_idx = rfengine.get_truncated_index(peer_id);
+            let truncated_idx = rfengine.get_truncated_index(peer_id).unwrap();
             let last_index = rfengine.get_last_index(peer_id).unwrap_or_default();
             if last_index <= truncated_idx {
                 continue;
