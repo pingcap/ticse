@@ -3023,10 +3023,16 @@ where
                 "{} preprocess_txn_file_ref: version not match, txn_file_ref shard_ver {}, region meta shard_ver {}",
                 self.tag, txn_file_ref.shard_ver, ps.shard_ver
             );
-            return Err(Error::Other(box_err!(format!(
-                "preprocess_txn_file_ref: version not match, txn_file_ref shard_ver {}, region meta shard_ver {}",
-                txn_file_ref.shard_ver, ps.shard_ver
-            ))));
+
+            // Hotfix local data, remove this later.
+            ps.shard_ver = txn_file_ref.shard_ver;
+            write_peer_region_meta_version(preprocess_wb, self.region_id, txn_file_ref.shard_ver)
+                .unwrap();
+            // return Err(Error::Other(box_err!(format!(
+            //     "preprocess_txn_file_ref: version not match, txn_file_ref
+            // shard_ver {}, region meta shard_ver {}",
+            //     txn_file_ref.shard_ver, ps.shard_ver
+            // ))));
         }
         // merge txn file ref
         let txn_file_locks = ps.mut_txn_file_locks();
@@ -3092,6 +3098,12 @@ where
         let requests = splits.get_requests();
         if shard_ver > 0 {
             let new_ver = shard_ver + requests.len() as u64;
+            info!(
+                "{} set shard_ver from {} to {} in preprocess_pending_splits",
+                self.tag,
+                self.shard_ver(),
+                new_ver,
+            );
             self.set_shard_ver(new_ver);
             for req in requests {
                 let region_id = req.get_new_region_id();
@@ -3116,7 +3128,14 @@ where
         }
         if self.shard_ver() > 0 {
             let new_ver = self.shard_ver() + 1;
+            info!(
+                "{} set shard_ver from {} to {} in preprocess_prepare_merge",
+                self.tag,
+                self.shard_ver(),
+                new_ver,
+            );
             self.set_shard_ver(new_ver);
+
             write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver)?;
         }
         Ok(())
@@ -3133,6 +3152,12 @@ where
             return;
         }
         let new_ver = self.shard_ver() + 1;
+        info!(
+            "{} set shard_ver from {} to {} in preprocess_rollback_merge",
+            self.tag,
+            self.shard_ver(),
+            new_ver,
+        );
         self.set_shard_ver(new_ver);
         write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver).unwrap();
     }
@@ -3153,7 +3178,14 @@ where
             self.shard_ver(),
             source_region.get_region_epoch().get_version(),
         ) + 1;
+        info!(
+            "{} set shard_ver from {} to {} in preprocess_commit_merge",
+            self.tag,
+            self.shard_ver(),
+            new_ver,
+        );
         self.set_shard_ver(new_ver);
+
         write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver).unwrap();
     }
 
@@ -3165,12 +3197,17 @@ where
         preprocess_wb: &mut EK::WriteBatch,
     ) {
         let custom_log = CustomRaftLog::new_from_data(req.get_data());
-        let mut cs = custom_log.get_change_set().unwrap();
+        let cs = custom_log.get_change_set().unwrap();
         // 1. If the peer is created and applying ingest files without snapshot, the
         // shard_ver will be 0, we set it when preprocessing the engine meta log.
         // 2. If the peer is created without the shard_ver meta key persisted, we set it
         // here.
         if self.shard_ver() == 0 {
+            info!(
+                "{} set shard_ver from 0 to {} in preprocess_change_set",
+                self.tag,
+                cs.get_shard_ver()
+            );
             self.set_shard_ver(cs.get_shard_ver());
             write_peer_region_meta_version(preprocess_wb, self.region_id, cs.get_shard_ver())
                 .unwrap();
