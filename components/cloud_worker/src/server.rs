@@ -9,11 +9,11 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::MasterKey;
+use cloud_server::StatusServer as CloudStatusServer;
 use flate2::{write::GzEncoder, Compression};
 use http::{
-    Method,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
-    HeaderValue, Request, Response,
+    HeaderValue, Method, Request, Response,
 };
 use hyper::{
     server::accept::Accept,
@@ -38,7 +38,6 @@ use tikv::{
     },
     server::status_server::StatusServer,
 };
-use cloud_server::StatusServer as CloudStatusServer;
 use tikv_util::{
     error, info,
     metrics::{dump, dump_to},
@@ -140,12 +139,8 @@ where
                         "/debug/pprof/profile" => {
                             StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
                         }
-                        "/debug/pprof/heap" => {
-                            CloudStatusServer::dump_heap_prof_to_resp(req)
-                        }
-                        "/debug/pprof/cmdline" => {
-                            CloudStatusServer::get_cmdline(req)
-                        }
+                        "/debug/pprof/heap" => CloudStatusServer::dump_heap_prof_to_resp(req),
+                        "/debug/pprof/cmdline" => CloudStatusServer::get_cmdline(req),
                         "/debug/pprof/symbol" => {
                             if req.method() == Method::GET {
                                 CloudStatusServer::get_symbol_count(req)
