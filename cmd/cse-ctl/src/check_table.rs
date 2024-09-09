@@ -27,7 +27,7 @@ use native_br::{
     restore_keyspace::BackupCluster,
 };
 use protobuf::Message;
-use schema::schema::{DbInfo, STATE_PUBLIC};
+use schema::schema::{DbInfo, TableInfo, STATE_PUBLIC};
 use security::SecurityConfig;
 use tidb_query_datatype::codec::{
     datum,
@@ -193,7 +193,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         ));
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
-        let tasks = create_check_table_tasks(&dbs);
+        let tasks = create_check_table_tasks(dbs);
         for task in tasks {
             info!("check table {:?}", task);
             run_task(
@@ -214,12 +214,13 @@ struct CheckTableTask {
     table_id: i64,
     partition_id: Option<i64>,
     indices: Vec<(i64, usize)>,
+    table_info: TableInfo,
 }
 
-fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
+fn create_check_table_tasks(dbs: Vec<DbInfo>) -> Vec<CheckTableTask> {
     let mut tasks = vec![];
     for db in dbs {
-        for tbl in &db.tables {
+        for tbl in db.tables {
             if tbl.index_info.is_none() {
                 continue;
             }
@@ -251,6 +252,7 @@ fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
                         is_common_handle: tbl.is_common_handle,
                         partition_id: Some(partition_def.id),
                         indices: indices.clone(),
+                        table_info: tbl.clone(),
                     })
                 }
             } else {
@@ -260,6 +262,7 @@ fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
                     is_common_handle: tbl.is_common_handle,
                     partition_id: None,
                     indices,
+                    table_info: tbl,
                 })
             }
         }
@@ -358,6 +361,11 @@ fn run_task(
         idx_writer.write_all(idx_str.as_bytes()).unwrap();
     }
     idx_writer.flush().unwrap();
+
+    let schema_file_path = invalid_path.join(format!("{}.schema", table_id));
+    let mut schema_file = File::create(schema_file_path).unwrap();
+    let schema_str = serde_json::to_string(&task.table_info).unwrap();
+    schema_file.write_all(schema_str.as_bytes()).unwrap();
 }
 
 fn table_path(dir: &Path, keyspace_id: u32, table_id: i64) -> PathBuf {
