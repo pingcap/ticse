@@ -27,7 +27,7 @@ pub fn init_task(
         start_ts,
         commit_ts,
         inner_key_off: None,
-        keyspace_prefix: vec![],
+        outer_key_prefix: vec![],
         encryption_key: None,
         new_client: true,
     };

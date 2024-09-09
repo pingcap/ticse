@@ -446,7 +446,6 @@ mod tests {
         let key_comm_prefix_len = last_key_comm_prefix.len();
         let mut merge_iter =
             MergeIterator::new(readers, "".as_bytes(), key_comm_prefix_len, true).unwrap();
-        let mut key_buf = last_key_comm_prefix;
 
         key_ids.sort();
         for id in key_ids.iter() {
