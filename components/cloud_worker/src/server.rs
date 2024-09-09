@@ -144,8 +144,13 @@ where
                         "/debug/pprof/symbol" => {
                             if req.method() == Method::GET {
                                 CloudStatusServer::get_symbol_count(req)
-                            } else {
+                            } else if req.method() == Method::POST {
                                 CloudStatusServer::get_symbol(req).await
+                            } else {
+                                Ok(hyper::Response::builder()
+                                    .status(404)
+                                    .body(hyper::Body::from("Not Found"))
+                                    .unwrap())
                             }
                         }
                         native_br::BACKUPS_API_PATH => {
