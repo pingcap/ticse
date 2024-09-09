@@ -567,7 +567,7 @@ impl WorkerScaler {
         worker_pod_name: &str,
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
-        for _ in 0..6 {
+        for _ in 0..100 {
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
                 return tasks;
@@ -761,7 +761,7 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
     let cores: f64 = if data_size_gb > 100 {
-        4.0
+        50
     } else if data_size_gb > 10 {
         2.0
     } else if data_size_gb > 1 {
