@@ -1266,7 +1266,9 @@ impl LoadTaskWorker {
             let key_len = key.len();
             let val = merge_iter.value();
             let val_len = val.len();
-
+            if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
+                return Ok(buf);
+            }
             let table_id = if key.starts_with(table::TABLE_PREFIX) {
                 table::decode_table_id(key).unwrap()
             } else {
