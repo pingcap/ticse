@@ -1157,6 +1157,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         fail_point!("txn_before_process_write");
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
+        let applied_index = snap
+            .as_ref()
+            .map(|snap| snap.get_write_sequence())
+            .unwrap_or_default();
         let write_bytes = task.cmd.write_bytes();
         let tag = task.cmd.tag();
         let cid = task.cid;
@@ -1466,6 +1470,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut res = unsafe {
             with_tls_engine(|e: &mut E| {
                 tikv_util::set_current_region(region_id);
+                to_be_write.applied_index = applied_index;
                 e.async_write(&ctx, to_be_write, subscribed, Some(on_applied))
             })
         };

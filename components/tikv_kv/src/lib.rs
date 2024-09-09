@@ -224,6 +224,7 @@ pub struct WriteData {
     pub deadline: Option<Deadline>,
     pub disk_full_opt: DiskFullOpt,
     pub txn_file: Option<TxnFileRef>,
+    pub applied_index: u64,
 }
 
 impl WriteData {
@@ -234,6 +235,7 @@ impl WriteData {
             deadline: None,
             disk_full_opt: DiskFullOpt::NotAllowedOnFull,
             txn_file: None,
+            applied_index: 0,
         }
     }
 

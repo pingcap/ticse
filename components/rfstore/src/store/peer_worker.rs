@@ -544,6 +544,7 @@ impl ApplyWorker {
             if loop_cnt % 128 == 0 {
                 self.ctx.apply_wait.flush();
                 self.ctx.apply_time.flush();
+                applier.gc_recent_rollbacks();
             }
         }
     }

@@ -23,7 +23,7 @@ use kvengine::{
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
-    metapb,
+    kvrpcpb, metapb,
     metapb::{PeerRole, Region},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, AdminResponse, BatchSplitRequest, BatchSplitResponse,
@@ -52,7 +52,7 @@ use tikv_util::{
     warn,
 };
 use time::Timespec;
-use txn_types::LockType;
+use txn_types::{LockType, TimeStamp};
 
 use super::*;
 use crate::{
@@ -234,6 +234,9 @@ pub(crate) struct Applier {
     pub(crate) apply_state: RaftApplyState,
 
     pub(crate) lock_cache: HashMap<Vec<u8>, Vec<u8>>,
+
+    /// keep the recent rollback transactions to reject prewrites.
+    pub(crate) recent_rollbacks: HashMap<Vec<u8>, u64>,
 
     pub(crate) snap: Option<SnapAccess>,
 
@@ -508,11 +511,61 @@ impl Applier {
                 user_meta,
                 start_ts,
             );
+            self.recent_rollbacks.insert(key.to_vec(), start_ts);
         }
         if delete_lock {
             wb.delete(mvcc::LOCK_CF, key, 0);
             self.lock_cache.remove(key);
         }
+    }
+
+    pub(crate) fn check_recent_rollbacks(
+        &mut self,
+        key: &[u8],
+        val: &[u8],
+        log_index: u64,
+        req: &RaftCmdRequest,
+    ) {
+        if let Some(&rollback_ts) = self.recent_rollbacks.get(key) {
+            let lock = txn_types::Lock::parse(val).unwrap();
+            if rollback_ts == lock.ts.into_inner() {
+                error!("{} prewrite a rollbacked transaction", self.tag();
+                    "key" => log_wrappers::Value::key(key),
+                    "lock" => ?lock,
+                    "applied_index" => req.get_header().get_applied_index(),
+                );
+                PREWRITE_ROLLBACKED.inc();
+                let log_term = self.last_property_term;
+                if let Some(cb) = self.find_callback(log_index, log_term, false) {
+                    cb.invoke_with_response(err_resp(
+                        Error::TxnTypes(
+                            txn_types::ErrorInner::WriteConflict {
+                                start_ts: lock.ts,
+                                conflict_start_ts: lock.ts,
+                                conflict_commit_ts: Default::default(),
+                                key: key.to_vec(),
+                                primary: lock.primary.clone(),
+                                reason: kvrpcpb::WriteConflictReason::SelfRolledBack,
+                            }
+                            .into(),
+                        ),
+                        log_term,
+                    ));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn gc_recent_rollbacks(&mut self) {
+        if self.recent_rollbacks.is_empty() {
+            return;
+        }
+        // remove rollback entries that are older than 60s
+        let now_millis = TimeStamp::physical_now();
+        self.recent_rollbacks.retain(|_key, &mut start_ts| {
+            let start_ts_time = TimeStamp::new(start_ts);
+            now_millis.saturating_sub(start_ts_time.physical()) < 60 * 1000
+        });
     }
 
     pub(crate) fn exec_txn_file_ref(
@@ -639,8 +692,9 @@ impl Applier {
     pub(crate) fn exec_custom_log(
         &mut self,
         ctx: &mut ApplyContext,
-        cl: &CustomRaftLog<'_>,
+        req: &RaftCmdRequest,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
+        let cl = rlog::get_custom_log(req).unwrap();
         if self.inner_key_offset.is_none() {
             self.inner_key_offset = Some(
                 ctx.engine
@@ -659,9 +713,13 @@ impl Applier {
             wb.set_property(TERM_KEY, &ctx.exec_log_term.to_le_bytes());
             self.last_property_term = ctx.exec_log_term;
         }
+        let has_recent_rollback = !self.recent_rollbacks.is_empty();
         let timer = Instant::now();
         match cl.get_type() {
             TYPE_PREWRITE => cl.iterate_lock(|k, v| {
+                if has_recent_rollback {
+                    self.check_recent_rollbacks(k, v, log_index, req);
+                }
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
                 self.record_write_stat(k, v);
                 self.lock_cache.insert(k.to_vec(), v.to_vec());
@@ -774,8 +832,7 @@ impl Applier {
                 Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
             };
         }
-        let custom = rlog::get_custom_log(req).unwrap();
-        match self.exec_custom_log(ctx, &custom) {
+        match self.exec_custom_log(ctx, req) {
             Ok((resp, result)) => (resp, result),
             Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
         }

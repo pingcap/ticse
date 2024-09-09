@@ -839,4 +839,9 @@ lazy_static! {
         "Total number of blacklisted regions"
     )
     .unwrap();
+    pub static ref PREWRITE_ROLLBACKED: IntCounter = register_int_counter!(
+        "tikv_raftstore_prewrite_rollbacked",
+        "Total number of prewrite rollbacked"
+    )
+    .unwrap();
 }

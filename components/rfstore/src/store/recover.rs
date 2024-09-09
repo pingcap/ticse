@@ -252,7 +252,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                             engine.prepare_change_set(cs, false, None, encryption_key.clone())?;
                         engine.apply_change_set(cs)?;
                     }
-                } else if let Err(err) = applier.exec_custom_log(&mut ctx, &custom) {
+                } else if let Err(err) = applier.exec_custom_log(&mut ctx, &req) {
                     // Only duplicated pre-split may fail, we can ignore this error.
                     warn!("{} failed to execute custom log {:?}", tag, err);
                 }
@@ -464,7 +464,6 @@ pub fn apply_custom_log_in_recover(
     region_meta: metapb::Region,
     custom_req: CustomRequest,
 ) -> crate::errors::Result<()> {
-    let custom = CustomRaftLog::new_from_data(custom_req.get_data());
     let applied_index = shard.get_write_sequence();
     let mut ctx = ApplyContext::new(engine.clone(), None);
     let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
@@ -475,6 +474,8 @@ pub fn apply_custom_log_in_recover(
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
-    let _ = applier.exec_custom_log(&mut ctx, &custom)?;
+    let mut req = RaftCmdRequest::new();
+    req.set_custom_request(custom_req);
+    let _ = applier.exec_custom_log(&mut ctx, &req)?;
     Ok(())
 }

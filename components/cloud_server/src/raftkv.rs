@@ -364,6 +364,7 @@ impl Engine for RaftKv {
         if txn_extra.one_pc {
             header.set_flags(WriteBatchFlags::ONE_PC.bits());
         }
+        header.set_applied_index(batch.applied_index);
 
         let mut cmd = RaftCmdRequest::default();
         cmd.set_header(header);
