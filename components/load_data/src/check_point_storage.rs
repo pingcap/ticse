@@ -549,7 +549,7 @@ mod tests {
             start_ts: 1_u64,
             commit_ts: 1_u64,
             inner_key_off: None,
-            keyspace_prefix: vec![],
+            outer_key_prefix: vec![],
             encryption_key: None,
             new_client: true,
         };
@@ -748,7 +748,7 @@ mod tests {
             start_ts: 1_u64,
             commit_ts: 1_u64,
             inner_key_off: None,
-            keyspace_prefix: vec![],
+            outer_key_prefix: vec![],
             encryption_key: None,
             new_client: true,
         };

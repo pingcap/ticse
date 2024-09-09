@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use chrono::Utc;
 use cloud_encryption::{EncryptionKey, MasterKey};
@@ -33,6 +33,7 @@ use protobuf::Message;
 use rfengine::compress_lz4;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
+use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -237,7 +238,7 @@ pub struct TaskContext {
     pub start_ts: u64,
     pub commit_ts: u64,
     pub inner_key_off: Option<usize>,
-    pub keyspace_prefix: Vec<u8>,
+    pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     // TODO(zeminzhou): remove new_client field when the old client is deprecated.
     pub new_client: bool,
@@ -565,7 +566,7 @@ impl LoadTaskWorker {
             ))?;
             let snapshot = shard_meta.get_snapshot();
             self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
-            self.task_ctx.keyspace_prefix =
+            self.task_ctx.outer_key_prefix =
                 first_key.slice(..snapshot.inner_key_off as usize).to_vec();
             self.task_ctx.encryption_key =
                 get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
@@ -769,13 +770,13 @@ impl LoadTaskWorker {
                 row_id = chunk_data.slice(offset..offset + row_id_len as usize);
                 offset += row_id_len as usize;
             }
-            let keyspace_prefix = key.slice(..inner_key_off);
-            if keyspace_prefix.chunk() != self.task_ctx.keyspace_prefix.as_slice() {
+            let outer_key_prefix = key.slice(..inner_key_off);
+            if outer_key_prefix.chunk() != self.task_ctx.outer_key_prefix.as_slice() {
                 let err_msg = format!(
                     "{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
                     self.task_ctx.task_id,
-                    self.task_ctx.keyspace_prefix,
-                    keyspace_prefix.chunk()
+                    self.task_ctx.outer_key_prefix,
+                    outer_key_prefix.chunk()
                 );
                 error!("{}", err_msg);
                 return Err(Error::CheckError(err_msg));
@@ -960,10 +961,10 @@ impl LoadTaskWorker {
                 sst_metas = check_point_store_guard.get_sst_meta();
             }
             let keyspace_id = if !sst_metas.is_empty() {
-                let key = if self.task_ctx.keyspace_prefix.is_empty() {
+                let key = if self.task_ctx.outer_key_prefix.is_empty() {
                     sst_metas.first().unwrap().smallest.as_slice()
                 } else {
-                    self.task_ctx.keyspace_prefix.as_slice()
+                    self.task_ctx.outer_key_prefix.as_slice()
                 };
                 ApiV2::get_keyspace_id_str(key)
             } else {
@@ -1108,7 +1109,7 @@ impl LoadTaskWorker {
         let readers = mem::take(&mut self.readers);
         let mut merge_iter = MergeIterator::new(
             readers,
-            &self.task_ctx.keyspace_prefix,
+            &self.task_ctx.outer_key_prefix,
             self.key_comm_prefix.len(),
             self.task_ctx.new_client,
         )?;
@@ -1184,9 +1185,6 @@ impl LoadTaskWorker {
         let task_id = self.task_ctx.task_id.clone();
         let checksum_type = self.config.checksum_type;
         let encryption_key = self.task_ctx.encryption_key.clone();
-
-        let mut key_buf = self.key_comm_prefix.clone();
-        let base_key_len = key_buf.len();
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
         let base_val_len = val_buf.len();
@@ -1205,13 +1203,11 @@ impl LoadTaskWorker {
             let mut offset = 0;
             let mut uncompressed_size = 0;
             while offset < batch.len() {
-                let key_suffix_len = (&batch[offset..]).get_u16_le() as usize;
+                let key_len = (&batch[offset..]).get_u16_le() as usize;
                 offset += 2;
-                let key_suffix = &batch[offset..offset + key_suffix_len];
-                offset += key_suffix_len;
-                key_buf.resize(base_key_len, 0);
-                key_buf.extend_from_slice(key_suffix);
-                uncompressed_size += base_key_len + key_suffix_len;
+                let key = &batch[offset..offset + key_len];
+                offset += key_len;
+                uncompressed_size += key_len;
                 let val_len = (&batch[offset..]).get_u32_le() as usize;
                 offset += 4;
                 let val = &batch[offset..offset + val_len];
@@ -1221,7 +1217,7 @@ impl LoadTaskWorker {
                 val_buf.extend_from_slice(val);
 
                 // The key is already trimmed prefix, so we can use `from_inner_buf` here.
-                let inner_key = InnerKey::from_inner_buf(&key_buf);
+                let inner_key = InnerKey::from_inner_buf(key);
                 builder.add(inner_key, &Value::decode(&val_buf), None);
                 entries += 1;
             }
@@ -1264,20 +1260,25 @@ impl LoadTaskWorker {
 
     fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(self.config.sst_file_size);
-        merge_iter.reset_table_prefix_key_changed();
+        let mut pre_table_id = 0;
         while merge_iter.valid() {
-            let key_suffix = merge_iter.key_suffix();
-            let key_suffix_len = key_suffix.len();
+            let key = merge_iter.key();
+            let key_len = key.len();
             let val = merge_iter.value();
             let val_len = val.len();
-            if buf.len() + 2 + key_suffix_len + 4 + val_len > buf.capacity()
-                || merge_iter.table_prefix_key_changed()
-            {
+
+            let table_id = if key.starts_with(table::TABLE_PREFIX) {
+                table::decode_table_id(key).unwrap()
+            } else {
+                table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
+            };
+            if pre_table_id != 0 && pre_table_id != table_id {
                 return Ok(buf);
             }
+            pre_table_id = table_id;
 
-            buf.put_u16_le(key_suffix_len as u16);
-            buf.extend_from_slice(key_suffix);
+            buf.put_u16_le(key_len as u16);
+            buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
             buf.extend_from_slice(val);
             merge_iter.next()?;
@@ -1351,10 +1352,10 @@ impl LoadTaskWorker {
         }
         info!("{} start ingest", self.task_ctx.task_id);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let keyspace_prefix = self.task_ctx.keyspace_prefix.to_vec();
+        let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let coarse_split_keys = gen_split_keys(
-            &keyspace_prefix,
+            &outer_key_prefix,
             &sst_metas,
             self.config.coarse_split_size,
             true,
@@ -1404,27 +1405,31 @@ impl LoadTaskWorker {
     }
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
-        let keyspace_prefix = self.task_ctx.keyspace_prefix.to_vec();
-        let split_keys =
-            gen_split_keys(&keyspace_prefix, &sst_metas, self.config.region_size, false);
+        let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
+        let split_keys = gen_split_keys(
+            &outer_key_prefix,
+            &sst_metas,
+            self.config.region_size,
+            false,
+        );
         if !split_keys.is_empty() {
             self.split_regions(&split_keys)?;
         }
         let outer_first_key = new_region_key(
-            &keyspace_prefix,
+            &outer_key_prefix,
             sst_metas.first().unwrap().smallest.as_slice(),
         );
         let outer_last_key = {
             let mut last_key = sst_metas.last().unwrap().biggest.clone();
             last_key.push(0);
-            new_region_key(&keyspace_prefix, &last_key)
+            new_region_key(&outer_key_prefix, &last_key)
         };
 
         let mut success_ranges = MergeRanges::default(); // keys of `success_ranges` are encoded.
         let mut last_error: Option<Error> = None;
         for retry in 0..MAX_RETRY_TIMES {
             match self.ingest_group_to_range(
-                &keyspace_prefix,
+                &outer_key_prefix,
                 &sst_metas,
                 outer_first_key.clone(),
                 outer_last_key.clone(),
@@ -1453,7 +1458,7 @@ impl LoadTaskWorker {
 
     fn ingest_group_to_range(
         &self,
-        keyspace_prefix: &[u8],
+        outer_key_prefix: &[u8],
         sst_metas: &[SstMeta],
         outer_first_key: Vec<u8>,
         outer_last_key: Vec<u8>,
@@ -1493,7 +1498,7 @@ impl LoadTaskWorker {
         for mut pd_region in regions {
             let region = pd_region.get_region();
             let cs = build_ingest_files(
-                keyspace_prefix.len(),
+                outer_key_prefix.len(),
                 region,
                 sst_metas,
                 self.task_ctx.commit_ts,
@@ -1764,7 +1769,7 @@ fn build_ingest_files(
 }
 
 fn gen_split_keys(
-    keyspace_prefix: &[u8],
+    outer_key_prefix: &[u8],
     ssts: &[SstMeta],
     split_size: usize,
     include_bound: bool,
@@ -1772,14 +1777,14 @@ fn gen_split_keys(
     let mut keys = vec![];
     if include_bound {
         keys.push(new_region_key(
-            keyspace_prefix,
+            outer_key_prefix,
             ssts.first().unwrap().smallest.as_slice(),
         ));
     }
     let mut size = 0;
     for sst in ssts {
         if size > split_size {
-            keys.push(new_region_key(keyspace_prefix, sst.smallest.as_slice()));
+            keys.push(new_region_key(outer_key_prefix, sst.smallest.as_slice()));
             size = 0;
         }
         size += sst.size;
@@ -1789,13 +1794,13 @@ fn gen_split_keys(
         // load_data and get epoch not match error.
         let mut last_key = ssts.last().unwrap().biggest.to_vec();
         last_key.push(0);
-        keys.push(new_region_key(keyspace_prefix, last_key.as_slice()));
+        keys.push(new_region_key(outer_key_prefix, last_key.as_slice()));
     }
     keys
 }
 
-fn new_region_key(keyspace_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
-    let mut key = keyspace_prefix.to_vec();
+fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
+    let mut key = outer_key_prefix.to_vec();
     key.extend_from_slice(raw_key);
     encode_bytes(&key)
 }

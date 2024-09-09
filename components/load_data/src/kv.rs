@@ -6,12 +6,10 @@ use std::{
     thread,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tidb_query_datatype::codec::table::TABLE_PREFIX_KEY_LEN;
 use tikv_util::mpsc::{bounded, Receiver};
 
 use crate::error::{Error, Result};
@@ -163,23 +161,14 @@ pub struct SstMeta {
 pub struct MergeIterator {
     #[allow(clippy::vec_box)]
     heap: Vec<Box<KvPairsReader>>,
-    prev_key_suffix: Vec<u8>,
+    prev_key: Vec<u8>,
     prev_val: Vec<u8>,
     prev_row_id: Vec<u8>,
-    keyspace_prefix: Vec<u8>,
+    outer_key_prefix: Vec<u8>,
     pub(crate) duplicated_entries: Vec<DuplicateEntry>,
     pub(crate) duplicated_entries_size: usize,
     last_dup_entry_key: Vec<u8>,
     last_dup_entry_row_id: Vec<u8>,
-    key_comm_prefix_len: usize,
-    // For the keyspace with enabled `inner_key_off`, the `table_prefix_key_len` equals
-    // `TABLE_PREFIX_KEY_LEN`.
-    // For the keyspace without enable `inner_key_off`, the
-    // `table_prefix_key_len` equals `KEYSPACE_PREFIX_LEN` + `TABLE_PREFIX_KEY_LEN`.
-    table_prefix_key_len: usize,
-    // The `table_prefix_key_changed` is used to detect table id between the previous and next keys
-    // has changed.
-    table_prefix_key_changed: bool,
     // TODO(zeminzhou): remove this field after all clients are updated.
     new_client: bool,
 }
@@ -195,7 +184,7 @@ pub struct DuplicateEntry {
 impl MergeIterator {
     pub fn new(
         readers: Vec<KvPairsReader>,
-        keyspace_prefix: &[u8],
+        outer_key_prefix: &[u8],
         key_comm_prefix_len: usize,
         new_client: bool,
     ) -> Result<Self> {
@@ -206,26 +195,20 @@ impl MergeIterator {
             heap.push(Box::new(reader));
         }
 
-        let table_prefix_key_len =
-            KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN - keyspace_prefix.len();
-
         let mut it = Self {
             heap,
-            prev_key_suffix: vec![],
+            prev_key: vec![],
             prev_val: vec![],
             prev_row_id: vec![],
-            keyspace_prefix: keyspace_prefix.to_vec(),
+            outer_key_prefix: outer_key_prefix.to_vec(),
             duplicated_entries: vec![],
             duplicated_entries_size: 0,
             last_dup_entry_key: vec![],
             last_dup_entry_row_id: vec![],
-            key_comm_prefix_len,
-            table_prefix_key_len,
-            table_prefix_key_changed: false,
             new_client,
         };
         it.init_heap();
-        it.prev_key_suffix = it.key_suffix().to_vec();
+        it.prev_key = it.key().to_vec();
         it.prev_val = it.value().to_vec();
         it.prev_row_id = it.row_id().to_vec();
         Ok(it)
@@ -268,8 +251,8 @@ impl MergeIterator {
         }
     }
 
-    pub fn key_suffix(&self) -> &[u8] {
-        self.heap[0].key_suffix()
+    pub fn key(&self) -> &[u8] {
+        self.heap[0].key()
     }
 
     pub fn value(&self) -> &[u8] {
@@ -282,14 +265,6 @@ impl MergeIterator {
 
     pub fn valid(&self) -> bool {
         !self.heap.is_empty()
-    }
-
-    pub fn table_prefix_key_changed(&self) -> bool {
-        self.table_prefix_key_changed
-    }
-
-    pub fn reset_table_prefix_key_changed(&mut self) {
-        self.table_prefix_key_changed = false
     }
 
     pub fn next(&mut self) -> Result<()> {
@@ -318,10 +293,10 @@ impl MergeIterator {
         }
         self.down(0);
 
-        let key_suffix = self.heap[0].key_suffix();
+        let key = self.heap[0].key();
         let val = self.heap[0].value();
         let row_id = self.heap[0].row_id();
-        if key_suffix == self.prev_key_suffix.as_slice() {
+        if key == self.prev_key.as_slice() {
             // For old load data client, the row_id is empty. So we only need
             // to compare row_id when it's not empty.
             //
@@ -335,7 +310,6 @@ impl MergeIterator {
                     self.duplicated_entries.len().to_string(),
                 ));
             }
-            let key = self.heap[0].key();
             let val_str = hex::encode(val);
             if let Some(entry) = self.duplicated_entries.last_mut() {
                 // For old client, the row_id always is empty, and no repeated keys in
@@ -355,7 +329,7 @@ impl MergeIterator {
                 }
             }
             self.duplicated_entries_size += key.len() + self.prev_val.len() + val.len();
-            let mut dup_key = self.keyspace_prefix.clone();
+            let mut dup_key = self.outer_key_prefix.clone();
             dup_key.extend_from_slice(key);
             let dup_entry = DuplicateEntry {
                 key: hex::encode(dup_key),
@@ -367,13 +341,8 @@ impl MergeIterator {
             return Ok(true);
         }
 
-        if self.key_comm_prefix_len < self.table_prefix_key_len {
-            let offset = self.table_prefix_key_len - self.key_comm_prefix_len;
-            self.table_prefix_key_changed = key_suffix[..offset] != self.prev_key_suffix[..offset];
-        }
-
-        self.prev_key_suffix.truncate(0);
-        self.prev_key_suffix.extend_from_slice(key_suffix);
+        self.prev_key.truncate(0);
+        self.prev_key.extend_from_slice(key);
         self.prev_val.truncate(0);
         self.prev_val.extend_from_slice(val);
         self.prev_row_id.truncate(0);
@@ -501,7 +470,7 @@ mod tests {
             start_ts: 0,
             commit_ts: 0,
             inner_key_off: None,
-            keyspace_prefix: vec![],
+            outer_key_prefix: vec![],
             encryption_key: None,
             new_client: true,
         };
