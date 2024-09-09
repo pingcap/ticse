@@ -71,7 +71,7 @@ pub struct TiFlashReplica {
     #[serde(rename = "Count")]
     pub count: u64,
     #[serde(rename = "LocationLabels")]
-    pub location_labels: Vec<String>,
+    pub location_labels: Option<Vec<String>>,
     #[serde(rename = "Available")]
     pub available: bool,
     #[serde(rename = "AvailablePartitionIDs")]
