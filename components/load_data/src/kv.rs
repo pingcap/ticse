@@ -450,9 +450,7 @@ mod tests {
 
         key_ids.sort();
         for id in key_ids.iter() {
-            key_buf.resize(key_comm_prefix_len, 0);
-            key_buf.extend_from_slice(merge_iter.key_suffix());
-            assert_eq!(i_to_key(1, id), key_buf.as_slice());
+            assert_eq!(i_to_key(1, id), merge_iter.key());
             assert_eq!(i_to_val(id).as_slice(), merge_iter.value());
             assert_eq!(i_to_row_id(id).as_slice(), merge_iter.row_id());
             merge_iter.next().unwrap();
