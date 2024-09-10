@@ -57,7 +57,7 @@ use crate::{
     },
 };
 
-const DEFAULT_MAX_IN_MEM_SIZE: usize = 512 * 1024 * 1024; // 256MB
+const DEFAULT_MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024; // 256MB
 const DEFAULT_FLUSH_BATCH_SIZE: usize = 8 * 1024 * 1024; // 8MB
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
