@@ -6,7 +6,7 @@ mod txn_file;
 use bytes::Bytes;
 use kvproto::kvrpcpb;
 use test_cloud_server::{
-    client::{RequestOptions, TxnMutations},
+    client::{Error, RequestOptions, TxnMutations},
     util::Mutation,
     ServerCluster,
 };
@@ -64,8 +64,10 @@ fn test_rollback_before_prewrite() {
             start_ts,
         )
         .unwrap_err();
-    if !err.to_string().contains("SelfRolledBack") {
-        panic!("unexpected error: {:?}", err);
+    match err {
+        Error::KeyError(key_error)
+            if key_error.get_retryable().contains("reason: SelfRolledBack") => {}
+        _ => panic!("unexpected error: {:?}", err),
     }
     client.verify_data_with_ref_store();
     cluster.stop();
