@@ -1005,7 +1005,7 @@ impl BackupCluster {
         }
     }
 
-    pub fn generate_store_config(&self, store_id: u64) -> TikvConfig {
+    fn generate_store_config(&self, store_id: u64) -> TikvConfig {
         let (store_path, rf_engine_path) = (
             self.path.join(store_id.to_string()),
             self.path.join(store_id.to_string()).join("raft"),
