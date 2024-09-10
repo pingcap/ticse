@@ -20,14 +20,12 @@ fn test_rollback_before_prewrite() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
-
     // Split to make secondary keys in another region.
     let split_keys = [50, 150];
     for i in split_keys {
         client.split(&i_to_key(i));
     }
     cluster.wait_pd_region_min_count(split_keys.len() + 1);
-
     let mut mutations = vec![];
     for i in 0..200 {
         mutations.push(Mutation {
@@ -48,7 +46,6 @@ fn test_rollback_before_prewrite() {
             start_ts,
         )
         .expect("kv_prewrite");
-
     // The get will rollback the transaction.
     let (val, _) = client
         .get_key_version_opt(
@@ -59,7 +56,6 @@ fn test_rollback_before_prewrite() {
         )
         .unwrap();
     assert!(val.is_none());
-
     let err = client
         .kv_prewrite(
             pk,
@@ -73,7 +69,6 @@ fn test_rollback_before_prewrite() {
             if key_error.get_retryable().contains("reason: SelfRolledBack") => {}
         _ => panic!("unexpected error: {:?}", err),
     }
-
     client.verify_data_with_ref_store();
     cluster.stop();
 }
