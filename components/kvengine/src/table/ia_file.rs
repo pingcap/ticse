@@ -1,29 +1,42 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::debug_assert_matches, cmp, fmt, ops, path::PathBuf, sync::{
-    atomic::{AtomicI64, Ordering::Relaxed},
-    Arc,
-}};
-use std::hash::Hash;
-use std::io::SeekFrom;
-use std::sync::atomic::AtomicU64;
-use async_recursion::async_recursion;
-use bytes::{BufMut, Bytes};
-use crossbeam_queue::ArrayQueue;
-use dashmap::DashMap;
-use dashmap::mapref::entry::Entry;
-use futures::future::BoxFuture;
-use lz4::BlockSize::Default;
-use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
-use engine_traits::GetObjectOptions;
-use tikv_util::codec::number::U64_SIZE;
-use super::{Error, Result};
-use crate::dfs::{Dfs, FileType, S3Fs};
-use crate::IoContext;
+use std::{
+    assert_matches::debug_assert_matches,
+    cmp, fmt,
+    hash::Hash,
+    io::SeekFrom,
+    ops,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
+};
 
-// The channel size should not be too large. Otherwise, if prepare is faster than evict worker, the capacity of the cache will be exceeded.
+use async_recursion::async_recursion;
+use bytes::{Buf, BufMut, Bytes};
+use crossbeam_queue::ArrayQueue;
+use dashmap::{mapref::entry::Entry, DashMap};
+use engine_traits::GetObjectOptions;
+use futures::future::BoxFuture;
+use tikv_util::{
+    codec::number::{U32_SIZE, U64_SIZE},
+    Either,
+};
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::{mpsc, Mutex, OwnedMutexGuard},
+};
+
+use super::{Error, Result};
+use crate::{
+    dfs::{Dfs, FileType, S3Fs},
+    IoContext,
+};
+
+// The channel size should not be too large. Otherwise, if prepare is faster
+// than evict worker, the capacity of the cache will be exceeded.
 const EVICT_CHANNEL_SIZE: usize = 32;
 
 /// Infrequent Access File.
@@ -42,80 +55,43 @@ pub struct IaFile {
     id: u64,
     size: u64,
     ftype: FileType,
+    footer: Bytes,
     mgr: FileSegmentManager,
 }
 
 impl IaFile {
-    pub async fn open(id: u64, ftype: FileType, manager: FileSegmentManager) -> Self {
-        todo!()
+    pub async fn open(id: u64, ftype: FileType, mgr: &FileSegmentManager) -> Result<Self> {
+        mgr.open_file(id, ftype).await
     }
 }
 
-// When `start_off.is_none()`, it means a segment of last `end_off` bytes.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct FileSegmentIdent {
-    pub file_id: u64,
-    start_off: Option<u64>,
+struct FileSegmentIdent {
+    file_id: u64,
+    start_off: u64,
     end_off: u64,
 }
 
 impl FileSegmentIdent {
-    pub fn from_offset(file_id: u64, start_off: u64, end_off: u64) -> Self {
-        assert!(start_off <= end_off);
-        Self {
-            file_id,
-            start_off: Some(start_off),
-            end_off,
-        }
+    fn fingerprint(&self) -> u32 {
+        let ptr = unsafe {
+            std::slice::from_raw_parts(self as *const _ as *const u8, std::mem::size_of::<Self>())
+        };
+        farmhash::fingerprint32(ptr)
     }
 
-    pub fn from_last_bytes(file_id: u64, size: u64) -> Self {
-        Self {
-            file_id,
-            start_off: None,
-            end_off: size,
-        }
+    fn size(&self) -> u64 {
+        self.end_off - self.start_off
     }
 
-    pub fn fingerprint(&self) -> u32 {
-        let mut buf = Vec::with_capacity(U64_SIZE * 3);
-        buf.put_u64(self.file_id);
-        if let Some(start_off) = self.start_off {
-            buf.put_u64(start_off);
-        }
-        buf.put_u64(self.end_off);
-        farmhash::fingerprint32(&buf)
-    }
-
-    pub fn size(&self) -> u64 {
-        match self.start_off {
-            Some(start_off) => self.end_off - start_off,
-            None => self.end_off,
-        }
-    }
-
-    pub fn last_bytes(&self) -> Option<u64> {
-        match self.start_off {
-            Some(_) => None,
-            None => Some(self.end_off)
-        }
-    }
-
-    pub fn offset(&self) -> Option<(u64, u64)> {
-        self.start_off.map(|start_off| (start_off, self.end_off))
+    fn local_filename(&self) -> String {
+        format!("{}-{}-{}.seg", self.file_id, self.start_off, self.end_off)
     }
 }
 
 impl fmt::Display for FileSegmentIdent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.start_off {
-            Some(start_off) => {
-                write!(f, "{}-{}-{}", self.file_id, start_off, self.end_off)
-            }
-            None => {
-                write!(f, "{}--{}", self.file_id, self.end_off)
-            }
-        }
+        write!(f, "{}-{}-{}", self.file_id, self.start_off, self.end_off)
     }
 }
 
@@ -133,28 +109,26 @@ impl ops::Deref for FileSegmentManager {
 }
 
 impl FileSegmentManager {
-    pub fn new(
-        local_path: PathBuf,
-        s3fs: S3Fs,
-        cache_capacity: i64,
-        segment_size: u64,
-    ) -> Self {
+    // Note that the `cache_capacity` is not strictly limited for performance. So
+    // some additional buffer (maybe 10%) should be reserved on disk.
+    pub fn new(local_path: PathBuf, s3fs: S3Fs, cache_capacity: i64, segment_size: u64) -> Self {
         let (evict_tx, evict_rx) = mpsc::channel(EVICT_CHANNEL_SIZE);
-        let evict_cb = Box::new(move |items: Vec<FileSegmentIdent>| {
-            async move {
+        let evict_cb = Box::new(move |items: Vec<FifoItem>| {
+            Box::pin(async move {
                 if let Err(err) = evict_tx.send(items).await {
                     warn!("failed to send evict items to channel"; "err" => ?err);
                 }
-            }
+            })
         });
 
-        let queue_len = cache_capacity * 4 / segment_size as i64;
+        // 2 x queue length as there are segments of size less than segment_size.
+        let queue_len = cache_capacity * 2 / segment_size as i64;
         let core = Arc::new(FileSegmentManagerCore {
             segment_size,
             s3fs,
             local_path,
             local_segments: Default::default(),
-            files_total_size: Default::default(),
+            footers: Default::default(),
             fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_cb),
         });
         let mgr = Self { core };
@@ -162,16 +136,19 @@ impl FileSegmentManager {
         mgr
     }
 
+    pub async fn init(&self) -> Result<()> {
+        todo!()
+    }
+
     pub async fn open_file(&self, file_id: u64, ftype: FileType) -> Result<IaFile> {
-        let total_size = self.files_total_size.get_locked(file_id).await;
-        if *total_size > 0 {
-            Ok(IaFile {
-                id: file_id,
-                size: *total_size,
-                ftype,
-                mgr: self.clone(),
-            })
-        } else {}
+        let (footer, total_size) = self.read_footer(file_id, ftype).await?;
+        Ok(IaFile {
+            id: file_id,
+            size: total_size,
+            ftype,
+            footer,
+            mgr: self.clone(),
+        })
     }
 }
 
@@ -180,146 +157,189 @@ pub struct FileSegmentManagerCore {
     s3fs: S3Fs,
     local_path: PathBuf,
     local_segments: LocalSegmentMap,
-    files_total_size: GuardMap<u64 /* file_id */, u64 /* total size of the whole file */>,
+    footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
 }
 
 /// Note for implementation
 ///
-/// * Should NOT cross async boundary when holding reference of `DashMap` to avoid deadlock.
+/// * Should NOT cross async boundary when holding reference of `DashMap` to
+///   avoid deadlock.
 /// * Should always acquire segment lock first, then operate on `DashMap`.
 impl FileSegmentManagerCore {
-    async fn read_segment(&self, ident: FileSegmentIdent, ftype: FileType, start_off: u64, end_off: u64) -> Result<Bytes> {
-        let (seg_start_off, seg_end_off) = ident.offset().unwrap();
-        assert!(seg_start_off <= start_off && end_off <= seg_end_off);
+    async fn read_range(
+        &self,
+        file_id: u64,
+        ftype: FileType,
+        start_off: u64,
+        end_off: u64,
+    ) -> Result<Bytes> {
+        // split to segments
+        // read segments
+        // concat segments
+        todo!()
+    }
 
-        let (segment, guard) = self.local_segments.get_locked(ident.clone());
-        let is_dropped = guard.pos == FifoItemPos::Dropped;
+    // start_off & end_off is absolute offset of the file.
+    async fn read_segment(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+        start_off: u64,
+        end_off: u64,
+    ) -> Result<Bytes> {
+        if start_off < ident.start_off || ident.end_off < end_off {
+            debug_assert!(
+                false,
+                "invalid range, segment {:?}, range: {}-{}",
+                ident, start_off, end_off
+            );
+            return Err(Error::Other(format!(
+                "invalid range, ident: {:?}, range: {}-{}",
+                ident, start_off, end_off
+            )));
+        }
 
-        self.fifo.read(FifoItem { ident: ident.clone(), segment }, guard).await?;
+        let (segment, guard) = self.local_segments.get_locked(ident.clone()).await;
+        let is_dropped = guard.pos == FifoItemPos::Null;
+
+        // Reserve the capacity for this segment.
+        // Note that the capacity will be occupied by another concurrent request and
+        // lead to oversize. But it's OK and the oversize will be fixed by later
+        // requests.
+        self.fifo
+            .read(
+                FifoItem {
+                    ident: ident.clone(),
+                    segment,
+                },
+                guard,
+            )
+            .await?;
 
         if is_dropped {
-            let (data, _) = self.get_segment_from_remote(&ident, ftype, false).await?;
+            let data = self.get_segment_from_remote(&ident, ftype).await?;
             self.save_segment_to_local(&ident, data.clone()).await?;
-            Ok(data.slice((start_off - seg_start_off) as usize..(end_off - seg_end_off) as usize))
+            Ok(data.slice(
+                (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
+            ))
         } else {
-            self.get_segment_from_local(&ident, Some((start_off, end_off))).await
+            self.get_segment_from_local(&ident, start_off, end_off)
+                .await
         }
     }
 
-    async fn read_last_segment(&self, ident: FileSegmentIdent, ftype: FileType) -> Result<(Bytes, u64)> {
-        let seg_last_bytes = ident.last_bytes().unwrap();
-
-        let (segment, guard) = self.local_segments.get_locked(ident.clone());
-        let is_dropped = guard.pos == FifoItemPos::Dropped;
-
-        self.fifo.read(FifoItem { ident: ident.clone(), segment }, guard).await?;
-
-        if is_dropped {
-            let (data, total_size) = self.get_segment_from_remote(&ident, ftype, true).await?;
-            self.save_segment_to_local(&ident, data.clone()).await?;
-            Ok((data, total_size.unwrap()))
+    async fn read_footer(
+        &self,
+        file_id: u64,
+        ftype: FileType,
+    ) -> Result<(Bytes, u64 /* total_size */)> {
+        let mut guard = self.footers.get_locked(file_id).await;
+        if let Some(footer_info) = guard.as_ref() {
+            let (_, footer) =
+                FooterInfo::read_from_local(&self.local_path, footer_info.file_id).await?;
+            Ok((footer, footer_info.file_total_size))
         } else {
-            let data = self.get_segment_from_local(&ident, None).await?;
-            Ok((data, seg_last_bytes))
+            let (footer, total_size) = self.get_footer_from_remote(file_id, ftype).await?;
+            let footer_info = FooterInfo {
+                file_id,
+                footer_size: footer.len() as u64,
+                file_total_size: total_size,
+            };
+            footer_info
+                .save_to_local(&self.local_path, footer.clone())
+                .await?;
+            *guard = Some(footer_info);
+            Ok((footer, total_size))
         }
     }
 
-    async fn read_footer(&self, file_id: u64, ftype: FileType, total_size: TotalSizeGuard) -> Result<u64> {
-        debug_assert_eq!(*total_size, 0);
-        let footer_size = ftype.footer_size();
-    }
-
-    async fn evict(&self, ident: FileSegmentIdent) -> bool {
-        let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
+    async fn evict(&self, item: FifoItem) -> bool {
+        let (segment, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
         match guard.pos {
             FifoItemPos::Out => {
-                // Note: The segment is not removed from local_segments. As it's not easy to handle the rare condition that a segment was removed in a very short time just after enqueue.
-
-                info!("evict segment"; "ident" => ident);
-                let path = self.local_path.join(self.segment_local_filename(&ident));
+                // Note: The segment info is not removed from local_segments. As it's not easy
+                // to handle the rare condition that a segment was removed in a
+                // very short time just after enqueue.
+                info!("evict segment"; "ident" => %item.ident);
+                let path = self.local_path.join(item.ident.local_filename());
                 if let Err(err) = fs::remove_file(&path).await {
                     warn!("remove segment file failed";
-                        "ident" => ident,
+                        "ident" => %item.ident,
                         "path" => ?path,
                         "err" => ?err);
                 }
 
-                guard.pos = FifoItemPos::Dropped;
+                guard.pos = FifoItemPos::Null;
                 true
             }
             FifoItemPos::Main | FifoItemPos::Small => {
                 // The segment is prepared again before evict.
                 false
             }
-            FifoItemPos::Dropped => {
-                debug_assert!(false, "segment is already dropped, ident: {:?}", ident);
-                warn!("segment is already dropped, maybe duplicated evict"; "ident" => ident);
+            FifoItemPos::Null => {
+                debug_assert!(false, "segment is already dropped, ident: {:?}", item.ident);
+                warn!("segment is already dropped, maybe duplicated evict"; "ident" => %item.ident);
                 false
             }
         }
     }
 
-    async fn get_segment_from_remote(&self, ident: &FileSegmentIdent, ftype: FileType, need_total_size: bool) -> Result<(Bytes, Option<u64>)> {
+    async fn get_segment_from_remote(
+        &self,
+        ident: &FileSegmentIdent,
+        ftype: FileType,
+    ) -> Result<Bytes> {
         let opts = GetObjectOptions {
-            start_off: ident.start_off,
+            start_off: Some(ident.start_off),
             end_off: Some(ident.end_off),
         };
         let file_key = self.s3fs.file_key(ident.file_id, ftype);
         let filename = format!("{ident}.seg");
-        Ok(self.s3fs.get_object_ext(
-            file_key, filename, opts, need_total_size
-        ).await?)
+        Ok(self.s3fs.get_object(file_key, filename, opts).await?)
     }
 
-    fn segment_local_filename(&self, ident: &FileSegmentIdent) -> String {
-        format!("{ident}.seg")
+    async fn get_footer_from_remote(
+        &self,
+        file_id: u64,
+        ftype: FileType,
+    ) -> Result<(Bytes, u64 /* total_size */)> {
+        let opts = GetObjectOptions {
+            start_off: None,
+            end_off: Some(ftype.footer_size() as u64),
+        };
+        let file_key = self.s3fs.file_key(file_id, ftype);
+        let filename = format!("{}.{}.footer", file_id, ftype.suffix());
+        let (footer, total_size) = self
+            .s3fs
+            .get_object_ext(file_key, filename, opts, true)
+            .await?;
+        Ok((footer, total_size.unwrap()))
     }
 
     async fn save_segment_to_local(&self, ident: &FileSegmentIdent, data: Bytes) -> Result<()> {
-        lazy_static::lazy_static! {
-            static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
-        }
-
-        let filename = self.segment_local_filename(ident);
+        let filename = ident.local_filename();
         let path = self.local_path.join(&filename);
-
-        let filename_tmp = format!("{}.{}.tmp", filename, TMP_ID.fetch_add(1, Relaxed));
-        let tmp_path = self.local_path.join(&filename_tmp);
-
-        let mut f = fs::File::create(&path).await.table_ctx(ident.file_id, "segment.create_tmp")?;
-        f.write_all(&data).await.table_ctx(ident.file_id, "segment.write_tmp")?;
-
-        fs::rename(&tmp_path, &path).await.table_ctx(ident.file_id, "segment.rename_tmp")?;
-        Ok(())
+        write_local_file("segment", ident.file_id, &path, data).await
     }
 
-    async fn get_segment_from_local(&self, ident: &FileSegmentIdent, range: Option<(u64, u64)>) -> Result<Bytes> {
-        let path = self.local_path.join(self.segment_local_filename(&ident));
-        let mut f = fs::File::open(&path).await.table_ctx(ident.file_id, "segment.open")?;
-
-        if let Some((start_off, end_off)) = range {
-            let pos = start_off - ident.start_off.unwrap();
-            let len = end_off - start_off;
-            if pos > 0 {
-                f.seek(SeekFrom::Start(pos)).await.table_ctx(ident.file_id, "segment.seek")?;
-            }
-            let mut buf = Vec::with_capacity(len as usize);
-            f.read_exact(&mut buf).await.table_ctx(ident.file_id, "segment.read")?;
-
-            Ok(Bytes::from(buf))
-        } else {
-            let mut buf = Vec::with_capacity(ident.end_off as usize);
-            f.read_exact(&mut buf).await.table_ctx(ident.file_id, "segment.read_last")?;
-            Ok(Bytes::from(buf))
-        }
+    async fn get_segment_from_local(
+        &self,
+        ident: &FileSegmentIdent,
+        start_off: u64,
+        end_off: u64,
+    ) -> Result<Bytes> {
+        let filename = ident.local_filename();
+        let path = self.local_path.join(&filename);
+        let opt = Either::Left((start_off - ident.start_off, end_off - ident.start_off));
+        read_local_file("segment", ident.file_id, &path, opt).await
     }
 }
 
-async fn evict_worker(mgr: FileSegmentManager, mut evict_rx: mpsc::Receiver<Vec<FileSegmentIdent>>) {
+async fn evict_worker(mgr: FileSegmentManager, mut evict_rx: mpsc::Receiver<Vec<FifoItem>>) {
     while let Some(segments) = evict_rx.recv().await {
-        for ident in segments {
-            mgr.evict(ident).await;
+        for item in segments {
+            mgr.evict(item).await;
         }
     }
 }
@@ -330,12 +350,26 @@ pub struct FileSegmentInfo {
     queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
 }
 
+impl fmt::Debug for FileSegmentInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut de = f.debug_struct("FileSegmentInfo");
+        de.field("total_size", &self.total_size);
+        if let Ok(queue_info) = self.queue_info.try_lock() {
+            de.field("queue_info", &queue_info);
+        } else {
+            de.field("queue_info", &"<locked>");
+        }
+        de.finish()
+    }
+}
+
 impl FileSegmentInfo {
     async fn lock(&self) -> FileSegmentGuard {
         self.queue_info.clone().lock_owned().await
     }
 }
 
+#[derive(Debug)]
 struct FileSegmentQueueInfo {
     freq: u8,
     pos: FifoItemPos,
@@ -370,7 +404,7 @@ impl LocalSegmentMap {
                     total_size: 0,
                     queue_info: Arc::new(Mutex::new(FileSegmentQueueInfo {
                         freq: 0,
-                        pos: FifoItemPos::Dropped,
+                        pos: FifoItemPos::Null,
                     })),
                 };
                 let guard = segment.queue_info.clone().try_lock_owned().unwrap();
@@ -381,6 +415,7 @@ impl LocalSegmentMap {
     }
 }
 
+#[derive(Default)]
 struct GuardMap<K: Eq + Hash, V> {
     core: DashMap<K, Arc<Mutex<V>>>,
 }
@@ -418,20 +453,131 @@ where
     }
 }
 
-type TotalSizeGuard = OwnedMutexGuard<u64>;
+type FooterGuard = OwnedMutexGuard<Option<FooterInfo>>;
+
+const FOOTER_INFO_VER: u32 = 0; // reserved for future use.
+
+struct FooterInfo {
+    file_id: u64,
+    footer_size: u64,
+    file_total_size: u64,
+}
+
+impl FooterInfo {
+    async fn read_from_local(base_path: &Path, file_id: u64) -> Result<(Self, Bytes)> {
+        let path = base_path.join(Self::local_filename(file_id));
+        let data = read_local_file("footer", file_id, &path, tikv_util::Either::Right(64)).await?;
+
+        let footer = data.slice(U32_SIZE + U64_SIZE..);
+
+        let mut data = data.as_ref();
+        let ver = data.get_u32_le();
+        if ver != FOOTER_INFO_VER {
+            return Err(Error::Other(format!(
+                "invalid footer version, expect {}, got {}, file_id: {}",
+                FOOTER_INFO_VER, ver, file_id
+            )));
+        }
+        let file_total_size = data.get_u64_le();
+        let footer_info = Self {
+            file_id,
+            footer_size: data.len() as u64,
+            file_total_size,
+        };
+
+        Ok((footer_info, footer))
+    }
+
+    async fn save_to_local(&self, base_path: &Path, footer: Bytes) -> Result<()> {
+        // ver + file_total_size + footer
+        let mut data = Vec::with_capacity(U32_SIZE + U64_SIZE + footer.len());
+        data.put_u32_le(FOOTER_INFO_VER);
+        data.put_u64_le(self.file_total_size);
+        data.put(footer);
+
+        let path = base_path.join(Self::local_filename(self.file_id));
+        write_local_file("footer", self.file_id, &path, Bytes::from(data)).await
+    }
+
+    async fn scan_local(base_path: &Path) -> Result<Vec<Self>> {
+        todo!()
+    }
+
+    fn local_filename(file_id: u64) -> String {
+        format!("{}.footer", file_id)
+    }
+}
+
+async fn write_local_file(tag: &str, file_id: u64, path: &Path, data: Bytes) -> Result<()> {
+    lazy_static::lazy_static! {
+        static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
+    }
+
+    let tmp_filename = format!(
+        "{}.{}.tmp",
+        path.file_name().unwrap().to_str().unwrap(),
+        TMP_ID.fetch_add(1, Relaxed)
+    );
+    let tmp_path = path.join(tmp_filename);
+
+    let mut f = fs::File::create(&tmp_path)
+        .await
+        .table_ctx(file_id, format!("{tag}.create_tmp"))?;
+    f.write_all(&data)
+        .await
+        .table_ctx(file_id, format!("{tag}.write_tmp"))?;
+    fs::rename(&tmp_path, &path)
+        .await
+        .table_ctx(file_id, format!("{tag}.rename_tmp"))?;
+    Ok(())
+}
+
+async fn read_local_file(
+    tag: &str,
+    file_id: u64,
+    path: &Path,
+    opt: Either<(u64, u64) /* range */, u64 /* length hint */>,
+) -> Result<Bytes> {
+    let mut f = fs::File::open(&path)
+        .await
+        .table_ctx(file_id, format!("{tag}.open"))?;
+    let data = match opt {
+        Either::Left((start_off, end_off)) => {
+            if start_off > 0 {
+                f.seek(SeekFrom::Start(start_off))
+                    .await
+                    .table_ctx(file_id, format!("{tag}.seek"))?;
+            }
+            let mut buf = Vec::with_capacity((end_off - start_off) as usize);
+            f.read_exact(&mut buf)
+                .await
+                .table_ctx(file_id, format!("{tag}.read_range"))?;
+            buf
+        }
+        Either::Right(length_hint) => {
+            let mut buf = Vec::with_capacity(length_hint as usize);
+            f.read_to_end(&mut buf)
+                .await
+                .table_ctx(file_id, format!("{tag}.read_all"))?;
+            buf
+        }
+    };
+    Ok(Bytes::from(data))
+}
 
 // Lifecycle of a segment:
-// Dropped -> Small -> Main -> Out -> Dropped
+// Init -> Small -> Main -> Out -> Init
 #[repr(u8)]
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Default)]
 pub enum FifoItemPos {
-    Dropped, // The item is newly created of has been dropped.
+    #[default]
+    Null, // The item is newly created of has been dropped.
     Small,
     Main,
     Out, // Out of small and main queues (but maybe in ghost queue).
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FifoItem {
     ident: FileSegmentIdent,
     segment: FileSegmentInfo,
@@ -447,7 +593,7 @@ impl FifoItem {
     }
 }
 
-pub type EvictCallback = Box<dyn FnMut(Vec<FifoItem>) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type EvictCallback = Box<dyn Fn(Vec<FifoItem>) -> BoxFuture<'static, ()> + Send + Sync>;
 
 pub struct S3Fifo {
     main_queue: Queue,

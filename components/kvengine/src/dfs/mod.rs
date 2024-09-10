@@ -28,8 +28,8 @@ pub use s3::*;
 use thiserror::Error;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
-use crate::table::sstable::SsTable;
-use crate::table::TxnChunk;
+
+use crate::table::{sstable::SsTable, TxnChunk};
 
 // DFS represents a distributed file system.
 #[async_trait]
