@@ -177,17 +177,8 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     } else {
         cluster_backup.backup_ts
     };
-
-    let mut store_configs = HashMap::with_capacity(cluster_backup.stores.len());
-    for store in &cluster_backup.stores {
-        let store_id = store.get_store_id();
-        let store_config = cluster.generate_store_config(store_id);
-        store_configs.insert(store_id, store_config);
-    }
     for keyspace_id in keyspace_ids {
-        cluster
-            .reset_keyspace(keyspace_id, keyspace_id, &store_configs)
-            .unwrap();
+        cluster.reset_keyspace(keyspace_id, keyspace_id).unwrap();
         let kv = cluster.get_kvengine();
         let shards = cluster.get_shard_metas_before_flush();
         let backup_reader = Arc::new(BackupReader::new(
