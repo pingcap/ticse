@@ -54,7 +54,10 @@ use crate::{
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
-    worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV},
+    worker_scaler::{
+        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV,
+        LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV,
+    },
 };
 
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
