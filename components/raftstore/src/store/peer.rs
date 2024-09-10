@@ -3023,16 +3023,10 @@ where
                 "{} preprocess_txn_file_ref: version not match, txn_file_ref shard_ver {}, region meta shard_ver {}",
                 self.tag, txn_file_ref.shard_ver, ps.shard_ver
             );
-
-            // Hotfix local data, remove this later.
-            ps.shard_ver = txn_file_ref.shard_ver;
-            write_peer_region_meta_version(preprocess_wb, self.region_id, txn_file_ref.shard_ver)
-                .unwrap();
-            // return Err(Error::Other(box_err!(format!(
-            //     "preprocess_txn_file_ref: version not match, txn_file_ref
-            // shard_ver {}, region meta shard_ver {}",
-            //     txn_file_ref.shard_ver, ps.shard_ver
-            // ))));
+            return Err(Error::Other(box_err!(format!(
+                "preprocess_txn_file_ref: version not match, txn_file_ref shard_ver {}, region meta shard_ver {}",
+                txn_file_ref.shard_ver, ps.shard_ver
+            ))));
         }
         // merge txn file ref
         let txn_file_locks = ps.mut_txn_file_locks();
