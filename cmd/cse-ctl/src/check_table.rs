@@ -169,6 +169,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         cluster_backup.backup_ts,
         false,
         None,
+        true,
     )
     .unwrap();
     let check_table_ts = if config.timestamp > 0 {
@@ -226,6 +227,11 @@ fn create_check_table_tasks(dbs: &[DbInfo]) -> Vec<CheckTableTask> {
             let mut indices = vec![];
             for idx_info in idx_infos {
                 if (tbl.is_common_handle || tbl.pk_is_handle) && idx_info.is_primary {
+                    continue;
+                }
+                if idx_info.mv_index == Some(true) {
+                    // Multi value index may have multiple or no entries points to a single
+                    // handle, we should ignore it.
                     continue;
                 }
                 if idx_info.state == STATE_PUBLIC {
