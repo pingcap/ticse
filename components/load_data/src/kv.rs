@@ -4,13 +4,18 @@ use std::{
     fs::File,
     io::{ErrorKind, Read},
     thread,
+    time::Duration,
 };
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::mpsc::{bounded, Receiver};
+use tikv_util::{
+    info,
+    mpsc::{bounded, Receiver},
+    time::Instant,
+};
 
 use crate::error::{Error, Result};
 
@@ -48,6 +53,10 @@ impl KvPairsReader {
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
+
+            let mut takes0 = Duration::new(0, 0);
+            let mut takes1 = Duration::new(0, 0);
+            let mut count = 0;
             loop {
                 if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
                     if err.kind() != ErrorKind::UnexpectedEof {
@@ -56,6 +65,7 @@ impl KvPairsReader {
                     return;
                 }
 
+                let start = Instant::now();
                 let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
                 compressed_buf.resize(compressed_size, 0);
                 if let Err(err) = reader.read_exact(&mut compressed_buf) {
@@ -63,9 +73,22 @@ impl KvPairsReader {
                     return;
                 }
                 let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+                count += 1;
 
+                takes0 += start.saturating_elapsed();
+                if count % 10 == 0 {
+                    info!("read ten buf takes {:?}", takes0);
+                    takes0 = Duration::new(0, 0);
+                }
+
+                let start = Instant::now();
                 if buf_tx.send(Ok(buf)).is_err() {
                     return;
+                }
+                takes1 += start.saturating_elapsed();
+                if count % 10 == 0 {
+                    info!("use ten buf takes {:?}", takes1);
+                    takes1 = Duration::new(0, 0);
                 }
             }
         });
