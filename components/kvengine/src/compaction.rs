@@ -1862,10 +1862,12 @@ fn load_table_files_from_local(
     let mut files_failed: Vec<u64> = vec![];
     for &id in tbl_ids {
         let file_name = match opts.file_type {
-            dfs::FileType::Sst => new_sst_filename(id),
-            dfs::FileType::Schema => new_schema_filename(id),
-            dfs::FileType::Columnar => new_columnar_filename(id),
-            dfs::FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
+            FileType::Sst => new_sst_filename(id),
+            FileType::Schema => new_schema_filename(id),
+            FileType::Columnar => new_columnar_filename(id),
+            FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
+            FileType::VectorIndex => new_vector_index_filename(id),
+            FileType::Blob => new_blob_filename(id),
         };
         let file_path = local_dir.join(file_name);
         match LocalFile::open(id, file_path.as_path(), false) {
@@ -1943,7 +1945,7 @@ fn files_to_tables(
 ) -> Vec<sstable::SsTable> {
     files
         .into_iter()
-        .map(|f| sstable::SsTable::new(f, None, false, encryption_key.clone()).unwrap())
+        .map(|f| sstable::SsTable::new(f, None, encryption_key.clone()).unwrap())
         .collect()
 }
 
@@ -2327,7 +2329,7 @@ fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
         } else {
-            let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(file, None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2465,6 +2467,9 @@ fn compact_destroy_range_for_columnar(
             if del_prefixes.cover_prefix(inner_key) {
                 continue;
             }
+            if columnar_file.has_table(table_id) {
+                continue;
+            }
             let schema = schema_file.get_table(table_id).unwrap();
             let reader = ColumnarTableReader::new(
                 &columnar_file,
@@ -2578,7 +2583,7 @@ fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
         } else {
-            let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(file, None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2709,6 +2714,9 @@ fn compact_truncate_ts_for_columnar(
         );
         for table_id in overlap_tables {
             let schema = schema_file.get_table(table_id).unwrap();
+            if !columnar_file.has_table(table_id) {
+                continue;
+            }
             let reader = ColumnarTableReader::new(
                 &columnar_file,
                 schema.clone(),
@@ -2824,7 +2832,7 @@ fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
         } else {
-            let t = sstable::SsTable::new(file, None, false, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(file, None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2972,6 +2980,9 @@ fn compact_trim_over_bound_for_columnar(
                 || bound_end <= row_key_prefix.as_slice()
             {
                 // The whole table is over bound.
+                continue;
+            }
+            if !columnar_file.has_table(table_id) {
                 continue;
             }
             let schema = schema_file.get_table(table_id).unwrap();
@@ -4057,9 +4068,15 @@ fn compact_columnar_l0_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &col_tbls {
+            if !columnar_file.has_table(table_id) {
+                continue;
+            }
             let reader =
                 ColumnarTableReader::new(columnar_file, schema.clone(), ctx.encryption_key.clone());
             readers.push(Box::new(reader));
+        }
+        if readers.is_empty() {
+            continue;
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
@@ -4171,10 +4188,11 @@ fn compact_columnar_l1_files(
         tbl_changes.mut_table_deletes().push(tbl_delete);
     }
 
-    let overlap_tables = schema_file.overlap_tables(smallest, biggest);
+    let mut overlap_tables = schema_file.overlap_tables(smallest, biggest);
     if overlap_tables.is_empty() {
         return Ok(ret);
     }
+    overlap_tables.sort();
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&ctx.req.outer_start).unwrap_or_default();
     let mut file_builder = ColumnarFileBuilder::new(
         allocate_id(),
@@ -4189,9 +4207,15 @@ fn compact_columnar_l1_files(
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {
+            if !columnar_file.has_table(table_id) {
+                continue;
+            }
             let reader =
                 ColumnarTableReader::new(columnar_file, schema.clone(), ctx.encryption_key.clone());
             readers.push(Box::new(reader));
+        }
+        if readers.is_empty() {
+            continue;
         }
         let concat_reader =
             ColumnarConcatReader::new(&l2_tbls, schema.clone(), ctx.encryption_key.clone());
