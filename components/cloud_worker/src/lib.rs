@@ -54,7 +54,7 @@ use crate::{
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
-    worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV},
+    worker_scaler::{WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV},
 };
 
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
@@ -164,7 +164,7 @@ fn start_server(
     load_data_config.enable_check_point = config.enable_load_data_check_point;
     load_data_config.checksum_type = checksum_type;
     if is_load_data_worker {
-        load_data_config.max_in_mem_size = std::env::var(LOAD_DATA_WORKER_ENV)
+        load_data_config.max_in_mem_size = std::env::var(LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV)
             .unwrap()
             .parse()
             .unwrap();
