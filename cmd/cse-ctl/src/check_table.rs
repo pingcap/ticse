@@ -335,32 +335,38 @@ fn run_task(
     );
     let invalid_path = invalid_path(&data_dir_path, keyspace_id);
     fs::create_dir_all(&invalid_path).unwrap();
-    let row_file_path = invalid_path.join(format!("{}.row", table_id));
-    let row_file = File::create(row_file_path).unwrap();
-    let mut row_writer = BufWriter::new(row_file);
-    for (handle, meta) in invalid_rows {
-        let row_str = format!(
-            "{}|{:?}|{}|{}\n",
-            handle, meta.idx_ids, meta.user_meta.start_ts, meta.user_meta.commit_ts
-        );
-        row_writer.write_all(row_str.as_bytes()).unwrap();
+
+    if !invalid_rows.is_empty() {
+        let row_file_path = invalid_path.join(format!("{}.row", table_id));
+        let row_file = File::create(row_file_path).unwrap();
+        let mut row_writer = BufWriter::new(row_file);
+        for (handle, meta) in invalid_rows {
+            let row_str = format!(
+                "{}|{:?}|{}|{}\n",
+                handle, meta.idx_ids, meta.user_meta.start_ts, meta.user_meta.commit_ts
+            );
+            row_writer.write_all(row_str.as_bytes()).unwrap();
+        }
+        row_writer.flush().unwrap();
     }
-    row_writer.flush().unwrap();
-    let idx_file_path = invalid_path.join(format!("{}.idx", table_id));
-    let idx_file = File::create(idx_file_path).unwrap();
-    let mut idx_writer = BufWriter::new(idx_file);
-    for (idx_id, index_meta) in invalid_indices {
-        let idx_str = format!(
-            "{}|{}|{}|{}|{}\n",
-            idx_id,
-            index_meta.handle,
-            index_meta.unique,
-            index_meta.user_meta.start_ts,
-            index_meta.user_meta.commit_ts,
-        );
-        idx_writer.write_all(idx_str.as_bytes()).unwrap();
+
+    if !invalid_indices.is_empty() {
+        let idx_file_path = invalid_path.join(format!("{}.idx", table_id));
+        let idx_file = File::create(idx_file_path).unwrap();
+        let mut idx_writer = BufWriter::new(idx_file);
+        for (idx_id, index_meta) in invalid_indices {
+            let idx_str = format!(
+                "{}|{}|{}|{}|{}\n",
+                idx_id,
+                index_meta.handle,
+                index_meta.unique,
+                index_meta.user_meta.start_ts,
+                index_meta.user_meta.commit_ts,
+            );
+            idx_writer.write_all(idx_str.as_bytes()).unwrap();
+        }
+        idx_writer.flush().unwrap();
     }
-    idx_writer.flush().unwrap();
 
     let schema_file_path = invalid_path.join(format!("{}.schema", table_id));
     let mut schema_file = File::create(schema_file_path).unwrap();
