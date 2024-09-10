@@ -1000,7 +1000,7 @@ impl BackupCluster {
         }
     }
 
-    fn generate_store_config(&self, store_id: u64) -> TikvConfig {
+    pub fn generate_store_config(&self, store_id: u64) -> TikvConfig {
         let (store_path, rf_engine_path) = (
             self.path.join(store_id.to_string()),
             self.path.join(store_id.to_string()).join("raft"),
@@ -1954,9 +1954,9 @@ impl BackupCluster {
 
     pub fn reset_keyspace(
         &mut self,
-        cluster_meta: &ClusterBackupMeta,
         keyspace_id: u32,
         target_keyspace_id: u32,
+        store_configs: &HashMap<u64, TikvConfig>,
     ) -> Result<()> {
         let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
@@ -1982,13 +1982,6 @@ impl BackupCluster {
         self.shards_need_truncate.clear();
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
-
-        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
-        for store in &cluster_meta.stores {
-            let store_id = store.get_store_id();
-            let store_config = self.generate_store_config(store_id);
-            store_configs.insert(store_id, store_config);
-        }
         self.load_shards()?;
         self.collect_txn_chunks_in_wal()?;
 
