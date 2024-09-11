@@ -45,7 +45,7 @@ pub struct KvPairsReader {
 
 impl KvPairsReader {
     pub fn new(count: usize, mut reader: DecrypterReader<File>) -> Self {
-        let (buf_tx, buf_rx) = bounded(8);
+        let (buf_tx, buf_rx) = bounded(1);
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
