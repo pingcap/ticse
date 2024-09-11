@@ -458,7 +458,7 @@ impl TxnChunk {
         self.index.smallest() < range.1 && range.0 <= self.index.biggest()
     }
 
-    pub fn footer_size() -> usize {
+    pub const fn footer_size() -> usize {
         TXN_FILE_CHUNK_FOOTER_SIZE
     }
 }

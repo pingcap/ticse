@@ -61,6 +61,10 @@ impl L0Table {
             core: Arc::new(core),
         }))
     }
+
+    pub const fn footer_size() -> usize {
+        L0_FOOTER_SIZE
+    }
 }
 
 pub struct L0TableCore {

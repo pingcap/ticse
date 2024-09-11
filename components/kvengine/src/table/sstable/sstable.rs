@@ -157,7 +157,7 @@ impl SsTable {
         self.biggest_buf.clone()
     }
 
-    pub fn footer_size() -> usize {
+    pub const fn footer_size() -> usize {
         FOOTER_SIZE
     }
 }
