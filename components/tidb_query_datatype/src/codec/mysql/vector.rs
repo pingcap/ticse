@@ -1,9 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bytemuck::cast_slice;
+use bytemuck;
 use codec::prelude::*;
 use ordered_float::OrderedFloat;
-use simsimd::{BinarySimilarity, SpatialSimilarity};
+use simsimd::SpatialSimilarity;
 use static_assertions::assert_eq_size;
 
 use crate::codec::Result;
