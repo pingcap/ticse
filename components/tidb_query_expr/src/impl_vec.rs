@@ -118,8 +118,8 @@ mod tests {
 
         let err_cases = vec![(vec![1.0, 2.0], vec![3.0])];
         for (arg1, arg2) in err_cases {
-            let arg1 = VectorFloat32::copy_from_f32(arg1.as_slice());
-            let arg2 = VectorFloat32::copy_from_f32(arg2.as_slice());
+            let arg1 = VectorFloat32::copy_from_f32(&arg1);
+            let arg2 = VectorFloat32::copy_from_f32(&arg2);
             let output: Result<Option<Real>> = RpnFnScalarEvaluator::new()
                 .push_param(arg1)
                 .push_param(arg2)
@@ -148,8 +148,8 @@ mod tests {
 
         let err_cases = vec![(vec![1.0, 2.0], vec![3.0])];
         for (arg1, arg2) in err_cases {
-            let arg1 = VectorFloat32::copy_from_f32(arg1.as_slice());
-            let arg2 = VectorFloat32::copy_from_f32(arg2.as_slice());
+            let arg1 = VectorFloat32::copy_from_f32(&arg1);
+            let arg2 = VectorFloat32::copy_from_f32(&arg2);
             let output: Result<Option<Real>> = RpnFnScalarEvaluator::new()
                 .push_param(arg1)
                 .push_param(arg2)
@@ -204,8 +204,8 @@ mod tests {
 
         let err_cases = vec![(vec![1.0, 2.0], vec![3.0])];
         for (arg1, arg2) in err_cases {
-            let arg1 = VectorFloat32::copy_from_f32(arg1.as_slice());
-            let arg2 = VectorFloat32::copy_from_f32(arg2.as_slice());
+            let arg1 = VectorFloat32::copy_from_f32(&arg1);
+            let arg2 = VectorFloat32::copy_from_f32(&arg2);
             let output: Result<Option<Real>> = RpnFnScalarEvaluator::new()
                 .push_param(arg1)
                 .push_param(arg2)
@@ -235,8 +235,8 @@ mod tests {
 
         let err_cases = vec![(vec![1.0, 2.0], vec![3.0])];
         for (arg1, arg2) in err_cases {
-            let arg1 = VectorFloat32::copy_from_f32(arg1.as_slice());
-            let arg2 = VectorFloat32::copy_from_f32(arg2.as_slice());
+            let arg1 = VectorFloat32::copy_from_f32(&arg1);
+            let arg2 = VectorFloat32::copy_from_f32(&arg2);
             let output: Result<Option<Real>> = RpnFnScalarEvaluator::new()
                 .push_param(arg1)
                 .push_param(arg2)
