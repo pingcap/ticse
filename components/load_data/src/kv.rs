@@ -4,7 +4,6 @@ use std::{
     fs::File,
     io::{ErrorKind, Read},
     thread,
-    time::Duration,
 };
 
 use bytes::Bytes;
