@@ -758,8 +758,8 @@ where
                                 Self::handle_http_request(req, engine_store_server_helper).await
                             }
 
-                            (Method::PUT, path) if path.starts_with("/unsafe_destroy_region") => {	
-                                Self::unsafe_destroy_region(req, router).await	
+                            (Method::PUT, path) if path.starts_with("/unsafe_destroy_region") => {
+                                Self::unsafe_destroy_region(req, router).await
                             }
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         }

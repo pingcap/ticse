@@ -365,6 +365,7 @@ pub mod root {
             pub shard_ver: u64,
             pub inner_key: root::DB::CppStrWithView,
             pub enc_key: root::DB::CppStrWithView,
+            pub txn_file_ref: root::DB::CppStrWithView,
         }
         #[repr(u32)]
         #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -793,7 +794,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 5484802032598938582;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 17674394132346307134;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
