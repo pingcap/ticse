@@ -63,6 +63,12 @@ pub struct CheckTableArgs {
     pub keyspace_id: u32,
     #[clap(long, default_value_t = 0)]
     pub timestamp: u64,
+    /// Effective only when `all` is true.
+    #[clap(long)]
+    pub starts_from_keyspace_id: Option<u32>,
+    /// Effective for partition id as well.
+    #[clap(long)]
+    pub starts_from_table_id: Option<i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -144,6 +150,9 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
                 if res.is_ok()
                     && keyspace_meta.state == KeyspaceState::Enabled
                     && !skip_keyspace_ids.contains(&keyspace_meta.id)
+                    && args
+                        .starts_from_keyspace_id
+                        .map_or(true, |id| keyspace_meta.id >= id)
                 {
                     all_keyspace_ids.push(keyspace_meta.id);
                 }
@@ -191,7 +200,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         ));
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
-        let tasks = create_check_table_tasks(dbs);
+        let tasks = create_check_table_tasks(dbs, args.starts_from_table_id);
         for task in tasks {
             info!("check table {:?}", task);
             run_task(
@@ -215,7 +224,10 @@ struct CheckTableTask {
     table_info: TableInfo,
 }
 
-fn create_check_table_tasks(dbs: Vec<DbInfo>) -> Vec<CheckTableTask> {
+fn create_check_table_tasks(
+    dbs: Vec<DbInfo>,
+    starts_from_table_id: Option<i64>,
+) -> Vec<CheckTableTask> {
     let mut tasks = vec![];
     for db in dbs {
         for tbl in db.tables {
@@ -244,6 +256,9 @@ fn create_check_table_tasks(dbs: Vec<DbInfo>) -> Vec<CheckTableTask> {
             indices.sort_by(|a, b| a.0.cmp(&b.0));
             if let Some(partition) = &tbl.partition {
                 for partition_def in &partition.definitions {
+                    if starts_from_table_id.is_some_and(|id| partition_def.id < id) {
+                        continue;
+                    }
                     tasks.push(CheckTableTask {
                         table_name: tbl.name.o.clone(),
                         table_id: tbl.id,
@@ -254,6 +269,9 @@ fn create_check_table_tasks(dbs: Vec<DbInfo>) -> Vec<CheckTableTask> {
                     })
                 }
             } else {
+                if starts_from_table_id.is_some_and(|id| tbl.id < id) {
+                    continue;
+                }
                 tasks.push(CheckTableTask {
                     table_name: tbl.name.o.clone(),
                     table_id: tbl.id,
