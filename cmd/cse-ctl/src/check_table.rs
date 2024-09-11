@@ -368,7 +368,7 @@ fn run_task(
 
     let schema_file_path = invalid_path.join(format!("{}.schema", table_id));
     let mut schema_file = File::create(schema_file_path).unwrap();
-    let schema_str = serde_json::to_string(&task.table_info).unwrap();
+    let schema_str = serde_json::to_string_pretty(&task.table_info).unwrap();
     schema_file.write_all(schema_str.as_bytes()).unwrap();
 }
 
