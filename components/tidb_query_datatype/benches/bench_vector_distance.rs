@@ -156,7 +156,7 @@ fn bench_l2_norm_3d(c: &mut Criterion) {
 
     c.bench_function("l2_norm_3d", |b| {
         b.iter(|| {
-            black_box(black_box(vec_va).l2_norm());
+            let _ = black_box(black_box(vec_va).l2_norm());
         });
     });
 }
@@ -168,7 +168,7 @@ fn bench_l2_norm_784d(c: &mut Criterion) {
 
     c.bench_function("l2_norm_784d", |b| {
         b.iter(|| {
-            black_box(black_box(vec_va).l2_norm());
+            let _ = black_box(black_box(vec_va).l2_norm());
         });
     });
 }
