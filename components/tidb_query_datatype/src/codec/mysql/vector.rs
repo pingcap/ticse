@@ -214,6 +214,11 @@ impl<'a> VectorFloat32RefMisaligned<'a> {
         self.value.len() / ELEMENT_SIZE
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.value.len() == 0
+    }
+
     /// It's safe to convert a misaligned ref to an aligned owned value. We will
     /// copy data with proper alignment.
     pub fn to_owned(&self) -> VectorFloat32 {
