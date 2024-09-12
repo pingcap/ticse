@@ -91,13 +91,20 @@ impl<EK: KvEngine, ER: RaftEngine> Runner<EK, ER> {
         Ok(())
     }
 
-    fn maybe_pre_raft_log_gc(&mut self, total_cached: &mut u64, count: usize, region_id: u64, batch: &mut ER::LogBatch) {
-        // When using raft-log-engine, only one record will be put into write batch for one region.
-        // However, when using ps-engine, we have to push region_count * raft_log_count_per_region records.
-        // We hereby propose a workaround to eagerly GC some records in write batch, if there are too many of them,
-        // which can lead to an OOM.
+    fn maybe_pre_raft_log_gc(
+        &mut self,
+        total_cached: &mut u64,
+        count: usize,
+        region_id: u64,
+        batch: &mut ER::LogBatch,
+    ) {
+        // When using raft-log-engine, only one record will be put into write batch for
+        // one region. However, when using ps-engine, we have to push
+        // region_count * raft_log_count_per_region records. We hereby propose a
+        // workaround to eagerly GC some records in write batch, if there are too many
+        // of them, which can lead to an OOM.
         // TODO A better way is that we can support delete range
-        if *total_cached > count as u64 * 100000 ||  *total_cached > 2000000 {
+        if *total_cached > count as u64 * 100000 || *total_cached > 2000000 {
             tikv_util::info!("maybe_pre_raft_log_gc"; "region_id" => region_id, "total_cached" => *total_cached);
             if let Err(e) = self.engines.raft.consume(batch, false) {
                 error!("failed to partitially write gc task"; "err" => %e);

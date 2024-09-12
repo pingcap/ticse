@@ -13,8 +13,8 @@ pub mod basic_ffi_impls;
 pub mod cloud_helper;
 // All ffi impls that related to raft domain, but not related to proxy helper
 // context.
-pub mod domain_impls;
 pub mod cloud_domain_impls;
+pub mod domain_impls;
 // All ffi impls that related to engine store helper context.
 pub mod context_impls;
 pub mod encryption_impls;
@@ -25,14 +25,14 @@ pub mod raftstore_proxy;
 pub mod raftstore_proxy_helper_impls;
 pub mod read_index_helper;
 // FFI releated with reading from SST/RocksDB files.
-pub mod sst_reader_impls;
 pub mod jemalloc_utils;
+pub mod sst_reader_impls;
 pub mod utils;
 
 pub use self::{
-    basic_ffi_impls::*, cloud_helper::*, domain_impls::*, encryption_impls::*,
-    engine_store_helper_impls::*, interfaces::root::DB as interfaces_ffi, raftstore_proxy::*,
-    raftstore_proxy_helper_impls::*, sst_reader_impls::*, cloud_domain_impls::*,
+    basic_ffi_impls::*, cloud_domain_impls::*, cloud_helper::*, domain_impls::*,
+    encryption_impls::*, engine_store_helper_impls::*, interfaces::root::DB as interfaces_ffi,
+    raftstore_proxy::*, raftstore_proxy_helper_impls::*, sst_reader_impls::*,
 };
 
 #[allow(clippy::wrong_self_convention)]
