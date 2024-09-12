@@ -1,6 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bytemuck;
 use codec::prelude::*;
 use ordered_float::OrderedFloat;
 use simsimd::SpatialSimilarity;
@@ -141,6 +140,7 @@ impl ToString for VectorFloat32Ref<'_> {
 
 // Vector distance and functions
 impl<'a> VectorFloat32Ref<'a> {
+    #[inline]
     pub fn l2_squared_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
         self.check_dims(b)?;
         match f32::sqeuclidean(self.data(), b.data()) {
@@ -149,18 +149,21 @@ impl<'a> VectorFloat32Ref<'a> {
         }
     }
 
+    #[inline]
     pub fn l2_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
         Ok(self.l2_squared_distance(b)?.sqrt())
     }
 
+    #[inline]
     pub fn inner_product(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
         self.check_dims(b)?;
-        match SpatialSimilarity::dot(self.data(), b.data()) {
+        match f32::dot(self.data(), b.data()) {
             Some(inner_product) => Ok(inner_product),
             None => Err(box_err!("Vectors must be of the same length")),
         }
     }
 
+    #[inline]
     pub fn cosine_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
         self.check_dims(b)?;
         match f32::cosine(self.data(), b.data()) {
@@ -180,6 +183,7 @@ impl<'a> VectorFloat32Ref<'a> {
         Ok(distance as f64)
     }
 
+    #[inline]
     pub fn l2_norm(&self) -> Result<f64> {
         // Note: We align the impl with pgvector: Only l2_norm use double
         // precision during calculation.
@@ -203,7 +207,7 @@ impl<T: BufferWriter> VectorFloat32DatumPayloadChunkEncoder for T {}
 impl<T: BufferWriter> VectorFloat32Encoder for T {}
 
 /// Misaligned, Ref.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct VectorFloat32RefMisaligned<'a> {
     value: &'a [u8], // Data could be notaligned. Does not contain length prefix.
 }
@@ -291,25 +295,6 @@ mod tests {
         assert_eq!("[]", v.to_string());
     }
 
-    // #[test]
-    // fn test_input_length() {
-    //     let buf: Vec<u8> = vec![
-    //         0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-    //         0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
-    //         0xcd, 0xcc, 0x0c,
-    //     ];
-    //     let v = VectorFloat32Ref::copy_from_f32(&buf[..]);
-    //     v.unwrap_err();
-
-    //     let buf: Vec<u8> = vec![
-    //         0xcd, 0xcc, 0x8c, 0x3f, // Element 1 = 0x3f8ccccd
-    //         0xcd, 0xcc, 0x0c, 0x40, // Element 2 = 0x400ccccd
-    //         0xcd, 0xcc, 0x0c, 0x40,
-    //     ];
-    //     let v = VectorFloat32Ref::copy_from_f32(&buf[..]);
-    //     v.unwrap();
-    // }
-
     #[test]
     fn test_compare() {
         let v1 = VectorFloat32::copy_from_f32(&[1.0, 2.0]);
@@ -365,7 +350,7 @@ mod tests {
         assert_eq!(buf_slice.len(), 1);
         assert_eq!(buf_slice, &[0xff]);
 
-        let _ = buf_slice.read_vector_float32_ref();
+        buf_slice.read_vector_float32_ref().unwrap_err();
         assert_eq!(buf_slice.len(), 1);
         assert_eq!(buf_slice, &[0xff]);
 

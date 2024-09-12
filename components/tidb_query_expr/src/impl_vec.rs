@@ -166,7 +166,7 @@ mod tests {
                 Some(vec![2.0, 4.0]),
                 Some(0.004130363464355469),
             ),
-            (Some(vec![1.0, 2.0]), Some(vec![0.0, 0.0]), Some(1.0)), // NaN turns to NULL
+            (Some(vec![1.0, 2.0]), Some(vec![0.0, 0.0]), Some(1.0)),
             (
                 Some(vec![1.0, 1.0]),
                 Some(vec![1.0, 1.0]),
