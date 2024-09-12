@@ -142,7 +142,6 @@ impl ToString for VectorFloat32Ref<'_> {
 impl<'a> VectorFloat32Ref<'a> {
     #[inline]
     pub fn l2_squared_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
-        self.check_dims(b)?;
         let l2_distance =
             f32::sqeuclidean(self.data(), b.data()).expect("Vectors must be of the same length");
         Ok(l2_distance)
@@ -155,7 +154,6 @@ impl<'a> VectorFloat32Ref<'a> {
 
     #[inline]
     pub fn inner_product(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
-        self.check_dims(b)?;
         let inner_product =
             f32::dot(self.data(), b.data()).expect("Vectors must be of the same length");
         Ok(inner_product)
@@ -163,14 +161,12 @@ impl<'a> VectorFloat32Ref<'a> {
 
     #[inline]
     pub fn cosine_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
-        self.check_dims(b)?;
         let cosine_similarity =
             f32::cosine(self.data(), b.data()).expect("Vectors must be of the same length");
         Ok(cosine_similarity)
     }
 
     pub fn l1_distance(&self, b: VectorFloat32Ref<'a>) -> Result<f64> {
-        self.check_dims(b)?;
         let mut distance: f32 = 0.0;
         for i in 0..self.len() {
             let diff = self[i] - b[i];
