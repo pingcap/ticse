@@ -184,8 +184,7 @@ impl<'a> VectorFloat32Ref<'a> {
     pub fn l2_norm(&self) -> Result<f64> {
         // Note: We align the impl with pgvector: Only l2_norm use double
         // precision during calculation.
-        let norm =
-            f32::dot(self.data(), self.data()).expect("Vectors must be of the same length");
+        let norm = f32::dot(self.data(), self.data()).expect("Vectors must be of the same length");
         Ok(norm.sqrt())
     }
 }
