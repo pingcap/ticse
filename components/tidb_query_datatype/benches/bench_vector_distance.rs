@@ -55,7 +55,11 @@ fn bench_l2_squared_distance(c: &mut Criterion) {
 
         c.bench_function(&format!("l2_squared_distance_{}", label), |b| {
             b.iter(|| {
-                black_box(black_box(vec_va).l2_squared_distance(black_box(vec_vb)).unwrap());
+                black_box(
+                    black_box(vec_va)
+                        .l2_squared_distance(black_box(vec_vb))
+                        .unwrap(),
+                );
             });
         });
     }
@@ -142,7 +146,11 @@ fn bench_cosine_distance(c: &mut Criterion) {
 
         c.bench_function(&format!("bench_cosine_distance_{}", label), |b| {
             b.iter(|| {
-                black_box(black_box(vec_va).cosine_distance(black_box(vec_vb)).unwrap());
+                black_box(
+                    black_box(vec_va)
+                        .cosine_distance(black_box(vec_vb))
+                        .unwrap(),
+                );
             });
         });
     }
