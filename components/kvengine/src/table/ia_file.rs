@@ -19,7 +19,6 @@ use bytes::{Buf, BufMut, Bytes};
 use crossbeam_queue::ArrayQueue;
 use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::GetObjectOptions;
-use futures::future::BoxFuture;
 use tikv_util::{
     codec::number::{U64_SIZE, U8_SIZE},
     Either,
@@ -106,7 +105,7 @@ impl File for IaFile {
             .await
     }
 
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+    async fn read_at_async(&self, mut buf: &mut [u8], offset: u64) -> Result<()> {
         let buf_len = buf.len();
         if offset + buf_len as u64 == self.size && buf_len <= self.footer.len() {
             buf.put(self.footer(buf_len)?);
@@ -431,7 +430,7 @@ impl FileSegmentManagerCore {
     }
 
     async fn evict(&self, item: FifoItem) -> bool {
-        let (segment, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
+        let (_, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
         match guard.pos {
             FifoItemPos::Out => {
                 // Note: The segment info is not removed from local_segments. As it's not easy
@@ -470,16 +469,14 @@ async fn evict_worker(mgr: FileSegmentManager, mut evict_rx: mpsc::Receiver<Vec<
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct FileSegmentInfo {
-    total_size: u64,
     queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
 }
 
 impl fmt::Debug for FileSegmentInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut de = f.debug_struct("FileSegmentInfo");
-        de.field("total_size", &self.total_size);
         if let Ok(queue_info) = self.queue_info.try_lock() {
             de.field("queue_info", &queue_info);
         } else {
@@ -495,13 +492,13 @@ impl FileSegmentInfo {
     }
 }
 
-#[derive(Debug)]
-struct FileSegmentQueueInfo {
+#[derive(Debug, Default)]
+pub(crate) struct FileSegmentQueueInfo {
     freq: u8,
     pos: FifoItemPos,
 }
 
-type FileSegmentGuard = OwnedMutexGuard<FileSegmentQueueInfo>;
+pub(crate) type FileSegmentGuard = OwnedMutexGuard<FileSegmentQueueInfo>;
 
 #[derive(Default)]
 struct LocalSegmentMap {
@@ -526,13 +523,7 @@ impl LocalSegmentMap {
                 (segment, guard)
             }
             Entry::Vacant(entry) => {
-                let segment = FileSegmentInfo {
-                    total_size: 0,
-                    queue_info: Arc::new(Mutex::new(FileSegmentQueueInfo {
-                        freq: 0,
-                        pos: FifoItemPos::Null,
-                    })),
-                };
+                let segment = FileSegmentInfo::default();
                 let guard = segment.queue_info.clone().try_lock_owned().unwrap();
                 entry.insert(segment.clone());
                 (segment, guard)
@@ -578,8 +569,6 @@ where
         }
     }
 }
-
-type FooterGuard = OwnedMutexGuard<Option<FooterInfo>>;
 
 const FOOTER_INFO_VER: u8 = 0; // reserved for future use.
 const FOOTER_LEN_HINT: u64 = 64;
@@ -642,7 +631,8 @@ impl FooterInfo {
         .await
     }
 
-    async fn scan_local(base_path: &Path) -> Result<Vec<Self>> {
+    #[allow(dead_code)]
+    async fn scan_local(_base_path: &Path) -> Result<Vec<Self>> {
         todo!()
     }
 
@@ -675,7 +665,7 @@ async fn write_local_file(
     fs::rename(&tmp_path, &path)
         .await
         .table_ctx(file_id, format!("{tag}.rename_tmp"))?;
-    info!("write local file"; "tag" => tag, "file_id" => file_id, "path" => ?path);
+    debug!("write local file"; "tag" => tag, "file_id" => file_id, "path" => ?path);
     Ok(())
 }
 
@@ -685,11 +675,10 @@ async fn read_local_file(
     path: &Path,
     opt: Either<(u64, u64) /* range */, u64 /* length hint */>,
 ) -> Result<Bytes> {
-    info!("read_local_file"; "tag" => tag, "file_id" => file_id, "path" => ?path, "opt" => ?opt);
+    debug!("read_local_file"; "tag" => tag, "file_id" => file_id, "path" => ?path, "opt" => ?opt);
     let mut f = fs::File::open(&path)
         .await
-        .table_ctx(file_id, format!("{tag}.open.{path:?}"))
-        .unwrap();
+        .table_ctx(file_id, format!("{tag}.open.{path:?}"))?;
     let data = match opt {
         Either::Left((start_off, end_off)) => {
             if start_off > 0 {
@@ -718,7 +707,7 @@ async fn read_local_file(
 // Init -> Small -> Main -> Out -> Init
 #[repr(u8)]
 #[derive(Debug, PartialEq, Default)]
-pub enum FifoItemPos {
+enum FifoItemPos {
     #[default]
     Null, // The item is newly created of has been dropped.
     Small,
@@ -727,7 +716,7 @@ pub enum FifoItemPos {
 }
 
 #[derive(Clone, Debug)]
-pub struct FifoItem {
+pub(crate) struct FifoItem {
     ident: FileSegmentIdent,
     segment: FileSegmentInfo,
 }
@@ -742,9 +731,7 @@ impl FifoItem {
     }
 }
 
-pub type EvictCallback = Box<dyn Fn(Vec<FifoItem>) -> BoxFuture<'static, ()> + Send + Sync>;
-
-pub struct S3Fifo {
+pub(crate) struct S3Fifo {
     main_queue: Queue,
     small_queue: Queue,
     ghost_queue: Vec<Mutex<Option<FileSegmentIdent>>>,
@@ -754,7 +741,11 @@ pub struct S3Fifo {
 impl S3Fifo {
     /// `queue_length` is the length of Fifo queue. Normally it should be bigger
     /// than `capacity / average item size`.
-    pub fn new(capacity: i64, queue_len: usize, evict_tx: mpsc::Sender<Vec<FifoItem>>) -> Self {
+    pub(crate) fn new(
+        capacity: i64,
+        queue_len: usize,
+        evict_tx: mpsc::Sender<Vec<FifoItem>>,
+    ) -> Self {
         let small_cap = capacity / 10;
         let small_len = queue_len / 10;
         let mut ghost_queue = vec![];
@@ -767,7 +758,7 @@ impl S3Fifo {
         }
     }
 
-    pub async fn read(&self, item: FifoItem, guard: &mut FileSegmentGuard) -> Result<()> {
+    pub(crate) async fn read(&self, item: FifoItem, guard: &mut FileSegmentGuard) -> Result<()> {
         let ident = item.ident.clone();
         if item.ident.size() > self.small_queue.capacity() as u64 / 2 {
             return Err(Error::Other(format!(
@@ -786,7 +777,7 @@ impl S3Fifo {
                 self.insert_small(item, guard).await;
             }
         }
-        info!("read segment"; "ident" => %ident, "pos" => ?guard.pos, "freq" => guard.freq);
+        debug!("read segment"; "ident" => %ident, "pos" => ?guard.pos, "freq" => guard.freq);
         Ok(())
     }
 
