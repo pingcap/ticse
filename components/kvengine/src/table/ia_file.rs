@@ -32,7 +32,7 @@ use tokio::{
 
 use super::{Error, Result};
 use crate::{
-    dfs::{Dfs, FileType, S3Fs},
+    dfs::{FileType, S3Fs},
     table::file::File,
     IoContext,
 };
@@ -85,13 +85,34 @@ impl File for IaFile {
         unimplemented!()
     }
 
+    fn footer(&self, length: usize) -> Result<Bytes> {
+        if self.footer.len() < length {
+            return Err(Error::Other(format!(
+                "invalid footer length, expect {}, got {}",
+                length,
+                self.footer.len()
+            )));
+        }
+        Ok(self.footer.slice(self.footer.len() - length..))
+    }
+
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
+        if off + length as u64 == self.size && length <= self.footer.len() {
+            return self.footer(length);
+        }
+
         self.mgr
             .read_range(self.id, self.ftype, off, off + length as u64, self.size)
             .await
     }
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let buf_len = buf.len();
+        if offset + buf_len as u64 == self.size && buf_len <= self.footer.len() {
+            buf.put(self.footer(buf_len)?);
+            return Ok(());
+        }
+
         self.mgr
             .read_range_at(self.id, self.ftype, buf, offset, self.size)
             .await
@@ -145,7 +166,7 @@ impl FileSegmentManager {
     // Note that the `cache_capacity` is not strictly limited for performance. So
     // some additional buffer (maybe 10%) should be reserved on disk.
     pub async fn new(
-        local_path: PathBuf,
+        local_dir: PathBuf,
         s3fs: S3Fs,
         cache_capacity: i64,
         segment_size: u64,
@@ -156,14 +177,16 @@ impl FileSegmentManager {
         let core = Arc::new(FileSegmentManagerCore {
             segment_size,
             s3fs,
-            local_path,
+            local_dir,
             local_segments: Default::default(),
             footers: Default::default(),
             fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_tx),
         });
+
         let mgr = Self { core };
         mgr.init().await?;
         tokio::spawn(evict_worker(mgr.clone(), evict_rx));
+
         Ok(mgr)
     }
 
@@ -221,10 +244,11 @@ impl FileSegmentManager {
         let mut segments =
             split_to_segments(file_id, start_off, end_off, total_size, self.segment_size);
         if segments.len() == 1 {
-            let data = self
+            let seg = self
                 .read_segment(segments.pop().unwrap(), ftype, start_off, end_off)
                 .await?;
-            buf.copy_from_slice(&data);
+            buf.put(seg);
+            return Ok(());
         }
 
         let mut handles = Vec::with_capacity(segments.len());
@@ -245,7 +269,7 @@ impl FileSegmentManager {
 pub struct FileSegmentManagerCore {
     segment_size: u64,
     s3fs: S3Fs,
-    local_path: PathBuf,
+    local_dir: PathBuf,
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
@@ -258,8 +282,11 @@ pub struct FileSegmentManagerCore {
 /// * Should always acquire segment lock first, then operate on `DashMap`.
 impl FileSegmentManagerCore {
     async fn init(&self) -> Result<()> {
-        // Scan disk to load local segments and footers.
-        todo!()
+        fs::create_dir_all(&self.local_dir)
+            .await
+            .table_ctx(0, "create_local_path")?;
+        // TODO: Scan disk to load local segments and footers.
+        Ok(())
     }
 
     // `start_off` & `end_off` are absolute offsets of the file.
@@ -284,7 +311,7 @@ impl FileSegmentManagerCore {
             )));
         }
 
-        let (segment, guard) = self.local_segments.get_locked(ident.clone()).await;
+        let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
         let is_null = guard.pos == FifoItemPos::Null;
 
         // Reserve the capacity for this segment.
@@ -297,10 +324,12 @@ impl FileSegmentManagerCore {
                     ident: ident.clone(),
                     segment,
                 },
-                guard,
+                &mut guard,
             )
             .await?;
 
+        // Keep the guard along with file operations. Otherwise, the segment may have
+        // been evicted.
         if is_null {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
             self.save_segment_to_local(&ident, &data).await?;
@@ -328,9 +357,14 @@ impl FileSegmentManagerCore {
     }
 
     async fn save_segment_to_local(&self, ident: &FileSegmentIdent, data: &[u8]) -> Result<()> {
-        let filename = ident.local_filename();
-        let path = self.local_path.join(&filename);
-        write_local_file("segment", ident.file_id, &path, data).await
+        write_local_file(
+            "segment",
+            ident.file_id,
+            &self.local_dir,
+            &ident.local_filename(),
+            data,
+        )
+        .await
     }
 
     async fn read_segment_from_local(
@@ -340,7 +374,7 @@ impl FileSegmentManagerCore {
         end_off: u64,
     ) -> Result<Bytes> {
         let filename = ident.local_filename();
-        let path = self.local_path.join(&filename);
+        let path = self.local_dir.join(&filename);
         let opt = Either::Left((start_off - ident.start_off, end_off - ident.start_off));
         read_local_file("segment", ident.file_id, &path, opt).await
     }
@@ -353,7 +387,7 @@ impl FileSegmentManagerCore {
         let mut guard = self.footers.get_locked(file_id).await;
         if let Some(footer_info) = guard.as_ref() {
             let (local_info, footer) =
-                FooterInfo::read_from_local(&self.local_path, footer_info.file_id).await?;
+                FooterInfo::read_from_local(&self.local_dir, footer_info.file_id).await?;
             debug_assert_eq!(local_info, *footer_info);
             Ok((footer, footer_info.file_total_size))
         } else {
@@ -372,7 +406,7 @@ impl FileSegmentManagerCore {
                 ftype,
                 file_total_size: total_size,
             };
-            footer_info.save_to_local(&self.local_path, &footer).await?;
+            footer_info.save_to_local(&self.local_dir, &footer).await?;
             *guard = Some(footer_info);
             Ok((footer, total_size))
         }
@@ -404,7 +438,7 @@ impl FileSegmentManagerCore {
                 // to handle the rare condition that a segment was removed in a
                 // very short time just after enqueue.
                 info!("evict segment"; "ident" => %item.ident);
-                let path = self.local_path.join(item.ident.local_filename());
+                let path = self.local_dir.join(item.ident.local_filename());
                 if let Err(err) = fs::remove_file(&path).await {
                     warn!("remove segment file failed";
                         "ident" => %item.ident,
@@ -598,8 +632,14 @@ impl FooterInfo {
         data.put_u64_le(self.file_total_size);
         data.put(footer);
 
-        let path = base_path.join(Self::local_filename(self.file_id));
-        write_local_file("footer", self.file_id, &path, &data).await
+        write_local_file(
+            "footer",
+            self.file_id,
+            &base_path,
+            &Self::local_filename(self.file_id),
+            &data,
+        )
+        .await
     }
 
     async fn scan_local(base_path: &Path) -> Result<Vec<Self>> {
@@ -611,27 +651,31 @@ impl FooterInfo {
     }
 }
 
-async fn write_local_file(tag: &str, file_id: u64, path: &Path, data: &[u8]) -> Result<()> {
+async fn write_local_file(
+    tag: &str,
+    file_id: u64,
+    dir: &Path,
+    filename: &str,
+    data: &[u8],
+) -> Result<()> {
     lazy_static::lazy_static! {
         static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
     }
 
-    let tmp_filename = format!(
-        "{}.{}.tmp",
-        path.file_name().unwrap().to_str().unwrap(),
-        TMP_ID.fetch_add(1, Relaxed)
-    );
-    let tmp_path = path.join(tmp_filename);
+    let tmp_filename = format!("{}.{}.tmp", filename, TMP_ID.fetch_add(1, Relaxed));
+    let tmp_path = dir.join(tmp_filename);
 
     let mut f = fs::File::create(&tmp_path)
         .await
-        .table_ctx(file_id, format!("{tag}.create_tmp"))?;
+        .table_ctx(file_id, format!("{tag}.create_tmp.{tmp_path:?}"))?;
     f.write_all(data)
         .await
         .table_ctx(file_id, format!("{tag}.write_tmp"))?;
+    let path = dir.join(filename);
     fs::rename(&tmp_path, &path)
         .await
         .table_ctx(file_id, format!("{tag}.rename_tmp"))?;
+    info!("write local file"; "tag" => tag, "file_id" => file_id, "path" => ?path);
     Ok(())
 }
 
@@ -641,9 +685,11 @@ async fn read_local_file(
     path: &Path,
     opt: Either<(u64, u64) /* range */, u64 /* length hint */>,
 ) -> Result<Bytes> {
+    info!("read_local_file"; "tag" => tag, "file_id" => file_id, "path" => ?path, "opt" => ?opt);
     let mut f = fs::File::open(&path)
         .await
-        .table_ctx(file_id, format!("{tag}.open"))?;
+        .table_ctx(file_id, format!("{tag}.open.{path:?}"))
+        .unwrap();
     let data = match opt {
         Either::Left((start_off, end_off)) => {
             if start_off > 0 {
@@ -651,7 +697,7 @@ async fn read_local_file(
                     .await
                     .table_ctx(file_id, format!("{tag}.seek"))?;
             }
-            let mut buf = Vec::with_capacity((end_off - start_off) as usize);
+            let mut buf = vec![0; (end_off - start_off) as usize];
             f.read_exact(&mut buf)
                 .await
                 .table_ctx(file_id, format!("{tag}.read_range"))?;
@@ -721,7 +767,8 @@ impl S3Fifo {
         }
     }
 
-    pub async fn read(&self, item: FifoItem, mut guard: FileSegmentGuard) -> Result<()> {
+    pub async fn read(&self, item: FifoItem, guard: &mut FileSegmentGuard) -> Result<()> {
+        let ident = item.ident.clone();
         if item.ident.size() > self.small_queue.capacity() as u64 / 2 {
             return Err(Error::Other(format!(
                 "too large item, ident: {:?}, size: {}",
@@ -734,19 +781,18 @@ impl S3Fifo {
         } else {
             guard.freq = 0;
             if self.is_in_ghost(&item.ident).await {
-                self.insert_main(item, guard).await
+                self.insert_main(item, guard).await;
             } else {
-                self.insert_small(item, guard).await
+                self.insert_small(item, guard).await;
             }
         }
+        info!("read segment"; "ident" => %ident, "pos" => ?guard.pos, "freq" => guard.freq);
         Ok(())
     }
 
-    async fn insert_small(&self, item: FifoItem, mut guard: FileSegmentGuard) {
+    async fn insert_small(&self, item: FifoItem, guard: &mut FileSegmentGuard) {
         guard.pos = FifoItemPos::Small;
         let tail_opt = self.small_queue.push(item);
-        drop(guard);
-
         self.evict_small(tail_opt).await;
     }
 
@@ -763,7 +809,7 @@ impl S3Fifo {
             let mut guard = tail.lock().await;
             debug_assert_matches!(guard.pos, FifoItemPos::Small);
             if guard.freq > 1 {
-                self.insert_main(tail, guard).await;
+                self.insert_main(tail, &mut guard).await;
             } else {
                 self.insert_ghost(tail.ident.clone()).await;
                 guard.pos = FifoItemPos::Out;
@@ -778,10 +824,9 @@ impl S3Fifo {
     }
 
     #[async_recursion]
-    async fn insert_main(&self, item: FifoItem, mut guard: FileSegmentGuard) {
+    async fn insert_main(&self, item: FifoItem, guard: &mut FileSegmentGuard) {
         guard.pos = FifoItemPos::Main;
         let tail_opt = self.main_queue.push(item);
-        drop(guard);
         self.evict_main(tail_opt).await;
     }
 
@@ -799,7 +844,7 @@ impl S3Fifo {
             debug_assert_matches!(guard.pos, FifoItemPos::Main);
             if guard.freq > 0 {
                 guard.freq -= 1;
-                self.insert_main(tail, guard).await;
+                self.insert_main(tail, &mut guard).await;
             } else {
                 guard.pos = FifoItemPos::Out;
                 drop(guard);
@@ -902,14 +947,16 @@ fn split_to_segments(
     segment_size: u64,
 ) -> Vec<FileSegmentIdent> {
     let (seg_start, seg_end) = align_to_segment_size(start_off, end_off, total_size, segment_size);
-    (seg_start..seg_end)
+    let mut segs = (seg_start..seg_end)
         .step_by(segment_size as usize)
         .map(|start| FileSegmentIdent {
             file_id,
             start_off: start,
             end_off: start + segment_size,
         })
-        .collect()
+        .collect::<Vec<_>>();
+    segs.last_mut().map(|seg| seg.end_off = seg_end);
+    segs
 }
 
 #[cfg(test)]
@@ -921,6 +968,7 @@ mod tests {
         let segment_size = 10;
         let cases = vec![
             // start_off, end_off, segment_size, expected
+            (0, 1, 100, (0, 10)),
             (0, 10, 100, (0, 10)),
             (0, 5, 100, (0, 10)),
             (0, 15, 100, (0, 20)),

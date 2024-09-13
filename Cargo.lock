@@ -8093,6 +8093,7 @@ dependencies = [
  "perfcnt",
  "procinfo",
  "profiler",
+ "proptest",
  "protobuf",
  "raft",
  "raft_log_engine",

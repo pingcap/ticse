@@ -21,6 +21,7 @@ mod columnar;
 mod delete_range;
 mod engine_basic;
 mod gc;
+mod ia_file;
 mod load_data;
 mod major_compaction;
 mod merge;
