@@ -19,10 +19,7 @@ use bytes::{Buf, BufMut, Bytes};
 use crossbeam_queue::ArrayQueue;
 use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::GetObjectOptions;
-use tikv_util::{
-    codec::number::{U64_SIZE, U8_SIZE},
-    Either,
-};
+use tikv_util::codec::number::{U64_SIZE, U8_SIZE};
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -165,18 +162,24 @@ impl FileSegmentManager {
     // Note that the `cache_capacity` is not strictly limited for performance. So
     // some additional buffer (maybe 10%) should be reserved on disk.
     pub async fn new(
-        local_dir: PathBuf,
+        local_dir: Option<PathBuf>,
         s3fs: S3Fs,
         cache_capacity: i64,
         segment_size: u64,
     ) -> Result<Self> {
+        let store = if let Some(local_dir) = local_dir {
+            Arc::new(FileDataStore::new(local_dir)) as Arc<dyn DataStore>
+        } else {
+            Arc::new(MemoryDataStore::default()) as Arc<dyn DataStore>
+        };
+
         // 2 x queue length as there are small segments of size less than segment_size.
         let queue_len = cache_capacity * 2 / segment_size as i64;
         let (evict_tx, evict_rx) = mpsc::channel(EVICT_CHANNEL_SIZE);
         let core = Arc::new(FileSegmentManagerCore {
             segment_size,
             s3fs,
-            local_dir,
+            store,
             local_segments: Default::default(),
             footers: Default::default(),
             fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_tx),
@@ -268,7 +271,7 @@ impl FileSegmentManager {
 pub struct FileSegmentManagerCore {
     segment_size: u64,
     s3fs: S3Fs,
-    local_dir: PathBuf,
+    store: Arc<dyn DataStore>,
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
@@ -281,9 +284,7 @@ pub struct FileSegmentManagerCore {
 /// * Should always acquire segment lock first, then operate on `DashMap`.
 impl FileSegmentManagerCore {
     async fn init(&self) -> Result<()> {
-        fs::create_dir_all(&self.local_dir)
-            .await
-            .table_ctx(0, "create_local_path")?;
+        self.store.init().await?;
         // TODO: Scan disk to load local segments and footers.
         Ok(())
     }
@@ -331,7 +332,7 @@ impl FileSegmentManagerCore {
         // been evicted.
         if is_null {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
-            self.save_segment_to_local(&ident, &data).await?;
+            self.save_segment_to_local(&ident, data.clone()).await?;
             Ok(data.slice(
                 (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
             ))
@@ -355,15 +356,10 @@ impl FileSegmentManagerCore {
         Ok(self.s3fs.get_object(file_key, filename, opts).await?)
     }
 
-    async fn save_segment_to_local(&self, ident: &FileSegmentIdent, data: &[u8]) -> Result<()> {
-        write_local_file(
-            "segment",
-            ident.file_id,
-            &self.local_dir,
-            &ident.local_filename(),
-            data,
-        )
-        .await
+    async fn save_segment_to_local(&self, ident: &FileSegmentIdent, data: Bytes) -> Result<()> {
+        self.store
+            .save(ident.file_id, &ident.local_filename(), data)
+            .await
     }
 
     async fn read_segment_from_local(
@@ -372,10 +368,14 @@ impl FileSegmentManagerCore {
         start_off: u64,
         end_off: u64,
     ) -> Result<Bytes> {
-        let filename = ident.local_filename();
-        let path = self.local_dir.join(&filename);
-        let opt = Either::Left((start_off - ident.start_off, end_off - ident.start_off));
-        read_local_file("segment", ident.file_id, &path, opt).await
+        self.store
+            .read(
+                ident.file_id,
+                &ident.local_filename(),
+                start_off - ident.start_off,
+                end_off - ident.start_off,
+            )
+            .await
     }
 
     async fn read_footer(
@@ -386,7 +386,7 @@ impl FileSegmentManagerCore {
         let mut guard = self.footers.get_locked(file_id).await;
         if let Some(footer_info) = guard.as_ref() {
             let (local_info, footer) =
-                FooterInfo::read_from_local(&self.local_dir, footer_info.file_id).await?;
+                FooterInfo::read_from_local(self.store.clone(), footer_info.file_id).await?;
             debug_assert_eq!(local_info, *footer_info);
             Ok((footer, footer_info.file_total_size))
         } else {
@@ -405,7 +405,9 @@ impl FileSegmentManagerCore {
                 ftype,
                 file_total_size: total_size,
             };
-            footer_info.save_to_local(&self.local_dir, &footer).await?;
+            footer_info
+                .save_to_local(self.store.clone(), &footer)
+                .await?;
             *guard = Some(footer_info);
             Ok((footer, total_size))
         }
@@ -437,11 +439,11 @@ impl FileSegmentManagerCore {
                 // to handle the rare condition that a segment was removed in a
                 // very short time just after enqueue.
                 info!("evict segment"; "ident" => %item.ident);
-                let path = self.local_dir.join(item.ident.local_filename());
-                if let Err(err) = fs::remove_file(&path).await {
+                let key = item.ident.local_filename();
+                if let Err(err) = self.store.remove(item.ident.file_id, &key).await {
                     warn!("remove segment file failed";
                         "ident" => %item.ident,
-                        "path" => ?path,
+                        "key" => key,
                         "err" => ?err);
                 }
 
@@ -581,10 +583,12 @@ struct FooterInfo {
 }
 
 impl FooterInfo {
-    async fn read_from_local(base_path: &Path, file_id: u64) -> Result<(Self, Bytes)> {
-        let path = base_path.join(Self::local_filename(file_id));
-        let data =
-            read_local_file("footer", file_id, &path, Either::Right(FOOTER_LEN_HINT)).await?;
+    async fn read_from_local(store: Arc<dyn DataStore>, file_id: u64) -> Result<(Self, Bytes)> {
+        let mut data = Vec::with_capacity(FOOTER_LEN_HINT as usize);
+        store
+            .read_all(file_id, &Self::local_filename(file_id), &mut data)
+            .await?;
+        let data = Bytes::from(data);
 
         // ver + ftype + total_size
         let footer = data.slice(U8_SIZE + U8_SIZE + U64_SIZE..);
@@ -613,7 +617,7 @@ impl FooterInfo {
         Ok((footer_info, footer))
     }
 
-    async fn save_to_local(&self, base_path: &Path, footer: &[u8]) -> Result<()> {
+    async fn save_to_local(&self, store: Arc<dyn DataStore>, footer: &[u8]) -> Result<()> {
         // ver + ftype + total_size + footer
         let mut data = Vec::with_capacity(U8_SIZE + U8_SIZE + U64_SIZE + footer.len());
         data.put_u8(FOOTER_INFO_VER);
@@ -621,14 +625,13 @@ impl FooterInfo {
         data.put_u64_le(self.file_total_size);
         data.put(footer);
 
-        write_local_file(
-            "footer",
-            self.file_id,
-            &base_path,
-            &Self::local_filename(self.file_id),
-            &data,
-        )
-        .await
+        store
+            .save(
+                self.file_id,
+                &Self::local_filename(self.file_id),
+                Bytes::from(data),
+            )
+            .await
     }
 
     #[allow(dead_code)]
@@ -641,66 +644,168 @@ impl FooterInfo {
     }
 }
 
-async fn write_local_file(
-    tag: &str,
-    file_id: u64,
-    dir: &Path,
-    filename: &str,
-    data: &[u8],
-) -> Result<()> {
-    lazy_static::lazy_static! {
-        static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
-    }
+#[async_trait]
+trait DataStore: Send + Sync {
+    async fn init(&self) -> Result<()>;
 
-    let tmp_filename = format!("{}.{}.tmp", filename, TMP_ID.fetch_add(1, Relaxed));
-    let tmp_path = dir.join(tmp_filename);
+    async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
 
-    let mut f = fs::File::create(&tmp_path)
-        .await
-        .table_ctx(file_id, format!("{tag}.create_tmp.{tmp_path:?}"))?;
-    f.write_all(data)
-        .await
-        .table_ctx(file_id, format!("{tag}.write_tmp"))?;
-    let path = dir.join(filename);
-    fs::rename(&tmp_path, &path)
-        .await
-        .table_ctx(file_id, format!("{tag}.rename_tmp"))?;
-    debug!("write local file"; "tag" => tag, "file_id" => file_id, "path" => ?path);
-    Ok(())
+    async fn read_at(&self, file_id: u64, key: &str, offset: u64, buf: &mut [u8]) -> Result<()>;
+
+    async fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes>;
+
+    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()>;
+
+    async fn remove(&self, file_id: u64, key: &str) -> Result<()>;
 }
 
-async fn read_local_file(
-    tag: &str,
-    file_id: u64,
-    path: &Path,
-    opt: Either<(u64, u64) /* range */, u64 /* length hint */>,
-) -> Result<Bytes> {
-    debug!("read_local_file"; "tag" => tag, "file_id" => file_id, "path" => ?path, "opt" => ?opt);
-    let mut f = fs::File::open(&path)
-        .await
-        .table_ctx(file_id, format!("{tag}.open.{path:?}"))?;
-    let data = match opt {
-        Either::Left((start_off, end_off)) => {
-            if start_off > 0 {
-                f.seek(SeekFrom::Start(start_off))
-                    .await
-                    .table_ctx(file_id, format!("{tag}.seek"))?;
-            }
-            let mut buf = vec![0; (end_off - start_off) as usize];
-            f.read_exact(&mut buf)
-                .await
-                .table_ctx(file_id, format!("{tag}.read_range"))?;
-            buf
+struct FileDataStore {
+    dir: PathBuf,
+}
+
+impl FileDataStore {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+}
+
+#[async_trait]
+impl DataStore for FileDataStore {
+    async fn init(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir)
+            .await
+            .table_ctx(0, format!("create_dir.{:?}", self.dir))?;
+        Ok(())
+    }
+
+    async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()> {
+        lazy_static::lazy_static! {
+            static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
         }
-        Either::Right(length_hint) => {
-            let mut buf = Vec::with_capacity(length_hint as usize);
-            f.read_to_end(&mut buf)
+
+        let tmp_filename = format!("{}.{}.tmp", key, TMP_ID.fetch_add(1, Relaxed));
+        let tmp_path = self.dir.join(tmp_filename);
+        let mut f = fs::File::create(&tmp_path)
+            .await
+            .table_ctx(file_id, format!("create_tmp.{key}"))?;
+
+        f.write_all(&data)
+            .await
+            .table_ctx(file_id, format!("write_tmp.{key}"))?;
+
+        let path = self.dir.join(key);
+        fs::rename(&tmp_path, &path)
+            .await
+            .table_ctx(file_id, format!("rename.{key}"))?;
+
+        debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
+        Ok(())
+    }
+
+    async fn read_at(&self, file_id: u64, key: &str, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let path = self.dir.join(key);
+        debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
+        let mut f = fs::File::open(&path)
+            .await
+            .table_ctx(file_id, format!("open.{key}"))?;
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset))
                 .await
-                .table_ctx(file_id, format!("{tag}.read_all"))?;
-            buf
+                .table_ctx(file_id, format!("seek.{key}"))?;
         }
-    };
-    Ok(Bytes::from(data))
+        f.read_exact(buf)
+            .await
+            .table_ctx(file_id, format!("read_exact.{key}"))?;
+        Ok(())
+    }
+
+    async fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes> {
+        let mut buf = vec![0; (end_off - start_off) as usize];
+        self.read_at(file_id, key, start_off, &mut buf).await?;
+        Ok(Bytes::from(buf))
+    }
+
+    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()> {
+        let path = self.dir.join(key);
+        let mut f = fs::File::open(&path)
+            .await
+            .table_ctx(file_id, format!("open.{key}"))?;
+        f.read_to_end(buf)
+            .await
+            .table_ctx(file_id, format!("read_to_end.{key}"))?;
+        Ok(())
+    }
+
+    async fn remove(&self, file_id: u64, key: &str) -> Result<()> {
+        let path = self.dir.join(key);
+        fs::remove_file(&path)
+            .await
+            .table_ctx(file_id, format!("remove.{key}"))?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MemoryDataStore {
+    m: DashMap<String, Bytes>,
+}
+
+impl MemoryDataStore {
+    fn get(&self, key: &str) -> Result<Bytes> {
+        if let Some(data) = self.m.get(key) {
+            Ok(data.clone())
+        } else {
+            Err(Error::Io(format!("key not found in store: {}", key)))
+        }
+    }
+
+    fn get_with_check(&self, key: &str, end_off: u64) -> Result<Bytes> {
+        let data = self.get(key)?;
+        if end_off > data.len() as u64 {
+            return Err(Error::Io(format!(
+                "read out of range, key: {}, end_off: {}, data length: {}",
+                key,
+                end_off,
+                data.len()
+            )));
+        }
+        Ok(data)
+    }
+}
+
+#[async_trait]
+impl DataStore for MemoryDataStore {
+    async fn init(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn save(&self, _file_id: u64, key: &str, data: Bytes) -> Result<()> {
+        self.m.insert(key.to_owned(), data);
+        Ok(())
+    }
+
+    async fn read_at(&self, _file_id: u64, key: &str, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end_off = offset + buf.len() as u64;
+        let data = self.get_with_check(key, end_off)?;
+        buf.copy_from_slice(&data[offset as usize..end_off as usize]);
+        Ok(())
+    }
+
+    async fn read(&self, _file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes> {
+        let data = self.get_with_check(key, end_off)?;
+        Ok(data.slice(start_off as usize..end_off as usize))
+    }
+
+    async fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()> {
+        let data = self.m.get(key).unwrap().clone();
+        buf.extend_from_slice(&data);
+        Ok(())
+    }
+
+    async fn remove(&self, _file_id: u64, key: &str) -> Result<()> {
+        self.m.remove(key);
+        Ok(())
+    }
 }
 
 // Lifecycle of a segment:
@@ -946,7 +1051,9 @@ fn split_to_segments(
             end_off: start + segment_size,
         })
         .collect::<Vec<_>>();
-    segs.last_mut().map(|seg| seg.end_off = seg_end);
+    if let Some(last) = segs.last_mut() {
+        last.end_off = seg_end;
+    }
     segs
 }
 

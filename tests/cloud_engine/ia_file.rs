@@ -6,6 +6,7 @@ use kvengine::{
     table::{file::File, ia_file::FileSegmentManager},
 };
 use proptest::prelude::*;
+use rstest::rstest;
 use test_cloud_server::oss::prepare_dfs;
 use test_util::init_log_for_test;
 
@@ -22,8 +23,10 @@ prop_compose! {
     }
 }
 
-#[test]
-fn test_ia_file() {
+#[rstest]
+#[case(true)]
+#[case::in_memory(false)]
+fn test_ia_file(#[case] in_memory: bool) {
     init_log_for_test();
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
@@ -51,7 +54,7 @@ fn test_ia_file() {
         .await
         .unwrap();
 
-        let local_path = temp_dir.join("ia");
+        let local_path = (!in_memory).then(|| temp_dir.join("ia"));
         let mgr = FileSegmentManager::new(local_path, s3fs.clone(), 1000, 10)
             .await
             .unwrap();
