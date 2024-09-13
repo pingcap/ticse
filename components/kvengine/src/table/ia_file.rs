@@ -15,7 +15,7 @@ use std::{
 
 use async_recursion::async_recursion;
 use async_trait::async_trait;
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crossbeam_queue::ArrayQueue;
 use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::GetObjectOptions;
@@ -93,19 +93,21 @@ impl File for IaFile {
     }
 
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
-        if off + length as u64 == self.size && length <= self.footer.len() {
+        let end_off = off + length as u64;
+        if end_off == self.size && length <= self.footer.len() {
             return self.footer(length);
         }
 
         self.mgr
-            .read_range(self.id, self.ftype, off, off + length as u64, self.size)
+            .read_range(self.id, self.ftype, off, end_off, self.size)
             .await
     }
 
-    async fn read_at_async(&self, mut buf: &mut [u8], offset: u64) -> Result<()> {
+    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         let buf_len = buf.len();
-        if offset + buf_len as u64 == self.size && buf_len <= self.footer.len() {
-            buf.put(self.footer(buf_len)?);
+        let end_off = offset + buf_len as u64;
+        if end_off == self.size && buf_len <= self.footer.len() {
+            buf.copy_from_slice(&self.footer(buf_len)?);
             return Ok(());
         }
 
@@ -214,24 +216,14 @@ impl FileSegmentManager {
         let mut segments =
             split_to_segments(file_id, start_off, end_off, total_size, self.segment_size);
         if segments.len() == 1 {
-            return self
-                .read_segment(segments.pop().unwrap(), ftype, start_off, end_off)
-                .await;
+            let mut buf = vec![0; (end_off - start_off) as usize];
+            self.read_segment_at(segments.pop().unwrap(), ftype, &mut buf, start_off)
+                .await?;
+            Ok(Bytes::from(buf))
+        } else {
+            self.read_from_multi_segments(ftype, start_off, end_off, segments)
+                .await
         }
-
-        let mut handles = Vec::with_capacity(segments.len());
-        for ident in segments {
-            let mgr = self.clone();
-            handles.push(tokio::spawn(async move {
-                mgr.read_segment(ident, ftype, start_off, end_off).await
-            }));
-        }
-        let mut buf = Vec::with_capacity((end_off - start_off) as usize);
-        for h in handles {
-            let seg = h.await.unwrap()?;
-            buf.put(seg);
-        }
-        Ok(Bytes::from(buf))
     }
 
     async fn read_range_at(
@@ -246,25 +238,50 @@ impl FileSegmentManager {
         let mut segments =
             split_to_segments(file_id, start_off, end_off, total_size, self.segment_size);
         if segments.len() == 1 {
-            let seg = self
-                .read_segment(segments.pop().unwrap(), ftype, start_off, end_off)
+            self.read_segment_at(segments.pop().unwrap(), ftype, &mut buf, start_off)
                 .await?;
-            buf.put(seg);
-            return Ok(());
+        } else {
+            let data = self
+                .read_from_multi_segments(ftype, start_off, end_off, segments)
+                .await?;
+            buf.copy_from_slice(&data);
         }
+        Ok(())
+    }
 
-        let mut handles = Vec::with_capacity(segments.len());
-        for ident in segments {
+    async fn read_from_multi_segments(
+        &self,
+        ftype: FileType,
+        start_off: u64,
+        end_off: u64,
+        segments: Vec<FileSegmentIdent>,
+    ) -> Result<Bytes> {
+        let mut buf = BytesMut::new();
+        buf.resize((end_off - start_off) as usize, 0);
+
+        let segments_len = segments.len();
+        let mut handles = Vec::with_capacity(segments_len);
+        let mut buf_head = buf.split_to(0);
+        for (idx, ident) in segments.into_iter().enumerate() {
+            let seg_start_off = if idx == 0 { start_off } else { ident.start_off };
+            let seg_end_off = if idx == segments_len - 1 {
+                end_off
+            } else {
+                ident.end_off
+            };
+            let mut seg_buf = buf.split_to((seg_end_off - seg_start_off) as usize);
             let mgr = self.clone();
             handles.push(tokio::spawn(async move {
-                mgr.read_segment(ident, ftype, start_off, end_off).await
+                mgr.read_segment_at(ident, ftype, seg_buf.as_mut(), seg_start_off)
+                    .await
+                    .map(|_| seg_buf)
             }));
         }
         for h in handles {
             let seg = h.await.unwrap()?;
-            buf.put(seg);
+            buf_head.unsplit(seg)
         }
-        Ok(())
+        Ok(buf_head.freeze())
     }
 }
 
@@ -290,16 +307,15 @@ impl FileSegmentManagerCore {
     }
 
     // `start_off` & `end_off` are absolute offsets of the file.
-    async fn read_segment(
+    async fn read_segment_at(
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
+        buf: &mut [u8],
         start_off: u64,
-        end_off: u64,
-    ) -> Result<Bytes> {
-        let start_off = cmp::max(start_off, ident.start_off);
-        let end_off = cmp::min(end_off, ident.end_off);
-        if start_off >= end_off {
+    ) -> Result<()> {
+        let end_off = start_off + buf.len() as u64;
+        if start_off >= end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
                 false,
                 "invalid range, segment {:?}, range: {}-{}",
@@ -332,13 +348,13 @@ impl FileSegmentManagerCore {
         // been evicted.
         if is_null {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
-            self.save_segment_to_local(&ident, data.clone()).await?;
-            Ok(data.slice(
+            buf.copy_from_slice(&data.slice(
                 (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
-            ))
+            ));
+            self.save_segment_to_local(&ident, data).await?;
+            Ok(())
         } else {
-            self.read_segment_from_local(&ident, start_off, end_off)
-                .await
+            self.read_segment_from_local(&ident, buf, start_off).await
         }
     }
 
@@ -365,15 +381,15 @@ impl FileSegmentManagerCore {
     async fn read_segment_from_local(
         &self,
         ident: &FileSegmentIdent,
+        buf: &mut [u8],
         start_off: u64,
-        end_off: u64,
-    ) -> Result<Bytes> {
+    ) -> Result<()> {
         self.store
-            .read(
+            .read_at(
                 ident.file_id,
                 &ident.local_filename(),
+                buf,
                 start_off - ident.start_off,
-                end_off - ident.start_off,
             )
             .await
     }
@@ -650,7 +666,7 @@ trait DataStore: Send + Sync {
 
     async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
 
-    async fn read_at(&self, file_id: u64, key: &str, offset: u64, buf: &mut [u8]) -> Result<()>;
+    async fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<()>;
 
     async fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes>;
 
@@ -702,7 +718,7 @@ impl DataStore for FileDataStore {
         Ok(())
     }
 
-    async fn read_at(&self, file_id: u64, key: &str, offset: u64, buf: &mut [u8]) -> Result<()> {
+    async fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<()> {
         let path = self.dir.join(key);
         debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
         let mut f = fs::File::open(&path)
@@ -721,7 +737,7 @@ impl DataStore for FileDataStore {
 
     async fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes> {
         let mut buf = vec![0; (end_off - start_off) as usize];
-        self.read_at(file_id, key, start_off, &mut buf).await?;
+        self.read_at(file_id, key, &mut buf, start_off).await?;
         Ok(Bytes::from(buf))
     }
 
@@ -784,7 +800,7 @@ impl DataStore for MemoryDataStore {
         Ok(())
     }
 
-    async fn read_at(&self, _file_id: u64, key: &str, offset: u64, buf: &mut [u8]) -> Result<()> {
+    async fn read_at(&self, _file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<()> {
         let end_off = offset + buf.len() as u64;
         let data = self.get_with_check(key, end_off)?;
         buf.copy_from_slice(&data[offset as usize..end_off as usize]);
