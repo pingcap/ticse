@@ -2,11 +2,13 @@
 
 use std::{
     assert_matches::debug_assert_matches,
-    cmp, fmt,
+    cmp,
+    collections::HashMap,
+    fmt,
     hash::Hash,
     io::SeekFrom,
     ops,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
         Arc,
@@ -117,6 +119,7 @@ impl File for IaFile {
     }
 }
 
+#[repr(C)]
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct FileSegmentIdent {
     file_id: u64,
@@ -138,6 +141,23 @@ impl FileSegmentIdent {
 
     fn local_filename(&self) -> String {
         format!("{}-{}-{}.seg", self.file_id, self.start_off, self.end_off)
+    }
+
+    fn parse_local_filename(filename: &str) -> Option<Self> {
+        let parts: Option<Vec<u64>> = filename
+            .strip_suffix(".seg")?
+            .split('-')
+            .map(|x| x.parse::<u64>().ok())
+            .collect();
+        let parts = parts?;
+        (parts.len() == 3).then(|| {
+            let (file_id, start_off, end_off) = (parts[0], parts[1], parts[2]);
+            Self {
+                file_id,
+                start_off,
+                end_off,
+            }
+        })
     }
 }
 
@@ -302,7 +322,36 @@ pub struct FileSegmentManagerCore {
 impl FileSegmentManagerCore {
     async fn init(&self) -> Result<()> {
         self.store.init().await?;
-        // TODO: Scan disk to load local segments and footers.
+        let mut entries = self.store.scan().await?;
+        if let Some(footers) = entries.remove("footer") {
+            self.init_footers(footers).await?;
+        }
+        if let Some(segments) = entries.remove("seg") {
+            self.init_segments(segments).await?;
+        }
+        Ok(())
+    }
+
+    async fn init_footers(&self, keys: Vec<String>) -> Result<()> {
+        for k in keys {
+            if let Some(file_id) = FooterInfo::parse_local_filename(&k) {
+                let (footer_info, _) =
+                    FooterInfo::read_from_local(self.store.clone(), file_id).await?;
+                self.footers.get_locked(file_id).await.replace(footer_info);
+            }
+        }
+        Ok(())
+    }
+
+    async fn init_segments(&self, keys: Vec<String>) -> Result<()> {
+        for k in keys {
+            if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
+                let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
+                self.fifo
+                    .read(FifoItem { ident, segment }, &mut guard)
+                    .await?;
+            }
+        }
         Ok(())
     }
 
@@ -650,13 +699,14 @@ impl FooterInfo {
             .await
     }
 
-    #[allow(dead_code)]
-    async fn scan_local(_base_path: &Path) -> Result<Vec<Self>> {
-        todo!()
-    }
-
     fn local_filename(file_id: u64) -> String {
         format!("{}.footer", file_id)
+    }
+
+    fn parse_local_filename(filename: &str) -> Option<u64> {
+        filename
+            .strip_suffix(".footer")
+            .and_then(|s| s.parse().ok())
     }
 }
 
@@ -673,6 +723,8 @@ trait DataStore: Send + Sync {
     async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()>;
 
     async fn remove(&self, file_id: u64, key: &str) -> Result<()>;
+
+    async fn scan(&self) -> Result<HashMap<String /* suffic */, Vec<String> /* keys */>>;
 }
 
 struct FileDataStore {
@@ -759,6 +811,22 @@ impl DataStore for FileDataStore {
             .table_ctx(file_id, format!("remove.{key}"))?;
         Ok(())
     }
+
+    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        let mut entries = fs::read_dir(&self.dir)
+            .await
+            .table_ctx(0, format!("read_dir.{:?}", self.dir))?;
+        let mut map = HashMap::new();
+        while let Some(entry) = entries.next_entry().await.table_ctx(0, "next_entry")? {
+            let path = entry.path();
+            if path.is_file() {
+                let key = path.file_name().unwrap().to_str().unwrap().to_owned();
+                let suffix = path.extension().unwrap().to_str().unwrap().to_owned();
+                map.entry(suffix).or_insert_with(Vec::new).push(key);
+            }
+        }
+        Ok(map)
+    }
 }
 
 #[derive(Default)]
@@ -821,6 +889,10 @@ impl DataStore for MemoryDataStore {
     async fn remove(&self, _file_id: u64, key: &str) -> Result<()> {
         self.m.remove(key);
         Ok(())
+    }
+
+    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        Ok(HashMap::new())
     }
 }
 
@@ -1099,5 +1171,47 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn test_file_segment_ident() {
+        let ident = FileSegmentIdent {
+            file_id: 1,
+            start_off: 10,
+            end_off: 20,
+        };
+        let fingerprint = ident.fingerprint();
+        assert_eq!(ident.size(), 10);
+        assert_eq!(fingerprint, 17319032);
+        assert_eq!(ident.local_filename(), "1-10-20.seg");
+        assert_eq!(
+            FileSegmentIdent::parse_local_filename(&ident.local_filename()).as_ref(),
+            Some(&ident)
+        );
+
+        assert_eq!(
+            FileSegmentIdent {
+                file_id: 1,
+                start_off: 10,
+                end_off: 20
+            }
+            .fingerprint(),
+            fingerprint
+        );
+        assert_ne!(
+            FileSegmentIdent {
+                file_id: 1,
+                start_off: 11,
+                end_off: 20
+            }
+            .fingerprint(),
+            fingerprint
+        );
+    }
+
+    #[test]
+    fn test_footer_info() {
+        assert_eq!(FooterInfo::local_filename(1), "1.footer");
+        assert_eq!(FooterInfo::parse_local_filename("1.footer"), Some(1));
     }
 }
