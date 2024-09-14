@@ -66,7 +66,7 @@ pub struct CheckTableArgs {
     /// Effective only when `all` is true.
     #[clap(long)]
     pub starts_from_keyspace_id: Option<u32>,
-    /// Effective for partition id as well.
+    /// Effective only on first keyspace. Used as partition id as well.
     #[clap(long)]
     pub starts_from_table_id: Option<i64>,
 }
@@ -138,7 +138,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         TxnChunkManagerConfig::default(),
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
-    let keyspace_ids = if config.all {
+    let mut keyspace_ids = if config.all {
         let mut all_keyspace_ids = vec![];
         let skip_keyspace_ids: HashSet<u32> =
             HashSet::from_iter(config.skip_keyspace_ids.iter().copied());
@@ -162,6 +162,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     } else {
         config.keyspace_ids.clone()
     };
+    keyspace_ids.sort_unstable();
     let keyspace_id = keyspace_ids[0];
     let restore_conf = RestoreConfig {
         security: config.security.clone(),
@@ -186,7 +187,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     } else {
         cluster_backup.backup_ts
     };
-    for keyspace_id in keyspace_ids {
+    for (idx, keyspace_id) in keyspace_ids.into_iter().enumerate() {
         cluster.reset_keyspace(keyspace_id, keyspace_id).unwrap();
         let kv = cluster.get_kvengine();
         let shards = cluster.get_shard_metas_before_flush();
@@ -200,7 +201,12 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         ));
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
-        let tasks = create_check_table_tasks(dbs, args.starts_from_table_id);
+        let starts_from_table_id = if idx == 0 {
+            args.starts_from_table_id
+        } else {
+            None
+        };
+        let tasks = create_check_table_tasks(dbs, starts_from_table_id);
         for task in tasks {
             info!("check table {:?}", task);
             run_task(
