@@ -142,7 +142,7 @@ impl CachedRegionInfoManager {
                     "region_id" => region_id,
                 );
                 let _ = g.remove(&region_id);
-            },
+            }
             Err(e) => {
                 info!(
                     "remove_cached_region_info22 error";
