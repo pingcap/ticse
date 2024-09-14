@@ -670,7 +670,7 @@ impl SnapAccessCore {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
             if mem_tbl.data_max_ts() > since_ts {
-                iters.push(mem_tbl.get_cf(WRITE_CF).new_iterator(false));
+                iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
             }
         }
         for l0 in &self.data.l0_tbls {
