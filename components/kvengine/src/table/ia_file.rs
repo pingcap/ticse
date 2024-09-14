@@ -35,20 +35,20 @@ use crate::{
     IoContext,
 };
 
-// The channel size should not be too large. Otherwise, if prepare is faster
+// The channel size should not be too large. Otherwise, if enqueue is faster
 // than evict worker, the capacity of the cache will be exceeded.
 const EVICT_CHANNEL_SIZE: usize = 32;
 
 /// Infrequent Access File.
 ///
 /// Used for the scene where the data is infrequently accessed. The files are
-/// not always kept in local disk, but used some limited capacity through the
-/// S3-FIFO algorithm to improve the efficiency of the capacity.
+/// not always kept in local disk/memory, but used some limited capacity through
+/// the S3-FIFO algorithm to improve the efficiency of the capacity.
 ///
 /// If the file is not exist in the local disk, it will be downloaded from the
 /// remote storage.
 ///
-/// It's a tradeoff between the latency and the cost of local disk.
+/// It's a tradeoff between the latency and the cost of local disk/memory.
 ///
 /// See https://github.com/tidbcloud/cloud-storage-engine/issues/1710 for more details.
 pub struct IaFile {
@@ -119,6 +119,31 @@ impl File for IaFile {
     }
 }
 
+// There are two kinds of read methods, `read` and `read_at`, and have different
+// efficiency on different condition.
+// `ReadOption` help to handle these two kinds uniformly to reduce memory copy &
+// duplicated codes.
+enum ReadOption<'a> {
+    Read { start_off: u64, end_off: u64 },
+    ReadAt { buf: &'a mut [u8], offset: u64 },
+}
+
+impl<'a> ReadOption<'a> {
+    fn start_off(&self) -> u64 {
+        match self {
+            ReadOption::Read { start_off, .. } => *start_off,
+            ReadOption::ReadAt { offset, .. } => *offset,
+        }
+    }
+
+    fn end_off(&self) -> u64 {
+        match self {
+            ReadOption::Read { end_off, .. } => *end_off,
+            ReadOption::ReadAt { buf, offset } => *offset + buf.len() as u64,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct FileSegmentIdent {
@@ -182,7 +207,7 @@ impl ops::Deref for FileSegmentManager {
 
 impl FileSegmentManager {
     // Note that the `cache_capacity` is not strictly limited for performance. So
-    // some additional buffer (maybe 10%) should be reserved on disk.
+    // some additional buffer (maybe 10%) should be reserved.
     pub async fn new(
         local_dir: Option<PathBuf>,
         s3fs: S3Fs,
@@ -190,13 +215,13 @@ impl FileSegmentManager {
         segment_size: u64,
     ) -> Result<Self> {
         let store = if let Some(local_dir) = local_dir {
-            Arc::new(FileDataStore::new(local_dir)) as Arc<dyn DataStore>
+            Arc::new(LocalFileStore::new(local_dir)) as Arc<dyn LocalStore>
         } else {
-            Arc::new(MemoryDataStore::default()) as Arc<dyn DataStore>
+            Arc::new(LocalMemoryStore::default()) as Arc<dyn LocalStore>
         };
 
-        // 2 x queue length as there are small segments of size less than segment_size.
-        let queue_len = cache_capacity * 2 / segment_size as i64;
+        // 4 x queue length as there are fragments of size less than segment_size.
+        let queue_len = cache_capacity * 4 / segment_size as i64;
         let (evict_tx, evict_rx) = mpsc::channel(EVICT_CHANNEL_SIZE);
         let core = Arc::new(FileSegmentManagerCore {
             segment_size,
@@ -236,10 +261,14 @@ impl FileSegmentManager {
         let mut segments =
             split_to_segments(file_id, start_off, end_off, total_size, self.segment_size);
         if segments.len() == 1 {
-            let mut buf = vec![0; (end_off - start_off) as usize];
-            self.read_segment_at(segments.pop().unwrap(), ftype, &mut buf, start_off)
-                .await?;
-            Ok(Bytes::from(buf))
+            Ok(self
+                .read_segment(
+                    segments.pop().unwrap(),
+                    ftype,
+                    ReadOption::Read { start_off, end_off },
+                )
+                .await?
+                .unwrap())
         } else {
             self.read_from_multi_segments(ftype, start_off, end_off, segments)
                 .await
@@ -250,7 +279,7 @@ impl FileSegmentManager {
         &self,
         file_id: u64,
         ftype: FileType,
-        mut buf: &mut [u8],
+        buf: &mut [u8],
         start_off: u64,
         total_size: u64,
     ) -> Result<()> {
@@ -258,8 +287,15 @@ impl FileSegmentManager {
         let mut segments =
             split_to_segments(file_id, start_off, end_off, total_size, self.segment_size);
         if segments.len() == 1 {
-            self.read_segment_at(segments.pop().unwrap(), ftype, &mut buf, start_off)
-                .await?;
+            self.read_segment(
+                segments.pop().unwrap(),
+                ftype,
+                ReadOption::ReadAt {
+                    buf,
+                    offset: start_off,
+                },
+            )
+            .await?;
         } else {
             let data = self
                 .read_from_multi_segments(ftype, start_off, end_off, segments)
@@ -292,9 +328,16 @@ impl FileSegmentManager {
             let mut seg_buf = buf.split_to((seg_end_off - seg_start_off) as usize);
             let mgr = self.clone();
             handles.push(tokio::spawn(async move {
-                mgr.read_segment_at(ident, ftype, seg_buf.as_mut(), seg_start_off)
-                    .await
-                    .map(|_| seg_buf)
+                mgr.read_segment(
+                    ident,
+                    ftype,
+                    ReadOption::ReadAt {
+                        buf: seg_buf.as_mut(),
+                        offset: seg_start_off,
+                    },
+                )
+                .await
+                .map(|_| seg_buf)
             }));
         }
         for h in handles {
@@ -321,7 +364,7 @@ impl FileSegmentManager {
 pub struct FileSegmentManagerCore {
     segment_size: u64,
     s3fs: S3Fs,
-    store: Arc<dyn DataStore>,
+    store: Arc<dyn LocalStore>,
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
@@ -369,14 +412,13 @@ impl FileSegmentManagerCore {
     }
 
     // `start_off` & `end_off` are absolute offsets of the file.
-    async fn read_segment_at(
+    async fn read_segment(
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
-        buf: &mut [u8],
-        start_off: u64,
-    ) -> Result<()> {
-        let end_off = start_off + buf.len() as u64;
+        opt: ReadOption<'_>,
+    ) -> Result<Option<Bytes>> {
+        let (start_off, end_off) = (opt.start_off(), opt.end_off());
         if start_off >= end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
                 false,
@@ -410,13 +452,20 @@ impl FileSegmentManagerCore {
         // been evicted.
         if is_null {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
-            buf.copy_from_slice(&data.slice(
+            self.save_segment_to_local(&ident, data.clone()).await?;
+
+            let seg_data = data.slice(
                 (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
-            ));
-            self.save_segment_to_local(&ident, data).await?;
-            Ok(())
+            );
+            match opt {
+                ReadOption::Read { .. } => Ok(Some(seg_data)),
+                ReadOption::ReadAt { buf, .. } => {
+                    buf.copy_from_slice(&seg_data);
+                    Ok(None)
+                }
+            }
         } else {
-            self.read_segment_from_local(&ident, buf, start_off).await
+            self.read_segment_from_local(&ident, opt).await
         }
     }
 
@@ -443,17 +492,31 @@ impl FileSegmentManagerCore {
     async fn read_segment_from_local(
         &self,
         ident: &FileSegmentIdent,
-        buf: &mut [u8],
-        start_off: u64,
-    ) -> Result<()> {
-        self.store
-            .read_at(
-                ident.file_id,
-                &ident.local_filename(),
-                buf,
-                start_off - ident.start_off,
-            )
-            .await
+        opt: ReadOption<'_>,
+    ) -> Result<Option<Bytes>> {
+        match opt {
+            ReadOption::Read { start_off, end_off } => Ok(Some(
+                self.store
+                    .read(
+                        ident.file_id,
+                        &ident.local_filename(),
+                        start_off - ident.start_off,
+                        end_off - ident.start_off,
+                    )
+                    .await?,
+            )),
+            ReadOption::ReadAt { buf, offset } => {
+                self.store
+                    .read_at(
+                        ident.file_id,
+                        &ident.local_filename(),
+                        buf,
+                        offset - ident.start_off,
+                    )
+                    .await?;
+                Ok(None)
+            }
+        }
     }
 
     async fn read_footer(
@@ -661,7 +724,7 @@ struct FooterInfo {
 }
 
 impl FooterInfo {
-    async fn read_from_local(store: Arc<dyn DataStore>, file_id: u64) -> Result<(Self, Bytes)> {
+    async fn read_from_local(store: Arc<dyn LocalStore>, file_id: u64) -> Result<(Self, Bytes)> {
         let mut data = Vec::with_capacity(FOOTER_LEN_HINT as usize);
         store
             .read_all(file_id, &Self::local_filename(file_id), &mut data)
@@ -695,7 +758,7 @@ impl FooterInfo {
         Ok((footer_info, footer))
     }
 
-    async fn save_to_local(&self, store: Arc<dyn DataStore>, footer: &[u8]) -> Result<()> {
+    async fn save_to_local(&self, store: Arc<dyn LocalStore>, footer: &[u8]) -> Result<()> {
         // ver + ftype + total_size + footer
         let mut data = Vec::with_capacity(U8_SIZE + U8_SIZE + U64_SIZE + footer.len());
         data.put_u8(FOOTER_INFO_VER);
@@ -724,7 +787,7 @@ impl FooterInfo {
 }
 
 #[async_trait]
-trait DataStore: Send + Sync {
+trait LocalStore: Send + Sync {
     async fn init(&self) -> Result<()>;
 
     async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
@@ -740,18 +803,18 @@ trait DataStore: Send + Sync {
     async fn scan(&self) -> Result<HashMap<String /* suffic */, Vec<String> /* keys */>>;
 }
 
-struct FileDataStore {
+struct LocalFileStore {
     dir: PathBuf,
 }
 
-impl FileDataStore {
+impl LocalFileStore {
     fn new(dir: PathBuf) -> Self {
         Self { dir }
     }
 }
 
 #[async_trait]
-impl DataStore for FileDataStore {
+impl LocalStore for LocalFileStore {
     async fn init(&self) -> Result<()> {
         fs::create_dir_all(&self.dir)
             .await
@@ -843,11 +906,11 @@ impl DataStore for FileDataStore {
 }
 
 #[derive(Default)]
-struct MemoryDataStore {
+struct LocalMemoryStore {
     m: DashMap<String, Bytes>,
 }
 
-impl MemoryDataStore {
+impl LocalMemoryStore {
     fn get(&self, key: &str) -> Result<Bytes> {
         if let Some(data) = self.m.get(key) {
             Ok(data.clone())
@@ -871,7 +934,7 @@ impl MemoryDataStore {
 }
 
 #[async_trait]
-impl DataStore for MemoryDataStore {
+impl LocalStore for LocalMemoryStore {
     async fn init(&self) -> Result<()> {
         Ok(())
     }
