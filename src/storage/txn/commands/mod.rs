@@ -753,6 +753,9 @@ impl Command {
         if self.command_ext().is_sys_cmd() {
             return CommandPri::High;
         }
+        if let Command::TxnFile(_) = self {
+            return CommandPri::Low;
+        }
         self.command_ext().get_ctx().get_priority()
     }
 

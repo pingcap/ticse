@@ -268,6 +268,9 @@ struct SchedulerInner<L: LockManager> {
     // high priority commands and system commands will be delivered to this pool
     high_priority_pool: SchedPool,
 
+    // low priority pool for high throughput but latency insensitive workloads.
+    low_priority_pool: SchedPool,
+
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
 
@@ -464,11 +467,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 "sched-worker-pool",
             ),
             high_priority_pool: SchedPool::new(
-                engine,
+                engine.clone(),
                 std::cmp::max(1, config.scheduler_worker_pool_size / 2),
-                reporter,
+                reporter.clone(),
                 feature_gate.clone(),
                 "sched-high-pri-pool",
+            ),
+            low_priority_pool: SchedPool::new(
+                engine,
+                std::cmp::max(1, config.scheduler_worker_pool_size / 4),
+                reporter,
+                feature_gate.clone(),
+                "sched-low-pri-pool",
             ),
             lock_mgr,
             concurrency_manager,
@@ -687,10 +697,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     // pub for test
     pub fn get_sched_pool(&self, priority: CommandPri) -> &SchedPool {
-        if priority == CommandPri::High {
-            &self.inner.high_priority_pool
-        } else {
-            &self.inner.worker_pool
+        match priority {
+            CommandPri::Normal => &self.inner.worker_pool,
+            CommandPri::High => &self.inner.high_priority_pool,
+            CommandPri::Low => &self.inner.low_priority_pool,
         }
     }
 
@@ -1768,7 +1778,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut start = Instant::now();
         sched
             .clone()
-            .get_sched_pool(cmd.priority())
+            .get_sched_pool(CommandPri::Low)
             .pool
             .spawn(async move {
                 let region_id = cmd.ctx().get_region_id();
