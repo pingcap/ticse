@@ -3099,6 +3099,7 @@ where
                 new_ver,
             );
             self.set_shard_ver(new_ver);
+            write_peer_region_meta_version(preprocess_wb, self.region_id, new_ver)?;
             for req in requests {
                 let region_id = req.get_new_region_id();
                 write_peer_region_meta_version(preprocess_wb, region_id, new_ver)?;
