@@ -270,6 +270,10 @@ impl BlobTable {
     pub fn min_blob_size(&self) -> u32 {
         self.footer.min_blob_size
     }
+
+    pub const fn footer_size() -> usize {
+        BLOB_TABLE_FOOTER_SIZE
+    }
 }
 
 impl BoundedDataSet for BlobTable {

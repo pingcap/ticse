@@ -30,6 +30,8 @@ use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
 use crate::table::{
+    blobtable::blobtable::BlobTable,
+    columnar::{ColumnarFileFooter, SchemaFileFooter},
     sstable::{L0Table, SsTable},
     TxnChunk,
 };
@@ -166,10 +168,10 @@ impl FileType {
         match self {
             FileType::Sst => std::cmp::max(SsTable::footer_size(), L0Table::footer_size()),
             FileType::TxnChunk => TxnChunk::footer_size(),
-            FileType::Schema => todo!(),
-            FileType::Columnar => todo!(),
-            FileType::Blob => todo!(),
-            FileType::VectorIndex => todo!(),
+            FileType::Schema => SchemaFileFooter::footer_size(),
+            FileType::Columnar => ColumnarFileFooter::compute_size(),
+            FileType::Blob => BlobTable::footer_size(),
+            FileType::VectorIndex => unimplemented!(), // TODO
         }
     }
 }

@@ -124,7 +124,7 @@ impl ColumnarFileFooter {
         buf.put_u32_le(self.magic);
     }
 
-    pub fn compute_size() -> usize {
+    pub const fn compute_size() -> usize {
         4 + 4 + 1 + 1 + 2 + 4
     }
 }
