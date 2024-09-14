@@ -3,7 +3,10 @@
 use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
-    table::{file::File, ia_file::FileSegmentManager},
+    table::{
+        file::File,
+        ia_file::{FileSegmentIdent, FileSegmentManager},
+    },
 };
 use proptest::prelude::*;
 use rstest::rstest;
@@ -26,7 +29,7 @@ prop_compose! {
 #[rstest]
 #[case(true)]
 #[case::in_memory(false)]
-fn test_ia_file(#[case] in_memory: bool) {
+fn test_read(#[case] in_memory: bool) {
     init_log_for_test();
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
@@ -81,6 +84,84 @@ fn test_ia_file(#[case] in_memory: bool) {
         let mut buf = vec![0; (end_off-start_off) as usize];
         runtime.block_on(ia_file.read_at_async(&mut buf, start_off)).unwrap();
         prop_assert_eq!(buf, expected.chunk());
+    });
+
+    oss.shutdown();
+}
+
+#[test]
+fn test_init() {
+    init_log_for_test();
+    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
+    let temp_dir = temp_dir.path();
+
+    let s3fs = S3Fs::new(
+        dfs_conf.prefix,
+        dfs_conf.s3_endpoint,
+        dfs_conf.s3_key_id,
+        dfs_conf.s3_secret_key,
+        dfs_conf.s3_region,
+        dfs_conf.s3_bucket,
+    );
+    let _s3fs = s3fs.clone();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async move {
+        let local_path = temp_dir.join("ia");
+        {
+            let mgr = FileSegmentManager::new(Some(local_path.clone()), s3fs.clone(), 1000, 10)
+                .await
+                .unwrap();
+
+            for i in 1..10 {
+                let file_id = i as u64;
+                let file_type = FileType::Sst;
+                let file_data = Bytes::from((0u8..100).collect::<Vec<_>>());
+                s3fs.put_object(
+                    s3fs.file_key(file_id, file_type),
+                    file_data.clone(),
+                    format!("{}.{}", file_id, file_type.suffix()),
+                )
+                .await
+                .unwrap();
+
+                let _ = mgr.open_file(file_id, file_type).await.unwrap();
+            }
+
+            let ia1 = mgr.open_file(1, FileType::Sst).await.unwrap();
+            let _ = ia1.read_async(5, 10).await.unwrap();
+
+            let ia2 = mgr.open_file(2, FileType::Sst).await.unwrap();
+            let _ = ia2.read_async(20, 20).await.unwrap();
+        }
+
+        {
+            let mgr = FileSegmentManager::new(Some(local_path), s3fs.clone(), 1000, 10)
+                .await
+                .unwrap();
+
+            let mut segments_ident = mgr.get_local_segments_ident();
+            segments_ident.sort();
+            let expected_segments = [
+                // file_id, start_off, end_off
+                (1u64, 0u64, 10u64),
+                (1, 10, 20),
+                (2, 20, 30),
+                (2, 30, 40),
+            ]
+            .iter()
+            .map(|&(file_id, start_off, end_off)| FileSegmentIdent {
+                file_id,
+                start_off,
+                end_off,
+            })
+            .collect::<Vec<_>>();
+            assert_eq!(segments_ident, expected_segments);
+
+            let mut footers = mgr.get_footers_file_id();
+            footers.sort();
+            assert_eq!(footers, (1..10).collect::<Vec<u64>>());
+        }
     });
 
     oss.shutdown();

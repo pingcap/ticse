@@ -120,11 +120,11 @@ impl File for IaFile {
 }
 
 #[repr(C)]
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct FileSegmentIdent {
-    file_id: u64,
-    start_off: u64,
-    end_off: u64,
+#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct FileSegmentIdent {
+    pub file_id: u64,
+    pub start_off: u64,
+    pub end_off: u64,
 }
 
 impl FileSegmentIdent {
@@ -302,6 +302,19 @@ impl FileSegmentManager {
             buf_head.unsplit(seg)
         }
         Ok(buf_head.freeze())
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn get_local_segments_ident(&self) -> Vec<FileSegmentIdent> {
+        self.local_segments
+            .iter()
+            .map(|r| r.key().clone())
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn get_footers_file_id(&self) -> Vec<u64> {
+        self.footers.iter().map(|r| *r.key()).collect()
     }
 }
 
