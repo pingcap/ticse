@@ -100,9 +100,14 @@ impl File for IaFile {
             return self.footer(length);
         }
 
+        let opt = ReadOption::Read {
+            start_off: off,
+            end_off,
+        };
         self.mgr
-            .read_range(self.id, self.ftype, off, end_off, self.size)
+            .read_range(self.id, self.ftype, self.size, opt)
             .await
+            .map(|x| x.unwrap())
     }
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
@@ -113,9 +118,11 @@ impl File for IaFile {
             return Ok(());
         }
 
+        let opt = ReadOption::ReadAt { buf, offset };
         self.mgr
-            .read_range_at(self.id, self.ftype, buf, offset, self.size)
+            .read_range(self.id, self.ftype, self.size, opt)
             .await
+            .map(|_| ())
     }
 }
 
@@ -254,55 +261,26 @@ impl FileSegmentManager {
         &self,
         file_id: u64,
         ftype: FileType,
-        start_off: u64,
-        end_off: u64,
         total_size: u64,
-    ) -> Result<Bytes> {
+        opt: ReadOption<'_>,
+    ) -> Result<Option<Bytes>> {
+        let (start_off, end_off) = (opt.start_off(), opt.end_off());
         let mut segments =
             split_to_segments(file_id, start_off, end_off, total_size, self.segment_size);
         if segments.len() == 1 {
-            Ok(self
-                .read_segment(
-                    segments.pop().unwrap(),
-                    ftype,
-                    ReadOption::Read { start_off, end_off },
-                )
-                .await?
-                .unwrap())
-        } else {
-            self.read_from_multi_segments(ftype, start_off, end_off, segments)
-                .await
-        }
-    }
-
-    async fn read_range_at(
-        &self,
-        file_id: u64,
-        ftype: FileType,
-        buf: &mut [u8],
-        start_off: u64,
-        total_size: u64,
-    ) -> Result<()> {
-        let end_off = start_off + buf.len() as u64;
-        let mut segments =
-            split_to_segments(file_id, start_off, end_off, total_size, self.segment_size);
-        if segments.len() == 1 {
-            self.read_segment(
-                segments.pop().unwrap(),
-                ftype,
-                ReadOption::ReadAt {
-                    buf,
-                    offset: start_off,
-                },
-            )
-            .await?;
+            self.read_segment(segments.pop().unwrap(), ftype, opt).await
         } else {
             let data = self
                 .read_from_multi_segments(ftype, start_off, end_off, segments)
                 .await?;
-            buf.copy_from_slice(&data);
+            match opt {
+                ReadOption::Read { .. } => Ok(Some(data)),
+                ReadOption::ReadAt { buf, .. } => {
+                    buf.copy_from_slice(&data);
+                    Ok(None)
+                }
+            }
         }
-        Ok(())
     }
 
     async fn read_from_multi_segments(
