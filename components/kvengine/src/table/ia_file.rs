@@ -15,7 +15,6 @@ use std::{
     },
 };
 
-use async_recursion::async_recursion;
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crossbeam_queue::ArrayQueue;
@@ -45,8 +44,8 @@ const EVICT_CHANNEL_SIZE: usize = 32;
 /// not always kept in local disk/memory, but used some limited capacity through
 /// the S3-FIFO algorithm to improve the efficiency of the capacity.
 ///
-/// If the file is not exist in the local disk, it will be downloaded from the
-/// remote storage.
+/// If the file is not exist in the local disk/memory, it will be downloaded
+/// from the remote storage.
 ///
 /// It's a tradeoff between the latency and the cost of local disk/memory.
 ///
@@ -305,6 +304,8 @@ impl FileSegmentManager {
             };
             let mut seg_buf = buf.split_to((seg_end_off - seg_start_off) as usize);
             let mgr = self.clone();
+            // We do not limit concurrency here as the segment size should be large
+            // than block size of file, so there are at most 2 segments.
             handles.push(tokio::spawn(async move {
                 mgr.read_segment(
                     ident,
@@ -409,28 +410,23 @@ impl FileSegmentManagerCore {
             )));
         }
 
-        let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-        let is_null = guard.pos == FifoItemPos::Null;
-
-        // Reserve the capacity for this segment.
-        // Note that the capacity will be occupied by another concurrent request and
-        // lead to oversize. But it's OK and the oversize will be fixed by later
-        // requests.
-        self.fifo
-            .read(
-                FifoItem {
-                    ident: ident.clone(),
-                    segment,
-                },
-                &mut guard,
-            )
-            .await?;
-
         // Keep the guard along with file operations. Otherwise, the segment may have
         // been evicted.
-        if is_null {
+        let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
+        if guard.pos == FifoItemPos::Null {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
-            self.save_segment_to_local(&ident, data.clone()).await?;
+
+            // Reserve the capacity for this segment first.
+            let item = FifoItem {
+                ident: ident.clone(),
+                segment,
+            };
+            self.fifo.read(item.clone(), &mut guard).await?;
+
+            if let Err(err) = self.save_segment_to_local(&ident, data.clone()).await {
+                self.fifo.revert_read(&item, &mut guard);
+                return Err(err);
+            }
 
             let seg_data = data.slice(
                 (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
@@ -443,6 +439,11 @@ impl FileSegmentManagerCore {
                 }
             }
         } else {
+            let item = FifoItem {
+                ident: ident.clone(),
+                segment,
+            };
+            self.fifo.read(item, &mut guard).await?;
             self.read_segment_from_local(&ident, opt).await
         }
     }
@@ -472,6 +473,7 @@ impl FileSegmentManagerCore {
         ident: &FileSegmentIdent,
         opt: ReadOption<'_>,
     ) -> Result<Option<Bytes>> {
+        debug!("read segment from local"; "ident" => %ident);
         match opt {
             ReadOption::Read { start_off, end_off } => Ok(Some(
                 self.store
@@ -570,12 +572,11 @@ impl FileSegmentManagerCore {
                 true
             }
             FifoItemPos::Main | FifoItemPos::Small => {
-                // The segment is prepared again before evict.
+                // The segment enqueue again before evict.
                 false
             }
             FifoItemPos::Null => {
-                debug_assert!(false, "segment is already dropped, ident: {:?}", item.ident);
-                warn!("segment is already dropped, maybe duplicated evict"; "ident" => %item.ident);
+                info!("segment is already dropped, maybe reverted or duplicated evict"; "ident" => %item.ident);
                 false
             }
         }
@@ -935,7 +936,11 @@ impl LocalStore for LocalMemoryStore {
     }
 
     async fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()> {
-        let data = self.m.get(key).unwrap().clone();
+        let data = self
+            .m
+            .get(key)
+            .ok_or_else(|| Error::Io(format!("key not found in store: {}", key)))?
+            .clone();
         buf.extend_from_slice(&data);
         Ok(())
     }
@@ -969,8 +974,8 @@ pub(crate) struct FifoItem {
 }
 
 impl FifoItem {
-    async fn lock(&self) -> FileSegmentGuard {
-        self.segment.lock().await
+    fn try_lock(&self) -> Option<FileSegmentGuard> {
+        self.segment.queue_info.clone().try_lock_owned().ok()
     }
 
     fn size(&self) -> u64 {
@@ -1007,7 +1012,7 @@ impl S3Fifo {
 
     pub(crate) async fn read(&self, item: FifoItem, guard: &mut FileSegmentGuard) -> Result<()> {
         let ident = item.ident.clone();
-        if item.ident.size() > self.small_queue.capacity() as u64 / 2 {
+        if item.ident.size() > self.small_queue.capacity() as u64 {
             return Err(Error::Other(format!(
                 "too large item, ident: {:?}, size: {}",
                 item.ident,
@@ -1028,6 +1033,15 @@ impl S3Fifo {
         Ok(())
     }
 
+    pub(crate) fn revert_read(&self, item: &FifoItem, guard: &mut FileSegmentGuard) {
+        if guard.pos == FifoItemPos::Main {
+            self.main_queue.revert_push(item);
+        } else if guard.pos == FifoItemPos::Small {
+            self.small_queue.revert_push(item);
+        }
+        guard.pos = FifoItemPos::Null;
+    }
+
     async fn insert_small(&self, item: FifoItem, guard: &mut FileSegmentGuard) {
         guard.pos = FifoItemPos::Small;
         let tail_opt = self.small_queue.push(item);
@@ -1044,14 +1058,24 @@ impl S3Fifo {
             let Some(tail) = tail_opt.take() else {
                 break;
             };
-            let mut guard = tail.lock().await;
+            // Try lock to avoid dead lock. The tail can be the accessing item itself.
+            let mut guard = match tail.try_lock() {
+                Some(guard) => guard,
+                None => {
+                    // The segment is being accessed.
+                    // Yield to give CPU to other threads to handle file and release the lock.
+                    tokio::task::yield_now().await;
+                    debug!("re-push tail to small queue"; "tail" => %tail.ident, "tail_opt" => ?tail_opt);
+                    tail_opt = self.small_queue.push(tail);
+                    continue;
+                }
+            };
             debug_assert_matches!(guard.pos, FifoItemPos::Small);
             if guard.freq > 1 {
                 self.insert_main(tail, &mut guard).await;
             } else {
                 self.insert_ghost(tail.ident.clone()).await;
                 guard.pos = FifoItemPos::Out;
-                drop(guard);
                 evicted_items.push(tail);
             };
         }
@@ -1061,7 +1085,6 @@ impl S3Fifo {
         }
     }
 
-    #[async_recursion]
     async fn insert_main(&self, item: FifoItem, guard: &mut FileSegmentGuard) {
         guard.pos = FifoItemPos::Main;
         let tail_opt = self.main_queue.push(item);
@@ -1078,14 +1101,24 @@ impl S3Fifo {
             let Some(tail) = tail_opt.take() else {
                 break;
             };
-            let mut guard = tail.lock().await;
+            // Try lock to avoid dead lock. The tail can be the accessing item itself.
+            let mut guard = match tail.try_lock() {
+                Some(guard) => guard,
+                None => {
+                    // The segment is being accessed.
+                    // Yield to give CPU to the thread to handle file and release the lock.
+                    tokio::task::yield_now().await;
+                    debug!("re-push tail to main queue"; "tail" => %tail.ident);
+                    tail_opt = self.main_queue.push(tail);
+                    continue;
+                }
+            };
             debug_assert_matches!(guard.pos, FifoItemPos::Main);
             if guard.freq > 0 {
                 guard.freq -= 1;
-                self.insert_main(tail, &mut guard).await;
+                tail_opt = self.main_queue.push(tail);
             } else {
                 guard.pos = FifoItemPos::Out;
-                drop(guard);
                 evicted_items.push(tail);
             };
         }
@@ -1148,6 +1181,12 @@ impl Queue {
             self.total_size.fetch_sub(item.size() as i64, Relaxed);
         }
         tail
+    }
+
+    // Just revert the size.
+    // It's not feasible to pop a item in the middle of the queue.
+    fn revert_push(&self, item: &FifoItem) {
+        self.total_size.fetch_sub(item.size() as i64, Relaxed);
     }
 
     fn is_oversize(&self) -> bool {

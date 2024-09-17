@@ -27,9 +27,10 @@ prop_compose! {
 }
 
 #[rstest]
-#[case(true)]
-#[case::in_memory(false)]
-fn test_read(#[case] in_memory: bool) {
+#[case(false, 1000)]
+#[case::in_memory(true, 1000)]
+#[case::small_capacity(false, 200)]
+fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
     init_log_for_test();
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
@@ -44,7 +45,11 @@ fn test_read(#[case] in_memory: bool) {
     );
     let _s3fs = s3fs.clone();
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
     let (file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
@@ -58,7 +63,7 @@ fn test_read(#[case] in_memory: bool) {
         .unwrap();
 
         let local_path = (!in_memory).then(|| temp_dir.join("ia"));
-        let mgr = FileSegmentManager::new(local_path, s3fs.clone(), 1000, 10)
+        let mgr = FileSegmentManager::new(local_path, s3fs.clone(), cache_capacity, 10)
             .await
             .unwrap();
         let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
@@ -105,7 +110,11 @@ fn test_init() {
     );
     let _s3fs = s3fs.clone();
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
         {
