@@ -552,6 +552,7 @@ mod tests {
             outer_key_prefix: vec![],
             encryption_key: None,
             new_client: true,
+            ordered: false,
         };
         let check_point = LoadDataCheckPointCtx::new(task_ctx);
 
@@ -751,6 +752,7 @@ mod tests {
             outer_key_prefix: vec![],
             encryption_key: None,
             new_client: true,
+            ordered: false,
         };
 
         let mut check_point = LoadDataCheckPointCtx::new(task_ctx);

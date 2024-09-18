@@ -124,14 +124,16 @@ pub(crate) async fn handle_load_data(
                         .get("compression")
                         .map(|x| x.to_string())
                         .unwrap_or_default();
-                    manager.build(&task_id, &compression);
+                    let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
+                    manager.build(&task_id, writer_id, &compression);
                     Ok(make_response(StatusCode::OK, ""))
                 }
             } else if query_pairs.get("flush").map(|x| x.as_ref()) == Some("true") {
                 if !manager.has_task(&task_id) {
                     Ok(make_response(StatusCode::NOT_FOUND, ""))
                 } else {
-                    let flush_res = manager.flush(&task_id).await;
+                    let writer_id = get_param::<u64>(&query_pairs, "writer_id").unwrap_or_default();
+                    let flush_res = manager.flush(&task_id, writer_id).await;
                     let json = serde_json::to_string(&flush_res).unwrap();
                     Ok(Response::builder()
                         .header(header::CONTENT_TYPE, "application/json")
@@ -145,6 +147,7 @@ pub(crate) async fn handle_load_data(
                 let commit_ts = get_param::<u64>(&query_pairs, "commit_ts").unwrap_or_default();
                 let data_size = get_param::<u64>(&query_pairs, "data_size").unwrap_or_default();
                 let new_client = get_param::<bool>(&query_pairs, "new_client").unwrap_or_default();
+                let ordered = get_param::<bool>(&query_pairs, "oredered").unwrap_or_default();
                 if data_size > manager.worker_scaler_conf.max_size.0 {
                     return Ok(make_response(
                         StatusCode::BAD_REQUEST,
@@ -212,6 +215,7 @@ pub(crate) async fn handle_load_data(
                     outer_key_prefix: vec![],
                     encryption_key: None,
                     new_client,
+                    ordered,
                 };
                 // step 1: on start, client call init task
                 manager.init_task(task_ctx);
@@ -317,6 +321,7 @@ impl LoadDataManager {
         {
             self.build(
                 check_point_ctx.get_task_id().as_str(),
+                0,
                 LoadDataManager::compression_num_to_str(check_point_ctx.clone().get_compression()),
             );
         }
@@ -382,6 +387,7 @@ impl LoadDataManager {
             outer_key_prefix: vec![],
             encryption_key: None,
             new_client: check_point_ctx.new_client,
+            ordered: false,
         };
         let mut worker = LoadTaskWorker::new(
             self.config.clone(),
@@ -433,7 +439,7 @@ impl LoadDataManager {
         ""
     }
 
-    pub(crate) fn build(&self, task_id: &str, compression: &str) {
+    pub(crate) fn build(&self, task_id: &str, writer_id: u64, compression: &str) {
         let compression_type = match compression {
             "lz4" => LZ4_COMPRESSION,
             "zstd" => ZSTD_COMPRESSION,
@@ -442,11 +448,14 @@ impl LoadDataManager {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
         scheduler
             .sender
-            .send(LoadTaskMsg::Build { compression_type })
+            .send(LoadTaskMsg::Build {
+                writer_id,
+                compression_type,
+            })
             .unwrap();
     }
 
-    pub(crate) async fn flush(&self, task_id: &str) -> FlushResult {
+    pub(crate) async fn flush(&self, task_id: &str, writer_id: u64) -> FlushResult {
         let scheduler = self.running_tasks.get(task_id).unwrap().clone();
 
         let interval = Duration::from_secs(3);
@@ -458,6 +467,7 @@ impl LoadDataManager {
                 .sender
                 .send(LoadTaskMsg::Flush {
                     flush_file_count: file_count,
+                    writer_id,
                     cb,
                 })
                 .unwrap();

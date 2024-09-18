@@ -470,6 +470,7 @@ mod tests {
             outer_key_prefix: vec![],
             encryption_key: None,
             new_client: true,
+            ordered: false,
         };
         flush_to_local_file(kv_pairs, mock_task_ctx, path, batch_size).unwrap()
     }
