@@ -34,6 +34,8 @@ pub struct ShardMeta {
     pub(crate) properties: Properties,
     pub base_version: u64,
     // data_sequence is the raft log index of data included in the latest L0 file.
+    // Note: if meta is not initial flushed, the data persisted log index should be got from
+    // parent. Use `ShardMeta::data_persisted_log_index` instead.
     pub data_sequence: u64,
     // max_ts is the max ts in all sst files.
     pub max_ts: u64,
@@ -940,6 +942,13 @@ impl ShardMeta {
 
     pub(crate) fn data_version(&self) -> u64 {
         self.base_version + self.data_sequence
+    }
+
+    pub fn data_persisted_log_index(&self) -> u64 {
+        match &self.parent {
+            Some(parent) if parent.id == self.id => parent.data_sequence,
+            _ => self.data_sequence,
+        }
     }
 
     pub fn prepare_merge(&mut self, sequence: u64) {

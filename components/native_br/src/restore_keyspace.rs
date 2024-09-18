@@ -2464,7 +2464,7 @@ impl PeerPreprocessor {
         // Set `preprocessed_index` to the `data_sequence` to replay from last flush and
         // restore memory-based fields of `ShardMeta`.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1680.
-        let preprocessed_index = shard.meta.data_sequence;
+        let preprocessed_index = shard.meta.data_persisted_log_index();
 
         Self {
             preprocessed_index,
