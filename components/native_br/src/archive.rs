@@ -518,6 +518,7 @@ fn get_cluster_backup_files(
         cluster_backup.backup_ts,
         true,
         None,
+        false,
     )?;
     let all_files = HashMap::from_iter(
         cluster
@@ -709,7 +710,7 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
         archive_addr.object_addr.package_id,
     );
     let opts = GetObjectOptions {
-        start_off: archive_addr.object_addr.offset,
+        start_off: Some(archive_addr.object_addr.offset),
         end_off: Some(archive_addr.object_addr.offset + archive_addr.object_addr.length),
     };
     s3fs.get_object(package_key.clone(), package_key, opts)

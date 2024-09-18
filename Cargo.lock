@@ -1370,6 +1370,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cloud_encryption",
+ "cloud_server",
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",
@@ -1792,6 +1793,7 @@ dependencies = [
  "native_br",
  "pd_client",
  "protobuf",
+ "raft-proto",
  "rfengine",
  "rfenginepb",
  "rfstore",
@@ -3961,6 +3963,8 @@ dependencies = [
  "pd_client",
  "prometheus",
  "protobuf",
+ "rand 0.8.5",
+ "rfengine",
  "rfstore",
  "security",
  "serde",
@@ -3968,6 +3972,7 @@ dependencies = [
  "serde_json",
  "slog",
  "slog-global",
+ "tempfile",
  "test_pd_client",
  "thiserror",
  "tidb_query_datatype",
@@ -7082,6 +7087,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "simsimd"
+version = "5.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3218742a3581f8b33d8b2351a6dbf9cc351337b08e3ce7407f8d087d2bb62c"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "siphasher"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7805,6 +7819,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "api_version",
+ "async-stream 0.2.0",
  "bstr",
  "bytes",
  "chrono",
@@ -7832,6 +7847,7 @@ dependencies = [
  "reqwest",
  "rfengine",
  "rfstore",
+ "rstest",
  "security",
  "serde",
  "serde_derive",
@@ -8245,6 +8261,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "simsimd",
  "slog",
  "slog-global",
  "static_assertions",

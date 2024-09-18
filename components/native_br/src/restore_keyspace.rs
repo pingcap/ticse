@@ -23,8 +23,9 @@ use itertools::Itertools;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
     limiter::StoreLimiter,
-    table::{InnerKey, TableExt},
-    IdVer, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
+    table::{BoundedDataSet, DataBound, InnerKey},
+    IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
+    GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -281,6 +282,7 @@ pub fn restore_keyspace(
         truncate_ts,
         false,
         archive_reader,
+        false,
     )?;
     step!(
         "Keyspace {} restore {} shards from backup",
@@ -589,6 +591,12 @@ impl BackupShard {
     }
 }
 
+impl BoundedDataSet for BackupShard {
+    fn data_bound(&self) -> DataBound<'_> {
+        self.meta.range.data_bound()
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct AlignedRegion {
     target_region: RawRegion,
@@ -610,6 +618,8 @@ pub struct BackupCluster {
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
+    // store_id -> store_config.
+    store_configs: HashMap<u64, TikvConfig>,
     // must be `Some` after `new()`.
     kv_engine: Option<kvengine::Engine>,
 
@@ -636,7 +646,11 @@ pub struct BackupCluster {
 
     // Wrap by `Option` to detect use before filled.
     txn_chunk_ids_in_wal: Option<Vec<u64>>,
-    // new members need to check if need to clear in reset_keyspace.
+
+    // `false` for restoration.
+    // `true` for "check_table" to read data from backup directly.
+    load_all_tables: bool,
+    // NOTE: New members need to check if need to clear in reset_keyspace.
 }
 
 impl Drop for BackupCluster {
@@ -657,6 +671,7 @@ impl BackupCluster {
         truncate_ts: u64,
         archiving: bool,
         archive_reader: Option<ArchiveReader>,
+        load_all_tables: bool, // `true` for "check_table" ONLY.
     ) -> Result<BackupCluster> {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
@@ -679,6 +694,7 @@ impl BackupCluster {
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
+            store_configs: Default::default(),
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
@@ -689,6 +705,7 @@ impl BackupCluster {
             meta_sender: None,
             tolerated_err: 0,
             txn_chunk_ids_in_wal: None,
+            load_all_tables,
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -794,6 +811,7 @@ impl BackupCluster {
             recv_restore_rfengine(&result_rx)?;
         }
         cluster.raft_engines = raft_engines;
+        cluster.store_configs = store_configs;
         cluster.tolerated_err = cluster_tolerated_err;
         cluster.load_shards()?;
         cluster.collect_txn_chunks_in_wal()?;
@@ -803,9 +821,8 @@ impl BackupCluster {
         }
         cluster.check_all_shard_files()?;
 
-        let stores_id: Vec<_> = cluster.get_all_stores_id().collect();
-        for store_id in stores_id {
-            cluster.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
+        for store_id in cluster.get_all_stores_id() {
+            cluster.setup_kv_engine(store_id)?;
         }
         Ok(cluster)
     }
@@ -814,7 +831,7 @@ impl BackupCluster {
         &self.tag
     }
 
-    fn setup_raft_engine(
+    pub fn setup_raft_engine(
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
@@ -886,7 +903,8 @@ impl BackupCluster {
             .collect()
     }
 
-    fn setup_kv_engine(&mut self, store_id: u64, conf: &TikvConfig) -> Result<()> {
+    fn setup_kv_engine(&mut self, store_id: u64) -> Result<()> {
+        let conf = self.store_configs.get(&store_id).unwrap();
         let rf_engine = self.raft_engines.get(&store_id).unwrap();
         let recoverer = rfstore::store::RecoverHandler::new(rf_engine.clone());
 
@@ -953,15 +971,19 @@ impl BackupCluster {
                 metas.len()
             );
 
-            // Load the following tables from DFS:
-            // 1. Tables of shards need truncate, to get the `max_ts`.
-            // 2. Tables has locks (L0 & LOCK_CF) to replay commit requests.
-            let shard_need_truncate = self.shards_need_truncate.clone();
-            let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
-                shard_need_truncate.contains(&shard_id) || tb.has_locks()
+            let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
+                None
+            } else {
+                // Load the following tables from DFS:
+                // 1. Tables of shards need truncate, to get the `max_ts`.
+                // 2. Tables has locks (L0 or LOCK_CF) to replay commit requests.
+                let shard_need_truncate = self.shards_need_truncate.clone();
+                let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
+                    shard_need_truncate.contains(&shard_id) || tb.has_locks()
+                };
+                Some(Arc::new(table_filter))
             };
-
-            kv_engine.load_shards(metas, recoverer, Some(Arc::new(table_filter)))?;
+            kv_engine.load_shards(metas, recoverer, table_filter)?;
         }
         Ok(())
     }
@@ -1603,6 +1625,10 @@ impl BackupCluster {
         self.kv_engine.as_ref().unwrap().clone()
     }
 
+    pub fn get_rfengine(&self, store_id: u64) -> Option<RfEngine> {
+        self.raft_engines.get(&store_id).cloned()
+    }
+
     pub fn get_shard_meta_getter(&self) -> RegionMetaGetter {
         RegionMetaGetter {
             shard_store_map: self.shards_store_map.as_ref().unwrap().clone(),
@@ -1610,9 +1636,14 @@ impl BackupCluster {
         }
     }
 
-    #[inline]
-    fn get_all_stores_id(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
-        self.store_shards.keys().copied()
+    // The returned id of stores are sorted.
+    // This will help to reuse downloaded table files when re-running the
+    // restoration process.
+    // See `BackupCluster::setup_kv_engine`.
+    fn get_all_stores_id(&self) -> Vec<u64> {
+        let mut stores_id: Vec<_> = self.store_shards.keys().copied().collect();
+        stores_id.sort();
+        stores_id
     }
 
     pub fn add_shards_need_flush(&mut self, shard_ids: &[u64]) {
@@ -1703,7 +1734,7 @@ impl BackupCluster {
         // a new keyspace.
         let key_in_shard = |key: &[u8], shard: &BackupShard| {
             let inner_key = InnerKey::from_outer_key(key, inner_key_off);
-            inner_key >= shard.inner_start() && inner_key < shard.inner_end()
+            shard.data_bound().overlap_key(inner_key)
         };
 
         let get_backup_shard =
@@ -1801,7 +1832,7 @@ impl BackupCluster {
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
                 for (&file_id, file_meta) in shard.meta.all_files() {
-                    if meta.overlap_table(file_meta.smallest(), file_meta.biggest()) {
+                    if meta.overlap_bound(file_meta.data_bound()) {
                         meta.add_file(file_id, file_meta.clone());
                         sstables_cnt += 1;
                     }
@@ -1926,12 +1957,7 @@ impl BackupCluster {
         self.keyspace_id == self.target_keyspace_id
     }
 
-    pub fn reset_keyspace(
-        &mut self,
-        cluster_meta: &ClusterBackupMeta,
-        keyspace_id: u32,
-        target_keyspace_id: u32,
-    ) -> Result<()> {
+    pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
         let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         self.keyspace_id = keyspace_id;
@@ -1956,21 +1982,13 @@ impl BackupCluster {
         self.shards_need_truncate.clear();
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
-
-        let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
-        for store in &cluster_meta.stores {
-            let store_id = store.get_store_id();
-            let store_config = self.generate_store_config(store_id);
-            store_configs.insert(store_id, store_config);
-        }
         self.load_shards()?;
         self.collect_txn_chunks_in_wal()?;
 
         self.check_all_shard_files()?;
 
-        let stores_ids: Vec<_> = self.get_all_stores_id().collect();
-        for store_id in stores_ids {
-            self.setup_kv_engine(store_id, store_configs.get(&store_id).unwrap())?;
+        for store_id in self.get_all_stores_id() {
+            self.setup_kv_engine(store_id)?;
         }
         Ok(())
     }

@@ -15,6 +15,7 @@ use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
+use pb::SchemaMeta;
 use protobuf::Message;
 use tikv_util::{
     box_try,
@@ -33,8 +34,8 @@ use crate::{
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
-        table, InnerKey, Iterator as TableIterator, SkipOpTxnFileIterator, TableExt, TxnFile,
-        TxnFileIterator,
+        table, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
+        SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -313,6 +314,12 @@ impl Deref for SnapAccess {
 impl Debug for SnapAccess {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "snap access {}, seq: {}", self.tag, self.write_sequence,)
+    }
+}
+
+impl BoundedDataSet for SnapAccess {
+    fn data_bound(&self) -> DataBound<'_> {
+        self.data.range.data_bound()
     }
 }
 
@@ -809,7 +816,8 @@ impl SnapAccessCore {
                     InnerKey::from_outer_key(outer_start, self.data.range.inner_key_off);
                 let inner_end =
                     InnerKey::from_outer_end_key(outer_end, self.data.range.inner_key_off);
-                if v.has_data_in_range(inner_start, inner_end) {
+                let bound = DataBound::new(inner_start, inner_end, false);
+                if v.has_data_in_bound(bound) {
                     overlap = true;
                     break;
                 }
@@ -849,7 +857,8 @@ impl SnapAccessCore {
                         InnerKey::from_outer_key(outer_start, self.data.range.inner_key_off);
                     let inner_end =
                         InnerKey::from_outer_end_key(outer_end, self.data.range.inner_key_off);
-                    if v.has_overlap(inner_start, inner_end, false) {
+                    let data_bound = DataBound::new(inner_start, inner_end, false);
+                    if v.has_overlap(data_bound) {
                         overlap = true;
                         break;
                     }
@@ -868,6 +877,43 @@ impl SnapAccessCore {
             }
             false
         });
+        self.data.for_each_columnar_level(|cl| {
+            for col_file in cl.files.iter() {
+                // check overlap
+                let mut overlap = false;
+                for (outer_start, outer_end) in outer_ranges {
+                    let inner_start =
+                        InnerKey::from_outer_key(outer_start, self.data.range.inner_key_off);
+                    let inner_end =
+                        InnerKey::from_outer_end_key(outer_end, self.data.range.inner_key_off);
+                    if col_file.has_data_in_range(inner_start, inner_end) {
+                        overlap = true;
+                        break;
+                    }
+                }
+                if !overlap {
+                    continue;
+                }
+                overlapped_count += 1;
+                let mut tbl = pb::TableCreate::new();
+                tbl.set_id(col_file.id());
+                tbl.set_cf(WRITE_CF as i32);
+                tbl.set_level(cl.level as u32);
+                tbl.set_smallest(col_file.get_smallest().to_vec());
+                tbl.set_biggest(col_file.get_biggest().to_vec());
+                snap.mut_columnar_creates().push(tbl);
+            }
+            false
+        });
+        if let Some(schema_file) = &self.data.schema_file {
+            let mut schema_meta = SchemaMeta::default();
+            schema_meta.set_file_id(schema_file.get_file_id());
+            schema_meta.set_keyspace_id(self.get_keyspace_id());
+            schema_meta.set_version(schema_file.get_version());
+            snap.set_schema_meta(schema_meta);
+        }
+        snap.set_columnar_snap_version(self.columnar_snap_version);
+
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}",
             self.get_tag(),
@@ -902,18 +948,19 @@ impl SnapAccessCore {
     }
 
     pub fn build_mem_data(&self, outer_ranges: &[(Bytes, Bytes)], start_ts: u64) -> Vec<u8> {
-        let inner_ranges: Vec<(InnerKey<'_>, InnerKey<'_>)> = outer_ranges
+        let data_bounds: Vec<DataBound<'_>> = outer_ranges
             .iter()
             .map(|range| {
-                (
+                DataBound::new(
                     InnerKey::from_outer_key(&range.0, self.data.inner_key_off),
                     InnerKey::from_outer_key(&range.1, self.data.inner_key_off),
+                    false,
                 )
             })
             .collect();
 
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
-        let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &inner_ranges);
+        let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
 
         if txn_file_refs.get_txn_file_refs().is_empty() {
             // For backward compatible.
@@ -996,7 +1043,7 @@ impl SnapAccessCore {
     fn get_mem_tables_group_by_type(
         &self,
         cf: usize,
-        ranges: &[(InnerKey<'_>, InnerKey<'_>)],
+        bounds: &[DataBound<'_>],
     ) -> (Vec<SkipList>, TxnFileRefs) {
         let mut skls = Vec::new();
         let mut txn_file_refs = TxnFileRefs::default();
@@ -1006,7 +1053,7 @@ impl SnapAccessCore {
             for txn_file_ref in skl_ext
                 .get_txn_files()
                 .into_iter()
-                .filter_map(|txn_file| txn_file.to_txn_file_ref(Some(ranges)))
+                .filter_map(|txn_file| txn_file.to_txn_file_ref(Some(bounds)))
             {
                 txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
             }
@@ -1317,6 +1364,9 @@ impl SnapAccessCore {
                 readers.push(Box::new(concat_reader));
             } else {
                 for col_file in &columnar_level.files {
+                    if !col_file.has_table(schema.table_id) {
+                        continue;
+                    }
                     let col_reader = ColumnarTableReader::new(
                         col_file,
                         schema.clone(),
@@ -1599,7 +1649,7 @@ mod tests {
                     let val = key.repeat(10);
                     kvs.push((key, val));
                     if kvs.len() == tbl_entries {
-                        let tbl = build_test_table_with_kvs(&kvs, false);
+                        let tbl = build_test_table_with_kvs(&kvs);
                         let mut tbl_create = TableCreate::default();
                         tbl_create.id = tbl.id();
                         tbl_create.level = level;

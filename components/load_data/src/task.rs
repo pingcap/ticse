@@ -25,11 +25,12 @@ use kvengine::{
     dfs::Options,
     get_shard_property,
     table::{sstable::Builder, ChecksumType, InnerKey, Value},
-    IdVer, ShardTag, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
+    IdVer, ShardTag, UserMeta, ENCRYPTION_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
 use pd_client::PdClient;
 use protobuf::Message;
+use rfengine::compress_lz4;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table;
@@ -56,6 +57,8 @@ use crate::{
     },
 };
 
+pub const DEFAULT_MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024; // 256MB
+const DEFAULT_FLUSH_BATCH_SIZE: usize = 2 * 1024 * 1024; // 2MB
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
@@ -63,7 +66,7 @@ const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-const FLUSH_FILE_CONCURRENCY: usize = 4;
+const FLUSH_FILE_CONCURRENCY: usize = 8;
 const CREATE_FILE_CONCURRENCY: usize = 32;
 const INGEST_CONCURRENCY: usize = 4;
 
@@ -94,10 +97,11 @@ pub struct LoadTaskWorker {
     file_tx: Sender<UnhandledReader>,
     file_rx: Receiver<UnhandledReader>,
     check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+    key_comm_prefix: Vec<u8>,
 }
 
 pub struct UnhandledReader {
-    pub reader: Result<KvPairsReader>,
+    pub reader: Result<(KvPairsReader, Vec<u8>)>,
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize, // used to keep readers in order as kv pairs are flush asynchronously.
     pub path: PathBuf,   // It is recorded in checkpoint, and used to recover the reader.
@@ -176,6 +180,8 @@ pub struct LoadTaskStates {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct LoadDataConfig {
+    pub max_in_mem_size: usize,
+    pub flush_batch_size: usize,
     pub block_size: usize,
     pub sst_file_size: usize,
     pub region_size: usize,
@@ -188,6 +194,8 @@ pub struct LoadDataConfig {
 impl Default for LoadDataConfig {
     fn default() -> Self {
         Self {
+            max_in_mem_size: DEFAULT_MAX_IN_MEM_SIZE,
+            flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE,
             block_size: DEFAULT_BLOCK_SIZE,
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
@@ -221,7 +229,6 @@ pub struct LoadDataContext {
     pub dfs: Arc<dyn dfs::Dfs>,
     pub pd: Arc<dyn PdClient>,
     pub runtime: Arc<tokio::runtime::Runtime>,
-    pub max_in_mem_size: usize,
     pub master_key: MasterKey,
 }
 
@@ -231,7 +238,7 @@ pub struct TaskContext {
     pub start_ts: u64,
     pub commit_ts: u64,
     pub inner_key_off: Option<usize>,
-    pub key_prefix: Vec<u8>,
+    pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     // TODO(zeminzhou): remove new_client field when the old client is deprecated.
     pub new_client: bool,
@@ -401,13 +408,15 @@ impl LoadTaskWorker {
         let mut states = LoadTaskStates::default();
         let mut writers = WritersStates::default();
         let mut file_idx = 0;
+        let mut key_comm_prefix = vec![];
         if check_point_ctx.get_is_recover() {
             if check_point_ctx.get_state() > LoadDataWorkerState::InitTask {
                 writers.flushed_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
                 writers.handled_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
                 file_idx = check_point_ctx.get_flushed_file_idx() + 1;
+                key_comm_prefix = check_point_ctx.get_key_comm_prefix();
                 info!(
-                    "{} [check point] recover: writers.flushed_chunk_ids:{:?},writers.handled_chunk_ids:{:?},file_idx:{}",
+                    "{} [checkpoint] recover: writers.flushed_chunk_ids: {:?}, writers.handled_chunk_ids: {:?}, file_idx: {}",
                     task_ctx.task_id,
                     writers.flushed_chunk_ids,
                     writers.handled_chunk_ids,
@@ -425,6 +434,7 @@ impl LoadTaskWorker {
             states.created_files = check_point_ctx.get_sst_metas().len();
             states.duplicated_entries = check_point_ctx.get_duplicated_entries();
         }
+
         // Init checkpoint info.
         let mut check_point_store =
             LocalFileCheckPointStorage::new(check_point_ctx.clone(), context.dir.clone()).unwrap();
@@ -464,6 +474,7 @@ impl LoadTaskWorker {
             file_tx,
             file_rx,
             check_point_store: Arc::clone(&check_point_store_arc),
+            key_comm_prefix,
         }
     }
 
@@ -555,7 +566,8 @@ impl LoadTaskWorker {
             ))?;
             let snapshot = shard_meta.get_snapshot();
             self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
-            self.task_ctx.key_prefix = first_key.slice(..snapshot.inner_key_off as usize).to_vec();
+            self.task_ctx.outer_key_prefix =
+                first_key.slice(..snapshot.inner_key_off as usize).to_vec();
             self.task_ctx.encryption_key =
                 get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
                     self.ctx
@@ -616,6 +628,15 @@ impl LoadTaskWorker {
                         error: self.scheduler.error_msg(),
                     };
                     cb(FlushStates::FlushResult { flush_result });
+                    if self.file_idx > self.reader_errs.len() + self.readers.len() {
+                        let recv_count = self.file_idx
+                            - self.reader_errs.len()
+                            - self.readers.len()
+                            - self.unhandled_readers.len();
+                        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+                        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
+                        let _ = self.recv_reader(recv_count, &mut check_point_store_guard);
+                    }
                     return;
                 }
                 file_count = flush_file_count;
@@ -723,9 +744,13 @@ impl LoadTaskWorker {
             let key_len = (&chunk_data[0..]).get_u16_le();
             let first_key = chunk_data.slice(2..2 + key_len as usize);
             self.set_inner_key_off_and_encryption_key(first_key.clone())?;
-            let check_point_store_mutex = Arc::clone(&self.check_point_store);
-            let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-            check_point_store_guard.update_first_key(first_key)?;
+
+            self.key_comm_prefix = first_key
+                .slice(self.task_ctx.inner_key_off.unwrap()..)
+                .to_vec();
+            let mut checkpoint_store_gurad = self.check_point_store.lock().unwrap();
+            checkpoint_store_gurad
+                .update_first_key_and_prefix(first_key, self.key_comm_prefix.clone())?;
         }
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
@@ -745,13 +770,13 @@ impl LoadTaskWorker {
                 row_id = chunk_data.slice(offset..offset + row_id_len as usize);
                 offset += row_id_len as usize;
             }
-            let key_prefix = key.slice(..inner_key_off);
-            if key_prefix.chunk() != self.task_ctx.key_prefix.as_slice() {
+            let outer_key_prefix = key.slice(..inner_key_off);
+            if outer_key_prefix.chunk() != self.task_ctx.outer_key_prefix.as_slice() {
                 let err_msg = format!(
                     "{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
                     self.task_ctx.task_id,
-                    self.task_ctx.key_prefix,
-                    key_prefix.chunk()
+                    self.task_ctx.outer_key_prefix,
+                    outer_key_prefix.chunk()
                 );
                 error!("{}", err_msg);
                 return Err(Error::CheckError(err_msg));
@@ -764,7 +789,7 @@ impl LoadTaskWorker {
 
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        if self.in_mem_size > self.ctx.max_in_mem_size {
+        if self.in_mem_size > self.config.max_in_mem_size {
             self.flush_mem_buf();
             if self.file_idx
                 > self.readers.len()
@@ -802,11 +827,14 @@ impl LoadTaskWorker {
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
         let mut max_file_idx = 0;
         let mut local_file_infos = vec![];
+        let mut last_key_comm_prefix = self.key_comm_prefix.clone();
         for mut unhandled_reader in self.unhandled_readers.drain(0..need_handled) {
             match unhandled_reader.reader {
-                Ok(reader) => {
+                Ok((reader, key_comm_prefix)) => {
                     self.readers.push(reader);
                     handled_chunk_ids = mem::take(&mut unhandled_reader.handled_chunk_ids);
+                    last_key_comm_prefix =
+                        get_common_prefix(&last_key_comm_prefix, &key_comm_prefix)
                 }
                 Err(err) => {
                     let err_str = err.to_string();
@@ -823,21 +851,27 @@ impl LoadTaskWorker {
                 kv_count: unhandled_reader.kv_count,
             })
         }
-        for (writer_id, chunk_id) in handled_chunk_ids.clone() {
-            self.scheduler.update_flushed_chunk(writer_id, chunk_id);
-        }
 
         // Due to flush is async,
         // we need to update handled_chunk_ids and max_file_idx in handle_readers,
         // to make sure the value of handled_chunk_ids and max_file_idx are always
         // increasing.
         check_point_store_guard.update_flushed_info(
-            handled_chunk_ids,
+            handled_chunk_ids.clone(),
             max_file_idx,
             local_file_infos,
+            last_key_comm_prefix.clone(),
         )?;
 
-        info!("{} handle {} readers", self.task_ctx.task_id, need_handled);
+        for (writer_id, chunk_id) in handled_chunk_ids {
+            self.scheduler.update_flushed_chunk(writer_id, chunk_id);
+        }
+        self.key_comm_prefix = last_key_comm_prefix;
+
+        info!(
+            "{} handle {} readers, current key common prefix: {:?}",
+            self.task_ctx.task_id, need_handled, self.key_comm_prefix
+        );
         Ok(())
     }
 
@@ -927,10 +961,10 @@ impl LoadTaskWorker {
                 sst_metas = check_point_store_guard.get_sst_meta();
             }
             let keyspace_id = if !sst_metas.is_empty() {
-                let key = if self.task_ctx.key_prefix.is_empty() {
+                let key = if self.task_ctx.outer_key_prefix.is_empty() {
                     sst_metas.first().unwrap().smallest.as_slice()
                 } else {
-                    self.task_ctx.key_prefix.as_slice()
+                    self.task_ctx.outer_key_prefix.as_slice()
                 };
                 ApiV2::get_keyspace_id_str(key)
             } else {
@@ -992,7 +1026,7 @@ impl LoadTaskWorker {
         let tx = self.file_tx.clone();
         let task_ctx = self.task_ctx.clone();
         let file_path = self.file_path(self.file_idx);
-        let in_mem_size = self.in_mem_size;
+        let batch_size = self.config.flush_batch_size;
         let handled_chunk_ids = self.scheduler.get_handled_chunks();
         let file_idx = self.file_idx;
         self.in_mem_size = 0;
@@ -1001,7 +1035,7 @@ impl LoadTaskWorker {
         std::thread::spawn(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
-            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), in_mem_size);
+            let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), batch_size);
             info!(
                 "{} flush to local file {} takes {:?}",
                 task_id,
@@ -1045,7 +1079,7 @@ impl LoadTaskWorker {
         compression_type: u8,
     ) -> Result<()> {
         if !self.kv_pairs.is_empty() || self.readers.len() < self.file_idx {
-            debug!(
+            error!(
                 "{} has {} not yet flushed kv pairs, {} unhandled files",
                 self.task_ctx.task_id,
                 self.kv_pairs.len(),
@@ -1065,13 +1099,20 @@ impl LoadTaskWorker {
             return Ok(());
         }
 
-        info!("{} start build sst", self.task_ctx.task_id);
+        info!(
+            "{} start build sst with key common prefix: {:?}",
+            self.task_ctx.task_id, self.key_comm_prefix
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
         let readers = mem::take(&mut self.readers);
-        let mut merge_iter =
-            MergeIterator::new(readers, &self.task_ctx.key_prefix, self.task_ctx.new_client);
+        let mut merge_iter = MergeIterator::new(
+            readers,
+            &self.task_ctx.outer_key_prefix,
+            self.key_comm_prefix.len(),
+            self.task_ctx.new_client,
+        )?;
 
         let mut errs = vec![];
         while merge_iter.valid() {
@@ -1144,6 +1185,9 @@ impl LoadTaskWorker {
         let task_id = self.task_ctx.task_id.clone();
         let checksum_type = self.config.checksum_type;
         let encryption_key = self.task_ctx.encryption_key.clone();
+        let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
+        let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
+        let base_val_len = val_buf.len();
 
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", task_id, file_id);
@@ -1168,10 +1212,13 @@ impl LoadTaskWorker {
                 offset += 4;
                 let val = &batch[offset..offset + val_len];
                 offset += val_len;
-                uncompressed_size += val_len;
+                uncompressed_size += base_val_len + val_len;
+                val_buf.resize(base_val_len, 0);
+                val_buf.extend_from_slice(val);
+
                 // The key is already trimmed prefix, so we can use `from_inner_buf` here.
                 let inner_key = InnerKey::from_inner_buf(key);
-                builder.add(inner_key, &Value::decode(val), None);
+                builder.add(inner_key, &Value::decode(&val_buf), None);
                 entries += 1;
             }
             batch.clear();
@@ -1231,6 +1278,7 @@ impl LoadTaskWorker {
                 return Ok(buf);
             }
             pre_table_id = table_id;
+
             buf.put_u16_le(key_len as u16);
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
@@ -1306,10 +1354,14 @@ impl LoadTaskWorker {
         }
         info!("{} start ingest", self.task_ctx.task_id);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
-        let key_prefix = self.task_ctx.key_prefix.to_vec();
+        let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
-        let coarse_split_keys =
-            gen_split_keys(&key_prefix, &sst_metas, self.config.coarse_split_size, true);
+        let coarse_split_keys = gen_split_keys(
+            &outer_key_prefix,
+            &sst_metas,
+            self.config.coarse_split_size,
+            true,
+        );
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
         if let Err(err) = result {
@@ -1355,24 +1407,31 @@ impl LoadTaskWorker {
     }
 
     fn ingest_group(&self, sst_metas: Vec<SstMeta>) -> Result<()> {
-        let key_prefix = self.task_ctx.key_prefix.to_vec();
-        let split_keys = gen_split_keys(&key_prefix, &sst_metas, self.config.region_size, false);
+        let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
+        let split_keys = gen_split_keys(
+            &outer_key_prefix,
+            &sst_metas,
+            self.config.region_size,
+            false,
+        );
         if !split_keys.is_empty() {
             self.split_regions(&split_keys)?;
         }
-        let outer_first_key =
-            new_region_key(&key_prefix, sst_metas.first().unwrap().smallest.as_slice());
+        let outer_first_key = new_region_key(
+            &outer_key_prefix,
+            sst_metas.first().unwrap().smallest.as_slice(),
+        );
         let outer_last_key = {
             let mut last_key = sst_metas.last().unwrap().biggest.clone();
             last_key.push(0);
-            new_region_key(&key_prefix, &last_key)
+            new_region_key(&outer_key_prefix, &last_key)
         };
 
         let mut success_ranges = MergeRanges::default(); // keys of `success_ranges` are encoded.
         let mut last_error: Option<Error> = None;
         for retry in 0..MAX_RETRY_TIMES {
             match self.ingest_group_to_range(
-                &key_prefix,
+                &outer_key_prefix,
                 &sst_metas,
                 outer_first_key.clone(),
                 outer_last_key.clone(),
@@ -1401,7 +1460,7 @@ impl LoadTaskWorker {
 
     fn ingest_group_to_range(
         &self,
-        key_prefix: &[u8],
+        outer_key_prefix: &[u8],
         sst_metas: &[SstMeta],
         outer_first_key: Vec<u8>,
         outer_last_key: Vec<u8>,
@@ -1440,8 +1499,12 @@ impl LoadTaskWorker {
         let mut msg_cnt = 0;
         for mut pd_region in regions {
             let region = pd_region.get_region();
-            let cs =
-                build_ingest_files(key_prefix.len(), region, sst_metas, self.task_ctx.commit_ts);
+            let cs = build_ingest_files(
+                outer_key_prefix.len(),
+                region,
+                sst_metas,
+                self.task_ctx.commit_ts,
+            );
             if cs.get_ingest_files().get_table_creates().is_empty() {
                 continue;
             }
@@ -1708,7 +1771,7 @@ fn build_ingest_files(
 }
 
 fn gen_split_keys(
-    key_prefix: &[u8],
+    outer_key_prefix: &[u8],
     ssts: &[SstMeta],
     split_size: usize,
     include_bound: bool,
@@ -1716,14 +1779,14 @@ fn gen_split_keys(
     let mut keys = vec![];
     if include_bound {
         keys.push(new_region_key(
-            key_prefix,
+            outer_key_prefix,
             ssts.first().unwrap().smallest.as_slice(),
         ));
     }
     let mut size = 0;
     for sst in ssts {
         if size > split_size {
-            keys.push(new_region_key(key_prefix, sst.smallest.as_slice()));
+            keys.push(new_region_key(outer_key_prefix, sst.smallest.as_slice()));
             size = 0;
         }
         size += sst.size;
@@ -1733,13 +1796,13 @@ fn gen_split_keys(
         // load_data and get epoch not match error.
         let mut last_key = ssts.last().unwrap().biggest.to_vec();
         last_key.push(0);
-        keys.push(new_region_key(key_prefix, last_key.as_slice()));
+        keys.push(new_region_key(outer_key_prefix, last_key.as_slice()));
     }
     keys
 }
 
-fn new_region_key(key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
-    let mut key = key_prefix.to_vec();
+fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
+    let mut key = outer_key_prefix.to_vec();
     key.extend_from_slice(raw_key);
     encode_bytes(&key)
 }
@@ -1759,12 +1822,24 @@ fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -
     matched
 }
 
-fn flush_to_local_file(
+pub fn get_common_prefix(k1: &[u8], k2: &[u8]) -> Vec<u8> {
+    let len = std::cmp::min(k1.len(), k2.len());
+    let mut offset = len;
+    for i in 0..len {
+        if k1[i] != k2[i] {
+            offset = i;
+            break;
+        }
+    }
+    k1[..offset].to_vec()
+}
+
+pub fn flush_to_local_file(
     mut kv_pairs: Vec<KvPair>,
     task_ctx: TaskContext,
     path: PathBuf,
-    in_mem_size: usize,
-) -> Result<KvPairsReader> {
+    batch_size: usize,
+) -> Result<(KvPairsReader, Vec<u8>)> {
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
         if order == Ordering::Equal {
@@ -1773,13 +1848,18 @@ fn flush_to_local_file(
         order
     });
 
+    let first = &kv_pairs.first().unwrap().key;
+    let last = &kv_pairs.last().unwrap().key;
+    let key_comm_prefix = get_common_prefix(first.chunk(), last.chunk());
+
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .read(true)
         .open(path.as_path())?;
-    let mut buf: Vec<u8> = Vec::with_capacity(in_mem_size);
+    let mut buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
+    let mut compressed_buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
     let iv = if task_ctx.encryption_key.is_some() {
         let mut iv_buf = Vec::with_capacity(16);
         iv_buf.put_u64(task_ctx.start_ts);
@@ -1801,23 +1881,24 @@ fn flush_to_local_file(
         buf.extend_from_slice(pair.val.chunk());
         buf.put_u16_le(pair.row_id.len() as u16);
         buf.extend_from_slice(pair.row_id.chunk());
-        if buf.len() >= 128 * 1024 {
-            writer.write_all(&buf)?;
+
+        if buf.len() >= batch_size {
+            let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
+            writer.write_all(&compressed_size.to_le_bytes())?;
+            writer.write_all(&compressed_buf)?;
             buf.clear();
+            compressed_buf.clear();
         }
     }
     if !buf.is_empty() {
-        writer.write_all(&buf)?;
+        let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
+        writer.write_all(&compressed_size.to_le_bytes())?;
+        writer.write_all(&compressed_buf)?;
     }
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    Ok(KvPairsReader::new(
-        task_ctx.start_ts,
-        task_ctx.commit_ts,
-        kv_pairs.len(),
-        reader,
-    ))
+    Ok((KvPairsReader::new(kv_pairs.len(), reader), key_comm_prefix))
 }
 
 fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
@@ -1839,12 +1920,7 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
     };
 
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    KvPairsReader::new(
-        task_ctx.clone().start_ts,
-        task_ctx.clone().commit_ts,
-        local_file_info.kv_count,
-        reader,
-    )
+    KvPairsReader::new(local_file_info.kv_count, reader)
 }
 
 fn verify_regions_boundary(
@@ -1919,5 +1995,22 @@ mod tests {
             let res = verify_regions_boundary(&make_key(start), &make_key(end), regions);
             assert_eq!(res.is_ok(), expect_is_ok, "case {}: {:?}", idx, res);
         }
+    }
+
+    #[test]
+    fn test_get_common_prefix() {
+        let keys = vec![
+            vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 1],
+            vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 2],
+            vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_', 3],
+        ];
+        let mut key_comm_prefix = keys[0].clone();
+
+        for key in keys.iter() {
+            key_comm_prefix = get_common_prefix(&key_comm_prefix, key);
+        }
+
+        let target_key_comm_prefix = vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_'];
+        assert_eq!(key_comm_prefix, target_key_comm_prefix);
     }
 }
