@@ -279,8 +279,7 @@ async fn request_snapshot_from_leader(
     timeout: Duration,
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
-    let runtime = dfs.get_runtime();
-    let resp = runtime.block_on(pd_client.get_region_leader_by_id(shard_id));
+    let resp = pd_client.get_region_leader_by_id(shard_id).await;
     let mut leader_store_id: Option<u64>;
     if let Ok(Some((_, leader))) = resp {
         leader_store_id = Some(leader.get_store_id());
@@ -336,7 +335,7 @@ async fn request_snapshot_from_leader(
                     let lock_info = delegate_resp.take_locked();
                     return Err(Error::KeyIsLocked(lock_info));
                 }
-                return Ok(runtime.block_on(SnapAccess::construct_snapshot(
+                return Ok(SnapAccess::construct_snapshot(
                     tag,
                     dfs.clone(),
                     delegate_resp.get_mem_table_data(),
@@ -344,7 +343,8 @@ async fn request_snapshot_from_leader(
                     master_key,
                     None,
                     txn_chunk_manager,
-                ))?);
+                )
+                .await?);
             }
             Err(err) => {
                 last_err = Some(err);
