@@ -5,13 +5,15 @@ use kvengine::{
     dfs::{FileType, S3Fs},
     table::{
         file::File,
-        ia_file::{FileSegmentIdent, FileSegmentManager},
+        ia_file::{FileSegmentIdent, FileSegmentManager, FileSegmentStatus},
     },
 };
 use proptest::prelude::*;
+use rand::prelude::*;
 use rstest::rstest;
 use test_cloud_server::oss::prepare_dfs;
 use test_util::init_log_for_test;
+use tikv_util::{debug, info};
 
 prop_compose! {
     fn arb_range_args(min: u64, max: u64)
@@ -27,11 +29,14 @@ prop_compose! {
 }
 
 #[rstest]
-#[case(false, 1000)]
-#[case::in_memory(true, 1000)]
+#[case(false, 800)]
+#[case::in_memory(true, 800)]
+#[case::big_capacity(false, 2000)]
 #[case::small_capacity(false, 200)]
 fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
     init_log_for_test();
+
+    const FILE_SIZE: u64 = 1024;
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -50,10 +55,20 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         .enable_all()
         .build()
         .unwrap();
-    let (file_data, ia_file) = runtime.block_on(async move {
+    let (mgr, file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
-        let file_data = Bytes::from((0u8..=255).collect::<Vec<_>>());
+        let file_data = {
+            let mut rng = thread_rng();
+            Bytes::from(
+                (0..FILE_SIZE / 8)
+                    .map(|_| rng.gen::<u64>().to_le_bytes())
+                    .flatten()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(file_data.len(), FILE_SIZE as usize);
+
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
             file_data.clone(),
@@ -68,19 +83,20 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
             .unwrap();
         let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
 
-        let seg = ia_file.read_async(0, 256).await.unwrap();
+        let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
         assert_eq!(seg, file_data);
 
-        let mut buf = vec![0; 256];
+        let mut buf = vec![0; file_data.len()];
         ia_file.read_at_async(&mut buf, 0).await.unwrap();
         assert_eq!(buf, file_data.chunk());
 
-        (file_data, ia_file)
+        (mgr, file_data, ia_file)
     });
 
     proptest!(|(
-        (start_off, end_off) in arb_range_args(0, 256)
+        (start_off, end_off) in arb_range_args(0, file_data.len() as u64)
     )| {
+        debug!("test_read: start_off: {}, end_off: {}", start_off, end_off);
         let expected = file_data.slice(start_off as usize..end_off as usize);
 
         let seg = runtime.block_on(ia_file.read_async(start_off, (end_off-start_off) as usize)).unwrap();
@@ -91,6 +107,28 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         prop_assert_eq!(buf, expected.chunk());
     });
 
+    runtime.block_on(async {
+        mgr.flush_evict_tasks().await;
+
+        let mut segments = mgr.get_local_segments().await;
+        segments.sort_unstable_by(|m, n| m.0.cmp(&n.0));
+        let total_size = segments.iter().map(|seg| seg.0.size()).sum::<u64>();
+        assert_eq!(total_size, FILE_SIZE);
+        let cached_total_size = segments
+            .iter()
+            .filter_map(|seg| seg.1.cached.then_some(seg.0.size()))
+            .sum::<u64>();
+        assert!(
+            cached_total_size <= cache_capacity as u64,
+            "total_size: {}, cached_total_size: {} cache_capacity: {}, segments: {:?}",
+            total_size,
+            cached_total_size,
+            cache_capacity,
+            segments
+        );
+    });
+
+    info!("cache hit rate: {}", mgr.cache_hit_rate());
     oss.shutdown();
 }
 
@@ -149,8 +187,8 @@ fn test_init() {
                 .await
                 .unwrap();
 
-            let mut segments_ident = mgr.get_local_segments_ident();
-            segments_ident.sort();
+            let mut segments_ident = mgr.get_local_segments().await;
+            segments_ident.sort_by(|m, n| m.0.cmp(&n.0));
             let expected_segments = [
                 // file_id, start_off, end_off
                 (1u64, 0u64, 10u64),
@@ -159,10 +197,15 @@ fn test_init() {
                 (2, 30, 40),
             ]
             .iter()
-            .map(|&(file_id, start_off, end_off)| FileSegmentIdent {
-                file_id,
-                start_off,
-                end_off,
+            .map(|&(file_id, start_off, end_off)| {
+                (
+                    FileSegmentIdent {
+                        file_id,
+                        start_off,
+                        end_off,
+                    },
+                    FileSegmentStatus { cached: true },
+                )
             })
             .collect::<Vec<_>>();
             assert_eq!(segments_ident, expected_segments);
