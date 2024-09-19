@@ -1369,12 +1369,10 @@ fn split_to_segments(
             }
         }
         total_size
+    } else if end_ceil + half_segment_size > total_size {
+        total_size
     } else {
-        if end_ceil + half_segment_size > total_size {
-            total_size
-        } else {
-            end_ceil
-        }
+        end_ceil
     };
 
     let mut start = start_floor;
