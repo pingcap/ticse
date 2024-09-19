@@ -269,7 +269,8 @@ struct SchedulerInner<L: LockManager> {
     high_priority_pool: SchedPool,
 
     // low priority pool for high throughput but latency insensitive workloads.
-    low_priority_pool: SchedPool,
+    // TODO: Remove `Option`.
+    low_priority_pool: Option<SchedPool>,
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
@@ -456,6 +457,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let lock_wait_queues = LockWaitQueues::new(lock_mgr.clone());
 
+        let low_priority_pool_size = config
+            .scheduler_low_priority_worker_pool_size
+            .unwrap_or_default();
+        let low_priority_pool = (low_priority_pool_size > 0).then(|| {
+            SchedPool::new(
+                engine.clone(),
+                low_priority_pool_size,
+                reporter.clone(),
+                feature_gate.clone(),
+                "sched-low-pri-pool",
+            )
+        });
+
         let inner = Arc::new(SchedulerInner {
             task_slots,
             id_alloc: AtomicU64::new(0).into(),
@@ -471,19 +485,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 "sched-worker-pool",
             ),
             high_priority_pool: SchedPool::new(
-                engine.clone(),
+                engine,
                 std::cmp::max(1, config.scheduler_worker_pool_size / 2),
-                reporter.clone(),
+                reporter,
                 feature_gate.clone(),
                 "sched-high-pri-pool",
             ),
-            low_priority_pool: SchedPool::new(
-                engine,
-                std::cmp::max(1, config.scheduler_worker_pool_size / 4),
-                reporter,
-                feature_gate.clone(),
-                "sched-low-pri-pool",
-            ),
+            low_priority_pool,
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -704,7 +712,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         match priority {
             CommandPri::Normal => &self.inner.worker_pool,
             CommandPri::High => &self.inner.high_priority_pool,
-            CommandPri::Low => &self.inner.low_priority_pool,
+            CommandPri::Low => self
+                .inner
+                .low_priority_pool
+                .as_ref()
+                .unwrap_or(&self.inner.worker_pool),
         }
     }
 
@@ -1782,7 +1794,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut start = Instant::now();
         sched
             .clone()
-            .get_sched_pool(CommandPri::Low)
+            .get_sched_pool(cmd.priority())
             .pool
             .spawn(async move {
                 let region_id = cmd.ctx().get_region_id();
