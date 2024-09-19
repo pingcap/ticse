@@ -7,6 +7,7 @@ use api_version::{
     ApiV2,
 };
 use bytes::{Buf, Bytes};
+use dfs::FileType;
 use kvenginepb as pb;
 use kvenginepb::{SchemaMeta, TxnFileRef};
 use protobuf::Message;
@@ -1093,13 +1094,21 @@ impl ShardMeta {
 pub struct FileMeta {
     pub cf: i8,
     pub level: u8,
+    pub file_type: FileType,
     pub columnar_tables: u32,
     pub smallest: Bytes,
     pub biggest: Bytes,
 }
 
 impl FileMeta {
-    fn new(cf: i32, level: u32, smallest: &[u8], biggest: &[u8], columnar_tables: u32) -> Self {
+    fn new(
+        cf: i32,
+        level: u32,
+        file_type: FileType,
+        smallest: &[u8],
+        biggest: &[u8],
+        columnar_tables: u32,
+    ) -> Self {
         let meta_level = if is_blob_file(level) {
             1u8 << 7
         } else {
@@ -1108,6 +1117,7 @@ impl FileMeta {
         Self {
             cf: cf as i8,
             level: meta_level,
+            file_type,
             columnar_tables,
             smallest: Bytes::copy_from_slice(smallest),
             biggest: Bytes::copy_from_slice(biggest),
@@ -1139,13 +1149,26 @@ impl FileMeta {
     }
 
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
-        Self::new(-1, 0, table.get_smallest(), table.get_biggest(), 0)
+        Self::new(
+            -1,
+            0,
+            FileType::Sst,
+            table.get_smallest(),
+            table.get_biggest(),
+            0,
+        )
     }
 
     pub fn from_table(table: &kvenginepb::TableCreate) -> Self {
+        let file_type = if table.columnar_tables > 0 {
+            FileType::Columnar
+        } else {
+            FileType::Sst
+        };
         Self::new(
             table.cf,
             table.level,
+            file_type,
             table.get_smallest(),
             table.get_biggest(),
             table.columnar_tables,
@@ -1153,7 +1176,14 @@ impl FileMeta {
     }
 
     pub fn from_blob_table(table: &kvenginepb::BlobCreate) -> Self {
-        Self::new(-1, BLOB_LEVEL, table.get_smallest(), table.get_biggest(), 0)
+        Self::new(
+            -1,
+            BLOB_LEVEL,
+            FileType::Blob,
+            table.get_smallest(),
+            table.get_biggest(),
+            0,
+        )
     }
 }
 
@@ -1169,7 +1199,7 @@ impl TableExt for FileMeta {
 
 impl Default for FileMeta {
     fn default() -> Self {
-        Self::new(0, 0, b"", b"", 0)
+        Self::new(0, 0, FileType::Sst, b"", b"", 0)
     }
 }
 
@@ -1246,13 +1276,13 @@ mod tests {
     fn test_delete_file_with_level() {
         let files = vec![
             // L0:
-            (1, FileMeta::new(0, 0, b"", b"", 0)),
+            (1, FileMeta::new(0, 0, FileType::Sst, b"", b"", 0)),
             // L1:
-            (101, FileMeta::new(0, 1, b"", b"", 0)),
-            (102, FileMeta::new(0, 1, b"", b"", 0)),
+            (101, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0)),
+            (102, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0)),
             // L2:
-            (201, FileMeta::new(0, 2, b"", b"", 0)),
-            (202, FileMeta::new(0, 2, b"", b"", 0)),
+            (201, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0)),
+            (202, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0)),
         ];
 
         // comp_level, top_deletes, bottom_deletes, is_duplicated, result_files
@@ -1544,7 +1574,7 @@ mod tests {
                 let (smallest, biggest) = make_smallest_biggest(t);
                 meta.files.insert(
                     id as u64,
-                    FileMeta::new(WRITE_CF as i32, 3, &smallest, &biggest, 0),
+                    FileMeta::new(WRITE_CF as i32, 3, FileType::Sst, &smallest, &biggest, 0),
                 );
             }
             meta

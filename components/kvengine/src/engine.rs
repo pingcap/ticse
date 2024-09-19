@@ -914,6 +914,10 @@ pub fn new_columnar_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.col", file_id))
 }
 
+pub fn new_vector_index_filename(file_id: u64) -> PathBuf {
+    PathBuf::from(format!("{:016x}.vec", file_id))
+}
+
 pub(crate) enum FreeMemMsg {
     /// Free CfTable
     FreeMem(CfTable),

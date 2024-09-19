@@ -184,6 +184,10 @@ impl SnapAccess {
             encryption_key,
         )
         .await?;
+        info!(
+            "{} construct snapshot from memtable and change set {:?}",
+            tag, change_set
+        );
         Ok(Self::from_change_set_and_memtable_data(
             tag,
             dfs,

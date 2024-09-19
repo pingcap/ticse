@@ -1852,10 +1852,12 @@ fn load_table_files_from_local(
     let mut files_failed: Vec<u64> = vec![];
     for &id in tbl_ids {
         let file_name = match opts.file_type {
-            dfs::FileType::Sst => new_sst_filename(id),
-            dfs::FileType::Schema => new_schema_filename(id),
-            dfs::FileType::Columnar => new_columnar_filename(id),
-            dfs::FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
+            FileType::Sst => new_sst_filename(id),
+            FileType::Schema => new_schema_filename(id),
+            FileType::Columnar => new_columnar_filename(id),
+            FileType::TxnChunk => unreachable!("txn chunk should not be loaded from local"),
+            FileType::VectorIndex => new_vector_index_filename(id),
+            FileType::Blob => new_blob_filename(id),
         };
         let file_path = local_dir.join(file_name);
         match LocalFile::open(id, file_path.as_path(), false) {
