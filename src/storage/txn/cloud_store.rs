@@ -3,7 +3,6 @@
 use std::{borrow::Cow, marker::PhantomData};
 
 use bytes::{Buf, Bytes};
-use futures_executor::block_on;
 use kvengine::{read, Item, SnapAccess, UserMeta};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
@@ -203,6 +202,7 @@ impl<S: Snapshot> CloudStore<S> {
     }
 }
 
+#[maybe_async::both]
 pub async fn check_locks(
     lock_iter: &mut read::Iterator,
     bypass_locks: &TsSet,
@@ -226,7 +226,7 @@ pub async fn check_locks(
             bypass_locks,
             IsolationLevel::Si,
         )?;
-        lock_iter.next_async().await;
+        lock_iter.next().await;
     }
     Ok(())
 }
@@ -316,10 +316,11 @@ impl CloudStoreScanner {
             output_delete,
         })
     }
+    #[maybe_async::both]
     async fn init(&mut self) -> Result<()> {
         if self
             .lock_iter
-            .set_range_async(self.lower_bound.clone(), self.upper_bound.clone())
+            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
             .await
         {
             self.stats.lock.seek += 1;
@@ -330,10 +331,10 @@ impl CloudStoreScanner {
             self.start_ts,
             &mut self.stats,
         )
-            .await?;
+        .await?;
         if self
             .iter
-            .set_range_async(self.lower_bound.clone(), self.upper_bound.clone())
+            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
             .await
         {
             self.stats.write.seek += 1;
@@ -341,9 +342,10 @@ impl CloudStoreScanner {
         Ok(())
     }
 
+    #[maybe_async::both]
     async fn next_inner(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
         if self.is_started {
-            self.iter.next_async().await;
+            self.iter.next().await;
         } else {
             self.init().await?;
             self.is_started = true;
@@ -367,7 +369,7 @@ impl CloudStoreScanner {
             }
             self.stats.write.next_tombstone += 1;
             // Skip delete record.
-            self.iter.next_async().await;
+            self.iter.next().await;
             continue;
         }
     }
@@ -379,6 +381,7 @@ impl CloudStoreScanner {
 
 #[async_trait::async_trait]
 impl super::Scanner for CloudStoreScanner {
+    #[maybe_async::both]
     async fn next(&mut self) -> Result<Option<(Key, Value)>> {
         Ok(self
             .next_inner()
@@ -413,7 +416,7 @@ impl super::Scanner for CloudStoreScanner {
 
 impl super::TxnEntryScanner for CloudStoreScanner {
     fn next_entry(&mut self) -> Result<Option<TxnEntry>> {
-        Ok(block_on(self.next_inner())?.map(|(key, user_meta, val)| {
+        Ok(self.next_inner()?.map(|(key, user_meta, val)| {
             let write_key = key.append_ts(TimeStamp::new(user_meta.commit_ts));
             let write_type = if val.is_empty() {
                 WriteType::Delete

@@ -204,17 +204,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-generic"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80548ada198a0260b9e9d09dfce57919d6c239c3aae2309b3efc1f89096a0e29"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.52",
-]
-
-[[package]]
 name = "async-io"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3683,7 +3672,6 @@ name = "kvengine"
 version = "0.0.1"
 dependencies = [
  "api_version",
- "async-generic",
  "async-recursion 1.1.1",
  "async-trait",
  "aws",
@@ -3721,6 +3709,7 @@ dependencies = [
  "libc 0.2.149",
  "log_wrappers",
  "lz4",
+ "maybe-async",
  "moka",
  "num_cpus",
  "prometheus",
@@ -4095,6 +4084,16 @@ name = "matchit"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b87248edafb776e59e6ee64a79086f65890d3510f2c656c000bf2a7e8a0aea40"
+
+[[package]]
+name = "maybe-async"
+version = "0.2.6"
+source = "git+https://github.com/pingyu/maybe-async-rs?branch=dev#a884d5ae35cc4fc4d4e79f7f72dc3a8264a38cd8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 1.0.107",
+]
 
 [[package]]
 name = "md-5"
@@ -8373,7 +8372,6 @@ version = "6.5.0-alpha"
 dependencies = [
  "anyhow",
  "api_version",
- "async-generic",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
@@ -8431,6 +8429,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "match-template",
+ "maybe-async",
  "memory_trace_macros",
  "mime",
  "moka",

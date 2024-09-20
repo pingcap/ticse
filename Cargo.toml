@@ -48,7 +48,6 @@ name = "tikv"
 [dependencies]
 anyhow = "1.0"
 api_version = { workspace = true }
-async-generic = "1.1.1"
 async-stream = "0.2"
 async-trait = "0.1"
 backtrace = "0.3"
@@ -104,6 +103,7 @@ libloading = "0.7"
 log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
 log_wrappers = { workspace = true }
 match-template = "0.0.1"
+maybe-async = { workspace = true, features = ["is_sync", "is_async"] }
 memory_trace_macros = { workspace = true }
 mime = "0.3.13"
 moka = { workspace = true }
@@ -348,6 +348,7 @@ keys = { path = "components/keys" }
 kvengine = { path = "components/kvengine" }
 kvenginepb = { path = "components/kvenginepb" }
 log_wrappers = { path = "components/log_wrappers" }
+maybe-async = { git = "https://github.com/pingyu/maybe-async-rs", branch = "dev" }
 memory_trace_macros = { path = "components/memory_trace_macros" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }

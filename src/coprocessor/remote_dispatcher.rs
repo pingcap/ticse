@@ -326,11 +326,12 @@ impl RemoteDagDispatcher {
         }
     }
 
+    #[maybe_async::both]
     async fn check_locks(&self) -> Result<()> {
         let mut stats = Statistics::default();
         let mut lock_iter = self.snap.new_iterator(LOCK_CF, false, false, None, true);
         for (start, end) in &self.ranges {
-            lock_iter.set_range_async(start.clone(), end.clone()).await;
+            lock_iter.set_range(start.clone(), end.clone()).await;
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,
@@ -393,7 +394,7 @@ impl RemoteDagDispatcher {
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
-        self.check_locks().await?;
+        self.check_locks_async().await?;
         let ret = self.dispatch_with_retry(self.deadline).await;
         match ret {
             Ok(data) => {

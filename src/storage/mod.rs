@@ -1236,7 +1236,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     );
                     let mut scanner =
                         snap_store.scanner(reverse_scan, key_only, false, start_key, end_key)?;
-                    let res = scanner.scan(limit, sample_step).await;
+                    let res = scanner.scan(limit, sample_step);
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);

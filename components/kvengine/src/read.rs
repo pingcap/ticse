@@ -1434,29 +1434,18 @@ impl Iterator {
         self.key.starts_with(prefix)
     }
 
-    pub fn next(&mut self) {
+    #[maybe_async::both]
+    pub async fn next(&mut self) {
         if self.all_versions
             && self.valid()
-            && self.inner.next_version()
+            && self.inner.next_version().await
             && !self.inner.value().is_deleted()
         {
             self.update_item();
             return;
         }
-        self.inner.next();
-        self.parse_item();
-    }
-    pub async fn next_async(&mut self) {
-        if self.all_versions
-            && self.valid()
-            && self.inner.next_version_async().await
-            && !self.inner.value().is_deleted()
-        {
-            self.update_item();
-            return;
-        }
-        self.inner.next_async().await;
-        self.parse_item_async().await;
+        self.inner.next().await;
+        self.parse_item().await;
     }
 
     fn update_item(&mut self) {
@@ -1465,35 +1454,19 @@ impl Iterator {
         self.val = self.inner.value();
     }
 
-    #[async_generic::async_generic]
-    fn parse_item(&mut self) {
+    #[maybe_async::both]
+    async fn parse_item(&mut self) {
         while self.inner.valid() {
             if self.is_inner_key_over_bound() {
                 break;
             }
             let val = self.inner.value();
-            if val.version > self.read_ts
-                && !{
-                if _async {
-                    self.inner.seek_to_version_async(self.read_ts).await
-                } else {
-                    self.inner.seek_to_version(self.read_ts)
-                }
-            }
-            {
-                if _async {
-                    self.inner.next_async().await;
-                } else {
-                    self.inner.next();
-                }
+            if val.version > self.read_ts && !self.inner.seek_to_version(self.read_ts).await {
+                self.inner.next().await;
                 continue;
             }
             if self.inner.value().is_deleted() {
-                if _async {
-                    self.inner.next_async().await;
-                } else {
-                    self.inner.next();
-                }
+                self.inner.next().await;
                 continue;
             }
             self.update_item();
@@ -1505,60 +1478,37 @@ impl Iterator {
     // seek would seek to the provided key if present. If absent, it would seek to
     // the next smallest key greater than provided if iterating in the forward
     // direction. Behavior would be reversed is iterating backwards.
-    pub fn seek(&mut self, key: &[u8]) {
+    #[maybe_async::both]
+    pub async fn seek(&mut self, key: &[u8]) {
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind();
         } else {
             self.inner
                 .seek(InnerKey::from_outer_key(key, self.data.inner_key_off));
         }
-        self.parse_item();
-    }
-    pub async fn seek_async(&mut self, key: &[u8]) {
-        if key.len() <= self.data.inner_key_off {
-            self.inner.rewind_async().await;
-        } else {
-            self.inner
-                .seek(InnerKey::from_outer_key(key, self.data.inner_key_off));
-        }
-        self.parse_item_async().await;
+        self.parse_item().await;
     }
 
     // rewind would rewind the iterator cursor all the way to zero-th position,
     // which would be the smallest key if iterating forward, and largest if
     // iterating backward. It does not keep track of whether the cursor started
     // with a seek().
-    pub fn rewind(&mut self) {
-        self.inner.rewind();
+    #[maybe_async::both]
+    pub async fn rewind(&mut self) {
+        self.inner.rewind().await;
         if self.inner.valid() {
             if self.reversed {
                 if self.inner.key() >= self.data.inner_end() {
                     self.inner.seek(self.data.inner_end());
                     if self.inner.key() == self.data.inner_end() {
-                        self.inner.next();
+                        self.inner.next().await;
                     }
                 }
             } else if self.inner.key() < self.data.inner_start() {
-                self.inner.seek(self.data.inner_start())
+                self.inner.seek(self.data.inner_start()).await
             }
         }
-        self.parse_item();
-    }
-    pub async fn rewind_async(&mut self) {
-        self.inner.rewind_async().await;
-        if self.inner.valid() {
-            if self.reversed {
-                if self.inner.key() >= self.data.inner_end() {
-                    self.inner.seek_async(self.data.inner_end()).await;
-                    if self.inner.key() == self.data.inner_end() {
-                        self.inner.next_async().await;
-                    }
-                }
-            } else if self.inner.key() < self.data.inner_start() {
-                self.inner.seek_async(self.data.inner_start()).await
-            }
-        }
-        self.parse_item_async().await;
+        self.parse_item().await;
     }
 
     pub fn set_all_versions(&mut self, all_versions: bool) {
@@ -1571,9 +1521,9 @@ impl Iterator {
 
     // set the new range of the iterator, it the range is monotonic, we can avoid
     // seek. return true if seek is performed.
-    #[async_generic::async_generic]
+    #[maybe_async::both]
     #[allow(clippy::collapsible_else_if)]
-    pub fn set_range(
+    pub async fn set_range(
         &mut self,
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
@@ -1592,30 +1542,18 @@ impl Iterator {
                     // If the new inner_upper_bound is greater than the current key, we can
                     // continue to use the current key to iterate backward, avoid the seek.
                     if self.inner.key() > inner_upper_bound {
-                        if _async {
-                            self.inner.seek_async(inner_upper_bound).await;
-                        } else {
-                            self.inner.seek(inner_upper_bound);
-                        }
+                        self.inner.seek(inner_upper_bound).await;
                         seeked = true;
                     }
                     // the upper bound is exclusive, so we need to skip the current key.
                     if self.inner.key() == inner_upper_bound {
-                        if _async {
-                            self.inner.next_async().await;
-                        } else {
-                            self.inner.next();
-                        }
+                        self.inner.next().await;
                     }
                 } else {
                     // If the new inner_lower_bound is greater than or equal to the current key,
                     // we can continue to use the current key to iterate forward, avoid the seek.
                     if self.inner.key() < inner_lower_bound {
-                        if _async {
-                            self.inner.seek_async(inner_lower_bound).await;
-                        } else {
-                            self.inner.seek(inner_lower_bound);
-                        }
+                        self.inner.seek(inner_lower_bound).await;
                         seeked = true;
                     }
                 }
@@ -1623,33 +1561,17 @@ impl Iterator {
         } else {
             // always seek if not reset monotonic range.
             if self.reversed {
-                if _async {
-                    self.inner.seek_async(inner_upper_bound).await;
-                } else {
-                    self.inner.seek(inner_upper_bound);
-                }
+                self.inner.seek(inner_upper_bound).await;
                 if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    if _async {
-                        self.inner.next_async().await;
-                    } else {
-                        self.inner.next();
-                    }
+                    self.inner.next().await;
                 }
             } else {
-                if _async {
-                    self.inner.seek_async(inner_lower_bound).await;
-                } else {
-                    self.inner.seek(inner_lower_bound);
-                }
+                self.inner.seek(inner_lower_bound).await;
             }
             seeked = true;
         }
         self.range = Some((outer_lower_bound_include, outer_upper_bound_exclude));
-        if _async {
-            self.parse_item_async().await;
-        } else {
-            self.parse_item();
-        }
+        self.parse_item().await;
         seeked
     }
 

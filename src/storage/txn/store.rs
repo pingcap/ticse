@@ -63,11 +63,15 @@ pub trait Store: Send {
 #[async_trait::async_trait]
 pub trait Scanner: Send {
     /// Get the next [`KvPair`](KvPair) if it exists.
-    async fn next(&mut self) -> Result<Option<(Key, Value)>>;
+    fn next(&mut self) -> Result<Option<(Key, Value)>>;
+    async fn next_async(&mut self) -> Result<Option<(Key, Value)>> {
+        self.next()
+    }
 
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
+    #[maybe_async::both]
     async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
         debug!("scan limit {}", limit);
         let mut row_count = 0;
