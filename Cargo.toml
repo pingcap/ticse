@@ -48,6 +48,7 @@ name = "tikv"
 [dependencies]
 anyhow = "1.0"
 api_version = { workspace = true }
+async-generic = "1.1.1"
 async-stream = "0.2"
 async-trait = "0.1"
 backtrace = "0.3"
@@ -456,9 +457,9 @@ rpath = false
 [profile.bench]
 opt-level = 3
 debug = false
-codegen-units = 1
+codegen-units = 16
 lto = 'thin'
-incremental = false
+incremental = true
 debug-assertions = false
 overflow-checks = false
 rpath = false

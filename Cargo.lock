@@ -204,6 +204,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-generic"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80548ada198a0260b9e9d09dfce57919d6c239c3aae2309b3efc1f89096a0e29"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.52",
+]
+
+[[package]]
 name = "async-io"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3672,6 +3683,7 @@ name = "kvengine"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "async-generic",
  "async-recursion 1.1.1",
  "async-trait",
  "aws",
@@ -8361,6 +8373,7 @@ version = "6.5.0-alpha"
 dependencies = [
  "anyhow",
  "api_version",
+ "async-generic",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",

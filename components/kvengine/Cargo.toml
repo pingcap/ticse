@@ -12,6 +12,7 @@ testexport = []
 
 [dependencies]
 api_version = { path = "../api_version" }
+async-generic = "1.1.1"
 async-recursion = "1.1"
 async-trait = "0.1"
 aws = { path = "../cloud/aws" }

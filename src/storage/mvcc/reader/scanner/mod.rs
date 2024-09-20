@@ -5,7 +5,7 @@ mod backward;
 mod forward;
 
 use std::ops::Bound;
-
+use async_trait::async_trait;
 use bytes::BufMut;
 use engine_traits::{CfName, CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvengine::{EXTRA_CF, WRITE_CF};
@@ -223,8 +223,9 @@ pub enum Scanner<S: Snapshot> {
     Backward(BackwardKvScanner<S>),
 }
 
+#[async_trait::async_trait]
 impl<S: Snapshot> StoreScanner for Scanner<S> {
-    fn next(&mut self) -> TxnResult<Option<(Key, Value)>> {
+    async fn next(&mut self) -> TxnResult<Option<(Key, Value)>> {
         fail_point!("scanner_next");
 
         match self {

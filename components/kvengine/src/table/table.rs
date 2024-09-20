@@ -25,20 +25,33 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
+#[async_trait::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
     fn next(&mut self);
+    async fn next_async(&mut self) {
+        self.next();
+    }
 
     // next_version set the current entry to an older version.
     // The iterator must be valid to call this method.
     // It returns true if there is an older version, returns false if there is no
     // older version. The iterator is still valid and on the same key.
     fn next_version(&mut self) -> bool;
+    async fn next_version_async(&mut self) -> bool {
+        self.next_version()
+    }
 
     fn rewind(&mut self);
+    async fn rewind_async(&mut self) {
+        self.rewind();
+    }
 
     fn seek(&mut self, key: InnerKey<'_>);
+    async fn seek_async(&mut self, key: InnerKey<'_>) {
+        self.seek(key);
+    }
 
     fn key(&self) -> InnerKey<'_>;
 
@@ -57,10 +70,26 @@ pub trait Iterator: Send {
         }
         false
     }
+    async fn seek_to_version_async(&mut self, version: u64) -> bool {
+        if version >= self.value().version {
+            return true;
+        }
+        while self.next_version_async().await {
+            if version >= self.value().version {
+                return true;
+            }
+        }
+        false
+    }
 
     fn next_all_version(&mut self) {
         if !self.next_version() {
             self.next()
+        }
+    }
+    async fn next_all_version_async(&mut self) {
+        if !self.next_version_async().await {
+            self.next_async().await
         }
     }
 }

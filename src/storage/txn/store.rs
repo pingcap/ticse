@@ -60,19 +60,20 @@ pub trait Store: Send {
 ///
 /// Commonly they are obtained as a result of a [`scanner`](Store::scanner)
 /// operation.
+#[async_trait::async_trait]
 pub trait Scanner: Send {
     /// Get the next [`KvPair`](KvPair) if it exists.
-    fn next(&mut self) -> Result<Option<(Key, Value)>>;
+    async fn next(&mut self) -> Result<Option<(Key, Value)>>;
 
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
-    fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
+    async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
         debug!("scan limit {}", limit);
         let mut row_count = 0;
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
-            match self.next() {
+            match self.next().await {
                 Ok(Some((k, v))) => {
                     if sample_step > 0 {
                         row_count += 1;
