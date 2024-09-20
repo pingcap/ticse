@@ -879,6 +879,7 @@ impl SnapAccessCore {
         });
         self.data.for_each_columnar_level(|cl| {
             for col_file in cl.files.iter() {
+                count += 1;
                 // check overlap
                 let mut overlap = false;
                 for (outer_start, outer_end) in outer_ranges {
