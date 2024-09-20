@@ -25,7 +25,7 @@ use crate::{
         metrics::{COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_PROCESSED_SIZE},
         Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG,
     },
-    storage::txn::check_locks,
+    storage::txn::{check_locks, check_locks_async},
 };
 
 const REMOTE_REQUEST_CACHE_CAPACITY: u64 = 64;

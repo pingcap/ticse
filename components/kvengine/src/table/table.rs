@@ -25,7 +25,7 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
-#[async_trait::async_trait]
+#[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.

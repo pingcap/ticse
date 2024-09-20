@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{borrow::Cow, marker::PhantomData};
-
 use bytes::{Buf, Bytes};
 use kvengine::{read, Item, SnapAccess, UserMeta};
 use kvproto::kvrpcpb::IsolationLevel;
@@ -381,10 +380,14 @@ impl CloudStoreScanner {
 
 #[async_trait::async_trait]
 impl super::Scanner for CloudStoreScanner {
-    #[maybe_async::both]
-    async fn next(&mut self) -> Result<Option<(Key, Value)>> {
+    fn next(&mut self) -> Result<Option<(Key, Value)>> {
         Ok(self
-            .next_inner()
+            .next_inner()?
+            .map(|(key, _user_meta, val)| (key, val)))
+    }
+    async fn next_async(&mut self) -> Result<Option<(Key, Value)>> {
+        Ok(self
+            .next_inner_async()
             .await?
             .map(|(key, _user_meta, val)| (key, val)))
     }

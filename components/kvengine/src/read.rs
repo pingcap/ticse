@@ -1481,7 +1481,7 @@ impl Iterator {
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
         if key.len() <= self.data.inner_key_off {
-            self.inner.rewind();
+            self.inner.rewind().await;
         } else {
             self.inner
                 .seek(InnerKey::from_outer_key(key, self.data.inner_key_off));

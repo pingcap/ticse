@@ -71,13 +71,46 @@ pub trait Scanner: Send {
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
-    #[maybe_async::both]
-    async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
+    fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
         debug!("scan limit {}", limit);
         let mut row_count = 0;
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
-            match self.next().await {
+            match self.next() {
+                Ok(Some((k, v))) => {
+                    if sample_step > 0 {
+                        row_count += 1;
+                        if (row_count - 1) % sample_step != 0 {
+                            continue;
+                        }
+                    }
+                    results.push(Ok((k.to_raw()?, v)));
+                }
+                Ok(None) => break,
+                Err(
+                    e @ Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::KeyIsLocked {
+                        ..
+                    }))),
+                ) => {
+                    // If we return key level error, TiDB will assume the key is in order, cause
+                    // DDL skip a table range to build the table index.
+                    // In cloud storage engine, the lock CF is checked first, then a large lock
+                    // cf key maybe returned before write CF.
+                    // So here we return a response level error, TiDB will resolve the lock and
+                    // retry the scan request.
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(results)
+    }
+    async fn scan_async(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
+        debug!("scan limit {}", limit);
+        let mut row_count = 0;
+        let mut results = Vec::with_capacity(limit);
+        while results.len() < limit {
+            match self.next_async().await {
                 Ok(Some((k, v))) => {
                     if sample_step > 0 {
                         row_count += 1;
