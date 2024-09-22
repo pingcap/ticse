@@ -118,6 +118,7 @@ pub struct LoadDataCheckPointCtx {
     pub task_id: String, // Comes from TaskContext.
     start_ts: u64,       // Comes from TaskContext, Used to recover readers.
     commit_ts: u64,      // Comes from TaskContext, Used to recover readers.
+    ordered_data: bool,  // Comes from TaskContext, Used to recover readers.
 
     local_file_infos: Vec<LocalFileInfo>, // Used to recover readers.
 
@@ -135,9 +136,6 @@ pub struct LoadDataCheckPointCtx {
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     flushed_file_idx: usize,
     key_comm_prefix: Vec<u8>,
-
-    // TODO(zeminzhou): remove new_client field when the old client is deprecated.
-    pub new_client: bool,
 
     // Used to recover LoadTaskStates.The lightning service periodically obtains the execution
     // progress from LoadTaskStates.
@@ -163,6 +161,7 @@ impl LoadDataCheckPointCtx {
             task_id: task_ctx.clone().task_id,
             start_ts: task_ctx.start_ts,
             commit_ts: task_ctx.commit_ts,
+            ordered_data: task_ctx.ordered_data,
             compression: 0,
             state: LoadDataWorkerState::InitTask,
             sst_metas: vec![],
@@ -173,7 +172,6 @@ impl LoadDataCheckPointCtx {
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
             key_comm_prefix: vec![],
-            new_client: task_ctx.new_client,
             canceled: false,
             error: "".to_string(),
         }
@@ -221,6 +219,10 @@ impl LoadDataCheckPointCtx {
 
     pub fn set_is_recover(&mut self, is_recover: bool) {
         self.is_recover = is_recover;
+    }
+
+    pub fn is_ordered_data(&self) -> bool {
+        self.ordered_data
     }
 
     pub fn get_commit_ts(&self) -> u64 {
@@ -350,6 +352,7 @@ impl LocalFileCheckPointStorage {
         file_idx: usize,
         local_file_infos: Vec<LocalFileInfo>,
         key_comm_prefix: Vec<u8>,
+        sst_metas: Vec<SstMeta>,
     ) -> Result<()> {
         // Update flushed chunk ids.
         for (writer_id, chunk_id) in handled_chunk_ids {
@@ -375,6 +378,8 @@ impl LocalFileCheckPointStorage {
             );
         }
         self.check_point_ctx.key_comm_prefix = key_comm_prefix;
+
+        self.check_point_ctx.sst_metas = sst_metas;
 
         self.flush_check_point_ctx_with_state(LoadDataWorkerState::AddingChunks)?;
         Ok(())
@@ -551,8 +556,7 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
-            new_client: true,
-            ordered: false,
+            ordered_data: false,
         };
         let check_point = LoadDataCheckPointCtx::new(task_ctx);
 
@@ -623,6 +627,7 @@ mod tests {
                 max_file_idx,
                 local_file_infos.clone(),
                 key_comm_prefix.clone(),
+                vec![],
             )
             .unwrap();
         let loaddata_checkpoint_msg = store.load_check_point_ctx();
@@ -751,8 +756,7 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
-            new_client: true,
-            ordered: false,
+            ordered_data: false,
         };
 
         let mut check_point = LoadDataCheckPointCtx::new(task_ctx);

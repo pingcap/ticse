@@ -5,6 +5,7 @@
 mod error;
 pub use error::*;
 pub mod check_point_storage;
+pub mod handler;
 mod kv;
 pub mod metrics;
 pub mod task;

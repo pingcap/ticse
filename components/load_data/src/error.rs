@@ -8,6 +8,8 @@ pub enum Error {
     CheckError(String),
     #[error("handle reader {0}")]
     HandleReaderError(String),
+    #[error("handle sst meta {0}")]
+    HandleSstMetaError(String),
     #[error("canceled")]
     Canceled,
     #[error("pd error {0}")]
