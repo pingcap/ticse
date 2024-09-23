@@ -3,10 +3,11 @@
 use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
-    table::{
-        file::File,
-        ia_file::{FileSegmentIdent, FileSegmentManager, FileSegmentStatus},
+    ia::{
+        file_segment::FileSegmentManager,
+        types::{FileSegmentIdent, FileSegmentStatus},
     },
+    table::file::File,
 };
 use proptest::prelude::*;
 use rand::prelude::*;
