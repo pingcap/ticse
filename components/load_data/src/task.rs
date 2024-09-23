@@ -1049,7 +1049,8 @@ impl LoadTaskWorker {
         if sst_metas.is_empty() {
             self.scheduler.set_finished(dup_entries);
             info!("{} ingest empty sst metas", self.task_id);
-            checkpoint_store_guard.flush_check_point_ctx_with_state(LoadDataWorkerState::IngestedSst)?;
+            checkpoint_store_guard
+                .flush_check_point_ctx_with_state(LoadDataWorkerState::IngestedSst)?;
             return Ok(());
         }
         info!("{} start ingest", self.task_id);
