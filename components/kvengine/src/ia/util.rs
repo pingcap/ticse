@@ -1,0 +1,314 @@
+// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use dashmap::DashMap;
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+};
+
+use crate::{
+    ia::types::FileSegmentIdent,
+    table::{Error, Result},
+    IoContext,
+};
+
+/// LocalStore is used to provide uniform access to both local disk and memory.
+#[async_trait]
+pub(crate) trait LocalStore: Send + Sync {
+    async fn init(&self) -> Result<()>;
+
+    async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
+
+    /// Read exactly `buf.len()` bytes into `buf` starting at `offset`.
+    async fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<()>;
+
+    async fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes>;
+
+    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()>;
+
+    async fn remove(&self, file_id: u64, key: &str) -> Result<()>;
+
+    async fn scan(&self) -> Result<HashMap<String /* suffic */, Vec<String> /* keys */>>;
+}
+
+pub(crate) struct LocalFileStore {
+    dir: PathBuf,
+}
+
+impl LocalFileStore {
+    pub(crate) fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+}
+
+#[async_trait]
+impl LocalStore for LocalFileStore {
+    async fn init(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir)
+            .await
+            .table_ctx(0, format!("create_dir.{:?}", self.dir))?;
+        Ok(())
+    }
+
+    async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()> {
+        lazy_static::lazy_static! {
+            static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
+        }
+
+        let tmp_filename = format!("{}.{}.tmp", key, TMP_ID.fetch_add(1, Relaxed));
+        let tmp_path = self.dir.join(tmp_filename);
+        let mut f = fs::File::create(&tmp_path)
+            .await
+            .table_ctx(file_id, format!("create_tmp.{key}"))?;
+
+        f.write_all(&data)
+            .await
+            .table_ctx(file_id, format!("write_tmp.{key}"))?;
+
+        let path = self.dir.join(key);
+        fs::rename(&tmp_path, &path)
+            .await
+            .table_ctx(file_id, format!("rename.{key}"))?;
+
+        debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
+        Ok(())
+    }
+
+    async fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<()> {
+        let path = self.dir.join(key);
+        debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
+        let mut f = fs::File::open(&path)
+            .await
+            .table_ctx(file_id, format!("open.{key}"))?;
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset))
+                .await
+                .table_ctx(file_id, format!("seek.{key}"))?;
+        }
+        f.read_exact(buf)
+            .await
+            .table_ctx(file_id, format!("read_exact.{key}"))?;
+        Ok(())
+    }
+
+    async fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes> {
+        let mut buf = vec![0; (end_off - start_off) as usize];
+        self.read_at(file_id, key, &mut buf, start_off).await?;
+        Ok(Bytes::from(buf))
+    }
+
+    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()> {
+        let path = self.dir.join(key);
+        let mut f = fs::File::open(&path)
+            .await
+            .table_ctx(file_id, format!("open.{key}"))?;
+        f.read_to_end(buf)
+            .await
+            .table_ctx(file_id, format!("read_to_end.{key}"))?;
+        Ok(())
+    }
+
+    async fn remove(&self, file_id: u64, key: &str) -> Result<()> {
+        let path = self.dir.join(key);
+        fs::remove_file(&path)
+            .await
+            .table_ctx(file_id, format!("remove.{key}"))?;
+        Ok(())
+    }
+
+    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        let mut entries = fs::read_dir(&self.dir)
+            .await
+            .table_ctx(0, format!("read_dir.{:?}", self.dir))?;
+        let mut map = HashMap::new();
+        while let Some(entry) = entries.next_entry().await.table_ctx(0, "next_entry")? {
+            let path = entry.path();
+            if path.is_file() {
+                let key = path.file_name().unwrap().to_str().unwrap().to_owned();
+                let suffix = path.extension().unwrap().to_str().unwrap().to_owned();
+                map.entry(suffix).or_insert_with(Vec::new).push(key);
+            }
+        }
+        Ok(map)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LocalMemoryStore {
+    m: DashMap<String, Bytes>,
+}
+
+impl LocalMemoryStore {
+    fn get(&self, key: &str) -> Result<Bytes> {
+        if let Some(data) = self.m.get(key) {
+            Ok(data.clone())
+        } else {
+            Err(Error::Io(format!("key not found in store: {}", key)))
+        }
+    }
+
+    fn get_with_check(&self, key: &str, end_off: u64) -> Result<Bytes> {
+        let data = self.get(key)?;
+        if end_off > data.len() as u64 {
+            return Err(Error::Io(format!(
+                "read out of range, key: {}, end_off: {}, data length: {}",
+                key,
+                end_off,
+                data.len()
+            )));
+        }
+        Ok(data)
+    }
+}
+
+#[async_trait]
+impl LocalStore for LocalMemoryStore {
+    async fn init(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn save(&self, _file_id: u64, key: &str, data: Bytes) -> Result<()> {
+        self.m.insert(key.to_owned(), data);
+        Ok(())
+    }
+
+    async fn read_at(&self, _file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<()> {
+        let end_off = offset + buf.len() as u64;
+        let data = self.get_with_check(key, end_off)?;
+        buf.copy_from_slice(&data[offset as usize..end_off as usize]);
+        Ok(())
+    }
+
+    async fn read(&self, _file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes> {
+        let data = self.get_with_check(key, end_off)?;
+        Ok(data.slice(start_off as usize..end_off as usize))
+    }
+
+    async fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()> {
+        let data = self
+            .m
+            .get(key)
+            .ok_or_else(|| Error::Io(format!("key not found in store: {}", key)))?
+            .clone();
+        buf.extend_from_slice(&data);
+        Ok(())
+    }
+
+    async fn remove(&self, _file_id: u64, key: &str) -> Result<()> {
+        self.m.remove(key);
+        Ok(())
+    }
+
+    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        Ok(HashMap::new())
+    }
+}
+
+/// Split the range [start_off, end_off) into segments with size `segment_size`.
+///
+/// Align to integer times of `segment_size`.
+///
+/// The last segment is rounded to the total_size as half segment size.
+///
+/// E.g.: With regard to segment size of 100, last segment of file with total
+/// size of 1024 [900, 1024], while for file with total size of 1050 it is
+/// [1000, 1050].
+pub(crate) fn split_to_segments(
+    file_id: u64,
+    start_off: u64,
+    end_off: u64,
+    total_size: u64,
+    segment_size: u64,
+) -> Vec<FileSegmentIdent> {
+    debug_assert!(start_off < end_off && end_off <= total_size);
+
+    let mut start_floor = start_off / segment_size * segment_size;
+    let end_ceil = (end_off + segment_size - 1) / segment_size * segment_size;
+    let mut segs_cnt = (end_ceil - start_floor) / segment_size;
+
+    // Round to the total_size.
+    let half_segment_size = segment_size / 2;
+    let seg_end = if total_size < end_ceil {
+        if total_size + half_segment_size < end_ceil {
+            if segs_cnt > 1 {
+                segs_cnt -= 1;
+            } else if start_floor >= segment_size {
+                start_floor -= segment_size;
+            }
+        }
+        total_size
+    } else if end_ceil + half_segment_size > total_size {
+        total_size
+    } else {
+        end_ceil
+    };
+
+    let mut start = start_floor;
+    let mut segs = (0..segs_cnt)
+        .map(|_| {
+            let seg = FileSegmentIdent {
+                file_id,
+                start_off: start,
+                end_off: start + segment_size,
+            };
+            start += segment_size;
+            seg
+        })
+        .collect::<Vec<_>>();
+    if let Some(last) = segs.last_mut() {
+        last.end_off = seg_end;
+    }
+    segs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_to_segments() {
+        let segment_size = 10;
+        let cases = vec![
+            // start_off, end_off, total_size, expected
+            (0, 1, 5, vec![(0, 5)]),
+            (1, 5, 5, vec![(0, 5)]),
+            (0, 1, 100, vec![(0, 10)]),
+            (0, 1, 100, vec![(0, 10)]),
+            (0, 10, 100, vec![(0, 10)]),
+            (0, 5, 100, vec![(0, 10)]),
+            (0, 15, 100, vec![(0, 10), (10, 20)]),
+            (5, 15, 20, vec![(0, 10), (10, 20)]),
+            (5, 15, 30, vec![(0, 10), (10, 20)]),
+            (5, 25, 28, vec![(0, 10), (10, 20), (20, 28)]),
+            (5, 25, 30, vec![(0, 10), (10, 20), (20, 30)]),
+            (5, 25, 34, vec![(0, 10), (10, 20), (20, 34)]),
+            (5, 25, 35, vec![(0, 10), (10, 20), (20, 30)]),
+            (1020, 1021, 1024, vec![(1010, 1024)]),
+            (1010, 1021, 1021, vec![(1010, 1021)]),
+            (1010, 1024, 1024, vec![(1010, 1024)]),
+            (1010, 1025, 1025, vec![(1010, 1020), (1020, 1025)]),
+        ];
+        for (start, end, total_size, expected) in cases {
+            let expected = expected
+                .into_iter()
+                .map(|(start_off, end_off)| FileSegmentIdent {
+                    file_id: 1,
+                    start_off,
+                    end_off,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                split_to_segments(1, start, end, total_size, segment_size),
+                expected,
+            );
+        }
+    }
+}

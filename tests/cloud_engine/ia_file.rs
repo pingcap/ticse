@@ -3,10 +3,11 @@
 use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
-    table::{
-        file::File,
-        ia_file::{FileSegmentIdent, FileSegmentManager, FileSegmentStatus},
+    ia::{
+        file_segment::FileSegmentManager,
+        types::{FileSegmentIdent, FileSegmentStatus},
     },
+    table::file::File,
 };
 use proptest::prelude::*;
 use rand::prelude::*;
@@ -62,8 +63,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
             let mut rng = thread_rng();
             Bytes::from(
                 (0..FILE_SIZE / 8)
-                    .map(|_| rng.gen::<u64>().to_le_bytes())
-                    .flatten()
+                    .flat_map(|_| rng.gen::<u64>().to_le_bytes())
                     .collect::<Vec<_>>(),
             )
         };

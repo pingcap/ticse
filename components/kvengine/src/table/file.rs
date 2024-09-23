@@ -36,7 +36,8 @@ pub trait File: Sync + Send {
     // read_at reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
 
-    fn footer(&self, length: usize) -> table::Result<Bytes> {
+    // read_footer reads last `length` bytes of the file.
+    fn read_footer(&self, length: usize) -> table::Result<Bytes> {
         self.read(self.size() - length as u64, length)
     }
 
