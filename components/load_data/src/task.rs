@@ -794,6 +794,7 @@ impl LoadTaskWorker {
         if !self.data_handler.has_flushed() {
             return Err(Error::CheckError("has unflushed data".to_string()));
         }
+        let duplicated_entries;
 
         if self.data_handler.need_build() {
             let key_comm_prefix = self.data_handler.get_key_comm_prefix();
@@ -867,12 +868,12 @@ impl LoadTaskWorker {
                 );
             }
             info!("{} finish build", self.task_id);
-            checkpoint_store_guard
-                .update_build_result(sst_metas.clone(), merge_iter.duplicated_entries)?;
+            duplicated_entries = merge_iter.duplicated_entries;
         } else {
-            let sst_metas = self.data_handler.take_deuplicated_sst_metas();
-            checkpoint_store_guard.update_build_result(sst_metas, vec![])?;
+            sst_metas.extend(self.data_handler.get_deuplicated_sst_metas());
+            duplicated_entries = vec![];
         }
+        checkpoint_store_guard.update_build_result(sst_metas.clone(), duplicated_entries)?;
         Ok(())
     }
 

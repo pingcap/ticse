@@ -54,7 +54,7 @@ pub trait DataHandler: Send {
 
     fn get_key_comm_prefix(&mut self) -> Vec<u8>;
 
-    fn take_deuplicated_sst_metas(&mut self) -> Vec<SstMeta>;
+    fn get_deuplicated_sst_metas(&mut self) -> Vec<SstMeta>;
 
     fn has_flushed(&self) -> bool;
 
@@ -183,7 +183,7 @@ impl DataHandler for UnorderedDataHandler {
         self.key_comm_prefix.clone()
     }
 
-    fn take_deuplicated_sst_metas(&mut self) -> Vec<SstMeta> {
+    fn get_deuplicated_sst_metas(&mut self) -> Vec<SstMeta> {
         vec![]
     }
 
@@ -584,28 +584,15 @@ impl DataHandler for OrderedDataHandler {
         vec![]
     }
 
-    fn take_deuplicated_sst_metas(&mut self) -> Vec<SstMeta> {
-        let mut sst_metas = mem::take(&mut self.sst_metas);
-        sst_metas.sort_by(|a, b| {
+    fn get_deuplicated_sst_metas(&mut self) -> Vec<SstMeta> {
+        self.sst_metas.sort_by(|a, b| {
             let order = a.smallest.cmp(&b.smallest);
             if order == Ordering::Equal {
                 return a.id.cmp(&b.id);
             }
             order
         });
-
-        let mut deuplicated_sst_metas = vec![];
-        for i in 0..sst_metas.len() - 1 {
-            if sst_metas[i].smallest == sst_metas[i + 1].smallest {
-                continue;
-            }
-            if i > 0 && sst_metas[i].smallest < sst_metas[i - 1].biggest {
-                continue;
-            }
-            deuplicated_sst_metas.push(sst_metas[i].clone());
-        }
-
-        deuplicated_sst_metas
+        self.sst_metas.clone()
     }
 
     fn has_flushed(&self) -> bool {
