@@ -377,10 +377,10 @@ impl WorkerScaler {
 
         if create_worker {
             let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
-            let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
+            // let storage_size_gb = max(data_size_gb * 2, WORKER_MIN_STORAGE_GB);
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
-            self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
+            self.create_sts(sts_name.clone(), num_cores, 1)
                 .await?;
             self.create_svc(
                 svc_name.clone(),
