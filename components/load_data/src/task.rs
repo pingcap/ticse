@@ -794,9 +794,7 @@ impl LoadTaskWorker {
         if !self.data_handler.has_flushed() {
             return Err(Error::CheckError("has unflushed data".to_string()));
         }
-        let duplicated_entries;
-
-        if self.data_handler.need_build() {
+        let duplicated_entries = if self.data_handler.need_build() {
             let key_comm_prefix = self.data_handler.get_key_comm_prefix();
             info!(
                 "{} start build sst with key common prefix: {:?}",
@@ -868,11 +866,11 @@ impl LoadTaskWorker {
                 );
             }
             info!("{} finish build", self.task_id);
-            duplicated_entries = merge_iter.duplicated_entries;
+            merge_iter.duplicated_entries
         } else {
             sst_metas.extend(self.data_handler.get_deuplicated_sst_metas());
-            duplicated_entries = vec![];
-        }
+            vec![]
+        };
         checkpoint_store_guard.update_build_result(sst_metas.clone(), duplicated_entries)?;
         Ok(())
     }
