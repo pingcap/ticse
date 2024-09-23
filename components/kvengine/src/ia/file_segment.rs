@@ -181,8 +181,8 @@ impl FileSegmentManager {
                         offset: seg_start_off,
                     },
                 )
-                    .await
-                    .map(|_| seg_buf)
+                .await
+                .map(|_| seg_buf)
             }));
         }
         for h in handles {
