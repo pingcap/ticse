@@ -25,7 +25,7 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
-#[maybe_async::async_trait]
+#[async_trait::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
@@ -60,36 +60,43 @@ pub trait Iterator: Send {
     fn valid(&self) -> bool;
 
     fn seek_to_version(&mut self, version: u64) -> bool {
-        if version >= self.value().version {
-            return true;
-        }
-        while self.next_version() {
-            if version >= self.value().version {
-                return true;
-            }
-        }
-        false
+        iterator_def_impl::seek_to_version(self, version)
     }
     async fn seek_to_version_async(&mut self, version: u64) -> bool {
-        if version >= self.value().version {
+        iterator_def_impl::seek_to_version_async(self, version).await
+    }
+
+    fn next_all_version(&mut self) {
+        iterator_def_impl::next_all_version(self)
+    }
+    async fn next_all_version_async(&mut self) {
+        iterator_def_impl::next_all_version_async(self).await
+    }
+}
+
+mod iterator_def_impl {
+    #[maybe_async::both]
+    #[inline]
+    pub(crate) async fn seek_to_version<T: super::Iterator + ?Sized>(
+        it: &mut T,
+        version: u64,
+    ) -> bool {
+        if version >= it.value().version {
             return true;
         }
-        while self.next_version_async().await {
-            if version >= self.value().version {
+        while it.next_version().await {
+            if version >= it.value().version {
                 return true;
             }
         }
         false
     }
 
-    fn next_all_version(&mut self) {
-        if !self.next_version() {
-            self.next()
-        }
-    }
-    async fn next_all_version_async(&mut self) {
-        if !self.next_version_async().await {
-            self.next_async().await
+    #[maybe_async::both]
+    #[inline]
+    pub(crate) async fn next_all_version<T: super::Iterator + ?Sized>(it: &mut T) {
+        if !it.next_version().await {
+            it.next().await
         }
     }
 }
