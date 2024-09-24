@@ -501,7 +501,8 @@ impl SnapAccessCore {
     /// get an Item by key. Caller need to call is_some() before get_value.
     /// We don't return Option because we may need AccessPath even if the item
     /// is none.
-    pub fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+    #[maybe_async::both]
+    pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -511,14 +512,16 @@ impl SnapAccessCore {
         let inner_key = InnerKey::from_outer_key(key, self.data.inner_key_off);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
-        item.val = self.get_value(
-            cf,
-            inner_key,
-            version,
-            &mut item.path,
-            item.owned_val.as_mut().unwrap(),
-            &self.data.lock_txn_files,
-        );
+        item.val = self
+            .get_value(
+                cf,
+                inner_key,
+                version,
+                &mut item.path,
+                item.owned_val.as_mut().unwrap(),
+                &self.data.lock_txn_files,
+            )
+            .await;
         if item.val.is_blob_ref() {
             item.owned_blob = Some(self.fetch_blob(inner_key, &item.val));
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
@@ -541,7 +544,8 @@ impl SnapAccessCore {
         item
     }
 
-    fn get_value(
+    #[maybe_async::both]
+    async fn get_value(
         &self,
         cf: usize,
         inner_key: InnerKey<'_>,
@@ -555,7 +559,7 @@ impl SnapAccessCore {
                 if txn_file.version() > version {
                     continue;
                 }
-                let (_, val) = txn_file.get_value(inner_key, out_val_owner);
+                let (_, val) = txn_file.get_value(inner_key, out_val_owner).await;
                 if val.is_valid() {
                     return val;
                 }
@@ -1486,7 +1490,8 @@ impl Iterator {
             self.inner.rewind().await;
         } else {
             self.inner
-                .seek(InnerKey::from_outer_key(key, self.data.inner_key_off));
+                .seek(InnerKey::from_outer_key(key, self.data.inner_key_off))
+                .await;
         }
         self.parse_item().await;
     }
@@ -1501,7 +1506,7 @@ impl Iterator {
         if self.inner.valid() {
             if self.reversed {
                 if self.inner.key() >= self.data.inner_end() {
-                    self.inner.seek(self.data.inner_end());
+                    self.inner.seek(self.data.inner_end()).await;
                     if self.inner.key() == self.data.inner_end() {
                         self.inner.next().await;
                     }

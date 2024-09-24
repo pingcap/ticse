@@ -11,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 
 use crate::{error::IoContext, table::table};
 
@@ -185,6 +186,17 @@ impl<T> TtlCache<T> {
         }
         Ok(guard.as_ref().unwrap().clone())
     }
+    // pub async fn get_async<'a>(&self, init: &'a dyn FnOnce() -> BoxFuture<'a,
+    // table::Result<T>>) -> table::Result<Arc<T>> {
+    //     let now_ns = time::precise_time_ns();
+    //     self.access_ns.store(now_ns, Relaxed);
+    //     let mut guard = self.data.lock().unwrap();
+    //     if guard.is_none() {
+    //         let data = init().await?;
+    //         *guard = Some(Arc::new(data));
+    //     }
+    //     Ok(guard.as_ref().unwrap().clone())
+    // }
 
     pub fn expire(&self, dur_secs: u64) {
         let access_ns = self.access_ns.load(Relaxed);

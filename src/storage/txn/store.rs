@@ -13,15 +13,18 @@ use crate::storage::{
     },
 };
 
+#[maybe_async::async_trait]
 pub trait Store: Send {
     /// The scanner type returned by `scanner()`.
     type Scanner: Scanner;
 
     /// Fetch the provided key.
+    #[maybe_async]
     fn get(&self, key: &Key, statistics: &mut Statistics) -> Result<Option<Value>>;
 
     /// Re-use last cursor to incrementally (if possible) fetch the provided
     /// key.
+    #[maybe_async]
     fn incremental_get(&mut self, key: &Key) -> Result<Option<Value>>;
 
     /// Take the statistics. Currently only available for `incremental_get`.
@@ -31,6 +34,7 @@ pub trait Store: Send {
     fn incremental_get_met_newer_ts_data(&self) -> NewerTsCheckState;
 
     /// Fetch the provided set of keys.
+    #[maybe_async]
     fn batch_get(
         &self,
         keys: &[Key],
@@ -60,56 +64,22 @@ pub trait Store: Send {
 ///
 /// Commonly they are obtained as a result of a [`scanner`](Store::scanner)
 /// operation.
-#[async_trait::async_trait]
+#[maybe_async::async_trait]
 pub trait Scanner: Send {
     /// Get the next [`KvPair`](KvPair) if it exists.
+    #[maybe_async]
     fn next(&mut self) -> Result<Option<(Key, Value)>>;
-    async fn next_async(&mut self) -> Result<Option<(Key, Value)>> {
-        self.next()
-    }
 
     /// Get the next [`KvPair`](KvPair)s up to `limit` if they exist.
     /// If `sample_step` is greater than 0, skips `sample_step - 1` number of
     /// keys after each returned key.
-    fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
-        scanner_def_impl::scan(self, limit, sample_step)
-    }
-    async fn scan_async(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
-        scanner_def_impl::scan_async(self, limit, sample_step).await
-    }
-
-    /// Whether there was data > ts during previous scans.
-    fn met_newer_ts_data(&self) -> NewerTsCheckState;
-
-    /// Take statistics.
-    fn take_statistics(&mut self) -> Statistics;
-
-    // Reset the range for the scanner, the caller need create a new
-    // scanner if false is returned.
-    fn reset_range(
-        &mut self,
-        _desc: bool,
-        _lower_bound: Option<Key>,
-        _upper_bound: Option<Key>,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-}
-
-mod scanner_def_impl {
-    use super::*;
-
-    #[maybe_async::both]
-    pub(crate) async fn scan<T: Scanner + ?Sized>(
-        scanner: &mut T,
-        limit: usize,
-        sample_step: usize,
-    ) -> Result<Vec<Result<KvPair>>> {
+    #[maybe_async]
+    async fn scan(&mut self, limit: usize, sample_step: usize) -> Result<Vec<Result<KvPair>>> {
         debug!("scan limit {}", limit);
         let mut row_count = 0;
         let mut results = Vec::with_capacity(limit);
         while results.len() < limit {
-            match scanner.next().await {
+            match self.next().await {
                 Ok(Some((k, v))) => {
                     if sample_step > 0 {
                         row_count += 1;
@@ -137,6 +107,23 @@ mod scanner_def_impl {
             }
         }
         Ok(results)
+    }
+
+    /// Whether there was data > ts during previous scans.
+    fn met_newer_ts_data(&self) -> NewerTsCheckState;
+
+    /// Take statistics.
+    fn take_statistics(&mut self) -> Statistics;
+
+    // Reset the range for the scanner, the caller need create a new
+    // scanner if false is returned.
+    fn reset_range(
+        &mut self,
+        _desc: bool,
+        _lower_bound: Option<Key>,
+        _upper_bound: Option<Key>,
+    ) -> Result<bool> {
+        Ok(false)
     }
 }
 

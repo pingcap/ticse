@@ -27,17 +27,20 @@ pub struct CloudStore<S: Snapshot> {
 const WRITE_CF: usize = 0;
 const LOCK_CF: usize = 1;
 
+#[maybe_async::async_trait]
 impl<S: Snapshot> super::Store for CloudStore<S> {
     type Scanner = CloudStoreScanner;
 
-    fn get(&self, user_key: &Key, statistics: &mut Statistics) -> Result<Option<Value>> {
+    #[maybe_async]
+    async fn get(&self, user_key: &Key, statistics: &mut Statistics) -> Result<Option<Value>> {
         let item = Self::get_inner(
             user_key,
             &self.snapshot,
             self.start_ts,
             &self.bypass_locks,
             statistics,
-        )?;
+        )
+        .await?;
         if item.value_len() > 0 {
             Ok(Some(item.get_value().to_vec()))
         } else {
@@ -45,7 +48,8 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         }
     }
 
-    fn incremental_get(&mut self, user_key: &Key) -> Result<Option<Value>> {
+    #[maybe_async]
+    async fn incremental_get(&mut self, user_key: &Key) -> Result<Option<Value>> {
         let stat = &mut self.stats;
         let item = Self::get_inner(
             user_key,
@@ -53,7 +57,8 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             self.start_ts,
             &self.bypass_locks,
             stat,
-        )?;
+        )
+        .await?;
         if item.value_len() > 0 {
             Ok(Some(item.get_value().to_vec()))
         } else {
@@ -69,7 +74,8 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         NewerTsCheckState::Unknown
     }
 
-    fn batch_get(
+    #[maybe_async]
+    async fn batch_get(
         &self,
         keys: &[Key],
         statistics: &mut Vec<Statistics>,
@@ -77,7 +83,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         let mut res_vec = Vec::with_capacity(keys.len());
         for key in keys {
             let mut stats = Statistics::default();
-            let res = self.get(key, &mut stats);
+            let res = self.get(key, &mut stats).await;
             res_vec.push(res);
             statistics.push(stats);
         }
@@ -116,7 +122,8 @@ impl<S: Snapshot> CloudStore<S> {
         }
     }
 
-    fn get_inner<'a>(
+    #[maybe_async::both]
+    async fn get_inner<'a>(
         user_key: &Key,
         snap: &'a kvengine::SnapAccess,
         start_ts: u64,
@@ -126,7 +133,9 @@ impl<S: Snapshot> CloudStore<S> {
         tikv_util::set_current_region(snap.get_id());
 
         let raw_key = user_key.to_raw()?;
-        let item = snap.get(LOCK_CF, &raw_key, snap.get_mem_table_version());
+        let item = snap
+            .get(LOCK_CF, &raw_key, snap.get_mem_table_version())
+            .await;
         statistics.lock.get += 1;
         statistics.lock.flow_stats.read_keys += 1;
         statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -152,7 +161,7 @@ impl<S: Snapshot> CloudStore<S> {
             );
             return Ok(Item::default());
         }
-        let item = snap.get(WRITE_CF, &raw_key, start_ts);
+        let item = snap.get(WRITE_CF, &raw_key, start_ts).await;
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();
@@ -161,7 +170,8 @@ impl<S: Snapshot> CloudStore<S> {
         Ok(item)
     }
 
-    pub fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
+    #[maybe_async::both]
+    pub async fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
         let lower_bound = Some(Key::from_raw(lower_bound));
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
@@ -169,10 +179,10 @@ impl<S: Snapshot> CloudStore<S> {
         let mut iter = self
             .snapshot
             .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
-        if iter.set_range(lower_bound, upper_bound) {
+        if iter.set_range(lower_bound, upper_bound).await {
             stats.lock.seek += 1;
         }
-        check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats)?;
+        check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats).await?;
         Ok(())
     }
 
@@ -316,6 +326,7 @@ impl CloudStoreScanner {
             output_delete,
         })
     }
+
     #[maybe_async::both]
     async fn init(&mut self) -> Result<()> {
         if self
@@ -379,14 +390,12 @@ impl CloudStoreScanner {
     }
 }
 
-#[async_trait::async_trait]
+#[maybe_async::async_trait]
 impl super::Scanner for CloudStoreScanner {
-    fn next(&mut self) -> Result<Option<(Key, Value)>> {
-        Ok(self.next_inner()?.map(|(key, _user_meta, val)| (key, val)))
-    }
-    async fn next_async(&mut self) -> Result<Option<(Key, Value)>> {
+    #[maybe_async]
+    async fn next(&mut self) -> Result<Option<(Key, Value)>> {
         Ok(self
-            .next_inner_async()
+            .next_inner()
             .await?
             .map(|(key, _user_meta, val)| (key, val)))
     }

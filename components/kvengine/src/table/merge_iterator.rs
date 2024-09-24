@@ -46,6 +46,7 @@ impl<'a> MergeIteratorChild<'a> {
     }
 }
 
+#[maybe_async::async_trait]
 impl Iterator for MergeIterator<'_> {
     fn next(&mut self) {
         self.smaller.iter.next();

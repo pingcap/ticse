@@ -4088,7 +4088,7 @@ checksum = "b87248edafb776e59e6ee64a79086f65890d3510f2c656c000bf2a7e8a0aea40"
 [[package]]
 name = "maybe-async"
 version = "0.2.6"
-source = "git+https://github.com/pingyu/maybe-async-rs?branch=dev#6bb67931ab1a97d0e998ff0b851662c04007955c"
+source = "git+https://github.com/pingyu/maybe-async-rs?branch=dev#1addfd7c7e2c77d4972ccdf0462954968567f074"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8245,6 +8245,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "maybe-async",
  "prometheus",
  "prometheus-static-metric",
  "serde_json",

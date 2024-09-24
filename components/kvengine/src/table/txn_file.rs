@@ -5,6 +5,7 @@ use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
+use futures::future::BoxFuture;
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
@@ -181,13 +182,14 @@ impl TxnFile {
         })
     }
 
-    pub fn get_value(&self, key: InnerKey<'_>, outer_val_owner: &mut Vec<u8>) -> (u8, Value) {
+    #[maybe_async::both]
+    pub async fn get_value(&self, key: InnerKey<'_>, outer_val_owner: &mut Vec<u8>) -> (u8, Value) {
         if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
         {
             return (0, Value::new());
         }
         for (i, chunk) in self.chunks.iter().enumerate() {
-            if let Some(chunk_iter) = chunk.get_value(key) {
+            if let Some(chunk_iter) = chunk.get_value(key).await {
                 let mut file_iter = TxnFileIterator::new(self.clone(), false);
                 file_iter.chunk_iter = Some(chunk_iter);
                 file_iter.chunk_idx = i;
@@ -426,7 +428,8 @@ impl TxnChunk {
         })
     }
 
-    fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
+    #[maybe_async::both]
+    async fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
         let no_prefix_key = NoPrefixKey::from_inner_key(&key)?;
         let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
         let hash_index = self.load_hash_index().unwrap();
@@ -710,11 +713,20 @@ impl TxnChunkInner {
         self.hash_index
             .get(|| -> Result<TxnChunkHashIndex> { self.init_hash_index() })
     }
+    async fn load_hash_index_async<'a>(&'a self) -> Result<Arc<TxnChunkHashIndex>> {
+        // let init = || -> BoxFuture<'a, Result<TxnChunkHashIndex>> {
+        //     Box::pin(async { self.init_hash_index_async().await })
+        // };
+        // self.hash_index
+        //     .get_async(&init).await
+        self.load_hash_index()
+    }
 
-    fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
+    #[maybe_async::both]
+    async fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
         let offset = self.footer.hash_index_offset as u64;
         let length = (self.footer.properties_offset as usize) - offset as usize;
-        let raw_hash_idx_data = self.file.read(offset, length)?;
+        let raw_hash_idx_data = self.file.read(offset, length).await?;
         let hash_idx_data = Self::validate_and_trim_checksum(
             self.file.as_ref(),
             raw_hash_idx_data,
@@ -758,6 +770,7 @@ impl SkipOpTxnFileIterator {
     }
 }
 
+#[maybe_async::async_trait]
 impl Iterator for SkipOpTxnFileIterator {
     fn next(&mut self) {
         loop {
@@ -907,6 +920,7 @@ impl TxnFileIterator {
     }
 }
 
+#[maybe_async::async_trait]
 impl Iterator for TxnFileIterator {
     fn next(&mut self) {
         if !self.valid() {

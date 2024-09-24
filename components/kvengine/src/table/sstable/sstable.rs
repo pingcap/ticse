@@ -77,7 +77,8 @@ impl SsTable {
     // It is caller's responsibility to maintain the lifetime of the returned value.
     // Value will be filled in out_val_owner , while the returned value is a parsed
     // slice of it.
-    pub fn get(
+    #[maybe_async::both]
+    pub async fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,

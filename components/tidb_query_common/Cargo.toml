@@ -22,6 +22,7 @@ thiserror = "1.0"
 tikv_util = { workspace = true }
 time = "0.1"
 yatp = { workspace = true }
+maybe-async = { workspace = true, features = ["is_sync", "is_async"] }
 
 [dev-dependencies]
 byteorder = "1.2"

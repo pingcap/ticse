@@ -25,33 +25,25 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
-#[async_trait::async_trait]
+#[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
+    #[maybe_async]
     fn next(&mut self);
-    async fn next_async(&mut self) {
-        self.next();
-    }
 
     // next_version set the current entry to an older version.
     // The iterator must be valid to call this method.
     // It returns true if there is an older version, returns false if there is no
     // older version. The iterator is still valid and on the same key.
+    #[maybe_async]
     fn next_version(&mut self) -> bool;
-    async fn next_version_async(&mut self) -> bool {
-        self.next_version()
-    }
 
+    #[maybe_async]
     fn rewind(&mut self);
-    async fn rewind_async(&mut self) {
-        self.rewind();
-    }
 
+    #[maybe_async]
     fn seek(&mut self, key: InnerKey<'_>);
-    async fn seek_async(&mut self, key: InnerKey<'_>) {
-        self.seek(key);
-    }
 
     fn key(&self) -> InnerKey<'_>;
 
@@ -59,44 +51,23 @@ pub trait Iterator: Send {
 
     fn valid(&self) -> bool;
 
-    fn seek_to_version(&mut self, version: u64) -> bool {
-        iterator_def_impl::seek_to_version(self, version)
-    }
-    async fn seek_to_version_async(&mut self, version: u64) -> bool {
-        iterator_def_impl::seek_to_version_async(self, version).await
-    }
-
-    fn next_all_version(&mut self) {
-        iterator_def_impl::next_all_version(self)
-    }
-    async fn next_all_version_async(&mut self) {
-        iterator_def_impl::next_all_version_async(self).await
-    }
-}
-
-mod iterator_def_impl {
-    #[maybe_async::both]
-    #[inline]
-    pub(crate) async fn seek_to_version<T: super::Iterator + ?Sized>(
-        it: &mut T,
-        version: u64,
-    ) -> bool {
-        if version >= it.value().version {
+    #[maybe_async]
+    async fn seek_to_version(&mut self, version: u64) -> bool {
+        if version >= self.value().version {
             return true;
         }
-        while it.next_version().await {
-            if version >= it.value().version {
+        while self.next_version().await {
+            if version >= self.value().version {
                 return true;
             }
         }
         false
     }
 
-    #[maybe_async::both]
-    #[inline]
-    pub(crate) async fn next_all_version<T: super::Iterator + ?Sized>(it: &mut T) {
-        if !it.next_version().await {
-            it.next().await
+    #[maybe_async]
+    async fn next_all_version(&mut self) {
+        if !self.next_version().await {
+            self.next().await
         }
     }
 }

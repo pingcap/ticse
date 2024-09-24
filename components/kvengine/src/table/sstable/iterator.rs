@@ -455,6 +455,7 @@ impl TableIterator {
     }
 }
 
+#[maybe_async::async_trait]
 impl table::Iterator for TableIterator {
     fn next(&mut self) {
         if !self.reversed {

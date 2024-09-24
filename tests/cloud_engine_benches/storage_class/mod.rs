@@ -20,7 +20,7 @@ fn cloud_store_async_scan(b: &mut Bencher<'_>, options: &(usize, bool)) {
         conf.enable_inner_key_offset = true;
     });
     let mut client = cluster.new_client();
-    
+
     client.put_kv(0..data_count, i_to_key, i_to_val);
 
     let region_id = client.get_region_id("x123".as_bytes());

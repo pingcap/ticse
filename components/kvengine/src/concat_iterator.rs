@@ -68,6 +68,7 @@ impl ConcatIterator {
     }
 }
 
+#[maybe_async::async_trait]
 impl Iterator for ConcatIterator {
     fn next(&mut self) {
         if self.iter.is_none() {
