@@ -26,18 +26,25 @@ pub struct ShardMeta {
     pub id: u64,
     pub ver: u64,
     pub range: ShardRange,
-    // sequence is the raft log index of the applied change set.
-    // Should be updated and ONLY be updated when LSM is changed.
+
+    /// `seq` is the raft log index of the applied change set.
+    ///
+    /// Should be updated and ONLY be updated when LSM is changed.
     pub seq: u64,
     pub(crate) files: HashMap<u64, FileMeta>,
 
     pub(crate) properties: Properties,
     pub base_version: u64,
-    // data_sequence is the raft log index of data included in the latest L0 file.
-    // Note: if meta is not initial flushed, the data persisted log index should be got from
-    // parent. Use `ShardMeta::data_persisted_log_index` instead.
+
+    /// `data_sequence` is the raft log index of data included in the latest L0
+    /// file.
+    ///
+    /// Note: if meta is not initial flushed, the data persisted log index
+    /// should be got from parent. Use `ShardMeta::data_persisted_log_index`
+    /// instead.
     pub data_sequence: u64,
-    // max_ts is the max ts in all sst files.
+
+    /// `max_ts` is the max ts in all sst files.
     pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
     pub schema_file_id: u64,
@@ -130,6 +137,11 @@ impl ShardMeta {
 
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
+    }
+
+    #[inline]
+    pub fn initial_flushed(&self) -> bool {
+        self.parent.is_none()
     }
 
     pub fn new_split(
@@ -354,7 +366,7 @@ impl ShardMeta {
             );
             return true;
         }
-        if cs.has_initial_flush() && self.parent.is_none() {
+        if cs.has_initial_flush() && self.initial_flushed() {
             info!(
                 "{} skip duplicated initial flush, already flushed",
                 self.tag()
@@ -1086,6 +1098,12 @@ impl ShardMeta {
             shard.get_data().get_lock_txn_files(),
         );
         debug!("{} recover txn file locks from shard", self.tag(); "locks" => ?self.txn_file_locks);
+    }
+
+    #[inline]
+    pub fn recover_txn_file_locks_from_parent(&mut self, parent: &ShardMeta) {
+        self.txn_file_locks = parent.txn_file_locks.clone();
+        info!("{} recover txn file locks from parent", self.tag(); "locks" => ?self.txn_file_locks);
     }
 }
 

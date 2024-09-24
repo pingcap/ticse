@@ -527,6 +527,7 @@ pub struct BackupShard {
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
     raft_state: RaftState,
+    parent: Option<Box<BackupShard>>,
 }
 
 impl fmt::Debug for BackupShard {
@@ -1116,6 +1117,20 @@ impl BackupCluster {
         let need_initial_flush = meta.has_parent();
 
         let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
+
+        // The parent is used for preprocess & recover memory fields in `ShardMeta`
+        // only. But here we create all parents to make life easier. It's uncommon that
+        // a shard has parent during restore.
+        let parent = meta.has_parent().then(|| {
+            Box::new(Self::create_backup_shard(
+                rf,
+                store_id,
+                region_id,
+                peer_id,
+                meta.get_parent().clone(),
+            ))
+        });
+
         let shard = BackupShard {
             region_id,
             store_id,
@@ -1124,6 +1139,7 @@ impl BackupCluster {
             meta: ShardMeta::new(rf.get_engine_id(), &meta),
             raw_meta: Some(meta),
             raft_state,
+            parent,
         };
         debug!(
             "create_backup_shard: raft_last_index {:?}, {:?}",
@@ -1420,6 +1436,21 @@ impl BackupCluster {
         rf_engine: &RfEngine,
         old_shard: &mut BackupShard,
     ) -> Result<bool /* has_new_peer */> {
+        // Need to preprocess parent first when `old_shard` is not initial flushed.
+        if !old_shard.meta.initial_flushed() {
+            let parent = old_shard.parent.as_mut().unwrap();
+
+            // Parent has txn file locks only for merge. So the region id must be the same.
+            // If we have other memory fields to recover, the judgement may need to be
+            // changed.
+            if parent.region_id == old_shard.region_id {
+                self.preprocess_shard(rf_engine, parent.as_mut())?;
+                old_shard
+                    .meta
+                    .recover_txn_file_locks_from_parent(&parent.meta);
+            }
+        }
+
         let mut preprocessor = PeerPreprocessor::new(rf_engine, old_shard);
 
         // Get raft logs.
@@ -2464,7 +2495,9 @@ impl PeerPreprocessor {
         // Set `preprocessed_index` to the `data_sequence` to replay from last flush and
         // restore memory-based fields of `ShardMeta`.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1680.
-        let preprocessed_index = shard.meta.data_persisted_log_index();
+        // And it's not using `ShardMeta::data_persisted_log_index` because we restore
+        // parent meta first. See `preprocess_shard`.
+        let preprocessed_index = shard.meta.data_sequence;
 
         Self {
             preprocessed_index,
