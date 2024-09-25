@@ -670,7 +670,7 @@ impl SnapAccessCore {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
             if mem_tbl.data_max_ts() > since_ts {
-                iters.push(mem_tbl.get_cf(WRITE_CF).new_iterator(false));
+                iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
             }
         }
         for l0 in &self.data.l0_tbls {
@@ -879,6 +879,7 @@ impl SnapAccessCore {
         });
         self.data.for_each_columnar_level(|cl| {
             for col_file in cl.files.iter() {
+                count += 1;
                 // check overlap
                 let mut overlap = false;
                 for (outer_start, outer_end) in outer_ranges {
@@ -901,6 +902,7 @@ impl SnapAccessCore {
                 tbl.set_level(cl.level as u32);
                 tbl.set_smallest(col_file.get_smallest().to_vec());
                 tbl.set_biggest(col_file.get_biggest().to_vec());
+                tbl.set_columnar_tables(col_file.table_count() as u32);
                 snap.mut_columnar_creates().push(tbl);
             }
             false
@@ -1244,6 +1246,9 @@ impl SnapAccessCore {
         None
     }
 
+    // Get writes with `commit_ts` LARGER than `txn_file.start_ts()`.
+    // These writes are not seen by clients and should be considered as conflicts.
+    // Ref: `SnapAccessCore::get_newer`.
     pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
         if txn_file.is_empty() {
             return None;
