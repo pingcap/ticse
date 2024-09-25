@@ -1116,12 +1116,28 @@ impl BackupCluster {
         });
         let need_initial_flush = meta.has_parent();
 
-        let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap();
+        let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).unwrap_or_else(|| {
+            let mut states = vec![];
+            rf.iterate_peer_states(peer_id, false, |k, v| {
+                states.push((k.to_vec(), v.to_vec()));
+            });
+
+            panic!(
+                "failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state_keys: {:?}",
+                store_id, region_id, peer_id, states
+            );
+        });
 
         // The parent is used for preprocess & recover memory fields in `ShardMeta`
         // only. But here we create all parents to make life easier. It's uncommon that
         // a shard has parent during restore.
         let parent = meta.has_parent().then(|| {
+            info!("create parent shard";
+                "store_id" => store_id,
+                "region_id" => region_id,
+                "peer_id" => peer_id,
+                "parent" => ?meta.get_parent(),
+            );
             Box::new(Self::create_backup_shard(
                 rf,
                 store_id,
