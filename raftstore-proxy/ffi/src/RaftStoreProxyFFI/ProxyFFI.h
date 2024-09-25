@@ -226,9 +226,9 @@ struct CloudStorageEngineInterfaces {
   ColumnarReaderPtr (*fn_get_columnar_reader)(uint64_t, uint64_t, uint64_t,
                                               BaseBuffView, RaftStoreProxyPtr);
   uint64_t (*fn_read_block)(ColumnarReaderPtr, uint64_t);
-  BaseBuffView (*fn_read_handle)(ColumnarReaderPtr);
-  BaseBuffView (*fn_read_version)(ColumnarReaderPtr);
-  BaseBuffView (*fn_read_column)(ColumnarReaderPtr, int64_t);
+  RustStrWithView (*fn_read_handle)(ColumnarReaderPtr);
+  RustStrWithView (*fn_read_version)(ColumnarReaderPtr);
+  RustStrWithView (*fn_read_column)(ColumnarReaderPtr, int64_t);
 };
 
 enum class MsgPBType : uint32_t {

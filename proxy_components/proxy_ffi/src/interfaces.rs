@@ -352,16 +352,20 @@ pub mod root {
                 unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr, arg2: u64) -> u64,
             >,
             pub fn_read_handle: ::std::option::Option<
-                unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr) -> root::DB::BaseBuffView,
+                unsafe extern "C" fn(
+                    arg1: root::DB::ColumnarReaderPtr,
+                ) -> root::DB::RustStrWithView,
             >,
             pub fn_read_version: ::std::option::Option<
-                unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr) -> root::DB::BaseBuffView,
+                unsafe extern "C" fn(
+                    arg1: root::DB::ColumnarReaderPtr,
+                ) -> root::DB::RustStrWithView,
             >,
             pub fn_read_column: ::std::option::Option<
                 unsafe extern "C" fn(
                     arg1: root::DB::ColumnarReaderPtr,
                     arg2: i64,
-                ) -> root::DB::BaseBuffView,
+                ) -> root::DB::RustStrWithView,
             >,
         }
         #[repr(u32)]

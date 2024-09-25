@@ -265,7 +265,16 @@ impl CloudHelper {
             Duration::from_secs(10),
             &master_key.unwrap(),
         ))?;
-        CloudColumnarReader::new(snap, table_id, columns)
+        match CloudColumnarReader::new(snap, table_id, columns) {
+            Ok(reader) => {
+                info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id);
+                Ok(reader)
+            }
+            Err(err) => {
+                error!("failed to make columnar reader"; "err" => ?err);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -580,6 +589,7 @@ impl CloudColumnarReader {
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
+        self.block.reset();
         self.reader.read(&mut self.block, read_limit)
     }
 

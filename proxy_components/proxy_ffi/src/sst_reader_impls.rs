@@ -15,8 +15,8 @@ use super::{
     CloudSstReader,
 };
 use crate::{
-    build_from_vec_string,
-    interfaces_ffi::{ColumnarReaderPtr, EngineIteratorSeekType, SSTFormatKind},
+    build_from_string, build_from_vec_string,
+    interfaces_ffi::{ColumnarReaderPtr, EngineIteratorSeekType, RustStrWithView, SSTFormatKind},
     CloudColumnarReader,
 };
 
@@ -161,22 +161,22 @@ pub unsafe extern "C" fn ffi_read_block(mut reader: ColumnarReaderPtr, limit: u6
     reader.as_mut().ffi_read_block(limit as usize).unwrap() as u64
 }
 
-pub unsafe extern "C" fn ffi_read_handle(mut reader: ColumnarReaderPtr) -> BaseBuffView {
+pub unsafe extern "C" fn ffi_read_handle(mut reader: ColumnarReaderPtr) -> RustStrWithView {
     let buf = reader.as_mut().ffi_read_handle();
-    buf.as_slice().into()
+    build_from_string(buf)
 }
 
-pub unsafe extern "C" fn ffi_read_version(mut reader: ColumnarReaderPtr) -> BaseBuffView {
+pub unsafe extern "C" fn ffi_read_version(mut reader: ColumnarReaderPtr) -> RustStrWithView {
     let buf = reader.as_mut().ffi_read_version();
-    buf.as_slice().into()
+    build_from_string(buf)
 }
 
 pub unsafe extern "C" fn ffi_read_column(
     mut reader: ColumnarReaderPtr,
     col_id: i64,
-) -> BaseBuffView {
+) -> RustStrWithView {
     let buf = reader.as_mut().ffi_read_column(col_id);
-    buf.as_slice().into()
+    build_from_string(buf)
 }
 
 pub unsafe extern "C" fn ffi_make_sst_reader(
