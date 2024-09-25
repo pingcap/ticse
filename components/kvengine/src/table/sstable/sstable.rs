@@ -91,25 +91,18 @@ impl SsTable {
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self
-                .filter
-                .get(|| {
-                    let filter_data = self.read_filter_data_from_file()?;
-                    let filter = self.decode_filter(&filter_data)?;
-                    Ok(filter)
-                })
-                .expect("load filter");
+            let filter = self.get_filter().await;
             if !filter.contains(&key_hash) {
                 return table::Value::new();
             }
         }
         let mut it = self.new_iterator(false, true);
-        it.seek(key);
+        it.seek(key).await;
         if !it.valid() || key != it.key() {
             return table::Value::new();
         }
         while it.value().version > version {
-            if !it.next_version() {
+            if !it.next_version().await {
                 return table::Value::new();
             }
         }
@@ -217,7 +210,7 @@ impl SsTableCore {
         validate_checksum_with_fix(
             prop_slice,
             footer.checksum_type,
-            file.clone(),
+            file.as_ref(),
             encryption_key.as_ref(),
         )?;
         prop_slice = &prop_slice[4..];
@@ -448,11 +441,58 @@ impl SsTableCore {
         self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
     }
 
+    fn get_filter(&self) -> Arc<BinaryFuse8> {
+        self.filter
+            .get(|| {
+                let filter_data = self.read_filter_data_from_file()?;
+                let filter = Self::decode_filter(&filter_data)?;
+                Ok(filter)
+            })
+            .expect("load filter")
+    }
+
+    async fn get_filter_async(&self) -> Arc<BinaryFuse8> {
+        let file = self.file.clone();
+        let filter_offset = self.filter_offset() as u64;
+        let filter_size = self.filter_size() as usize;
+        let encryption_key = self.encryption_key.clone();
+        let checksum_type = self.footer.checksum_type;
+
+        let init = async move {
+            let filter_data = Self::read_filter_data_from_file_impl_async(
+                file.as_ref(),
+                filter_offset,
+                filter_size,
+                checksum_type,
+                encryption_key.as_ref(),
+            )
+                .await?;
+            let filter = Self::decode_filter(&filter_data)?;
+            Ok(filter)
+        };
+        self.filter.get_async(init).await.expect("load filter")
+    }
+
     fn read_filter_data_from_file(&self) -> Result<Bytes> {
-        let mut data = self
-            .file
-            .read(self.filter_offset() as u64, self.filter_size() as usize)?;
-        self.validate_checksum_with_fix(data.chunk(), self.footer.checksum_type)?;
+        Self::read_filter_data_from_file_impl(
+            self.file.as_ref(),
+            self.filter_offset() as u64,
+            self.filter_size() as usize,
+            self.footer.checksum_type,
+            self.encryption_key.as_ref(),
+        )
+    }
+
+    #[maybe_async::both]
+    async fn read_filter_data_from_file_impl(
+        file: &dyn File,
+        filter_offset: u64,
+        filter_size: usize,
+        checksum_type: u8,
+        encryption_key: Option<&EncryptionKey>,
+    ) -> Result<Bytes> {
+        let mut data = file.read(filter_offset, filter_size).await?;
+        validate_checksum_with_fix(data.chunk(), checksum_type, file, encryption_key)?;
         data.get_u32_le();
         assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
         let len = data.get_u32_le();
@@ -460,7 +500,7 @@ impl SsTableCore {
         Ok(data)
     }
 
-    fn decode_filter(&self, data: &Bytes) -> Result<BinaryFuse8> {
+    fn decode_filter(data: &Bytes) -> Result<BinaryFuse8> {
         BinaryFuse8::try_from_bytes(data).map_err(|e| Error::Other(e.to_string()))
     }
 
@@ -574,7 +614,7 @@ impl SsTableCore {
         validate_checksum_with_fix(
             data,
             checksum_type,
-            self.file.clone(),
+            self.file.as_ref(),
             self.encryption_key.as_ref(),
         )
     }
@@ -717,7 +757,7 @@ fn validate_checksum(data: &[u8], checksum_type: ChecksumType) -> Result<()> {
 fn validate_checksum_with_fix(
     data: &[u8],
     checksum_type: u8,
-    file: Arc<dyn File>,
+    file: &dyn File,
     encryption_key: Option<&EncryptionKey>,
 ) -> Result<()> {
     match validate_checksum(data, checksum_type.into()) {
@@ -1351,7 +1391,7 @@ mod tests {
         let (t, _) = create_sst_table("key", 10000);
         let data = t.read_filter_data_from_file().unwrap();
         b.iter(|| {
-            test::black_box(t.decode_filter(&data).unwrap());
+            test::black_box(SsTableCore::decode_filter(&data).unwrap());
         });
     }
 }

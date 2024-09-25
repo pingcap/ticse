@@ -83,18 +83,29 @@ impl<S: Store> Storage for TikvStorage<S> {
     async fn scan_next(&mut self) -> QeResult<Option<OwnedKvPair>> {
         // Unwrap is fine because we must have called `reset_range` before calling
         // `scan_next`.
-        let kv = self.scanner.as_mut().unwrap().next().await.map_err(Error::from)?;
+        let kv = self
+            .scanner
+            .as_mut()
+            .unwrap()
+            .next()
+            .await
+            .map_err(Error::from)?;
         Ok(kv.map(|(k, v)| (k.into_raw().unwrap(), v)))
     }
 
     #[maybe_async]
-    async fn get(&mut self, _is_key_only: bool, range: PointRange) -> QeResult<Option<OwnedKvPair>> {
+    async fn get(
+        &mut self,
+        _is_key_only: bool,
+        range: PointRange,
+    ) -> QeResult<Option<OwnedKvPair>> {
         // TODO: Default CF does not need to be accessed if KeyOnly.
         // TODO: No need to check newer ts data if self.scanner has met newer ts data.
         let key = range.0;
         let value = self
             .store
-            .incremental_get(&Key::from_raw(&key)).await
+            .incremental_get(&Key::from_raw(&key))
+            .await
             .map_err(Error::from)?;
         Ok(value.map(move |v| (key, v)))
     }

@@ -5,7 +5,6 @@ use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
-use futures::future::BoxFuture;
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use moka::sync::SegmentedCache;
@@ -713,20 +712,11 @@ impl TxnChunkInner {
         self.hash_index
             .get(|| -> Result<TxnChunkHashIndex> { self.init_hash_index() })
     }
-    async fn load_hash_index_async<'a>(&'a self) -> Result<Arc<TxnChunkHashIndex>> {
-        // let init = || -> BoxFuture<'a, Result<TxnChunkHashIndex>> {
-        //     Box::pin(async { self.init_hash_index_async().await })
-        // };
-        // self.hash_index
-        //     .get_async(&init).await
-        self.load_hash_index()
-    }
 
-    #[maybe_async::both]
-    async fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
+    fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
         let offset = self.footer.hash_index_offset as u64;
         let length = (self.footer.properties_offset as usize) - offset as usize;
-        let raw_hash_idx_data = self.file.read(offset, length).await?;
+        let raw_hash_idx_data = self.file.read(offset, length)?;
         let hash_idx_data = Self::validate_and_trim_checksum(
             self.file.as_ref(),
             raw_hash_idx_data,
