@@ -1154,31 +1154,33 @@ impl BackupCluster {
         })?;
 
         let parent = if meta.has_parent() {
-            let parent = meta.get_parent();
-            let Some(&parent_peer_id) = region_peers.get(&parent.shard_id) else {
+            let parent_meta = meta.get_parent();
+            let Some(&parent_peer_id) = region_peers.get(&parent_meta.shard_id) else {
                 error!(
                     "parent peer not found, store_id: {}, meta {:?}, parent: {:?}",
-                    store_id, meta, parent
+                    store_id, meta, parent_meta
                 );
 
-                let err_msg = format!("parent peer not found, region id: {}", parent.shard_id);
+                let err_msg = format!("parent peer not found, region id: {}", parent_meta.shard_id);
                 debug_assert!(false, "{}", err_msg);
                 return Err(box_err!("{}", err_msg));
             };
-            info!("create parent shard";
-                "store_id" => store_id,
-                "region_id" => parent.shard_id,
-                "peer_id" => parent_peer_id,
-                "meta" => ?parent,
-            );
-            Some(Box::new(Self::create_backup_shard(
+            let parent = Self::create_backup_shard(
                 rf,
                 store_id,
-                parent.shard_id,
+                parent_meta.shard_id,
                 parent_peer_id,
-                parent.clone(),
+                parent_meta.clone(),
                 region_peers,
-            )?))
+            )?;
+            info!("create parent shard";
+                "store_id" => store_id,
+                "region_id" => parent.region_id,
+                "peer_id" => parent_peer_id,
+                "meta" => ?parent_meta,
+                "shard" => ?parent,
+            );
+            Some(Box::new(parent))
         } else {
             None
         };
@@ -1416,7 +1418,7 @@ impl BackupCluster {
                     shard.raft_state.get_last_preprocessed_index()
                 );
                 let rf_engine = self.raft_engines.get(&shard.store_id).unwrap();
-                if self.preprocess_shard(rf_engine, shard)? {
+                if self.preprocess_shard(rf_engine, shard, true)? {
                     has_new_peer = true;
                 }
             }
@@ -1491,6 +1493,7 @@ impl BackupCluster {
         &self,
         rf_engine: &RfEngine,
         old_shard: &mut BackupShard,
+        apply: bool,
     ) -> Result<bool /* has_new_peer */> {
         // Need to preprocess parent first when `old_shard` is not initial flushed.
         if !old_shard.meta.initial_flushed() {
@@ -1500,7 +1503,9 @@ impl BackupCluster {
             // If we have other memory fields to recover, the judgement may need to be
             // changed.
             if parent.region_id == old_shard.region_id {
-                self.preprocess_shard(rf_engine, parent.as_mut())?;
+                // Should not apply to rf_engine.
+                // Update memory fields of `ShardMeta` only.
+                self.preprocess_shard(rf_engine, parent.as_mut(), false)?;
                 old_shard
                     .meta
                     .recover_txn_file_locks_from_parent(&parent.meta);
@@ -1561,6 +1566,17 @@ impl BackupCluster {
         let mut preprocess_ref = preprocessor.as_ref();
         for entry in &entries {
             preprocess_ref.preprocess_committed_entry(&mut ctx, entry);
+        }
+
+        // Apply to rf_engine
+        if !apply {
+            info!(
+                "Keyspace {} preprocessed shard (no apply) {}: {:?}",
+                self.tag(),
+                old_shard.tag(),
+                old_shard,
+            );
+            return Ok(false);
         }
         preprocess_ref
             .raft_state
