@@ -1132,6 +1132,10 @@ impl FileMeta {
         self.columnar_tables > 0
     }
 
+    pub fn is_schema_file(&self) -> bool {
+        self.file_type == FileType::Schema
+    }
+
     pub fn get_level(&self) -> u32 {
         if self.is_blob_file() {
             BLOB_LEVEL
@@ -1184,6 +1188,10 @@ impl FileMeta {
             table.get_biggest(),
             0,
         )
+    }
+
+    pub fn from_schema_meta() -> Self {
+        Self::new(-1, 0, FileType::Schema, &[], &[], 0)
     }
 }
 

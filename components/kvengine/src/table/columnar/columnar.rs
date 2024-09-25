@@ -772,6 +772,13 @@ impl ColumnBuffer {
     pub fn serialize_for_tiflash(&self, buf: &mut Vec<u8>, tp: i32 /* column type */) {
         buf.clear();
         let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
+        if self.is_nullable() {
+            // Write a flag to indicate whether the column is null. Default value
+            // already be filled.
+            for _ in 0..self.length() {
+                buf.put_u8(0);
+            }
+        }
         match tp {
             FieldTypeTp::NewDecimal => {
                 // TODO: Support Decimal32/Decimal64/Decimal128/Decimal256
@@ -804,23 +811,25 @@ impl ColumnBuffer {
             FieldTypeTp::Tiny => {
                 for idx in 0..self.length() {
                     let val = self.get_not_null_value(idx);
-                    let i_val = i8::from_le_bytes(val.try_into().unwrap());
+                    let i_val = i64::from_le_bytes(val.try_into().unwrap()) as i8;
                     buf.extend_from_slice(&i_val.to_le_bytes());
                 }
             }
             FieldTypeTp::Short => {
                 for idx in 0..self.length() {
                     let val = self.get_not_null_value(idx);
-                    let i_val = i16::from_le_bytes(val.try_into().unwrap());
+                    let i_val = i64::from_le_bytes(val.try_into().unwrap()) as i16;
                     buf.extend_from_slice(&i_val.to_le_bytes());
                 }
             }
             FieldTypeTp::Long => {
                 for idx in 0..self.length() {
                     let val = self.get_not_null_value(idx);
-                    let i_val = i32::from_le_bytes(val.try_into().unwrap());
+                    let i_val = i64::from_le_bytes(val.try_into().unwrap()) as i32;
                     buf.extend_from_slice(&i_val.to_le_bytes());
                 }
+                // Dump buf for debug
+                info!("dump buf for debug: {:?}", buf);
             }
             FieldTypeTp::LongLong => {
                 for idx in 0..self.length() {
@@ -836,6 +845,12 @@ impl ColumnBuffer {
             FieldTypeTp::Unspecified => {}
             _ => unreachable!(),
         }
+        info!(
+            "serialize_for_tiflash tp: {} length: {} data size: {}",
+            tp,
+            self.length(),
+            buf.len()
+        );
     }
 }
 
@@ -869,7 +884,7 @@ impl Block {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.handles.reset();
         self.versions.reset();
         if let Some(txn_ids) = self.txn_ids.as_mut() {

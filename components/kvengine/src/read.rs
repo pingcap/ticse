@@ -1349,7 +1349,16 @@ impl SnapAccessCore {
         if self.columnar_snap_version == 0 {
             return None;
         }
+        info!(
+            "new_columnar_merge_reader, table_id: {} columns: {:?}",
+            table_id, columns
+        );
         let schema_file = self.data.schema_file.as_ref()?;
+        info!(
+            "export schemas in schema file id {}: {:?}",
+            schema_file.get_file_id(),
+            schema_file.export_schemas()
+        );
         let table_schema = schema_file.get_table(table_id)?;
         let mut schema_buf = SchemaBuf {
             table_id,
@@ -1378,6 +1387,10 @@ impl SnapAccessCore {
                     self.encryption_key.clone(),
                 );
                 readers.push(Box::new(row_reader));
+                info!(
+                    "new_columnar_merge_reader, add mem table reader, size: {}",
+                    skl.size()
+                );
             }
         }
         for l0 in &self.data.col_levels.unconverted_l0s {

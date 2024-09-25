@@ -303,6 +303,12 @@ impl Shard {
             for columnar in snap.get_columnar_creates() {
                 ids.insert(columnar.id, FileMeta::from_table(columnar));
             }
+            if snap.has_schema_meta() {
+                ids.insert(
+                    snap.get_schema_meta().get_file_id(),
+                    FileMeta::from_schema_meta(),
+                );
+            }
             if !ignore_lock {
                 txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
@@ -345,6 +351,9 @@ impl Shard {
                     if fm.is_columnar_file() {
                         let columnar_file = ColumnarFile::open(Arc::new(file)).unwrap();
                         cs.col_files.insert(id, columnar_file);
+                    } else if fm.is_schema_file() {
+                        let schema_file = SchemaFile::open(Arc::new(file)).unwrap();
+                        cs.schema_file = Some(schema_file);
                     } else if fm.is_blob_file() {
                         let blob_table = BlobTable::new(Arc::new(file)).unwrap();
                         cs.blob_tables.insert(id, blob_table);
