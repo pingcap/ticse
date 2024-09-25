@@ -1072,7 +1072,7 @@ impl BackupCluster {
                     region_id,
                     peer_id,
                     meta,
-                    &region_peers,
+                    region_peers,
                 )?;
                 prefix_shards.push(shard);
             }
@@ -1103,7 +1103,7 @@ impl BackupCluster {
             assert_eq!(region_id, meta.shard_id);
 
             let shard =
-                Self::create_backup_shard(rf, store_id, region_id, peer_id, meta, &region_peers)?;
+                Self::create_backup_shard(rf, store_id, region_id, peer_id, meta, region_peers)?;
             prefix_shards.push(shard);
         }
         Ok(prefix_shards)
