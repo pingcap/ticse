@@ -1072,6 +1072,10 @@ impl SnapAccessCore {
         self.data.get_all_files()
     }
 
+    pub fn has_schema_file(&self) -> bool {
+        self.data.schema_file.is_some()
+    }
+
     pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
         let inner_key = InnerKey::from_outer_key(key, self.data.inner_key_off);
         let mut item = Item::new();

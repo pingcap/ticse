@@ -301,6 +301,12 @@ impl Shard {
             for columnar in snap.get_columnar_creates() {
                 ids.insert(columnar.id, FileMeta::from_table(columnar));
             }
+            if snap.has_schema_meta() {
+                ids.insert(
+                    snap.get_schema_meta().get_file_id(),
+                    FileMeta::from_schema_meta(),
+                );
+            }
             if !ignore_lock {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }

@@ -91,6 +91,9 @@ impl ChangeSet {
             FileType::Columnar => {
                 self.col_files.insert(id, ColumnarFile::open(file)?);
             }
+            FileType::Schema => {
+                self.schema_file = Some(SchemaFile::open(file)?);
+            }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }
         Ok(())

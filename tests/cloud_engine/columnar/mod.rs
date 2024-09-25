@@ -394,6 +394,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
             kvengine.get_txn_chunk_manager(),
         ))
         .unwrap();
+    assert!(snap_access.has_schema_file());
 
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
     iter.rewind();
