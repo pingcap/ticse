@@ -33,7 +33,7 @@ libc = "0.2"
 log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
 log_wrappers = { workspace = true }
 mnt = "0.3.1"
-nix = "0.24"
+nix = "0.25"
 num-traits = "0.2"
 num_cpus = "1"
 online_config = { workspace = true }
