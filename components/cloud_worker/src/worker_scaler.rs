@@ -713,7 +713,7 @@ fn parse_task_id_by_pod_name(pod_name: &str) -> String {
     // pod name format: load-data-worker-{task-id}-0
     // task-id(old format): {lightning-task-id}-{table-id}-{engine-id}
     // task-id:             {keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}
-    // 
+    //
     // TODO(zeminzhou): remove old format
     let fields: Vec<&str> = pod_name.split('-').collect();
     if fields.len() == 7 {
