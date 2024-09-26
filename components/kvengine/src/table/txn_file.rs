@@ -17,8 +17,8 @@ use crate::{
         file::{File, TtlCache},
         search,
         sstable::{key_diff_idx, BlockCacheKey, EntrySlice},
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, NoPrefixKey, Result,
-        Value,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, NoPrefixKey,
+        OwnedInnerKey, Result, Value,
     },
     UserMeta, USER_META_SIZE,
 };
@@ -138,6 +138,12 @@ impl TxnCtx {
     }
 }
 
+impl BoundedDataSet for TxnCtx {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.lower_bound(), self.upper_bound(), false)
+    }
+}
+
 #[derive(Clone)]
 pub struct TxnFile {
     inner: Arc<TxnFileInner>,
@@ -150,15 +156,22 @@ impl TxnFile {
             "txn_ctx {:?}",
             txn_ctx
         );
-        chunks.retain(|chunk| {
-            chunk.index.smallest() < txn_ctx.upper_bound()
-                && txn_ctx.lower_bound() <= chunk.index.biggest()
-        });
-        if chunks.is_empty() {
+        chunks.retain(|chunk| chunk.overlap_bound(txn_ctx.data_bound()));
+        if chunks.is_empty()
+            || (chunks.len() == 1
+                && !chunks
+                    .first()
+                    .unwrap()
+                    .has_data_in_bound(txn_ctx.data_bound()))
+        {
             return Ok(Self {
-                inner: Arc::new(TxnFileInner::new(id, chunks, txn_ctx, 0)),
+                inner: Arc::new(TxnFileInner::new(id, vec![], txn_ctx, 0, None, None)),
             });
         }
+
+        let (smallest, biggest) = Self::compute_smallest_biggest(&chunks, &txn_ctx);
+
+        // Compute size.
         let mut total_size = 0;
         let mut total_blocks = 0;
         for chunk in &chunks {
@@ -176,8 +189,16 @@ impl TxnFile {
         let overlapped_num_blocks =
             total_blocks - first_block_idx - (last_chunk.index.num_blocks - last_block_idx);
         let size = avg_block_size * overlapped_num_blocks;
+
         Ok(Self {
-            inner: Arc::new(TxnFileInner::new(id, chunks, txn_ctx, size)),
+            inner: Arc::new(TxnFileInner::new(
+                id,
+                chunks,
+                txn_ctx,
+                size,
+                Some(smallest),
+                Some(biggest),
+            )),
         })
     }
 
@@ -232,12 +253,12 @@ impl TxnFile {
         self.chunks.iter().map(|chunk| chunk.check_non_exists).sum()
     }
 
-    pub fn smallest(&self) -> InnerKey<'_> {
-        self.chunks.first().unwrap().index.smallest()
+    pub fn smallest(&self) -> Option<InnerKey<'_>> {
+        self.smallest.as_ref().map(|x| x.as_ref())
     }
 
-    pub fn biggest(&self) -> InnerKey<'_> {
-        self.chunks.last().unwrap().index.biggest()
+    pub fn biggest(&self) -> Option<InnerKey<'_>> {
+        self.biggest.as_ref().map(|x| x.as_ref())
     }
 
     // The chunks are expected to belong to the same transaction.
@@ -304,6 +325,42 @@ impl TxnFile {
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         self.lower_bound() < start || self.upper_bound() > end
     }
+
+    /// Should be used after all `chunks` is checked to be NOT empty in bound of
+    /// `txn_ctx`.
+    fn compute_smallest_biggest(
+        chunks: &[TxnChunk],
+        txn_ctx: &TxnCtx,
+    ) -> (OwnedInnerKey, OwnedInnerKey) {
+        let txn_ctx_bound = txn_ctx.data_bound();
+
+        let first_chunk = chunks.first().unwrap();
+        let smallest = if first_chunk.index.smallest() < txn_ctx.lower_bound() {
+            let mut iter = TxnChunkIterator::new(first_chunk.clone(), false);
+            iter.seek(txn_ctx.lower_bound());
+            assert!(iter.valid() && !txn_ctx_bound.less_than_key(iter.key()));
+            iter.key()
+        } else {
+            first_chunk.index.smallest()
+        };
+
+        let last_chunk = chunks.last().unwrap();
+        let biggest = if !txn_ctx_bound.less_than_key(last_chunk.index.biggest()) {
+            last_chunk.index.biggest()
+        } else {
+            let mut iter = TxnChunkIterator::new(last_chunk.clone(), true);
+            iter.seek(txn_ctx.upper_bound());
+            assert!(iter.valid());
+            if iter.key() == txn_ctx.upper_bound() {
+                iter.next();
+                assert!(iter.valid());
+            }
+            assert!(txn_ctx.lower_bound() <= iter.key());
+            iter.key()
+        };
+
+        (smallest.into(), biggest.into())
+    }
 }
 
 impl fmt::Debug for TxnFile {
@@ -330,15 +387,26 @@ pub struct TxnFileInner {
     txn_ctx: TxnCtx,
     chunks: Vec<TxnChunk>,
     size: usize,
+    smallest: Option<OwnedInnerKey>,
+    biggest: Option<OwnedInnerKey>,
 }
 
 impl TxnFileInner {
-    fn new(id: TxnFileId, chunks: Vec<TxnChunk>, txn_ctx: TxnCtx, size: usize) -> Self {
+    fn new(
+        id: TxnFileId,
+        chunks: Vec<TxnChunk>,
+        txn_ctx: TxnCtx,
+        size: usize,
+        smallest: Option<OwnedInnerKey>,
+        biggest: Option<OwnedInnerKey>,
+    ) -> Self {
         Self {
             id,
             chunks,
             txn_ctx,
             size,
+            smallest,
+            biggest,
         }
     }
 
@@ -456,6 +524,12 @@ impl TxnChunk {
 
     pub fn in_range(&self, range: (InnerKey<'_>, InnerKey<'_>)) -> bool {
         self.index.smallest() < range.1 && range.0 <= self.index.biggest()
+    }
+
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
+        let mut iter = TxnChunkIterator::new(self.clone(), false);
+        iter.seek(bound.lower_bound);
+        iter.valid() && !bound.less_than_key(iter.key())
     }
 }
 

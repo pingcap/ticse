@@ -1168,16 +1168,16 @@ impl SnapAccessCore {
     }
 
     fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
-        if txn_file.smallest() < self.data.inner_start() {
+        if txn_file.smallest().unwrap() < self.data.inner_start() {
             iter.seek(self.data.inner_start());
         } else {
-            iter.seek(txn_file.smallest());
+            iter.seek(txn_file.smallest().unwrap());
         }
     }
 
     fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'_> {
-        if txn_file.biggest() < self.data.inner_end() {
-            buf.extend_from_slice(txn_file.biggest().deref());
+        if txn_file.biggest().unwrap() < self.data.inner_end() {
+            buf.extend_from_slice(txn_file.biggest().unwrap().deref());
             buf.push(0);
             InnerKey::from_inner_buf(buf)
         } else {

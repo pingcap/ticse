@@ -11,7 +11,7 @@ use std::{
 
 use api_version::{api_v2, ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use log_wrappers::Value as LogValue;
 use thiserror::Error;
 
@@ -578,6 +578,12 @@ impl OwnedInnerKey {
     }
 }
 
+impl From<InnerKey> for OwnedInnerKey {
+    fn from(key: InnerKey) -> Self {
+        Self::new(Bytes::copy_from_slice(key.deref()))
+    }
+}
+
 /// The user key without keyspace prefix.
 ///
 /// A simple wrapper to make sure that the key and interface is properly used.
@@ -639,10 +645,45 @@ impl<'a> DataBound<'a> {
         self.lower_bound <= key && !self.less_than_key(key)
     }
 
+    /// Check whether self is overlapping with `bound`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use kvengine::table::{DataBound, InnerKey};
+    ///
+    /// let k1 = b"k1";
+    /// let k3 = b"k3";
+    /// let k5 = b"k5";
+    /// let k7 = b"k7";
+    ///
+    /// let bound_1_5 = DataBound::new(
+    ///     InnerKey::from_inner_buf(k1),
+    ///     InnerKey::from_inner_buf(k5),
+    ///     false,
+    /// );
+    /// let bound_3_7 = DataBound::new(
+    ///     InnerKey::from_inner_buf(k3),
+    ///     InnerKey::from_inner_buf(k7),
+    ///     false,
+    /// );
+    /// assert!(bound_1_5.overlap_bound(bound_3_7));
+    /// assert!(bound_3_7.overlap_bound(bound_1_5));
+    /// ```
+    ///
+    /// - [1, 5) v.s. [3, 7)
+    /// - [1, 5) v.s. [3, 4)
+    /// - [1, 5] v.s. [5, 10)
+    /// - But [1, 5) and [5, 10) are NOT
     pub fn overlap_bound(&self, bound: DataBound<'_>) -> bool {
         !self.less_than_key(bound.lower_bound) && !bound.less_than_key(self.lower_bound)
     }
 
+    /// Check whether self contains `other`. E.g.:
+    ///
+    /// - [1, 5) contains [2, 4)
+    /// - But [2, 4) does not contain [1, 5)
+    /// - And [2, 4) does not contain [3, 4]
     pub fn contains_bound(&self, other: DataBound<'_>) -> bool {
         self.lower_bound <= other.lower_bound
             && match other.upper_bound.cmp(&self.upper_bound) {
@@ -652,6 +693,17 @@ impl<'a> DataBound<'a> {
             }
     }
 
+    /// Check whether **upper_bound** of self is less than `key`.
+    ///
+    /// Generally used as !self.less_than_key(key) to check whether `key` is IN
+    /// the range of self AFTER the lower bound has been checked.
+    ///
+    /// E.g.:
+    ///
+    /// - [1, 5) !less_than_key(6) => true
+    /// - [1, 5) !less_than_key(5) => true
+    /// - [1, 5] !less_than_key(5) => false
+    /// - [1, 5) !less_than_key(0) => false
     pub fn less_than_key(&self, key: InnerKey<'_>) -> bool {
         match self.upper_bound.cmp(&key) {
             Ordering::Less => true,

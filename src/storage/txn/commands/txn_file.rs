@@ -242,9 +242,9 @@ impl TxnFileCommand {
         };
         let prefix_len = prefix.len();
         let mut start_key = prefix.to_vec();
-        start_key.extend_from_slice(self.txn_file.smallest().deref());
+        start_key.extend_from_slice(self.txn_file.smallest().unwrap().deref());
         let mut end_key = prefix.to_vec();
-        end_key.extend_from_slice(self.txn_file.biggest().deref());
+        end_key.extend_from_slice(self.txn_file.biggest().unwrap().deref());
         end_key.push(0);
         let mut snap_iter =
             snap_access.new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true);
