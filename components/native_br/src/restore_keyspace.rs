@@ -604,6 +604,9 @@ struct AlignedRegion {
     backup_shards_id: Vec<u64>,
 }
 
+// region_id -> peer_id
+type RegionPeers = HashMap<u64 /* region_id */, u64 /* peer_id */>;
+
 pub struct BackupCluster {
     tag: String,
     path: PathBuf,
@@ -630,9 +633,6 @@ pub struct BackupCluster {
     raw_metas: HashMap<u64, pb::ChangeSet>,
     // store_id -> Vec<shard_id>.
     store_shards: HashMap<u64, Vec<u64>>,
-    // store_id -> region_id -> peer_id
-    store_region_peers:
-        HashMap<u64, /* store_id */ HashMap<u64 /* region_id */, u64 /* peer_id */>>,
     // shard_id -> StorePeer{store_id, peer_id}. Used to resolve locks.
     shards_store_map: Option<Arc<HashMap<u64 /* shard_id */, StorePeer>>>,
     // shard_id sorted by start_key.
@@ -701,7 +701,6 @@ impl BackupCluster {
             store_configs: Default::default(),
             kv_engine: Default::default(),
             store_shards: Default::default(),
-            store_region_peers: Default::default(),
             shards_store_map: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
@@ -737,7 +736,6 @@ impl BackupCluster {
             }
         };
         let mut raft_engines: HashMap<u64, RfEngine> = Default::default();
-        let mut store_region_peers = HashMap::new();
         let mut cluster_tolerated_err = 0;
         let mut recv_restore_rfengine =
             |result_rx: &mpsc::Receiver<Result<(u64, TikvConfig, RfEngine)>>| -> Result<()> {
@@ -759,7 +757,6 @@ impl BackupCluster {
                     Err(err) => return Err(err),
                     Ok((store_id, store_config, rf_engine)) => {
                         store_configs.insert(store_id, store_config);
-                        store_region_peers.insert(store_id, rf_engine.get_region_peer_map());
                         raft_engines.insert(store_id, rf_engine);
                         tikv_util::info!(
                             "Keyspace {} setup raft engine for store {} done",
@@ -818,7 +815,6 @@ impl BackupCluster {
             recv_restore_rfengine(&result_rx)?;
         }
         cluster.raft_engines = raft_engines;
-        cluster.store_region_peers = store_region_peers;
         cluster.store_configs = store_configs;
         cluster.tolerated_err = cluster_tolerated_err;
         cluster.load_shards()?;
@@ -1038,7 +1034,7 @@ impl BackupCluster {
         rf: &RfEngine,
         keyspace_start: &[u8],
         keyspace_end: &[u8],
-        region_peers: &HashMap<u64 /* region_id */, u64 /* peer_id */>,
+        region_peers: &RegionPeers,
     ) -> Result<Vec<BackupShard>> {
         let mut prefix_shards = vec![];
         let mut first_inner_key_off = None;
@@ -1083,7 +1079,7 @@ impl BackupCluster {
     fn collect_full_shards(
         store_id: u64,
         rf: &RfEngine,
-        region_peers: &HashMap<u64 /* region_id */, u64 /* peer_id */>,
+        region_peers: &RegionPeers,
     ) -> Result<Vec<BackupShard>> {
         let mut prefix_shards = vec![];
         for (&region_id, &peer_id) in region_peers {
@@ -1119,7 +1115,7 @@ impl BackupCluster {
         region_id: u64,
         peer_id: u64,
         mut meta: kvenginepb::ChangeSet,
-        region_peers: &HashMap<u64 /* region_id */, u64 /* peer_id */>,
+        region_peers: &RegionPeers,
     ) -> Result<BackupShard> {
         // Fix backups before pull/1732 in which the `data_sequence` in meta is not
         // correct.
@@ -1209,23 +1205,22 @@ impl BackupCluster {
         let mut retry = 0_usize;
         let is_full_range = self.is_full_range();
         loop {
+            let mut store_region_peers: HashMap<u64 /* store_id */, RegionPeers> = HashMap::new();
             let mut all_shards = HashMap::new();
             for (&store_id, rf_engine) in &self.raft_engines {
+                let region_peers = rf_engine.get_region_peer_map();
                 let store_shards = if is_full_range {
-                    Self::collect_full_shards(
-                        store_id,
-                        rf_engine,
-                        self.store_region_peers.get(&store_id).unwrap(),
-                    )?
+                    Self::collect_full_shards(store_id, rf_engine, &region_peers)?
                 } else {
                     Self::collect_keyspace_shards(
                         store_id,
                         rf_engine,
                         &self.keyspace_start,
                         &self.keyspace_end,
-                        self.store_region_peers.get(&store_id).unwrap(),
+                        &region_peers,
                     )?
                 };
+                store_region_peers.insert(store_id, region_peers);
                 all_shards.insert(store_id, store_shards);
             }
 
@@ -1236,7 +1231,7 @@ impl BackupCluster {
                 return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
             }
 
-            match self.get_leader_shards_and_preprocess(all_shards)? {
+            match self.get_leader_shards_and_preprocess(all_shards, store_region_peers)? {
                 (_, true) => {
                     if retry > 20 {
                         // Should never happen. Just a safe guard to avoid infinite loop.
@@ -1365,6 +1360,7 @@ impl BackupCluster {
     fn get_leader_shards_and_preprocess(
         &self,
         all_shards: HashMap<u64, Vec<BackupShard>>,
+        store_region_peers: HashMap<u64 /* store_id */, RegionPeers>,
     ) -> Result<(
         HashMap<u64, BackupShard>, // leader_shards, shard_id -> BackupShard
         bool,                      // has_new_peer
@@ -1418,7 +1414,7 @@ impl BackupCluster {
                     shard.raft_state.get_last_preprocessed_index()
                 );
                 let rf_engine = self.raft_engines.get(&shard.store_id).unwrap();
-                if self.preprocess_shard(rf_engine, shard, true)? {
+                if self.preprocess_shard(rf_engine, shard, &store_region_peers, true)? {
                     has_new_peer = true;
                 }
             }
@@ -1493,6 +1489,7 @@ impl BackupCluster {
         &self,
         rf_engine: &RfEngine,
         old_shard: &mut BackupShard,
+        store_region_peers: &HashMap<u64 /* store_id */, RegionPeers>,
         apply: bool,
     ) -> Result<bool /* has_new_peer */> {
         // Need to preprocess parent first when `old_shard` is not initial flushed.
@@ -1505,7 +1502,7 @@ impl BackupCluster {
             if parent.region_id == old_shard.region_id {
                 // Should not apply to rf_engine.
                 // Update memory fields of `ShardMeta` only.
-                self.preprocess_shard(rf_engine, parent.as_mut(), false)?;
+                self.preprocess_shard(rf_engine, parent.as_mut(), store_region_peers, false)?;
                 old_shard
                     .meta
                     .recover_txn_file_locks_from_parent(&parent.meta);
@@ -1593,7 +1590,7 @@ impl BackupCluster {
             old_shard.region_id,
             peer_id,
             meta,
-            self.store_region_peers.get(&old_shard.store_id).unwrap(),
+            store_region_peers.get(&old_shard.store_id).unwrap(),
         )?;
         info!(
             "Keyspace {} preprocessed shard {}, old {:?}, new {:?}",
