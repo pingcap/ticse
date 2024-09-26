@@ -1310,8 +1310,9 @@ impl BackupCluster {
         for (&shard_id, peers) in shard_peers.iter_mut() {
             // Since we enabled raft pre-vote, the correct leader must have the max term and
             // then max last index.
-            // Also sort by store_id (ascending) to make the result determined, to improve
-            // efficiency for retry.
+            // Also sort by store_id (descending) to get peer with smallest store id as
+            // leader, to make the result determined and improve efficiency for
+            // retry.
             peers.sort_by(|a, b| {
                 let term_last_a = (
                     a.raft_state.get_hard_state().get_term(),
