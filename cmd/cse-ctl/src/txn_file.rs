@@ -53,7 +53,7 @@ pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
 
     if let Some(mut head) = args.head {
         println!("Head {}:", head);
-        let mut iter = TxnChunkIterator::new(txn_chunk, false);
+        let mut iter = TxnChunkIterator::new(txn_chunk, false, false);
         iter.rewind();
         while iter.valid() && head > 0 {
             println!(

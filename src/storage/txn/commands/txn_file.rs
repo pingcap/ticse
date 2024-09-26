@@ -5,8 +5,8 @@ use std::{cmp::Ordering, iter::Iterator as StdIterator, mem, ops::Deref};
 use api_version::ApiV2;
 use kvengine::{
     table::{
-        txn_file::{TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_INSERT},
-        BoundedDataSet, InnerKey,
+        txn_file::{TxnCtx, TxnFile, TxnFileId, OP_CHECK_NOT_EXIST, OP_INSERT},
+        BoundedDataSet, InnerKey, SkipOpTxnFileIteratorBuilder, TxnFileIteratorTrait,
     },
     txn_chunk_manager::TxnChunkManager,
     Iterator, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
@@ -234,7 +234,9 @@ impl TxnFileCommand {
     }
 
     fn check_constraint(&self, snap_access: &SnapAccess) -> crate::storage::mvcc::Result<()> {
-        let mut txn_file_iter = TxnFileIterator::new(self.txn_file.clone(), false);
+        let mut txn_file_iter = SkipOpTxnFileIteratorBuilder::new(self.txn_file.clone(), false)
+            .check_constraint()
+            .build();
         let prefix = if snap_access.get_keyspace_id() > 0 {
             ApiV2::get_keyspace_prefix(snap_access.get_start_key()).unwrap()
         } else {
