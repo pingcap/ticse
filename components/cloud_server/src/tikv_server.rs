@@ -12,6 +12,7 @@
 //! explicitly stopped. We keep these components in the `TiKVServer` struct.
 
 use std::{
+    cell::RefCell,
     env, fmt,
     fs::{self, File},
     net::SocketAddr,
@@ -22,6 +23,7 @@ use std::{
 };
 
 use api_version::{dispatch_api_version, KvFormat};
+use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::from_rocks_compression_type;
 use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
@@ -237,12 +239,14 @@ impl TikvServer {
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+        let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
             dfs,
             io_rate_limiter.clone(),
             store_limiter,
+            master_key,
             security_mgr.clone(),
         );
 
@@ -773,7 +777,7 @@ impl TikvServer {
         let engines = self.engines.as_ref().unwrap();
 
         // Import SST service.
-        let import_service = ImportSstService::new(
+        let (import_service, threads_pool) = ImportSstService::new(
             self.config.import.clone(),
             self.config.raft_store.raft_entry_max_size,
             self.router.clone(),
@@ -787,6 +791,8 @@ impl TikvServer {
         {
             fatal!("failed to register import service");
         }
+        self.to_stop
+            .push(Box::new(RefCell::new(Some(threads_pool))));
 
         // Lock manager.
         if servers
@@ -982,6 +988,7 @@ impl TikvServer {
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
         for_restore: bool,
+        master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> kvengine::Result<(
         kvengine::Engine,
@@ -1062,7 +1069,6 @@ impl TikvServer {
         if conf.gc.enable_safe_point_v2 {
             opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
         }
-        let master_key = dfs.get_runtime().block_on(conf.security.new_master_key());
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,
@@ -1086,6 +1092,7 @@ impl TikvServer {
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
         store_limiter: Arc<StoreLimiter>,
+        master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> Engines {
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
@@ -1117,6 +1124,7 @@ impl TikvServer {
             &mut meta_iter,
             recoverer,
             false,
+            master_key,
             security_mgr,
         )
         .unwrap();
@@ -1391,5 +1399,16 @@ impl Stop for Worker {
 impl<T: fmt::Display + Send + 'static> Stop for LazyWorker<T> {
     fn stop(self: Box<Self>) {
         self.stop_worker();
+    }
+}
+
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
+    fn stop(self: Box<Self>) {
+        self.borrow_mut()
+            .take()
+            .unwrap()
+            .shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     }
 }
