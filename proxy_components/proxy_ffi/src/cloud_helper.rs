@@ -30,6 +30,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use security::SecurityManager;
 use thiserror::Error;
+use tidb_query_datatype::FieldTypeFlag;
 use tikv_util::{
     codec::{
         bytes::{encode_bytes, BytesEncoder},
@@ -589,9 +590,12 @@ impl CloudColumnarReader {
             block,
             schema: schema.clone(),
         };
+        info!("new cloud columnar reader with schema: {:?}", schema);
         if is_common_handle {
+            info!("common_handle");
             reader.reader.seek(&vec![]).unwrap();
         } else {
+            info!("int handle");
             reader.reader.seek(&i64::MIN.to_le_bytes()).unwrap();
         }
         Ok(reader)
@@ -606,9 +610,11 @@ impl CloudColumnarReader {
         let mut data = vec![];
         let col_id = self.block.get_handle_buf().col_id();
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
-        self.block
-            .get_handle_buf()
-            .serialize_for_tiflash(&mut data, col_info.get_tp() as i32);
+        self.block.get_handle_buf().serialize_for_tiflash(
+            &mut data,
+            col_info.get_tp() as i32,
+            Self::is_unsigned(&col_info),
+        );
         data
     }
 
@@ -616,18 +622,27 @@ impl CloudColumnarReader {
         let mut data = vec![];
         let col_id = self.block.get_version_buf().col_id();
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
-        self.block
-            .get_version_buf()
-            .serialize_for_tiflash(&mut data, col_info.get_tp() as i32);
+        self.block.get_version_buf().serialize_for_tiflash(
+            &mut data,
+            col_info.get_tp() as i32,
+            Self::is_unsigned(&col_info),
+        );
         data
+    }
+
+    fn is_unsigned(col_info: &ColumnInfo) -> bool {
+        let flag = FieldTypeFlag::from_bits(col_info.get_flag() as u32).unwrap();
+        flag.contains(FieldTypeFlag::UNSIGNED)
     }
 
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
         let mut data = vec![];
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
-        self.block
-            .get_column(col_id)
-            .serialize_for_tiflash(&mut data, col_info.get_tp() as i32);
+        self.block.get_column(col_id).serialize_for_tiflash(
+            &mut data,
+            col_info.get_tp() as i32,
+            Self::is_unsigned(&col_info),
+        );
         data
     }
 }

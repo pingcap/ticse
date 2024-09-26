@@ -4853,6 +4853,7 @@ dependencies = [
  "slog",
  "slog-global",
  "thiserror",
+ "tidb_query_datatype",
  "tikv_util",
  "tipb",
  "tokio",

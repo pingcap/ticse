@@ -769,13 +769,16 @@ impl ColumnBuffer {
         }
     }
 
-    pub fn serialize_for_tiflash(&self, buf: &mut Vec<u8>, tp: i32 /* column type */) {
+    pub fn serialize_for_tiflash(
+        &self,
+        buf: &mut Vec<u8>,
+        tp: i32,           // column type
+        is_unsigned: bool, // used by integer number types
+    ) {
         buf.clear();
         let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
         info!("serialize_for_tiflash tp: {} length: {}", tp, self.length());
         if self.is_nullable() {
-            // Write a flag to indicate whether the column is null. Default value
-            // already be filled.
             for _ in 0..self.length() {
                 buf.put_u8(0);
             }
@@ -784,75 +787,189 @@ impl ColumnBuffer {
             FieldTypeTp::NewDecimal => {
                 // TODO: Support Decimal32/Decimal64/Decimal128/Decimal256
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    buf.extend_from_slice(val);
+                    match self.get_value(idx) {
+                        Some(v) => buf.extend_from_slice(v),
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 40]);
+                        }
+                    }
                 }
             }
             FieldTypeTp::Enum => {
                 // TODO: Support Enum8/Enum16
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    buf.extend_from_slice(val);
+                    match self.get_value(idx) {
+                        Some(v) => buf.extend_from_slice(v),
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0, 0]);
+                        }
+                    }
                 }
             }
-            FieldTypeTp::String => {
+            FieldTypeTp::String
+            | FieldTypeTp::VarChar
+            | FieldTypeTp::VarString
+            | FieldTypeTp::Blob
+            | FieldTypeTp::TinyBlob
+            | FieldTypeTp::MediumBlob
+            | FieldTypeTp::LongBlob => {
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    buf.extend_from_slice(val);
-                }
-            }
-            FieldTypeTp::VarChar | FieldTypeTp::VarString => {
-                for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    let val_len = val.len() as u64;
-                    Self::write_var_u64(buf, val_len);
-                    buf.extend_from_slice(val);
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            let val_len = v.len() as u64;
+                            Self::write_var_u64(buf, val_len);
+                            buf.extend_from_slice(v);
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            Self::write_var_u64(buf, 0);
+                        }
+                    }
                 }
             }
             FieldTypeTp::Tiny => {
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    let i_val = i64::from_le_bytes(val.try_into().unwrap()) as i8;
-                    buf.extend_from_slice(&i_val.to_le_bytes());
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            if is_unsigned {
+                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u8;
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            } else {
+                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i8;
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            }
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 1]);
+                        }
+                    }
                 }
             }
             FieldTypeTp::Short => {
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    let i_val = i64::from_le_bytes(val.try_into().unwrap()) as i16;
-                    buf.extend_from_slice(&i_val.to_le_bytes());
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            if is_unsigned {
+                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u16;
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            } else {
+                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i16;
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            }
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 2]);
+                        }
+                    }
                 }
             }
             FieldTypeTp::Int24 | FieldTypeTp::Long => {
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    let i_val = i64::from_le_bytes(val.try_into().unwrap()) as i32;
-                    buf.extend_from_slice(&i_val.to_le_bytes());
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            if is_unsigned {
+                                let i_val = u64::from_le_bytes(v.try_into().unwrap()) as u32;
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            } else {
+                                let i_val = i64::from_le_bytes(v.try_into().unwrap()) as i32;
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            }
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 4]);
+                        }
+                    }
                 }
             }
             FieldTypeTp::LongLong => {
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    let i_val = i64::from_le_bytes(val.try_into().unwrap());
-                    buf.extend_from_slice(&i_val.to_le_bytes());
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            if is_unsigned {
+                                let i_val = u64::from_le_bytes(v.try_into().unwrap());
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            } else {
+                                let i_val = i64::from_le_bytes(v.try_into().unwrap());
+                                buf.extend_from_slice(&i_val.to_le_bytes());
+                            }
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 8]);
+                        }
+                    }
                 }
             }
             FieldTypeTp::Float => {
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    let f_val = f64::from_le_bytes(val.try_into().unwrap()) as f32;
-                    buf.extend_from_slice(&f_val.to_le_bytes());
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            let f_val = f64::from_le_bytes(v.try_into().unwrap()) as f32;
+                            buf.extend_from_slice(&f_val.to_le_bytes());
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 4]);
+                        }
+                    }
                 }
             }
             FieldTypeTp::Double => {
                 for idx in 0..self.length() {
-                    let val = self.get_not_null_value(idx);
-                    let f_val = f64::from_le_bytes(val.try_into().unwrap());
-                    buf.extend_from_slice(&f_val.to_le_bytes());
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            let f_val = f64::from_le_bytes(v.try_into().unwrap());
+                            buf.extend_from_slice(&f_val.to_le_bytes());
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 8]);
+                        }
+                    }
+                }
+            }
+            FieldTypeTp::Date
+            | FieldTypeTp::DateTime
+            | FieldTypeTp::Timestamp
+            | FieldTypeTp::Year => {
+                for idx in 0..self.length() {
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            let i_val = u64::from_le_bytes(v.try_into().unwrap());
+                            buf.extend_from_slice(&i_val.to_le_bytes());
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 8]);
+                        }
+                    }
+                }
+            }
+            FieldTypeTp::Duration => {
+                for idx in 0..self.length() {
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            let i_val = i64::from_le_bytes(v.try_into().unwrap());
+                            buf.extend_from_slice(&i_val.to_le_bytes());
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 8]);
+                        }
+                    }
                 }
             }
             FieldTypeTp::Null => {
-                buf.extend(b"0");
+                buf.put_u8('0' as u8);
+            }
+            FieldTypeTp::NewDate => {
+                // TODO
+                unimplemented!();
             }
 
             FieldTypeTp::Unspecified => {}
