@@ -98,6 +98,14 @@ impl ChangeSet {
         }
         Ok(())
     }
+
+    pub fn set_schema_file(&mut self, schema_file: Option<SchemaFile>) {
+        self.schema_file = schema_file
+    }
+
+    pub fn get_schema_file(&self) -> Option<SchemaFile> {
+        self.schema_file.clone()
+    }
 }
 
 // `not_all_tables_loaded` means that some tables in `snap` are not loaded to
