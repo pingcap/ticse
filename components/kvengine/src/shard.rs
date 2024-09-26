@@ -281,6 +281,7 @@ impl Shard {
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
         let mut cs = ChangeSet::new(change_set);
@@ -322,6 +323,12 @@ impl Shard {
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in &ids {
+            if fm.is_schema_file() && schema_files.is_some() {
+                if let Some(schema_file) = schema_files.as_ref().unwrap().get(&id) {
+                    cs.set_schema_file(Some(schema_file.clone()));
+                    continue;
+                }
+            }
             let tx = result_tx.clone();
             if id == 0 {
                 tx.send(Ok((0, FileMeta::default(), None))).unwrap();
@@ -353,7 +360,10 @@ impl Shard {
                         cs.col_files.insert(id, columnar_file);
                     } else if fm.is_schema_file() {
                         let schema_file = SchemaFile::open(Arc::new(file)).unwrap();
-                        cs.schema_file = Some(schema_file);
+                        cs.schema_file = Some(schema_file.clone());
+                        if let Some(schema_files) = schema_files.as_ref() {
+                            schema_files.insert(id, schema_file);
+                        }
                     } else if fm.is_blob_file() {
                         let blob_table = BlobTable::new(Arc::new(file)).unwrap();
                         cs.blob_tables.insert(id, blob_table);

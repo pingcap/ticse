@@ -16,7 +16,10 @@ use hyper::{Body, Request};
 use kvengine::{
     dfs::{self, Dfs},
     table::{
-        columnar::{Block, ColumnarMergeReader, ColumnarReader, Schema, SchemaBuf, HANDLE_COL_ID},
+        columnar::{
+            Block, ColumnarMergeReader, ColumnarReader, Schema, SchemaBuf, SchemaFile,
+            HANDLE_COL_ID,
+        },
         is_deleted,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -89,6 +92,7 @@ pub struct CloudHelper {
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<dyn PdClient>>,
     // snapshot_cache:
+    schema_files: Arc<DashMap<u64, SchemaFile>>,
 }
 
 impl CloudHelper {
@@ -102,6 +106,7 @@ impl CloudHelper {
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
             pd_client,
+            schema_files: Arc::new(DashMap::new()),
         }
     }
 }
@@ -147,6 +152,7 @@ impl CloudHelper {
                 false,
                 &master_key.unwrap(),
                 None,
+                Some(self.schema_files.clone()),
                 self.txn_chunk_mgr.clone(),
             ));
             let arc_shard = Arc::new(shard);
@@ -258,6 +264,7 @@ impl CloudHelper {
         let snap = runtime.block_on(request_snapshot_from_leader(
             self.pd_client.as_ref().unwrap().clone(),
             self.dfs.clone(),
+            self.schema_files.clone(),
             self.txn_chunk_mgr.clone(),
             shard_id,
             shard_ver,
@@ -281,6 +288,7 @@ impl CloudHelper {
 async fn request_snapshot_from_leader(
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn dfs::Dfs>,
+    schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
     mut shard_ver: u64,
@@ -351,6 +359,7 @@ async fn request_snapshot_from_leader(
                     delegate_resp.get_snapshot(),
                     master_key,
                     None,
+                    Some(schema_files.clone()),
                     txn_chunk_manager,
                 )
                 .await?);

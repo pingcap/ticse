@@ -4830,7 +4830,7 @@ dependencies = [
  "bytes",
  "cloud_encryption",
  "collections",
- "dashmap 5.1.0",
+ "dashmap 4.0.2",
  "encryption",
  "engine_rocks",
  "engine_test",

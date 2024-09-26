@@ -772,6 +772,7 @@ impl ColumnBuffer {
     pub fn serialize_for_tiflash(&self, buf: &mut Vec<u8>, tp: i32 /* column type */) {
         buf.clear();
         let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
+        info!("serialize_for_tiflash tp: {} length: {}", tp, self.length());
         if self.is_nullable() {
             // Write a flag to indicate whether the column is null. Default value
             // already be filled.
@@ -822,20 +823,32 @@ impl ColumnBuffer {
                     buf.extend_from_slice(&i_val.to_le_bytes());
                 }
             }
-            FieldTypeTp::Long => {
+            FieldTypeTp::Int24 | FieldTypeTp::Long => {
                 for idx in 0..self.length() {
                     let val = self.get_not_null_value(idx);
                     let i_val = i64::from_le_bytes(val.try_into().unwrap()) as i32;
                     buf.extend_from_slice(&i_val.to_le_bytes());
                 }
-                // Dump buf for debug
-                info!("dump buf for debug: {:?}", buf);
             }
             FieldTypeTp::LongLong => {
                 for idx in 0..self.length() {
                     let val = self.get_not_null_value(idx);
                     let i_val = i64::from_le_bytes(val.try_into().unwrap());
                     buf.extend_from_slice(&i_val.to_le_bytes());
+                }
+            }
+            FieldTypeTp::Float => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    let f_val = f64::from_le_bytes(val.try_into().unwrap()) as f32;
+                    buf.extend_from_slice(&f_val.to_le_bytes());
+                }
+            }
+            FieldTypeTp::Double => {
+                for idx in 0..self.length() {
+                    let val = self.get_not_null_value(idx);
+                    let f_val = f64::from_le_bytes(val.try_into().unwrap());
+                    buf.extend_from_slice(&f_val.to_le_bytes());
                 }
             }
             FieldTypeTp::Null => {
@@ -946,8 +959,8 @@ impl Block {
 pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {
     let tp = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
     match tp {
-        FieldTypeTp::Float => 4,
-        FieldTypeTp::Tiny
+        FieldTypeTp::Float
+        | FieldTypeTp::Tiny
         | FieldTypeTp::Short
         | FieldTypeTp::Int24
         | FieldTypeTp::Long
