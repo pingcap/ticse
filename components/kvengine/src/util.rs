@@ -1,11 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, BufMut, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
-use tikv_util::box_err;
+use tikv_util::{box_err, codec::number::U32_SIZE};
 
 use crate::{table::TxnFile, DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
 
@@ -314,6 +314,104 @@ impl TxnFileLocks {
     }
 }
 
+/// A boolean vector, which consolidates 64 booleans into 1 u64 to save space.
+///
+/// Based on `BitVec` in `tidb_query_datatype`, and make some necessary changes.
+#[derive(Debug, PartialEq, Clone, Default)]
+pub struct BitVec {
+    data: Vec<u64>,
+    length: usize,
+}
+
+const BIT_VEC_BITS: usize = 64;
+
+impl BitVec {
+    fn upper_bound(size: usize) -> usize {
+        (size + BIT_VEC_BITS - 1) >> 6
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(Self::upper_bound(capacity)),
+            length: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: bool) {
+        let idx = self.length >> 6;
+        if idx >= self.data.len() {
+            self.data.push(0);
+        }
+
+        if value {
+            let mask = (1_u64) << (self.length & (BIT_VEC_BITS - 1));
+            self.data[idx] |= mask;
+        }
+        self.length += 1;
+    }
+
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn raw_vec(&self) -> &[u64] {
+        &self.data
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+
+        assert!(idx < self.length);
+        let mask = (1_u64) << (idx & (BIT_VEC_BITS - 1));
+        let pos = idx >> 6;
+        (self.data[pos] & mask) != 0
+    }
+
+    pub fn lsb(&self) -> Option<usize> {
+        for idx in 0..self.length {
+            if self.get(idx) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn msb(&self) -> Option<usize> {
+        for idx in (0..self.length).rev() {
+            if self.get(idx) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn marshall(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(U32_SIZE + self.data.len() * 8);
+        buf.put_u32_le(self.length as u32);
+        for &v in &self.data {
+            buf.put_u64_le(v);
+        }
+        buf
+    }
+
+    pub fn unmarshall(mut buf: &[u8]) -> Self {
+        let length = buf.get_u32_le() as usize;
+        let mut data = Vec::with_capacity(Self::upper_bound(length));
+        while !buf.is_empty() {
+            data.push(buf.get_u64_le());
+        }
+        Self { data, length }
+    }
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::sync::Mutex;
@@ -330,7 +428,7 @@ pub mod test_util {
 
     use crate::table::OwnedInnerKey;
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct KeyBuilder {
         keyspace_id: u32,
         enable_inner_key_off: bool,
@@ -477,5 +575,74 @@ mod tests {
                 b"x0201077".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn test_with_capacity() {
+        BitVec::with_capacity(0);
+        BitVec::with_capacity(8);
+        BitVec::with_capacity(233);
+    }
+
+    #[test]
+    fn test_len_is_empty() {
+        assert_eq!(BitVec::with_capacity(0).len(), 0);
+        assert_eq!(BitVec::with_capacity(8).len(), 0);
+        assert_eq!(BitVec::with_capacity(233).len(), 0);
+        assert!(BitVec::with_capacity(0).is_empty());
+        assert!(BitVec::with_capacity(8).is_empty());
+        assert!(BitVec::with_capacity(233).is_empty());
+        let mut x = BitVec::with_capacity(233);
+        x.push(false);
+        assert_eq!(x.len(), 1);
+        assert!(!x.is_empty());
+        x.push(true);
+        assert_eq!(x.len(), 2);
+        assert!(!x.is_empty());
+        for _ in 0..2333 {
+            x.push(false);
+        }
+        assert_eq!(x.len(), 2 + 2333);
+        assert!(!x.is_empty());
+    }
+
+    #[test]
+    fn test_push() {
+        let mut x = BitVec::with_capacity(0);
+        x.push(false);
+        x.push(true);
+        assert_eq!(x.get(0), false);
+        assert_eq!(x.get(1), true);
+    }
+
+    #[test]
+    fn test_push_all_combinations() {
+        let mut x = BitVec::with_capacity(0);
+        for i in 0..256 {
+            for bit in 0..8 {
+                x.push(i & (1 << bit) != 0);
+            }
+            for bit in 0..8 {
+                assert_eq!(x.get(i * 8 + bit), i & (1 << bit) != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_push_on_edge() {
+        let mut x = BitVec::with_capacity(0);
+        let mut base = 0;
+        for _ in 0..8 {
+            for i in 0..256 {
+                for bit in 0..8 {
+                    x.push(i & (1 << bit) != 0);
+                }
+                for bit in 0..8 {
+                    assert_eq!(x.get(base + i * 8 + bit), i & (1 << bit) != 0);
+                }
+            }
+            x.push(false); // try to mis-align boolean values on 8 bound
+            base += 256 * 8 + 1;
+        }
     }
 }

@@ -554,6 +554,7 @@ impl Deref for InnerKey<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct OwnedInnerKey {
     inner: bytes::Bytes,
 }
