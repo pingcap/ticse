@@ -12,7 +12,7 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     max_ts_by_cf,
-    table::{self, BoundedDataSet as _, InnerKey},
+    table::{self, BoundedDataSet as _, InnerKey, SkipOpTxnFileIteratorBuilder},
     CfStats, ColumnarLevelStats, LevelStats, ShardDataCore, ShardStats, ShardTag, SnapAccess,
     UserMeta, COLUMNAR_LEVELS, LOCK_CF, NUM_CFS, WRITE_CF,
 };
@@ -48,8 +48,9 @@ impl ShardDataCore {
         for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
             let tag = format!("tf{}", idx);
             let lock = Lock::parse(txn_file.get_lock_val_prefix()).unwrap();
-            let iter = table::TxnFileIterator::new(txn_file.clone(), false);
-            let mut iter = table::SkipOpTxnFileIterator::new(iter, false, true);
+            let mut iter = table::SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), false)
+                .skip_check_not_exist()
+                .build();
             iter.rewind();
             while iter.valid() {
                 let key = iter.key();
@@ -138,7 +139,7 @@ impl ShardDataCore {
     ) {
         use std::collections::BTreeMap;
 
-        use table::{Iterator as _, SkipOpTxnFileIterator, TxnFileIterator};
+        use table::Iterator as _;
 
         let mut kv_map: BTreeMap<Bytes, (u64, Option<Bytes>)> = BTreeMap::new();
         let mut set_kv = |key: Bytes, val: Option<Bytes>, ver: u64| {
@@ -166,8 +167,10 @@ impl ShardDataCore {
                     continue;
                 }
                 for &(start, end) in ranges {
-                    let it = TxnFileIterator::new(tf.clone(), false);
-                    let mut it = SkipOpTxnFileIterator::new(it, true, true);
+                    let mut it = SkipOpTxnFileIteratorBuilder::new(tf.clone(), false)
+                        .skip_lock()
+                        .skip_check_not_exist()
+                        .build();
                     it.seek(start);
                     while it.valid() && it.key() < end {
                         let key = Bytes::copy_from_slice(it.key().deref());
@@ -223,8 +226,6 @@ impl ShardDataCore {
     }
 
     pub fn print_write_cf(&self, shard_tag: &ShardTag, read_ts: u64) {
-        use crate::table::{SkipOpTxnFileIterator, TxnFileIterator};
-
         let mut kvs: Vec<WriteCfItem> = vec![];
         let mut txn_files = vec![];
 
@@ -262,8 +263,10 @@ impl ShardDataCore {
             for (tf_idx, tf) in mcf.get_txn_files().iter().enumerate() {
                 let tag = format!("tf{idx}_{tf_idx}");
                 txn_files.push((tag.clone(), tf.clone()));
-                let it = TxnFileIterator::new(tf.clone(), false);
-                let mut it = SkipOpTxnFileIterator::new(it, true, true);
+                let mut it = SkipOpTxnFileIteratorBuilder::new(tf.clone(), false)
+                    .skip_lock()
+                    .skip_check_not_exist()
+                    .build();
                 get_kv(tag, &mut it);
             }
         }
