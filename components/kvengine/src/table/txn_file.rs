@@ -483,9 +483,17 @@ pub struct TxnChunkInner {
     hash_index: TtlCache<TxnChunkHashIndex>,
     inserts: u32,
     check_non_exists: u32,
-    check_constraint_blocks: Option<BitVec>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
+
+    /// Bitmap of block_pos indicate that the block have entries of constraint
+    /// op.
+    ///
+    /// Used to filter blocks for check constraint.
+    ///
+    /// When it's None, the chunk was built without bitmap property, then all
+    /// blocks should be read.
+    check_constraint_blocks: Option<BitVec>,
 }
 
 #[derive(Clone)]
@@ -580,6 +588,8 @@ impl TxnChunkInner {
                 }
             } else if key == TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS.as_bytes() {
                 check_constraint_blocks = Some(if val.is_empty() {
+                    // All blocks are having no constraint.
+                    // BitVec will always return false at this condition.
                     BitVec::default()
                 } else {
                     BitVec::unmarshall(val)
@@ -596,9 +606,9 @@ impl TxnChunkInner {
             hash_index: TtlCache::default(),
             check_non_exists,
             inserts,
-            check_constraint_blocks,
             encryption_key,
             encryption_ver,
+            check_constraint_blocks,
         };
         chunk.load_hash_index()?;
         Ok(chunk)
@@ -879,11 +889,16 @@ impl TxnFileIteratorTrait for SkipOpTxnFileIterator {
 pub struct TxnFileIterator {
     file: TxnFile,
     reverse: bool,
-    check_constraint: bool,
     chunk_iter: Option<TxnChunkIterator>,
     chunk_idx: usize,
     val_buf: Vec<u8>,
     over_bounded: bool,
+
+    /// Indicate the iterator is used for check constraint or not.
+    ///
+    /// When it's ture, chunks & blocks have no entry with constraint op will be
+    /// skipped.
+    check_constraint: bool,
 }
 
 impl fmt::Debug for TxnFileIterator {
@@ -891,11 +906,11 @@ impl fmt::Debug for TxnFileIterator {
         f.debug_struct("TxnFileIterator")
             .field("file", &self.file)
             .field("reverse", &self.reverse)
-            .field("check_constraint", &self.check_constraint)
             .field("chunk_iter", &self.chunk_iter)
             .field("chunk_idx", &self.chunk_idx)
             .field("val_buf", &LogValue::value(&self.val_buf))
             .field("over_bounded", &self.over_bounded)
+            .field("check_constraint", &self.check_constraint)
             .finish()
     }
 }
@@ -910,11 +925,11 @@ impl TxnFileIterator {
         Self {
             file,
             reverse,
-            check_constraint,
             chunk_iter: None,
             chunk_idx: 0,
             val_buf,
             over_bounded: false,
+            check_constraint,
         }
     }
 
@@ -1069,19 +1084,21 @@ impl Iterator for TxnFileIterator {
         let file = self.file.clone();
         if self.reverse {
             for (i, chunk) in file.chunks.iter().enumerate().rev() {
-                if key >= chunk.index.smallest() && self.chunk_is_valid(chunk) {
-                    if self.seek_chunk(i, chunk.clone(), key) {
-                        return;
-                    }
+                if key >= chunk.index.smallest()
+                    && self.chunk_is_valid(chunk)
+                    && self.seek_chunk(i, chunk.clone(), key)
+                {
+                    return;
                 }
             }
             // key is smaller than first chunk smallest.
         } else {
             for (i, chunk) in file.chunks.iter().enumerate() {
-                if key <= chunk.index.biggest() && self.chunk_is_valid(chunk) {
-                    if self.seek_chunk(i, chunk.clone(), key) {
-                        return;
-                    }
+                if key <= chunk.index.biggest()
+                    && self.chunk_is_valid(chunk)
+                    && self.seek_chunk(i, chunk.clone(), key)
+                {
+                    return;
                 }
             }
             // key is greater than last chunk biggest.
@@ -1125,8 +1142,12 @@ pub struct TxnChunkIterator {
     num_blocks: usize,
     block_pos: usize,
     reverse: bool,
-    check_constraint: bool,
     decryption_buf: Vec<u8>,
+
+    /// Indicate the iterator is used for check constraint or not.
+    ///
+    /// When it's ture, blocks have no entry with constraint op will be skipped.
+    check_constraint: bool,
 }
 
 impl fmt::Debug for TxnChunkIterator {
@@ -1151,8 +1172,8 @@ impl TxnChunkIterator {
             num_blocks,
             block_pos: 0,
             reverse,
-            check_constraint,
             decryption_buf: Vec::new(),
+            check_constraint,
         }
     }
 

@@ -363,6 +363,10 @@ impl BitVec {
         self.len() == 0
     }
 
+    /// Return when the idx-th bit is set.
+    ///
+    /// Note that when all bits are unset, the BitVec will be empty to save
+    /// space. Always return false in this case.
     #[inline]
     pub fn get(&self, idx: usize) -> bool {
         if self.is_empty() {
@@ -387,12 +391,12 @@ impl BitVec {
     /// assert_eq!(bv.lsb(), None);
     ///
     /// bv.push(true);
-    /// assert_eq!(bv.lsb(), Some(81));
+    /// assert_eq!(bv.lsb(), Some(80));
     /// ```
     #[inline]
     pub fn lsb(&self) -> Option<usize> {
         let pos = self.data.iter().position(|&v| v != 0)?;
-        Some(pos * BIT_VEC_BITS + self.data[pos].trailing_zeros() as usize + 1)
+        Some(pos * BIT_VEC_BITS + self.data[pos].trailing_zeros() as usize)
     }
 
     /// Return the idx of most significant bit.
@@ -408,12 +412,12 @@ impl BitVec {
     ///
     /// (40..80).for_each(|_| bv.push(true));
     /// (80..100).for_each(|_| bv.push(false));
-    /// assert_eq!(bv.msb(), Some(80));
+    /// assert_eq!(bv.msb(), Some(79));
     /// ```
     #[inline]
     pub fn msb(&self) -> Option<usize> {
         let pos = self.data.iter().rposition(|&v| v != 0)?;
-        Some((pos + 1) * BIT_VEC_BITS - self.data[pos].leading_zeros() as usize)
+        Some((pos + 1) * BIT_VEC_BITS - self.data[pos].leading_zeros() as usize - 1)
     }
 
     pub fn marshall(&self) -> Vec<u8> {
@@ -688,24 +692,24 @@ mod tests {
             assert_eq!(x.msb(), None);
 
             (1..20).for_each(|_| x.push(true));
-            assert_eq!(x.lsb(), Some(2));
-            assert_eq!(x.msb(), Some(20));
+            assert_eq!(x.lsb(), Some(1));
+            assert_eq!(x.msb(), Some(19));
 
             (20..30).for_each(|_| x.push(false));
-            assert_eq!(x.lsb(), Some(2));
-            assert_eq!(x.msb(), Some(20));
+            assert_eq!(x.lsb(), Some(1));
+            assert_eq!(x.msb(), Some(19));
 
             (30..64).for_each(|_| x.push(false));
-            assert_eq!(x.lsb(), Some(2));
-            assert_eq!(x.msb(), Some(20));
+            assert_eq!(x.lsb(), Some(1));
+            assert_eq!(x.msb(), Some(19));
 
             (64..200).for_each(|_| x.push(false));
-            assert_eq!(x.lsb(), Some(2));
-            assert_eq!(x.msb(), Some(20));
+            assert_eq!(x.lsb(), Some(1));
+            assert_eq!(x.msb(), Some(19));
 
             x.push(true);
-            assert_eq!(x.lsb(), Some(2));
-            assert_eq!(x.msb(), Some(201));
+            assert_eq!(x.lsb(), Some(1));
+            assert_eq!(x.msb(), Some(200));
         }
 
         {
@@ -722,8 +726,8 @@ mod tests {
             assert_eq!(x.msb(), None);
 
             x.push(true);
-            assert_eq!(x.lsb(), Some(201));
-            assert_eq!(x.msb(), Some(201));
+            assert_eq!(x.lsb(), Some(200));
+            assert_eq!(x.msb(), Some(200));
         }
     }
 }
