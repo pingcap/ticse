@@ -1924,7 +1924,7 @@ mod tests {
         assert!(!iter.valid());
 
         // Test iterator: reverse=true.
-        iter = TxnChunkIterator::new(chunk.clone(), true);
+        iter = TxnChunkIterator::new(chunk, true);
         iter.rewind();
         i = 98;
         while iter.valid() {
@@ -2520,12 +2520,8 @@ mod tests {
                 {
                     let mut entries = vec![];
                     let cb = |key: InnerKey<'_>| -> bool {
-                        if key < upper_bound_key.as_ref() {
-                            entries.push(key.to_vec());
-                            true
-                        } else {
-                            false
-                        }
+                        entries.push(key.to_vec());
+                        true
                     };
 
                     txn_file.iter_check_constraint_keys(bound, cb);
@@ -2720,30 +2716,27 @@ mod tests {
 
     #[test]
     fn test_block_bitmap() {
-        // push
-        {
-            let mut x = BlockBitmap::default();
-            assert_eq!(x.get(255), true);
+        let mut x = BlockBitmap::default();
+        assert_eq!(x.get(255), true);
 
-            x.push(false);
-            x.push(true);
-            assert_eq!(x.get(0), false);
-            assert_eq!(x.get(1), true);
+        x.push(false);
+        x.push(true);
+        assert_eq!(x.get(0), false);
+        assert_eq!(x.get(1), true);
 
-            (2..20).for_each(|_| x.push(false));
-            (20..40).for_each(|_| x.push(true));
-            (40..60).for_each(|_| x.push(false));
+        (2..20).for_each(|_| x.push(false));
+        (20..40).for_each(|_| x.push(true));
+        (40..60).for_each(|_| x.push(false));
 
-            let buf = x.marshall();
-            let x1 = BlockBitmap::unmarshall(buf);
-            assert_eq!(x, x1);
+        let buf = x.marshall();
+        let x1 = BlockBitmap::unmarshall(buf);
+        assert_eq!(x, x1);
 
-            assert_eq!(x1.get(0), false);
-            assert_eq!(x1.get(1), true);
-            assert_eq!(x1.get(2), false);
-            assert_eq!(x1.get(20), true);
-            assert_eq!(x1.get(40), false);
-            assert_eq!(x1.get(59), false);
-        }
+        assert_eq!(x1.get(0), false);
+        assert_eq!(x1.get(1), true);
+        assert_eq!(x1.get(2), false);
+        assert_eq!(x1.get(20), true);
+        assert_eq!(x1.get(40), false);
+        assert_eq!(x1.get(59), false);
     }
 }
