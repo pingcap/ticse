@@ -226,10 +226,7 @@ mod tests {
     use kvengine::{
         dfs,
         dfs::{Dfs, FileType, InMemFs},
-        table::{
-            file::InMemFile, InnerKey, TxnChunk, TxnCtx, TxnFile, TxnFileId, TxnFileIterator,
-            TxnFileIteratorTrait,
-        },
+        table::{file::InMemFile, InnerKey, TxnChunk, TxnCtx, TxnFile, TxnFileId, TxnFileIterator},
         Iterator, UserMeta, GLOBAL_SHARD_END_KEY,
     };
 
@@ -291,7 +288,7 @@ mod tests {
         let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
         let txn_ctx = TxnCtx::new(user_meta.into(), vec![].into(), 2, lower_bound, upper_bound);
         let txn_file = TxnFile::new(TxnFileId::new(1, 1, 1), vec![txn_chunk], txn_ctx).unwrap();
-        let mut iter = TxnFileIterator::new(txn_file, false, false);
+        let mut iter = TxnFileIterator::new(txn_file, false);
         iter.rewind();
         let mut i = 0;
         while iter.valid() {
