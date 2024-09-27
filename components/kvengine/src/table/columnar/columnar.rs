@@ -796,25 +796,14 @@ impl ColumnBuffer {
                     }
                 }
             }
-            FieldTypeTp::Enum => {
-                // TODO: Support Enum8/Enum16
-                for idx in 0..self.length() {
-                    match self.get_value(idx) {
-                        Some(v) => buf.extend_from_slice(v),
-                        None => {
-                            buf[idx] = 1;
-                            buf.extend_from_slice(&[0, 0]);
-                        }
-                    }
-                }
-            }
             FieldTypeTp::String
             | FieldTypeTp::VarChar
             | FieldTypeTp::VarString
             | FieldTypeTp::Blob
             | FieldTypeTp::TinyBlob
             | FieldTypeTp::MediumBlob
-            | FieldTypeTp::LongBlob => {
+            | FieldTypeTp::LongBlob
+            | FieldTypeTp::Json => {
                 for idx in 0..self.length() {
                     match self.get_value(idx) {
                         Some(v) => {
@@ -933,10 +922,26 @@ impl ColumnBuffer {
                     }
                 }
             }
+            FieldTypeTp::Year => {
+                for idx in 0..self.length() {
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            let i_val = i64::from_le_bytes(v.try_into().unwrap()) as u16;
+                            buf.extend_from_slice(&i_val.to_le_bytes());
+                        }
+                        None => {
+                            buf[idx] = 1;
+                            buf.extend_from_slice(&[0; 2]);
+                        }
+                    }
+                }
+            }
             FieldTypeTp::Date
             | FieldTypeTp::DateTime
             | FieldTypeTp::Timestamp
-            | FieldTypeTp::Year => {
+            | FieldTypeTp::Bit
+            | FieldTypeTp::Set
+            | FieldTypeTp::Enum => {
                 for idx in 0..self.length() {
                     match self.get_value(idx) {
                         Some(v) => {

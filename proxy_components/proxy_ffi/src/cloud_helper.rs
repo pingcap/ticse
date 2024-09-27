@@ -631,8 +631,10 @@ impl CloudColumnarReader {
     }
 
     fn is_unsigned(col_info: &ColumnInfo) -> bool {
-        let flag = FieldTypeFlag::from_bits(col_info.get_flag() as u32).unwrap();
-        flag.contains(FieldTypeFlag::UNSIGNED)
+        match FieldTypeFlag::from_bits(col_info.get_flag() as u32) {
+            Some(flag) => flag.contains(FieldTypeFlag::UNSIGNED),
+            None => false,
+        }
     }
 
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
