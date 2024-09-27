@@ -958,22 +958,24 @@ impl TxnFileIterator {
         !self.check_constraint || chunk.has_constraint()
     }
 
-    fn next_chunk(&self, chunk_idx: usize) -> Option<usize> {
-        for i in chunk_idx + 1..self.file.chunks.len() {
-            if self.chunk_is_valid(&self.file.chunks[i]) {
-                return Some(i);
-            }
+    /// Advance to next/previous chunk of `self.chunk_idx`, and keep advancing
+    /// when current chunk is not valid.
+    fn advance_chunk(&mut self) -> bool {
+        let new_idx = if self.reverse {
+            (0..self.chunk_idx)
+                .rev()
+                .find(|&i| self.chunk_is_valid(&self.file.chunks[i]))
+        } else {
+            (self.chunk_idx + 1..self.file.chunks.len())
+                .find(|&i| self.chunk_is_valid(&self.file.chunks[i]))
+        };
+        if let Some(new_idx) = new_idx {
+            self.chunk_idx = new_idx;
+            true
+        } else {
+            self.chunk_iter = None;
+            false
         }
-        None
-    }
-
-    fn prev_chunk(&self, chunk_idx: usize) -> Option<usize> {
-        for i in (0..chunk_idx).rev() {
-            if self.chunk_is_valid(&self.file.chunks[i]) {
-                return Some(i);
-            }
-        }
-        None
     }
 
     fn sync_over_bound(&mut self) -> bool /* over_bounded */ {
@@ -1030,20 +1032,8 @@ impl Iterator for TxnFileIterator {
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
         chunk_iter.next();
         if !chunk_iter.valid() {
-            if self.reverse {
-                if let Some(chunk_idx) = self.prev_chunk(self.chunk_idx) {
-                    self.chunk_idx = chunk_idx;
-                } else {
-                    self.chunk_iter = None;
-                    return;
-                }
-            } else {
-                if let Some(chunk_idx) = self.next_chunk(self.chunk_idx) {
-                    self.chunk_idx = chunk_idx
-                } else {
-                    self.chunk_iter = None;
-                    return;
-                }
+            if !self.advance_chunk() {
+                return;
             }
             let mut new_chunk_iter = TxnChunkIterator::new(
                 self.file.chunks[self.chunk_idx].clone(),
