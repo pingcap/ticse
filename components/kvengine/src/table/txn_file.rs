@@ -1179,24 +1179,23 @@ impl TxnChunkIterator {
 
     fn seek_inner(&mut self, key: &[u8]) {
         self.block_pos = self.chunk.index.seek_block(key).saturating_sub(1);
-        self.load_block();
-        self.block_iter.seek(key);
-        if self.block_iter.valid() {
-            return;
+        if self.block_is_valid(self.block_pos) {
+            self.load_block();
+            self.block_iter.seek(key);
+            if self.block_iter.valid() {
+                return;
+            }
         }
         if let Some(block_pos) = self.next_block(self.block_pos) {
             self.block_pos = block_pos;
             self.load_block();
             self.block_iter.seek(key);
+        } else {
+            self.block_iter.set_eof();
         }
     }
 
     fn load_block(&mut self) {
-        if !self.block_is_valid(self.block_pos) {
-            self.block_iter.set_invalid();
-            return;
-        }
-
         match self
             .chunk
             .load_block(self.block_pos, &mut self.decryption_buf)
@@ -1300,7 +1299,7 @@ impl TxnChunkIterator {
                 self.load_block();
                 self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
             } else {
-                self.block_iter.set_invalid();
+                self.block_iter.set_eof();
             }
         } else {
             if let Some(block_pos) = self.first_block() {
@@ -1308,7 +1307,7 @@ impl TxnChunkIterator {
                 self.load_block();
                 self.block_iter.set_idx(0);
             } else {
-                self.block_iter.set_invalid();
+                self.block_iter.set_eof();
             }
         }
     }
@@ -1368,9 +1367,6 @@ struct TxnChunkBlockIterator {
     val_start: usize,
     val_end: usize,
     err: Option<table::Error>,
-
-    // Whether the block is marked as invalid.
-    marked_invalid: bool,
 }
 
 impl fmt::Debug for TxnChunkBlockIterator {
@@ -1384,14 +1380,12 @@ impl fmt::Debug for TxnChunkBlockIterator {
             .field("val_start", &self.val_start)
             .field("val_end", &self.val_end)
             .field("err", &self.err)
-            .field("marked_invalid", &self.marked_invalid)
             .finish()
     }
 }
 
 impl TxnChunkBlockIterator {
     fn set_block(&mut self, block_key: &[u8], mut block: Bytes) {
-        self.marked_invalid = false;
         self.num_keys = block.get_u32_le() as usize;
         let common_prefix_len = block.get_u16_le() as usize;
         self.key_buf.truncate(0);
@@ -1403,16 +1397,11 @@ impl TxnChunkBlockIterator {
         self.block_data = block;
     }
 
-    fn set_invalid(&mut self) {
-        self.marked_invalid = true;
-        self.num_keys = 0;
+    fn set_eof(&mut self) {
+        self.err = Some(table::Error::Eof);
     }
 
     fn seek(&mut self, key: &[u8]) {
-        if self.marked_invalid {
-            return;
-        }
-
         let common_prefix = &self.key_buf[..self.common_prefix_len];
         if key.len() <= common_prefix.len() {
             if key <= common_prefix {
@@ -1446,10 +1435,6 @@ impl TxnChunkBlockIterator {
     }
 
     fn set_idx(&mut self, i: i32) {
-        if self.marked_invalid {
-            return;
-        }
-
         self.entry_idx = i;
         if self.entry_idx < 0 || self.entry_idx >= self.num_keys as i32 {
             self.err = Some(table::Error::Eof);
@@ -1472,7 +1457,7 @@ impl TxnChunkBlockIterator {
     }
 
     fn valid(&self) -> bool {
-        !self.marked_invalid && self.err.is_none()
+        self.err.is_none()
     }
 
     fn get_entry_off(&self, i: usize) -> usize {
@@ -2481,7 +2466,6 @@ mod tests {
     #[rstest]
     #[case::enable_key_off(true)]
     #[case::disable_key_off(false)]
-    #[ignore = "TODO"]
     fn test_txn_file_size(#[case] enable_inner_key_off: bool) {
         let kb = new_key_builder(enable_inner_key_off);
         let chunk_1 = build_txn_chunk(50, 100, 1, |_| OP_PUT, None, enable_inner_key_off);
@@ -2492,14 +2476,14 @@ mod tests {
             (usize /* start */, usize /* end */), // range
             (usize, usize),                       // txn file size inner_key_off on/off.
         )> = vec![
-            ((50, 301), (2439, 2493)),
-            ((75, 301), (2168, 2216)),
-            ((75, 281), (1897, 1934)),
-            ((100, 281), (1345, 1375)),
-            ((100, 170), (807, 825)),
-            ((100, 149), (807, 825)),
-            ((119, 121), (538, 550)),
-            ((120, 121), (269, 275)),
+            ((50, 301), (2448, 2493)),
+            ((75, 301), (2176, 2216)),
+            ((75, 281), (1904, 1939)),
+            ((100, 281), (1375, 1400)),
+            ((100, 170), (825, 840)),
+            ((100, 149), (825, 840)),
+            ((119, 121), (550, 560)),
+            ((120, 121), (275, 280)),
             ((160, 170), (0, 0)),
         ];
         let chunks = vec![chunk_1, chunk_2, chunk_5];
@@ -2620,9 +2604,9 @@ mod tests {
                 let txn_file = TxnFile::new(id, chunks.clone(), txn_ctx).unwrap();
 
                 let mut iter = if check_constraint {
-                    SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), reverse).check_constraint().build()
+                    Box::new(SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), reverse).check_constraint().build()) as Box<dyn TxnFileIteratorTrait>
                 } else {
-                    SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), reverse).build()
+                    Box::new(TxnFileIterator::new(txn_file.clone(), reverse, false)) as Box<dyn TxnFileIteratorTrait>
                 };
                 iter.rewind();
 

@@ -314,53 +314,29 @@ impl TxnFileLocks {
     }
 }
 
-/// A boolean vector, which consolidates 64 booleans into 1 u64 to save space.
-///
-/// Based on `BitVec` in `tidb_query_datatype`, and make some necessary changes.
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct BitVec {
-    data: Vec<u64>,
-    length: usize,
+    data: Vec<bool>,
 }
 
-const BIT_VEC_BITS: usize = 64;
-
 impl BitVec {
-    fn upper_bound(size: usize) -> usize {
-        (size + BIT_VEC_BITS - 1) >> 6
-    }
-
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            data: Vec::with_capacity(Self::upper_bound(capacity)),
-            length: 0,
+            data: Vec::with_capacity(capacity),
         }
     }
 
     #[inline]
     pub fn push(&mut self, value: bool) {
-        let idx = self.length >> 6;
-        if idx >= self.data.len() {
-            self.data.push(0);
-        }
-
-        if value {
-            let mask = (1_u64) << (self.length & (BIT_VEC_BITS - 1));
-            self.data[idx] |= mask;
-        }
-        self.length += 1;
+        self.data.push(value);
     }
 
     pub fn len(&self) -> usize {
-        self.length
-    }
-
-    pub fn raw_vec(&self) -> &[u64] {
-        &self.data
+        self.data.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.data.is_empty()
     }
 
     /// Return when the idx-th bit is set.
@@ -372,11 +348,7 @@ impl BitVec {
         if self.is_empty() {
             return false;
         }
-
-        assert!(idx < self.length);
-        let mask = (1_u64) << (idx & (BIT_VEC_BITS - 1));
-        let pos = idx >> 6;
-        (self.data[pos] & mask) != 0
+        self.data[idx]
     }
 
     /// Return the idx of least significant bit.
@@ -395,8 +367,7 @@ impl BitVec {
     /// ```
     #[inline]
     pub fn lsb(&self) -> Option<usize> {
-        let pos = self.data.iter().position(|&v| v != 0)?;
-        Some(pos * BIT_VEC_BITS + self.data[pos].trailing_zeros() as usize)
+        self.data.iter().position(|&v| v)
     }
 
     /// Return the idx of most significant bit.
@@ -416,26 +387,30 @@ impl BitVec {
     /// ```
     #[inline]
     pub fn msb(&self) -> Option<usize> {
-        let pos = self.data.iter().rposition(|&v| v != 0)?;
-        Some((pos + 1) * BIT_VEC_BITS - self.data[pos].leading_zeros() as usize - 1)
+        self.data.iter().rposition(|&v| v)
     }
 
     pub fn marshall(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(U32_SIZE + self.data.len() * 8);
-        buf.put_u32_le(self.length as u32);
+        let mut buf =
+            Vec::with_capacity(U32_SIZE /* ver */ + U32_SIZE /* length */ + self.data.len());
+        buf.put_u32_le(0); // ver, reserved for future use.
+        buf.put_u32_le(self.len() as u32);
         for &v in &self.data {
-            buf.put_u64_le(v);
+            buf.put_u8(v as u8);
         }
         buf
     }
 
     pub fn unmarshall(mut buf: &[u8]) -> Self {
+        let ver = buf.get_u32_le();
+        assert_eq!(ver, 0);
         let length = buf.get_u32_le() as usize;
-        let mut data = Vec::with_capacity(Self::upper_bound(length));
-        while !buf.is_empty() {
-            data.push(buf.get_u64_le());
+        let mut data = Vec::with_capacity(length);
+        for _ in 0..length {
+            data.push(buf.get_u8() > 0);
         }
-        Self { data, length }
+        assert!(buf.is_empty());
+        Self { data }
     }
 }
 
@@ -606,77 +581,31 @@ mod tests {
 
     // Regression tests copy from `BitVec` in `tidb_query_datatype`
     #[test]
-    fn test_bit_vec_regression() {
-        // with_capacity
-        {
-            BitVec::with_capacity(0);
-            BitVec::with_capacity(8);
-
-            let x = BitVec::with_capacity(233);
-            assert!(!x.get(0));
-            assert!(!x.get(usize::MAX));
-        }
-
-        // len_is_empty
-        {
-            assert_eq!(BitVec::with_capacity(0).len(), 0);
-            assert_eq!(BitVec::with_capacity(8).len(), 0);
-            assert_eq!(BitVec::with_capacity(233).len(), 0);
-            assert!(BitVec::with_capacity(0).is_empty());
-            assert!(BitVec::with_capacity(8).is_empty());
-            assert!(BitVec::with_capacity(233).is_empty());
-            let mut x = BitVec::with_capacity(233);
-            x.push(false);
-            assert_eq!(x.len(), 1);
-            assert!(!x.is_empty());
-            x.push(true);
-            assert_eq!(x.len(), 2);
-            assert!(!x.is_empty());
-            for _ in 0..2333 {
-                x.push(false);
-            }
-            assert_eq!(x.len(), 2 + 2333);
-            assert!(!x.is_empty());
-        }
-
+    fn test_bit_vec() {
         // push
         {
             let mut x = BitVec::with_capacity(0);
+            assert_eq!(x.get(255), false);
+
             x.push(false);
             x.push(true);
             assert_eq!(x.get(0), false);
             assert_eq!(x.get(1), true);
-        }
 
-        // push_all_combinations
-        {
-            let mut x = BitVec::with_capacity(0);
-            for i in 0..256 {
-                for bit in 0..8 {
-                    x.push(i & (1 << bit) != 0);
-                }
-                for bit in 0..8 {
-                    assert_eq!(x.get(i * 8 + bit), i & (1 << bit) != 0);
-                }
-            }
-        }
+            (2..20).for_each(|_| x.push(false));
+            (20..40).for_each(|_| x.push(true));
+            (40..60).for_each(|_| x.push(false));
 
-        // push_on_edge
-        {
-            let mut x = BitVec::with_capacity(0);
-            let mut base = 0;
-            for _ in 0..8 {
-                for i in 0..256 {
-                    for bit in 0..8 {
-                        x.push(i & (1 << bit) != 0);
-                    }
-                    for bit in 0..8 {
-                        assert_eq!(x.get(base + i * 8 + bit), i & (1 << bit) != 0);
-                    }
-                }
-                x.push(false); // try to mis-align boolean values on 8 bound
-                base += 256 * 8 + 1;
-            }
+            let buf = x.marshall();
+            let x1 = BitVec::unmarshall(&buf);
+            assert_eq!(x, x1);
+
+            assert_eq!(x1.get(0), false);
+            assert_eq!(x1.get(1), true);
+            assert_eq!(x1.get(2), false);
+            assert_eq!(x1.get(20), true);
+            assert_eq!(x1.get(40), false);
+            assert_eq!(x1.get(59), false);
         }
     }
 
