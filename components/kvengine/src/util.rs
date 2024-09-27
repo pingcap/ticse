@@ -375,22 +375,45 @@ impl BitVec {
         (self.data[pos] & mask) != 0
     }
 
+    /// Return the idx of least significant bit.
+    ///
+    /// ```
+    /// use kvengine::util::BitVec;
+    ///
+    /// let mut bv = BitVec::default();
+    /// assert_eq!(bv.lsb(), None);
+    ///
+    /// (0..80).for_each(|_| bv.push(false));
+    /// assert_eq!(bv.lsb(), None);
+    ///
+    /// bv.push(true);
+    /// assert_eq!(bv.lsb(), Some(81));
+    /// ```
+    #[inline]
     pub fn lsb(&self) -> Option<usize> {
-        for idx in 0..self.length {
-            if self.get(idx) {
-                return Some(idx);
-            }
-        }
-        None
+        let pos = self.data.iter().position(|&v| v != 0)?;
+        Some(pos * BIT_VEC_BITS + self.data[pos].trailing_zeros() as usize + 1)
     }
 
+    /// Return the idx of most significant bit.
+    ///
+    /// ```
+    /// use kvengine::util::BitVec;
+    ///
+    /// let mut bv = BitVec::default();
+    /// assert_eq!(bv.msb(), None);
+    ///
+    /// (0..40).for_each(|_| bv.push(false));
+    /// assert_eq!(bv.msb(), None);
+    ///
+    /// (40..80).for_each(|_| bv.push(true));
+    /// (80..100).for_each(|_| bv.push(false));
+    /// assert_eq!(bv.msb(), Some(80));
+    /// ```
+    #[inline]
     pub fn msb(&self) -> Option<usize> {
-        for idx in (0..self.length).rev() {
-            if self.get(idx) {
-                return Some(idx);
-            }
-        }
-        None
+        let pos = self.data.iter().rposition(|&v| v != 0)?;
+        Some((pos + 1) * BIT_VEC_BITS - self.data[pos].leading_zeros() as usize)
     }
 
     pub fn marshall(&self) -> Vec<u8> {
@@ -577,72 +600,130 @@ mod tests {
         );
     }
 
+    // Regression tests copy from `BitVec` in `tidb_query_datatype`
     #[test]
-    fn test_with_capacity() {
-        BitVec::with_capacity(0);
-        BitVec::with_capacity(8);
-        BitVec::with_capacity(233);
-    }
+    fn test_bit_vec_regression() {
+        // with_capacity
+        {
+            BitVec::with_capacity(0);
+            BitVec::with_capacity(8);
 
-    #[test]
-    fn test_len_is_empty() {
-        assert_eq!(BitVec::with_capacity(0).len(), 0);
-        assert_eq!(BitVec::with_capacity(8).len(), 0);
-        assert_eq!(BitVec::with_capacity(233).len(), 0);
-        assert!(BitVec::with_capacity(0).is_empty());
-        assert!(BitVec::with_capacity(8).is_empty());
-        assert!(BitVec::with_capacity(233).is_empty());
-        let mut x = BitVec::with_capacity(233);
-        x.push(false);
-        assert_eq!(x.len(), 1);
-        assert!(!x.is_empty());
-        x.push(true);
-        assert_eq!(x.len(), 2);
-        assert!(!x.is_empty());
-        for _ in 0..2333 {
+            let x = BitVec::with_capacity(233);
+            assert!(!x.get(0));
+            assert!(!x.get(usize::MAX));
+        }
+
+        // len_is_empty
+        {
+            assert_eq!(BitVec::with_capacity(0).len(), 0);
+            assert_eq!(BitVec::with_capacity(8).len(), 0);
+            assert_eq!(BitVec::with_capacity(233).len(), 0);
+            assert!(BitVec::with_capacity(0).is_empty());
+            assert!(BitVec::with_capacity(8).is_empty());
+            assert!(BitVec::with_capacity(233).is_empty());
+            let mut x = BitVec::with_capacity(233);
             x.push(false);
-        }
-        assert_eq!(x.len(), 2 + 2333);
-        assert!(!x.is_empty());
-    }
-
-    #[test]
-    fn test_push() {
-        let mut x = BitVec::with_capacity(0);
-        x.push(false);
-        x.push(true);
-        assert_eq!(x.get(0), false);
-        assert_eq!(x.get(1), true);
-    }
-
-    #[test]
-    fn test_push_all_combinations() {
-        let mut x = BitVec::with_capacity(0);
-        for i in 0..256 {
-            for bit in 0..8 {
-                x.push(i & (1 << bit) != 0);
+            assert_eq!(x.len(), 1);
+            assert!(!x.is_empty());
+            x.push(true);
+            assert_eq!(x.len(), 2);
+            assert!(!x.is_empty());
+            for _ in 0..2333 {
+                x.push(false);
             }
-            for bit in 0..8 {
-                assert_eq!(x.get(i * 8 + bit), i & (1 << bit) != 0);
-            }
+            assert_eq!(x.len(), 2 + 2333);
+            assert!(!x.is_empty());
         }
-    }
 
-    #[test]
-    fn test_push_on_edge() {
-        let mut x = BitVec::with_capacity(0);
-        let mut base = 0;
-        for _ in 0..8 {
+        // push
+        {
+            let mut x = BitVec::with_capacity(0);
+            x.push(false);
+            x.push(true);
+            assert_eq!(x.get(0), false);
+            assert_eq!(x.get(1), true);
+        }
+
+        // push_all_combinations
+        {
+            let mut x = BitVec::with_capacity(0);
             for i in 0..256 {
                 for bit in 0..8 {
                     x.push(i & (1 << bit) != 0);
                 }
                 for bit in 0..8 {
-                    assert_eq!(x.get(base + i * 8 + bit), i & (1 << bit) != 0);
+                    assert_eq!(x.get(i * 8 + bit), i & (1 << bit) != 0);
                 }
             }
-            x.push(false); // try to mis-align boolean values on 8 bound
-            base += 256 * 8 + 1;
+        }
+
+        // push_on_edge
+        {
+            let mut x = BitVec::with_capacity(0);
+            let mut base = 0;
+            for _ in 0..8 {
+                for i in 0..256 {
+                    for bit in 0..8 {
+                        x.push(i & (1 << bit) != 0);
+                    }
+                    for bit in 0..8 {
+                        assert_eq!(x.get(base + i * 8 + bit), i & (1 << bit) != 0);
+                    }
+                }
+                x.push(false); // try to mis-align boolean values on 8 bound
+                base += 256 * 8 + 1;
+            }
+        }
+    }
+
+    #[test]
+    fn test_bit_vec_lsb_msb() {
+        {
+            let mut x = BitVec::with_capacity(256);
+            assert_eq!(x.lsb(), None);
+            assert_eq!(x.msb(), None);
+
+            x.push(false);
+            assert_eq!(x.lsb(), None);
+            assert_eq!(x.msb(), None);
+
+            (1..20).for_each(|_| x.push(true));
+            assert_eq!(x.lsb(), Some(2));
+            assert_eq!(x.msb(), Some(20));
+
+            (20..30).for_each(|_| x.push(false));
+            assert_eq!(x.lsb(), Some(2));
+            assert_eq!(x.msb(), Some(20));
+
+            (30..64).for_each(|_| x.push(false));
+            assert_eq!(x.lsb(), Some(2));
+            assert_eq!(x.msb(), Some(20));
+
+            (64..200).for_each(|_| x.push(false));
+            assert_eq!(x.lsb(), Some(2));
+            assert_eq!(x.msb(), Some(20));
+
+            x.push(true);
+            assert_eq!(x.lsb(), Some(2));
+            assert_eq!(x.msb(), Some(201));
+        }
+
+        {
+            let mut x = BitVec::with_capacity(256);
+            assert_eq!(x.lsb(), None);
+            assert_eq!(x.msb(), None);
+
+            (0..64).for_each(|_| x.push(false));
+            assert_eq!(x.lsb(), None);
+            assert_eq!(x.msb(), None);
+
+            (64..200).for_each(|_| x.push(false));
+            assert_eq!(x.lsb(), None);
+            assert_eq!(x.msb(), None);
+
+            x.push(true);
+            assert_eq!(x.lsb(), Some(201));
+            assert_eq!(x.msb(), Some(201));
         }
     }
 }
