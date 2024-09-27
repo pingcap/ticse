@@ -1172,10 +1172,8 @@ impl TxnChunkIterator {
 
         loop {
             self.block_iter.seek(key);
-            if self.reverse {
-                if !self.block_iter.valid() || self.key().deref() > key {
-                    self.block_iter.prev();
-                }
+            if self.reverse && (!self.block_iter.valid() || self.key().deref() > key) {
+                self.block_iter.prev();
             }
             if self.block_iter.valid() {
                 return;
@@ -1366,6 +1364,23 @@ impl TxnChunkBlockIterator {
         self.err = Some(Error::Eof);
     }
 
+    /// When `key` is less than all entries in the block, `entry_idx` will be
+    /// `0`.
+    ///
+    /// When `key` is larger than all entries, `entry_idx` will be `num_keys`,
+    /// and `err` will be `Some(Eof)`.
+    ///
+    /// When performing reverse iteration, `prev()` can be invoked in both cases
+    /// to get the expected result:
+    ///
+    /// ```text
+    /// let block_iter = ...
+    /// if reverse {
+    ///     if !block_iter.valid() || block_iter.key() > search_key {
+    ///         block_iter.prev();
+    ///     }
+    /// }
+    /// ```
     fn seek(&mut self, key: &[u8]) {
         let common_prefix = &self.key_buf[..self.common_prefix_len];
         if key.len() <= common_prefix.len() {
@@ -1948,7 +1963,7 @@ mod tests {
             }
         };
 
-        let chunk = build_txn_chunk(0, 100, 1, &get_op, enc_key.as_ref(), enable_inner_key_off);
+        let chunk = build_txn_chunk(0, 100, 1, get_op, enc_key.as_ref(), enable_inner_key_off);
         assert_eq!(chunk.id(), 1);
         assert_eq!(chunk.get_inserts(), 25);
         assert_eq!(chunk.get_check_non_exists(), 5);
@@ -2554,13 +2569,13 @@ mod tests {
                 let ops = match rng.gen_range(0..=2) {
                     0 => vec![OP_PUT; chunk_size],
                     1 => vec![OP_INSERT; chunk_size],
-                    _ => (0..chunk_size).into_iter().map(|_| *[OP_PUT, OP_INSERT, OP_CHECK_NOT_EXIST].choose(&mut rng).unwrap()).collect(),
+                    _ => (0..chunk_size).map(|_| *[OP_PUT, OP_INSERT, OP_CHECK_NOT_EXIST].choose(&mut rng).unwrap()).collect(),
                 };
                 let get_op = |i| ops[i - next_chunk];
 
-                let chunk = build_txn_chunk(next_chunk, next_chunk + chunk_size, next_chunk as u64, &get_op, enc_key.as_ref(), enable_inner_key_off);
+                let chunk = build_txn_chunk(next_chunk, next_chunk + chunk_size, next_chunk as u64, get_op, enc_key.as_ref(), enable_inner_key_off);
                 chunks.push(chunk);
-                chunk_ref.put_batch(next_chunk, next_chunk + chunk_size, &get_op);
+                chunk_ref.put_batch(next_chunk, next_chunk + chunk_size, get_op);
                 next_chunk += chunk_size;
             }
             ArbitraryChunks {
