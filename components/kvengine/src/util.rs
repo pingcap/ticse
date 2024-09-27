@@ -1,11 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use bytes::{Buf, BufMut, Bytes};
+use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
-use tikv_util::{box_err, codec::number::U32_SIZE};
+use tikv_util::box_err;
 
 use crate::{table::TxnFile, DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
 
@@ -316,7 +316,7 @@ impl TxnFileLocks {
 
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct BitVec {
-    data: Vec<bool>,
+    data: Vec<u8>,
 }
 
 impl BitVec {
@@ -328,7 +328,7 @@ impl BitVec {
 
     #[inline]
     pub fn push(&mut self, value: bool) {
-        self.data.push(value);
+        self.data.push(value as u8);
     }
 
     pub fn len(&self) -> usize {
@@ -348,7 +348,7 @@ impl BitVec {
         if self.is_empty() {
             return false;
         }
-        self.data[idx]
+        self.data[idx] != 0
     }
 
     /// Return the idx of least significant bit.
@@ -367,7 +367,7 @@ impl BitVec {
     /// ```
     #[inline]
     pub fn lsb(&self) -> Option<usize> {
-        self.data.iter().position(|&v| v)
+        self.data.iter().position(|&v| v != 0)
     }
 
     /// Return the idx of most significant bit.
@@ -387,29 +387,14 @@ impl BitVec {
     /// ```
     #[inline]
     pub fn msb(&self) -> Option<usize> {
-        self.data.iter().rposition(|&v| v)
+        self.data.iter().rposition(|&v| v != 0)
     }
 
     pub fn marshall(&self) -> Vec<u8> {
-        let mut buf =
-            Vec::with_capacity(U32_SIZE /* ver */ + U32_SIZE /* length */ + self.data.len());
-        buf.put_u32_le(0); // ver, reserved for future use.
-        buf.put_u32_le(self.len() as u32);
-        for &v in &self.data {
-            buf.put_u8(v as u8);
-        }
-        buf
+        self.data.clone()
     }
 
-    pub fn unmarshall(mut buf: &[u8]) -> Self {
-        let ver = buf.get_u32_le();
-        assert_eq!(ver, 0);
-        let length = buf.get_u32_le() as usize;
-        let mut data = Vec::with_capacity(length);
-        for _ in 0..length {
-            data.push(buf.get_u8() > 0);
-        }
-        assert!(buf.is_empty());
+    pub fn unmarshall(data: Vec<u8>) -> Self {
         Self { data }
     }
 }
@@ -597,7 +582,7 @@ mod tests {
             (40..60).for_each(|_| x.push(false));
 
             let buf = x.marshall();
-            let x1 = BitVec::unmarshall(&buf);
+            let x1 = BitVec::unmarshall(buf);
             assert_eq!(x, x1);
 
             assert_eq!(x1.get(0), false);

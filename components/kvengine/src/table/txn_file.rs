@@ -592,7 +592,7 @@ impl TxnChunkInner {
                     // BitVec will always return false at this condition.
                     BitVec::default()
                 } else {
-                    BitVec::unmarshall(val)
+                    BitVec::unmarshall(val.to_vec())
                 });
             }
             prop_slice = remained;
