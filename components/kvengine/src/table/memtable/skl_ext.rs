@@ -7,8 +7,8 @@ use crate::{
         encode_val_to_outer_val_owner,
         memtable::{Hint, SkipList, WriteBatch},
         new_merge_iterator,
-        txn_file::{TxnFile, OP_CHECK_NOT_EXIST, OP_LOCK},
-        InnerKey, SkipOpTxnFileIteratorBuilder, Value,
+        txn_file::{SkipOpTxnFileIterator, TxnFile, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_LOCK},
+        InnerKey, Value,
     },
     Iterator, SnapAccess,
 };
@@ -66,12 +66,8 @@ impl SkipListExt {
         }
         let mut iterators: Vec<Box<dyn Iterator>> = vec![skl_iter];
         for txn_file in &self.txn_files {
-            let skip_op_iter = Box::new(
-                SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), reverse)
-                    .skip_lock()
-                    .skip_check_not_exist()
-                    .build(),
-            );
+            let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reverse);
+            let skip_op_iter = Box::new(SkipOpTxnFileIterator::new(txn_file_iter, true, true));
             iterators.push(skip_op_iter);
         }
         new_merge_iterator(iterators, reverse)
@@ -87,12 +83,8 @@ impl SkipListExt {
             // Txn files are sorted by version in descending order.
             // See `add_txn_files`.
             if txn_file.version() > since_ts {
-                let skip_op_iter = Box::new(
-                    SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), false)
-                        .skip_lock()
-                        .skip_check_not_exist()
-                        .build(),
-                );
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+                let skip_op_iter = Box::new(SkipOpTxnFileIterator::new(txn_file_iter, true, true));
                 iterators.push(skip_op_iter);
             } else {
                 break;

@@ -37,7 +37,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
         table, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
-        SkipOpTxnFileIteratorBuilder, TxnFile, TxnFileIterator,
+        SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -663,9 +663,8 @@ impl SnapAccessCore {
                 {
                     continue;
                 }
-                let skip_op_iter = SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), reversed)
-                    .skip_check_not_exist()
-                    .build();
+                let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);
+                let skip_op_iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
                 iters.push(Box::new(skip_op_iter))
             }
         }
@@ -1234,7 +1233,7 @@ impl SnapAccessCore {
             // It is more efficient to iterate the txn file when it is small.
             let mut other_lock_txn_files = self.data.lock_txn_files.clone();
             other_lock_txn_files.retain(|f| f.start_ts() != txn_file.start_ts());
-            let mut txn_file_iter = TxnFileIterator::new(txn_file.clone(), false, false);
+            let mut txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
             txn_file_iter.rewind();
             while txn_file_iter.valid() {
                 let mut val = vec![];
@@ -1326,6 +1325,39 @@ impl SnapAccessCore {
             write_iter.next();
         }
         None
+    }
+
+    pub fn check_txn_file_constraint(
+        &self,
+        txn_file: &TxnFile,
+        read_ts: u64,
+    ) -> Option<Vec<u8> /* already_exist_key */> {
+        let mut already_exist_key: Option<Vec<u8>> = None;
+
+        let mut item = Item::new();
+        item.owned_val = Some(vec![]);
+        let cb = |key: InnerKey<'_>| -> bool {
+            item.path = AccessPath::default();
+            item.val = self.get_value(
+                WRITE_CF,
+                key,
+                read_ts,
+                &mut item.path,
+                item.owned_val.as_mut().unwrap(),
+                &[],
+            );
+            // Blob value is not needed here.
+
+            if item.value_len() > 0 {
+                let outer_key = self.data.to_outer_key(key);
+                already_exist_key = Some(outer_key);
+                return false; // Return false to stop iteration.
+            }
+            true
+        };
+
+        txn_file.iter_check_constraint_keys(self.data.data_bound(), cb);
+        already_exist_key
     }
 
     pub fn get_lock_txn_file(&self, start_ts: u64) -> Option<TxnFile> {
