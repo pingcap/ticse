@@ -12,7 +12,7 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     max_ts_by_cf,
-    table::{self, BoundedDataSet as _, InnerKey, SkipOpTxnFileIteratorBuilder},
+    table::{self, BoundedDataSet as _, InnerKey, SkipOpTxnFileIterator, TxnFileIterator},
     CfStats, ColumnarLevelStats, LevelStats, ShardDataCore, ShardStats, ShardTag, SnapAccess,
     UserMeta, COLUMNAR_LEVELS, LOCK_CF, NUM_CFS, WRITE_CF,
 };
@@ -48,9 +48,8 @@ impl ShardDataCore {
         for (idx, txn_file) in self.lock_txn_files.iter().enumerate() {
             let tag = format!("tf{}", idx);
             let lock = Lock::parse(txn_file.get_lock_val_prefix()).unwrap();
-            let mut iter = table::SkipOpTxnFileIteratorBuilder::new(txn_file.clone(), false)
-                .skip_check_not_exist()
-                .build();
+            let txn_file_iter = table::TxnFileIterator::new(txn_file.clone(), false);
+            let mut iter = table::SkipOpTxnFileIterator::new(txn_file_iter, false, true);
             iter.rewind();
             while iter.valid() {
                 let key = iter.key();
@@ -167,10 +166,8 @@ impl ShardDataCore {
                     continue;
                 }
                 for &(start, end) in ranges {
-                    let mut it = SkipOpTxnFileIteratorBuilder::new(tf.clone(), false)
-                        .skip_lock()
-                        .skip_check_not_exist()
-                        .build();
+                    let txn_file_iter = TxnFileIterator::new(tf.clone(), false);
+                    let mut it = SkipOpTxnFileIterator::new(txn_file_iter, true, true);
                     it.seek(start);
                     while it.valid() && it.key() < end {
                         let key = Bytes::copy_from_slice(it.key().deref());
@@ -263,10 +260,8 @@ impl ShardDataCore {
             for (tf_idx, tf) in mcf.get_txn_files().iter().enumerate() {
                 let tag = format!("tf{idx}_{tf_idx}");
                 txn_files.push((tag.clone(), tf.clone()));
-                let mut it = SkipOpTxnFileIteratorBuilder::new(tf.clone(), false)
-                    .skip_lock()
-                    .skip_check_not_exist()
-                    .build();
+                let it = TxnFileIterator::new(tf.clone(), false);
+                let mut it = SkipOpTxnFileIterator::new(it, true, true);
                 get_kv(tag, &mut it);
             }
         }
