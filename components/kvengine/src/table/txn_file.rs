@@ -486,7 +486,7 @@ impl TxnChunk {
     /// `f`: Return false to stop iteration.
     pub fn iter_check_constraint_keys<F>(
         &self,
-        seek_key: Option<InnerKey<'_>>,
+        mut seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
         mut f: F,
     ) -> bool
@@ -506,7 +506,7 @@ impl TxnChunk {
 
             iter.block_pos = block_pos;
             iter.load_block();
-            if let Some(key) = seek_key {
+            if let Some(key) = seek_key.take() {
                 iter.block_iter.seek(key.deref());
             } else {
                 iter.block_iter.set_idx(0);
