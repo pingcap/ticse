@@ -12,12 +12,15 @@ use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{error, info, time::Instant, warn};
 
 use crate::{
-    sql_util::{gen_padding, is_error_retryable, retry_or_panic, Transaction, MAX_PADDING_SIZE},
+    sql_util::{
+        gen_padding, is_duplicate_entry_err, is_error_retryable, retry_or_panic, Transaction,
+        MAX_PADDING_SIZE,
+    },
     UNIQUE_WORKLOAD_CONFLICT_COUNTER, UNIQUE_WORKLOAD_TXN_COUNTER,
 };
 
 pub(crate) const UNIQUE_WORKLOAD_CONCURRENCY: usize = 4;
-const UNIQUE_DB_NAME: &str = "unique";
+const UNIQUE_DB_NAME: &str = "uniq";
 const UNIQUE_TABLE_NAME: &str = "rows";
 
 const VALUE0_MAX: i32 = 1000;
@@ -28,7 +31,12 @@ const VALUE1_MAX: i32 = VALUE0_MAX * 10; // To generate index key in a wider ran
 /// about (1-0.1%)^100 = 90%
 const STOCK_DATA_NUM: i32 = VALUE0_MAX / 1000;
 
-const INSERT_BATCH_SIZE: std::ops::RangeInclusive<i32> = VALUE0_MAX / 100..=VALUE0_MAX / 10;
+const INSERT_BATCH_SIZE_OPTS: &[i32] = &[
+    VALUE0_MAX / 100,
+    VALUE0_MAX / 20,
+    VALUE0_MAX / 10,
+    VALUE0_MAX / 5,
+]; // 10, 50, 100, 200
 
 pub(crate) async fn prepare_unique_workload(
     tc: TidbCluster,
@@ -53,25 +61,27 @@ pub(crate) async fn prepare_unique_workload(
         format!("create database `{UNIQUE_DB_NAME}`"),
         format!(
             "create table `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}` \
-            (id int not null primary key, \
+            (id int not null auto_increment, \
             val0 int not null, \
             val1 int not null, \
-            padding varbinary({MAX_PADDING_SIZE}) not null default 0x0), \
+            padding varbinary({MAX_PADDING_SIZE}) not null default 0x0, \
+            primary key (id), \
             unique key `val0_unique_idx` (val0), \
-            key `val1_idx` (val1)"
+            key `val1_idx` (val1))"
         ),
     ];
 
     {
-        let mut rng = thread_rng();
-        let mut padding = [0u8; MAX_PADDING_SIZE];
-
         // Insert stock data.
         assert!(STOCK_DATA_NUM > 0);
+
+        let mut rng = thread_rng();
+        let mut padding = [0u8; MAX_PADDING_SIZE];
+        let padding_len = gen_padding(STOCK_DATA_NUM as usize, &mut rng, &mut padding);
+        let hex_padding = hex::encode(&padding[..padding_len]);
+
         let mut values = Vec::with_capacity(STOCK_DATA_NUM as usize);
         for val0 in 0..STOCK_DATA_NUM {
-            let padding_len = gen_padding(&mut rng, &mut padding);
-            let hex_padding = hex::encode(&padding[..padding_len]);
             let val1 = rng.gen_range(0..VALUE1_MAX);
             values.push(format!("({val0}, {val1}, 0x{hex_padding})"));
         }
@@ -116,9 +126,17 @@ pub(crate) async fn run_unique_workload(
             while start_time.saturating_elapsed() < timeout {
                 let (insert_sql, delete_sql) = {
                     let mut rng = thread_rng();
+
                     let mut contains_stock_data = false;
+
                     let mut val0 = rng.gen_range(0..VALUE0_MAX);
-                    let batch_size = rng.gen_range(INSERT_BATCH_SIZE.clone()) as usize;
+                    let batch_size = *INSERT_BATCH_SIZE_OPTS.choose(&mut rng).unwrap() as usize;
+                    let padding_len = gen_padding(
+                        INSERT_BATCH_SIZE_OPTS[0] as usize * 2,
+                        &mut rng,
+                        &mut padding,
+                    );
+                    let hex_padding = hex::encode(&padding[..padding_len]);
 
                     let mut val0s = Vec::with_capacity(batch_size);
                     let mut values = Vec::with_capacity(batch_size);
@@ -131,8 +149,6 @@ pub(crate) async fn run_unique_workload(
                         }
 
                         let val1 = rng.gen_range(0..VALUE1_MAX);
-                        let padding_len = gen_padding(&mut rng, &mut padding);
-                        let hex_padding = hex::encode(&padding[..padding_len]);
                         values.push(format!("({val0}, {val1}, 0x{hex_padding})"));
 
                         val0 = (val0 + 1) % VALUE0_MAX;
@@ -153,18 +169,38 @@ pub(crate) async fn run_unique_workload(
                     (insert_sql, delete_sql)
                 };
 
-                let ok = match do_sql(&tag, &conn_string, &insert_sql, use_txn_file).await {
-                    Ok(()) => true,
+                let expect_conflict = delete_sql.is_none();
+                match do_sql(&tag, &conn_string, &insert_sql, use_txn_file).await {
+                    Ok(()) => {
+                        if expect_conflict {
+                            let mut conn =
+                                sqlx::MySqlConnection::connect(&conn_string).await.unwrap();
+                            match list_rows(&mut conn).await {
+                                Ok((rows, _)) => {
+                                    info!("{} unique workload list rows", tag; "rows" => ?rows);
+                                }
+                                Err(err) => {
+                                    warn!("{} unique workload list rows failed: {:?}", tag, err);
+                                }
+                            }
+                            panic!(
+                                "{} unique workload insert should meet conflict, sql {}",
+                                tag, insert_sql
+                            );
+                        }
+                        UNIQUE_WORKLOAD_TXN_COUNTER.fetch_add(1, Relaxed);
+                    }
+                    Err(err) if is_duplicate_entry_err(&err) => {
+                        info!("{} unique workload meet conflict", tag; "err" => ?err, "expect_conflict" => expect_conflict);
+                        UNIQUE_WORKLOAD_CONFLICT_COUNTER.fetch_add(1, Relaxed);
+                    }
                     Err(err) if is_error_retryable(&err) => {
                         warn!("{} unique workload perform insert failed, retry", tag; "err" => ?err);
-                        false
                     }
-                    Err(err) => panic!("{} unique workload perform insert failed: {:?}", tag, err),
-                };
-                if ok {
-                    UNIQUE_WORKLOAD_TXN_COUNTER.fetch_add(1, Relaxed);
-                } else {
-                    UNIQUE_WORKLOAD_CONFLICT_COUNTER.fetch_add(1, Relaxed);
+                    Err(err) => panic!(
+                        "{} unique workload perform insert failed: {:?}, sql: {}",
+                        tag, err, insert_sql
+                    ),
                 }
 
                 if let Some(delete_sql) = delete_sql {
@@ -190,7 +226,7 @@ pub(crate) async fn run_unique_workload(
             retry_or_panic!(
                 verify_unique(&conn_string_copy)
                     .await
-                    .context("verify_bank_accounts")
+                    .context("verify_unique")
             );
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -228,7 +264,7 @@ async fn verify_unique(conn_string: &str) -> Result<()> {
         "select val0, count(*) as cnt, \
          TIDB_CURRENT_TSO() as tso \
          from `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}` \
-         group by val0 where cnt > 1"
+         group by val0 having cnt > 1 "
     );
     let rows = sqlx::query(&sql)
         .fetch_all(&mut conn)

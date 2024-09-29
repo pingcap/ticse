@@ -115,7 +115,7 @@ pub(crate) async fn run_jepsen_bank(
                     let mut rng = thread_rng();
                     let from_to = (0..BANK_ACCOUNTS).choose_multiple(&mut rng, 2);
                     let amount = rng.gen_range(0..100000);
-                    let padding_len = gen_padding(&mut rng, &mut padding);
+                    let padding_len = gen_padding(2, &mut rng, &mut padding);
                     let use_txn_file = if jepsen_use_txn_file {
                         rng.gen_bool(BANK_TXN_FILE_RATIO)
                     } else {

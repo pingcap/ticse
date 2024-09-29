@@ -38,6 +38,26 @@ pub(crate) fn is_db_error_retryable(err: &sqlx::Error) -> bool {
     }
 }
 
+const DUPLICATE_ENTRY_ERR_MSGS: &[&str] = &[
+    "Duplicate entry",
+    "assertion failed: key: ?, assertion: NotExist",
+];
+
+fn is_db_error_duplicate_entry(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => DUPLICATE_ENTRY_ERR_MSGS
+            .iter()
+            .any(|msg| db_err.message().contains(msg)),
+        sqlx::Error::Io(_) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn is_duplicate_entry_err(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<sqlx::Error>()
+        .is_some_and(is_db_error_duplicate_entry)
+}
+
 pub(crate) fn is_error_retryable(err: &anyhow::Error) -> bool {
     err.downcast_ref::<sqlx::Error>()
         .is_some_and(is_db_error_retryable)
@@ -62,16 +82,17 @@ pub(crate) use retry_or_panic;
 pub(crate) const MAX_PADDING_SIZE: usize = TXN_CHUNK_MAX_SIZE * 2;
 
 /// Generate padding to meet transaction size requirement of txn file.
-pub(crate) fn gen_padding(rng: &mut ThreadRng, buf: &mut [u8]) -> usize {
-    static PADDING_LENS: [usize; 4] = [
+pub(crate) fn gen_padding(rows: usize, rng: &mut ThreadRng, buf: &mut [u8]) -> usize {
+    static TRANSACTION_SIZE: [usize; 4] = [
         TXN_FILE_MIN_SIZE,
         TXN_CHUNK_MAX_SIZE / 2,
         TXN_CHUNK_MAX_SIZE,
         MAX_PADDING_SIZE,
     ];
-    let len = PADDING_LENS.choose(rng).unwrap();
-    rng.fill(&mut buf[..*len]);
-    *len
+    let trans_size = *TRANSACTION_SIZE.choose(rng).unwrap();
+    let row_size = (trans_size + rows - 1) / rows;
+    rng.fill(&mut buf[..row_size]);
+    row_size
 }
 
 pub struct Transaction {
