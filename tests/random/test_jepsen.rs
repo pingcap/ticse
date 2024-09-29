@@ -35,6 +35,7 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     "Region epoch not match for region",
     "Region epoch not match after retries",
     "tikv aborts txn",
+    "Resolve lock timeout",
 ];
 
 const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
