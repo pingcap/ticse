@@ -20,6 +20,7 @@ REMOTE_COP_MIN_SIZE=65536
 TPC_WORKLOAD=1
 JEPSEN_WORKLOAD=1
 JEPSEN_TXN_FILE=1
+UNIQUE_WORKLOAD=0
 OPTIMISTIC_TXN_ONLY=0
 PREPARE_ONLY=0
 
@@ -57,6 +58,9 @@ while [ $# -gt 0 ]; do
     --jepsen-no-txn-file)
         JEPSEN_TXN_FILE=0
         ;;
+    --unique-workload)
+        UNIQUE_WORKLOAD=1
+        ;;
 		--prepare-only)
 				PREPARE_ONLY=1
 				;;
@@ -83,6 +87,7 @@ export REMOTE_COP_MIN_SIZE
 export TPC_WORKLOAD
 export JEPSEN_WORKLOAD
 export JEPSEN_TXN_FILE
+export UNIQUE_WORKLOAD
 export PREPARE_ONLY
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs

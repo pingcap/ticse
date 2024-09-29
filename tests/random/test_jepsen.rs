@@ -7,10 +7,10 @@ use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{Connection, MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, KvEnginesHolder};
-use tikv_util::{error, info, time::Instant, warn};
+use tikv_util::{info, time::Instant, warn};
 
 use crate::{
-    test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
+    sql_util::{gen_padding, is_error_retryable, retry_or_panic, Transaction, MAX_PADDING_SIZE},
     JEPSEN_BANK_TXN_COUNTER, JEPSEN_BANK_TXN_RETRY_COUNTER,
 };
 
@@ -20,68 +20,9 @@ const ACCOUNTS_TABLE_NAME: &str = "accounts";
 const BANK_ACCOUNTS: usize = 10;
 const BANK_TXN_FILE_RATIO: f64 = 0.5;
 
-const MAX_PADDING_SIZE: usize = TXN_CHUNK_MAX_SIZE * 2;
-
-// Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.1-keyspace/kv/error.go, TxnRetryableMark
-const TIDB_TXN_RETRYABLE_MARK: &str = "[try again later]";
-const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
-    TIDB_TXN_RETRYABLE_MARK,
-    "Write conflict",
-    "Region is unavailable", // Happens when region merged but PD is low.
-    // TODO: verify following errors.
-    "Deadlock found",
-    "Information schema is out of date",
-    "Lock wait timeout exceeded",
-    "Region epoch not match for region",
-    "Region epoch not match after retries",
-    "tikv aborts txn",
-    "Resolve lock timeout",
-];
-
 const TIFLASH_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type Result<T> = anyhow::Result<T>;
-
-fn is_db_error_retryable(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Database(db_err) => RETRYABLE_DB_ERR_MSGS
-            .iter()
-            .any(|msg| db_err.message().contains(msg)),
-        sqlx::Error::Io(_) => true,
-        _ => false,
-    }
-}
-
-fn is_error_retryable(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<sqlx::Error>()
-        .is_some_and(is_db_error_retryable)
-}
-
-macro_rules! retry_or_panic {
-    ($expr:expr) => {{
-        match $expr {
-            Ok(r) => r,
-            Err(e) if is_error_retryable(&e) => {
-                info!("meet error, retry: {:?}", e);
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-            Err(e) => panic!("meet error: {:?}", e),
-        }
-    }};
-}
-
-fn gen_padding(rng: &mut ThreadRng, buf: &mut [u8]) -> usize {
-    static PADDING_LENS: [usize; 4] = [
-        TXN_FILE_MIN_SIZE,
-        TXN_CHUNK_MAX_SIZE / 2,
-        TXN_CHUNK_MAX_SIZE,
-        MAX_PADDING_SIZE,
-    ];
-    let len = PADDING_LENS.choose(rng).unwrap();
-    rng.fill(&mut buf[..*len]);
-    *len
-}
 
 pub(crate) async fn prepare_jepsen_bank(
     tc: TidbCluster,
@@ -464,99 +405,4 @@ async fn wait_tiflash_replicas_available(
         "{} TiFlash replicas not available, db {}, tb {}, available {}, progress {}",
         tag, db, tb, available, progress,
     );
-}
-
-pub struct Transaction {
-    // conn: Option<sqlx::pool::PoolConnection<MySql>>,
-    conn: Option<sqlx::MySqlConnection>,
-    tag: String,
-    start_ts: u64,
-    committed: bool,
-}
-
-impl Transaction {
-    pub async fn begin(tag: &str, conn_string: &str, optimistic_txn: bool) -> Result<Self> {
-        let mut conn = sqlx::MySqlConnection::connect(conn_string)
-            .await
-            .context("connect")?;
-
-        let txn_mode = if optimistic_txn {
-            "optimistic"
-        } else {
-            "pessimistic"
-        };
-        sqlx::query(&format!("begin {txn_mode}"))
-            .execute(&mut conn)
-            .await
-            .context("begin")?;
-
-        let tso: i64 = sqlx::query("select TIDB_CURRENT_TSO() as tso")
-            .fetch_one(&mut conn)
-            .await
-            .context("select_current_tso")?
-            .get("tso");
-
-        let tag = format!("{}:{}", tag, tso);
-        Ok(Self {
-            tag,
-            conn: Some(conn),
-            start_ts: tso as u64,
-            committed: false,
-        })
-    }
-
-    pub async fn commit(&mut self) -> Result<()> {
-        match sqlx::query("commit").execute(self.conn()).await {
-            Ok(_) => {
-                self.committed = true;
-                Ok(())
-            }
-            Err(err) => {
-                error!("{} commit failed", self.tag; "err" => ?err);
-                Err(err).context("bank_transfer commit")
-            }
-        }
-    }
-
-    pub fn conn(&mut self) -> &mut sqlx::MySqlConnection {
-        self.conn.as_mut().unwrap()
-    }
-
-    pub fn start_ts(&self) -> u64 {
-        self.start_ts
-    }
-}
-
-impl Drop for Transaction {
-    fn drop(&mut self) {
-        if !self.committed {
-            let tag = self.tag.clone();
-            let mut conn = self.conn.take().unwrap();
-            let task = async move {
-                let res = sqlx::query("rollback").execute(&mut conn).await;
-                if let Err(err) = res {
-                    error!("{} rollback failed", tag; "err" => ?err);
-                }
-                let _ = conn.close().await;
-            };
-            let _ = tokio::spawn(task);
-        }
-    }
-}
-
-mod tests {
-    use std::io;
-
-    use super::*;
-
-    #[test]
-    fn test_is_error_retryable() {
-        let res: Result<()> = Err(sqlx::Error::Io(io::Error::new(
-            io::ErrorKind::Other,
-            "test",
-        )))
-        .context("io");
-        let Err(err) = res else { panic!("unexpect") };
-        assert!(is_error_retryable(&err));
-    }
 }
