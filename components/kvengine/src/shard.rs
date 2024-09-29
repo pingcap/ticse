@@ -2325,7 +2325,7 @@ impl ShardRange {
     }
 
     pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {
-        [self.prefix(), inner_key.deref()].concat().into()
+        [self.prefix(), inner_key.deref()].concat()
     }
 }
 

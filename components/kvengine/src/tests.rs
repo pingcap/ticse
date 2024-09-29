@@ -2595,7 +2595,7 @@ fn build_txn_file<OpF: Fn(usize) -> u8>(
 
     let chunk_id = CHUNK_ID.fetch_add(1, Ordering::Relaxed);
     build_txn_chunk(
-        &engine,
+        engine,
         start,
         end,
         chunk_id,
