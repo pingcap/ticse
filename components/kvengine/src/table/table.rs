@@ -181,19 +181,6 @@ pub struct Value {
 }
 
 impl Value {
-    pub fn display(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let um =
-            (!self.user_meta().is_empty()).then(|| crate::UserMeta::from_slice(self.user_meta()));
-        write!(
-            f,
-            "Value {{ is_deleted: {}, user_meta: {:?}, version: {}, value: {} }}",
-            self.is_deleted(),
-            um,
-            self.version,
-            &log_wrappers::Value::value(self.get_value())
-        )
-    }
-
     pub(crate) fn new() -> Self {
         Self {
             ptr: ptr::null(),

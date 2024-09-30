@@ -321,33 +321,7 @@ impl Deref for SnapAccess {
 
 impl Debug for SnapAccess {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "snap access {}, seq: {}, meta: {}, data: {:?}, mem_tbl_ver: {}",
-            self.tag,
-            self.write_sequence,
-            self.meta_seq,
-            self.data,
-            self.get_mem_table_version()
-        )
-    }
-}
-
-impl SnapAccess {
-    pub fn print_lock_cf(
-        &self,
-        outer_lower_bound: Bytes,
-        outer_upper_bound: Bytes,
-        bypass_locks: &txn_types::TsSet,
-    ) -> bool {
-        let lower_bound = InnerKey::from_outer_key(&outer_lower_bound, self.data.inner_key_off);
-        let upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound, self.data.inner_key_off);
-        self.data
-            .print_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks)
-    }
-
-    pub fn print_write_cf(&self, read_ts: u64) {
-        self.data.print_write_cf(&self.tag, read_ts);
+        write!(f, "snap access {}, seq: {}", self.tag, self.write_sequence,)
     }
 }
 
@@ -1470,19 +1444,6 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
-}
-
-impl std::fmt::Debug for Iterator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Iterator")
-            .field("all_versions", &self.all_versions)
-            .field("reversed", &self.reversed)
-            .field("read_ts", &self.read_ts)
-            .field("key", &self.key)
-            .field_with("val", |f| self.val.display(f))
-            .field("range", &self.range)
-            .finish()
-    }
 }
 
 impl Iterator {

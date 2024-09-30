@@ -6,7 +6,7 @@ use anyhow::Context;
 use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{Connection, MySql, Row};
-use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, KvEnginesHolder};
+use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{info, time::Instant, warn};
 
 use crate::{
@@ -87,7 +87,6 @@ pub(crate) async fn run_jepsen_bank(
     jepsen_use_txn_file: bool,
     optimistic_txn_only: bool,
     use_tiflash: bool,
-    kv_engines: KvEnginesHolder,
     timeout: Duration,
 ) {
     info!("run_jepsen_bank";
@@ -154,19 +153,18 @@ pub(crate) async fn run_jepsen_bank(
         handles.push(handle);
     }
 
-    let kv_engines_copy = kv_engines.clone();
     let conn_string_copy = conn_string.clone();
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
             retry_or_panic!(
-                verify_bank_accounts(&conn_string_copy, false, Some(&kv_engines_copy))
+                verify_bank_accounts(&conn_string_copy, false)
                     .await
                     .context("verify_bank_accounts")
             );
             if use_tiflash {
                 retry_or_panic!(
-                    verify_bank_accounts(&conn_string_copy, true, None)
+                    verify_bank_accounts(&conn_string_copy, true)
                         .await
                         .context("verify_bank_accounts (tiflash)")
                 );
@@ -178,15 +176,11 @@ pub(crate) async fn run_jepsen_bank(
     join_all(handles).await;
 
     let mut conn = sqlx::MySqlConnection::connect(&conn_string).await.unwrap();
-    verify_bank_accounts(&conn_string, false, Some(&kv_engines))
-        .await
-        .unwrap();
+    verify_bank_accounts(&conn_string, false).await.unwrap();
     let (accounts, _) = list_bank_accounts(&mut conn, false).await.unwrap();
     info!("accounts: {:?}", accounts);
     if use_tiflash {
-        verify_bank_accounts(&conn_string, true, None)
-            .await
-            .unwrap();
+        verify_bank_accounts(&conn_string, true).await.unwrap();
         let (tiflash_accounts, _) = list_bank_accounts(&mut conn, true).await.unwrap();
         info!("accounts from TiFlash: {:?}", accounts);
         assert_eq!(accounts, tiflash_accounts);
@@ -229,11 +223,7 @@ async fn bank_transfer(
     txn.commit().await.context("bank_transfer_commit")
 }
 
-async fn verify_bank_accounts(
-    conn_string: &str,
-    use_tiflash: bool,
-    kv_engines: Option<&KvEnginesHolder>,
-) -> Result<()> {
+async fn verify_bank_accounts(conn_string: &str, use_tiflash: bool) -> Result<()> {
     let mut conn = sqlx::MySqlConnection::connect(conn_string)
         .await
         .context("connect")?;
@@ -255,58 +245,15 @@ async fn verify_bank_accounts(
     let sum: i32 = row.get("sum");
     let tso: i64 = row.get("tso");
     if sum != 0 {
-        // sum again
-        let row = sqlx::query(&sql)
-            .fetch_one(&mut conn)
-            .await
-            .context("select sum 2")?;
-        let sum2: i32 = row.get("sum");
-        let tso2: i64 = row.get("tso");
-
         let (accounts, tso_accounts) = list_bank_accounts(&mut conn, use_tiflash).await?;
-
-        // sum 3
-        let row = sqlx::query(&sql)
-            .fetch_one(&mut conn)
-            .await
-            .context("select sum 3")?;
-        let sum3: i32 = row.get("sum");
-        let tso3: i64 = row.get("tso");
-
-        if let Some(kv_engines) = kv_engines {
-            print_kv_engines(kv_engines);
-        }
-        kvengine::debug::print_snap_history();
-
         panic!(
-            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}, sum2: {} (tso:{}), sum3: {} (tso:{})",
-            sum, tso, accounts, tso_accounts, use_tiflash, sum2, tso2, sum3, tso3
+            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {})",
+            sum, tso, accounts, tso_accounts, use_tiflash
         );
     }
-    let _ = sqlx::query("commit")
-        .execute(&mut conn)
-        .await
-        .context("verify_commit");
     let _ = conn.close().await;
     info!("verify_bank_accounts: ok"; "tso" => tso, "use_tiflash" => use_tiflash);
     Ok(())
-}
-
-fn print_kv_engines(kv_engines: &KvEnginesHolder) {
-    let kvengines = kv_engines.get_all_kv_engines();
-    for kv in kvengines {
-        for id_ver in kv.get_all_shard_id_vers() {
-            let Some(shard) = kv.get_shard(id_ver.id) else {
-                continue;
-            };
-            if !shard.is_active() {
-                continue;
-            }
-
-            let snap = shard.new_snap_access();
-            snap.print_write_cf(u64::MAX);
-        }
-    }
 }
 
 #[derive(PartialEq)]

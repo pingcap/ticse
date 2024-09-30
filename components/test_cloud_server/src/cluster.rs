@@ -25,7 +25,6 @@ use kvproto::{
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
-use parking_lot::RwLock;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
@@ -80,7 +79,6 @@ pub struct ServerCluster {
     keyspace_manager: KeyspaceManager,
     nodes_count: usize,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
-    kv_engines_holder: KvEnginesHolder,
 }
 
 impl ServerCluster {
@@ -123,7 +121,6 @@ impl ServerCluster {
             keyspace_manager: Default::default(),
             nodes_count: nodes.len(),
             tikv_workers: Default::default(),
-            kv_engines_holder: Default::default(),
         };
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
@@ -162,13 +159,6 @@ impl ServerCluster {
     where
         F: Fn(u16, &mut TikvConfig),
     {
-        let mut guard = self
-            .kv_engines_holder
-            .entry(node_id)
-            .or_default()
-            .value()
-            .write_arc();
-
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
@@ -195,10 +185,7 @@ impl ServerCluster {
             let channel = ChannelBuilder::new(self.env.clone()).connect(&addr);
             e.insert(channel);
         }
-        let kv_engine = server.get_kv_engine();
         self.servers.insert(node_id, server);
-
-        *guard = Some(kv_engine);
     }
 
     pub fn get_stores(&self) -> Vec<u64> {
@@ -253,30 +240,18 @@ impl ServerCluster {
 
     // Stop node gracefully.
     pub fn stop_node(&mut self, node_id: u16) {
-        let mut guard = self
-            .kv_engines_holder
-            .entry(node_id)
-            .or_default()
-            .write_arc();
         if let Some(node) = self.servers.remove(&node_id) {
             // Force stop node to cover the case wal chunk recovery.
             node.force_stop(false);
         }
-        *guard = None;
     }
 
     // Stop node without flush rfengine dfs worker if force is true.
     pub fn stop_node_force(&mut self, node_id: u16, force: bool) {
-        let mut guard = self
-            .kv_engines_holder
-            .entry(node_id)
-            .or_default()
-            .write_arc();
         if let Some(node) = self.servers.remove(&node_id) {
             // Force stop node to cover the case wal chunk recovery.
             node.force_stop(force);
         }
-        *guard = None;
     }
 
     pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration, force: bool) {
@@ -294,10 +269,6 @@ impl ServerCluster {
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
         let server = self.servers.get(&node_id).unwrap();
         server.get_kv_engine()
-    }
-
-    pub fn get_kvengines_holder(&self) -> KvEnginesHolder {
-        self.kv_engines_holder.clone()
     }
 
     pub fn get_rfengine(&self, node_id: u16) -> rfengine::RfEngine {
@@ -1165,26 +1136,5 @@ impl RegionShardStats {
             bail!("compaction score too large: {}", stats.compaction_score);
         }
         Ok(stats)
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct KvEnginesHolder {
-    engines: Arc<DashMap<u16, Arc<RwLock<Option<kvengine::Engine>>>>>,
-}
-
-impl std::ops::Deref for KvEnginesHolder {
-    type Target = Arc<DashMap<u16, Arc<RwLock<Option<kvengine::Engine>>>>>;
-    fn deref(&self) -> &Self::Target {
-        &self.engines
-    }
-}
-
-impl KvEnginesHolder {
-    pub fn get_all_kv_engines(&self) -> Vec<kvengine::Engine> {
-        self.engines
-            .iter()
-            .filter_map(|entry| entry.value().read().as_ref().cloned())
-            .collect()
     }
 }

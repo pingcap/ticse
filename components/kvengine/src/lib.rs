@@ -3,7 +3,6 @@
 #![feature(hash_extract_if)]
 #![feature(is_sorted)]
 #![feature(core_intrinsics)]
-#![feature(debug_closure_helpers)]
 #![allow(clippy::diverging_sub_expression)]
 #![allow(internal_features)]
 #![cfg_attr(test, feature(test))]
@@ -18,7 +17,6 @@ pub use config::{
     Config as KvEngineConfig, PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
     MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
 };
-pub mod debug;
 pub mod dfs;
 pub mod engine;
 pub mod engine_trait;
