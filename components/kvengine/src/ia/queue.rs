@@ -41,7 +41,7 @@ use std::{
     sync::atomic::{AtomicI64, Ordering::Relaxed},
 };
 
-use crossbeam_queue::ArrayQueue;
+use crossbeam_queue::SegQueue;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::{
@@ -96,16 +96,17 @@ pub(crate) struct S3Fifo {
 }
 
 impl S3Fifo {
-    /// `queue_length` is the length of Fifo queue. Normally it should be bigger
-    /// than `capacity / average item size`.
+    /// `queue_len` is the length of Fifo queue. Currently it is used to
+    /// calculate length of ghost queue. Normally it can be `capacity /
+    /// average item size`.
     pub(crate) fn new(capacity: i64, queue_len: usize, evict_tx: mpsc::Sender<EvictTask>) -> Self {
         let small_cap = capacity / 10;
         let small_len = queue_len / 10;
         let mut ghost_queue = vec![];
         ghost_queue.resize_with(queue_len - small_len, || Mutex::new(None));
         Self {
-            main_queue: Queue::new(capacity - small_cap, queue_len - small_len),
-            small_queue: Queue::new(small_cap, small_len),
+            main_queue: Queue::new(capacity - small_cap),
+            small_queue: Queue::new(small_cap),
             ghost_queue,
             evict_tx,
         }
@@ -148,24 +149,21 @@ impl S3Fifo {
     ) {
         let ident = item.ident.clone();
         queue_info.pos = FifoItemPos::Small;
-        let tail_opt = self.small_queue.push(item);
+        self.small_queue.push(item);
         drop(queue_info);
         if let Some(cb) = on_enqueue {
             cb();
         }
 
-        self.evict_small(tail_opt, ident).await;
+        self.evict_small(ident).await;
     }
 
-    async fn evict_small(&self, mut tail_opt: Option<FifoItem>, ident: FileSegmentIdent) {
-        debug!("fifo.evict_small"; "tail_opt" => ?tail_opt, "for" => %ident);
+    async fn evict_small(&self, ident: FileSegmentIdent) {
+        debug!("fifo.evict_small"; "for" => %ident);
         let mut evicted_items = vec![];
 
-        while tail_opt.is_some() || self.small_queue.is_oversize() {
-            if tail_opt.is_none() {
-                tail_opt = self.small_queue.pop();
-            }
-            let Some(tail) = tail_opt.take() else {
+        while self.small_queue.is_oversize() {
+            let Some(tail) = self.small_queue.pop() else {
                 break;
             };
 
@@ -200,24 +198,21 @@ impl S3Fifo {
         let ident = item.ident.clone();
 
         queue_info.pos = FifoItemPos::Main;
-        let tail_opt = self.main_queue.push(item);
+        self.main_queue.push(item);
         drop(queue_info);
         if let Some(cb) = on_enqueue {
             cb();
         }
 
-        self.evict_main(tail_opt, ident).await;
+        self.evict_main(ident).await;
     }
 
-    async fn evict_main(&self, mut tail_opt: Option<FifoItem>, ident: FileSegmentIdent) {
-        debug!("fifo.evict_main"; "tail_opt" => ?tail_opt, "for" => %ident);
+    async fn evict_main(&self, ident: FileSegmentIdent) {
+        debug!("fifo.evict_main"; "for" => %ident);
         let mut evicted_items = vec![];
 
-        while tail_opt.is_some() || self.main_queue.is_oversize() {
-            if tail_opt.is_none() {
-                tail_opt = self.main_queue.pop();
-            }
-            let Some(tail) = tail_opt.take() else {
+        while self.main_queue.is_oversize() {
+            let Some(tail) = self.main_queue.pop() else {
                 break;
             };
             let mut queue_info = tail.segment.lock_queue_info().await;
@@ -228,7 +223,7 @@ impl S3Fifo {
                 "for" => %ident);
             if queue_info.freq > 0 {
                 queue_info.freq -= 1;
-                tail_opt = self.main_queue.push(tail);
+                self.main_queue.push(tail);
             } else {
                 queue_info.pos = FifoItemPos::ToEvict;
                 evicted_items.push(tail);
@@ -266,26 +261,23 @@ impl S3Fifo {
 }
 
 struct Queue {
-    queue: ArrayQueue<FifoItem>,
+    queue: SegQueue<FifoItem>,
     cap: i64,
     total_size: AtomicI64,
 }
 
 impl Queue {
-    fn new(cap: i64, queue_len: usize) -> Self {
+    fn new(cap: i64) -> Self {
         Self {
-            queue: ArrayQueue::new(queue_len),
+            queue: SegQueue::new(),
             cap,
             total_size: AtomicI64::new(0),
         }
     }
 
-    fn push(&self, item: FifoItem) -> Option<FifoItem> {
-        let mut delta = item.size() as i64;
-        let tail = self.queue.force_push(item);
-        delta -= tail.as_ref().map_or(0, |tail| tail.size() as i64);
-        self.total_size.fetch_add(delta, Relaxed);
-        tail
+    fn push(&self, item: FifoItem) {
+        self.total_size.fetch_add(item.size() as i64, Relaxed);
+        self.queue.push(item);
     }
 
     fn pop(&self) -> Option<FifoItem> {
