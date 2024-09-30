@@ -40,7 +40,7 @@ pub(crate) fn is_db_error_retryable(err: &sqlx::Error) -> bool {
 
 const DUPLICATE_ENTRY_ERR_MSGS: &[&str] = &[
     "Duplicate entry",
-    "assertion failed: key: ?, assertion: NotExist",
+    // "assertion failed: key: ?, assertion: NotExist",
 ];
 
 fn is_db_error_duplicate_entry(err: &sqlx::Error) -> bool {
