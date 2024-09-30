@@ -73,8 +73,6 @@ pub(crate) async fn prepare_unique_workload(
 
     {
         // Insert stock data.
-        assert!(STOCK_DATA_NUM > 0);
-
         let mut rng = thread_rng();
         let mut padding = [0u8; MAX_PADDING_SIZE];
         let padding_len = gen_padding(STOCK_DATA_NUM as usize, &mut rng, &mut padding);
