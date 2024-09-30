@@ -99,6 +99,9 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--load-data-task-timeout-sec" "$2")
 		shift
 		;;
+	--unique-workload)
+		RUN_ARGS+=("--unique-workload")
+		;;
 	--help)
 		show_help
 		exit 0
