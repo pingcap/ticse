@@ -276,6 +276,9 @@ impl BucketStat {
 
 pub const INVALID_ID: u64 = 0;
 
+const SPLIT_REGIONS_INIT_RETRY_INTERVAL_MS: u64 = 100;
+const SPLIT_REGIONS_MAX_RETRY_INTERVAL_MS: u64 = 3000;
+
 /// PdClient communicates with Placement Driver (PD).
 /// Because now one PD only supports one cluster, so it is no need to pass
 /// cluster id in trait interface every time, so passing the cluster id when
@@ -581,7 +584,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     ) -> BoxFuture<'_, Result<Vec<u64>>> {
         let timer = GLOBAL_TIMER_HANDLE.clone();
         let start = Instant::now_coarse();
-        let mut retry_ms = 0;
+        let mut retry_ms = SPLIT_REGIONS_INIT_RETRY_INTERVAL_MS;
         Box::pin(async move {
             loop {
                 match self.split_regions(keys.clone()).await {
@@ -590,9 +593,10 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
                         if start.saturating_elapsed() >= timeout {
                             return Err(e);
                         }
-                        retry_ms += 100;
                         let deadline = std::time::Instant::now() + Duration::from_millis(retry_ms);
                         timer.delay(deadline).compat().await.unwrap();
+                        retry_ms =
+                            std::cmp::min(SPLIT_REGIONS_MAX_RETRY_INTERVAL_MS, retry_ms << 1);
                     }
                 }
             }

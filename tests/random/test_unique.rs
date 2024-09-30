@@ -9,7 +9,7 @@ use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{Connection, MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
-use tikv_util::{error, info, time::Instant, warn};
+use tikv_util::{debug, error, info, time::Instant, warn};
 
 use crate::{
     sql_util::{
@@ -19,7 +19,7 @@ use crate::{
     UNIQUE_WORKLOAD_CONFLICT_COUNTER, UNIQUE_WORKLOAD_TXN_COUNTER,
 };
 
-pub(crate) const UNIQUE_WORKLOAD_CONCURRENCY: usize = 4;
+const UNIQUE_WORKLOAD_CONCURRENCY: usize = 4;
 const UNIQUE_DB_NAME: &str = "uniq";
 const UNIQUE_TABLE_NAME: &str = "rows";
 
@@ -73,8 +73,6 @@ pub(crate) async fn prepare_unique_workload(
 
     {
         // Insert stock data.
-        assert!(STOCK_DATA_NUM > 0);
-
         let mut rng = thread_rng();
         let mut padding = [0u8; MAX_PADDING_SIZE];
         let padding_len = gen_padding(STOCK_DATA_NUM as usize, &mut rng, &mut padding);
@@ -131,6 +129,8 @@ pub(crate) async fn run_unique_workload(
 
                     let mut val0 = rng.gen_range(0..VALUE0_MAX);
                     let batch_size = *INSERT_BATCH_SIZE_OPTS.choose(&mut rng).unwrap() as usize;
+                    // Generate padding based on 2 x smallest batch size, to generate hybrid
+                    // workload with both pessimistic & txn file transactions.
                     let padding_len = gen_padding(
                         INSERT_BATCH_SIZE_OPTS[0] as usize * 2,
                         &mut rng,
@@ -244,7 +244,7 @@ async fn do_sql(tag: &str, conn_string: &str, sql: &str, optimistic_txn: bool) -
     let mut txn = Transaction::begin(tag, conn_string, optimistic_txn)
         .await
         .context("begin")?;
-    info!("{} unique_workload: do sql", tag; "sql" => sql, "start_ts" => txn.start_ts());
+    debug!("{} unique_workload: do sql", tag; "sql" => sql, "start_ts" => txn.start_ts());
     sqlx::query(sql)
         .execute(txn.conn())
         .await

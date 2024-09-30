@@ -29,7 +29,7 @@ use tikv_util::{
 use crate::{
     test_jepsen::*,
     test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
-    test_unique::{prepare_unique_workload, run_unique_workload},
+    test_unique::*,
     *,
 };
 

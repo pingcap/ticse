@@ -38,26 +38,6 @@ pub(crate) fn is_db_error_retryable(err: &sqlx::Error) -> bool {
     }
 }
 
-const DUPLICATE_ENTRY_ERR_MSGS: &[&str] = &[
-    "Duplicate entry",
-    // "assertion failed: key: ?, assertion: NotExist",
-];
-
-fn is_db_error_duplicate_entry(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Database(db_err) => DUPLICATE_ENTRY_ERR_MSGS
-            .iter()
-            .any(|msg| db_err.message().contains(msg)),
-        sqlx::Error::Io(_) => true,
-        _ => false,
-    }
-}
-
-pub(crate) fn is_duplicate_entry_err(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<sqlx::Error>()
-        .is_some_and(is_db_error_duplicate_entry)
-}
-
 pub(crate) fn is_error_retryable(err: &anyhow::Error) -> bool {
     err.downcast_ref::<sqlx::Error>()
         .is_some_and(is_db_error_retryable)
@@ -79,6 +59,23 @@ macro_rules! retry_or_panic {
 
 pub(crate) use retry_or_panic;
 
+const DUPLICATE_ENTRY_ERR_MSGS: &[&str] = &["Duplicate entry"];
+
+fn is_db_error_duplicate_entry(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => DUPLICATE_ENTRY_ERR_MSGS
+            .iter()
+            .any(|msg| db_err.message().contains(msg)),
+        sqlx::Error::Io(_) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn is_duplicate_entry_err(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<sqlx::Error>()
+        .is_some_and(is_db_error_duplicate_entry)
+}
+
 pub(crate) const MAX_PADDING_SIZE: usize = TXN_CHUNK_MAX_SIZE * 2;
 
 /// Generate padding to meet transaction size requirement of txn file.
@@ -96,7 +93,6 @@ pub(crate) fn gen_padding(rows: usize, rng: &mut ThreadRng, buf: &mut [u8]) -> u
 }
 
 pub struct Transaction {
-    // conn: Option<sqlx::pool::PoolConnection<MySql>>,
     conn: Option<sqlx::MySqlConnection>,
     tag: String,
     start_ts: u64,
@@ -104,11 +100,7 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub async fn begin(
-        tag: &str,
-        conn_string: &str,
-        optimistic_txn: bool,
-    ) -> crate::test_jepsen::Result<Self> {
+    pub async fn begin(tag: &str, conn_string: &str, optimistic_txn: bool) -> anyhow::Result<Self> {
         let mut conn = sqlx::MySqlConnection::connect(conn_string)
             .await
             .context("connect")?;
@@ -138,7 +130,7 @@ impl Transaction {
         })
     }
 
-    pub async fn commit(&mut self) -> crate::test_jepsen::Result<()> {
+    pub async fn commit(&mut self) -> anyhow::Result<()> {
         match sqlx::query("commit").execute(self.conn()).await {
             Ok(_) => {
                 self.committed = true;

@@ -251,6 +251,10 @@ async fn verify_bank_accounts(conn_string: &str, use_tiflash: bool) -> Result<()
             sum, tso, accounts, tso_accounts, use_tiflash
         );
     }
+    let _ = sqlx::query("commit")
+        .execute(&mut conn)
+        .await
+        .context("verify_commit");
     let _ = conn.close().await;
     info!("verify_bank_accounts: ok"; "tso" => tso, "use_tiflash" => use_tiflash);
     Ok(())

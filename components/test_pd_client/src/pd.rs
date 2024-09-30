@@ -1809,9 +1809,8 @@ impl PdClient for TestPdClient {
                     (metapb::Region, Vec<Vec<u8>> /* keys */),
                 > = HashMap::default();
                 for key in keys_set.clone() {
-                    let region = match self.get_region_async(&key).await {
-                        Ok(region) => region,
-                        Err(_) => continue,
+                    let Ok(region) = self.get_region_async(&key).await else {
+                        continue;
                     };
                     if key.as_slice() == region.get_start_key() {
                         keys_set.remove(&key);
