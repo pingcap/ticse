@@ -7,7 +7,7 @@
 //! Some detail:
 //!
 //! - Access to different files are lock-free by using the lock-free queue ring
-//!   buffer `crossbeam_queue::ArrayQueue` as underlying data structure.
+//!   buffer `crossbeam_queue::SegQueue` as underlying data structure.
 //!
 //! - Access to the same file are serialized by two locks:
 //!
@@ -31,6 +31,18 @@
 //!
 //! - The eviction process is async for performance reason, but the channel is
 //!   bounded to limit the excessive capacity usage.
+//!
+//! - About ghost queue:
+//!
+//!   - The ghost queue keep the access frequency after a item has been evicted
+//!     from small queue, and determine whether the item is *WARM* and should
+//!     enqueue to main on next access.
+//!
+//!   - Currently a simplified implementation is used (using an array with
+//!     length the same as the main queue according to the paper, but timestamp
+//!     is not considered), to be cheap for reading & writing. But it may not be
+//!     efficiency enough. Subsequently, we need to evaluate and optimize by
+//!     simulating the load of real environment.
 
 // TODO: remove this
 #![allow(dead_code)]
