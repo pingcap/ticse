@@ -7,7 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use dashmap::DashMap;
 use tokio::{
     fs,
@@ -189,7 +189,9 @@ impl LocalStore for LocalMemoryStore {
 
     async fn read(&self, _file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Bytes> {
         let data = self.get_with_check(key, end_off)?;
-        Ok(data.slice(start_off as usize..end_off as usize))
+        Ok(Bytes::copy_from_slice(
+            data.slice(start_off as usize..end_off as usize).chunk(),
+        ))
     }
 
     async fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()> {

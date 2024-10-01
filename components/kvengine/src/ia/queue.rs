@@ -95,7 +95,7 @@ impl FifoItem {
     }
 }
 
-type OnEnqueueCallback = Box<dyn FnOnce() + Send>;
+pub(crate) trait OnEnqueueCallback = FnOnce() + Send;
 
 pub(crate) struct S3Fifo {
     main_queue: Queue,
@@ -125,7 +125,7 @@ impl S3Fifo {
     pub(crate) async fn read(
         &self,
         item: FifoItem,
-        on_enqueue: Option<OnEnqueueCallback>,
+        on_enqueue: impl OnEnqueueCallback,
     ) -> Result<()> {
         let ident = item.ident.clone();
         debug!("fifo.read"; "ident" => %ident);
@@ -154,15 +154,13 @@ impl S3Fifo {
         &self,
         item: FifoItem,
         mut queue_info: FileSegmentQueueGuard,
-        on_enqueue: Option<OnEnqueueCallback>,
+        on_enqueue: impl OnEnqueueCallback,
     ) {
         let ident = item.ident.clone();
         queue_info.pos = FifoItemPos::Small;
         self.small_queue.push(item);
         drop(queue_info);
-        if let Some(cb) = on_enqueue {
-            cb();
-        }
+        on_enqueue();
 
         self.evict_small(ident).await;
     }
@@ -183,7 +181,7 @@ impl S3Fifo {
                 "queue_info" => ?queue_info,
                 "for" => %ident);
             if queue_info.freq > 1 {
-                self.insert_main(tail, queue_info, None).await;
+                self.insert_main(tail, queue_info, || {}).await;
             } else {
                 self.insert_ghost(tail.ident.clone()).await;
                 queue_info.pos = FifoItemPos::ToEvict;
@@ -201,7 +199,7 @@ impl S3Fifo {
         &self,
         item: FifoItem,
         mut queue_info: FileSegmentQueueGuard,
-        on_enqueue: Option<OnEnqueueCallback>,
+        on_enqueue: impl OnEnqueueCallback,
     ) {
         debug!("fifo.insert_main"; "ident" => %item.ident);
         let ident = item.ident.clone();
@@ -209,9 +207,7 @@ impl S3Fifo {
         queue_info.pos = FifoItemPos::Main;
         self.main_queue.push(item);
         drop(queue_info);
-        if let Some(cb) = on_enqueue {
-            cb();
-        }
+        on_enqueue();
 
         self.evict_main(ident).await;
     }
