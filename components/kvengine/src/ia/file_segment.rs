@@ -115,7 +115,8 @@ impl FileSegmentManager {
             store,
             local_segments: Default::default(),
             footers: Default::default(),
-            fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_tx),
+            fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_tx.clone()),
+            evict_tx,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
         });
@@ -218,6 +219,7 @@ pub struct FileSegmentManagerCore {
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
+    evict_tx: mpsc::Sender<EvictTask>,
 
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
@@ -484,19 +486,28 @@ impl FileSegmentManagerCore {
                 queue_info.pos = FifoItemPos::Null;
                 drop(queue_info);
 
-                // The segment.status is a heavy lock which will be kept for a long time. So
-                // queue_info lock is acquired first, and is released before acquire
-                // segment.status, as in enqueue process we acquire segment.status then
-                // status.queue_info.
-                // And there are chances that the segment enqueue just before the following
-                // removal. This is acceptable as it's a rare condition and do not break the
-                // correctness.
+                // `queue_info` lock is acquired before `segment.status` because:
+                //
+                // - The `segment.status` is a heavy lock which will be kept for a long time.
+                //
+                // - In enqueue process we acquire `segment.status` then `queue_info`.
+                //
+                // Note: there are chances that the segment enqueue just before
+                // the following removal. So we check the `segment.status` and
+                // skip the removal in this case.
+
                 debug!("evict item: remove local segment"; "ident" => %item.ident);
                 let (_, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
-                if guard.cached && guard.data.is_none() {
+                if guard.data.is_some() {
+                    // The segment is read from remote but not saved to local yet. Should be rare in
+                    // prod env.
+                    warn!("evict item: skip remove local segment not saved to local yet. Retry later"; "ident" => %item.ident);
+                    self.evict_later(item);
+                    false
+                } else if guard.cached {
                     let key = item.ident.local_filename();
                     if let Err(err) = self.store.remove(item.ident.file_id, &key).await {
-                        warn!("remove segment file failed";
+                        warn!("evict item: remove segment file failed";
                             "ident" => %item.ident,
                             "key" => key,
                             "err" => ?err);
@@ -504,7 +515,6 @@ impl FileSegmentManagerCore {
                     guard.cached = false;
                     true
                 } else {
-                    warn!("evict item: skip remove local segment"; "ident" => %item.ident);
                     false
                 }
             }
@@ -517,6 +527,23 @@ impl FileSegmentManagerCore {
                 false
             }
         }
+    }
+
+    fn evict_later(&self, item: FifoItem) {
+        let evict_tx = self.evict_tx.clone();
+        tokio::spawn(async move {
+            let mut queue_info = item.segment.lock_queue_info().await;
+            if queue_info.pos == FifoItemPos::Null {
+                queue_info.pos = FifoItemPos::ToEvict;
+                drop(queue_info);
+                let _ = evict_tx
+                    .send(EvictTask {
+                        items: vec![item],
+                        cb: None,
+                    })
+                    .await;
+            }
+        });
     }
 
     // Flush all evict tasks and wait for completion.
