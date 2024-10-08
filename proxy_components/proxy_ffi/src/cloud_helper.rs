@@ -302,6 +302,7 @@ async fn request_snapshot_from_leader(
     if let Ok(Some((_, leader))) = resp {
         leader_store_id = Some(leader.get_store_id());
     } else {
+        error!("get region leader failed");
         return Err(Error::Other("get region leader failed".into()));
     }
     let start_time = Instant::now_coarse();
@@ -371,6 +372,7 @@ async fn request_snapshot_from_leader(
             }
         }
     }
+    error!("get snapshot failed"; "shard_id" => shard_id, "shard_ver" => shard_ver, "tag" => &tag, "err" => ?last_err);
     Err(last_err.unwrap())
 }
 
@@ -614,6 +616,7 @@ impl CloudColumnarReader {
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
+            col_info.get_column_len() as u8,
         );
         data
     }
@@ -626,6 +629,7 @@ impl CloudColumnarReader {
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
+            col_info.get_column_len() as u8,
         );
         data
     }
@@ -644,6 +648,7 @@ impl CloudColumnarReader {
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
+            col_info.get_column_len() as u8,
         );
         data
     }

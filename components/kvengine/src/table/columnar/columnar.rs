@@ -2,10 +2,14 @@
 
 use std::{convert::TryInto, ops::Deref, sync::Arc};
 
+use arrow_buffer::i256;
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
-use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
+use tidb_query_datatype::{
+    codec::mysql::DecimalDecoder, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
+};
+use tikv_util::panic_mark_is_on;
 use tipb::ColumnInfo;
 
 use crate::table::{
@@ -774,6 +778,7 @@ impl ColumnBuffer {
         buf: &mut Vec<u8>,
         tp: i32,           // column type
         is_unsigned: bool, // used by integer number types
+        prec: u8,
     ) {
         buf.clear();
         let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
@@ -785,13 +790,42 @@ impl ColumnBuffer {
         }
         match tp {
             FieldTypeTp::NewDecimal => {
-                // TODO: Support Decimal32/Decimal64/Decimal128/Decimal256
                 for idx in 0..self.length() {
                     match self.get_value(idx) {
-                        Some(v) => buf.extend_from_slice(v),
+                        Some(mut v) => {
+                            let decimal = v.read_decimal().unwrap();
+                            let mut decimal_str = decimal.to_string();
+                            // Remove the digit
+                            decimal_str.retain(|c| c != '.');
+                            if prec <= 9 {
+                                let val = decimal_str.parse::<i32>().unwrap_or_default();
+                                buf.extend_from_slice(&val.to_le_bytes());
+                            } else if prec <= 18 {
+                                let val = decimal_str.parse::<i64>().unwrap_or_default();
+                                buf.extend_from_slice(&val.to_le_bytes());
+                            } else if prec <= 38 {
+                                let val = decimal_str.parse::<i128>().unwrap_or_default();
+                                buf.extend_from_slice(&val.to_le_bytes());
+                            } else if prec <= 65 {
+                                let val = decimal_str.parse::<i256>().unwrap_or_default();
+                                buf.extend_from_slice(&val.to_le_bytes());
+                            } else {
+                                panic!("unsupported precision: {}", prec);
+                            }
+                        }
                         None => {
                             buf[idx] = 1;
-                            buf.extend_from_slice(&[0; 40]);
+                            if prec <= 9 {
+                                buf.extend_from_slice(&[0; 4])
+                            } else if prec <= 18 {
+                                buf.extend_from_slice(&[0; 8])
+                            } else if prec <= 38 {
+                                buf.extend_from_slice(&[0; 16])
+                            } else if prec <= 65 {
+                                buf.extend_from_slice(&[0; 32])
+                            } else {
+                                panic!("unsupported precision: {}", prec);
+                            };
                         }
                     }
                 }
@@ -1097,7 +1131,7 @@ pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {
         | FieldTypeTp::Enum
         | FieldTypeTp::Set
         | FieldTypeTp::Bit => 8,
-        FieldTypeTp::NewDecimal => 40,
+        FieldTypeTp::NewDecimal => 0,
         _ => 0,
     }
 }
