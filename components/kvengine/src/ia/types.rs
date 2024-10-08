@@ -70,9 +70,13 @@ impl fmt::Debug for FileSegmentIdent {
 
 /// The status of a file segment to indicate whether it's cached (in local
 /// disk/memory).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileSegmentStatus {
     pub cached: bool,
+
+    /// The data of the segment. When it's `Some`, it means that data data has
+    /// been downloaded from remote, but not yet written to local disk.
+    pub data: Option<Bytes>,
 }
 
 pub(crate) type FileSegmentGuard = OwnedMutexGuard<FileSegmentStatus>;

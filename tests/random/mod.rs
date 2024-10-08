@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod sql_util;
 mod test_all;
 mod test_drop_table;
 mod test_jepsen;
@@ -7,6 +8,7 @@ mod test_load_data;
 mod test_native_br;
 mod test_tidb;
 mod test_txn_file;
+mod test_unique;
 
 use std::{
     collections::HashSet,
@@ -65,6 +67,8 @@ lazy_static::lazy_static! {
     pub static ref TPCC_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref JEPSEN_BANK_TXN_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref JEPSEN_BANK_TXN_RETRY_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref UNIQUE_WORKLOAD_TXN_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    pub static ref UNIQUE_WORKLOAD_CONFLICT_COUNTER: AtomicUsize = AtomicUsize::new(0);
 }
 
 pub const TIMEOUT: Duration = Duration::from_secs(90);
@@ -468,7 +472,10 @@ async fn must_split_region_for_keyspace(
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())
         .collect::<Vec<_>>();
-    pd_client.split_regions(split_keys).await.unwrap();
+    pd_client
+        .split_regions_with_retry(split_keys, Duration::from_secs(60))
+        .await
+        .unwrap();
     let new_region = pd_client.get_region(&keys[0]).unwrap();
     info!(
         "split region for keyspace {}: {:?}",
@@ -526,10 +533,24 @@ pub(crate) fn new_security_config() -> SecurityConfig {
 
 // Switch acquired from env variable, `0` for false, `>0` for true.
 pub(crate) fn env_switch(env_key: &str) -> bool {
+    env_switch_opt(env_key, 1)
+}
+
+pub(crate) fn env_switch_opt(env_key: &str, default: i32) -> bool {
     std::env::var(env_key)
         .map(|s| s.parse().unwrap())
-        .unwrap_or(1)
+        .unwrap_or(default)
         > 0
+}
+
+pub(crate) fn env_param<T>(env_key: &str, default: T) -> T
+where
+    T: FromStr,
+    <T as FromStr>::Err: std::fmt::Debug,
+{
+    std::env::var(env_key)
+        .map(|s| s.parse::<T>().unwrap())
+        .unwrap_or(default)
 }
 
 pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, timeout: Duration) {

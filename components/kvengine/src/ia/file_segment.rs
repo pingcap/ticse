@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
 use tokio::sync::mpsc;
@@ -51,6 +51,24 @@ impl<'a> ReadOption<'a> {
         match self {
             ReadOption::Read { end_off, .. } => *end_off,
             ReadOption::ReadAt { buf, offset } => *offset + buf.len() as u64,
+        }
+    }
+
+    fn read_from_segment_bytes(self, ident: &FileSegmentIdent, seg_data: &Bytes) -> Option<Bytes> {
+        let (start_off, end_off) = (self.start_off(), self.end_off());
+        debug_assert!(
+            start_off < end_off && ident.start_off <= start_off && end_off <= ident.end_off
+        );
+        let seg_slice = seg_data
+            .slice((start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize);
+        // Must make a copy. Otherwise, the range will reference the whole segment even
+        // after the segment has been evicted.
+        match self {
+            ReadOption::Read { .. } => Some(Bytes::copy_from_slice(seg_slice.chunk())),
+            ReadOption::ReadAt { buf, .. } => {
+                buf.copy_from_slice(&seg_slice);
+                None
+            }
         }
     }
 }
@@ -97,7 +115,8 @@ impl FileSegmentManager {
             store,
             local_segments: Default::default(),
             footers: Default::default(),
-            fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_tx),
+            fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_tx.clone()),
+            evict_tx,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
         });
@@ -200,6 +219,7 @@ pub struct FileSegmentManagerCore {
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
+    evict_tx: mpsc::Sender<EvictTask>,
 
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
@@ -238,9 +258,9 @@ impl FileSegmentManagerCore {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-                let cb = move || guard.cached = true;
+                guard.cached = true;
                 self.fifo
-                    .read(FifoItem { ident, segment }, Some(Box::new(cb)))
+                    .read(FifoItem { ident, segment }, move || drop(guard))
                     .await?;
             }
         }
@@ -272,17 +292,18 @@ impl FileSegmentManagerCore {
         debug!("read segment"; "ident" => %ident, "status" => ?guard, "start_off" => start_off, "end_off" => end_off);
         if !guard.cached {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
+            guard.cached = true;
+            guard.data = Some(data.clone());
 
             // Reserve the capacity for this segment first.
             let item = FifoItem {
                 ident: ident.clone(),
                 segment,
             };
-            let cb = move || guard.cached = true;
             // Note: the `guard` must be moved in `fifo.read` and released before evict
             // other items. Otherwise, the guard will block eviction and lead to
             // deadlock.
-            self.fifo.read(item.clone(), Some(Box::new(cb))).await?;
+            self.fifo.read(item.clone(), move || drop(guard)).await?;
 
             if let Err(err) = self.save_segment_to_local(&ident, data.clone()).await {
                 debug_assert!(
@@ -295,29 +316,29 @@ impl FileSegmentManagerCore {
                 error!("save segment to local failed"; "ident" => %ident, "err" => ?err);
             }
 
-            let seg_data = data.slice(
-                (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
-            );
-            let res = match opt {
-                ReadOption::Read { .. } => Ok(Some(seg_data)),
-                ReadOption::ReadAt { buf, .. } => {
-                    buf.copy_from_slice(&seg_data);
-                    Ok(None)
-                }
-            };
+            {
+                let (_, mut guard) = self.local_segments.get_locked(ident.clone()).await;
+                debug_assert!(guard.cached, "ident {:?}, guard {:?}", ident, guard);
+                guard.data = None;
+            }
 
+            let seg_data = opt.read_from_segment_bytes(&ident, &data);
             self.cache_miss_counter.fetch_add(1, Relaxed);
             debug!("read segment finished (cache missed)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
-            res
+            Ok(seg_data)
         } else {
-            let seg_data = match self.read_segment_from_local(&ident, opt).await {
-                Ok(seg_data) => seg_data,
-                Err(err) => {
-                    error!("read segment from local failed"; "ident" => %ident, "err" => ?err);
-                    guard.cached = false; // Reset status to acquire from remote on next time.
-                    return Err(err);
+            let seg_data = if let Some(data) = &guard.data {
+                opt.read_from_segment_bytes(&ident, data)
+            } else {
+                match self.read_segment_from_local(&ident, opt).await {
+                    Ok(seg_data) => seg_data,
+                    Err(err) => {
+                        error!("read segment from local failed"; "ident" => %ident, "err" => ?err);
+                        guard.cached = false; // Reset status to acquire from remote on next time.
+                        return Err(err);
+                    }
                 }
             };
             drop(guard);
@@ -326,7 +347,7 @@ impl FileSegmentManagerCore {
                 ident: ident.clone(),
                 segment,
             };
-            self.fifo.read(item, None).await?;
+            self.fifo.read(item, || {}).await?;
 
             self.cache_hit_counter.fetch_add(1, Relaxed);
             debug!("read segment finished (cache hit)";
@@ -465,24 +486,37 @@ impl FileSegmentManagerCore {
                 queue_info.pos = FifoItemPos::Null;
                 drop(queue_info);
 
-                // The segment.status is a heavy lock which will be kept for a long time. So
-                // queue_info lock is acquired first, and is released before acquire
-                // segment.status, as in enqueue process we acquire segment.status then
-                // status.queue_info.
-                // And there are chances that the segment enqueue just before the following
-                // removal. This is acceptable as it's a rare condition and do not break the
-                // correctness.
+                // `queue_info` lock is acquired before `segment.status` because:
+                //
+                // - The `segment.status` is a heavy lock which will be kept for a long time.
+                //
+                // - In enqueue process we acquire `segment.status` then `queue_info`.
+                //
+                // Note: there are chances that the segment enqueue just before
+                // the following removal. So we check the `segment.status` and
+                // skip the removal in this case.
+
                 debug!("evict item: remove local segment"; "ident" => %item.ident);
                 let (_, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
-                let key = item.ident.local_filename();
-                if let Err(err) = self.store.remove(item.ident.file_id, &key).await {
-                    warn!("remove segment file failed";
-                        "ident" => %item.ident,
-                        "key" => key,
-                        "err" => ?err);
+                if guard.data.is_some() {
+                    // The segment is read from remote but not saved to local yet. Should be rare in
+                    // prod env.
+                    warn!("evict item: skip remove local segment not saved to local yet. Retry later"; "ident" => %item.ident);
+                    self.evict_later(item);
+                    false
+                } else if guard.cached {
+                    let key = item.ident.local_filename();
+                    if let Err(err) = self.store.remove(item.ident.file_id, &key).await {
+                        warn!("evict item: remove segment file failed";
+                            "ident" => %item.ident,
+                            "key" => key,
+                            "err" => ?err);
+                    }
+                    guard.cached = false;
+                    true
+                } else {
+                    false
                 }
-                guard.cached = false;
-                true
             }
             FifoItemPos::Main | FifoItemPos::Small => {
                 // The segment enqueue again before evict.
@@ -493,6 +527,23 @@ impl FileSegmentManagerCore {
                 false
             }
         }
+    }
+
+    fn evict_later(&self, item: FifoItem) {
+        let evict_tx = self.evict_tx.clone();
+        tokio::spawn(async move {
+            let mut queue_info = item.segment.lock_queue_info().await;
+            if queue_info.pos == FifoItemPos::Null {
+                queue_info.pos = FifoItemPos::ToEvict;
+                drop(queue_info);
+                let _ = evict_tx
+                    .send(EvictTask {
+                        items: vec![item],
+                        cb: None,
+                    })
+                    .await;
+            }
+        });
     }
 
     // Flush all evict tasks and wait for completion.
@@ -526,7 +577,7 @@ impl FileSegmentManagerCore {
         let mut segments = Vec::with_capacity(local_segments.len());
         for (ident, seg) in local_segments {
             let guard = seg.lock().await;
-            segments.push((ident, *guard));
+            segments.push((ident, (*guard).clone()));
         }
         segments
     }

@@ -204,7 +204,10 @@ fn test_init() {
                         start_off,
                         end_off,
                     },
-                    FileSegmentStatus { cached: true },
+                    FileSegmentStatus {
+                        cached: true,
+                        data: None,
+                    },
                 )
             })
             .collect::<Vec<_>>();
