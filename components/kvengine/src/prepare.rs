@@ -418,7 +418,7 @@ impl EngineCore {
         if !file_path.exists() {
             self.write_local_file(id, data, false, file_type)?;
         } else {
-            let meta = file_path.metadata().with_ctx(|| "metadata")?;
+            let meta = file_path.metadata().table_ctx(id, "metadata")?;
             if meta.size() != data.len() as u64 {
                 return Err(table::Error::InvalidFileSize.into());
             }
@@ -429,7 +429,7 @@ impl EngineCore {
     pub fn read_local_file(&self, id: u64, file_type: FileType) -> Result<Bytes> {
         let _guard = self.lock_file(id);
         let path = self.local_file_path(id, file_type);
-        let data = fs::read(path).with_ctx(|| "read_local_file")?;
+        let data = fs::read(path).table_ctx(id, "read_local_file")?;
         Ok(data.into())
     }
 

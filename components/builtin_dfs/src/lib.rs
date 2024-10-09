@@ -19,6 +19,7 @@ use kvproto::{
     metapb::{Region, Store},
 };
 use pd_client::PdClient;
+use rand::seq::SliceRandom;
 use tikv_util::{error, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
 
@@ -178,7 +179,8 @@ impl BuiltinDfs {
     }
 
     async fn read_file_inner(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
-        let stores = self.get_stores(&opts).await?;
+        let mut stores = self.get_stores(&opts).await?;
+        stores.shuffle(&mut rand::thread_rng());
         let mut errs = vec![];
         for store_id in stores {
             match self
@@ -214,6 +216,7 @@ impl BuiltinDfs {
             });
         }
         let mut errors = vec![];
+        let mut success_cnt = 0;
         for _ in 0..stores.len() {
             let res = rx.recv().await.unwrap();
             if res.is_err() {
@@ -233,6 +236,11 @@ impl BuiltinDfs {
                     "create file failed: {}:{}",
                     status, err_msg,
                 )));
+            } else {
+                success_cnt += 1;
+                if success_cnt == 2 {
+                    break;
+                }
             }
         }
         if errors.len() >= 2 {
