@@ -26,7 +26,7 @@ use crate::{
     columnar::{create_keyspace_and_split_tables, send_schema_file_request},
 };
 
-// #[test]
+#[test]
 fn test_coprocessor() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();

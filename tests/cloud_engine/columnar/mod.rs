@@ -267,7 +267,7 @@ fn test_covert_row_to_columnar() {
     }
 }
 
-//#[test]
+#[test]
 fn test_get_snapshot_from_leader_by_status_api() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
