@@ -823,7 +823,7 @@ impl Shard {
             return;
         }
         // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if data.has_valid_schema_file() && !data.col_levels.unconverted_l0s.is_empty() {
+        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
             // Schema is outdated, wait for update or clear columnar if there are too many
             // unconverted L0.
             if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
@@ -893,14 +893,14 @@ impl Shard {
                 data.get_columnar_level_stats(0).columnar_size as f64 / self.opt.base_size as f64;
             let col_l1_score = data.get_columnar_level_stats(1).columnar_size as f64
                 / (10 * self.opt.base_size) as f64;
-            if data.has_valid_schema_file()
+            if data.schema_file.is_some()
                 && (data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
                     || (col_l0_score >= col_l1_score && col_l0_score > 1.0))
             {
                 Some(CompactionPriority::ColumnarL0 {
                     score: col_l0_score,
                 })
-            } else if data.has_valid_schema_file()
+            } else if data.schema_file.is_some()
                 && (data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
                     || (col_l0_score < col_l1_score && col_l1_score > 1.0))
             {
@@ -1518,7 +1518,7 @@ impl ShardDataCore {
     }
 
     pub fn has_files_need_major_compact(&self) -> bool {
-        if !self.has_valid_schema_file() {
+        if self.schema_file.is_none() {
             return false;
         }
         let unconverted_l0s: HashSet<u64> = self
@@ -1536,13 +1536,6 @@ impl ShardDataCore {
                 .levels
                 .iter()
                 .any(|l| !l.tables.is_empty())
-    }
-
-    pub fn has_valid_schema_file(&self) -> bool {
-        self.schema_file
-            .as_ref()
-            .map(|s| if !s.is_tombstone() { Some(s) } else { None })
-            .is_some()
     }
 }
 
