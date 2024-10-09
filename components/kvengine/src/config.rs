@@ -8,7 +8,8 @@ use std::{
 use tikv_util::config::ReadableDuration;
 
 use crate::table::{
-    blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions, ChecksumType,
+    blobtable::builder::BlobTableBuildOptions, columnar::ColumnarTableBuildOptions,
+    sstable::BlockCacheType, ChecksumType,
 };
 
 pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
@@ -85,6 +86,8 @@ pub struct Config {
     pub blob_table_build_options: BlobTableBuildOptions,
 
     pub columnar_table_build_options: ColumnarTableBuildOptions,
+
+    pub block_cache_type: BlockCacheType,
 }
 
 impl Default for Config {
@@ -103,6 +106,7 @@ impl Default for Config {
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             columnar_table_build_options: Default::default(),
+            block_cache_type: BlockCacheType::Moka,
         }
     }
 }
