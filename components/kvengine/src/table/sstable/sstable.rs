@@ -11,7 +11,7 @@ use std::{
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
-use moka::sync::SegmentedCache;
+use moka::{future::Cache as AsyncCache, sync::SegmentedCache};
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
@@ -49,7 +49,19 @@ impl SsTable {
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_key)?;
+        let core = SsTableCore::new(file, 0, size, cache.into(), encryption_key)?;
+        Ok(Self {
+            core: Arc::new(core),
+        })
+    }
+
+    pub async fn new_async(
+        file: Arc<dyn File>,
+        cache: Option<AsyncCache<BlockCacheKey, Bytes>>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Self> {
+        let size = file.size();
+        let core = SsTableCore::new_async(file, 0, size, cache.into(), encryption_key).await?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -62,14 +74,15 @@ impl SsTable {
         cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let core = SsTableCore::new(file, start, end, cache, encryption_key)?;
+        let core = SsTableCore::new(file, start, end, cache.into(), encryption_key)?;
         Ok(Self {
             core: Arc::new(core),
         })
     }
 
-    pub fn new_iterator(&self, reversed: bool, fill_cache: bool) -> Box<TableIterator> {
-        let it = TableIterator::new(self.clone(), reversed, fill_cache);
+    #[maybe_async::both]
+    pub async fn new_iterator(&self, reversed: bool, fill_cache: bool) -> Box<TableIterator> {
+        let it = TableIterator::new(self.clone(), reversed, fill_cache).await;
         Box::new(it)
     }
 
@@ -96,7 +109,7 @@ impl SsTable {
                 return table::Value::new();
             }
         }
-        let mut it = self.new_iterator(false, true);
+        let mut it = self.new_iterator(false, true).await;
         it.seek(key).await;
         if !it.valid() || key != it.key() {
             return table::Value::new();
@@ -113,19 +126,21 @@ impl SsTable {
         Value::decode(out_val_owner.as_slice())
     }
 
-    pub fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
+    #[maybe_async::both]
+    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
         if !self.data_bound().overlap_bound(data_bound) {
             return false;
         }
-        let mut it = self.new_iterator(false, true);
-        it.seek(data_bound.lower_bound);
+        let mut it = self.new_iterator(false, true).await;
+        it.seek(data_bound.lower_bound).await;
         if !it.valid() {
             return it.error().is_some();
         }
         !data_bound.less_than_key(it.key())
     }
 
-    pub fn get_newer(
+    #[maybe_async::both]
+    pub async fn get_newer(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -136,7 +151,9 @@ impl SsTable {
         if self.max_ts < version {
             return table::Value::new();
         }
-        let val = self.get(key, u64::MAX, key_hash, out_val_owner, level);
+        let val = self
+            .get(key, u64::MAX, key_hash, out_val_owner, level)
+            .await;
         if val.version >= version {
             return val;
         }
@@ -164,7 +181,7 @@ impl BoundedDataSet for SsTable {
 
 pub struct SsTableCore {
     file: Arc<dyn File>,
-    cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+    cache: Cache,
     filter: TtlCache<BinaryFuse8>,
     start_off: u64,
     end_off: u64,
@@ -185,11 +202,12 @@ pub struct SsTableCore {
 }
 
 impl SsTableCore {
-    pub fn new(
+    #[maybe_async::both]
+    pub async fn new(
         file: Arc<dyn File>,
         start_off: u64,
         end_off: u64,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: Cache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let size = end_off - start_off;
@@ -197,15 +215,17 @@ impl SsTableCore {
         if size < FOOTER_SIZE as u64 {
             return Err(table::Error::InvalidFileSize);
         }
-        let footer_data = file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?;
+        let footer_data = file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE).await?;
         footer.unmarshal(footer_data.chunk());
         if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
-        let props_data = file.read(
-            start_off + footer.properties_offset as u64,
-            footer.properties_len(size as usize),
-        )?;
+        let props_data = file
+            .read(
+                start_off + footer.properties_offset as u64,
+                footer.properties_len(size as usize),
+            )
+            .await?;
         let mut prop_slice = props_data.chunk();
         validate_checksum_with_fix(
             prop_slice,
@@ -273,11 +293,12 @@ impl SsTableCore {
         Ok(core)
     }
 
-    pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
+    #[maybe_async::both]
+    pub async fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
         let idx_data = self
             .file
             .read(self.start_off + offset as u64, length)
-            .unwrap();
+            .await?;
         self.validate_checksum_with_fix(idx_data.chunk(), self.footer.checksum_type)?;
         Index::new(idx_data)
     }
@@ -288,10 +309,20 @@ impl SsTableCore {
             .expect("load index")
     }
 
+    pub async fn load_index_async(&self) -> Arc<Index> {
+        let init = self.init_index_async(self.footer.index_offset, self.footer.index_len());
+        self.idx.get_async(init).await.expect("load index")
+    }
+
     pub fn load_old_index(&self) -> Arc<Index> {
         self.old_idx
             .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
             .expect("load old index")
+    }
+
+    pub async fn load_old_index_async(&self) -> Arc<Index> {
+        let init = self.init_index_async(self.footer.old_index_offset, self.footer.old_index_len());
+        self.old_idx.get_async(init).await.expect("load old index")
     }
 
     pub fn expire_cache(&self, level: usize) {
@@ -305,7 +336,8 @@ impl SsTableCore {
         self.file.is_open()
     }
 
-    pub fn load_block(
+    #[maybe_async::both]
+    pub async fn load_block(
         &self,
         idx: &Index,
         pos: usize,
@@ -321,6 +353,7 @@ impl SsTableCore {
             self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
         };
         self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+            .await
     }
 
     fn load_block_by_addr_len(
@@ -332,7 +365,7 @@ impl SsTableCore {
         fill_cache: bool,
     ) -> Result<Bytes> {
         match &self.cache {
-            Some(cache) => {
+            Cache::Sync(cache) => {
                 let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
                 if fill_cache {
                     return cache
@@ -348,11 +381,50 @@ impl SsTableCore {
                 crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
                 self.read_block_from_file(addr, length, buf, decryption_buf)
             }
-            None => self.read_block_from_file(addr, length, buf, decryption_buf),
+            Cache::None => self.read_block_from_file(addr, length, buf, decryption_buf),
+            Cache::Async(_) => panic!("unexpected async cache"),
         }
     }
 
-    fn read_block_from_file(
+    async fn load_block_by_addr_len_async(
+        &self,
+        addr: BlockAddress,
+        length: usize,
+        buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        fill_cache: bool,
+    ) -> Result<Bytes> {
+        match &self.cache {
+            Cache::Async(cache) => {
+                let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+                if fill_cache {
+                    let init = async {
+                        crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
+                        self.read_block_from_file_async(addr, length, buf, decryption_buf)
+                            .await
+                    };
+                    return cache
+                        .try_get_with(cache_key, init)
+                        .await
+                        .map_err(|err| err.as_ref().clone());
+                }
+                if let Some(block) = cache.get(&cache_key) {
+                    return Ok(block);
+                }
+                crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
+                self.read_block_from_file_async(addr, length, buf, decryption_buf)
+                    .await
+            }
+            Cache::None => {
+                self.read_block_from_file_async(addr, length, buf, decryption_buf)
+                    .await
+            }
+            Cache::Sync(_) => panic!("unexpected sync cache"),
+        }
+    }
+
+    #[maybe_async::both]
+    async fn read_block_from_file(
         &self,
         addr: BlockAddress,
         length: usize,
@@ -361,7 +433,7 @@ impl SsTableCore {
     ) -> Result<Bytes> {
         let compression_type = self.footer.compression_type;
         if compression_type == NO_COMPRESSION {
-            let mut raw_block = self.file.read(addr.curr_off as u64, length)?;
+            let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
             if let Some(encryption_key) = &self.encryption_key {
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
@@ -379,7 +451,9 @@ impl SsTableCore {
         buf.resize(length, 0);
         if let Some(encryption_key) = &self.encryption_key {
             decryption_buf.resize(length, 0);
-            self.file.read_at(decryption_buf, addr.curr_off as u64)?;
+            self.file
+                .read_at(decryption_buf, addr.curr_off as u64)
+                .await?;
             buf.truncate(0);
             encryption_key.decrypt(
                 decryption_buf,
@@ -389,7 +463,7 @@ impl SsTableCore {
                 buf,
             );
         } else {
-            self.file.read_at(buf, addr.curr_off as u64)?;
+            self.file.read_at(buf, addr.curr_off as u64).await?;
         }
         self.validate_checksum_with_fix(buf, self.footer.checksum_type)?;
         let content = &buf[4..];
@@ -466,7 +540,7 @@ impl SsTableCore {
                 checksum_type,
                 encryption_key.as_ref(),
             )
-                .await?;
+            .await?;
             let filter = Self::decode_filter(&filter_data)?;
             Ok(filter)
         };
@@ -731,6 +805,30 @@ impl BlockCacheKey {
         Self {
             origin_id,
             origin_off,
+        }
+    }
+}
+
+pub enum Cache {
+    Sync(SegmentedCache<BlockCacheKey, Bytes>),
+    Async(AsyncCache<BlockCacheKey, Bytes>),
+    None,
+}
+
+impl From<Option<SegmentedCache<BlockCacheKey, Bytes>>> for Cache {
+    fn from(cache: Option<SegmentedCache<BlockCacheKey, Bytes>>) -> Self {
+        match cache {
+            Some(cache) => Cache::Sync(cache),
+            None => Cache::None,
+        }
+    }
+}
+
+impl From<Option<AsyncCache<BlockCacheKey, Bytes>>> for Cache {
+    fn from(cache: Option<AsyncCache<BlockCacheKey, Bytes>>) -> Self {
+        match cache {
+            Some(cache) => Cache::Async(cache),
+            None => Cache::None,
         }
     }
 }

@@ -188,7 +188,7 @@ impl<T> TtlCache<T> {
     }
     pub async fn get_async(
         &self,
-        init: impl Future<Output = table::Result<T>> + Send + 'static,
+        init: impl Future<Output = table::Result<T>>,
     ) -> table::Result<Arc<T>> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
