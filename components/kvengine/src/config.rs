@@ -79,15 +79,16 @@ pub struct Config {
 
     pub checksum_type: ChecksumType,
 
+    pub block_cache_type: BlockCacheType,
+
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
-    // Note: `blob_table_build_options` must be the last field. Otherwise serializing the config
-    // will meet a "ValueAfterTable" error.
-    // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
+
     pub blob_table_build_options: BlobTableBuildOptions,
 
     pub columnar_table_build_options: ColumnarTableBuildOptions,
-
-    pub block_cache_type: BlockCacheType,
+    // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
+    // config will meet the "ValueAfterTable" error.
+    // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
 }
 
 impl Default for Config {
