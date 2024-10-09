@@ -1565,9 +1565,9 @@ impl Engine {
             store_bool(&shard.compacting, false);
             return None;
         }
-        if data.schema_file.is_none() {
+        if !data.has_valid_schema_file() {
             info!(
-                "{} no schema file found, skip trigger_columnar_l0_compaction",
+                "{} no valid schema file found, skip trigger_columnar_l0_compaction",
                 tag
             );
             store_bool(&shard.compacting, false);
@@ -1623,9 +1623,9 @@ impl Engine {
             store_bool(&shard.compacting, false);
             return None;
         }
-        if data.schema_file.is_none() {
+        if !data.has_valid_schema_file() {
             info!(
-                "{} no schema file found, skip trigger_columnar_l1_compaction",
+                "{} no valid schema file found, skip trigger_columnar_l1_compaction",
                 tag
             );
             store_bool(&shard.compacting, false);

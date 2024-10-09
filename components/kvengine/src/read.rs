@@ -1083,7 +1083,7 @@ impl SnapAccessCore {
     }
 
     pub fn has_schema_file(&self) -> bool {
-        self.data.schema_file.is_some()
+        self.data.has_valid_schema_file()
     }
 
     pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
