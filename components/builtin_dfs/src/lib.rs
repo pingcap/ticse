@@ -81,8 +81,8 @@ impl BuiltinDfs {
     }
 
     async fn get_stores(&self, opts: &Options) -> dfs::Result<Vec<u64>> {
-        if opts.file_type == FileType::TxnChunk {
-            {
+        match opts.file_type {
+            FileType::TxnChunk | FileType::Schema => {
                 let store_cache_rl = self.store_cache.rl();
                 let empty = store_cache_rl.is_empty();
                 drop(store_cache_rl);
@@ -103,13 +103,16 @@ impl BuiltinDfs {
                         store_cache.insert(store.id, store);
                     }
                 }
+                let store_cache = self.store_cache.rl();
+                let mut store_ids: Vec<u64> = store_cache.keys().cloned().collect();
+                drop(store_cache);
+                store_ids.sort();
+                store_ids.truncate(3);
+                return Ok(store_ids);
             }
-            let store_cache = self.store_cache.rl();
-            let mut store_ids: Vec<u64> = store_cache.keys().cloned().collect();
-            drop(store_cache);
-            store_ids.sort();
-            store_ids.truncate(3);
-            return Ok(store_ids);
+            _ => {
+                assert_ne!(opts.shard_id, 0)
+            }
         }
         {
             let guard = self.region_cache.read().unwrap();
@@ -139,7 +142,7 @@ impl BuiltinDfs {
                 }
                 Ok(region_opt) => {
                     if region_opt.is_none() {
-                        return Err(dfs::Error::Other("region not found".to_string()));
+                        return Err(dfs::Error::Other(format!("region {} not found", region_id)));
                     }
                     let region = region_opt.unwrap();
                     let mut guard = self.region_cache.wl();
