@@ -1589,8 +1589,8 @@ impl Applier {
         self.paused_apply_queue.sort_and_dedup_paused_seqs();
     }
 
-    // For commit merge, we must wait for all change sets as any of them may remove
-    // over bound data.
+    // For prepare & commit merge, we must wait for all change sets as any of them
+    // may remove over bound data.
     fn maybe_pause_for_merge(&mut self) {
         if let Some(&(seq, cs_tp)) = &self.scheduled_change_sets.back() {
             self.paused_apply_queue
