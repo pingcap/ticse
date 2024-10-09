@@ -360,7 +360,8 @@ impl TxnChunkManagerCore {
         let local_file_path = self.local_file_path(chunk_id).unwrap();
         if !local_file_path.exists() {
             let file_name = chunk_id.to_string();
-            let txn_file_tmp_path = local_file_path.join(format!("{}.tmp", file_name));
+            let local_path = self.local_path.as_ref().unwrap();
+            let txn_file_tmp_path = local_path.join(format!("{}.tmp", file_name));
             fs::write(&txn_file_tmp_path, file_data.chunk())
                 .table_ctx(chunk_id, "write_local_chunk")?;
             fs::rename(&txn_file_tmp_path, &local_file_path)

@@ -224,10 +224,14 @@ impl BuiltinDfs {
                 continue;
             }
             let resp = res.unwrap();
-            if !resp.status().is_success() {
+            let status = resp.status();
+            if !status.is_success() {
+                let err_msg = hyper::body::to_bytes(resp.into_body())
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).to_string())?;
                 errors.push(dfs::Error::Other(format!(
-                    "create file failed: {}",
-                    resp.status()
+                    "create file failed: {}:{}",
+                    status, err_msg,
                 )));
             }
         }
