@@ -1269,9 +1269,7 @@ dependencies = [
  "api_version",
  "async-stream 0.2.0",
  "backtrace",
- "backup",
  "bytes",
- "cdc",
  "chrono",
  "clap 2.33.0",
  "cloud_encryption",
@@ -1303,7 +1301,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "mime",
- "nix 0.24.1",
+ "nix 0.24.3",
  "nom 7.1.0",
  "num_cpus",
  "online_config",
@@ -1370,6 +1368,7 @@ dependencies = [
  "bytes",
  "chrono",
  "cloud_encryption",
+ "cloud_server",
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",
@@ -1803,6 +1802,7 @@ dependencies = [
  "native_br",
  "pd_client",
  "protobuf",
+ "raft-proto",
  "rfengine",
  "rfenginepb",
  "rfstore",
@@ -2494,7 +2494,7 @@ dependencies = [
  "libc 0.2.149",
  "libloading",
  "matches",
- "nix 0.24.1",
+ "nix 0.24.3",
  "once_cell",
  "protobuf",
  "rust-ini",
@@ -3713,6 +3713,7 @@ dependencies = [
 name = "kvengine"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "aws",
@@ -3729,7 +3730,6 @@ dependencies = [
  "dashmap 4.0.2",
  "dyn-clone",
  "engine_panic",
- "engine_rocks",
  "engine_traits",
  "fail 0.5.0",
  "farmhash",
@@ -3758,7 +3758,6 @@ dependencies = [
  "quick-xml 0.23.1",
  "rand 0.8.5",
  "regex",
- "rocksdb",
  "rstest",
  "rusoto_core",
  "rusoto_credential",
@@ -4473,9 +4472,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.24.1"
+version = "0.24.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f17df307904acd05aa8e32e97bb20f2a0df1728bbc2d771ae8f9a90463441e9"
+checksum = "fa52e972a9a719cecb6864fb88568781eb706bac2cd1d4f04a648542dbf78069"
 dependencies = [
  "bitflags 1.3.2",
  "cfg-if 1.0.0",
@@ -5265,7 +5264,7 @@ dependencies = [
  "inferno",
  "libc 0.2.149",
  "log",
- "nix 0.24.1",
+ "nix 0.24.3",
  "once_cell",
  "parking_lot 0.12.0",
  "protobuf",
@@ -6210,7 +6209,6 @@ dependencies = [
  "derivative",
  "dyn-clone",
  "encryption",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -7153,6 +7151,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e51e73328dc4ac0c7ccbda3a494dfa03df1de2f46018127f60c693f2648455b0"
 dependencies = [
  "libc 0.2.149",
+]
+
+[[package]]
+name = "simsimd"
+version = "5.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3218742a3581f8b33d8b2351a6dbf9cc351337b08e3ce7407f8d087d2bb62c"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -8117,6 +8124,7 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
+ "dashmap 4.0.2",
  "encryption",
  "engine_rocks",
  "engine_rocks_helper",
@@ -8321,6 +8329,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "simsimd",
  "slog",
  "slog-global",
  "static_assertions",
@@ -8762,7 +8771,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "mnt",
- "nix 0.24.1",
+ "nix 0.24.3",
  "num-traits",
  "num_cpus",
  "online_config",

@@ -22,12 +22,14 @@ use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
+    sys::SysQuota,
     time::Instant,
 };
 
 use crate::{
     test_jepsen::*,
     test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
+    test_unique::*,
     *,
 };
 
@@ -78,6 +80,9 @@ const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
 const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
 const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
+
+const UNIQUE_WORKLOAD_SWITCH_ENV_KEY: &str = "UNIQUE_WORKLOAD";
+const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -162,6 +167,7 @@ fn test_random_with_tidb() {
     let tpc_switch_on = env_switch(TPC_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
     let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
+    let unique_workload_switch_on = env_switch_opt(UNIQUE_WORKLOAD_SWITCH_ENV_KEY, 0);
     let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
 
     let mut rng = thread_rng();
@@ -199,6 +205,13 @@ fn test_random_with_tidb() {
             tiflash_switch_on.then_some(TIFLASH_SERVER_COUNT),
         )));
     }
+    if unique_workload_switch_on {
+        prepare_tasks.push(runtime.spawn(prepare_unique_workload(
+            tc.clone(),
+            keyspace_manager.clone(),
+            UNIQUE_WORKLOAD_KEYSPACE,
+        )));
+    }
     runtime.block_on(futures::future::join_all(prepare_tasks));
 
     let mut async_handles = vec![];
@@ -217,10 +230,19 @@ fn test_random_with_tidb() {
     if jepsen_switch_on {
         async_handles.push(runtime.spawn(run_jepsen_bank(
             tc.clone(),
-            keyspace_manager,
+            keyspace_manager.clone(),
             JEPSEN_WORKLOAD_KEYSPACE,
             global_use_txn_file && jepsen_use_txn_file,
             tiflash_switch_on,
+            TEST_DURATION,
+        )));
+    }
+    if unique_workload_switch_on {
+        async_handles.push(runtime.spawn(run_unique_workload(
+            tc.clone(),
+            keyspace_manager,
+            UNIQUE_WORKLOAD_KEYSPACE,
+            global_use_txn_file,
             TEST_DURATION,
         )));
     }
@@ -280,9 +302,11 @@ fn test_random_with_tidb() {
     let total_tpcc_txns = TPCC_COUNTER.load(Ordering::SeqCst);
     let total_jepsen_bank = JEPSEN_BANK_TXN_COUNTER.load(Ordering::SeqCst);
     let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
+    let total_unique_workload = UNIQUE_WORKLOAD_TXN_COUNTER.load(Ordering::SeqCst);
+    let total_unique_conflict = UNIQUE_WORKLOAD_CONFLICT_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {})",
+        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {}), unique_workload {} (conflict {})",
         total_write_count,
         total_keyspace_count,
         total_table_count,
@@ -300,6 +324,8 @@ fn test_random_with_tidb() {
         total_tpcc_txns,
         total_jepsen_bank,
         total_jepsen_bank_retry,
+        total_unique_workload,
+        total_unique_conflict,
     );
 
     tc.pd.stop_all();
@@ -367,14 +393,18 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
+    let cpu_cores = SysQuota::cpu_cores_quota() as usize;
     let update_conf_fn = move |node_id: u16, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
-        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(1);
-        conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(3);
-        conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(5);
-        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(1);
+        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(5);
+        conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(15);
+        conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(25);
+        conf.raft_store.split_region_check_tick_interval = ReadableDuration::millis(500);
+        conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(500);
+        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
+        conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
         conf.rfengine.target_file_size = ReadableSize::mb(8);
@@ -387,6 +417,7 @@ fn prepare_cluster(
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.storage.flow_control.enable = true;
+        conf.storage.scheduler_worker_pool_size = cpu_cores;
 
         if use_remote_cop {
             let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
@@ -667,19 +698,21 @@ fn check_tpc_binary(tpc_bin: &str) {
 
 fn check_tpc() {
     let tpc_txns = TPCC_COUNTER.load(Ordering::Relaxed);
+    let threshold = env_param("TPCC_TXNS_THRESHOLD", 100);
     assert!(
-        tpc_txns >= 100,
-        "TPC-C transactions are too few: {}",
-        tpc_txns
+        tpc_txns >= threshold,
+        "TPC-C transactions are too few: {} (threshold: {})",
+        tpc_txns,
+        threshold
     );
 }
 
 fn check_jepsen() {
     let jepsen_txns = JEPSEN_BANK_TXN_COUNTER.load(Ordering::Relaxed);
-    let threshold = 100;
+    let threshold = env_param("JEPSEN_TXNS_THRESHOLD", 100);
     assert!(
         jepsen_txns >= threshold,
-        "Jepsen transactions are too few: {}, threshold: {}",
+        "Jepsen transactions are too few: {} (threshold: {})",
         jepsen_txns,
         threshold
     );

@@ -11,6 +11,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
+use dashmap::DashMap;
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -30,7 +31,8 @@ use crate::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
             ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
-            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, HANDLE_COL_ID,
+            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, SchemaFile,
+            HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCacheKey,
@@ -113,6 +115,7 @@ impl SnapAccess {
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
         let core = Arc::new(
@@ -124,6 +127,7 @@ impl SnapAccess {
                 ignore_lock,
                 master_key,
                 block_cache,
+                schema_files,
                 txn_chunk_manager,
             )
             .await?,
@@ -138,6 +142,7 @@ impl SnapAccess {
         mem_tbls: Vec<CfTable>,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
         let core = Arc::new(
@@ -149,6 +154,7 @@ impl SnapAccess {
                 true,
                 master_key,
                 block_cache,
+                schema_files,
                 txn_chunk_manager,
             )
             .await?,
@@ -163,6 +169,7 @@ impl SnapAccess {
         snapshot: &[u8],
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>, // schema files cache
         txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
         let mut change_set = kvenginepb::ChangeSet::default();
@@ -195,6 +202,7 @@ impl SnapAccess {
             mem_tbls,
             master_key,
             block_cache,
+            schema_files,
             txn_chunk_manager,
         )
         .await
@@ -369,6 +377,7 @@ impl SnapAccessCore {
         ignore_lock: bool,
         master_key: &MasterKey,
         block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
         let shard = Shard::from_change_set(
@@ -379,6 +388,7 @@ impl SnapAccessCore {
             ignore_lock,
             master_key,
             block_cache,
+            schema_files,
             txn_chunk_manager,
         )
         .await?;
@@ -672,7 +682,7 @@ impl SnapAccessCore {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
             if mem_tbl.data_max_ts() > since_ts {
-                iters.push(mem_tbl.get_cf(WRITE_CF).new_iterator(false));
+                iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
             }
         }
         for l0 in &self.data.l0_tbls {
@@ -881,6 +891,7 @@ impl SnapAccessCore {
         });
         self.data.for_each_columnar_level(|cl| {
             for col_file in cl.files.iter() {
+                count += 1;
                 // check overlap
                 let mut overlap = false;
                 for (outer_start, outer_end) in outer_ranges {
@@ -903,6 +914,7 @@ impl SnapAccessCore {
                 tbl.set_level(cl.level as u32);
                 tbl.set_smallest(col_file.get_smallest().to_vec());
                 tbl.set_biggest(col_file.get_biggest().to_vec());
+                tbl.set_columnar_tables(col_file.table_count() as u32);
                 snap.mut_columnar_creates().push(tbl);
             }
             false
@@ -1070,6 +1082,10 @@ impl SnapAccessCore {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         self.data.get_all_files()
+    }
+
+    pub fn has_schema_file(&self) -> bool {
+        self.data.schema_file.is_some()
     }
 
     pub fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
@@ -1246,6 +1262,9 @@ impl SnapAccessCore {
         None
     }
 
+    // Get writes with `commit_ts` LARGER than `txn_file.start_ts()`.
+    // These writes are not seen by clients and should be considered as conflicts.
+    // Ref: `SnapAccessCore::get_newer`.
     pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
         if txn_file.is_empty() {
             return None;
@@ -1282,6 +1301,39 @@ impl SnapAccessCore {
             write_iter.next();
         }
         None
+    }
+
+    pub fn check_txn_file_constraint(
+        &self,
+        txn_file: &TxnFile,
+        read_ts: u64,
+    ) -> Option<Vec<u8> /* already_exist_key */> {
+        let mut already_exist_key: Option<Vec<u8>> = None;
+
+        let mut item = Item::new();
+        item.owned_val = Some(vec![]);
+        let cb = |key: InnerKey<'_>| -> bool {
+            item.path = AccessPath::default();
+            item.val = self.get_value(
+                WRITE_CF,
+                key,
+                read_ts,
+                &mut item.path,
+                item.owned_val.as_mut().unwrap(),
+                &[],
+            );
+            // Blob value is not needed here.
+
+            if item.value_len() > 0 {
+                let outer_key = self.data.to_outer_key(key);
+                already_exist_key = Some(outer_key);
+                return false; // Return false to stop iteration.
+            }
+            true
+        };
+
+        txn_file.iter_check_constraint_keys(self.data.data_bound(), cb);
+        already_exist_key
     }
 
     pub fn get_lock_txn_file(&self, start_ts: u64) -> Option<TxnFile> {
@@ -1851,7 +1903,7 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), dfs, &mem_bin, &snap_bin, &master_key, None, txn_chunk_manager)).unwrap();
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), dfs, &mem_bin, &snap_bin, &master_key, None, None, txn_chunk_manager)).unwrap();
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);

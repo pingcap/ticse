@@ -34,7 +34,7 @@ use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
 use test_raftstore::find_peer;
-use tikv::{config::TikvConfig, import::SstImporter};
+use tikv::config::TikvConfig;
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
@@ -59,6 +59,7 @@ const TIKV_WORKER_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10)
 
 const TXN_CHUNK_MGR_GC_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 const TXN_CHUNK_MGR_GC_TTL: ReadableDuration = ReadableDuration::secs(10);
+const TXN_CHUNK_TARGET_BLOCK_ENTRIES: usize = 64;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -298,11 +299,6 @@ impl ServerCluster {
         let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
         let snap = self.get_active_shard(region.id)?.new_snap_access();
         Some(snap)
-    }
-
-    pub fn get_sst_importer(&self, node_id: u16) -> Arc<SstImporter> {
-        let server = self.servers.get(&node_id).unwrap();
-        server.get_sst_importer()
     }
 
     /// Return `None` when peer with specified `store_id` is not found.
@@ -705,6 +701,7 @@ impl ServerCluster {
                     gc_interval: TXN_CHUNK_MGR_GC_INTERVAL,
                     gc_ttl: TXN_CHUNK_MGR_GC_TTL,
                 },
+                txn_chunk_target_block_entries: TXN_CHUNK_TARGET_BLOCK_ENTRIES,
                 ..Default::default()
             };
 

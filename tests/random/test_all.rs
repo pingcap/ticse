@@ -25,6 +25,7 @@ use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
+    sys::SysQuota,
     time::Instant,
     warn,
 };
@@ -163,6 +164,7 @@ fn test_random_all() {
             TIMEOUT,
         ));
     }
+    let load_data_task_timeout = Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 30));
     for _ in 0..LOAD_DATA_CONCURRENCY {
         handles.push(spawn_load_data(
             cluster.get_pd_client(),
@@ -171,6 +173,7 @@ fn test_random_all() {
             security_conf.clone(),
             load_data_config.clone(),
             keyspace_manager.clone(),
+            load_data_task_timeout,
             Duration::from_secs(15),
             TIMEOUT,
         ));
@@ -317,6 +320,7 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
+    let cpu_cores = SysQuota::cpu_cores_quota() as usize;
 
     let big_region_size_keyspaces = (0..initial_keyspace_count as u32)
         .choose_multiple(&mut rng, BIG_REGION_SIZE_KEYSPACE_COUNT);
@@ -355,6 +359,7 @@ fn prepare_cluster(
         conf.kvengine.flush_split_l0 = true;
         conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
         conf.storage.flow_control.enable = true;
+        conf.storage.scheduler_worker_pool_size = cpu_cores;
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
     let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
@@ -410,7 +415,7 @@ fn prepare_cluster(
         initial_keyspace_count * INITIAL_TABLE_COUNT,
         Ordering::Relaxed,
     );
-    let res = block_on(pd_client.split_regions(data_keys));
+    let res = block_on(pd_client.split_regions_with_retry(data_keys, Duration::from_secs(60)));
     if let Err(err) = res {
         warn!("split regions failed: {:?}", err);
     }
