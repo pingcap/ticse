@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use kvengine::dfs::DFSConfig;
+use kvengine::{dfs::DFSConfig, table::sstable::BlockCacheType};
 use pd_client::{
     pd_control,
     pd_control::{OpKind, PdScheduleConfig},
@@ -16,6 +16,7 @@ use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
     oss::prepare_dfs, tidb::*, tikv_worker_cop_url, tpc::*, try_wait_async, ServerCluster,
+    TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -50,7 +51,6 @@ const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(10 * 60); // Recommend to be 10x longer than TIDB_GC_INTERVAL.
 
 const TIKV_WORKERS_COUNT: usize = 2;
-const TIKV_WORKERS_THREADS_COUNT: usize = 2;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -100,6 +100,7 @@ const OPTIMISTIC_TXN_ONLY_ENV_KEY: &str = "OPTIMISTIC_TXN_ONLY";
 // Set env var `REMOTE_COP_MIN_SIZE_ENV_KEY` as 0 to disable remote cop.
 const REMOTE_COP_MIN_SIZE_ENV_KEY: &str = "REMOTE_COP_MIN_SIZE";
 const REMOTE_COP_MIN_SIZE_DEFAULT: usize = 64 * 1024;
+const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
 
 const PREPARE_ONLY_ENV_KEY: &str = "PREPARE_ONLY";
 
@@ -114,14 +115,21 @@ fn test_random_with_tidb() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
+    let mut rng = thread_rng();
 
-    let enable_inner_key_off: bool = thread_rng().gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
+    let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
     let remote_cop_min_size: usize = std::env::var(REMOTE_COP_MIN_SIZE_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(REMOTE_COP_MIN_SIZE_DEFAULT);
+    let block_cache_type = if rng.gen_ratio(1, 5) {
+        BlockCacheType::Moka
+    } else {
+        BlockCacheType::Quick
+    };
     info!("switches";
         "enable_inner_key_off" => enable_inner_key_off,
         "remote_cop_min_size" => remote_cop_min_size,
+        "block_cache_type" => ?block_cache_type,
     );
 
     // Prepare.
@@ -135,6 +143,7 @@ fn test_random_with_tidb() {
         INITIAL_KEYSPACE_COUNT,
         enable_inner_key_off,
         remote_cop_min_size,
+        block_cache_type,
         Some(&tc),
     );
     let pd_client = cluster.get_pd_client_ext();
@@ -455,6 +464,7 @@ fn prepare_cluster(
     initial_keyspace_count: usize,
     enable_inner_key_off: bool,
     remote_cop_min_size: usize,
+    block_cache_type: BlockCacheType,
     tc: Option<&TidbCluster>,
 ) -> ServerCluster {
     let mut rng = rand::thread_rng();
@@ -483,6 +493,7 @@ fn prepare_cluster(
         conf.security = security_conf.clone();
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
+        conf.kvengine.block_cache_type = block_cache_type;
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
         conf.gc.enable_safe_point_v2 = true;
@@ -500,7 +511,14 @@ fn prepare_cluster(
         None => PdWrapper::new_test(1, security_conf, None),
     };
     let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
-    cluster.start_tikv_workers(TIKV_WORKERS_COUNT, TIKV_WORKERS_THREADS_COUNT, true);
+    cluster.start_tikv_workers(
+        TIKV_WORKERS_COUNT,
+        TikvWorkerOptions {
+            cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+            cop_block_cache_type: block_cache_type,
+            ..Default::default()
+        },
+    );
     cluster.wait_region_replicated(&[], 3);
 
     let mut keyspaces: Vec<u32> = vec![];
