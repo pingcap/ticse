@@ -12,7 +12,7 @@ use std::{
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
-use moka::{future::Cache as AsyncCache, sync::SegmentedCache};
+use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
@@ -44,25 +44,14 @@ impl Deref for SsTable {
 }
 
 impl SsTable {
-    pub fn new(
+    #[maybe_async::both]
+    pub async fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache.into(), encryption_key)?;
-        Ok(Self {
-            core: Arc::new(core),
-        })
-    }
-
-    pub async fn new_async(
-        file: Arc<dyn File>,
-        cache: Option<AsyncCache<BlockCacheKey, Bytes>>,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<Self> {
-        let size = file.size();
-        let core = SsTableCore::new_async(file, 0, size, cache.into(), encryption_key).await?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_key).await?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -381,33 +370,14 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        match &self.cache {
-            Cache::Async(cache) => {
-                let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-                if fill_cache {
-                    let init = async {
-                        crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                        self.read_block_from_file_async(addr, length, buf, decryption_buf)
-                            .await
-                    };
-                    return cache
-                        .try_get_with(cache_key, init)
-                        .await
-                        .map_err(|err| err.as_ref().clone());
-                }
-                if let Some(block) = cache.get(&cache_key) {
-                    return Ok(block);
-                }
-                crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                self.read_block_from_file_async(addr, length, buf, decryption_buf)
-                    .await
-            }
-            Cache::None => {
-                self.read_block_from_file_async(addr, length, buf, decryption_buf)
-                    .await
-            }
-            Cache::Sync(_) => panic!("unexpected sync cache"),
-        }
+        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        self.cache
+            .try_get_with_ext_async(
+                cache_key,
+                self.read_block_from_file_async(addr, length, buf, decryption_buf),
+                fill_cache,
+            )
+            .await
     }
 
     #[maybe_async::both]
@@ -913,6 +883,22 @@ impl BlockCache {
                 init.await
             }
             Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
+        }
+    }
+
+    pub async fn try_get_with_ext_async(
+        &self,
+        key: BlockCacheKey,
+        init: impl Future<Output = Result<Bytes>>,
+        fill_cache: bool,
+    ) -> Result<Bytes> {
+        if fill_cache {
+            self.try_get_with_async(key, init).await
+        } else if let Some(block) = self.get(&key) {
+            Ok(block)
+        } else {
+            self.report_cache_miss();
+            init.await
         }
     }
 
