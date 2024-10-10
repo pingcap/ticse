@@ -835,6 +835,14 @@ impl<'a> PeerMsgHandler<'a> {
                     target_region.get_peers()
                 ));
             }
+            if let Some(source_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() {
+                if !source_meta.unconverted_l0s.is_empty() {
+                    return Err(box_err!(
+                        "failed to merge source region with {} unconverted l0s",
+                        source_meta.unconverted_l0s.len()
+                    ));
+                }
+            }
             let id = self.region_id();
             let version = msg.get_header().get_region_epoch().get_version();
             let target_id = target_region.get_id();
@@ -2136,6 +2144,18 @@ impl<'a> PeerMsgHandler<'a> {
                         "{}: {}",
                         tag,
                         MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG
+                    ));
+                }
+                if !source_meta.unconverted_l0s.is_empty() {
+                    let tag = self.peer.tag();
+                    info!("{} fail to schedule merge: source region has unconverted l0s", tag;
+                        "target" => ?expect_region,
+                        "txn_file_locks" => ?source_meta.txn_file_locks(),
+                    );
+                    return Err(box_err!(
+                        "{}: {}",
+                        tag,
+                        "failed to merge source region with unconverted l0s"
                     ));
                 }
             }
