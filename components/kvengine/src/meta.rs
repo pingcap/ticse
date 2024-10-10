@@ -40,8 +40,7 @@ pub struct ShardMeta {
     /// file.
     ///
     /// Note: if meta is not initial flushed, the data persisted log index
-    /// should be got from parent. Use `ShardMeta::data_persisted_log_index`
-    /// instead.
+    /// should be got from parent. Use `ShardMeta::data_persisted_log_index`.
     pub data_sequence: u64,
 
     /// `max_ts` is the max ts in all sst files.
@@ -1056,12 +1055,13 @@ impl ShardMeta {
 
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
         let tag = self.tag();
+        let current_seq = self.txn_file_locks.seq();
 
         debug_assert!(
-            self.txn_file_locks.seq() < log_index,
+            current_seq < log_index,
             "{} duplicated merge txn file ref, seq {}, log_index {}, wb_ref {:?}",
             tag,
-            self.txn_file_locks.seq(),
+            current_seq,
             log_index,
             wb_ref
         );
@@ -1071,11 +1071,12 @@ impl ShardMeta {
                 .insert(log_index, wb_ref.start_ts, wb_ref.get_lock_val_prefix());
         } else {
             let existed = self.txn_file_locks.remove(log_index, wb_ref.start_ts);
-            debug_assert!(
-                existed,
-                "{} unexpected txn not existed, wb_ref {:?}, log_index {}, current locks {:?}",
-                tag, wb_ref, log_index, self.txn_file_locks
-            );
+            if !existed {
+                warn!(
+                    "{} unexpected txn not existed, wb_ref {:?}, log_index {}, last_seq {}, current locks {:?}",
+                    tag, wb_ref, log_index, current_seq, self.txn_file_locks
+                );
+            }
         }
         debug!("{} ShardMeta merge txn file ref", tag;
             "wb_ref" => ?wb_ref,
@@ -1097,12 +1098,6 @@ impl ShardMeta {
             shard.get_data().get_lock_txn_files(),
         );
         debug!("{} recover txn file locks from shard", self.tag(); "locks" => ?self.txn_file_locks);
-    }
-
-    #[inline]
-    pub fn recover_txn_file_locks_from_parent(&mut self, parent: &ShardMeta) {
-        self.txn_file_locks = parent.txn_file_locks.clone();
-        info!("{} recover txn file locks from parent", self.tag(); "locks" => ?self.txn_file_locks);
     }
 }
 

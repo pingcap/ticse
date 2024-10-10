@@ -529,7 +529,6 @@ pub struct BackupShard {
     pub meta: ShardMeta,
     pub(crate) raw_meta: Option<pb::ChangeSet>, // used for kv engine recovery only.
     raft_state: RaftState,
-    parent: Option<Box<BackupShard>>,
 }
 
 impl fmt::Debug for BackupShard {
@@ -605,9 +604,6 @@ struct AlignedRegion {
     target_region: RawRegion,
     backup_shards_id: Vec<u64>,
 }
-
-// region_id -> peer_id
-type RegionPeers = HashMap<u64 /* region_id */, u64 /* peer_id */>;
 
 pub struct BackupCluster {
     tag: String,
@@ -1040,11 +1036,11 @@ impl BackupCluster {
         rf: &RfEngine,
         keyspace_start: &[u8],
         keyspace_end: &[u8],
-        region_peers: &RegionPeers,
     ) -> Result<Vec<BackupShard>> {
+        let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
         let mut first_inner_key_off = None;
-        for (&region_id, &peer_id) in region_peers {
+        for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
             }
@@ -1068,27 +1064,17 @@ impl BackupCluster {
                     first_inner_key_off = Some(snap.inner_key_off);
                 }
 
-                let shard = Self::create_backup_shard(
-                    rf,
-                    store_id,
-                    region_id,
-                    peer_id,
-                    meta,
-                    region_peers,
-                )?;
+                let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
                 prefix_shards.push(shard);
             }
         }
         Ok(prefix_shards)
     }
 
-    fn collect_full_shards(
-        store_id: u64,
-        rf: &RfEngine,
-        region_peers: &RegionPeers,
-    ) -> Result<Vec<BackupShard>> {
+    fn collect_full_shards(store_id: u64, rf: &RfEngine) -> Result<Vec<BackupShard>> {
+        let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
-        for (&region_id, &peer_id) in region_peers {
+        for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
             }
@@ -1104,8 +1090,7 @@ impl BackupCluster {
             };
             assert_eq!(region_id, meta.shard_id);
 
-            let shard =
-                Self::create_backup_shard(rf, store_id, region_id, peer_id, meta, region_peers)?;
+            let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
             prefix_shards.push(shard);
         }
         Ok(prefix_shards)
@@ -1121,7 +1106,6 @@ impl BackupCluster {
         region_id: u64,
         peer_id: u64,
         mut meta: kvenginepb::ChangeSet,
-        region_peers: &RegionPeers,
     ) -> Result<BackupShard> {
         // Fix backups before pull/1732 in which the `data_sequence` in meta is not
         // correct.
@@ -1147,45 +1131,9 @@ impl BackupCluster {
                 store_id, region_id, peer_id, states
             );
 
-            let err_msg = format!(
-                "failed to load peer raft state, store_id: {}, region_id: {} peer_id: {}",
-                store_id, region_id, peer_id,
-            );
-            debug_assert!(false, "{}", err_msg);
-            box_err!("{}", err_msg)
+            box_err!("failed to load peer raft state, store_id: {}, region_id: {} peer_id: {}",
+                store_id, region_id, peer_id)
         })?;
-
-        let parent = if meta.has_parent() {
-            let parent_meta = meta.get_parent();
-            let Some(&parent_peer_id) = region_peers.get(&parent_meta.shard_id) else {
-                error!(
-                    "parent peer not found, store_id: {}, meta {:?}, parent: {:?}",
-                    store_id, meta, parent_meta
-                );
-
-                let err_msg = format!("parent peer not found, region id: {}", parent_meta.shard_id);
-                debug_assert!(false, "{}", err_msg);
-                return Err(box_err!("{}", err_msg));
-            };
-            let parent = Self::create_backup_shard(
-                rf,
-                store_id,
-                parent_meta.shard_id,
-                parent_peer_id,
-                parent_meta.clone(),
-                region_peers,
-            )?;
-            info!("create parent shard";
-                "store_id" => store_id,
-                "region_id" => parent.region_id,
-                "peer_id" => parent_peer_id,
-                "meta" => ?parent_meta,
-                "shard" => ?parent,
-            );
-            Some(Box::new(parent))
-        } else {
-            None
-        };
 
         let shard = BackupShard {
             region_id,
@@ -1195,7 +1143,6 @@ impl BackupCluster {
             meta: ShardMeta::new(rf.get_engine_id(), &meta),
             raw_meta: Some(meta),
             raft_state,
-            parent,
         };
         debug!(
             "create_backup_shard: raft_last_index {:?}, {:?}",
@@ -1211,22 +1158,18 @@ impl BackupCluster {
         let mut retry = 0_usize;
         let is_full_range = self.is_full_range();
         loop {
-            let mut store_region_peers: HashMap<u64 /* store_id */, RegionPeers> = HashMap::new();
             let mut all_shards = HashMap::new();
             for (&store_id, rf_engine) in &self.raft_engines {
-                let region_peers = rf_engine.get_region_peer_map();
                 let store_shards = if is_full_range {
-                    Self::collect_full_shards(store_id, rf_engine, &region_peers)?
+                    Self::collect_full_shards(store_id, rf_engine)?
                 } else {
                     Self::collect_keyspace_shards(
                         store_id,
                         rf_engine,
                         &self.keyspace_start,
                         &self.keyspace_end,
-                        &region_peers,
                     )?
                 };
-                store_region_peers.insert(store_id, region_peers);
                 all_shards.insert(store_id, store_shards);
             }
 
@@ -1237,7 +1180,7 @@ impl BackupCluster {
                 return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
             }
 
-            match self.get_leader_shards_and_preprocess(all_shards, store_region_peers)? {
+            match self.get_leader_shards_and_preprocess(all_shards)? {
                 (_, true) => {
                     if retry > 20 {
                         // Should never happen. Just a safe guard to avoid infinite loop.
@@ -1366,7 +1309,6 @@ impl BackupCluster {
     fn get_leader_shards_and_preprocess(
         &self,
         all_shards: HashMap<u64, Vec<BackupShard>>,
-        store_region_peers: HashMap<u64 /* store_id */, RegionPeers>,
     ) -> Result<(
         HashMap<u64, BackupShard>, // leader_shards, shard_id -> BackupShard
         bool,                      // has_new_peer
@@ -1425,7 +1367,7 @@ impl BackupCluster {
                     shard.raft_state.get_last_preprocessed_index()
                 );
                 let rf_engine = self.raft_engines.get(&shard.store_id).unwrap();
-                if self.preprocess_shard(rf_engine, shard, &store_region_peers, true)? {
+                if self.preprocess_shard(rf_engine, shard)? {
                     has_new_peer = true;
                 }
             }
@@ -1500,26 +1442,7 @@ impl BackupCluster {
         &self,
         rf_engine: &RfEngine,
         old_shard: &mut BackupShard,
-        store_region_peers: &HashMap<u64 /* store_id */, RegionPeers>,
-        apply: bool,
     ) -> Result<bool /* has_new_peer */> {
-        // Need to preprocess parent first when `old_shard` is not initial flushed.
-        if !old_shard.meta.initial_flushed() {
-            let parent = old_shard.parent.as_mut().unwrap();
-
-            // Parent has txn file locks only for merge. So the region id must be the same.
-            // If we have other memory fields to recover, the judgement may need to be
-            // changed.
-            if parent.region_id == old_shard.region_id {
-                // Should not apply to rf_engine.
-                // Update memory fields of `ShardMeta` only.
-                self.preprocess_shard(rf_engine, parent.as_mut(), store_region_peers, false)?;
-                old_shard
-                    .meta
-                    .recover_txn_file_locks_from_parent(&parent.meta);
-            }
-        }
-
         let mut preprocessor = PeerPreprocessor::new(rf_engine, old_shard);
 
         // Get raft logs.
@@ -1577,15 +1500,6 @@ impl BackupCluster {
         }
 
         // Apply to rf_engine
-        if !apply {
-            info!(
-                "Keyspace {} preprocessed shard (no apply) {}: {:?}",
-                self.tag(),
-                old_shard.tag(),
-                old_shard,
-            );
-            return Ok(false);
-        }
         preprocess_ref
             .raft_state
             .set_last_preprocessed_index(*preprocess_ref.preprocessed_index);
@@ -1601,7 +1515,6 @@ impl BackupCluster {
             old_shard.region_id,
             peer_id,
             meta,
-            store_region_peers.get(&old_shard.store_id).unwrap(),
         )?;
         info!(
             "Keyspace {} preprocessed shard {}, old {:?}, new {:?}",
@@ -2576,8 +2489,13 @@ impl PeerPreprocessor {
         // Set `preprocessed_index` to the `data_sequence` to replay from last flush and
         // restore memory-based fields of `ShardMeta`.
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1680.
-        // And it's not using `ShardMeta::data_persisted_log_index` because we restore
-        // parent meta first. See `preprocess_shard`.
+        //
+        // Also note that when the shard is not yet initial flushed, in theory we should
+        // preprocess from parent. But the only memory field `txn_file_locks` so far is
+        // used for ignore split/merge, which will not happen when the shard is not
+        // initial flushed. So currently we do not preprocess from parent for
+        // simplicity.
+        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1862.
         let preprocessed_index = shard.meta.data_sequence;
 
         Self {
