@@ -2,10 +2,14 @@
 
 mod copr;
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use api_version::ApiV2;
 use bytes::Buf;
+use dashmap::DashMap;
 use hyper::Body;
 use kvengine::{
     dfs,
@@ -16,6 +20,7 @@ use kvengine::{
             build_schema_file, new_int_handle_column_info, new_txn_id_column_info,
             new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
         },
+        sstable::BlockCache,
     },
     SnapAccess, WRITE_CF,
 };
@@ -87,7 +92,7 @@ fn test_schema_file() {
         || "failed to wait schema file".to_string(),
     );
 
-    // test schema_file will be convert to tombstone if not longer overlap.
+    // test schema_file will be set to None if not longer overlap.
     let new_schemas = build_schemas(vec![table_ids[1]]);
     let new_schema_version = 11;
     let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas);
@@ -103,21 +108,15 @@ fn test_schema_file() {
     must_wait(
         || {
             let mut shard_with_schema_file_ids = vec![];
-            let mut tombstone_count = 0;
             for &id_ver in &all_ids_vers {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 if shard.get_schema_file().is_some() {
                     let schema_file_id = shard.get_schema_file().unwrap().get_file_id();
-                    if schema_file_id == 0 {
-                        tombstone_count += 1;
-                    } else {
-                        shard_with_schema_file_ids.push(schema_file_id);
-                    }
+                    shard_with_schema_file_ids.push(schema_file_id);
                 }
             }
             shard_with_schema_file_ids.len() == 1
                 && shard_with_schema_file_ids[0] == new_schema_file_id
-                && tombstone_count == 1
         },
         10,
         || "failed to wait schema file".to_string(),
@@ -217,7 +216,7 @@ fn test_covert_row_to_columnar() {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     let snap_version = shard.get_snap_version();
                     let columnar_snap_version = shard.get_columnar_snap_version();
-                    if snap_version == columnar_snap_version && columnar_snap_version >= 29 {
+                    if snap_version == columnar_snap_version {
                         shard_id = Some(id_ver.id);
                         return true;
                     }
@@ -338,7 +337,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     let snap_version = shard.get_snap_version();
                     let columnar_snap_version = shard.get_columnar_snap_version();
-                    if snap_version == columnar_snap_version && columnar_snap_version >= 29 {
+                    if snap_version == columnar_snap_version {
                         return true;
                     }
                 }
@@ -382,6 +381,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     delegate_resp
         .merge_from_bytes(&snapshot_from_remote)
         .unwrap();
+    let schema_files = Arc::new(DashMap::new());
     let snap_access = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
@@ -390,10 +390,13 @@ fn test_get_snapshot_from_leader_by_status_api() {
             delegate_resp.get_mem_table_data(),
             delegate_resp.get_snapshot(),
             &master_key,
-            None,
+            BlockCache::None,
+            Some(schema_files.clone()),
             kvengine.get_txn_chunk_manager(),
         ))
         .unwrap();
+    assert!(snap_access.has_schema_file());
+    assert!(schema_files.contains_key(&schema_file_id));
 
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
     iter.rewind();

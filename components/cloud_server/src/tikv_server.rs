@@ -12,6 +12,7 @@
 //! explicitly stopped. We keep these components in the `TiKVServer` struct.
 
 use std::{
+    cell::RefCell,
     env, fmt,
     fs::{self, File},
     net::SocketAddr,
@@ -22,6 +23,7 @@ use std::{
 };
 
 use api_version::{dispatch_api_version, KvFormat};
+use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::from_rocks_compression_type;
 use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
@@ -39,6 +41,7 @@ use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
 };
+use nix::NixPath;
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{pd_control::PdControl, PdClient, RpcClient, INVALID_ID};
 use protobuf::Message;
@@ -59,6 +62,7 @@ use rfstore::{
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
+use sysinfo::{DiskExt, System as Sys, SystemExt};
 use tikv::{
     config::{ConfigController, TikvConfig},
     coprocessor, coprocessor_v2,
@@ -77,7 +81,7 @@ use tikv::{
 use tikv_kv::Engine;
 use tikv_util::{
     check_environment_variables,
-    config::{ensure_dir_exist, ReadableDuration, VersionTrack},
+    config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
     get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
@@ -105,6 +109,8 @@ const DEFAULT_METRICS_FLUSH_INTERVAL: Duration = Duration::from_millis(10_000);
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
 const PD_CLIENT_RETRY_COUNT: usize = 10;
+const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
+const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
 /// A complete TiKV server.
 pub struct TikvServer {
@@ -203,10 +209,9 @@ impl TikvServer {
 
         let dfs_conf = &config.dfs;
         let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
-            || dfs_conf.s3_endpoint == "local"
         {
-            let local_path = PathBuf::from(&config.storage.data_dir).join(Path::new("local"));
-            Arc::new(kvengine::dfs::LocalFs::new(&local_path))
+            let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
+            Arc::new(builtin_dfs)
         } else if dfs_conf.s3_endpoint == "memory" {
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
@@ -237,12 +242,14 @@ impl TikvServer {
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+        let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
             dfs,
             io_rate_limiter.clone(),
             store_limiter,
+            master_key,
             security_mgr.clone(),
         );
 
@@ -773,7 +780,7 @@ impl TikvServer {
         let engines = self.engines.as_ref().unwrap();
 
         // Import SST service.
-        let import_service = ImportSstService::new(
+        let (import_service, threads_pool) = ImportSstService::new(
             self.config.import.clone(),
             self.config.raft_store.raft_entry_max_size,
             self.router.clone(),
@@ -787,6 +794,8 @@ impl TikvServer {
         {
             fatal!("failed to register import service");
         }
+        self.to_stop
+            .push(Box::new(RefCell::new(Some(threads_pool))));
 
         // Lock manager.
         if servers
@@ -972,6 +981,10 @@ impl TikvServer {
         )
     }
 
+    pub fn kv_engine_path(conf: &TikvConfig) -> PathBuf {
+        PathBuf::from(conf.storage.data_dir.clone()).join(Path::new("db"))
+    }
+
     // This method is also used by cse-ctl for cluster restore.
     pub fn init_kv_engine(
         pd: Arc<dyn PdClient>,
@@ -982,13 +995,14 @@ impl TikvServer {
         meta_iter: &mut impl kvengine::MetaIterator,
         recoverer: impl kvengine::RecoverHandler + 'static,
         for_restore: bool,
+        master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> kvengine::Result<(
         kvengine::Engine,
         mpsc::Sender<StoreMsg>,
         mpsc::Receiver<StoreMsg>,
     )> {
-        let kv_engine_path = PathBuf::from(&conf.storage.data_dir).join(Path::new("db"));
+        let kv_engine_path = Self::kv_engine_path(conf);
         let mut kv_opts = kvengine::Options::default();
         let total_mem = SysQuota::memory_limit_in_bytes();
         let capacity = match conf.storage.block_cache.capacity {
@@ -1062,7 +1076,6 @@ impl TikvServer {
         if conf.gc.enable_safe_point_v2 {
             opt_ks_gc_sp_cache = Some(pd.get_keyspace_gc_safepoint_v2_cache());
         }
-        let master_key = dfs.get_runtime().block_on(conf.security.new_master_key());
         let kv_engine = kvengine::Engine::open(
             dfs,
             opts,
@@ -1086,8 +1099,10 @@ impl TikvServer {
         dfs: Arc<dyn Dfs>,
         rate_limiter: Arc<IoRateLimiter>,
         store_limiter: Arc<StoreLimiter>,
+        master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> Engines {
+        Self::check_disk_capacity_on_k8s(&conf.storage.data_dir);
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
         let black_list_regions = panic_regions
             .into_iter()
@@ -1117,6 +1132,7 @@ impl TikvServer {
             &mut meta_iter,
             recoverer,
             false,
+            master_key,
             security_mgr,
         )
         .unwrap();
@@ -1126,6 +1142,43 @@ impl TikvServer {
             (sender, receiver),
             meta_iter.take_black_list(),
         )
+    }
+
+    // check the system disk capacity on k8s.
+    // It is used to avoid the situation that the local disk is not mounted before
+    // pod start.
+    fn check_disk_capacity_on_k8s(data_dir: &str) {
+        if env::var(ENV_K8S_HOST).is_err() {
+            // It is not running on K8S, skip disk capacity check.
+            return;
+        }
+        let data_path = PathBuf::from(data_dir);
+        let sys = Sys::new_all();
+        // find the mounted disk of the data dir.
+        let mut data_disk = None;
+        let mut mount_point_len = 0;
+        for disk in sys.disks() {
+            let mp = disk.mount_point();
+            if data_path.starts_with(mp) && mp.len() > mount_point_len {
+                data_disk = Some(disk);
+                mount_point_len = mp.len();
+            }
+        }
+        match data_disk {
+            Some(disk) => {
+                let total_space = disk.total_space();
+                if total_space < K8S_MIN_DISK_CAPACITY {
+                    fatal!(
+                        "insufficient disk space for k8s deploy, at least {} bytes required, but got {} bytes",
+                        K8S_MIN_DISK_CAPACITY,
+                        total_space
+                    );
+                }
+            }
+            None => {
+                fatal!("Unable to find the disk for data directory: {}", data_dir);
+            }
+        }
     }
 
     fn load_panic_regions<P: AsRef<Path>>(data_dir: P) -> Vec<(u64, usize)> {
@@ -1391,5 +1444,16 @@ impl Stop for Worker {
 impl<T: fmt::Display + Send + 'static> Stop for LazyWorker<T> {
     fn stop(self: Box<Self>) {
         self.stop_worker();
+    }
+}
+
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
+    fn stop(self: Box<Self>) {
+        self.borrow_mut()
+            .take()
+            .unwrap()
+            .shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     }
 }

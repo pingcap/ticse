@@ -17,7 +17,6 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
-use moka::sync::SegmentedCache;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
@@ -31,7 +30,7 @@ use crate::{
         file::InMemFile,
         memtable::{self, CfTable},
         search,
-        sstable::{BlockCacheKey, L0Table, SsTable},
+        sstable::{BlockCache, L0Table, SsTable},
         BoundedDataSet, DataBound, InnerKey, TxnFile,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -278,7 +277,8 @@ impl Shard {
         mut mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
         master_key: &MasterKey,
-        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        block_cache: BlockCache,
+        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
@@ -301,6 +301,12 @@ impl Shard {
             for columnar in snap.get_columnar_creates() {
                 ids.insert(columnar.id, FileMeta::from_table(columnar));
             }
+            if snap.has_schema_meta() {
+                ids.insert(
+                    snap.get_schema_meta().get_file_id(),
+                    FileMeta::from_schema_meta(),
+                );
+            }
             if !ignore_lock {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
@@ -317,6 +323,13 @@ impl Shard {
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in &ids {
+            if fm.is_schema_file() && schema_files.is_some() {
+                if let Some(schema_file) = schema_files.as_ref().unwrap().get(&id) {
+                    cs.set_schema_file(Some(schema_file.clone()));
+                    continue;
+                }
+            }
+
             let fs = dfs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
@@ -335,6 +348,11 @@ impl Shard {
                 Ok((id, fm, data)) => {
                     let file = Arc::new(InMemFile::new(id, data));
                     cs.add_file(id, file, &fm, block_cache.clone(), encryption_key.clone())?;
+                    if fm.is_schema_file() {
+                        if let Some(schema_files) = schema_files.as_ref() {
+                            schema_files.insert(id, cs.get_schema_file().unwrap());
+                        }
+                    }
                 }
                 Err(err) => {
                     error!("prefetch failed {:?}", &err);
@@ -874,14 +892,16 @@ impl Shard {
                 data.get_columnar_level_stats(0).columnar_size as f64 / self.opt.base_size as f64;
             let col_l1_score = data.get_columnar_level_stats(1).columnar_size as f64
                 / (10 * self.opt.base_size) as f64;
-            if data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
-                || (col_l0_score >= col_l1_score && col_l0_score > 1.0)
+            if data.schema_file.is_some()
+                && (data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
+                    || (col_l0_score >= col_l1_score && col_l0_score > 1.0))
             {
                 Some(CompactionPriority::ColumnarL0 {
                     score: col_l0_score,
                 })
-            } else if data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
-                || (col_l0_score < col_l1_score && col_l1_score > 1.0)
+            } else if data.schema_file.is_some()
+                && (data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
+                    || (col_l0_score < col_l1_score && col_l1_score > 1.0))
             {
                 Some(CompactionPriority::ColumnarL1 {
                     score: col_l1_score,
@@ -2303,6 +2323,10 @@ impl ShardRange {
 
     pub(crate) fn prefix(&self) -> &[u8] {
         &self.outer_start[..self.inner_key_off]
+    }
+
+    pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {
+        [self.prefix(), inner_key.deref()].concat()
     }
 }
 
