@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicU16, Ordering::Relaxed},
         Arc, Mutex,
@@ -34,7 +34,7 @@ use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
 use test_raftstore::find_peer;
-use tikv::{config::TikvConfig, import::SstImporter};
+use tikv::config::TikvConfig;
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
@@ -59,6 +59,7 @@ const TIKV_WORKER_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10)
 
 const TXN_CHUNK_MGR_GC_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 const TXN_CHUNK_MGR_GC_TTL: ReadableDuration = ReadableDuration::secs(10);
+const TXN_CHUNK_TARGET_BLOCK_ENTRIES: usize = 64;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -132,13 +133,13 @@ impl ServerCluster {
         self.dfs.clone()
     }
 
-    fn prepare_dfs(config: &TikvConfig) -> Arc<dyn Dfs> {
+    fn prepare_dfs(config: &TikvConfig, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> {
         let dfs_conf = &config.dfs;
         if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
             || dfs_conf.s3_endpoint == "local"
         {
-            let local_path = PathBuf::from(&config.storage.data_dir).join(Path::new("local"));
-            Arc::new(kvengine::dfs::LocalFs::new(&local_path))
+            let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
+            Arc::new(builtin_dfs)
         } else if dfs_conf.s3_endpoint == "memory" {
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
@@ -169,7 +170,9 @@ impl ServerCluster {
         std::fs::create_dir_all(&config.storage.data_dir).unwrap();
         let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
         config.server.cluster_id = pd_client.get_cluster_id().unwrap();
-        let dfs = self.dfs.get_or_insert_with(|| Self::prepare_dfs(&config));
+        let dfs = self
+            .dfs
+            .get_or_insert_with(|| Self::prepare_dfs(&config, pd_client.clone()));
         let mut server = TikvServer::setup(
             config,
             self.security_mgr.clone(),
@@ -298,11 +301,6 @@ impl ServerCluster {
         let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
         let snap = self.get_active_shard(region.id)?.new_snap_access();
         Some(snap)
-    }
-
-    pub fn get_sst_importer(&self, node_id: u16) -> Arc<SstImporter> {
-        let server = self.servers.get(&node_id).unwrap();
-        server.get_sst_importer()
     }
 
     /// Return `None` when peer with specified `store_id` is not found.
@@ -705,6 +703,7 @@ impl ServerCluster {
                     gc_interval: TXN_CHUNK_MGR_GC_INTERVAL,
                     gc_ttl: TXN_CHUNK_MGR_GC_TTL,
                 },
+                txn_chunk_target_block_entries: TXN_CHUNK_TARGET_BLOCK_ENTRIES,
                 ..Default::default()
             };
 
@@ -748,7 +747,6 @@ pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> Tik
     config.server.status_addr = node_status_addr(node_id);
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
-    config.dfs.s3_endpoint = "memory".to_string();
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
     config.raft_store.raft_election_timeout_ticks = 10;

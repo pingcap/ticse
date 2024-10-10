@@ -904,6 +904,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "builtin_dfs"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "http",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "pd_client",
+ "rand 0.8.5",
+ "slog",
+ "slog-global",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1269,9 +1289,8 @@ dependencies = [
  "api_version",
  "async-stream 0.2.0",
  "backtrace",
- "backup",
+ "builtin_dfs",
  "bytes",
- "cdc",
  "chrono",
  "clap 2.33.0",
  "cloud_encryption",
@@ -3660,6 +3679,7 @@ dependencies = [
 name = "kvengine"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "aws",
@@ -3676,7 +3696,6 @@ dependencies = [
  "dashmap 4.0.2",
  "dyn-clone",
  "engine_panic",
- "engine_rocks",
  "engine_traits",
  "fail 0.5.0",
  "farmhash",
@@ -3705,7 +3724,6 @@ dependencies = [
  "quick-xml 0.23.1",
  "rand 0.8.5",
  "regex",
- "rocksdb",
  "rstest",
  "rusoto_core",
  "rusoto_credential",
@@ -6147,7 +6165,6 @@ dependencies = [
  "derivative",
  "dyn-clone",
  "encryption",
- "engine_rocks",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -7821,6 +7838,7 @@ dependencies = [
  "api_version",
  "async-stream 0.2.0",
  "bstr",
+ "builtin_dfs",
  "bytes",
  "chrono",
  "cloud_server",
@@ -8057,6 +8075,7 @@ dependencies = [
  "criterion-cpu-time",
  "criterion-perf-events",
  "crossbeam",
+ "dashmap 4.0.2",
  "encryption",
  "engine_rocks",
  "engine_rocks_helper",

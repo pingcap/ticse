@@ -24,6 +24,7 @@ use std::{
 
 use ::load_data::task::{LoadDataConfig, ResourceGroupConfig};
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
+use dashmap::DashMap;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     table::ChecksumType,
@@ -218,7 +219,7 @@ fn start_server(
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
-    let txn_chunk_handler = Arc::new(TxnChunkHandler::default());
+    let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_entries));
 
     let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
 
@@ -245,6 +246,7 @@ fn start_server(
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         block_cache,
+        schema_files: Some(Arc::new(DashMap::new())),
         worker_limiter,
         txn_chunk_manager,
     });
@@ -536,7 +538,9 @@ pub struct Config {
     pub checksum_type: ChecksumType,
     pub worker_limiter: WorkerLimiterConfig,
     pub schema_manager: SchemaManagerConfig,
+
     pub txn_chunk_manager: TxnChunkManagerConfig,
+    pub txn_chunk_target_block_entries: usize,
 }
 
 impl Default for Config {
@@ -560,10 +564,11 @@ impl Default for Config {
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
             enable_load_data_check_point: false,
-            checksum_type: ChecksumType::Crc32c,
+            checksum_type: ChecksumType::Crc32,
             worker_limiter: WorkerLimiterConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
+            txn_chunk_target_block_entries: txn_chunk::TARGET_BLOCK_ENTRIES_DEF,
         }
     }
 }
