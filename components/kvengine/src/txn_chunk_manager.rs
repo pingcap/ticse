@@ -16,7 +16,6 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::DashMap;
 use futures::executor::block_on;
-use moka::sync::SegmentedCache;
 use regex::Regex;
 use tikv_util::{box_err, config::ReadableDuration, time::Instant};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
@@ -28,7 +27,7 @@ use crate::{
     table,
     table::{
         file::{InMemFile, LocalFile},
-        sstable::BlockCacheKey,
+        sstable::BlockCache,
         txn_file::TxnChunk,
         TxnCtx, TxnFile, TxnFileId,
     },
@@ -46,7 +45,7 @@ impl TxnChunkManager {
     pub fn new(
         local_path: Option<PathBuf>,
         dfs: Arc<dyn Dfs>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         worker_pool: WorkerPool,
         config: TxnChunkManagerConfig,
     ) -> Self {
@@ -138,7 +137,7 @@ pub struct TxnChunkManagerCore {
     local_path: Option<PathBuf>,
     dfs: Arc<dyn Dfs>,
     txn_chunks: Arc<DashMap<u64, TxnChunkEntry>>,
-    cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+    cache: BlockCache,
     worker_pool: WorkerPool,
 }
 
@@ -353,6 +352,31 @@ impl TxnChunkManagerCore {
         Ok(txn_chunk)
     }
 
+    pub fn write_local_chunk(&self, chunk_id: u64, file_data: Bytes) -> Result<()> {
+        if self.local_path.is_none() {
+            return Err(Error::Other(box_err!("local_path is None")));
+        }
+        let local_file_path = self.local_file_path(chunk_id).unwrap();
+        if !local_file_path.exists() {
+            let local_path = self.local_path.as_ref().unwrap();
+            let txn_file_tmp_path = local_path.join(Self::tmp_file_name(chunk_id));
+            fs::write(&txn_file_tmp_path, file_data.chunk())
+                .table_ctx(chunk_id, "write_local_chunk")?;
+            fs::rename(&txn_file_tmp_path, &local_file_path)
+                .table_ctx(chunk_id, "rename_local_chunk")?;
+        }
+        Ok(())
+    }
+
+    pub fn read_local_chunk(&self, chunk_id: u64) -> Result<Bytes> {
+        if self.local_path.is_none() {
+            return Err(Error::Other(box_err!("local_path is None")));
+        }
+        let local_file_path = self.local_file_path(chunk_id).unwrap();
+        let data = fs::read(local_file_path).table_ctx(chunk_id, "read_local_chunk")?;
+        Ok(data.into())
+    }
+
     pub fn all_chunks_exists(&self, chunk_ids: &[u64]) -> bool {
         for chunk_id in chunk_ids {
             if let Some(entry) = self.txn_chunks.get(chunk_id) {
@@ -520,8 +544,7 @@ mod tests {
     use super::*;
     use crate::{
         dfs::InMemFs,
-        table::{NoPrefixKey, TxnChunkBuilder, OP_PUT},
-        BLOCK_CACHE_KEY_SIZE,
+        table::{sstable::BlockCacheType, NoPrefixKey, TxnChunkBuilder, OP_PUT},
     };
 
     #[rstest]
@@ -530,14 +553,11 @@ mod tests {
     fn test_txn_chunk_manager(#[case] tmp_dir: Option<TempDir>) {
         let local_path = tmp_dir.as_ref().map(|dir| dir.path().to_path_buf());
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
-            .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
-            .max_capacity(1024 * 1024u64)
-            .build();
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 4 * 1024);
         let txn_chunk_manager = TxnChunkManager::new(
             local_path.clone(),
             dfs.clone(),
-            Some(cache.clone()),
+            cache.clone(),
             with_pool_size(2),
             TxnChunkManagerConfig::default(),
         );
@@ -572,7 +592,7 @@ mod tests {
         let txn_chunk_manager = TxnChunkManager::new(
             local_path.clone(),
             dfs,
-            Some(cache),
+            cache,
             with_pool_size(2),
             TxnChunkManagerConfig::default(),
         );
