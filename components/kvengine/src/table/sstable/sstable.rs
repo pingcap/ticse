@@ -663,7 +663,6 @@ impl Index {
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub struct BlockCacheKey {
     origin_id: u64,
@@ -681,6 +680,11 @@ impl BlockCacheKey {
 
 const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 const BLOCK_CACHE_SHARDS: usize = 256;
+
+#[inline]
+fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
+    BLOCK_CACHE_KEY_SIZE + v.len()
+}
 
 #[repr(u8)]
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Copy, Default)]
@@ -708,9 +712,7 @@ impl BlockCache {
         match tp {
             BlockCacheType::Moka => {
                 let cache = SegmentedCache::builder(BLOCK_CACHE_SHARDS)
-                    .weigher(|_k: &BlockCacheKey, v: &Bytes| {
-                        (BLOCK_CACHE_KEY_SIZE + v.len()) as u32
-                    })
+                    .weigher(|k, v| block_weight(k, v) as u32)
                     .max_capacity(max_capacity)
                     .build();
                 Self::Moka(cache)
@@ -750,7 +752,7 @@ impl BlockCache {
         init: impl FnOnce() -> Result<Bytes>,
     ) -> Result<Bytes> {
         let init = || {
-            crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
+            self.report_cache_miss();
             init()
         };
         match self {
@@ -773,9 +775,7 @@ impl BlockCache {
         } else if let Some(block) = self.get(&key) {
             Ok(block)
         } else {
-            if !matches!(self, Self::None) {
-                crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-            }
+            self.report_cache_miss();
             init()
         }
     }
@@ -785,19 +785,16 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl Future<Output = Result<Bytes>>,
     ) -> Result<Bytes> {
+        let init = async {
+            self.report_cache_miss();
+            init.await
+        };
         match self {
-            Self::Moka(_) => {
-                crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
+            Self::Moka(_) | Self::None => {
+                // Moka does not support async.
                 init.await
             }
-            Self::Quick(cache) => {
-                let init = async {
-                    crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                    init.await
-                };
-                cache.get_or_insert_async(&key, init).await
-            }
-            _ => init.await,
+            Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
         }
     }
 
@@ -808,14 +805,21 @@ impl BlockCache {
             Self::None => 0,
         }
     }
+
+    fn report_cache_miss(&self) {
+        match self {
+            Self::Moka(_) | Self::Quick(_) => crate::metrics::ENGINE_CACHE_MISS.inc_by(1),
+            Self::None => {}
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct BlockWeighter;
 
 impl quick_cache::Weighter<BlockCacheKey, Bytes> for BlockWeighter {
-    fn weight(&self, _key: &BlockCacheKey, val: &Bytes) -> u64 {
-        BLOCK_CACHE_KEY_SIZE as u64 + val.len() as u64
+    fn weight(&self, key: &BlockCacheKey, val: &Bytes) -> u64 {
+        block_weight(key, val) as u64
     }
 }
 

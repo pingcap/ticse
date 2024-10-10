@@ -92,7 +92,7 @@ const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file glo
 const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
 const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
-const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(8);
+const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
 
 #[test]
 fn test_random_with_tidb() {

@@ -104,10 +104,10 @@ impl Default for Config {
             flush_split_l0: true,
             txn_file_worker_pool_size: None,
             checksum_type: ChecksumType::Crc32,
+            block_cache_type: BlockCacheType::Moka,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             columnar_table_build_options: Default::default(),
-            block_cache_type: BlockCacheType::Moka,
         }
     }
 }

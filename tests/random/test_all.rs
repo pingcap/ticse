@@ -56,7 +56,7 @@ const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset
 
-const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(8);
+const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to make eviction more frequent.
 
 #[test]
 fn test_random_all() {
