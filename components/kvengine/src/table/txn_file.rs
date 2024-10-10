@@ -201,9 +201,10 @@ impl TxnFile {
         (0, Value::new())
     }
 
-    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
+    #[maybe_async::both]
+    pub async fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
         for chunk in &self.chunks {
-            let hash_index = chunk.load_hash_index().unwrap();
+            let hash_index = chunk.load_hash_index().await.unwrap();
             if hash_index.any_exists(key_hashes) {
                 return true;
             }
@@ -296,9 +297,10 @@ impl TxnFile {
         Some(txn_file_ref)
     }
 
-    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
+    #[maybe_async::both]
+    pub async fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         let mut iter = TxnFileIterator::new(self.clone(), false);
-        iter.seek(bound.lower_bound);
+        iter.seek(bound.lower_bound).await;
         iter.valid() && !bound.less_than_key(iter.key())
     }
 
@@ -307,7 +309,8 @@ impl TxnFile {
     }
 
     /// `f`: Return false to stop iteration.
-    pub fn iter_check_constraint_keys<F>(&self, bound: DataBound<'_>, mut f: F)
+    #[maybe_async::both]
+    pub async fn iter_check_constraint_keys<F>(&self, bound: DataBound<'_>, mut f: F)
     where
         F: FnMut(InnerKey<'_>) -> bool,
     {
@@ -322,7 +325,10 @@ impl TxnFile {
             if !chunk.has_constraint() || chunk.data_bound().less_than_key(bound.lower_bound) {
                 continue;
             }
-            if !chunk.iter_check_constraint_keys(seek_key.take(), bound, &mut f) {
+            if !chunk
+                .iter_check_constraint_keys(seek_key.take(), bound, &mut f)
+                .await
+            {
                 return;
             }
         }
@@ -438,12 +444,13 @@ impl fmt::Debug for TxnChunk {
 }
 
 impl TxnChunk {
-    pub fn new(
+    #[maybe_async::both]
+    pub async fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let inner = TxnChunkInner::new(file, cache, encryption_key)?;
+        let inner = TxnChunkInner::new(file, cache, encryption_key).await?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -453,10 +460,10 @@ impl TxnChunk {
     async fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
         let no_prefix_key = NoPrefixKey::from_inner_key(&key)?;
         let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
-        let hash_index = self.load_hash_index().unwrap();
+        let hash_index = self.load_hash_index().await.unwrap();
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false);
-            iter.locate_key(key_addr);
+            iter.locate_key(key_addr).await;
             debug_assert!(
                 iter.valid(),
                 "txn chunk: {:?}, iter: {:?}, key: {:?}, no_prefix_key: {:?}, addr: {:?}",
@@ -469,7 +476,7 @@ impl TxnChunk {
             if iter.key() != key {
                 // There may be hash conflict.
                 warn!("hash conflict"; "iter.key" => ?iter.key(), "key" => ?key, "no_prefix_key" => ?no_prefix_key, "file" => self.file.id());
-                iter.seek(key);
+                iter.seek(key).await;
             }
             if iter.valid() && iter.key() == key {
                 return Some(iter);
@@ -485,7 +492,8 @@ impl TxnChunk {
     /// Return false to stop outer iteration.
     ///
     /// `f`: Return false to stop iteration.
-    pub fn iter_check_constraint_keys<F>(
+    #[maybe_async::both]
+    pub async fn iter_check_constraint_keys<F>(
         &self,
         mut seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
@@ -506,7 +514,7 @@ impl TxnChunk {
             }
 
             iter.block_pos = block_pos;
-            iter.load_block();
+            iter.load_block().await;
             if let Some(key) = seek_key.take() {
                 iter.block_iter.seek(key.deref());
             } else {
@@ -625,19 +633,24 @@ impl TxnChunkIndex {
 }
 
 impl TxnChunkInner {
-    pub fn new(
+    #[maybe_async::both]
+    pub async fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let footer = Self::load_footer(&file)?;
         let idx_length = footer.hash_index_offset - footer.index_offset;
-        let raw_idx_data = file.read(footer.index_offset as u64, idx_length as usize)?;
+        let raw_idx_data = file
+            .read(footer.index_offset as u64, idx_length as usize)
+            .await?;
         let idx_data =
             Self::validate_and_trim_checksum(file.as_ref(), raw_idx_data, footer.checksum_type)?;
         let properties_length =
             file.size() as usize - footer.properties_offset as usize - TXN_FILE_CHUNK_FOOTER_SIZE;
-        let raw_properties = file.read(footer.properties_offset as u64, properties_length)?;
+        let raw_properties = file
+            .read(footer.properties_offset as u64, properties_length)
+            .await?;
         let properties =
             Self::validate_and_trim_checksum(file.as_ref(), raw_properties, footer.checksum_type)?;
         let mut inserts = 0;
@@ -677,7 +690,7 @@ impl TxnChunkInner {
             encryption_ver,
             check_constraint_blocks,
         };
-        chunk.load_hash_index()?;
+        chunk.load_hash_index().await?;
         Ok(chunk)
     }
 
@@ -693,8 +706,7 @@ impl TxnChunkInner {
 
     fn load_footer(file: &Arc<dyn File>) -> Result<TxnChunkFooter> {
         let mut footer = TxnChunkFooter::default();
-        let footer_off = file.size() - TXN_FILE_CHUNK_FOOTER_SIZE as u64;
-        let footer_buf = file.read(footer_off, TXN_FILE_CHUNK_FOOTER_SIZE)?;
+        let footer_buf = file.read_footer(TXN_FILE_CHUNK_FOOTER_SIZE)?;
         footer.unmarshal(&footer_buf);
         assert_eq!(footer.magic, TXN_FILE_MAGIC);
         assert_eq!(footer.format_version, TXN_FILE_FORMAT);
@@ -740,7 +752,26 @@ impl TxnChunkInner {
         })
     }
 
-    fn read_block_from_file(
+    pub async fn load_block_async(
+        &self,
+        pos: usize,
+        decryption_buf: &mut Vec<u8>,
+    ) -> Result<Bytes> {
+        let block_off = self.index.get_block_off(pos);
+        let next_block_off = self.index.get_block_off(pos + 1);
+        let length = next_block_off - block_off;
+
+        let cache_key = BlockCacheKey::new(self.file.id(), block_off as u32);
+        self.cache
+            .try_get_with_async(
+                cache_key,
+                self.read_block_from_file_async(block_off as u64, length, decryption_buf),
+            )
+            .await
+    }
+
+    #[maybe_async::both]
+    async fn read_block_from_file(
         &self,
         offset: u64,
         length: usize,
@@ -748,7 +779,7 @@ impl TxnChunkInner {
     ) -> Result<Bytes> {
         let raw_block = if let Some(encryption_key) = &self.encryption_key {
             decryption_buf.resize(length, 0);
-            self.file.read_at(decryption_buf, offset)?;
+            self.file.read_at(decryption_buf, offset).await?;
             let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
             encryption_key.decrypt(
                 decryption_buf,
@@ -759,7 +790,7 @@ impl TxnChunkInner {
             );
             Bytes::from(block)
         } else {
-            self.file.read(offset, length)?
+            self.file.read(offset, length).await?
         };
         Self::validate_and_trim_checksum(self.file.as_ref(), raw_block, self.footer.checksum_type)
     }
@@ -796,10 +827,17 @@ impl TxnChunkInner {
             .get(|| -> Result<TxnChunkHashIndex> { self.init_hash_index() })
     }
 
-    fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
+    async fn load_hash_index_async(&self) -> Result<Arc<TxnChunkHashIndex>> {
+        self.hash_index
+            .get_async(self.init_hash_index_async())
+            .await
+    }
+
+    #[maybe_async::both]
+    async fn init_hash_index(&self) -> Result<TxnChunkHashIndex> {
         let offset = self.footer.hash_index_offset as u64;
         let length = (self.footer.properties_offset as usize) - offset as usize;
-        let raw_hash_idx_data = self.file.read(offset, length)?;
+        let raw_hash_idx_data = self.file.read(offset, length).await?;
         let hash_idx_data = Self::validate_and_trim_checksum(
             self.file.as_ref(),
             raw_hash_idx_data,
@@ -845,9 +883,10 @@ impl SkipOpTxnFileIterator {
 
 #[maybe_async::async_trait]
 impl Iterator for SkipOpTxnFileIterator {
-    fn next(&mut self) {
+    #[maybe_async]
+    async fn next(&mut self) {
         loop {
-            self.inner.next();
+            self.inner.next().await;
             if self.should_skip() {
                 continue;
             }
@@ -855,21 +894,24 @@ impl Iterator for SkipOpTxnFileIterator {
         }
     }
 
-    fn next_version(&mut self) -> bool {
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
         false
     }
 
-    fn rewind(&mut self) {
-        self.inner.rewind();
+    #[maybe_async]
+    async fn rewind(&mut self) {
+        self.inner.rewind().await;
         if self.should_skip() {
-            self.next();
+            self.next().await;
         }
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
-        self.inner.seek(key);
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
+        self.inner.seek(key).await;
         if self.should_skip() {
-            self.next();
+            self.next().await;
         }
     }
 
@@ -929,19 +971,20 @@ impl TxnFileIterator {
         self.chunk_iter.as_ref().unwrap().block_iter.op
     }
 
-    fn seek_chunk(&mut self, chunk_idx: usize, chunk: TxnChunk, key: InnerKey<'_>) {
+    #[maybe_async::both]
+    async fn seek_chunk(&mut self, chunk_idx: usize, chunk: TxnChunk, key: InnerKey<'_>) {
         self.chunk_idx = chunk_idx;
         let mut chunk_iter = TxnChunkIterator::new(chunk, self.reverse);
         if self.reverse && chunk_idx + 1 == self.file.chunks.len() && key >= self.file.upper_bound()
         {
-            chunk_iter.seek(self.file.upper_bound());
+            chunk_iter.seek(self.file.upper_bound()).await;
             if chunk_iter.valid() && chunk_iter.key() == self.file.upper_bound() {
-                chunk_iter.next();
+                chunk_iter.next().await;
             }
         } else if !self.reverse && chunk_idx == 0 && key < self.file.lower_bound() {
-            chunk_iter.seek(self.file.lower_bound());
+            chunk_iter.seek(self.file.lower_bound()).await;
         } else {
-            chunk_iter.seek(key);
+            chunk_iter.seek(key).await;
         }
         self.chunk_iter = Some(chunk_iter);
         self.sync_val();
@@ -995,12 +1038,13 @@ impl TxnFileIterator {
 
 #[maybe_async::async_trait]
 impl Iterator for TxnFileIterator {
-    fn next(&mut self) {
+    #[maybe_async]
+    async fn next(&mut self) {
         if !self.valid() {
             return;
         }
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
-        chunk_iter.next();
+        chunk_iter.next().await;
         if !chunk_iter.valid() {
             if self.reverse {
                 if self.chunk_idx == 0 {
@@ -1017,30 +1061,33 @@ impl Iterator for TxnFileIterator {
             }
             let mut new_chunk_iter =
                 TxnChunkIterator::new(self.file.chunks[self.chunk_idx].clone(), self.reverse);
-            new_chunk_iter.rewind();
+            new_chunk_iter.rewind().await;
             self.chunk_iter = Some(new_chunk_iter);
         }
         self.sync_val();
     }
 
-    fn next_version(&mut self) -> bool {
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
         false
     }
 
-    fn rewind(&mut self) {
+    #[maybe_async]
+    async fn rewind(&mut self) {
         if self.file.is_empty() {
             return;
         }
         self.over_bounded = false;
         let file = self.file.clone();
         if self.reverse {
-            self.seek(file.upper_bound());
+            self.seek(file.upper_bound()).await;
         } else {
-            self.seek(file.lower_bound());
+            self.seek(file.lower_bound()).await;
         }
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
         if self.file.is_empty() {
             return;
         }
@@ -1048,7 +1095,7 @@ impl Iterator for TxnFileIterator {
         if self.reverse {
             for (i, chunk) in self.file.chunks.iter().enumerate().rev() {
                 if key >= chunk.index.smallest() {
-                    self.seek_chunk(i, chunk.clone(), key);
+                    self.seek_chunk(i, chunk.clone(), key).await;
                     return;
                 }
             }
@@ -1056,7 +1103,7 @@ impl Iterator for TxnFileIterator {
         } else {
             for (i, chunk) in self.file.chunks.iter().enumerate() {
                 if key <= chunk.index.biggest() {
-                    self.seek_chunk(i, chunk.clone(), key);
+                    self.seek_chunk(i, chunk.clone(), key).await;
                     return;
                 }
             }
@@ -1123,21 +1170,24 @@ impl TxnChunkIterator {
         }
     }
 
-    fn seek_inner(&mut self, key: &[u8]) {
+    #[maybe_async::both]
+    async fn seek_inner(&mut self, key: &[u8]) {
         self.block_pos = self.chunk.index.seek_block(key).saturating_sub(1);
-        self.load_block();
+        self.load_block().await;
         self.block_iter.seek(key);
         if !self.block_iter.valid() && self.block_pos + 1 < self.num_blocks {
             self.block_pos += 1;
-            self.load_block();
+            self.load_block().await;
             self.block_iter.seek(key);
         }
     }
 
-    fn load_block(&mut self) {
+    #[maybe_async::both]
+    async fn load_block(&mut self) {
         match self
             .chunk
             .load_block(self.block_pos, &mut self.decryption_buf)
+            .await
         {
             Ok(block) => {
                 let block_key = self.chunk.index.block_key(self.block_pos);
@@ -1149,60 +1199,66 @@ impl TxnChunkIterator {
         }
     }
 
-    fn next_inner(&mut self) {
+    #[maybe_async::both]
+    async fn next_inner(&mut self) {
         self.block_iter.next();
         if self.valid() {
             return;
         }
         if self.block_pos + 1 < self.num_blocks {
             self.block_pos += 1;
-            self.load_block();
+            self.load_block().await;
             self.block_iter.set_idx(0);
         }
     }
 
-    fn prev_inner(&mut self) {
+    #[maybe_async::both]
+    async fn prev_inner(&mut self) {
         self.block_iter.prev();
         if self.valid() {
             return;
         }
         if self.block_pos > 0 {
             self.block_pos -= 1;
-            self.load_block();
+            self.load_block().await;
             self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
         }
     }
 
-    fn locate_key(&mut self, key_addr: KeyAddr) {
+    #[maybe_async::both]
+    async fn locate_key(&mut self, key_addr: KeyAddr) {
         self.block_pos = key_addr.block_idx as usize;
-        self.load_block();
+        self.load_block().await;
         self.block_iter.set_idx(key_addr.key_idx as i32);
     }
 
-    pub fn next(&mut self) {
+    #[maybe_async::both]
+    pub async fn next(&mut self) {
         if self.reverse {
-            self.prev_inner();
+            self.prev_inner().await;
         } else {
-            self.next_inner();
+            self.next_inner().await;
         }
     }
 
-    pub fn rewind(&mut self) {
+    #[maybe_async::both]
+    pub async fn rewind(&mut self) {
         if self.reverse {
             self.block_pos = self.num_blocks - 1;
-            self.load_block();
+            self.load_block().await;
             self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
         } else {
             self.block_pos = 0;
-            self.load_block();
+            self.load_block().await;
             self.block_iter.set_idx(0);
         }
     }
 
-    pub fn seek(&mut self, key: InnerKey<'_>) {
+    #[maybe_async::both]
+    pub async fn seek(&mut self, key: InnerKey<'_>) {
         if self.reverse {
             if self.chunk.index.biggest() < key {
-                self.rewind();
+                self.rewind().await;
                 return;
             }
             if key < self.chunk.index.smallest() {
@@ -1211,7 +1267,7 @@ impl TxnChunkIterator {
             }
         } else {
             if key < self.chunk.index.smallest() {
-                self.rewind();
+                self.rewind().await;
                 return;
             }
             if self.chunk.index.biggest() < key {
@@ -1219,12 +1275,12 @@ impl TxnChunkIterator {
                 return;
             }
         }
-        self.seek_inner(key.deref());
+        self.seek_inner(key.deref()).await;
         if self.reverse {
             if self.block_iter.valid() && self.key() > key {
-                self.prev_inner();
+                self.prev_inner().await;
             } else if !self.block_iter.valid() {
-                self.rewind();
+                self.rewind().await;
             }
         }
     }

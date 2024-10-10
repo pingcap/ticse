@@ -48,19 +48,21 @@ impl<'a> MergeIteratorChild<'a> {
 
 #[maybe_async::async_trait]
 impl Iterator for MergeIterator<'_> {
-    fn next(&mut self) {
-        self.smaller.iter.next();
+    #[maybe_async]
+    async fn next(&mut self) {
+        self.smaller.iter.next().await;
         self.smaller.reset();
         if self.same_key && self.bigger.valid {
-            self.bigger.iter.next();
+            self.bigger.iter.next().await;
             self.bigger.reset();
         }
         self.fix()
     }
 
-    fn next_version(&mut self) -> bool {
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
         let curr_version = self.smaller.ver;
-        if self.smaller.iter.next_version() {
+        if self.smaller.iter.next_version().await {
             self.smaller.reset();
             if self.same_key
                 && self.bigger.valid
@@ -83,7 +85,7 @@ impl Iterator for MergeIterator<'_> {
         if self.smaller.ver == self.bigger.ver {
             debug_assert!(false, "ver is equal: {:?}", self);
             // have duplicated key in the two iterators.
-            if self.bigger.iter.next_version() {
+            if self.bigger.iter.next_version().await {
                 self.bigger.reset();
                 self.swap();
                 return true;
@@ -94,18 +96,20 @@ impl Iterator for MergeIterator<'_> {
         true
     }
 
-    fn rewind(&mut self) {
-        self.smaller.iter.rewind();
+    #[maybe_async]
+    async fn rewind(&mut self) {
+        self.smaller.iter.rewind().await;
         self.smaller.reset();
-        self.bigger.iter.rewind();
+        self.bigger.iter.rewind().await;
         self.bigger.reset();
         self.fix();
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
-        self.smaller.iter.seek(key);
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
+        self.smaller.iter.seek(key).await;
         self.smaller.reset();
-        self.bigger.iter.seek(key);
+        self.bigger.iter.seek(key).await;
         self.bigger.reset();
         self.fix();
     }

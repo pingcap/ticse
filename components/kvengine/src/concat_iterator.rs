@@ -51,7 +51,8 @@ impl ConcatIterator {
         self.level.tables.len()
     }
 
-    fn set_idx(&mut self, idx: i32) {
+    #[maybe_async::both]
+    async fn set_idx(&mut self, idx: i32) {
         if self.idx == idx {
             return;
         }
@@ -61,8 +62,9 @@ impl ConcatIterator {
         } else {
             let mut iter = self
                 .get_table(idx as usize)
-                .new_iterator(self.reversed, self.fill_cache);
-            iter.rewind();
+                .new_iterator(self.reversed, self.fill_cache)
+                .await;
+            iter.rewind().await;
             self.iter = Some(iter);
         }
     }
@@ -70,12 +72,13 @@ impl ConcatIterator {
 
 #[maybe_async::async_trait]
 impl Iterator for ConcatIterator {
-    fn next(&mut self) {
+    #[maybe_async]
+    async fn next(&mut self) {
         if self.iter.is_none() {
             return;
         }
         if let Some(iter) = &mut self.iter {
-            iter.next();
+            iter.next().await;
             if iter.valid() {
                 return;
             }
@@ -85,15 +88,15 @@ impl Iterator for ConcatIterator {
                 if self.idx == self.num_tables() as i32 - 1 {
                     self.iter = None
                 } else {
-                    self.set_idx(self.idx + 1);
+                    self.set_idx(self.idx + 1).await;
                 }
             } else {
-                self.set_idx(self.idx - 1);
+                self.set_idx(self.idx - 1).await;
             }
             match &mut self.iter {
                 None => return,
                 Some(iter) => {
-                    iter.rewind();
+                    iter.rewind().await;
                     if iter.valid() {
                         return;
                     }
@@ -102,23 +105,26 @@ impl Iterator for ConcatIterator {
         }
     }
 
-    fn next_version(&mut self) -> bool {
-        self.iter.as_mut().unwrap().next_version()
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
+        self.iter.as_mut().unwrap().next_version().await
     }
 
-    fn rewind(&mut self) {
+    #[maybe_async]
+    async fn rewind(&mut self) {
         if self.num_tables() == 0 {
             return;
         }
         if !self.reversed {
-            self.set_idx(0);
+            self.set_idx(0).await;
         } else {
-            self.set_idx(self.num_tables() as i32 - 1);
+            self.set_idx(self.num_tables() as i32 - 1).await;
         }
-        self.iter.as_mut().unwrap().rewind();
+        self.iter.as_mut().unwrap().rewind().await;
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
         use std::cmp::Ordering::*;
         let idx: i32;
         if !self.reversed {
@@ -140,8 +146,8 @@ impl Iterator for ConcatIterator {
             }
             idx = n as i32 - 1 - ridx;
         }
-        self.set_idx(idx);
-        self.iter.as_mut().unwrap().seek(key);
+        self.set_idx(idx).await;
+        self.iter.as_mut().unwrap().seek(key).await;
     }
 
     fn key(&self) -> InnerKey<'_> {

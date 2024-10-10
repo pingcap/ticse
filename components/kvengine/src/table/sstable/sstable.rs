@@ -57,14 +57,15 @@ impl SsTable {
         })
     }
 
-    pub fn new_l0_cf(
+    #[maybe_async::both]
+    pub async fn new_l0_cf(
         file: Arc<dyn File>,
         start: u64,
         end: u64,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let core = SsTableCore::new(file, start, end, cache.into(), encryption_key)?;
+        let core = SsTableCore::new(file, start, end, cache, encryption_key).await?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -300,8 +301,10 @@ impl SsTableCore {
     }
 
     pub async fn load_index_async(&self) -> Arc<Index> {
-        let init = self.init_index_async(self.footer.index_offset, self.footer.index_len());
-        self.idx.get_async(init).await.expect("load index")
+        self.idx
+            .get_async(self.init_index_async(self.footer.index_offset, self.footer.index_len()))
+            .await
+            .expect("load index")
     }
 
     pub fn load_old_index(&self) -> Arc<Index> {
@@ -311,8 +314,12 @@ impl SsTableCore {
     }
 
     pub async fn load_old_index_async(&self) -> Arc<Index> {
-        let init = self.init_index_async(self.footer.old_index_offset, self.footer.old_index_len());
-        self.old_idx.get_async(init).await.expect("load old index")
+        self.old_idx
+            .get_async(
+                self.init_index_async(self.footer.old_index_offset, self.footer.old_index_len()),
+            )
+            .await
+            .expect("load old index")
     }
 
     pub fn expire_cache(&self, level: usize) {
@@ -454,7 +461,8 @@ impl SsTableCore {
         }
     }
 
-    pub fn load_old_block(
+    #[maybe_async::both]
+    pub async fn load_old_block(
         &self,
         old_idx: &Index,
         pos: usize,
@@ -470,60 +478,37 @@ impl SsTableCore {
             self.start_off as usize + self.footer.index_offset as usize - addr.curr_off as usize
         };
         self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+            .await
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {
         self.filter
             .get(|| {
                 let filter_data = self.read_filter_data_from_file()?;
-                let filter = Self::decode_filter(&filter_data)?;
+                let filter = self.decode_filter(&filter_data)?;
                 Ok(filter)
             })
             .expect("load filter")
     }
 
     async fn get_filter_async(&self) -> Arc<BinaryFuse8> {
-        let file = self.file.clone();
-        let filter_offset = self.filter_offset() as u64;
-        let filter_size = self.filter_size() as usize;
-        let encryption_key = self.encryption_key.clone();
-        let checksum_type = self.footer.checksum_type;
-
-        let init = async move {
-            let filter_data = Self::read_filter_data_from_file_impl_async(
-                file.as_ref(),
-                filter_offset,
-                filter_size,
-                checksum_type,
-                encryption_key.as_ref(),
-            )
-            .await?;
-            let filter = Self::decode_filter(&filter_data)?;
-            Ok(filter)
-        };
-        self.filter.get_async(init).await.expect("load filter")
-    }
-
-    fn read_filter_data_from_file(&self) -> Result<Bytes> {
-        Self::read_filter_data_from_file_impl(
-            self.file.as_ref(),
-            self.filter_offset() as u64,
-            self.filter_size() as usize,
-            self.footer.checksum_type,
-            self.encryption_key.as_ref(),
-        )
+        self.filter
+            .get_async(async {
+                let filter_data = self.read_filter_data_from_file_async().await?;
+                let filter = self.decode_filter(&filter_data)?;
+                Ok(filter)
+            })
+            .await
+            .expect("load filter")
     }
 
     #[maybe_async::both]
-    async fn read_filter_data_from_file_impl(
-        file: &dyn File,
-        filter_offset: u64,
-        filter_size: usize,
-        checksum_type: u8,
-        encryption_key: Option<&EncryptionKey>,
-    ) -> Result<Bytes> {
-        let mut data = file.read(filter_offset, filter_size).await?;
-        validate_checksum_with_fix(data.chunk(), checksum_type, file, encryption_key)?;
+    async fn read_filter_data_from_file(&self) -> Result<Bytes> {
+        let mut data = self
+            .file
+            .read(self.filter_offset() as u64, self.filter_size() as usize)
+            .await?;
+        self.validate_checksum_with_fix(data.chunk(), self.footer.checksum_type)?;
         data.get_u32_le();
         assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
         let len = data.get_u32_le();
@@ -531,7 +516,7 @@ impl SsTableCore {
         Ok(data)
     }
 
-    fn decode_filter(data: &Bytes) -> Result<BinaryFuse8> {
+    fn decode_filter(&self, data: &Bytes) -> Result<BinaryFuse8> {
         BinaryFuse8::try_from_bytes(data).map_err(|e| Error::Other(e.to_string()))
     }
 
@@ -605,14 +590,15 @@ impl SsTableCore {
     /// less than count.
     ///
     /// The first value of return is the first key of the first block in range.
-    pub fn get_evenly_split_keys(
+    #[maybe_async::both]
+    pub async fn get_evenly_split_keys(
         &self,
         start: Option<InnerKey<'_>>,
         end: Option<InnerKey<'_>>,
         count: usize,
     ) -> Vec<Bytes> {
         debug_assert!(count > 0);
-        let idx = self.load_index();
+        let idx = self.load_index().await;
         let left = start.map_or(0, |start| idx.seek_block_bigger_or_equal(start.deref()));
         let right = end.map_or(idx.num_blocks(), |end| {
             idx.seek_block_bigger_or_equal(end.deref())
@@ -1583,7 +1569,7 @@ mod tests {
         let (t, _) = create_sst_table("key", 10000);
         let data = t.read_filter_data_from_file().unwrap();
         b.iter(|| {
-            test::black_box(SsTableCore::decode_filter(&data).unwrap());
+            test::black_box(t.decode_filter(&data).unwrap());
         });
     }
 }

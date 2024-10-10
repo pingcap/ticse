@@ -6,12 +6,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc,
     },
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use parking_lot::Mutex;
 
 use crate::{error::IoContext, table::table};
 
@@ -179,20 +180,21 @@ impl<T> TtlCache<T> {
     pub fn get(&self, init: impl FnOnce() -> table::Result<T>) -> table::Result<Arc<T>> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
-        let mut guard = self.data.lock().unwrap();
+        let mut guard = self.data.lock();
         if guard.is_none() {
             let data = init()?;
             *guard = Some(Arc::new(data));
         }
         Ok(guard.as_ref().unwrap().clone())
     }
+
     pub async fn get_async(
         &self,
         init: impl Future<Output = table::Result<T>>,
     ) -> table::Result<Arc<T>> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
-        let mut guard = self.data.lock().unwrap();
+        let mut guard = self.data.lock();
         if guard.is_none() {
             let data = init.await?;
             *guard = Some(Arc::new(data));
@@ -205,7 +207,7 @@ impl<T> TtlCache<T> {
         let now_ns = time::precise_time_ns();
         let dur_nanos = dur_secs * 1_000_000_000;
         if access_ns > 0 && now_ns.saturating_sub(access_ns) > dur_nanos {
-            self.data.lock().unwrap().take();
+            self.data.lock().take();
             self.access_ns.store(0, Relaxed);
         }
     }

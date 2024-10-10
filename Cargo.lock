@@ -3732,6 +3732,7 @@ dependencies = [
  "maybe-async",
  "moka",
  "num_cpus",
+ "parking_lot 0.12.0",
  "prometheus",
  "prometheus-static-metric",
  "proptest",

@@ -423,7 +423,8 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn new_iterator(
+    #[maybe_async::both]
+    pub async fn new_iterator(
         &self,
         cf: usize,
         reversed: bool,
@@ -445,7 +446,9 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
-            inner: self.new_table_iterator(cf, reversed, fill_cache, None),
+            inner: self
+                .new_table_iterator(cf, reversed, fill_cache, None)
+                .await,
             blob_prefetcher,
             data,
             range: None,
@@ -625,7 +628,8 @@ impl SnapAccessCore {
         self.managed_ts = managed_ts;
     }
 
-    fn new_table_iterator(
+    #[maybe_async::both]
+    async fn new_table_iterator(
         &self,
         cf: usize,
         reversed: bool,
@@ -650,7 +654,7 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                iters.push(tbl.new_iterator(reversed, fill_cache));
+                iters.push(tbl.new_iterator(reversed, fill_cache).await);
             }
         }
         let scf = self.data.get_cf(cf);
@@ -659,7 +663,7 @@ impl SnapAccessCore {
                 continue;
             }
             if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
+                iters.push(lh.tables[0].new_iterator(reversed, fill_cache).await);
                 continue;
             }
             iters.push(Box::new(ConcatIterator::new(

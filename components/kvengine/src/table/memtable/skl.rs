@@ -849,8 +849,10 @@ impl SkIterator {
     }
 }
 
+#[maybe_async::async_trait]
 impl Iterator for SkIterator {
-    fn next(&mut self) {
+    #[maybe_async]
+    async fn next(&mut self) {
         if self.reversed {
             self.next_backward()
         } else {
@@ -858,7 +860,8 @@ impl Iterator for SkIterator {
         }
     }
 
-    fn next_version(&mut self) -> bool {
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
         if self.val_list_idx + 1 < self.val_list.len() {
             self.set_value_list_idx(self.val_list_idx + 1);
             return true;
@@ -866,7 +869,8 @@ impl Iterator for SkIterator {
         false
     }
 
-    fn rewind(&mut self) {
+    #[maybe_async]
+    async fn rewind(&mut self) {
         if self.reversed {
             self.seek_to_last()
         } else {
@@ -874,7 +878,8 @@ impl Iterator for SkIterator {
         }
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
         if self.reversed {
             self.seek_for_prev(key.deref())
         } else {
