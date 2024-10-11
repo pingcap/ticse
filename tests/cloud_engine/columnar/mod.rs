@@ -530,14 +530,6 @@ fn test_region_merge_with_columnar() {
                     let columnar_snap_version = shard.get_columnar_snap_version();
                     if snap_version == columnar_snap_version {
                         columnar_count += 1;
-                        let snap_access = shard.new_snap_access();
-                        info!(
-                            "before merge, shard: {:?}",
-                            snap_access.to_change_set(
-                                &[(shard.outer_start.clone(), shard.outer_end.clone())],
-                                false
-                            )
-                        );
                         if columnar_count == 2 {
                             return true;
                         }
@@ -572,13 +564,6 @@ fn test_region_merge_with_columnar() {
         .get_id();
     let shard = kvengine.get_shard(shard_id).unwrap();
     let snap_access = shard.new_snap_access();
-    info!(
-        "after merge, shard: {:?}",
-        snap_access.to_change_set(
-            &[(shard.outer_start.clone(), shard.outer_end.clone())],
-            false
-        )
-    );
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
         .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
