@@ -15,7 +15,6 @@ is_async = ["maybe-async/is_async"]
 
 [dependencies]
 api_version = { path = "../api_version" }
-async-recursion = "1.1"
 async-trait = "0.1"
 aws = { path = "../cloud/aws" }
 base64 = "0.13"

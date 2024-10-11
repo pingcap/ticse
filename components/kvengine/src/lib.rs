@@ -7,7 +7,6 @@
 #![allow(clippy::diverging_sub_expression)]
 #![allow(internal_features)]
 #![cfg_attr(test, feature(test))]
-#![feature(trait_alias)]
 
 #[cfg(test)]
 extern crate test;

@@ -10,7 +10,6 @@ use std::{
     },
 };
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::Mutex;
 
@@ -19,40 +18,50 @@ use crate::{error::IoContext, table::table};
 // 30 minutes idle file would be closed.
 const FILE_TTL: u64 = 30 * 60;
 
-#[async_trait]
+#[async_trait::async_trait]
 pub trait File: Sync + Send {
     // id returns the id of the file.
     fn id(&self) -> u64;
 
-    // size returns the size of the file.
+    /// `size` returns the size of the file.
     fn size(&self) -> u64;
 
-    // path returns the file path.
+    /// `path` returns the file path.
     fn path(&self) -> Option<PathBuf> {
         None
     }
 
-    // read reads the data at given offset.
+    /// `read` reads the data at given offset.
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes>;
 
-    // read_at reads the data to the buffer.
+    /// `read_at` reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
 
-    // read_footer reads last `length` bytes of the file.
-    fn read_footer(&self, length: usize) -> table::Result<Bytes> {
-        self.read(self.size() - length as u64, length)
+    /// `read_footer` reads last `footer_length` bytes of the file by default.
+    ///
+    /// Some implementation can have better performance (e.g. `IaFile`).
+    fn read_footer(&self, footer_length: usize) -> table::Result<Bytes> {
+        let size = self.size();
+        if size < footer_length as u64 {
+            error!("invalid file size"; "file_id" => self.id(), "size" => size, "footer_length" => footer_length);
+            return Err(table::Error::InvalidFileSize);
+        }
+        self.read(size - footer_length as u64, footer_length)
     }
 
+    /// `read_async` is async version of `read`.
     async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
         self.read(off, length)
     }
 
+    /// `read_at_async` is async version of `read_at`.
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         self.read_at(buf, offset)
     }
 
-    // expire_open_file closes the file if it's idle for a long time.
-    // It will be reopened and cached on next read.
+    /// `expire_open_file` closes the file if it's idle for a long time.
+    ///
+    /// It will be reopened and cached on next read.
     fn expire_open_file(&self) {}
 
     fn is_open(&self) -> bool {

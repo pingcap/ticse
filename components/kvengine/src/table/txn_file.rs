@@ -706,7 +706,7 @@ impl TxnChunkInner {
 
     fn load_footer(file: &Arc<dyn File>) -> Result<TxnChunkFooter> {
         let mut footer = TxnChunkFooter::default();
-        let footer_buf = file.read_footer(TXN_FILE_CHUNK_FOOTER_SIZE)?;
+        let footer_buf = file.read_footer(TxnChunk::footer_size())?;
         footer.unmarshal(&footer_buf);
         assert_eq!(footer.magic, TXN_FILE_MAGIC);
         assert_eq!(footer.format_version, TXN_FILE_FORMAT);
