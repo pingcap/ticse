@@ -836,6 +836,8 @@ impl<'a> PeerMsgHandler<'a> {
                 ));
             }
             if let Some(source_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() {
+                // NOTE: source_meta maybe stale if there has a flush l0 propose before. So this
+                // check can not guarantee the source region has no remaining unconverted l0s.
                 if !source_meta.unconverted_l0s.is_empty() {
                     return Err(box_err!(
                         "failed to merge source region with {} unconverted l0s",

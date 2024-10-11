@@ -248,6 +248,24 @@ impl Engine {
             }
             false
         });
+        flush.shard_data.for_each_columnar_level(|cl| {
+            for col_file in cl.files.iter() {
+                if task.table_double_overbound(col_file.get_smallest(), col_file.get_biggest())
+                    && !col_file.has_data_in_range(task.range.inner_start(), task.range.inner_end())
+                {
+                    continue;
+                }
+                let mut tbl = pb::TableCreate::new();
+                tbl.set_id(col_file.id());
+                tbl.set_cf(WRITE_CF as i32);
+                tbl.set_level(cl.level as u32);
+                tbl.set_smallest(col_file.get_smallest().to_vec());
+                tbl.set_biggest(col_file.get_biggest().to_vec());
+                tbl.set_columnar_tables(col_file.table_count() as u32);
+                initial_flush.mut_columnar_creates().push(tbl);
+            }
+            false
+        });
         for blob in flush.shard_data.blob_tbl_map.values() {
             let mut blob_create = pb::BlobCreate::new();
             blob_create.set_id(blob.id());
