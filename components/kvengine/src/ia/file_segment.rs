@@ -259,7 +259,7 @@ impl FileSegmentManagerCore {
                 let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
                 guard.cached = true;
                 self.fifo
-                    .read(FifoItem { ident, segment }, move || drop(guard))
+                    .read(FifoItem { ident, segment }, Some(move || drop(guard)))
                     .await?;
             }
         }
@@ -302,7 +302,9 @@ impl FileSegmentManagerCore {
             // Note: the `guard` must be moved in `fifo.read` and released before evict
             // other items. Otherwise, the guard will block eviction and lead to
             // deadlock.
-            self.fifo.read(item.clone(), move || drop(guard)).await?;
+            self.fifo
+                .read(item.clone(), Some(move || drop(guard)))
+                .await?;
 
             if let Err(err) = self.save_segment_to_local(&ident, data.clone()).await {
                 debug_assert!(
@@ -346,7 +348,7 @@ impl FileSegmentManagerCore {
                 ident: ident.clone(),
                 segment,
             };
-            self.fifo.read(item, || {}).await?;
+            self.fifo.read(item, None::<fn()>).await?;
 
             self.cache_hit_counter.fetch_add(1, Relaxed);
             debug!("read segment finished (cache hit)";
