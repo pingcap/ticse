@@ -835,9 +835,21 @@ impl<'a> PeerMsgHandler<'a> {
                     target_region.get_peers()
                 ));
             }
+
+            // If last_index is not equal to preprocessed_index, then the shard meta maybe
+            // stable, refuse to merge.
+            let last_index = self.fsm.get_peer().raft_group.raft.raft_log.last_index();
+            let preprocessed_index = self.fsm.get_peer().preprocessed_index;
+            if last_index != preprocessed_index {
+                return Err(box_err!(
+                    "fail to merge source region, last index {} != preprocessed_index {}",
+                    last_index,
+                    preprocessed_index
+                ));
+            }
             if let Some(source_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() {
-                // NOTE: source_meta maybe stale if there has a flush l0 propose before. So this
-                // check can not guarantee the source region has no remaining unconverted l0s.
+                // NOTE: after checking the last_index check equal to preprocessed_index, we can
+                // ensure the source shard_meta is up-to-date.
                 if !source_meta.unconverted_l0s.is_empty() {
                     return Err(box_err!(
                         "failed to merge source region with {} unconverted l0s",
@@ -2152,7 +2164,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let tag = self.peer.tag();
                     info!("{} fail to schedule merge: source region has unconverted l0s", tag;
                         "target" => ?expect_region,
-                        "txn_file_locks" => ?source_meta.txn_file_locks(),
+                        "unconverted_l0s" => ?source_meta.unconverted_l0s,
                     );
                     return Err(box_err!(
                         "{}: {}",
