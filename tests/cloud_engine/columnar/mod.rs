@@ -393,6 +393,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
             BlockCache::None,
             Some(schema_files.clone()),
             kvengine.get_txn_chunk_manager(),
+            None,
         ))
         .unwrap();
     assert!(snap_access.has_schema_file());

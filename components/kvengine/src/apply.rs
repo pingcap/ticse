@@ -65,7 +65,8 @@ impl ChangeSet {
         }
     }
 
-    pub fn add_file(
+    #[maybe_async::both]
+    pub async fn add_file(
         &mut self,
         id: u64,
         file: Arc<dyn File>,
@@ -76,7 +77,7 @@ impl ChangeSet {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
+                    let l0_table = L0Table::new(file, cache, false, encryption_key).await?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
                     let ln_table = SsTable::new(file, cache, encryption_key)?;

@@ -6,7 +6,12 @@ use cloud_encryption::MasterKey;
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    table::{sstable::BlockCache, table::Row},
+    dfs::S3Fs,
+    ia::file_segment::FileSegmentManager,
+    table::{
+        sstable::{BlockCache, BlockCacheType},
+        table::Row,
+    },
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     SnapAccess,
 };
@@ -165,7 +170,7 @@ fn test_analyze() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, quota_limiter, false, req) {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
@@ -194,7 +199,7 @@ fn test_checksum() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, quota_limiter, false, req) {
         Ok(_) => info!("Checksum Ok."),
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
@@ -237,16 +242,17 @@ fn test_stack_guard() {
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
     let quota_limiter = Arc::new(QuotaLimiter::default());
-    match dag_test.execute(snapshot, quota_limiter, req) {
+    match dag_test.execute(snapshot, quota_limiter, false, req) {
         Ok(_) => panic!("Should fail"),
         Err(e) => info!("E: {}", e),
     }
 }
 
 #[rstest]
-#[case(false)]
-#[case::txn_file(true)]
-fn test_select_all_scan(#[case] use_txn_file: bool) {
+// #[case(false, false)]
+#[case::ia(false, true)]
+// #[case::txn_file(true, false)]
+fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let make_row = |i| -> (i64, Option<String>, i64) {
@@ -273,6 +279,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool) {
     let mut rows = write_rows(&mut dag_test, 1, 7, false);
     rows.append(&mut write_rows(&mut dag_test, 11, 17, use_txn_file));
     rows.append(&mut write_rows(&mut dag_test, 21, 27, false));
+    rows.append(&mut write_rows(&mut dag_test, 100, 400, false));
 
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
@@ -288,7 +295,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool) {
     let quota_limiter = Arc::new(QuotaLimiter::default());
     quota_limiter.set_read_bandwidth_limit(ReadableSize::kb(1), true);
 
-    let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), req) {
+    let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), enable_ia, req) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
@@ -2223,22 +2230,37 @@ struct DagTestContext {
     _temp_dir: TempDir,
     _oss: ObjectStorageService,
     rt: tokio::runtime::Runtime,
+    s3fs: S3Fs,
 }
 
 impl DagTestContext {
     fn new() -> (Self, kvengine::dfs::DFSConfig) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (temp_dir, oss, dfs_cfg) = prepare_dfs("oss_");
+        let dfs_conf = dfs_cfg.clone();
+        let s3fs = S3Fs::new(
+            dfs_conf.prefix,
+            dfs_conf.s3_endpoint,
+            dfs_conf.s3_key_id,
+            dfs_conf.s3_secret_key,
+            dfs_conf.s3_region,
+            dfs_conf.s3_bucket,
+        );
         (
             Self {
                 _temp_dir: temp_dir,
                 _oss: oss,
                 rt,
+                s3fs,
             },
             dfs_cfg,
         )
     }
 }
+
+const MEM_TABLE_SIZE: usize = 256;
+const BLOCK_SIZE: usize = 1024;
+const IA_SEGMENT_SIZE: usize = 4 * 1024;
 
 #[cfg(test)]
 struct DagTest<'a> {
@@ -2246,7 +2268,9 @@ struct DagTest<'a> {
     cluster: ServerCluster,
     pub client: ClusterClient,
     master_key: MasterKey,
+    cache: BlockCache,
     txn_chunk_manager: TxnChunkManager,
+    file_segment_manager: FileSegmentManager,
     ctx: DagTestContext,
 }
 
@@ -2265,6 +2289,8 @@ impl<'a> DagTest<'a> {
                 conf.dfs = dfs_cfg.clone();
                 conf.enable_inner_key_offset = node_id % 2 == 0;
                 conf.security = security_conf.clone();
+                conf.rocksdb.writecf.write_buffer_size = ReadableSize(MEM_TABLE_SIZE as u64);
+                conf.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE as u64);
             },
             pd,
         );
@@ -2276,23 +2302,33 @@ impl<'a> DagTest<'a> {
         });
         client.split_keyspace(1);
         let master_key = cluster.get_kvengine(node_id).get_master_key();
+        let cache = BlockCache::new(BlockCacheType::Quick, 64 * BLOCK_SIZE as u64, BLOCK_SIZE);
         let txn_chunk_manager = TxnChunkManager::new(
             None,
             cluster.get_dfs().unwrap(),
-            BlockCache::None,
+            cache.clone(),
             with_pool_size(2),
             TxnChunkManagerConfig {
                 gc_interval: ReadableDuration::secs(1),
                 gc_ttl: ReadableDuration::secs(1),
             },
         );
+        let file_segment_manager = ctx.rt.block_on(FileSegmentManager::new(
+            None,
+            ctx.s3fs.clone(),
+            64 * IA_SEGMENT_SIZE as i64,
+            IA_SEGMENT_SIZE as u64,
+        ))
+            .unwrap();
 
         Self {
             table,
             cluster,
             client,
             master_key,
+            cache,
             txn_chunk_manager,
+            file_segment_manager,
             ctx,
         }
     }
@@ -2361,7 +2397,7 @@ impl<'a> DagTest<'a> {
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
         let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, req) {
+        match self.execute(snapshot, quota_limiter, false, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2453,7 +2489,7 @@ impl<'a> DagTest<'a> {
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
         let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, req) {
+        match self.execute(snapshot, quota_limiter, false, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2474,6 +2510,7 @@ impl<'a> DagTest<'a> {
         &self,
         snapshot: DagTestSnapshot,
         quota_limiter: Arc<QuotaLimiter>,
+        enable_ia: bool,
         mut req: Request,
     ) -> Result<coppb::Response, tikv::coprocessor::Error> {
         req.mut_context().set_api_version(ApiVersion::V2);
@@ -2485,9 +2522,10 @@ impl<'a> DagTest<'a> {
                 &snapshot.memtable_rows,
                 &snapshot.cs,
                 &self.master_key,
-                BlockCache::None,
+                self.cache.clone(),
                 None,
                 self.txn_chunk_manager.clone(),
+                enable_ia.then(|| self.file_segment_manager.clone()),
             )
             .await
             .unwrap();

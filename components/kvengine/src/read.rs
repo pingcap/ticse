@@ -25,6 +25,7 @@ use tipb::ColumnInfo;
 use txn_types::Lock;
 
 use crate::{
+    ia::file_segment::FileSegmentManager,
     limiter::RegionLimiter,
     table::{
         blobtable::blobtable::BlobPrefetcher,
@@ -126,6 +127,7 @@ impl SnapAccess {
                 block_cache,
                 schema_files,
                 txn_chunk_manager,
+                None,
             )
             .await?,
         );
@@ -141,6 +143,7 @@ impl SnapAccess {
         block_cache: BlockCache,
         schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
+        file_segment_manager: Option<FileSegmentManager>,
     ) -> Result<Self> {
         let core = Arc::new(
             SnapAccessCore::from_change_set(
@@ -153,6 +156,7 @@ impl SnapAccess {
                 block_cache,
                 schema_files,
                 txn_chunk_manager,
+                file_segment_manager,
             )
             .await?,
         );
@@ -168,6 +172,7 @@ impl SnapAccess {
         block_cache: BlockCache,
         schema_files: Option<Arc<DashMap<u64, SchemaFile>>>, // schema files cache
         txn_chunk_manager: TxnChunkManager,
+        file_segment_manager: Option<FileSegmentManager>,
     ) -> Result<Self> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
@@ -201,6 +206,7 @@ impl SnapAccess {
             block_cache,
             schema_files,
             txn_chunk_manager,
+            file_segment_manager,
         )
         .await
     }
@@ -376,6 +382,7 @@ impl SnapAccessCore {
         block_cache: BlockCache,
         schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
+        file_segment_manager: Option<FileSegmentManager>,
     ) -> Result<Self> {
         let shard = Shard::from_change_set(
             tag,
@@ -387,6 +394,7 @@ impl SnapAccessCore {
             block_cache,
             schema_files,
             txn_chunk_manager,
+            file_segment_manager,
         )
         .await?;
         Ok(Self::new(&shard))
@@ -1912,7 +1920,7 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), dfs, &mem_bin, &snap_bin, &master_key, BlockCache::None, None, txn_chunk_manager)).unwrap();
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), dfs, &mem_bin, &snap_bin, &master_key, BlockCache::None, None, txn_chunk_manager, None)).unwrap();
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);

@@ -49,13 +49,14 @@ impl Deref for L0Table {
 
 impl L0Table {
     /// Would return `None` only when `ignore_lock` is `true`.
-    pub fn new(
+    #[maybe_async::both]
+    pub async fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let core = L0TableCore::new(file, cache, ignore_lock, encryption_key)?;
+        let core = L0TableCore::new(file, cache, ignore_lock, encryption_key).await?;
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
@@ -79,7 +80,8 @@ pub struct L0TableCore {
 }
 
 impl L0TableCore {
-    pub fn new(
+    #[maybe_async::both]
+    pub async fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         ignore_lock: bool,

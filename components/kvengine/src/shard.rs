@@ -22,12 +22,13 @@ use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
+    ia::file_segment::FileSegmentManager,
     limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarFile, SchemaFile},
-        file::InMemFile,
+        file::{File, InMemFile},
         memtable::{self, CfTable},
         search,
         sstable::{BlockCache, L0Table, SsTable},
@@ -280,6 +281,7 @@ impl Shard {
         block_cache: BlockCache,
         schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
+        file_segment_manager: Option<FileSegmentManager>,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -330,23 +332,42 @@ impl Shard {
                 }
             }
 
-            let fs = dfs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
             let tag = tag.clone();
-            runtime.spawn(async move {
-                let res = fs.read_file(id, opts.with_type(fm.file_type)).await;
-                if tx.send(res.map(|data| (id, fm, data))).is_err() {
+
+            if let Some(file_segment_manager) = file_segment_manager.as_ref() {
+                let res = file_segment_manager.open_file(id, fm.file_type).await;
+                if tx
+                    .send(res.map(|ia_file| (id, fm, Arc::new(ia_file) as Arc<dyn File>)))
+                    .is_err()
+                {
                     error!("failed to send result"; "tag" => tag, "file_id" => id);
                 }
-            });
+            } else {
+                let fs = dfs.clone();
+                runtime.spawn(async move {
+                    let res = fs
+                        .read_file(id, opts.with_type(fm.file_type))
+                        .await
+                        .map_err(table::Error::from);
+                    if tx
+                        .send(res.map(|data| {
+                            (id, fm, Arc::new(InMemFile::new(id, data)) as Arc<dyn File>)
+                        }))
+                        .is_err()
+                    {
+                        error!("failed to send result"; "tag" => tag, "file_id" => id);
+                    }
+                });
+            }
             msg_count += 1;
         }
         let mut errors = vec![];
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
-                Ok((id, fm, data)) => {
-                    let file = Arc::new(InMemFile::new(id, data));
+                Ok((id, fm, file)) => {
+                    // let file = Arc::new(InMemFile::new(id, data));
                     cs.add_file(id, file, &fm, block_cache.clone(), encryption_key.clone())?;
                     if fm.is_schema_file() {
                         if let Some(schema_files) = schema_files.as_ref() {
