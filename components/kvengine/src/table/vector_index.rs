@@ -9,7 +9,10 @@ use usearch::IndexOptions;
 
 use crate::{
     table,
-    table::{columnar::Block, file::File, Error::Other, Result},
+    table::{
+        columnar::Block, file::File, search, Error::Other, InnerKey, Iterator as TableIterator,
+        Result, Value,
+    },
 };
 
 const CONNECTIVITY: usize = 16;
@@ -41,14 +44,24 @@ impl VectorIndexes {
                 return;
             }
         }
-        let mut index = VectorIndex::new(vec_idx_file.table_id(), vec_idx_file.index_id());
+        let mut index = VectorIndex::new(
+            vec_idx_file.table_id(),
+            vec_idx_file.index_id(),
+            vec_idx_file.column_id(),
+        );
         index.files.push(vec_idx_file);
         self.indexes.push(index);
     }
 
-    pub fn remove_index_file(&mut self, table_id: i64, index_id: i64, remove_file_ids: &[u64]) {
+    pub fn remove_index_file(
+        &mut self,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        remove_file_ids: &[u64],
+    ) {
         for index in &mut self.indexes {
-            if index.table_id == table_id && index.index_id == index_id {
+            if index.table_id == table_id && index.index_id == index_id && index.col_id == col_id {
                 index
                     .files
                     .retain(|f| !remove_file_ids.contains(&f.file_id));
@@ -58,9 +71,9 @@ impl VectorIndexes {
         self.indexes.retain(|index| !index.files.is_empty());
     }
 
-    pub fn get(&self, table_id: i64, index_id: i64) -> Option<VectorIndex> {
+    pub fn get(&self, table_id: i64, index_id: i64, col_id: i64) -> Option<VectorIndex> {
         for index in &self.indexes {
-            if index.table_id == table_id && index.index_id == index_id {
+            if index.table_id == table_id && index.index_id == index_id && index.col_id == col_id {
                 return Some(index.clone());
             }
         }
@@ -78,14 +91,16 @@ impl VectorIndexes {
 pub struct VectorIndex {
     pub table_id: i64,
     pub index_id: i64,
+    pub col_id: i64,
     pub(crate) files: Vec<VectorIndexFile>,
 }
 
 impl VectorIndex {
-    pub(crate) fn new(table_id: i64, index_id: i64) -> VectorIndex {
+    pub(crate) fn new(table_id: i64, index_id: i64, col_id: i64) -> VectorIndex {
         VectorIndex {
             table_id,
             index_id,
+            col_id,
             files: vec![],
         }
     }
@@ -117,14 +132,15 @@ impl VectorIndex {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 #[repr(C)]
 pub struct VectorIndexFileHeader {
     format_ver: u32,
     num_rows: u32,
     snap_version: u64,
     table_id: i64,
-    index_id: i64,
+    index_id: i32,
+    col_id: i32,
     metric_repr: i32,
     props_len: u32,
 }
@@ -135,21 +151,27 @@ impl VectorIndexFileHeader {
         self.num_rows = data.get_u32_le();
         self.snap_version = data.get_u64_le();
         self.table_id = data.get_i64_le();
-        self.index_id = data.get_i64_le();
+        self.index_id = data.get_i32_le();
+        self.col_id = data.get_i32_le();
         self.metric_repr = data.get_i32_le();
         self.props_len = data.get_u32_le();
     }
 
     fn marshal(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(std::mem::size_of::<VectorIndexFileHeader>());
+        let mut buf = Vec::with_capacity(Self::size());
         buf.put_u32_le(self.format_ver);
         buf.put_u32_le(self.num_rows);
         buf.put_u64_le(self.snap_version);
         buf.put_i64_le(self.table_id);
-        buf.put_i64_le(self.index_id);
+        buf.put_i32_le(self.index_id);
+        buf.put_i32_le(self.col_id);
         buf.put_i32_le(self.metric_repr);
         buf.put_u32_le(self.props_len);
         buf
+    }
+
+    fn size() -> usize {
+        std::mem::size_of::<VectorIndexFileHeader>()
     }
 }
 
@@ -176,7 +198,11 @@ impl VectorIndexFile {
     }
 
     pub fn index_id(&self) -> i64 {
-        self.core.header.index_id
+        self.core.header.index_id as i64
+    }
+
+    pub fn column_id(&self) -> i64 {
+        self.core.header.col_id as i64
     }
 
     pub fn smallest(&self) -> &[u8] {
@@ -220,6 +246,7 @@ impl VectorIndexFile {
         let mut offset = header_size;
         let prop_len = header.props_len as usize;
         let prop_data = data.slice(offset..offset + prop_len);
+        offset += prop_len;
         let mut prop_data_buf = prop_data.chunk();
         let mut smallest = vec![];
         let mut biggest = vec![];
@@ -289,11 +316,12 @@ impl VectorIndexFile {
             })
             .map_err(|e| Other(e.to_string()))?;
         for i in 0..matches.keys.len() {
-            let handle = (&self.int_handles[i * 8..]).get_i64_le();
-            let version = (&self.versions[i * 8..]).get_u64_le();
+            let key = matches.keys[i] as usize;
+            let handle = (&self.int_handles[key * 8..]).get_i64_le();
+            let version = (&self.versions[key * 8..]).get_u64_le();
             let mut value = vec![0f32; self.index.dimensions()];
             self.index
-                .get(matches.keys[i], &mut value)
+                .get(key as u64, &mut value)
                 .map_err(|e| Other(e.to_string()))?;
             let item = VectorItem {
                 handle,
@@ -312,6 +340,67 @@ pub struct VectorItem {
     pub version: u64,
     pub distance: f32,
     pub value: Vec<f32>,
+}
+
+pub struct VectorIndexValuesIterator {
+    pub snap_version: u64,
+    pub keys: Vec<Vec<u8>>,
+    pub vals: Vec<Vec<u8>>,
+    inner_key_off: usize,
+    idx: usize,
+}
+
+impl VectorIndexValuesIterator {
+    pub fn new(
+        snap_version: u64,
+        keys: Vec<Vec<u8>>,
+        vals: Vec<Vec<u8>>,
+        inner_key_off: usize,
+    ) -> Self {
+        VectorIndexValuesIterator {
+            snap_version,
+            keys,
+            vals,
+            inner_key_off,
+            idx: 0,
+        }
+    }
+}
+
+impl TableIterator for VectorIndexValuesIterator {
+    fn next(&mut self) {
+        self.idx += 1;
+    }
+
+    fn next_version(&mut self) -> bool {
+        false
+    }
+
+    fn rewind(&mut self) {
+        self.idx = 0;
+    }
+
+    fn seek(&mut self, key: InnerKey<'_>) {
+        self.idx = search(self.keys.len(), |i| {
+            let key_data = &self.keys[i];
+            let inner_key = InnerKey::from_outer_key(key_data, self.inner_key_off);
+            inner_key >= key
+        });
+    }
+
+    fn key(&self) -> InnerKey<'_> {
+        let key_data = &self.keys[self.idx];
+        InnerKey::from_outer_key(key_data, self.inner_key_off)
+    }
+
+    fn value(&self) -> Value {
+        let val = &self.vals[self.idx];
+        Value::decode(val)
+    }
+
+    fn valid(&self) -> bool {
+        self.idx < self.keys.len()
+    }
 }
 
 pub struct VectorIndexBuilder {
@@ -334,6 +423,7 @@ impl VectorIndexBuilder {
         snap_version: u64,
         table_id: i64,
         index_id: i64,
+        col_id: i64,
     ) -> Result<Self> {
         let mut opts = new_index_opts();
         opts.dimensions = dimension;
@@ -346,7 +436,8 @@ impl VectorIndexBuilder {
         header.metric_repr = opts.metric.repr;
         header.snap_version = snap_version;
         header.table_id = table_id;
-        header.index_id = index_id;
+        header.index_id = index_id as i32;
+        header.col_id = col_id as i32;
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         let prefix = if inner_key_off == 0 {
             ApiV2::get_txn_keyspace_prefix(keyspace_id)
@@ -399,7 +490,6 @@ impl VectorIndexBuilder {
         let handles_size = entry_count * 8;
         let versions_size = entry_count * 8;
         let index_size = self.index.serialized_length();
-        let header_data = self.header.marshal();
         self.smallest.extend_from_slice(&encode_row_key(
             self.header.table_id,
             self.smallest_int_handle.unwrap(),
@@ -419,6 +509,8 @@ impl VectorIndexBuilder {
         props_buf.extend_from_slice(&self.biggest);
         let aligned_props_len = (props_buf.len() + 7) & !7;
         props_buf.resize(aligned_props_len, 0);
+        self.header.props_len = props_buf.len() as u32;
+        let header_data = self.header.marshal();
         let mut buf = Vec::with_capacity(
             header_data.len() + props_buf.len() + handles_size + versions_size + index_size,
         );
@@ -446,4 +538,55 @@ fn new_index_opts() -> IndexOptions {
     opts.expansion_search = EXPANSION_SEARCH;
     opts.quantization = QUANTIZATION;
     opts
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tidb_query_datatype::{
+        codec::{data_type::VectorFloat32, mysql::VectorFloat32Encoder},
+        FieldTypeAccessor, FieldTypeTp,
+    };
+    use tipb::ColumnInfo;
+
+    use crate::table::{
+        columnar::{new_int_handle_column_info, new_version_column_info, Block, Schema, SchemaBuf},
+        vector_index::{VectorIndexBuilder, VectorIndexFile},
+    };
+
+    #[test]
+    fn test_vector_index_build() {
+        let mut builder = VectorIndexBuilder::new(3, "cosine", 1, 0, 1, 1, 1, 1).unwrap();
+        let mut schema_buf = SchemaBuf::default();
+        schema_buf.handle_column = new_int_handle_column_info();
+        schema_buf.version_column = new_version_column_info();
+        let mut vec_col_info = ColumnInfo::new();
+        vec_col_info.set_column_id(1);
+        vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+        vec_col_info.set_flen(3);
+        schema_buf.columns.push(vec_col_info);
+        let schema = Schema::new(schema_buf);
+        let mut block = Block::new(&schema);
+        for i in 0..100i64 {
+            block.handles.push_value(&i.to_le_bytes());
+            block.versions.push_value(&1u64.to_le_bytes());
+        }
+        let vec_col_buf = &mut block.columns[0];
+        for i in 0..100 {
+            let mut vec_f32_val = vec![];
+            for _ in 0..3 {
+                vec_f32_val.push(i as f32);
+            }
+            let vec_f32 = VectorFloat32::copy_from_f32(&[i as f32, i as f32, i as f32]);
+            let mut buf = vec![];
+            buf.write_vector_float32(vec_f32.as_ref()).unwrap();
+            vec_col_buf.push_value(&buf);
+        }
+        builder.add_block(&block, 0).unwrap();
+        let data = builder.build().unwrap();
+        let mem_file = Arc::new(crate::table::file::InMemFile::new(1, data.into()));
+        let vec_idx = VectorIndexFile::new(mem_file).unwrap();
+        assert_eq!(vec_idx.index.size(), 100);
+    }
 }

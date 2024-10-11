@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, KeyMode, KvFormat};
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use async_trait::async_trait;
 use bytes::buf::Buf;
 use kvengine::table::columnar::{Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID};
@@ -22,7 +22,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
     EvalType, FieldTypeTp,
 };
-use tikv_util::buffer_vec::BufferVec;
+use tikv_util::{buffer_vec::BufferVec};
 use tipb::TableScan;
 
 use crate::util::AdvancedScanner;
@@ -106,11 +106,8 @@ impl AdvancedScanner for ColumnarScanner {
     }
 
     async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
-        let mut column_vec: Vec<LazyBatchColumn> = Vec::with_capacity(self.output_offsets.len());
-        for &eval_type in &self.eval_types {
-            let vec_val = LazyBatchColumn::decoded_with_capacity_and_tp(scan_rows, eval_type);
-            column_vec.push(vec_val);
-        }
+        let mut column_vec =
+            new_lazy_batch_columns(&self.output_offsets, &self.eval_types, scan_rows);
         let read_size = self.reader.read_block(&mut self.block, scan_rows).unwrap();
         if read_size > 0 {
             let schema = self.reader.get_schema();
@@ -234,6 +231,33 @@ impl AdvancedScanner for ColumnarScanner {
     }
 }
 
+fn new_lazy_batch_columns(
+    output_offsets: &[i32],
+    eval_types: &[EvalType],
+    scan_rows: usize,
+) -> Vec<LazyBatchColumn> {
+    let mut columns: Vec<LazyBatchColumn> = Vec::with_capacity(output_offsets.len());
+    for &eval_type in eval_types {
+        let vec_val = LazyBatchColumn::decoded_with_capacity_and_tp(scan_rows, eval_type);
+        columns.push(vec_val);
+    }
+    columns
+}
+
+fn get_output_offsets(table_scan: &TableScan) -> Vec<i32> {
+    let mut output_offsets = vec![];
+    let mut col_offset = 0;
+    for col in table_scan.get_columns() {
+        if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
+            output_offsets.push(-1);
+        } else {
+            output_offsets.push(col_offset);
+            col_offset += 1;
+        }
+    }
+    output_offsets
+}
+
 pub fn build_advanced_scanner(
     snap: Option<&kvengine::SnapAccess>,
     key_ranges: &[KeyRange],
@@ -245,34 +269,31 @@ pub fn build_advanced_scanner(
         return None;
     }
     let key_range = &key_ranges[0];
-    if api_version::ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
+    if ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
         return None;
     }
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start = &key_range.start[KEYSPACE_PREFIX_LEN..];
     let end = &key_range.end[KEYSPACE_PREFIX_LEN..];
 
-    let table_id = match table::decode_table_id(start) {
-        Ok(id) => id,
-        Err(e) => {
-            warn!(
-                "build_columnar_scanner, get table id from key range {:?} failed, err: {:?}",
-                key_range, e
-            );
-            return None;
-        }
-    };
-    let mut reader = snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)?;
-    let mut output_offsets = vec![];
-    let mut col_offset = 0;
-    for col in table_scan.get_columns() {
-        if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
-            output_offsets.push(-1);
-        } else {
-            output_offsets.push(col_offset);
-            col_offset += 1;
-        }
-    }
+    let table_id = table_scan.get_table_id();
+    let mut reader = if table_scan.has_ann_query() {
+        let ann_query = table_scan.get_ann_query();
+        let index_id = ann_query.get_index_id();
+        let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
+        snap.new_vector_index_reader(
+            table_id,
+            index_id,
+            ann_query.get_column_id(),
+            target.as_ref().data(),
+            ann_query.get_top_k() as usize,
+            table_scan.get_columns(),
+            start_ts,
+        )
+    } else {
+        snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)
+    }?;
+    tikv_util::info!("advanced scanner created");
     if reader.get_schema().is_common_handle() {
         let start_handle = table::decode_common_handle(start).ok()?;
         let end_handle = table::decode_common_handle(end).ok()?;
@@ -293,7 +314,7 @@ pub fn build_advanced_scanner(
     };
     Some(Box::new(ColumnarScanner::new(
         reader,
-        output_offsets,
+        get_output_offsets(table_scan),
         keyspace_id,
         key_range.start.clone(),
     )))

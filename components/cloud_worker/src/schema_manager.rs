@@ -802,7 +802,6 @@ fn parse_vector_indexes(cols: &[ColumnInfo]) -> Vec<VectorIndexDef> {
     for col in cols {
         if let Some(vector_index) = &col.vector_index {
             let mut vec_idx = VectorIndexDef::default();
-            vec_idx.index_id = col.id;
             vec_idx.col_id = col.id;
             vec_idx.dimension = col.field_type.flen as usize;
             vec_idx.index_kind = VECTOR_INDEX_TYPE_VECTOR32_HNSW.to_string();

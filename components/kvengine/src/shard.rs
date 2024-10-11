@@ -162,8 +162,8 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
-pub(crate) const VECTOR_INDEX_REBUILD_FILE_COUNTS: usize = 8;
-pub(crate) const VECTOR_INDEX_BUILD_DELTA_SIZE: usize = 32 * 1024 * 1024;
+pub(crate) const VECTOR_INDEX_REBUILD_FILE_COUNTS: usize = 4;
+pub(crate) const VECTOR_INDEX_BUILD_DELTA_SIZE: usize = 16 * 1024 * 1024;
 
 impl Deref for Shard {
     type Target = ShardRange;
@@ -947,6 +947,7 @@ impl Shard {
                         score: 2.0,
                         table_id: vec_idx.table_id,
                         index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
                         rebuild: false,
                     });
                 }
@@ -972,6 +973,7 @@ impl Shard {
                         score,
                         table_id: schema.table_id,
                         index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
                         rebuild,
                     });
                 }
@@ -985,16 +987,18 @@ impl Shard {
         table_id: i64,
         vec_idx: &VectorIndexDef,
     ) -> (f64, bool) {
-        let snap_version =
-            if let Some(vec_idx) = data.vector_indexes.get(table_id, vec_idx.index_id) {
-                if vec_idx.files.len() >= VECTOR_INDEX_REBUILD_FILE_COUNTS {
-                    // rebuild for every 4 new files.
-                    return (1.1, true);
-                }
-                vec_idx.files.first().unwrap().snap_version()
-            } else {
-                0
-            };
+        let snap_version = if let Some(vec_idx) =
+            data.vector_indexes
+                .get(table_id, vec_idx.index_id, vec_idx.col_id)
+        {
+            if vec_idx.files.len() >= VECTOR_INDEX_REBUILD_FILE_COUNTS {
+                // rebuild for every 4 new files.
+                return (1.1, true);
+            }
+            vec_idx.files.first().unwrap().snap_version()
+        } else {
+            0
+        };
         let mut total_row_count = 0usize;
         for col_level in &data.col_levels.levels {
             if col_level.level == 2 && snap_version > 0 {
@@ -1005,7 +1009,7 @@ impl Shard {
                 if !file.has_table(table_id) {
                     continue;
                 }
-                if file.get_l0_version().unwrap_or_default() <= snap_version {
+                if snap_version > 0 && file.get_l0_version().unwrap_or_default() <= snap_version {
                     continue;
                 }
                 let tbl_meta = file.get_table(table_id);

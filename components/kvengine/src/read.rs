@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
@@ -17,6 +18,7 @@ use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use pb::SchemaMeta;
 use protobuf::Message;
+use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
@@ -36,7 +38,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCache,
         table,
-        vector_index::VectorIndex,
+        vector_index::VectorIndexValuesIterator,
         BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator, SkipOpTxnFileIterator,
         TxnFile, TxnFileIterator,
     },
@@ -1352,15 +1354,7 @@ impl SnapAccessCore {
         &self.data.limiter
     }
 
-    pub fn new_columnar_mvcc_reader(
-        &self,
-        table_id: i64,
-        columns: &[ColumnInfo],
-        read_ts: u64,
-    ) -> Option<ColumnarMvccReader> {
-        if self.columnar_snap_version == 0 {
-            return None;
-        }
+    pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
         let schema_file = self.data.schema_file.as_ref()?;
         let table_schema = schema_file.get_table(table_id)?;
         let mut schema_buf = SchemaBuf {
@@ -1375,39 +1369,20 @@ impl SnapAccessCore {
         schema_buf
             .columns
             .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
-        let schema = Schema::new(schema_buf);
-        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        for mem in &self.data.mem_tbls {
-            let skl = mem.get_cf(WRITE_CF);
-            if !skl.is_empty() {
-                let iter = skl.new_iterator(false);
-                let row_reader = ColumnarRowTableReader::new(
-                    self.data.keyspace_id,
-                    self.data.inner_key_off,
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
-            }
+        Some(Schema::new(schema_buf))
+    }
+
+    pub fn new_columnar_mvcc_reader(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        read_ts: u64,
+    ) -> Option<ColumnarMvccReader> {
+        if self.columnar_snap_version == 0 {
+            return None;
         }
-        for l0 in &self.data.col_levels.unconverted_l0s {
-            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
-                let iter = l0_write.new_iterator(false, true);
-                let row_reader = ColumnarRowTableReader::new(
-                    self.data.keyspace_id,
-                    self.data.inner_key_off,
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
-            }
-        }
+        let schema = self.new_schema_from_columns(table_id, columns)?;
+        let mut readers = self.collect_column_row_readers(&schema);
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1435,8 +1410,136 @@ impl SnapAccessCore {
         Some(mvcc_reader)
     }
 
-    pub fn get_vector_index(&self, table_id: i64, index_id: i64) -> Option<VectorIndex> {
-        self.data.vector_indexes.get(table_id, index_id)
+    fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for mem in &self.data.mem_tbls {
+            let skl = mem.get_cf(WRITE_CF);
+            if !skl.is_empty() {
+                let iter = skl.new_iterator(false);
+                let row_reader = ColumnarRowTableReader::new(
+                    self.data.keyspace_id,
+                    self.data.inner_key_off,
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        for l0 in &self.data.col_levels.unconverted_l0s {
+            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                info!("add unconverted l0 columnar file {}", l0_write.id());
+                let iter = l0_write.new_iterator(false, true);
+                let row_reader = ColumnarRowTableReader::new(
+                    self.data.keyspace_id,
+                    self.data.inner_key_off,
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        readers
+    }
+
+    pub fn new_vector_index_reader(
+        &self,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        target: &[f32],
+        top_k: usize,
+        columns: &[ColumnInfo],
+        read_ts: u64,
+    ) -> Option<ColumnarMvccReader> {
+        let vec_vals_iterator = self
+            .new_vector_index_values_iterator(table_id, index_id, col_id, target, top_k, read_ts)?;
+        let schema = self.new_schema_from_columns(table_id, columns)?;
+        let mut readers = self.collect_column_row_readers(&schema);
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                // level 2 columnar files are all included in the vector index.
+                break;
+            }
+            for file in &columnar_level.files {
+                let snap_version = file.get_l0_version().unwrap_or_default();
+                if snap_version <= vec_vals_iterator.snap_version {
+                    info!("skip snap version {} columnar file {}", snap_version, file.id());
+                    continue;
+                }
+                if !file.has_table(schema.table_id) {
+                    continue;
+                }
+
+                info!("add snap version {} columnar file {}", snap_version, file.id());
+                let col_reader =
+                    ColumnarTableReader::new(file, schema.clone(), self.encryption_key.clone());
+                readers.push(Box::new(col_reader));
+            }
+        }
+        let vec_vals_reader = ColumnarRowTableReader::new(
+            self.data.keyspace_id,
+            self.data.inner_key_off,
+            schema.clone(),
+            Box::new(vec_vals_iterator),
+            None,
+            false,
+            self.encryption_key.clone(),
+        );
+        readers.push(Box::new(vec_vals_reader));
+        info!("use vector index reader");
+        let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
+        Some(mvcc_reader)
+    }
+
+    fn new_vector_index_values_iterator(
+        &self,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        target: &[f32],
+        count: usize,
+        read_ts: u64,
+    ) -> Option<VectorIndexValuesIterator> {
+        let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
+        let items = vector_index.search(target, count, read_ts);
+        if items.is_err() {
+            error!(
+                "failed to search vector index, err: {:?}",
+                items.err().unwrap()
+            );
+            return None;
+        }
+        let snap_version = vector_index.snap_version();
+        let mut vec_items = items.unwrap();
+        vec_items.sort_by(|a, b| a.handle.cmp(&b.handle));
+        let mut keys = vec![];
+        let mut vals = vec![];
+        let mut key_buf = ApiV2::get_txn_keyspace_prefix(self.get_keyspace_id());
+        for vec_item in vec_items {
+            let table_key = encode_row_key(table_id, vec_item.handle);
+            key_buf.truncate(KEYSPACE_PREFIX_LEN);
+            key_buf.extend_from_slice(&table_key);
+            let item = self.get(WRITE_CF, &key_buf, read_ts);
+            if item.is_valid() && item.version == vec_item.version {
+                keys.push(key_buf.clone());
+                let mut val = vec![0; item.encoded_size()];
+                item.encode(&mut val);
+                vals.push(val);
+            }
+        }
+        Some(VectorIndexValuesIterator::new(
+            snap_version,
+            keys,
+            vals,
+            self.get_inner_key_offset(),
+        ))
     }
 }
 

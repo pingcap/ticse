@@ -842,6 +842,7 @@ impl ShardMeta {
         if let Some(old_idx) = self.vector_indexes.iter_mut().find(|vec_idx| {
             vec_idx.table_id == update_vec_idx.table_id
                 && vec_idx.index_id == update_vec_idx.index_id
+                && vec_idx.col_id == update_vec_idx.col_id
         }) {
             let mut old_files = old_idx.take_files().into_vec();
             old_files.retain(|f| !update_vec_idx.removed.contains(&f.id));
@@ -852,6 +853,7 @@ impl ShardMeta {
         let mut vec_idx = kvenginepb::VectorIndex::new();
         vec_idx.table_id = update_vec_idx.table_id;
         vec_idx.index_id = update_vec_idx.index_id;
+        vec_idx.col_id = update_vec_idx.col_id;
         for file in update_vec_idx.get_added() {
             vec_idx.mut_files().push(file.clone());
         }

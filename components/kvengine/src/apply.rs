@@ -927,6 +927,7 @@ impl EngineCore {
         vector_indexes.remove_index_file(
             update_vector_index.table_id,
             update_vector_index.index_id,
+            update_vector_index.col_id,
             &update_vector_index.removed,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());

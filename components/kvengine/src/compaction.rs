@@ -457,6 +457,7 @@ pub struct InPlaceCompactionCtx {
 pub struct VectorIndexUpdate {
     table_id: i64,
     index_id: i64,
+    col_id: i64,
     snap_version: u64,
     schema_file_id: u64,
     col_file_ids: Vec<(u64, u32)>,
@@ -588,9 +589,10 @@ impl Engine {
             Some(CompactionPriority::UpdateVectorIndex {
                 table_id,
                 index_id,
+                col_id,
                 rebuild,
                 ..
-            }) => self.trigger_vector_index_update(&shard, table_id, index_id, rebuild),
+            }) => self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild),
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
                 store_bool(&shard.compacting, false);
@@ -1731,6 +1733,7 @@ impl Engine {
         shard: &Shard,
         table_id: i64,
         index_id: i64,
+        col_id: i64,
         rebuild: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
@@ -1742,20 +1745,21 @@ impl Engine {
         table_schema
             .vector_indexes
             .iter()
-            .find(|idx| idx.index_id == index_id)?;
+            .find(|idx| idx.index_id == index_id && idx.col_id == col_id)?;
         let mut remove_file_ids = vec![];
-        let old_idx_ver = if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id) {
-            if rebuild {
-                for file in &old_vec_idx.files {
-                    remove_file_ids.push(file.file_id());
+        let old_idx_ver =
+            if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id, col_id) {
+                if rebuild {
+                    for file in &old_vec_idx.files {
+                        remove_file_ids.push(file.file_id());
+                    }
+                    0
+                } else {
+                    old_vec_idx.snap_version()
                 }
-                0
             } else {
-                old_vec_idx.snap_version()
-            }
-        } else {
-            0
-        };
+                0
+            };
         let mut col_file_ids = vec![];
         for col_lvl in &data.col_levels.levels {
             for col_file in &col_lvl.files {
@@ -1769,6 +1773,7 @@ impl Engine {
         req.compaction_tp = CompactionType::VectorIndex(VectorIndexUpdate {
             table_id,
             index_id,
+            col_id,
             snap_version,
             schema_file_id: schema_file.get_file_id(),
             col_file_ids,
@@ -1813,6 +1818,7 @@ pub(crate) enum CompactionPriority {
         score: f64,
         table_id: i64,
         index_id: i64,
+        col_id: i64,
         rebuild: bool,
     },
 }
@@ -4449,6 +4455,7 @@ fn update_vector_index(
         update_vec_idx.snap_version,
         update_vec_idx.table_id,
         update_vec_idx.index_id,
+        update_vec_idx.col_id,
     )?;
     let mut block = Block::new(&vector_col_schema);
     let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);

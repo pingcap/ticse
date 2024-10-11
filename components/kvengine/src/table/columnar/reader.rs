@@ -795,6 +795,7 @@ pub(crate) struct ColumnarMergeReader {
     heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
     first_batch_end_row_idx: usize,
+    seeked: bool,
 }
 
 pub(crate) struct ColumnarReaderBuffer {
@@ -854,6 +855,7 @@ impl ColumnarMergeReader {
             heap,
             is_int_handle,
             first_batch_end_row_idx: 0,
+            seeked: false,
         }
     }
 
@@ -955,6 +957,7 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 
     fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        self.seeked = true;
         for reader in &mut self.heap {
             reader.seek(handle)?;
         }
@@ -966,6 +969,7 @@ impl ColumnarReader for ColumnarMergeReader {
     }
 
     fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
+        assert!(self.seeked);
         let mut read_row = 0;
         while read_row < limit {
             if self.heap.is_empty() {
