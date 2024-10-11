@@ -232,8 +232,7 @@ pub struct FileSegmentManagerCore {
 /// - Should always acquire segment lock first, then operate on `DashMap`.
 impl FileSegmentManagerCore {
     async fn init(&self) -> Result<()> {
-        self.store.init().await?;
-        let mut entries = self.store.scan().await?;
+        let mut entries = self.store.init().await?;
         if let Some(footers) = entries.remove("footer") {
             self.init_footers(footers).await?;
         }
@@ -421,11 +420,6 @@ impl FileSegmentManagerCore {
                     Ok((footer, footer_info.file_total_size))
                 }
                 Err(err) => {
-                    debug_assert!(
-                        false,
-                        "read footer from local failed, file_id: {}, err: {:?}",
-                        file_id, err
-                    );
                     error!("read footer from local failed"; "file_id" => file_id, "err" => ?err);
                     *guard = None;
                     Err(err)
@@ -448,14 +442,11 @@ impl FileSegmentManagerCore {
                 file_total_size: total_size,
             };
             if let Err(err) = footer_info.save_to_local(self.store.clone(), &footer).await {
-                debug_assert!(
-                    false,
-                    "save footer to local failed, file_id: {}, err: {:?}",
-                    file_id, err
-                );
                 error!("save footer to local failed"; "file_id" => file_id, "err" => ?err);
+                debug_assert!(false);
+            } else {
+                *guard = Some(footer_info);
             }
-            *guard = Some(footer_info);
             Ok((footer, total_size))
         }
     }
