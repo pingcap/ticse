@@ -41,7 +41,8 @@ impl<S: Store> TikvStorage<S> {
 impl<S: Store> Storage for TikvStorage<S> {
     type Statistics = Statistics;
 
-    fn begin_scan(
+    #[maybe_async]
+    async fn begin_scan(
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
@@ -72,6 +73,7 @@ impl<S: Store> Storage for TikvStorage<S> {
                     lower,
                     upper,
                 )
+                .await
                 .map_err(Error::from)?,
             // There is no transform from storage error to QE's StorageError,
             // so an intermediate error is needed.

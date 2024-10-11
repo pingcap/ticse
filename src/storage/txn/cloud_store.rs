@@ -90,8 +90,9 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         Ok(res_vec)
     }
 
-    fn scanner(
-        &self,
+    #[maybe_async]
+    async fn scanner(
+        &mut self,
         desc: bool,
         _key_only: bool,
         _check_has_newer_ts_data: bool,
@@ -99,6 +100,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         upper_bound: Option<Key>,
     ) -> Result<Self::Scanner> {
         self.scanner_inner(desc, lower_bound, upper_bound, false)
+            .await
     }
 
     fn get_kvengine_snap(&self) -> Option<kvengine::SnapAccess> {
@@ -191,7 +193,8 @@ impl<S: Snapshot> CloudStore<S> {
             .new_memtable_iterator(WRITE_CF, false, false, Some(self.start_ts))
     }
 
-    fn scanner_inner(
+    #[maybe_async::both]
+    async fn scanner_inner(
         &self,
         desc: bool,
         lower_bound: Option<Key>,
@@ -209,6 +212,7 @@ impl<S: Snapshot> CloudStore<S> {
             upper_bound,
             output_delete,
         )
+        .await
     }
 }
 
@@ -299,7 +303,8 @@ pub struct CloudStoreScanner {
 }
 
 impl CloudStoreScanner {
-    pub fn new(
+    #[maybe_async::both]
+    pub async fn new(
         snap: SnapAccess,
         desc: bool,
         fill_cache: bool,
@@ -310,8 +315,12 @@ impl CloudStoreScanner {
         output_delete: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
-        let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
-        let iter = snap.new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache);
+        let lock_iter = snap
+            .new_iterator(LOCK_CF, desc, false, None, fill_cache)
+            .await;
+        let iter = snap
+            .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
+            .await;
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         Ok(Self {
             snap,

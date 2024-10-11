@@ -56,6 +56,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         .enable_all()
         .build()
         .unwrap();
+    let rt = runtime.handle().clone();
     let (mgr, file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
@@ -78,7 +79,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         .unwrap();
 
         let local_path = (!in_memory).then(|| temp_dir.join("ia"));
-        let mgr = FileSegmentManager::new(local_path, s3fs.clone(), cache_capacity, 10)
+        let mgr = FileSegmentManager::new(local_path, s3fs.clone(), rt, cache_capacity, 10)
             .await
             .unwrap();
         let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
@@ -153,12 +154,19 @@ fn test_init() {
         .enable_all()
         .build()
         .unwrap();
+    let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
         {
-            let mgr = FileSegmentManager::new(Some(local_path.clone()), s3fs.clone(), 1000, 10)
-                .await
-                .unwrap();
+            let mgr = FileSegmentManager::new(
+                Some(local_path.clone()),
+                s3fs.clone(),
+                rt.clone(),
+                1000,
+                10,
+            )
+            .await
+            .unwrap();
 
             for i in 1..10 {
                 let file_id = i as u64;
@@ -183,7 +191,7 @@ fn test_init() {
         }
 
         {
-            let mgr = FileSegmentManager::new(Some(local_path), s3fs.clone(), 1000, 10)
+            let mgr = FileSegmentManager::new(Some(local_path), s3fs.clone(), rt, 1000, 10)
                 .await
                 .unwrap();
 

@@ -42,8 +42,9 @@ pub trait Store: Send {
     ) -> Result<Vec<Result<Option<Value>>>>;
 
     /// Retrieve a scanner over the bounds.
+    #[maybe_async]
     fn scanner(
-        &self,
+        &mut self,
         desc: bool,
         key_only: bool,
         check_has_newer_ts_data: bool,
@@ -401,7 +402,7 @@ impl<S: Snapshot> Store for SnapshotStore<S> {
 
     #[inline]
     fn scanner(
-        &self,
+        &mut self,
         desc: bool,
         key_only: bool,
         check_has_newer_ts_data: bool,
@@ -602,7 +603,7 @@ impl Store for FixtureStore {
 
     #[inline]
     fn scanner(
-        &self,
+        &mut self,
         desc: bool,
         key_only: bool,
         _: bool,
@@ -928,7 +929,7 @@ mod tests {
     fn test_snapshot_store_scan() {
         let key_num = 100;
         let store = TestStore::new(key_num);
-        let snapshot_store = store.store();
+        let mut snapshot_store = store.store();
         let key = format!("{}{}", KEY_PREFIX, START_ID);
         let start_key = Key::from_raw(key.as_bytes());
         let mut scanner = snapshot_store
@@ -950,7 +951,7 @@ mod tests {
     fn test_snapshot_store_reverse_scan() {
         let key_num = 100;
         let store = TestStore::new(key_num);
-        let snapshot_store = store.store();
+        let mut snapshot_store = store.store();
 
         let half = (key_num / 2) as usize;
         let key = format!("{}{}", KEY_PREFIX, START_ID + (half as u64) - 1);
@@ -976,7 +977,7 @@ mod tests {
     fn test_scan_with_bound() {
         let key_num = 100;
         let store = TestStore::new(key_num);
-        let snapshot_store = store.store();
+        let mut snapshot_store = store.store();
 
         let lower_bound = Key::from_raw(format!("{}{}", KEY_PREFIX, START_ID + 10).as_bytes());
         let upper_bound = Key::from_raw(format!("{}{}", KEY_PREFIX, START_ID + 20).as_bytes());
@@ -1018,7 +1019,7 @@ mod tests {
     fn test_scanner_verify_bound() {
         // Store with a limited range
         let snap = MockRangeSnapshot::new(b"b".to_vec(), b"c".to_vec());
-        let store = SnapshotStore::new(
+        let mut store = SnapshotStore::new(
             snap,
             TimeStamp::zero(),
             IsolationLevel::Si,
@@ -1071,7 +1072,7 @@ mod tests {
 
         // Store with whole range
         let snap2 = MockRangeSnapshot::new(b"".to_vec(), b"".to_vec());
-        let store2 = SnapshotStore::new(
+        let mut store2 = SnapshotStore::new(
             snap2,
             TimeStamp::zero(),
             IsolationLevel::Si,
@@ -1189,7 +1190,7 @@ mod tests {
 
     #[test]
     fn test_fixture_scanner() {
-        let store = gen_fixture_store();
+        let mut store = gen_fixture_store();
 
         let mut scanner = store.scanner(false, false, false, None, None).unwrap();
         assert_eq!(
@@ -1502,9 +1503,9 @@ mod benches {
             let user_key = gen_payload(64);
             data.insert(Key::from_raw(&user_key), Ok(gen_payload(100)));
         }
-        let store = FixtureStore::new(data);
+        let mut store = FixtureStore::new(data);
         b.iter(|| {
-            let store = test::black_box(&store);
+            let store = test::black_box(&mut store);
             let scanner = store
                 .scanner(
                     test::black_box(true),
@@ -1525,9 +1526,9 @@ mod benches {
             let user_key = gen_payload(64);
             data.insert(Key::from_raw(&user_key), Ok(gen_payload(100)));
         }
-        let store = FixtureStore::new(data);
+        let mut store = FixtureStore::new(data);
         b.iter(|| {
-            let store = test::black_box(&store);
+            let store = test::black_box(&mut store);
             let mut scanner = store
                 .scanner(
                     test::black_box(true),
@@ -1551,9 +1552,9 @@ mod benches {
             let user_key = gen_payload(64);
             data.insert(Key::from_raw(&user_key), Ok(gen_payload(100)));
         }
-        let store = FixtureStore::new(data);
+        let mut store = FixtureStore::new(data);
         b.iter(|| {
-            let store = test::black_box(&store);
+            let store = test::black_box(&mut store);
             let mut scanner = store
                 .scanner(
                     test::black_box(true),

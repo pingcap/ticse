@@ -368,7 +368,7 @@ impl TableIterator {
         }
     }
 
-    #[maybe_async::both]
+    #[maybe_async::both(Recursion)]
     async fn next_inner(&mut self) {
         self.err = None;
         self.iter_state = IterState::NewVersion;
@@ -389,7 +389,7 @@ impl TableIterator {
         if self.err.is_some() {
             self.b_pos += 1;
             self.bi.b.clear();
-            self.next_inner();
+            self.next_inner().await;
         }
     }
 

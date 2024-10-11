@@ -19,6 +19,7 @@ pub trait Storage: Send {
 
     // TODO: Use const generics.
     // TODO: Use reference is better.
+    #[maybe_async]
     fn begin_scan(
         &mut self,
         is_backward_scan: bool,

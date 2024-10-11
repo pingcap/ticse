@@ -249,9 +249,10 @@ fn test_stack_guard() {
 }
 
 #[rstest]
-// #[case(false, false)]
+#[case(false, false)]
 #[case::ia(false, true)]
-// #[case::txn_file(true, false)]
+#[case::txn_file(true, false)]
+#[case::txn_file_ia(true, true)]
 fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
@@ -293,7 +294,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     };
 
     let quota_limiter = Arc::new(QuotaLimiter::default());
-    quota_limiter.set_read_bandwidth_limit(ReadableSize::kb(1), true);
+    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
 
     let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), enable_ia, req) {
         Ok(resp) => resp,
@@ -323,6 +324,12 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         quota_limiter.total_read_bytes_consumed(true),
         total_chunk_size
     ); // the consume_sample is called due to read bytes quota
+
+    if enable_ia {
+        let segments = block_on(dag_test.file_segment_manager.get_local_segments());
+        info!("segments: {:?}", segments);
+        assert!(!segments.is_empty());
+    }
 }
 
 #[test]
@@ -2259,8 +2266,8 @@ impl DagTestContext {
 }
 
 const MEM_TABLE_SIZE: usize = 256;
-const BLOCK_SIZE: usize = 1024;
-const IA_SEGMENT_SIZE: usize = 4 * 1024;
+const BLOCK_SIZE: usize = 256;
+const IA_SEGMENT_SIZE: usize = 1024;
 
 #[cfg(test)]
 struct DagTest<'a> {
@@ -2313,12 +2320,15 @@ impl<'a> DagTest<'a> {
                 gc_ttl: ReadableDuration::secs(1),
             },
         );
-        let file_segment_manager = ctx.rt.block_on(FileSegmentManager::new(
-            None,
-            ctx.s3fs.clone(),
-            64 * IA_SEGMENT_SIZE as i64,
-            IA_SEGMENT_SIZE as u64,
-        ))
+        let file_segment_manager = ctx
+            .rt
+            .block_on(FileSegmentManager::new(
+                None,
+                ctx.s3fs.clone(),
+                ctx.rt.handle().clone(),
+                64 * IA_SEGMENT_SIZE as i64,
+                IA_SEGMENT_SIZE as u64,
+            ))
             .unwrap();
 
         Self {

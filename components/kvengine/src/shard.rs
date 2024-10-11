@@ -368,7 +368,8 @@ impl Shard {
             match result_rx.recv().await.unwrap() {
                 Ok((id, fm, file)) => {
                     // let file = Arc::new(InMemFile::new(id, data));
-                    cs.add_file(id, file, &fm, block_cache.clone(), encryption_key.clone())?;
+                    cs.add_file_async(id, file, &fm, block_cache.clone(), encryption_key.clone())
+                        .await?;
                     if fm.is_schema_file() {
                         if let Some(schema_files) = schema_files.as_ref() {
                             schema_files.insert(id, cs.get_schema_file().unwrap());

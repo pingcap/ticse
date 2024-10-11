@@ -188,7 +188,7 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     }
                     self.ranges_iter.notify_drained();
                     self.scanned_rows_per_range.push(0);
-                    self.storage.get(self.is_key_only, r)?
+                    self.storage.get_async(self.is_key_only, r).await?
                 }
                 IterStatus::NewRange(Range::Interval(r)) => {
                     if self.is_scanned_range_aware {
@@ -196,12 +196,13 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                     }
                     self.scanned_rows_per_range.push(0);
                     self.storage
-                        .begin_scan(self.scan_backward_in_range, self.is_key_only, r)?;
-                    self.storage.scan_next()?
+                        .begin_scan_async(self.scan_backward_in_range, self.is_key_only, r)
+                        .await?;
+                    self.storage.scan_next_async().await?
                 }
                 IterStatus::Continue => {
                     force_check = false;
-                    self.storage.scan_next()?
+                    self.storage.scan_next_async().await?
                 }
                 IterStatus::Drained => {
                     if self.is_scanned_range_aware {
