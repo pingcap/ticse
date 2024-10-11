@@ -36,7 +36,7 @@ pub(crate) trait LocalStore: Send + Sync {
 
     async fn remove(&self, file_id: u64, key: &str) -> Result<()>;
 
-    async fn scan(&self) -> Result<HashMap<String /* suffic */, Vec<String> /* keys */>>;
+    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>>;
 }
 
 pub(crate) struct LocalFileStore {
