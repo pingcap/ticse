@@ -232,8 +232,7 @@ pub struct FileSegmentManagerCore {
 /// - Should always acquire segment lock first, then operate on `DashMap`.
 impl FileSegmentManagerCore {
     async fn init(&self) -> Result<()> {
-        self.store.init().await?;
-        let mut entries = self.store.scan().await?;
+        let mut entries = self.store.init().await?;
         if let Some(footers) = entries.remove("footer") {
             self.init_footers(footers).await?;
         }
