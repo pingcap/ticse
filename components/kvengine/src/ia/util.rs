@@ -25,7 +25,8 @@ use crate::{
 /// LocalStore is used to provide uniform access to both local disk and memory.
 #[async_trait]
 pub(crate) trait LocalStore: Send + Sync {
-    async fn init(&self) -> Result<()>;
+    /// Return the existed keys & suffixes in the store from last startup.
+    async fn init(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>>;
 
     async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
 
@@ -37,8 +38,6 @@ pub(crate) trait LocalStore: Send + Sync {
     async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<()>;
 
     async fn remove(&self, file_id: u64, key: &str) -> Result<()>;
-
-    async fn scan(&self) -> Result<HashMap<String /* suffic */, Vec<String> /* keys */>>;
 }
 
 pub(crate) struct LocalFileStore {
@@ -49,15 +48,31 @@ impl LocalFileStore {
     pub(crate) fn new(dir: PathBuf) -> Self {
         Self { dir }
     }
+
+    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        let mut entries = fs::read_dir(&self.dir)
+            .await
+            .table_ctx(0, format!("read_dir.{:?}", self.dir))?;
+        let mut map = HashMap::new();
+        while let Some(entry) = entries.next_entry().await.table_ctx(0, "next_entry")? {
+            let path = entry.path();
+            if path.is_file() {
+                let key = path.file_name().unwrap().to_str().unwrap().to_owned();
+                let suffix = path.extension().unwrap().to_str().unwrap().to_owned();
+                map.entry(suffix).or_insert_with(Vec::new).push(key);
+            }
+        }
+        Ok(map)
+    }
 }
 
 #[async_trait]
 impl LocalStore for LocalFileStore {
-    async fn init(&self) -> Result<()> {
+    async fn init(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
         fs::create_dir_all(&self.dir)
             .await
             .table_ctx(0, format!("create_dir.{:?}", self.dir))?;
-        Ok(())
+        self.scan().await
     }
 
     async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()> {
@@ -125,22 +140,6 @@ impl LocalStore for LocalFileStore {
             .table_ctx(file_id, format!("remove.{key}"))?;
         Ok(())
     }
-
-    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
-        let mut entries = fs::read_dir(&self.dir)
-            .await
-            .table_ctx(0, format!("read_dir.{:?}", self.dir))?;
-        let mut map = HashMap::new();
-        while let Some(entry) = entries.next_entry().await.table_ctx(0, "next_entry")? {
-            let path = entry.path();
-            if path.is_file() {
-                let key = path.file_name().unwrap().to_str().unwrap().to_owned();
-                let suffix = path.extension().unwrap().to_str().unwrap().to_owned();
-                map.entry(suffix).or_insert_with(Vec::new).push(key);
-            }
-        }
-        Ok(map)
-    }
 }
 
 #[derive(Default)]
@@ -173,8 +172,8 @@ impl LocalMemoryStore {
 
 #[async_trait]
 impl LocalStore for LocalMemoryStore {
-    async fn init(&self) -> Result<()> {
-        Ok(())
+    async fn init(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        Ok(HashMap::new())
     }
 
     async fn save(&self, _file_id: u64, key: &str, data: Bytes) -> Result<()> {
@@ -209,9 +208,5 @@ impl LocalStore for LocalMemoryStore {
     async fn remove(&self, _file_id: u64, key: &str) -> Result<()> {
         self.m.remove(key);
         Ok(())
-    }
-
-    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
-        Ok(HashMap::new())
     }
 }
