@@ -60,6 +60,8 @@ impl FileSegmentManager {
         });
 
         let mgr = Self { core };
+        mgr.init().await?;
+
         Ok(mgr)
     }
 }
@@ -71,6 +73,14 @@ pub struct FileSegmentManagerCore {
 }
 
 impl FileSegmentManagerCore {
+    async fn init(&self) -> Result<()> {
+        let mut entries = self.store.init().await?;
+        if let Some(footers) = entries.remove("footer") {
+            self.init_footers(footers).await?;
+        }
+        Ok(())
+    }
+
     async fn init_footers(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(file_id) = FooterInfo::parse_local_filename(&k) {
