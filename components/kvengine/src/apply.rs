@@ -77,10 +77,10 @@ impl ChangeSet {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key).await?;
+                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
-                    let ln_table = SsTable::new(file, cache, encryption_key)?;
+                    let ln_table = SsTable::new(file, cache, encryption_key).await?;
                     self.ln_tables.insert(id, ln_table);
                 }
             }

@@ -4134,7 +4134,7 @@ checksum = "b87248edafb776e59e6ee64a79086f65890d3510f2c656c000bf2a7e8a0aea40"
 [[package]]
 name = "maybe-async"
 version = "0.2.6"
-source = "git+https://github.com/pingyu/maybe-async-rs?branch=dev#5ce97a196021535752ebd1d58d542f5f1d5e3cee"
+source = "git+https://github.com/pingyu/maybe-async-rs?branch=dev#1010dbe37bde7e56f7ecfa2dd2403b4e355b9437"
 dependencies = [
  "proc-macro2",
  "quote",

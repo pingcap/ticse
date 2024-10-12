@@ -1148,6 +1148,14 @@ impl FileMeta {
         self.level == 0 || self.cf == LOCK_CF as i8
     }
 
+    pub fn can_use_ia_file(&self) -> bool {
+        match self.file_type {
+            FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
+            FileType::TxnChunk => true,
+            _ => false,
+        }
+    }
+
     pub fn is_schema_file(&self) -> bool {
         self.file_type == FileType::Schema
     }

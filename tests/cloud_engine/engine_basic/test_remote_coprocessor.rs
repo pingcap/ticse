@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use cloud_encryption::MasterKey;
 use codec::prelude::NumberEncoder;
@@ -13,7 +13,7 @@ use kvengine::{
         table::Row,
     },
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
-    SnapAccess,
+    ShardStats, SnapAccess, WRITE_CF,
 };
 use kvproto::{
     coprocessor::{self as coppb, Request},
@@ -47,7 +47,7 @@ use tikv_util::{
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 
-use crate::alloc_node_id;
+use crate::{alloc_node_id, request_major_compaction, wait_for_keyspace_stats};
 
 #[cfg(test)]
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
@@ -153,6 +153,10 @@ fn test_analyze(#[case] enable_ia: bool) {
 
     dag_test.insert_rows(1001);
 
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
+
     let mut col_req = tipb::AnalyzeColumnsReq::default();
     col_req.set_columns_info(dag_test.table.columns_info().into());
 
@@ -191,6 +195,10 @@ fn test_checksum(#[case] enable_ia: bool) {
     dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_rows(1000);
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
 
     let checksum = tipb::ChecksumRequest::default();
     let mut req = coppb::Request::default();
@@ -290,6 +298,10 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     rows.append(&mut write_rows(&mut dag_test, 11, 17, use_txn_file));
     rows.append(&mut write_rows(&mut dag_test, 21, 27, false));
     rows.append(&mut write_rows(&mut dag_test, 100, 400, false));
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
 
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
@@ -757,6 +769,10 @@ fn test_aggr_extra(#[case] enable_ia: bool) {
         dag_test.insert_and_commit(&rows);
     }
 
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
+
     let exp = vec![
         (Datum::Null, Datum::I64(4), Datum::I64(4)),
         (
@@ -1110,6 +1126,8 @@ fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
                 .collect();
             dag_test.insert_and_commit(&rows);
         }
+
+        dag_test.perform_major_compaction(Duration::from_secs(10));
     }
 
     // for dag
@@ -2303,6 +2321,8 @@ impl DagTestContext {
     }
 }
 
+const KEYSPACE_ID: u32 = 1;
+
 const MEM_TABLE_SIZE: usize = 256;
 const BLOCK_SIZE: usize = 256;
 const IA_SEGMENT_SIZE: usize = 1024;
@@ -2345,7 +2365,7 @@ impl<'a> DagTest<'a> {
             txn_file_max_chunk_size: Some(1024),
             ..Default::default()
         });
-        client.split_keyspace(1);
+        client.split_keyspace(KEYSPACE_ID);
         let master_key = cluster.get_kvengine(node_id).get_master_key();
         let cache = BlockCache::new(BlockCacheType::Quick, 64 * BLOCK_SIZE as u64, BLOCK_SIZE);
         let txn_chunk_manager = TxnChunkManager::new(
@@ -2574,8 +2594,8 @@ impl<'a> DagTest<'a> {
                 quota_limiter,
                 snap,
             )
-                .await
-                .map(|mut data| data.consume())
+            .await
+            .map(|mut data| data.consume())
         };
         self.ctx.rt.block_on(f)
     }
@@ -2601,6 +2621,23 @@ impl<'a> DagTest<'a> {
             info!("segments: {:?}", segments);
             assert!(!segments.is_empty());
         }
+    }
+
+    pub fn perform_major_compaction(&self, timeout: Duration) {
+        let pd_client = self.cluster.get_pd_client();
+        request_major_compaction(&self.ctx.rt, pd_client.as_ref(), KEYSPACE_ID);
+
+        let expect =
+            |stats: &ShardStats| stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0);
+        wait_for_keyspace_stats(
+            &self.ctx.rt,
+            &self.cluster,
+            pd_client.as_ref(),
+            KEYSPACE_ID,
+            expect,
+            true,
+            timeout,
+        );
     }
 }
 

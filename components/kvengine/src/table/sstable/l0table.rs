@@ -49,14 +49,13 @@ impl Deref for L0Table {
 
 impl L0Table {
     /// Would return `None` only when `ignore_lock` is `true`.
-    #[maybe_async::both]
-    pub async fn new(
+    pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let core = L0TableCore::new(file, cache, ignore_lock, encryption_key).await?;
+        let core = L0TableCore::new(file, cache, ignore_lock, encryption_key)?;
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
@@ -80,8 +79,7 @@ pub struct L0TableCore {
 }
 
 impl L0TableCore {
-    #[maybe_async::both]
-    pub async fn new(
+    pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         ignore_lock: bool,
@@ -92,12 +90,12 @@ impl L0TableCore {
         let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
         if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
-            return Self::new_write_cf_l0(file, cache, encryption_key).await;
+            return Self::new_write_cf_l0(file, cache, encryption_key);
         } else if footer.magic != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
         }
         let cf_offs_off = footer_off - 4 * NUM_CFS as u64;
-        let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS).await?;
+        let cf_offs_buf = file.read(cf_offs_off, 4 * NUM_CFS)?;
         let mut cf_offs = [0u32; NUM_CFS];
         for i in 0..NUM_CFS {
             cf_offs[i] = LittleEndian::read_u32(&cf_offs_buf[i * 4..]);
@@ -120,8 +118,7 @@ impl L0TableCore {
                 end_off,
                 cache.clone(),
                 encryption_key.clone(),
-            )
-            .await?;
+            )?;
             entries += tbl.entries as u64;
             if i == WRITE_CF {
                 kv_size += tbl.kv_size;
@@ -152,13 +149,12 @@ impl L0TableCore {
         }))
     }
 
-    #[maybe_async::both]
-    async fn new_write_cf_l0(
+    fn new_write_cf_l0(
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let tbl = SsTable::new(file.clone(), cache, encryption_key).await?;
+        let tbl = SsTable::new(file.clone(), cache, encryption_key)?;
         let entries = tbl.entries as u64;
         let kv_size = tbl.kv_size;
         let mut footer = L0Footer::default();

@@ -336,30 +336,33 @@ impl Shard {
             let fm = fm.clone();
             let tag = tag.clone();
 
-            if let Some(file_segment_manager) = file_segment_manager.as_ref() {
-                let res = file_segment_manager.open_file(id, fm.file_type).await;
-                if tx
-                    .send(res.map(|ia_file| (id, fm, Arc::new(ia_file) as Arc<dyn File>)))
-                    .is_err()
-                {
-                    error!("failed to send result"; "tag" => tag, "file_id" => id);
-                }
-            } else {
-                let fs = dfs.clone();
-                runtime.spawn(async move {
-                    let res = fs
-                        .read_file(id, opts.with_type(fm.file_type))
-                        .await
-                        .map_err(table::Error::from);
+            match file_segment_manager.as_ref() {
+                Some(file_segment_manager) if fm.can_use_ia_file() => {
+                    let res = file_segment_manager.open_file(id, fm.file_type).await;
                     if tx
-                        .send(res.map(|data| {
-                            (id, fm, Arc::new(InMemFile::new(id, data)) as Arc<dyn File>)
-                        }))
+                        .send(res.map(|ia_file| (id, fm, Arc::new(ia_file) as Arc<dyn File>)))
                         .is_err()
                     {
                         error!("failed to send result"; "tag" => tag, "file_id" => id);
                     }
-                });
+                }
+                _ => {
+                    let fs = dfs.clone();
+                    runtime.spawn(async move {
+                        let res = fs
+                            .read_file(id, opts.with_type(fm.file_type))
+                            .await
+                            .map_err(table::Error::from);
+                        if tx
+                            .send(res.map(|data| {
+                                (id, fm, Arc::new(InMemFile::new(id, data)) as Arc<dyn File>)
+                            }))
+                            .is_err()
+                        {
+                            error!("failed to send result"; "tag" => tag, "file_id" => id);
+                        }
+                    });
+                }
             }
             msg_count += 1;
         }
@@ -367,7 +370,6 @@ impl Shard {
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
                 Ok((id, fm, file)) => {
-                    // let file = Arc::new(InMemFile::new(id, data));
                     cs.add_file_async(id, file, &fm, block_cache.clone(), encryption_key.clone())
                         .await?;
                     if fm.is_schema_file() {

@@ -57,15 +57,14 @@ impl SsTable {
         })
     }
 
-    #[maybe_async::both]
-    pub async fn new_l0_cf(
+    pub fn new_l0_cf(
         file: Arc<dyn File>,
         start: u64,
         end: u64,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
-        let core = SsTableCore::new(file, start, end, cache, encryption_key).await?;
+        let core = SsTableCore::new(file, start, end, cache, encryption_key)?;
         Ok(Self {
             core: Arc::new(core),
         })
