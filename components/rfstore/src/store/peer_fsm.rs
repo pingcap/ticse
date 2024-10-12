@@ -837,7 +837,7 @@ impl<'a> PeerMsgHandler<'a> {
             }
 
             // If last_index is not equal to preprocessed_index, then the shard meta maybe
-            // stable, refuse to merge.
+            // stale, refuse to merge.
             let last_index = self.fsm.get_peer().raft_group.raft.raft_log.last_index();
             let preprocessed_index = self.fsm.get_peer().preprocessed_index;
             if last_index != preprocessed_index {
