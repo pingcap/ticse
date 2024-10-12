@@ -2160,18 +2160,8 @@ impl<'a> PeerMsgHandler<'a> {
                         MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG
                     ));
                 }
-                if !source_meta.unconverted_l0s.is_empty() {
-                    let tag = self.peer.tag();
-                    info!("{} fail to schedule merge: source region has unconverted l0s", tag;
-                        "target" => ?expect_region,
-                        "unconverted_l0s" => ?source_meta.unconverted_l0s,
-                    );
-                    return Err(box_err!(
-                        "{}: {}",
-                        tag,
-                        "failed to merge source region with unconverted l0s"
-                    ));
-                }
+
+                assert!(source_meta.unconverted_l0s.is_empty());
             }
 
             if !self.validate_merge_peer(expect_region, store_meta)? {

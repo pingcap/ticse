@@ -2210,14 +2210,7 @@ impl<'a> PreprocessRef<'a> {
                 "txn_file_locks" => ?self.shard_meta().txn_file_locks());
             return;
         }
-        if !shard_meta.unconverted_l0s.is_empty() {
-            warn!(
-                "{} preprocess_prepare_merge denied, shard has {} unconverted l0s",
-                tag,
-                shard_meta.unconverted_l0s.len()
-            );
-            return;
-        }
+        assert!(shard_meta.unconverted_l0s.is_empty());
 
         let prepare_merge = req.get_admin_request().get_prepare_merge();
         let mut region = self.get_preprocessed_region().clone();
