@@ -141,12 +141,15 @@ fn test_basic() {
     snapshot.print_to_info();
 }
 
-#[test]
-fn test_analyze() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_analyze(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_rows(1001);
 
@@ -170,18 +173,22 @@ fn test_analyze() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, false, req) {
+    match dag_test.execute(snapshot, quota_limiter, req) {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
+    dag_test.check_ia();
 }
 
-#[test]
-fn test_checksum() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_checksum(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_rows(1000);
 
@@ -199,10 +206,11 @@ fn test_checksum() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    match dag_test.execute(snapshot, quota_limiter, false, req) {
+    match dag_test.execute(snapshot, quota_limiter, req) {
         Ok(_) => info!("Checksum Ok."),
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
+    dag_test.check_ia();
 }
 
 #[test]
@@ -242,7 +250,7 @@ fn test_stack_guard() {
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
     let quota_limiter = Arc::new(QuotaLimiter::default());
-    match dag_test.execute(snapshot, quota_limiter, false, req) {
+    match dag_test.execute(snapshot, quota_limiter, req) {
         Ok(_) => panic!("Should fail"),
         Err(e) => info!("E: {}", e),
     }
@@ -275,6 +283,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
     let _enter = dag_test.enter_runtime();
 
     let mut rows = write_rows(&mut dag_test, 1, 7, false);
@@ -296,7 +305,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     let quota_limiter = Arc::new(QuotaLimiter::default());
     quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
 
-    let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), enable_ia, req) {
+    let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), req) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
@@ -324,12 +333,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         quota_limiter.total_read_bytes_consumed(true),
         total_chunk_size
     ); // the consume_sample is called due to read bytes quota
-
-    if enable_ia {
-        let segments = block_on(dag_test.file_segment_manager.get_local_segments());
-        info!("segments: {:?}", segments);
-        assert!(!segments.is_empty());
-    }
+    dag_test.check_ia();
 }
 
 #[test]
@@ -703,8 +707,10 @@ fn test_aggr_sum() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_aggr_extra() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_aggr_extra(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -718,6 +724,7 @@ fn test_aggr_extra() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -743,6 +750,13 @@ fn test_aggr_extra() {
     txn.prewrite(dag_test.get_inserter(), row_cache);
     txn.commit();
 
+    for i in 1..4 {
+        let rows: Vec<_> = (i * 100..(i + 1) * 100)
+            .map(|i| (i, Some("name:zzz"), i))
+            .collect();
+        dag_test.insert_and_commit(&rows);
+    }
+
     let exp = vec![
         (Datum::Null, Datum::I64(4), Datum::I64(4)),
         (
@@ -761,6 +775,11 @@ fn test_aggr_extra() {
             Datum::I64(4),
         ),
         (Datum::Bytes(b"name:6".to_vec()), Datum::Null, Datum::Null),
+        (
+            Datum::Bytes(b"name:zzz".to_vec()),
+            Datum::I64(399),
+            Datum::I64(100),
+        ),
     ];
 
     // for dag
@@ -787,6 +806,7 @@ fn test_aggr_extra() {
         row_count += 1;
     }
     assert_eq!(row_count, exp_len);
+    dag_test.check_ia();
 }
 
 #[test]
@@ -1054,26 +1074,43 @@ fn test_limit_oom() {
     assert_eq!(row_count, 6);
 }
 
-#[test]
-fn test_order_by_pk_with_select_from_index() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let mut rows = vec![
-        (8, Some("name:0"), 2),
-        (7, Some("name:3"), 3),
-        (6, Some("name:0"), 1),
-        (5, Some("name:6"), 4),
-        (4, Some("name:5"), 4),
-        (3, Some("name:4"), 4),
-        (2, None, 4),
+        (1008, Some("name:100"), 2),
+        (1007, Some("name:103"), 3),
+        (1006, Some("name:100"), 1),
+        (1005, Some("name:106"), 4),
+        (1004, Some("name:105"), 4),
+        (1003, Some("name:104"), 4),
+        (1002, None, 4),
     ];
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
     let expect: Vec<_> = rows.drain(..5).collect();
+
+    if enable_ia {
+        // Insert more data to flush mem table.
+        for i in 0..3 {
+            let rows: Vec<_> = (i * 100..(i + 1) * 100)
+                .map(|i| (i, format!("name:{}", i % 100), i))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, name, count)| (*id, Some(name.as_str()), *count))
+                .collect();
+            dag_test.insert_and_commit(&rows);
+        }
+    }
 
     // for dag
     let req = DagSelect::from_index(&product, &product["name"])
@@ -1096,6 +1133,7 @@ fn test_order_by_pk_with_select_from_index() {
         row_count += 1;
     }
     assert_eq!(row_count, 5);
+    dag_test.check_ia();
 }
 
 #[test]
@@ -2277,7 +2315,7 @@ struct DagTest<'a> {
     master_key: MasterKey,
     cache: BlockCache,
     txn_chunk_manager: TxnChunkManager,
-    file_segment_manager: FileSegmentManager,
+    file_segment_manager: Option<FileSegmentManager>,
     ctx: DagTestContext,
 }
 
@@ -2320,17 +2358,6 @@ impl<'a> DagTest<'a> {
                 gc_ttl: ReadableDuration::secs(1),
             },
         );
-        let file_segment_manager = ctx
-            .rt
-            .block_on(FileSegmentManager::new(
-                None,
-                ctx.s3fs.clone(),
-                ctx.rt.handle().clone(),
-                64 * IA_SEGMENT_SIZE as i64,
-                IA_SEGMENT_SIZE as u64,
-            ))
-            .unwrap();
-
         Self {
             table,
             cluster,
@@ -2338,7 +2365,7 @@ impl<'a> DagTest<'a> {
             master_key,
             cache,
             txn_chunk_manager,
-            file_segment_manager,
+            file_segment_manager: None,
             ctx,
         }
     }
@@ -2407,7 +2434,7 @@ impl<'a> DagTest<'a> {
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
         let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, false, req) {
+        match self.execute(snapshot, quota_limiter, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2499,7 +2526,7 @@ impl<'a> DagTest<'a> {
         };
         let snapshot = self.fetch_snapshot(self.get_ts().into_inner(), vec![select_key_range]);
         let quota_limiter = Arc::new(QuotaLimiter::default());
-        match self.execute(snapshot, quota_limiter, false, req) {
+        match self.execute(snapshot, quota_limiter, req) {
             Ok(resp) => resp,
             Err(e) => panic!("{}", e),
         }
@@ -2520,7 +2547,6 @@ impl<'a> DagTest<'a> {
         &self,
         snapshot: DagTestSnapshot,
         quota_limiter: Arc<QuotaLimiter>,
-        enable_ia: bool,
         mut req: Request,
     ) -> Result<coppb::Response, tikv::coprocessor::Error> {
         req.mut_context().set_api_version(ApiVersion::V2);
@@ -2535,31 +2561,46 @@ impl<'a> DagTest<'a> {
                 self.cache.clone(),
                 None,
                 self.txn_chunk_manager.clone(),
-                enable_ia.then(|| self.file_segment_manager.clone()),
+                self.file_segment_manager.clone(),
             )
             .await
             .unwrap();
             let snap = RegionSnapshot::from_snapshot(snap_access);
-            let (tx, rx) = tokio::sync::oneshot::channel();
 
-            std::thread::spawn(move || {
-                let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                    req,
-                    None,
-                    std::time::Duration::new(1, 0),
-                    quota_limiter,
-                    snap,
-                );
-                let result = futures::executor::block_on(f);
-                tx.send(result).unwrap();
-            });
-
-            match rx.await.unwrap() {
-                Ok(mut data) => Ok(data.consume()),
-                Err(e) => Err(e),
-            }
+            tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                req,
+                None,
+                std::time::Duration::new(1, 0),
+                quota_limiter,
+                snap,
+            )
+                .await
+                .map(|mut data| data.consume())
         };
-        futures::executor::block_on(f)
+        self.ctx.rt.block_on(f)
+    }
+
+    pub fn set_enable_ia(&mut self, enable_ia: bool) {
+        self.file_segment_manager = enable_ia.then(|| {
+            self.ctx
+                .rt
+                .block_on(FileSegmentManager::new(
+                    None,
+                    self.ctx.s3fs.clone(),
+                    self.ctx.rt.handle().clone(),
+                    64 * IA_SEGMENT_SIZE as i64,
+                    IA_SEGMENT_SIZE as u64,
+                ))
+                .unwrap()
+        });
+    }
+
+    pub fn check_ia(&self) {
+        if let Some(mgr) = self.file_segment_manager.as_ref() {
+            let segments = block_on(mgr.get_local_segments());
+            info!("segments: {:?}", segments);
+            assert!(!segments.is_empty());
+        }
     }
 }
 

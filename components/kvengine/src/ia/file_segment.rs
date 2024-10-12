@@ -15,7 +15,7 @@ use tikv_util::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::{
-    dfs::{FileType, S3Fs},
+    dfs::{Dfs, FileType, S3Fs},
     ia::{
         ia_file::IaFile,
         queue::{FifoItem, FifoItemPos, S3Fifo},
@@ -372,6 +372,7 @@ impl FileSegmentManagerCore {
         };
         let file_key = self.s3fs.file_key(ident.file_id, ftype);
         let filename = format!("{ident}.seg");
+        let _enter = self.s3fs.get_runtime().enter();
         Ok(self.s3fs.get_object(file_key, filename, opts).await?)
     }
 
