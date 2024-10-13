@@ -142,8 +142,16 @@ impl table::Iterator for EntriesIterator {
         self.idx += 1;
     }
 
+    fn is_next_sync(&self) -> bool {
+        true
+    }
+
     fn next_version(&mut self) -> bool {
         unreachable!()
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        true
     }
 
     fn rewind(&mut self) {

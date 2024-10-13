@@ -359,15 +359,18 @@ pub struct TxnFileInner {
     txn_ctx: TxnCtx,
     chunks: Vec<TxnChunk>,
     size: usize,
+    is_sync: bool,
 }
 
 impl TxnFileInner {
     fn new(id: TxnFileId, chunks: Vec<TxnChunk>, txn_ctx: TxnCtx, size: usize) -> Self {
+        let is_sync = chunks.iter().all(|chunk| chunk.file.is_sync());
         Self {
             id,
             chunks,
             txn_ctx,
             size,
+            is_sync,
         }
     }
 
@@ -678,12 +681,13 @@ impl TxnChunkInner {
             prop_slice = remained;
         }
         let index = TxnChunkIndex::new(idx_data);
+        let is_sync = file.is_sync();
         let chunk = Self {
             file,
             cache,
             footer,
             index,
-            hash_index: TtlCache::default(),
+            hash_index: TtlCache::new(is_sync),
             check_non_exists,
             inserts,
             encryption_key,
@@ -894,9 +898,20 @@ impl Iterator for SkipOpTxnFileIterator {
         }
     }
 
+    fn is_next_sync(&self) -> bool {
+        if self.inner.file.is_sync {
+            return true;
+        }
+        false
+    }
+
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
         false
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        true
     }
 
     #[maybe_async]
@@ -1067,9 +1082,21 @@ impl Iterator for TxnFileIterator {
         self.sync_val();
     }
 
+    fn is_next_sync(&self) -> bool {
+        if self.file.is_sync {
+            return true;
+        }
+        // TODO
+        false
+    }
+
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
         false
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        true
     }
 
     #[maybe_async]

@@ -860,6 +860,10 @@ impl Iterator for SkIterator {
         }
     }
 
+    fn is_next_sync(&self) -> bool {
+        true
+    }
+
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
         if self.val_list_idx + 1 < self.val_list.len() {
@@ -867,6 +871,10 @@ impl Iterator for SkIterator {
             return true;
         }
         false
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        true
     }
 
     #[maybe_async]

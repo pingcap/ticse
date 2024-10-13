@@ -15,6 +15,7 @@ use crate::table::{
 
 #[derive(Default)]
 pub struct BlockIterator {
+    num_entries: usize,
     b: Bytes,
     idx: i32,
     err: Option<table::Error>,
@@ -54,8 +55,8 @@ impl BlockIterator {
     fn load_entries(&mut self) {
         let mut data = self.b.clone();
         assert_eq!(data.get_u32_le(), BLOCK_FORMAT_V1);
-        let num_entries = data.get_u32_le() as usize;
-        self.entry_offs = data.slice(..num_entries * mem::size_of::<u32>());
+        self.num_entries = data.get_u32_le() as usize;
+        self.entry_offs = data.slice(..self.num_entries * mem::size_of::<u32>());
         data.advance(self.entry_offs.len());
         let common_prefix_len = data.get_u16_le() as usize;
         let common_prefix_off = self.b.len() - data.len();
@@ -65,7 +66,7 @@ impl BlockIterator {
     }
 
     fn num_entries(&self) -> usize {
-        self.entry_offs.len() / mem::size_of::<u32>()
+        self.num_entries
     }
 
     fn get_entry_off(&self, i: usize) -> usize {
@@ -393,6 +394,10 @@ impl TableIterator {
         }
     }
 
+    fn is_next_sync_inner(&self) -> bool {
+        !self.bi.b.is_empty() && self.bi.idx + 1 < self.bi.num_entries() as i32
+    }
+
     #[maybe_async::both]
     async fn prev_inner(&mut self) {
         self.err = None;
@@ -417,6 +422,10 @@ impl TableIterator {
             self.bi.b.clear();
             self.prev_inner();
         }
+    }
+
+    fn is_prev_sync_inner(&self) -> bool {
+        !self.bi.b.is_empty() && self.bi.idx - 1 >= 0
     }
 
     fn sync_block_iterator(&mut self) {
@@ -484,6 +493,20 @@ impl table::Iterator for TableIterator {
         }
     }
 
+    // Note: when `is_next_sync` is true, the next `next()` must be valid (i.e.,
+    // `valid()` returns true). Correctness of `ConcatIterator.is_next_sync`
+    // depends on this.
+    fn is_next_sync(&self) -> bool {
+        if self.t.is_sync() {
+            return true;
+        }
+        if !self.reversed {
+            self.is_next_sync_inner()
+        } else {
+            self.is_prev_sync_inner()
+        }
+    }
+
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
         if self.bi.old_ver == 0 {
@@ -517,6 +540,13 @@ impl table::Iterator for TableIterator {
         self.err = self.seek_old_block().await;
         assert!(self.err.is_none());
         true
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        if self.t.is_sync() {
+            return true;
+        }
+        self.same_old_key()
     }
 
     #[maybe_async]

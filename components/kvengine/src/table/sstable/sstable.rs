@@ -161,6 +161,10 @@ impl SsTable {
     pub const fn footer_size() -> usize {
         FOOTER_SIZE
     }
+
+    pub fn is_sync(&self) -> bool {
+        self.file.is_sync()
+    }
 }
 
 impl BoundedDataSet for SsTable {
@@ -263,10 +267,11 @@ impl SsTableCore {
                 l0_version = LittleEndian::read_u64(val);
             }
         }
+        let is_sync = file.is_sync();
         let core = Self {
             file,
             cache,
-            filter: TtlCache::default(),
+            filter: TtlCache::new(is_sync),
             start_off,
             end_off,
             footer,
@@ -278,8 +283,8 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
-            idx: TtlCache::default(),
-            old_idx: TtlCache::default(),
+            idx: TtlCache::new(is_sync),
+            old_idx: TtlCache::new(is_sync),
             encryption_ver,
             encryption_key,
             l0_version,

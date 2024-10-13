@@ -32,12 +32,19 @@ pub trait Iterator: Send {
     #[maybe_async]
     fn next(&mut self);
 
+    /// `is_next_sync` indicates that sync version of `next` can be used.
+    fn is_next_sync(&self) -> bool;
+
     // next_version set the current entry to an older version.
     // The iterator must be valid to call this method.
     // It returns true if there is an older version, returns false if there is no
     // older version. The iterator is still valid and on the same key.
     #[maybe_async]
     fn next_version(&mut self) -> bool;
+
+    /// `is_next_version_sync` indicates that sync version of `next_version` can
+    /// be used.
+    fn is_next_version_sync(&self) -> bool;
 
     #[maybe_async]
     fn rewind(&mut self);
@@ -380,8 +387,16 @@ pub struct EmptyIterator;
 impl Iterator for EmptyIterator {
     fn next(&mut self) {}
 
+    fn is_next_sync(&self) -> bool {
+        true
+    }
+
     fn next_version(&mut self) -> bool {
         false
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        true
     }
 
     fn rewind(&mut self) {}

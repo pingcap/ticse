@@ -59,6 +59,10 @@ impl Iterator for MergeIterator<'_> {
         self.fix()
     }
 
+    fn is_next_sync(&self) -> bool {
+        self.smaller.iter.is_next_sync() && self.bigger.iter.is_next_sync()
+    }
+
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
         let curr_version = self.smaller.ver;
@@ -94,6 +98,10 @@ impl Iterator for MergeIterator<'_> {
         }
         self.swap();
         true
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        self.smaller.iter.is_next_version_sync() && self.bigger.iter.is_next_version_sync()
     }
 
     #[maybe_async]

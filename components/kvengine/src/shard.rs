@@ -370,8 +370,18 @@ impl Shard {
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
                 Ok((id, fm, file)) => {
-                    cs.add_file_async(id, file, &fm, block_cache.clone(), encryption_key.clone())
+                    if file.is_sync() {
+                        cs.add_file(id, file, &fm, block_cache.clone(), encryption_key.clone())?;
+                    } else {
+                        cs.add_file_async(
+                            id,
+                            file,
+                            &fm,
+                            block_cache.clone(),
+                            encryption_key.clone(),
+                        )
                         .await?;
+                    }
                     if fm.is_schema_file() {
                         if let Some(schema_files) = schema_files.as_ref() {
                             schema_files.insert(id, cs.get_schema_file().unwrap());

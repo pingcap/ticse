@@ -84,6 +84,10 @@ impl Iterator for SimpleIterator {
         self.ver_idx = 0;
     }
 
+    fn is_next_sync(&self) -> bool {
+        true
+    }
+
     fn next_version(&mut self) -> bool {
         let mut next_entry_off = self.keys.len();
         if self.idx + 1 < self.latest_offsets.len() as i32 {
@@ -94,6 +98,10 @@ impl Iterator for SimpleIterator {
             return true;
         }
         false
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        true
     }
 
     fn rewind(&mut self) {

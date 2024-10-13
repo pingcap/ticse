@@ -1,5 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::iter::Iterator as _;
+
 use crate::{
     table::{
         search,
@@ -18,28 +20,33 @@ pub(crate) struct ConcatIterator {
     level: LevelHandler,
     reversed: bool,
     fill_cache: bool,
+    is_tables_sync: bool,
 }
 
 #[allow(dead_code)]
 impl ConcatIterator {
     pub(crate) fn new(level: LevelHandler, reversed: bool, fill_cache: bool) -> Self {
+        let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
         ConcatIterator {
             idx: -1,
             iter: None,
             level,
             reversed,
             fill_cache,
+            is_tables_sync,
         }
     }
 
     pub(crate) fn new_with_tables(tables: Vec<SsTable>, reversed: bool, fill_cache: bool) -> Self {
         let level = LevelHandler::new(1, tables);
+        let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
         ConcatIterator {
             idx: -1,
             iter: None,
             level,
             reversed,
             fill_cache,
+            is_tables_sync,
         }
     }
 
@@ -105,9 +112,26 @@ impl Iterator for ConcatIterator {
         }
     }
 
+    fn is_next_sync(&self) -> bool {
+        if self.is_tables_sync {
+            return true;
+        }
+        // Correctness depends on the assumption that when `self.iter.is_next_sync()` is
+        // true, the `self.iter` must have more data in current block, so the
+        // `self.iter.next()` must be valid.
+        self.iter.as_ref().map_or(true, |iter| iter.is_next_sync())
+    }
+
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
         self.iter.as_mut().unwrap().next_version().await
+    }
+
+    fn is_next_version_sync(&self) -> bool {
+        if self.is_tables_sync {
+            return true;
+        }
+        self.iter.as_ref().unwrap().is_next_version_sync()
     }
 
     #[maybe_async]

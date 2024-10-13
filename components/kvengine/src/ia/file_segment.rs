@@ -19,7 +19,7 @@ use crate::{
     ia::{
         ia_file::IaFile,
         queue::{FifoItem, FifoItemPos, S3Fifo},
-        types::{FileSegmentIdent, FileSegmentStatus, FooterInfo, GuardMap, LocalSegmentMap},
+        types::{FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
     table::{Error, Result},
@@ -565,7 +565,9 @@ impl FileSegmentManagerCore {
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub async fn get_local_segments(&self) -> Vec<(FileSegmentIdent, FileSegmentStatus)> {
+    pub async fn get_local_segments(
+        &self,
+    ) -> Vec<(FileSegmentIdent, crate::ia::types::FileSegmentStatus)> {
         let local_segments = self
             .local_segments
             .iter()

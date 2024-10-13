@@ -11,7 +11,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use parking_lot::Mutex;
 
 use crate::{error::IoContext, table::table};
 
@@ -29,6 +28,12 @@ pub trait File: Sync + Send {
     /// `path` returns the file path.
     fn path(&self) -> Option<PathBuf> {
         None
+    }
+
+    /// `is_sync` indicates that whether the whole file is local and can always
+    /// be read by sync methods.
+    fn is_sync(&self) -> bool {
+        true
     }
 
     /// `read` reads the data at given offset.
@@ -87,7 +92,7 @@ impl LocalFile {
             id,
             size: meta.size(),
             path: path.to_path_buf(),
-            fd: TtlCache::default(),
+            fd: TtlCache::new(true),
         };
         Ok(local_file)
     }
@@ -171,30 +176,45 @@ impl File for InMemFile {
     }
 }
 
-pub struct TtlCache<T> {
-    access_ns: AtomicU64,
-    data: Mutex<Option<Arc<T>>>,
+enum TtlCacheMutex<T> {
+    Sync(std::sync::Mutex<T>),
+    Async(tokio::sync::Mutex<T>),
 }
 
-impl<T> Default for TtlCache<T> {
-    fn default() -> Self {
-        Self {
-            access_ns: AtomicU64::new(0),
-            data: Mutex::new(None),
-        }
-    }
+pub struct TtlCache<T> {
+    access_ns: AtomicU64,
+    data: TtlCacheMutex<Option<Arc<T>>>,
 }
 
 impl<T> TtlCache<T> {
+    pub fn new(is_sync: bool) -> Self {
+        Self {
+            access_ns: AtomicU64::new(0),
+            data: if is_sync {
+                TtlCacheMutex::Sync(Default::default())
+            } else {
+                TtlCacheMutex::Async(Default::default())
+            },
+        }
+    }
+
     pub fn get(&self, init: impl FnOnce() -> table::Result<T>) -> table::Result<Arc<T>> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
-        let mut guard = self.data.lock();
-        if guard.is_none() {
-            let data = init()?;
-            *guard = Some(Arc::new(data));
+        match &self.data {
+            TtlCacheMutex::Sync(mu) => {
+                let mut guard = mu.lock().unwrap();
+                if guard.is_none() {
+                    let data = init()?;
+                    *guard = Some(Arc::new(data));
+                }
+                Ok(guard.as_ref().unwrap().clone())
+            }
+            _ => {
+                // TODO: unreachable!("incorrect TtlCache type: async")
+                Ok(Arc::new(init()?))
+            }
         }
-        Ok(guard.as_ref().unwrap().clone())
     }
 
     pub async fn get_async(
@@ -203,12 +223,20 @@ impl<T> TtlCache<T> {
     ) -> table::Result<Arc<T>> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
-        let mut guard = self.data.lock();
-        if guard.is_none() {
-            let data = init.await?;
-            *guard = Some(Arc::new(data));
+        match &self.data {
+            TtlCacheMutex::Async(mu) => {
+                let mut guard = mu.lock().await;
+                if guard.is_none() {
+                    let data = init.await?;
+                    *guard = Some(Arc::new(data));
+                }
+                Ok(guard.as_ref().unwrap().clone())
+            }
+            _ => {
+                // TODO: unreachable!("incorrect TtlCache type: sync")
+                Ok(Arc::new(init.await?))
+            }
         }
-        Ok(guard.as_ref().unwrap().clone())
     }
 
     pub fn expire(&self, dur_secs: u64) {
@@ -216,8 +244,20 @@ impl<T> TtlCache<T> {
         let now_ns = time::precise_time_ns();
         let dur_nanos = dur_secs * 1_000_000_000;
         if access_ns > 0 && now_ns.saturating_sub(access_ns) > dur_nanos {
-            self.data.lock().take();
-            self.access_ns.store(0, Relaxed);
+            match &self.data {
+                TtlCacheMutex::Sync(mu) => {
+                    if let Ok(mut data) = mu.try_lock() {
+                        data.take();
+                        self.access_ns.store(0, Relaxed);
+                    }
+                }
+                TtlCacheMutex::Async(mu) => {
+                    if let Ok(mut data) = mu.try_lock() {
+                        data.take();
+                        self.access_ns.store(0, Relaxed);
+                    }
+                }
+            }
         }
     }
 
@@ -234,7 +274,7 @@ mod tests {
 
     #[test]
     fn test_ttl_cache() {
-        let cache: TtlCache<Vec<u8>> = TtlCache::default();
+        let cache: TtlCache<Vec<u8>> = TtlCache::new(true);
         assert!(!cache.is_loaded());
         cache.get(|| Ok(vec![1, 2, 3, 4])).unwrap();
         assert!(cache.is_loaded());
@@ -247,7 +287,7 @@ mod tests {
 
     #[bench]
     fn bench_ttl_cache(b: &mut test::Bencher) {
-        let cache: TtlCache<u64> = TtlCache::default();
+        let cache: TtlCache<u64> = TtlCache::new(true);
         b.iter(|| {
             cache.get(|| Ok(1)).unwrap();
         });
