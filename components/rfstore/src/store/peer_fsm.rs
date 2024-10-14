@@ -836,27 +836,6 @@ impl<'a> PeerMsgHandler<'a> {
                 ));
             }
 
-            // If last_index is not equal to preprocessed_index, then the shard meta maybe
-            // stale, refuse to merge.
-            let last_index = self.fsm.get_peer().raft_group.raft.raft_log.last_index();
-            let preprocessed_index = self.fsm.get_peer().preprocessed_index;
-            if last_index != preprocessed_index {
-                return Err(box_err!(
-                    "fail to merge source region, last index {} != preprocessed_index {}",
-                    last_index,
-                    preprocessed_index
-                ));
-            }
-            if let Some(source_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() {
-                // NOTE: after checking the last_index check equal to preprocessed_index, we can
-                // ensure the source shard_meta is up-to-date.
-                if !source_meta.unconverted_l0s.is_empty() {
-                    return Err(box_err!(
-                        "failed to merge source region with {} unconverted l0s",
-                        source_meta.unconverted_l0s.len()
-                    ));
-                }
-            }
             let id = self.region_id();
             let version = msg.get_header().get_region_epoch().get_version();
             let target_id = target_region.get_id();
@@ -919,6 +898,28 @@ impl<'a> PeerMsgHandler<'a> {
                     target_region,
                 ))
                 .into());
+            }
+
+            // If last_index is not equal to preprocessed_index, then the shard meta maybe
+            // stale, refuse to merge.
+            let last_index = self.fsm.get_peer().raft_group.raft.raft_log.last_index();
+            let preprocessed_index = self.fsm.get_peer().preprocessed_index;
+            if last_index != preprocessed_index {
+                return Err(box_err!(
+                    "fail to merge source region, last index {} != preprocessed_index {}",
+                    last_index,
+                    preprocessed_index
+                ));
+            }
+            if let Some(source_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() {
+                // NOTE: after checking the last_index check equal to preprocessed_index, we can
+                // ensure the source shard_meta is up-to-date.
+                if !source_meta.unconverted_l0s.is_empty() {
+                    return Err(box_err!(
+                        "failed to merge source region with {} unconverted l0s",
+                        source_meta.unconverted_l0s.len()
+                    ));
+                }
             }
         } else if admin_req.has_commit_merge() {
             let source_region = msg.get_admin_request().get_commit_merge().get_source();
@@ -2161,7 +2162,18 @@ impl<'a> PeerMsgHandler<'a> {
                     ));
                 }
 
-                assert!(source_meta.unconverted_l0s.is_empty());
+                if !source_meta.unconverted_l0s.is_empty() {
+                    let tag = self.peer.tag();
+                    info!("{} fail to schedule merge: source region has unconverted l0s", tag;
+                        "target" => ?expect_region,
+                        "unconverted_l0s" => ?source_meta.unconverted_l0s,
+                    );
+                    return Err(box_err!(
+                        "{}: {}",
+                        tag,
+                        "failed to merge source region with unconverted l0s"
+                    ));
+                }
             }
 
             if !self.validate_merge_peer(expect_region, store_meta)? {

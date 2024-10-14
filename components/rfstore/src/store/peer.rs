@@ -2210,7 +2210,11 @@ impl<'a> PreprocessRef<'a> {
                 "txn_file_locks" => ?self.shard_meta().txn_file_locks());
             return;
         }
-        assert!(shard_meta.unconverted_l0s.is_empty());
+        assert!(
+            shard_meta.unconverted_l0s.is_empty(),
+            "preprocess_prepare_merge: unconverted l0s: {:?}",
+            shard_meta.to_change_set()
+        );
 
         let prepare_merge = req.get_admin_request().get_prepare_merge();
         let mut region = self.get_preprocessed_region().clone();
