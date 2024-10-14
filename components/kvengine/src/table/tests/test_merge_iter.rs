@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{mem, ops::Deref};
-use std::iter::Iterator as _;
+use std::{iter::Iterator as _, mem, ops::Deref};
+
 use bytes::{Buf, Bytes};
 use proptest::prelude::*;
 use rand::Rng;
