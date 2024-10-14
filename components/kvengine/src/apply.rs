@@ -183,11 +183,8 @@ pub(crate) fn create_snapshot_tables(
         }
     }
     for &l0_id in snap.get_unconverted_l0s() {
-        match l0_tbls.iter().find(|l0| l0.id() == l0_id) {
-            Some(l0) => {
-                col_levels.unconverted_l0s.push(l0.clone());
-            }
-            None => {}
+        if let Some(l0) = l0_tbls.iter().find(|l0| l0.id() == l0_id) {
+            col_levels.unconverted_l0s.push(l0.clone());
         }
     }
     col_levels.sort();
