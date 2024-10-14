@@ -300,6 +300,17 @@ pub fn overwrite_config_with_cmd_args(config: &mut TikvConfig, matches: &ArgMatc
     if matches.value_of("metrics-addr").is_some() {
         warn!("metrics push is not supported any more.");
     }
+
+    if let Some(addr) = matches.value_of("push-metrics-addr") {
+        config.server.push_metrics_addr = addr.to_owned();
+    }
+
+    if let Some(interval) = matches.value_of("push-metrics-interval") {
+        let interval = interval.parse().unwrap_or_else(|e| {
+            fatal!("invalid push-metrics-interval: {}", e);
+        });
+        config.server.push_metrics_interval_seconds = interval;
+    }
 }
 
 #[allow(dead_code)]

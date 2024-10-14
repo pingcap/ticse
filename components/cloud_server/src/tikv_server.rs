@@ -41,7 +41,10 @@ use kvproto::{
 };
 use nix::NixPath;
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
-use pd_client::{pd_control::PdControl, PdClient, RpcClient, INVALID_ID};
+use pd_client::{
+    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl, PdClient, RpcClient, INVALID_ID,
+};
+use prometheus::labels;
 use protobuf::Message;
 use raftstore::{
     coprocessor::{
@@ -356,6 +359,9 @@ impl TikvServer {
         if self.config.gc.enable_safe_point_v2 {
             self.run_watch_ks_gc_safepoint();
         }
+        if !self.config.server.push_metrics_addr.is_empty() {
+            self.run_prometheus_push();
+        }
     }
 
     fn run_watch_ks_gc_safepoint(&mut self) {
@@ -363,6 +369,29 @@ impl TikvServer {
         self.background_worker.remote().spawn(async move {
             pd_clone.watch_gc_safepoint_v2().await;
         });
+    }
+
+    fn run_prometheus_push(&mut self) {
+        let interval = self.config.server.push_metrics_interval_seconds;
+        let instance = self.config.server.advertise_addr.clone();
+        let push_addr = self.config.server.push_metrics_addr.clone();
+        self.background_worker.remote().spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(interval));
+            loop {
+                interval.tick().await;
+                let res = prometheus::push_collector(
+                    "tikv-server",
+                    labels! {"instance".to_owned() => instance.clone()},
+                    &push_addr,
+                    vec![Box::new(STORE_SIZE_GAUGE_VEC.clone())
+                        as Box<dyn prometheus::core::Collector>],
+                    None,
+                );
+                if let Err(e) = res {
+                    error!("failed to push metrics to prometheus: {}", e);
+                }
+            }
+        })
     }
 
     /// Initialize and check the config
