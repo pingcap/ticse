@@ -6,7 +6,6 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::L0Create;
-use moka::sync::SegmentedCache;
 
 use super::*;
 use crate::{
@@ -52,7 +51,7 @@ impl L0Table {
     /// Would return `None` only when `ignore_lock` is `true`.
     pub fn new(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
@@ -60,6 +59,10 @@ impl L0Table {
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
+    }
+
+    pub const fn footer_size() -> usize {
+        L0_FOOTER_SIZE
     }
 }
 
@@ -78,13 +81,13 @@ pub struct L0TableCore {
 impl L0TableCore {
     pub fn new(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
         let footer_off = file.size() - L0_FOOTER_SIZE as u64;
         let mut footer = L0Footer::default();
-        let footer_buf = file.read(footer_off, L0_FOOTER_SIZE)?;
+        let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
         if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
             return Self::new_write_cf_l0(file, cache, encryption_key);
@@ -148,7 +151,7 @@ impl L0TableCore {
 
     fn new_write_cf_l0(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
         let tbl = SsTable::new(file.clone(), cache, encryption_key)?;

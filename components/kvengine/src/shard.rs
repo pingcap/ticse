@@ -17,7 +17,6 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
-use moka::sync::SegmentedCache;
 use rand::Rng;
 use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
@@ -31,7 +30,7 @@ use crate::{
         file::InMemFile,
         memtable::{self, CfTable},
         search,
-        sstable::{BlockCacheKey, L0Table, SsTable},
+        sstable::{BlockCache, L0Table, SsTable},
         BoundedDataSet, DataBound, InnerKey, TxnFile,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -278,7 +277,7 @@ impl Shard {
         mut mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
         master_key: &MasterKey,
-        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        block_cache: BlockCache,
         schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
@@ -893,14 +892,16 @@ impl Shard {
                 data.get_columnar_level_stats(0).columnar_size as f64 / self.opt.base_size as f64;
             let col_l1_score = data.get_columnar_level_stats(1).columnar_size as f64
                 / (10 * self.opt.base_size) as f64;
-            if data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
-                || (col_l0_score >= col_l1_score && col_l0_score > 1.0)
+            if data.schema_file.is_some()
+                && (data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
+                    || (col_l0_score >= col_l1_score && col_l0_score > 1.0))
             {
                 Some(CompactionPriority::ColumnarL0 {
                     score: col_l0_score,
                 })
-            } else if data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
-                || (col_l0_score < col_l1_score && col_l1_score > 1.0)
+            } else if data.schema_file.is_some()
+                && (data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
+                    || (col_l0_score < col_l1_score && col_l1_score > 1.0))
             {
                 Some(CompactionPriority::ColumnarL1 {
                     score: col_l1_score,
