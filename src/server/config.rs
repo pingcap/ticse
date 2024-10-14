@@ -188,9 +188,11 @@ pub struct Config {
     pub labels: HashMap<String, String>,
 
     #[online_config(skip)]
+    #[serde(skip_serializing)]
     pub push_metrics_addr: String,
 
     #[online_config(skip)]
+    #[serde(skip_serializing)]
     pub push_metrics_interval: ReadableDuration,
 
     // deprecated. use readpool.coprocessor.xx_concurrency.
