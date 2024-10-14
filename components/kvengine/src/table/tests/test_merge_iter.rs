@@ -272,8 +272,6 @@ prop_compose! {
 proptest! {
     #[test]
     fn test_multi_version_merge_iterator_rnd((iters_count, keys, keys_pos) in arb_keys(2, 5, 10), reversed in any::<bool>()) {
-        // println!("iters_count: {}, keys: {:?}, keys_pos: {:?}, reversed: {}", iters_count, keys, keys_pos, reversed);
-
         let i_to_key = |i| format!("{i:04}");
         let i_to_val = |i, ver| format!("{i:04}-{ver:04}");
 
@@ -324,15 +322,6 @@ proptest! {
                 latest_offsets: iters_last_offs.pop().unwrap(),
                 ver_idx: 0,
             };
-            // println!("iter {:?}", iter);
-            // iter.rewind();
-            // while iter.valid() {
-            //     println!("{:?}: {}", iter.key(), iter.value().version);
-            //     while iter.next_version() {
-            //         println!("ver: {:?}: {}", iter.key(), iter.value().version);
-            //     }
-            //     iter.next();
-            // }
             iters.push(Box::new(iter));
         }
 
