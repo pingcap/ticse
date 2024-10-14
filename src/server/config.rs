@@ -191,7 +191,7 @@ pub struct Config {
     pub push_metrics_addr: String,
 
     #[online_config(skip)]
-    pub push_metrics_interval_seconds: u64,
+    pub push_metrics_interval: ReadableDuration,
 
     // deprecated. use readpool.coprocessor.xx_concurrency.
     #[doc(hidden)]
@@ -272,7 +272,7 @@ impl Default for Config {
             forward_max_connections_per_address: 4,
             simplify_metrics: false,
             push_metrics_addr: "".to_owned(),
-            push_metrics_interval_seconds: 30,
+            push_metrics_interval: ReadableDuration::secs(30),
         }
     }
 }

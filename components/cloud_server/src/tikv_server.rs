@@ -372,16 +372,17 @@ impl TikvServer {
     }
 
     fn run_prometheus_push(&mut self) {
-        let interval = self.config.server.push_metrics_interval_seconds;
-        let instance = self.config.server.advertise_addr.clone();
+        let interval = self.config.server.push_metrics_interval;
         let push_addr = self.config.server.push_metrics_addr.clone();
+        let pod_name = std::env::var("POD_NAME").unwrap_or_default();
+
         self.background_worker.remote().spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(interval));
+            let mut interval = tokio::time::interval(interval.0);
             loop {
                 interval.tick().await;
                 let res = prometheus::push_collector(
                     "tikv-server",
-                    labels! {"instance".to_owned() => instance.clone()},
+                    labels! {"pod".to_owned() => pod_name.clone()},
                     &push_addr,
                     vec![Box::new(STORE_SIZE_GAUGE_VEC.clone())
                         as Box<dyn prometheus::core::Collector>],

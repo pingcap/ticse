@@ -22,7 +22,10 @@ use std::{
     time::Duration,
 };
 
-use ::load_data::task::{LoadDataConfig, ResourceGroupConfig};
+use ::load_data::{
+    metrics::LOAD_DATA_WRU_COST_COUNTER,
+    task::{LoadDataConfig, ResourceGroupConfig},
+};
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
@@ -35,6 +38,7 @@ use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use pd_client::PdClient;
+use prometheus::labels;
 pub use schema_manager::broadcast_schema_update_to_all_stores;
 use schema_manager::{SchemaManager, SchemaManagerConfig};
 use security::{SecurityConfig, SecurityManager};
@@ -306,6 +310,29 @@ fn start_server(
         }
     });
 
+    if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
+        let pod_name = std::env::var("POD_NAME").unwrap_or_default();
+        let push_metrics_addr = config.push_metrics_addr;
+        let mut interval = tokio::time::interval(config.push_metrics_interval.0);
+
+        thread_pool.spawn(async move {
+            loop {
+                interval.tick().await;
+                let res = prometheus::push_collector(
+                    "tikv-worker",
+                    labels! {"pod".to_owned() => pod_name.clone()},
+                    &push_metrics_addr,
+                    vec![Box::new(LOAD_DATA_WRU_COST_COUNTER.clone())
+                        as Box<dyn prometheus::core::Collector>],
+                    None,
+                );
+                if let Err(e) = res {
+                    error!("failed to push metrics to prometheus: {}", e);
+                }
+            }
+        });
+    }
+
     ServerFuture::new(server, cop_server_opt)
 }
 
@@ -541,6 +568,9 @@ pub struct Config {
 
     pub txn_chunk_manager: TxnChunkManagerConfig,
     pub txn_chunk_target_block_entries: usize,
+
+    pub push_metrics_addr: String,
+    pub push_metrics_interval: ReadableDuration,
 }
 
 impl Default for Config {
@@ -569,6 +599,8 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_entries: txn_chunk::TARGET_BLOCK_ENTRIES_DEF,
+            push_metrics_addr: String::default(),
+            push_metrics_interval: ReadableDuration::secs(30),
         }
     }
 }
