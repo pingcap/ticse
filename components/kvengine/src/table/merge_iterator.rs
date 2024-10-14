@@ -343,7 +343,10 @@ impl Iterator for AsyncMergeIterator<'_> {
         let len = self.len;
         for i in (0..len).rev() {
             let key = self.heap[i].iter.key();
-            debug_assert!(self.heap[i].valid && key >= last_key);
+            debug_assert!(
+                self.heap[i].valid
+                    && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
+            );
             if i == 0 || key == last_key {
                 self.heap[i].next();
                 if self.heap[i].valid {
@@ -366,7 +369,10 @@ impl Iterator for AsyncMergeIterator<'_> {
             unsafe { std::mem::transmute::<InnerKey<'_>, InnerKey<'static>>(self.key()) };
         for i in (0..self.len).rev() {
             let key = self.heap[i].iter.key();
-            debug_assert!(self.heap[i].valid && key >= last_key);
+            debug_assert!(
+                self.heap[i].valid
+                    && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
+            );
             if i == 0 || key == last_key {
                 if self.heap[i].iter.is_next_sync() {
                     self.heap[i].next();
@@ -393,7 +399,7 @@ impl Iterator for AsyncMergeIterator<'_> {
         let key = self.key();
         self.heap
             .iter()
-            .skip(0)
+            .skip(1)
             .all(|n| n.iter.is_next_sync() || n.iter.key() > key)
     }
 

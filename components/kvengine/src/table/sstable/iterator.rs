@@ -398,7 +398,7 @@ impl TableIterator {
         !self.bi.b.is_empty() && self.bi.idx + 1 < self.bi.num_entries() as i32
     }
 
-    #[maybe_async::both]
+    #[maybe_async::both(Recursion)]
     async fn prev_inner(&mut self) {
         self.err = None;
         self.iter_state = IterState::NewVersion;
@@ -420,12 +420,12 @@ impl TableIterator {
         if self.err.is_some() {
             self.b_pos -= 1;
             self.bi.b.clear();
-            self.prev_inner();
+            self.prev_inner().await;
         }
     }
 
     fn is_prev_sync_inner(&self) -> bool {
-        !self.bi.b.is_empty() && self.bi.idx - 1 >= 0
+        !self.bi.b.is_empty() && self.bi.idx > 0
     }
 
     fn sync_block_iterator(&mut self) {

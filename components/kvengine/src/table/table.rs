@@ -577,7 +577,7 @@ impl Deref for InnerKey<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OwnedInnerKey {
     inner: bytes::Bytes,
 }
@@ -603,6 +603,14 @@ impl OwnedInnerKey {
 
     pub fn to_vec(&self) -> Vec<u8> {
         self.inner.to_vec()
+    }
+}
+
+impl From<InnerKey<'_>> for OwnedInnerKey {
+    fn from(key: InnerKey<'_>) -> Self {
+        Self {
+            inner: bytes::Bytes::copy_from_slice(key.deref()),
+        }
     }
 }
 
