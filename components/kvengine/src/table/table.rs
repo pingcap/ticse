@@ -79,6 +79,28 @@ pub trait Iterator: Send {
     }
 }
 
+#[macro_export]
+macro_rules! next {
+    ($expr:expr) => {{
+        if $expr.is_next_sync() {
+            $expr.next()
+        } else {
+            $expr.next_async().await
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! next_version {
+    ($expr:expr) => {{
+        if $expr.is_next_version_sync() {
+            $expr.next_version()
+        } else {
+            $expr.next_version_async().await
+        }
+    }};
+}
+
 pub const NO_COMPRESSION: u8 = 0;
 pub const LZ4_COMPRESSION: u8 = 1;
 pub const ZSTD_COMPRESSION: u8 = 2;

@@ -7,7 +7,10 @@ use proptest::prelude::*;
 use rand::prelude::*;
 use rstest::rstest;
 
-use super::{arb_simple_iterators, get_all, i_to_key, ArbSimpleIterators, SimpleIterator};
+use super::{
+    arb_simple_iterators, get_all, i_to_key, verify_iter, verify_iter_async, ArbSimpleIterators,
+    SimpleIterator,
+};
 use crate::table::*;
 
 #[test]
@@ -25,7 +28,7 @@ fn test_merge_single() {
 }
 
 #[test]
-fn test_merge_single_resversed() {
+fn test_merge_single_reversed() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
     let it = SimpleIterator::new(keys.clone(), vals.clone(), true, 1);
@@ -265,7 +268,7 @@ fn test_multi_version_merge_iterator() {
 #[case::async_merge_iter(true, false)]
 #[case::async_merge_iter_reverse(true, true)]
 fn test_multi_version_merge_iterator_rnd(#[case] is_async_merge_iter: bool, #[case] reverse: bool) {
-    proptest!(|(arb in arb_simple_iterators(10, 20, 50, reverse))| {
+    proptest!(|(arb in arb_simple_iterators(10, 20, 50, reverse, false))| {
         let ArbSimpleIterators{
             iters,
             mut ref_iter,
@@ -278,46 +281,40 @@ fn test_multi_version_merge_iterator_rnd(#[case] is_async_merge_iter: bool, #[ca
             Box::new(AsyncMergeIterator::new(iters, reverse, true))
         };
 
-        let verify_kv = |it: &dyn Iterator, ref_it: &SimpleIterator| {
-            prop_assert_eq!(it.key(), ref_it.key());
+        verify_iter(merge_it.as_mut(), &mut ref_iter, None)?;
 
-            let val = it.value();
-            let ref_val = ref_it.value();
-            prop_assert_eq!(val.get_value(), ref_val.get_value());
-            prop_assert_eq!(val.version, ref_val.version);
-            Ok(())
-        };
-
-        // Test for `next`:
-        {
-            merge_it.rewind();
-            ref_iter.rewind();
-            while merge_it.valid() {
-                prop_assert!(ref_iter.valid());
-                verify_kv(merge_it.as_ref(), &ref_iter)?;
-
-                while merge_it.next_version() {
-                    prop_assert!(ref_iter.next_version());
-                    verify_kv(merge_it.as_ref(), &ref_iter)?;
-                }
-                prop_assert!(!ref_iter.next_version());
-
-                merge_it.next();
-                ref_iter.next();
-            }
-            prop_assert!(!ref_iter.valid());
-        }
-
-        // Test for `seek`:
         let mut rng = thread_rng();
         for i in (0..=max_key).choose_multiple(&mut rng, max_key / 2) {
             let key = OwnedInnerKey::new(Bytes::from(i_to_key(i)));
-            merge_it.seek(key.as_ref());
-            ref_iter.seek(key.as_ref());
-            prop_assert_eq!(merge_it.valid(), ref_iter.valid());
-            if merge_it.valid() {
-                verify_kv(merge_it.as_ref(), &ref_iter)?;
-            }
+            verify_iter(merge_it.as_mut(), &mut ref_iter, Some(key.as_ref()))?;
         }
+    });
+}
+
+#[rstest]
+#[case(false)]
+#[case::reverse(true)]
+fn test_async_merge_iterator(#[case] reverse: bool) {
+    proptest!(|(arb in arb_simple_iterators(10, 20, 50, reverse, true))| {
+        let ArbSimpleIterators{
+            iters,
+            mut ref_iter,
+            max_key,
+        } = arb;
+        let iters = iters.into_iter().map(|it| Box::new(it) as Box<dyn Iterator>).collect();
+        let mut merge_it = Box::new(AsyncMergeIterator::new(iters, reverse, false));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            verify_iter_async(merge_it.as_mut(), &mut ref_iter, None).await?;
+
+            let mut rng = thread_rng();
+            for i in (0..=max_key).choose_multiple(&mut rng, max_key / 2) {
+                let key = OwnedInnerKey::new(Bytes::from(i_to_key(i)));
+                verify_iter_async(merge_it.as_mut(), &mut ref_iter, Some(key.as_ref())).await?;
+            }
+
+            Ok::<(), TestCaseError>(())
+        })?;
     });
 }

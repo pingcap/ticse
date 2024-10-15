@@ -397,9 +397,8 @@ impl Iterator for AsyncMergeIterator<'_> {
             return false;
         }
         let key = self.key();
-        self.heap
+        self.heap[1..self.len]
             .iter()
-            .skip(1)
             .all(|n| n.iter.is_next_sync() || n.iter.key() > key)
     }
 

@@ -6,10 +6,11 @@ mod test_merge_iter;
 use std::{cmp::Ordering::*, iter::Iterator as _, ops::Deref};
 
 use bytes::{Buf, Bytes};
-use proptest::prelude::*;
+use proptest::{prelude::*, test_runner::TestCaseResult};
 use rand::Rng;
 
 use super::table::*;
+use crate::{next, next_version};
 
 #[derive(Debug)]
 struct SimpleIterator {
@@ -22,6 +23,8 @@ struct SimpleIterator {
 
     latest_offsets: Vec<usize>,
     ver_idx: usize,
+
+    check_async_req_on_sync_value: bool,
 }
 
 impl SimpleIterator {
@@ -46,6 +49,7 @@ impl SimpleIterator {
             reversed,
             latest_offsets: latest_off,
             ver_idx: 0,
+            check_async_req_on_sync_value: false,
         }
     }
 
@@ -77,6 +81,7 @@ impl SimpleIterator {
             reversed,
             latest_offsets: last_offs,
             ver_idx: 0,
+            check_async_req_on_sync_value: false,
         }
     }
 
@@ -106,6 +111,7 @@ impl SimpleIterator {
             reversed,
             latest_offsets,
             ver_idx: 0,
+            check_async_req_on_sync_value: false,
         }
     }
 
@@ -128,10 +134,8 @@ impl SimpleIterator {
 
         (entry_idx < next_entry_off).then_some(entry_idx)
     }
-}
 
-impl Iterator for SimpleIterator {
-    fn next(&mut self) {
+    fn next_inner(&mut self) {
         if !self.reversed {
             self.idx += 1;
         } else {
@@ -140,19 +144,7 @@ impl Iterator for SimpleIterator {
         self.ver_idx = 0;
     }
 
-    fn is_next_sync(&self) -> bool {
-        let idx = if !self.reversed {
-            self.idx + 1
-        } else {
-            self.idx - 1
-        };
-        // `is_next_sync` is usually implemented by check the boundary of blocks.
-        // So the `idx` out of bound is considered as not sync.
-        self.entry_idx_inner(idx, 0)
-            .map_or(false, |entry_idx| self.vals_is_sync[entry_idx])
-    }
-
-    fn next_version(&mut self) -> bool {
+    fn next_version_inner(&mut self) -> bool {
         let mut next_entry_off = self.keys.len();
         if self.idx + 1 < self.latest_offsets.len() as i32 {
             next_entry_off = self.latest_offsets[self.idx as usize + 1];
@@ -164,6 +156,76 @@ impl Iterator for SimpleIterator {
         false
     }
 
+    fn value_is_sync(&self) -> bool {
+        self.vals_is_sync[self.entry_idx()]
+    }
+
+    fn check_async_req_on_sync_value(&mut self, enable: bool) -> bool {
+        std::mem::replace(&mut self.check_async_req_on_sync_value, enable)
+    }
+}
+
+#[maybe_async::async_trait]
+impl Iterator for SimpleIterator {
+    fn next(&mut self) {
+        self.next_inner();
+
+        if self.valid() {
+            assert!(self.value_is_sync(), "next: value is not sync: {:?}", self);
+        }
+    }
+
+    async fn next_async(&mut self) {
+        self.next_inner();
+
+        if self.check_async_req_on_sync_value && self.valid() {
+            assert!(
+                !self.value_is_sync(),
+                "next_async: value is sync: {:?}",
+                self
+            );
+        }
+    }
+
+    fn is_next_sync(&self) -> bool {
+        let idx = if !self.reversed {
+            self.idx + 1
+        } else {
+            self.idx - 1
+        };
+        // `is_next_sync` is usually implemented by check the boundary of blocks.
+        // So the `idx` out of bound is considered as not sync.
+        // This also ensure the correctness of `ConcatIterator`.
+        self.entry_idx_inner(idx, 0)
+            .map_or(false, |entry_idx| self.vals_is_sync[entry_idx])
+    }
+
+    fn next_version(&mut self) -> bool {
+        let ok = self.next_version_inner();
+
+        if ok {
+            assert!(
+                self.value_is_sync(),
+                "next_version: value is not sync: {:?}",
+                self
+            );
+        }
+        ok
+    }
+
+    async fn next_version_async(&mut self) -> bool {
+        let ok = self.next_version_inner();
+
+        if ok && self.check_async_req_on_sync_value {
+            assert!(
+                !self.value_is_sync(),
+                "next_version_async: value is sync: {:?}",
+                self
+            );
+        }
+        ok
+    }
+
     fn is_next_version_sync(&self) -> bool {
         // Versions of the same key are usually in the same block (old block).
         // So the `ver_idx` out of bound is considered as sync.
@@ -171,7 +233,8 @@ impl Iterator for SimpleIterator {
             .map_or(true, |entry_idx| self.vals_is_sync[entry_idx])
     }
 
-    fn rewind(&mut self) {
+    #[maybe_async]
+    async fn rewind(&mut self) {
         if !self.reversed {
             self.idx = 0;
             self.ver_idx = 0;
@@ -181,7 +244,8 @@ impl Iterator for SimpleIterator {
         }
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
         self.idx = search(self.latest_offsets.len(), |idx| {
             self.keys[self.latest_offsets[idx]].chunk().cmp(key.deref()) != Less
         }) as i32;
@@ -243,6 +307,7 @@ fn arb_simple_iterators(
     max_key: usize,
     max_versions_count: usize,
     reverse: bool,
+    random_sync: bool,
 ) -> impl Strategy<Value = ArbSimpleIterators> {
     (2..=max_iters_count, 1..=max_versions_count)
         .prop_flat_map(move |(iters_count, versions_count)| {
@@ -251,7 +316,14 @@ fn arb_simple_iterators(
                 Just(max_key),
                 prop::collection::vec(1..=max_key, versions_count),
                 prop::collection::vec(0..iters_count, versions_count),
-                prop::collection::vec(any::<bool>(), versions_count),
+                prop::collection::vec(
+                    if random_sync {
+                        any::<bool>().boxed()
+                    } else {
+                        Just(true).boxed()
+                    },
+                    versions_count,
+                ),
             )
         })
         .prop_map(move |(iters_count, max_key, keys, keys_pos, syncs)| {
@@ -303,6 +375,115 @@ fn arb_simple_iterators(
                 max_key,
             }
         })
+}
+
+fn verify_kv(it: &dyn Iterator, ref_it: &SimpleIterator) -> TestCaseResult {
+    prop_assert_eq!(it.key(), ref_it.key());
+
+    let val = it.value();
+    let ref_val = ref_it.value();
+    prop_assert_eq!(val.get_value(), ref_val.get_value());
+    prop_assert_eq!(val.version, ref_val.version);
+    Ok(())
+}
+
+#[maybe_async::both]
+async fn verify_iter_core(
+    it: &mut dyn Iterator,
+    ref_it: &mut SimpleIterator,
+    check_versions: bool,
+) -> TestCaseResult {
+    while it.valid() {
+        prop_assert!(ref_it.valid());
+        verify_kv(it, &ref_it)?;
+
+        if check_versions {
+            while it.next_version().await {
+                let ok = ref_it.next_version().await;
+                prop_assert!(ok);
+                verify_kv(it, &ref_it)?;
+            }
+            let ok = ref_it.next_version();
+            prop_assert!(!ok);
+        }
+
+        it.next().await;
+        ref_it.next().await;
+    }
+    prop_assert!(!ref_it.valid());
+    Ok(())
+}
+
+async fn verify_iter_optimized(
+    merge_it: &mut dyn Iterator,
+    ref_iter: &mut SimpleIterator,
+    check_versions: bool,
+) -> TestCaseResult {
+    let prev = ref_iter.check_async_req_on_sync_value(true);
+
+    while merge_it.valid() {
+        prop_assert!(ref_iter.valid());
+        verify_kv(merge_it, &ref_iter)?;
+
+        if check_versions {
+            while next_version!(merge_it) {
+                let ok = next_version!(ref_iter);
+                prop_assert!(ok);
+                verify_kv(merge_it, &ref_iter)?;
+            }
+            let ok = next_version!(ref_iter);
+            prop_assert!(!ok);
+        }
+
+        next!(merge_it);
+        next!(ref_iter);
+    }
+    prop_assert!(!ref_iter.valid());
+
+    ref_iter.check_async_req_on_sync_value(prev);
+    Ok(())
+}
+
+#[maybe_async::both]
+async fn init_iter(
+    merge_it: &mut dyn Iterator,
+    ref_iter: &mut SimpleIterator,
+    seek_key: Option<InnerKey<'_>>,
+) {
+    if let Some(key) = seek_key {
+        merge_it.seek(key).await;
+        ref_iter.seek(key).await;
+    } else {
+        merge_it.rewind().await;
+        ref_iter.rewind().await;
+    }
+}
+
+fn verify_iter(
+    merge_it: &mut dyn Iterator,
+    ref_iter: &mut SimpleIterator,
+    seek_key: Option<InnerKey<'_>>,
+) -> TestCaseResult {
+    for check_version in [false, true] {
+        init_iter(merge_it, ref_iter, seek_key);
+        verify_iter_core(merge_it, ref_iter, check_version)?;
+    }
+    Ok(())
+}
+
+async fn verify_iter_async(
+    merge_it: &mut dyn Iterator,
+    ref_iter: &mut SimpleIterator,
+    seek_key: Option<InnerKey<'_>>,
+) -> TestCaseResult {
+    for check_version in [false, true] {
+        init_iter_async(merge_it, ref_iter, seek_key).await;
+        verify_iter_core_async(merge_it, ref_iter, check_version).await?;
+
+        init_iter_async(merge_it, ref_iter, seek_key).await;
+        verify_iter_optimized(merge_it, ref_iter, check_version).await?;
+    }
+    Ok(())
 }
 
 #[test]
