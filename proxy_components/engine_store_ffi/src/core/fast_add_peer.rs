@@ -552,14 +552,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
         }
 
-        // Find term of entry at applied_index.
-        let applied_index = apply_state.get_applied_index();
-        let applied_term =
-            match self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")
-            {
-                Ok(x) => x,
-                Err(e) => return Err(e),
-            };
         // Will otherwise cause "got message with lower index than committed" loop.
         // Maybe this can be removed, since fb0917bfa44ec1fc55967 can pass if we remove
         // this constraint.
@@ -569,6 +561,22 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             new_peer_id,
             "commit_index",
         )?;
+
+        // Find term of entry at applied_index.
+        let applied_index = apply_state.get_applied_index();
+        let applied_term =
+            match self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")
+            {
+                Ok(x) => x,
+                Err(e) => {
+                    // Then the entry at applied_index can be truncated. We can still try to recover it from truncated state.
+                    if apply_state.get_truncated_state().get_index() == applied_index {
+                        apply_state.get_truncated_state().get_term()
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
 
         // Build snapshot by do_snapshot
         let mut pb_snapshot: eraftpb::Snapshot = Default::default();
@@ -630,6 +638,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             "fast path: pb_snapshot_metadata {:?} change_set {:?}",
             pb_snapshot_metadata, change_set;
             "region_id" => region_id,
+            "applied_term" => applied_term,
+            "msg_term" => inner_msg.get_term(),
         );
 
         // Send reponse
