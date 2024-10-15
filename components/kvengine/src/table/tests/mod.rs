@@ -395,13 +395,13 @@ async fn verify_iter_core(
 ) -> TestCaseResult {
     while it.valid() {
         prop_assert!(ref_it.valid());
-        verify_kv(it, &ref_it)?;
+        verify_kv(it, ref_it)?;
 
         if check_versions {
             while it.next_version().await {
                 let ok = ref_it.next_version().await;
                 prop_assert!(ok);
-                verify_kv(it, &ref_it)?;
+                verify_kv(it, ref_it)?;
             }
             let ok = ref_it.next_version();
             prop_assert!(!ok);
@@ -423,13 +423,13 @@ async fn verify_iter_optimized(
 
     while merge_it.valid() {
         prop_assert!(ref_iter.valid());
-        verify_kv(merge_it, &ref_iter)?;
+        verify_kv(merge_it, ref_iter)?;
 
         if check_versions {
             while next_version_async!(merge_it) {
                 let ok = next_version_async!(ref_iter);
                 prop_assert!(ok);
-                verify_kv(merge_it, &ref_iter)?;
+                verify_kv(merge_it, ref_iter)?;
             }
             let ok = next_version_async!(ref_iter);
             prop_assert!(!ok);

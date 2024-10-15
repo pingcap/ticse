@@ -36,7 +36,7 @@ use crate::{
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCache,
-        table, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
+        table, AsyncMergeIterator, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
         SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -636,8 +636,7 @@ impl SnapAccessCore {
         self.managed_ts = managed_ts;
     }
 
-    #[maybe_async::both]
-    async fn new_table_iterator(
+    fn new_table_iterator(
         &self,
         cf: usize,
         reversed: bool,
@@ -662,7 +661,7 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                iters.push(tbl.new_iterator(reversed, fill_cache).await);
+                iters.push(tbl.new_iterator(reversed, fill_cache));
             }
         }
         let scf = self.data.get_cf(cf);
@@ -671,7 +670,7 @@ impl SnapAccessCore {
                 continue;
             }
             if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(reversed, fill_cache).await);
+                iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
                 continue;
             }
             iters.push(Box::new(ConcatIterator::new(
@@ -681,6 +680,50 @@ impl SnapAccessCore {
             )));
         }
         table::new_merge_iterator(iters, reversed)
+    }
+
+    async fn new_table_iterator_async(
+        &self,
+        cf: usize,
+        reversed: bool,
+        fill_cache: bool,
+        skip_txn_file_with_start_ts: Option<u64>,
+    ) -> Box<dyn table::Iterator> {
+        if cf != WRITE_CF {
+            return self.new_table_iterator(cf, reversed, fill_cache, skip_txn_file_with_start_ts);
+        }
+
+        let sync_merge_iter = {
+            let mut sync_iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+            for mem_tbl in &self.data.mem_tbls {
+                sync_iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
+            }
+            for l0 in &self.data.l0_tbls {
+                if let Some(tbl) = &l0.get_cf(cf) {
+                    sync_iters.push(tbl.new_iterator(reversed, fill_cache));
+                }
+            }
+            table::new_merge_iterator(sync_iters, reversed)
+        };
+
+        let mut iters = vec![sync_merge_iter];
+
+        let scf = self.data.get_cf(cf);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.len() == 0 {
+                continue;
+            }
+            if lh.tables.len() == 1 {
+                iters.push(lh.tables[0].new_iterator_async(reversed, fill_cache).await);
+                continue;
+            }
+            iters.push(Box::new(ConcatIterator::new(
+                lh.clone(),
+                reversed,
+                fill_cache,
+            )));
+        }
+        Box::new(AsyncMergeIterator::new(iters, reversed, false))
     }
 
     pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {

@@ -48,25 +48,27 @@ impl<'a> MergeIteratorChild<'a> {
 
 #[maybe_async::async_trait]
 impl Iterator for MergeIterator<'_> {
+    // TODO: remove async impl.
     #[maybe_async]
     async fn next(&mut self) {
-        self.smaller.iter.next().await;
+        self.smaller.iter.next();
         self.smaller.reset();
         if self.same_key && self.bigger.valid {
-            self.bigger.iter.next().await;
+            self.bigger.iter.next();
             self.bigger.reset();
         }
         self.fix()
     }
 
     fn is_next_sync(&mut self) -> bool {
-        self.smaller.iter.is_next_sync() && self.bigger.iter.is_next_sync()
+        true
     }
 
+    // TODO: remove async impl.
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
         let curr_version = self.smaller.ver;
-        if self.smaller.iter.next_version().await {
+        if self.smaller.iter.next_version() {
             self.smaller.reset();
             if self.same_key
                 && self.bigger.valid
@@ -89,7 +91,7 @@ impl Iterator for MergeIterator<'_> {
         if self.smaller.ver == self.bigger.ver {
             debug_assert!(false, "ver is equal: {:?}", self);
             // have duplicated key in the two iterators.
-            if self.bigger.iter.next_version().await {
+            if self.bigger.iter.next_version() {
                 self.bigger.reset();
                 self.swap();
                 return true;
@@ -101,23 +103,23 @@ impl Iterator for MergeIterator<'_> {
     }
 
     fn is_next_version_sync(&mut self) -> bool {
-        self.smaller.iter.is_next_version_sync() && self.bigger.iter.is_next_version_sync()
+        true
     }
 
     #[maybe_async]
     async fn rewind(&mut self) {
-        self.smaller.iter.rewind().await;
+        self.smaller.iter.rewind();
         self.smaller.reset();
-        self.bigger.iter.rewind().await;
+        self.bigger.iter.rewind();
         self.bigger.reset();
         self.fix();
     }
 
     #[maybe_async]
     async fn seek(&mut self, key: InnerKey<'_>) {
-        self.smaller.iter.seek(key).await;
+        self.smaller.iter.seek(key);
         self.smaller.reset();
-        self.bigger.iter.seek(key).await;
+        self.bigger.iter.seek(key);
         self.bigger.reset();
         self.fix();
     }

@@ -172,8 +172,7 @@ impl<S: Snapshot> CloudStore<S> {
         Ok(item)
     }
 
-    #[maybe_async::both]
-    pub async fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
+    pub fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
         let lower_bound = Some(Key::from_raw(lower_bound));
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
@@ -181,10 +180,10 @@ impl<S: Snapshot> CloudStore<S> {
         let mut iter = self
             .snapshot
             .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
-        if iter.set_range(lower_bound, upper_bound).await {
+        if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
         }
-        check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats).await?;
+        check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats)?;
         Ok(())
     }
 
@@ -315,9 +314,7 @@ impl CloudStoreScanner {
         output_delete: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
-        let lock_iter = snap
-            .new_iterator(LOCK_CF, desc, false, None, fill_cache)
-            .await;
+        let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
         let iter = snap
             .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
             .await;
