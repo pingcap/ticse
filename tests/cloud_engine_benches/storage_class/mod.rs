@@ -7,8 +7,12 @@ use futures::executor::block_on;
 use pd_client::PdClient;
 use test_cloud_server::ServerCluster;
 use tikv::storage::Scanner;
-
+use tikv_util::config::ReadableSize;
 use crate::util::*;
+
+const PUT_BATCH_SIZE: usize = 10;
+const MEM_TABLE_SIZE: usize = 256;
+const BLOCK_SIZE: usize = 256;
 
 fn cloud_store_async_scan(b: &mut Bencher<'_>, options: &(usize, bool)) {
     test_util::init_log_for_test();
@@ -18,10 +22,14 @@ fn cloud_store_async_scan(b: &mut Bencher<'_>, options: &(usize, bool)) {
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.enable_inner_key_offset = true;
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize(MEM_TABLE_SIZE as u64);
+        conf.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE as u64);
     });
     let mut client = cluster.new_client();
 
-    client.put_kv(0..data_count, i_to_key, i_to_val);
+    for i in (0..data_count).step_by(PUT_BATCH_SIZE) {
+        client.put_kv(i * PUT_BATCH_SIZE..(i + 1) * PUT_BATCH_SIZE, i_to_key, i_to_val);
+    }
 
     let region_id = client.get_region_id("x123".as_bytes());
     let engine = cluster.get_kvengine(node_id);

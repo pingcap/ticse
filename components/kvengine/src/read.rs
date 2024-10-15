@@ -1545,13 +1545,13 @@ impl Iterator {
     pub async fn next(&mut self) {
         if self.all_versions
             && self.valid()
-            && self.inner.next_version().await
+            && next_version!(self.inner).await
             && !self.inner.value().is_deleted()
         {
             self.update_item();
             return;
         }
-        self.inner.next().await;
+        next!(self.inner).await;
         self.parse_item().await;
     }
 
@@ -1569,11 +1569,11 @@ impl Iterator {
             }
             let val = self.inner.value();
             if val.version > self.read_ts && !self.inner.seek_to_version(self.read_ts).await {
-                self.inner.next().await;
+                next!(self.inner).await;
                 continue;
             }
             if self.inner.value().is_deleted() {
-                self.inner.next().await;
+                next!(self.inner).await;
                 continue;
             }
             self.update_item();

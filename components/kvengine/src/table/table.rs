@@ -25,6 +25,40 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
+// Do nothing but just to make `maybe_async` works.
+#[macro_export]
+macro_rules! next {
+    ($expr:expr) => {{ $expr.next() }};
+}
+
+#[macro_export]
+macro_rules! next_async {
+    ($expr:expr) => {{
+        if $expr.is_next_sync() {
+            $expr.next()
+        } else {
+            $expr.next_async().await
+        }
+    }};
+}
+
+// Do nothing but just to make `maybe_async` works.
+#[macro_export]
+macro_rules! next_version {
+    ($expr:expr) => {{ $expr.next_version() }};
+}
+
+#[macro_export]
+macro_rules! next_version_async {
+    ($expr:expr) => {{
+        if $expr.is_next_version_sync() {
+            $expr.next_version()
+        } else {
+            $expr.next_version_async().await
+        }
+    }};
+}
+
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -63,7 +97,7 @@ pub trait Iterator: Send {
         if version >= self.value().version {
             return true;
         }
-        while self.next_version().await {
+        while next_version!(self).await {
             if version >= self.value().version {
                 return true;
             }
@@ -77,40 +111,6 @@ pub trait Iterator: Send {
             self.next().await
         }
     }
-}
-
-// Do nothing but just to make `maybe_async` works.
-#[macro_export]
-macro_rules! next {
-    ($expr:expr) => {{ $expr.next() }};
-}
-
-#[macro_export]
-macro_rules! next_async {
-    ($expr:expr) => {{
-        if $expr.is_next_sync() {
-            $expr.next()
-        } else {
-            $expr.next_async().await
-        }
-    }};
-}
-
-// Do nothing but just to make `maybe_async` works.
-#[macro_export]
-macro_rules! next_version {
-    ($expr:expr) => {{ $expr.next_version() }};
-}
-
-#[macro_export]
-macro_rules! next_version_async {
-    ($expr:expr) => {{
-        if $expr.is_next_version_sync() {
-            $expr.next_version()
-        } else {
-            $expr.next_version_async().await
-        }
-    }};
 }
 
 pub const NO_COMPRESSION: u8 = 0;
