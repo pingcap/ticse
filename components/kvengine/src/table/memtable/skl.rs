@@ -860,7 +860,7 @@ impl Iterator for SkIterator {
         }
     }
 
-    fn is_next_sync(&self) -> bool {
+    fn is_next_sync(&mut self) -> bool {
         true
     }
 
@@ -873,7 +873,7 @@ impl Iterator for SkIterator {
         false
     }
 
-    fn is_next_version_sync(&self) -> bool {
+    fn is_next_version_sync(&mut self) -> bool {
         true
     }
 

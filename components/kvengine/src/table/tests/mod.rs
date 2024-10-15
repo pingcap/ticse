@@ -187,7 +187,7 @@ impl Iterator for SimpleIterator {
         }
     }
 
-    fn is_next_sync(&self) -> bool {
+    fn is_next_sync(&mut self) -> bool {
         let idx = if !self.reversed {
             self.idx + 1
         } else {
@@ -226,7 +226,7 @@ impl Iterator for SimpleIterator {
         ok
     }
 
-    fn is_next_version_sync(&self) -> bool {
+    fn is_next_version_sync(&mut self) -> bool {
         // Versions of the same key are usually in the same block (old block).
         // So the `ver_idx` out of bound is considered as sync.
         self.entry_idx_inner(self.idx, self.ver_idx + 1)

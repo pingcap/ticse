@@ -898,7 +898,7 @@ impl Iterator for SkipOpTxnFileIterator {
         }
     }
 
-    fn is_next_sync(&self) -> bool {
+    fn is_next_sync(&mut self) -> bool {
         if self.inner.file.is_sync {
             return true;
         }
@@ -910,7 +910,7 @@ impl Iterator for SkipOpTxnFileIterator {
         false
     }
 
-    fn is_next_version_sync(&self) -> bool {
+    fn is_next_version_sync(&mut self) -> bool {
         true
     }
 
@@ -1082,7 +1082,7 @@ impl Iterator for TxnFileIterator {
         self.sync_val();
     }
 
-    fn is_next_sync(&self) -> bool {
+    fn is_next_sync(&mut self) -> bool {
         if self.file.is_sync {
             return true;
         }
@@ -1095,7 +1095,7 @@ impl Iterator for TxnFileIterator {
         false
     }
 
-    fn is_next_version_sync(&self) -> bool {
+    fn is_next_version_sync(&mut self) -> bool {
         true
     }
 

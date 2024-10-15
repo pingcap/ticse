@@ -112,14 +112,14 @@ impl Iterator for ConcatIterator {
         }
     }
 
-    fn is_next_sync(&self) -> bool {
+    fn is_next_sync(&mut self) -> bool {
         if self.is_tables_sync {
             return true;
         }
         // Correctness depends on the assumption that when `self.iter.is_next_sync()` is
         // true, the `self.iter` must have more data in current block, so the
         // `self.iter.next()` must be valid.
-        self.iter.as_ref().map_or(true, |iter| iter.is_next_sync())
+        self.iter.as_mut().map_or(true, |iter| iter.is_next_sync())
     }
 
     #[maybe_async]
@@ -127,11 +127,11 @@ impl Iterator for ConcatIterator {
         self.iter.as_mut().unwrap().next_version().await
     }
 
-    fn is_next_version_sync(&self) -> bool {
+    fn is_next_version_sync(&mut self) -> bool {
         if self.is_tables_sync {
             return true;
         }
-        self.iter.as_ref().unwrap().is_next_version_sync()
+        self.iter.as_mut().unwrap().is_next_version_sync()
     }
 
     #[maybe_async]

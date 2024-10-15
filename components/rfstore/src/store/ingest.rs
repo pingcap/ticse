@@ -142,7 +142,7 @@ impl table::Iterator for EntriesIterator {
         self.idx += 1;
     }
 
-    fn is_next_sync(&self) -> bool {
+    fn is_next_sync(&mut self) -> bool {
         true
     }
 
@@ -150,7 +150,7 @@ impl table::Iterator for EntriesIterator {
         unreachable!()
     }
 
-    fn is_next_version_sync(&self) -> bool {
+    fn is_next_version_sync(&mut self) -> bool {
         true
     }
 
