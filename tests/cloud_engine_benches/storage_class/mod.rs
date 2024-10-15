@@ -7,7 +7,8 @@ use futures::executor::block_on;
 use pd_client::PdClient;
 use test_cloud_server::ServerCluster;
 use tikv::storage::Scanner;
-use tikv_util::config::ReadableSize;
+use tikv_util::{config::ReadableSize, info};
+
 use crate::util::*;
 
 const PUT_BATCH_SIZE: usize = 10;
@@ -28,11 +29,19 @@ fn cloud_store_async_scan(b: &mut Bencher<'_>, options: &(usize, bool)) {
     let mut client = cluster.new_client();
 
     for i in (0..data_count).step_by(PUT_BATCH_SIZE) {
-        client.put_kv(i * PUT_BATCH_SIZE..(i + 1) * PUT_BATCH_SIZE, i_to_key, i_to_val);
+        client.put_kv(
+            i * PUT_BATCH_SIZE..(i + 1) * PUT_BATCH_SIZE,
+            i_to_key,
+            i_to_val,
+        );
     }
 
     let region_id = client.get_region_id("x123".as_bytes());
     let engine = cluster.get_kvengine(node_id);
+
+    let stats = engine.get_shard_stat(region_id);
+    info!("shard stats"; "data_count" => data_count, "use_async" => use_async, "stats" => ?stats);
+
     let snap = engine.get_snap_access(region_id).unwrap();
     let read_ts = block_on(cluster.get_pd_client().get_tso())
         .unwrap()
@@ -55,7 +64,7 @@ fn cloud_store_async_scan(b: &mut Bencher<'_>, options: &(usize, bool)) {
 
 fn bench_cloud_store_async(c: &mut Criterion) {
     let mut group = c.benchmark_group("cloud_store_async");
-    for data_count in [10, 100, 1000] {
+    for data_count in [10, 100, 1000, 10000] {
         for use_async in [false, true] {
             group.bench_with_input(
                 format!("cloud_store_async/{}/async:{}", data_count, use_async),
