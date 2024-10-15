@@ -79,8 +79,14 @@ pub trait Iterator: Send {
     }
 }
 
+// Do nothing but just to make `maybe_async` works.
 #[macro_export]
 macro_rules! next {
+    ($expr:expr) => {{ $expr.next() }};
+}
+
+#[macro_export]
+macro_rules! next_async {
     ($expr:expr) => {{
         if $expr.is_next_sync() {
             $expr.next()
@@ -90,8 +96,14 @@ macro_rules! next {
     }};
 }
 
+// Do nothing but just to make `maybe_async` works.
 #[macro_export]
 macro_rules! next_version {
+    ($expr:expr) => {{ $expr.next_version() }};
+}
+
+#[macro_export]
+macro_rules! next_version_async {
     ($expr:expr) => {{
         if $expr.is_next_version_sync() {
             $expr.next_version()

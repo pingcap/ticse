@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering::*, fmt, iter::Iterator as _, mem};
 
-use crate::{next, next_version, table::*};
+use crate::{next, next_async, next_version, next_version_async, table::*};
 
 #[derive(Debug)]
 pub struct MergeIterator<'a> {
@@ -362,7 +362,8 @@ impl<'a> AsyncMergeIterator<'a> {
 
 #[maybe_async::async_trait]
 impl Iterator for AsyncMergeIterator<'_> {
-    fn next(&mut self) {
+    #[maybe_async]
+    async fn next(&mut self) {
         if self.len == 0 {
             return;
         }
@@ -379,33 +380,7 @@ impl Iterator for AsyncMergeIterator<'_> {
                     && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
             );
             if i == 0 || key == last_key {
-                self.heap[i].next();
-                if self.heap[i].valid {
-                    self.down(i);
-                } else {
-                    self.remove(i, true);
-                }
-            }
-        }
-    }
-
-    async fn next_async(&mut self) {
-        if self.len == 0 {
-            return;
-        }
-
-        // Safety: extend the lifetime. The following loop will not change
-        // `self.heap[0]` when using `last_key`.
-        let last_key =
-            unsafe { std::mem::transmute::<InnerKey<'_>, InnerKey<'static>>(self.key()) };
-        for i in (0..self.len).rev() {
-            let key = self.heap[i].iter.key();
-            debug_assert!(
-                self.heap[i].valid
-                    && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
-            );
-            if i == 0 || key == last_key {
-                next!(self.heap[i]);
+                next!(self.heap[i]).await;
                 if self.heap[i].valid {
                     self.down(i);
                 } else {
@@ -428,25 +403,16 @@ impl Iterator for AsyncMergeIterator<'_> {
         let key = unsafe { std::mem::transmute::<InnerKey<'_>, InnerKey<'static>>(self.key()) };
         (&mut self.heap)[1..self.len]
             .iter_mut()
-            .all(|n| n.is_next_sync() || n.iter.key() > key)
+            .all(|n| n.is_next_sync() || n.iter.key() != key)
     }
 
-    fn next_version(&mut self) -> bool {
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
         if self.len == 0 || self.heap[0].ver.is_none() {
             return false;
         }
 
-        self.heap[0].next_version();
-        self.down(0);
-        self.heap[0].ver.is_some()
-    }
-
-    async fn next_version_async(&mut self) -> bool {
-        if self.len == 0 || self.heap[0].ver.is_none() {
-            return false;
-        }
-
-        next_version!(self.heap[0]);
+        next_version!(self.heap[0]).await;
         self.down(0);
         self.heap[0].ver.is_some()
     }

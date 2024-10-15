@@ -10,7 +10,7 @@ use proptest::{prelude::*, test_runner::TestCaseResult};
 use rand::Rng;
 
 use super::table::*;
-use crate::{next, next_version};
+use crate::{next_async, next_version_async};
 
 #[derive(Debug)]
 struct SimpleIterator {
@@ -426,17 +426,17 @@ async fn verify_iter_optimized(
         verify_kv(merge_it, &ref_iter)?;
 
         if check_versions {
-            while next_version!(merge_it) {
-                let ok = next_version!(ref_iter);
+            while next_version_async!(merge_it) {
+                let ok = next_version_async!(ref_iter);
                 prop_assert!(ok);
                 verify_kv(merge_it, &ref_iter)?;
             }
-            let ok = next_version!(ref_iter);
+            let ok = next_version_async!(ref_iter);
             prop_assert!(!ok);
         }
 
-        next!(merge_it);
-        next!(ref_iter);
+        next_async!(merge_it);
+        next_async!(ref_iter);
     }
     prop_assert!(!ref_iter.valid());
 
