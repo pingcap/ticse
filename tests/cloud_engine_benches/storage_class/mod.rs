@@ -2,6 +2,8 @@
 
 mod util;
 
+use std::time::Duration;
+
 use criterion::{black_box, Bencher, Criterion};
 use futures::executor::block_on;
 use kvengine::{SnapAccess, WRITE_CF};
@@ -13,7 +15,8 @@ use txn_types::Key;
 
 use crate::util::*;
 
-const DATA_COUNT: usize = 10000;
+const DATA_COUNT: usize = 1 << 16; // 64k
+const VALUE_SIZE: usize = 1 << 12; // 4k
 
 fn main() {
     test_util::init_log_for_test();
@@ -22,12 +25,18 @@ fn main() {
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.enable_inner_key_offset = false;
         conf.coprocessor.region_split_size = ReadableSize::gb(1); // To prevent split.
+
+        // Use configs the same as prod env.
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(16);
+        conf.rocksdb.writecf.block_size = ReadableSize::kb(32);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::mb(16);
     });
     let mut client = cluster.new_client();
 
-    let batch_size = DATA_COUNT / 20;
+    let gen_val = |_| random_value(VALUE_SIZE);
+    let batch_size = DATA_COUNT >> 8;
     for i in (0..DATA_COUNT).step_by(batch_size) {
-        client.put_kv(i..i + batch_size, i_to_key, i_to_val);
+        client.put_kv(i..i + batch_size, i_to_key, gen_val);
     }
 
     let region_id = client.get_region_id(KEY_PREFIX.as_bytes());
@@ -36,17 +45,24 @@ fn main() {
     must_wait(
         || {
             let stats = engine.get_shard_stat(region_id);
-            let ok = stats.cfs[WRITE_CF]
-                .levels
-                .iter()
-                .any(|lv| lv.num_tables > 0);
+            let ok = stats.compaction_score < 1.0
+                && stats.cfs[WRITE_CF]
+                    .levels
+                    .iter()
+                    .any(|lv| lv.num_tables > 0);
             if ok {
                 info!("shard stats"; "stats" => ?stats);
             }
             ok
         },
         10,
-        || "write cf ln1+ is empty".to_string(),
+        || {
+            let stats = engine.get_shard_stat(region_id);
+            format!(
+                "shard is not ready, compaction_score: {}, write_cf levels: {:?}",
+                stats.compaction_score, stats.cfs[WRITE_CF].levels
+            )
+        },
     );
 
     let snap = engine.get_snap_access(region_id).unwrap();
@@ -54,7 +70,9 @@ fn main() {
         .unwrap()
         .into_inner();
 
-    let mut criterion = Criterion::default().configure_from_args();
+    let mut criterion = Criterion::default()
+        .measurement_time(Duration::from_secs(10))
+        .configure_from_args();
     bench_cloud_store_async(&mut criterion, snap, read_ts);
     criterion.final_summary();
 }
@@ -87,7 +105,7 @@ fn cloud_store_async_scan(b: &mut Bencher<'_>, options: &(usize, bool, SnapAcces
 
 fn bench_cloud_store_async(c: &mut Criterion, snap: SnapAccess, read_ts: u64) {
     let mut group = c.benchmark_group("cloud_store_async");
-    for data_count in [10, 100, 1000, DATA_COUNT] {
+    for data_count in [10, 100, 1000, 10000, DATA_COUNT] {
         for use_async in [false, true] {
             group.bench_with_input(
                 format!("cloud_store_async/{}/async:{}", data_count, use_async),
