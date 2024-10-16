@@ -1846,7 +1846,7 @@ impl<'a> PreprocessRef<'a> {
         let last_no_kv_idx = *self.last_no_kv_idx;
         let peer_id = self.peer_id();
         let shard_meta = self.mut_shard_meta();
-        if shard_meta.parent.is_none()
+        if shard_meta.initial_flushed()
             && shard_meta.data_sequence + 1 >= first_no_kv_idx
             && shard_meta.data_sequence != last_no_kv_idx
         {
@@ -2208,6 +2208,13 @@ impl<'a> PreprocessRef<'a> {
             // Error response is returned by `exec_admin_cmd`, so do not return error here.
             warn!("{} preprocess_prepare_merge denied, shard has txn file locks", tag;
                 "txn_file_locks" => ?self.shard_meta().txn_file_locks());
+            return;
+        }
+        if !shard_meta.unconverted_l0s.is_empty() {
+            warn!(
+                "{} preprocess_prepare_merge denied, unconverted l0s : {:?}",
+                tag, shard_meta.unconverted_l0s
+            );
             return;
         }
 
@@ -3385,7 +3392,7 @@ impl Peer {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
                 let cs = custom_log.get_change_set().unwrap();
-                if !cs.has_initial_flush() {
+                if !cs.has_initial_flush() && !cs.has_columnar_compaction() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }
