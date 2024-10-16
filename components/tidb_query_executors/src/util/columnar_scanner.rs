@@ -22,7 +22,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
     EvalType, FieldTypeTp,
 };
-use tikv_util::{buffer_vec::BufferVec};
+use tikv_util::buffer_vec::BufferVec;
 use tipb::TableScan;
 
 use crate::util::AdvancedScanner;
@@ -272,7 +272,7 @@ pub fn build_advanced_scanner(
     if ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
         return None;
     }
-    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start = &key_range.start[KEYSPACE_PREFIX_LEN..];
     let end = &key_range.end[KEYSPACE_PREFIX_LEN..];
 
@@ -290,10 +290,10 @@ pub fn build_advanced_scanner(
             table_scan.get_columns(),
             start_ts,
         )
+        .or_else(|| snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts))
     } else {
         snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)
     }?;
-    tikv_util::info!("advanced scanner created");
     if reader.get_schema().is_common_handle() {
         let start_handle = table::decode_common_handle(start).ok()?;
         let end_handle = table::decode_common_handle(end).ok()?;

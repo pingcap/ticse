@@ -18,7 +18,7 @@ use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use pb::SchemaMeta;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::encode_row_key;
+use tidb_query_datatype::codec::table::{encode_common_handle_for_test, encode_row_key};
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
@@ -1469,14 +1469,11 @@ impl SnapAccessCore {
             for file in &columnar_level.files {
                 let snap_version = file.get_l0_version().unwrap_or_default();
                 if snap_version <= vec_vals_iterator.snap_version {
-                    info!("skip snap version {} columnar file {}", snap_version, file.id());
                     continue;
                 }
                 if !file.has_table(schema.table_id) {
                     continue;
                 }
-
-                info!("add snap version {} columnar file {}", snap_version, file.id());
                 let col_reader =
                     ColumnarTableReader::new(file, schema.clone(), self.encryption_key.clone());
                 readers.push(Box::new(col_reader));
@@ -1492,7 +1489,7 @@ impl SnapAccessCore {
             self.encryption_key.clone(),
         );
         readers.push(Box::new(vec_vals_reader));
-        info!("use vector index reader");
+        info!("{} use vector index reader", self.tag);
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
@@ -1518,12 +1515,23 @@ impl SnapAccessCore {
         }
         let snap_version = vector_index.snap_version();
         let mut vec_items = items.unwrap();
-        vec_items.sort_by(|a, b| a.handle.cmp(&b.handle));
+        if !vec_items.is_empty() {
+            let is_common_handle = vec_items.first().unwrap().is_common_handle;
+            if is_common_handle {
+                vec_items.sort_by(|a, b| a.handle.cmp(&b.handle));
+            } else {
+                vec_items.sort_by(|a, b| a.get_int_handle().cmp(&b.get_int_handle()));
+            }
+        }
         let mut keys = vec![];
         let mut vals = vec![];
         let mut key_buf = ApiV2::get_txn_keyspace_prefix(self.get_keyspace_id());
         for vec_item in vec_items {
-            let table_key = encode_row_key(table_id, vec_item.handle);
+            let table_key = if vec_item.is_common_handle {
+                encode_common_handle_for_test(table_id, &vec_item.handle)
+            } else {
+                encode_row_key(table_id, vec_item.get_int_handle())
+            };
             key_buf.truncate(KEYSPACE_PREFIX_LEN);
             key_buf.extend_from_slice(&table_key);
             let item = self.get(WRITE_CF, &key_buf, read_ts);

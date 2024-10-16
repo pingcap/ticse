@@ -4456,6 +4456,7 @@ fn update_vector_index(
         update_vec_idx.table_id,
         update_vec_idx.index_id,
         update_vec_idx.col_id,
+        vector_col_schema.is_common_handle(),
     )?;
     let mut block = Block::new(&vector_col_schema);
     let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
