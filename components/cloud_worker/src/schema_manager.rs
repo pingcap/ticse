@@ -31,9 +31,11 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
-use schema::schema::{convert_column_infos_to_tipb, ColumnInfo, TableInfo};
+use schema::schema::{
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, TableInfo, VectorIndexInfo,
+};
 use security::SecurityManager;
-use tidb_query_datatype::{VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC, VECTOR_INDEX_TYPE_VECTOR32_HNSW};
+use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info};
 
@@ -453,6 +455,10 @@ impl SchemaManager {
                     continue;
                 }
             }
+            let need_build_columnar = table_infos.iter().any(|ti| ti.build_columnar());
+            if cur_schema_version == 0 && !need_build_columnar {
+                continue;
+            }
             if cur_schema_version < schema_version {
                 if table_infos.is_empty() {
                     continue;
@@ -675,7 +681,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
     } else {
         new_int_handle_column_info()
     };
-    let vector_indexes = parse_vector_indexes(ti_cols);
+    let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
     SchemaBuf {
         table_id: ti.id,
         handle_column,
@@ -797,22 +803,39 @@ impl schema::KvGetter for SchemaManager {
     }
 }
 
-fn parse_vector_indexes(cols: &[ColumnInfo]) -> Vec<VectorIndexDef> {
+fn parse_vector_indexes(
+    ti_cols: &[ColumnInfo],
+    idx_infos: Option<&Vec<IndexInfo>>,
+) -> Vec<VectorIndexDef> {
     let mut vec_idxes = vec![];
-    for col in cols {
-        if let Some(vector_index) = &col.vector_index {
-            let mut vec_idx = VectorIndexDef::default();
-            vec_idx.col_id = col.id;
-            vec_idx.dimension = col.field_type.flen as usize;
-            vec_idx.index_kind = VECTOR_INDEX_TYPE_VECTOR32_HNSW.to_string();
-            vec_idx.specs.insert(
-                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
-                vector_index.distance_metric.as_bytes().to_vec(),
-            );
-            vec_idxes.push(vec_idx);
+    for col in ti_cols {
+        if let Some(vec_idx_info) = &col.vector_index {
+            vec_idxes.push(new_vec_idx_def(vec_idx_info, 0, col.id));
+        }
+    }
+    if let Some(idx_infos) = idx_infos {
+        for idx_info in idx_infos {
+            if let Some(vec_idx_info) = &idx_info.vector_index {
+                let column_offset = idx_info.idx_cols[0].offset as usize;
+                let col_id = ti_cols[column_offset].id;
+                vec_idxes.push(new_vec_idx_def(vec_idx_info, idx_info.id, col_id));
+            }
         }
     }
     vec_idxes
+}
+
+fn new_vec_idx_def(info: &VectorIndexInfo, index_id: i64, col_id: i64) -> VectorIndexDef {
+    let mut vec_idx_def = VectorIndexDef::default();
+    vec_idx_def.index_id = index_id;
+    vec_idx_def.col_id = col_id;
+    vec_idx_def.dimension = info.dimension as usize;
+    vec_idx_def.index_kind = info.kind.clone();
+    vec_idx_def.specs.insert(
+        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
+        info.distance_metric.as_bytes().to_vec(),
+    );
+    vec_idx_def
 }
 
 fn find_latest_schema_file<P: AsRef<Path>>(dir_path: P) -> Result<Option<String>> {

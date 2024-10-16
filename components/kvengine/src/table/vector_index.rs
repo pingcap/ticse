@@ -41,6 +41,7 @@ impl VectorIndexes {
         for index in &mut self.indexes {
             if index.table_id == vec_idx_file.table_id()
                 && index.index_id == vec_idx_file.index_id()
+                && index.col_id == vec_idx_file.column_id()
             {
                 index.files.push(vec_idx_file);
                 return;
