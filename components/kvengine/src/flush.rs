@@ -97,6 +97,7 @@ pub(crate) struct InitialFlush {
     pub(crate) base_version: u64,
     pub(crate) data_sequence: u64,
     pub(crate) shard_data: ShardData,
+    pub(crate) columnar_snap_version: u64,
     pub(crate) max_ts: u64,
     pub(crate) properties: Option<kvenginepb::Properties>,
 }
@@ -188,11 +189,12 @@ impl Engine {
         let flush = task.initial.take().unwrap();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         info!(
-            "{} initial flush {} mem-tables, base_version {}, data_sequence {}",
+            "{} initial flush {} mem-tables, base_version {}, data_sequence {}, columnar_snap_version {}",
             tag,
             flush.mem_tbls.len(),
             flush.base_version,
-            flush.data_sequence
+            flush.data_sequence,
+            flush.columnar_snap_version
         );
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let initial_flush = cs.mut_initial_flush();
@@ -295,6 +297,8 @@ impl Engine {
                 initial_flush.set_unconverted_l0s(unconverted_l0s);
             }
         }
+        initial_flush.set_columnar_snap_version(flush.columnar_snap_version);
+
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {

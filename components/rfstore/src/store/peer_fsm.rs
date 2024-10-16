@@ -2186,10 +2186,7 @@ impl<'a> PeerMsgHandler<'a> {
                         "target" => ?expect_region,
                         "unconverted_l0s" => ?source_meta.unconverted_l0s,
                     );
-                    return Err(box_err!(
-                        "{}: fail to schedule merge with unconverted l0s",
-                        tag
-                    ));
+                    return Ok(());
                 }
             }
 

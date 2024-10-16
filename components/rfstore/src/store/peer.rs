@@ -3392,7 +3392,7 @@ impl Peer {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
                 let cs = custom_log.get_change_set().unwrap();
-                if !cs.has_initial_flush() {
+                if !cs.has_initial_flush() && !cs.has_columnar_compaction() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }

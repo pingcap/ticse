@@ -561,6 +561,7 @@ impl EngineCore {
                 base_version,
                 data_sequence,
                 shard_data: data,
+                columnar_snap_version: shard.get_columnar_snap_version(),
                 max_ts,
                 properties,
             },
