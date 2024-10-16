@@ -1,11 +1,13 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::fmt;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::{
     dfs::FileType,
-    ia::file_segment::{FileSegmentManager, ReadOption},
+    ia::manager::{IaManager, ReadOption},
     table::{file::File, Error, Result},
 };
 
@@ -14,11 +16,22 @@ pub struct IaFile {
     pub(crate) size: u64,
     pub(crate) ftype: FileType,
     pub(crate) footer: Bytes,
-    pub(crate) mgr: FileSegmentManager,
+    pub(crate) mgr: IaManager,
+}
+
+impl fmt::Debug for IaFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IaFile")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .field("ftype", &self.ftype)
+            .field("footer_len", &self.footer.len())
+            .finish()
+    }
 }
 
 impl IaFile {
-    pub async fn open(id: u64, ftype: FileType, mgr: &FileSegmentManager) -> Result<Self> {
+    pub async fn open(id: u64, ftype: FileType, mgr: &IaManager) -> Result<Self> {
         mgr.open_file(id, ftype).await
     }
 }

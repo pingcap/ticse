@@ -4,8 +4,9 @@ use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
-        file_segment::FileSegmentManager,
-        types::{FileSegmentIdent, FileSegmentStatus},
+        manager::IaManager,
+        types::{FileSegmentIdent, FileSegmentStatus, FooterInfo},
+        util::{LocalFileStore, LocalStore},
     },
     table::file::File,
 };
@@ -41,14 +42,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
-    let s3fs = S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
+    let s3fs = S3Fs::new_from_config(dfs_conf);
     let _s3fs = s3fs.clone();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -56,6 +50,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         .enable_all()
         .build()
         .unwrap();
+    let rt = runtime.handle().clone();
     let (mgr, file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
@@ -78,7 +73,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         .unwrap();
 
         let local_path = (!in_memory).then(|| temp_dir.join("ia"));
-        let mgr = FileSegmentManager::new(local_path, s3fs.clone(), cache_capacity, 10)
+        let mgr = IaManager::new(local_path, s3fs.clone(), rt, cache_capacity, 10)
             .await
             .unwrap();
         let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
@@ -153,10 +148,11 @@ fn test_init() {
         .enable_all()
         .build()
         .unwrap();
+    let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
         {
-            let mgr = FileSegmentManager::new(Some(local_path.clone()), s3fs.clone(), 1000, 10)
+            let mgr = IaManager::new(Some(local_path.clone()), s3fs.clone(), rt.clone(), 1000, 10)
                 .await
                 .unwrap();
 
@@ -183,7 +179,7 @@ fn test_init() {
         }
 
         {
-            let mgr = FileSegmentManager::new(Some(local_path), s3fs.clone(), 1000, 10)
+            let mgr = IaManager::new(Some(local_path), s3fs.clone(), rt, 1000, 10)
                 .await
                 .unwrap();
 
@@ -216,6 +212,82 @@ fn test_init() {
             let mut footers = mgr.get_footers_file_id();
             footers.sort();
             assert_eq!(footers, (1..10).collect::<Vec<u64>>());
+        }
+    });
+
+    oss.shutdown();
+}
+
+#[test]
+fn test_abnormal_local_file() {
+    init_log_for_test();
+
+    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
+    let temp_dir = temp_dir.path();
+    let local_path = temp_dir.join("ia");
+
+    let s3fs = S3Fs::new_from_config(dfs_conf);
+    let _s3fs = s3fs.clone();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let rt = runtime.handle().clone();
+    runtime.block_on(async move {
+        let file_id = 42;
+        let file_type = FileType::Sst;
+        let file_data = {
+            let mut rng = thread_rng();
+            let mut buf = vec![0u8; 64];
+            rng.fill_bytes(buf.as_mut_slice());
+            Bytes::from(buf)
+        };
+        s3fs.put_object(
+            s3fs.file_key(file_id, file_type),
+            file_data.clone(),
+            format!("{}.{}", file_id, file_type.suffix()),
+        )
+        .await
+        .unwrap();
+
+        let mgr = IaManager::new(Some(local_path.clone()), s3fs.clone(), rt, 100000, 10)
+            .await
+            .unwrap();
+
+        {
+            let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
+            let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
+            assert_eq!(seg, file_data);
+        }
+
+        // Remove the local footer & segment.
+        {
+            let local_store = LocalFileStore::new(local_path);
+            local_store
+                .remove(file_id, &FooterInfo::local_filename(file_id))
+                .await
+                .unwrap();
+            local_store
+                .remove(
+                    file_id,
+                    &FileSegmentIdent {
+                        file_id,
+                        start_off: 10,
+                        end_off: 20,
+                    }
+                    .local_filename(),
+                )
+                .await
+                .unwrap();
+        }
+
+        {
+            // First open file failed due to local footer not found.
+            mgr.open_file(file_id, file_type).await.unwrap_err();
+            let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
+
+            // First read failed due to local segment not found.
+            ia_file.read_async(0, file_data.len()).await.unwrap_err();
+            let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
+            assert_eq!(seg, file_data);
         }
     });
 

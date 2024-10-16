@@ -74,19 +74,19 @@ impl<'a> ReadOption<'a> {
 }
 
 #[derive(Clone)]
-pub struct FileSegmentManager {
-    core: Arc<FileSegmentManagerCore>,
+pub struct IaManager {
+    core: Arc<IaManagerCore>,
 }
 
-impl ops::Deref for FileSegmentManager {
-    type Target = FileSegmentManagerCore;
+impl ops::Deref for IaManager {
+    type Target = IaManagerCore;
 
     fn deref(&self) -> &Self::Target {
         &self.core
     }
 }
 
-impl FileSegmentManager {
+impl IaManager {
     // Note that the `cache_capacity` is not strictly limited for performance. So
     // some additional buffer (maybe 10%) should be reserved.
     pub async fn new(
@@ -110,7 +110,7 @@ impl FileSegmentManager {
 
         // 4 x queue length as there are fragments of size less than segment_size.
         let queue_len = segment_cnt * 4;
-        let core = Arc::new(FileSegmentManagerCore {
+        let core = Arc::new(IaManagerCore {
             segment_size,
             s3fs,
             runtime,
@@ -214,7 +214,7 @@ impl FileSegmentManager {
     }
 }
 
-pub struct FileSegmentManagerCore {
+pub struct IaManagerCore {
     segment_size: u64,
     s3fs: S3Fs,
     runtime: tokio::runtime::Handle,
@@ -233,7 +233,7 @@ pub struct FileSegmentManagerCore {
 /// - Should NOT cross async boundary when holding reference of `DashMap` to
 ///   avoid deadlock.
 /// - Should always acquire segment lock first, then operate on `DashMap`.
-impl FileSegmentManagerCore {
+impl IaManagerCore {
     async fn init(&self) -> Result<()> {
         let mut entries = self.store.init().await?;
         if let Some(footers) = entries.remove("footer") {
@@ -249,7 +249,7 @@ impl FileSegmentManagerCore {
         for k in keys {
             if let Some(file_id) = FooterInfo::parse_local_filename(&k) {
                 let (footer_info, _) =
-                    FooterInfo::read_from_local(self.store.clone(), file_id).await?;
+                    FooterInfo::read_from_local(self.store.clone(), file_id, None::<fn()>).await?;
                 self.footers.get_locked(file_id).await.replace(footer_info);
             }
         }
@@ -333,19 +333,22 @@ impl FileSegmentManagerCore {
                 "elapsed" => ?start_time.saturating_elapsed());
             Ok(seg_data)
         } else {
-            let seg_data = if let Some(data) = &guard.data {
-                opt.read_from_segment_bytes(&ident, data)
+            let seg_data = if let Some(data) = guard.data.clone() {
+                drop(guard);
+                opt.read_from_segment_bytes(&ident, &data)
             } else {
-                match self.read_segment_from_local(&ident, opt).await {
+                match self
+                    .read_segment_from_local(&ident, opt, Some(|| drop(guard)))
+                    .await
+                {
                     Ok(seg_data) => seg_data,
                     Err(err) => {
+                        let _ = self.drop_segment_from_local(&ident).await;
                         error!("read segment from local failed"; "ident" => %ident, "err" => ?err);
-                        guard.cached = false; // Reset status to acquire from remote on next time.
                         return Err(err);
                     }
                 }
             };
-            drop(guard);
 
             let item = FifoItem {
                 ident: ident.clone(),
@@ -386,8 +389,10 @@ impl FileSegmentManagerCore {
         &self,
         ident: &FileSegmentIdent,
         opt: ReadOption<'_>,
+        on_open: Option<impl FnOnce() + Send + 'static>,
     ) -> Result<Option<Bytes>> {
         debug!("read segment from local"; "ident" => %ident);
+        let on_open = on_open.map(|f| Box::new(f) as _);
         match opt {
             ReadOption::Read { start_off, end_off } => Ok(Some(
                 self.store
@@ -396,6 +401,7 @@ impl FileSegmentManagerCore {
                         &ident.local_filename(),
                         start_off - ident.start_off,
                         end_off - ident.start_off,
+                        on_open,
                     )
                     .await?,
             )),
@@ -406,10 +412,31 @@ impl FileSegmentManagerCore {
                         &ident.local_filename(),
                         buf,
                         offset - ident.start_off,
+                        on_open,
                     )
                     .await?;
                 Ok(None)
             }
+        }
+    }
+
+    /// Use when meet error on opening/reading local segment.
+    async fn drop_segment_from_local(&self, ident: &FileSegmentIdent) -> Result<()> {
+        let (_, mut guard) = self.local_segments.get_locked(ident.clone()).await;
+        if guard.cached {
+            let key = ident.local_filename();
+            let res = self.store.remove(ident.file_id, &key).await;
+            guard.cached = false;
+
+            if let Err(err) = res.as_ref() {
+                warn!("drop segment from local failed";
+                    "ident" => %ident,
+                    "key" => key,
+                    "err" => ?err);
+            }
+            res
+        } else {
+            Ok(())
         }
     }
 
@@ -419,15 +446,21 @@ impl FileSegmentManagerCore {
         ftype: FileType,
     ) -> Result<(Bytes, u64 /* total_size */)> {
         let mut guard = self.footers.get_locked(file_id).await;
-        if let Some(footer_info) = guard.as_ref() {
-            match FooterInfo::read_from_local(self.store.clone(), footer_info.file_id).await {
+        if let Some(footer_info) = guard.clone() {
+            match FooterInfo::read_from_local(
+                self.store.clone(),
+                footer_info.file_id,
+                Some(|| drop(guard)),
+            )
+                .await
+            {
                 Ok((local_info, footer)) => {
-                    debug_assert_eq!(local_info, *footer_info);
+                    debug_assert_eq!(local_info, footer_info);
                     Ok((footer, footer_info.file_total_size))
                 }
                 Err(err) => {
                     error!("read footer from local failed"; "file_id" => file_id, "err" => ?err);
-                    *guard = None;
+                    let _ = self.drop_footer_from_local(file_id).await;
                     Err(err)
                 }
             }
@@ -454,6 +487,24 @@ impl FileSegmentManagerCore {
                 *guard = Some(footer_info);
             }
             Ok((footer, total_size))
+        }
+    }
+
+    /// Use when meet error on opening/reading local footer.
+    async fn drop_footer_from_local(&self, file_id: u64) -> Result<()> {
+        let mut guard = self.footers.get_locked(file_id).await;
+        if let Some(footer_info) = guard.clone() {
+            let res = footer_info.drop_from_local(self.store.clone()).await;
+            *guard = None;
+
+            if let Err(err) = res.as_ref() {
+                warn!("drop footer from local failed";
+                    "footer" => ?footer_info,
+                    "err" => ?err);
+            }
+            res
+        } else {
+            Ok(())
         }
     }
 
@@ -611,7 +662,7 @@ impl fmt::Debug for EvictTask {
     }
 }
 
-async fn evict_worker(mgr: FileSegmentManager, mut evict_rx: mpsc::Receiver<EvictTask>) {
+async fn evict_worker(mgr: IaManager, mut evict_rx: mpsc::Receiver<EvictTask>) {
     while let Some(task) = evict_rx.recv().await {
         let mut evicted_cnt = 0;
         for item in task.items {
