@@ -68,11 +68,18 @@ impl fmt::Debug for FileSegmentIdent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CachePos {
+    Unknown,
+    Small,
+    Main,
+}
+
 /// The status of a file segment to indicate whether it's cached (in local
 /// disk/memory).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileSegmentStatus {
-    pub cached: bool,
+    pub cached: Option<CachePos>,
 
     /// The data of the segment. When it's `Some`, it means that data data has
     /// been downloaded from remote, but not yet written to local disk.

@@ -5,7 +5,7 @@ use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
         manager::IaManager,
-        types::{FileSegmentIdent, FileSegmentStatus, FooterInfo},
+        types::{CachePos, FileSegmentIdent, FileSegmentStatus, FooterInfo},
         util::{LocalFileStore, LocalStore},
     },
     table::file::File,
@@ -111,7 +111,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         assert_eq!(total_size, FILE_SIZE);
         let cached_total_size = segments
             .iter()
-            .filter_map(|seg| seg.1.cached.then_some(seg.0.size()))
+            .filter_map(|seg| seg.1.cached.map(|| seg.0.size()))
             .sum::<u64>();
         assert!(
             cached_total_size <= cache_capacity as u64,
@@ -201,7 +201,7 @@ fn test_init() {
                         end_off,
                     },
                     FileSegmentStatus {
-                        cached: true,
+                        cached: Some(CachePos::Small),
                         data: None,
                     },
                 )

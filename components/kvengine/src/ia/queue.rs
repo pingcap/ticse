@@ -56,7 +56,7 @@ use tokio::sync::{mpsc, Mutex};
 use crate::{
     ia::{
         manager::EvictTask,
-        types::{FileSegmentIdent, FileSegmentInfo, FileSegmentQueueGuard},
+        types::{CachePos, FileSegmentIdent, FileSegmentInfo, FileSegmentQueueGuard},
     },
     table::{Error, Result},
 };
@@ -106,13 +106,17 @@ impl S3Fifo {
     /// `queue_len` is the length of Fifo queue. Currently it is used to
     /// calculate length of ghost queue. Normally it can be `capacity /
     /// average item size`.
-    pub(crate) fn new(capacity: i64, queue_len: usize, evict_tx: mpsc::Sender<EvictTask>) -> Self {
-        let small_cap = capacity / 10;
-        let small_len = queue_len / 10;
+    pub(crate) fn new(
+        main_cap: i64,
+        small_cap: i64,
+        segment_size: u64,
+        evict_tx: mpsc::Sender<EvictTask>,
+    ) -> Self {
+        let main_queue_len = main_cap as u64 / segment_size;
         let mut ghost_queue = vec![];
-        ghost_queue.resize_with(queue_len - small_len, || Mutex::new(None));
+        ghost_queue.resize_with(main_queue_len as usize, || Mutex::new(None));
         Self {
-            main_queue: Queue::new(capacity - small_cap),
+            main_queue: Queue::new(main_cap),
             small_queue: Queue::new(small_cap),
             ghost_queue,
             evict_tx,
@@ -124,7 +128,7 @@ impl S3Fifo {
         &self,
         item: FifoItem,
         on_enqueue: Option<impl FnOnce() + Send>,
-    ) -> Result<()> {
+    ) -> Result<CachePos> {
         let ident = item.ident.clone();
         debug!("fifo.read"; "ident" => %ident);
         if item.ident.size() > self.small_queue.capacity() as u64 {
@@ -135,17 +139,24 @@ impl S3Fifo {
             )));
         }
         let mut queue_info = item.segment.lock_queue_info().await;
-        if matches!(queue_info.pos, FifoItemPos::Main | FifoItemPos::Small) {
+        let pos = if matches!(queue_info.pos, FifoItemPos::Main | FifoItemPos::Small) {
             queue_info.freq = cmp::min(queue_info.freq + 1, 3);
+            match queue_info.pos {
+                FifoItemPos::Main => CachePos::Main,
+                FifoItemPos::Small => CachePos::Small,
+                _ => unreachable!(),
+            }
         } else {
             queue_info.freq = 0;
             if self.is_in_ghost(&item.ident).await {
                 self.insert_main(item, queue_info, on_enqueue).await;
+                CachePos::Main
             } else {
                 self.insert_small(item, queue_info, on_enqueue).await;
+                CachePos::Small
             }
-        }
-        Ok(())
+        };
+        Ok(pos)
     }
 
     async fn insert_small(

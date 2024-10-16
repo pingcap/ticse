@@ -2,20 +2,23 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
+use nix::NixPath;
+use sysinfo::{DiskExt, System as Sys, SystemExt};
+use tikv_util::sys::SysQuota;
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
 };
 
 use crate::{
-    ia::types::FileSegmentIdent,
+    ia::{manager::IaManagerOptions, types::FileSegmentIdent},
     table::{Error, Result},
     IoContext,
 };
@@ -23,6 +26,9 @@ use crate::{
 /// LocalStore is used to provide uniform access to both local disk and memory.
 #[async_trait]
 pub trait LocalStore: Send + Sync {
+    /// Return the path of store. Will be `None` when it's in memory.
+    fn path(&self) -> Option<&Path>;
+
     /// Return the existed keys & suffixes in the store from last startup.
     async fn init(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>>;
 
@@ -86,6 +92,10 @@ impl LocalFileStore {
 
 #[async_trait]
 impl LocalStore for LocalFileStore {
+    fn path(&self) -> Option<&Path> {
+        Some(&self.dir)
+    }
+
     async fn init(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
         fs::create_dir_all(&self.dir)
             .await
@@ -221,6 +231,10 @@ impl LocalMemoryStore {
 
 #[async_trait]
 impl LocalStore for LocalMemoryStore {
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+
     async fn init(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
         Ok(HashMap::new())
     }
@@ -346,6 +360,127 @@ pub(crate) fn split_to_segments(
         last.end_off = seg_end;
     }
     segs
+}
+
+const FILE_SEGMENT_SIZE_DEF: u64 = 1 << 20; // 1MB
+const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
+
+pub enum IaCapacity {
+    Manual {
+        small_queue_local_dir: Option<PathBuf>,
+        small_queue_capacity: i64,
+        main_queue_local_dir: Option<PathBuf>,
+        main_queue_capacity: i64,
+    },
+    MemoryRatio {
+        ratio: f64,
+    },
+    DiskRatio {
+        local_dir: PathBuf,
+        ratio: f64,
+    },
+    SmallInMemoryMainInDisk {
+        mem_ratio: f64,
+        local_dir: PathBuf,
+        disk_ratio: f64,
+    },
+}
+
+impl Default for IaCapacity {
+    fn default() -> Self {
+        IaCapacity::MemoryRatio { ratio: 0.2 }
+    }
+}
+
+impl IaCapacity {
+    fn build_options(self, options: &mut IaManagerOptions) -> Result<()> {
+        match self {
+            IaCapacity::Manual {
+                small_queue_local_dir,
+                small_queue_capacity,
+                main_queue_local_dir,
+                main_queue_capacity,
+            } => {
+                options.small_queue_local_dir = small_queue_local_dir;
+                options.small_queue_capacity = small_queue_capacity;
+                options.main_queue_local_dir = main_queue_local_dir;
+                options.main_queue_capacity = main_queue_capacity;
+            }
+            IaCapacity::MemoryRatio { ratio } => {
+                let cap = (SysQuota::memory_limit_in_bytes() as f64 * ratio) as i64;
+                options.small_queue_local_dir = None;
+                options.small_queue_capacity = cap / MAIN_QUEUE_CAPACITY_FACTOR;
+                options.main_queue_local_dir = None;
+                options.main_queue_capacity = cap - options.small_queue_capacity;
+            }
+            IaCapacity::DiskRatio { local_dir, ratio } => {
+                let capacity = (get_disk_capacity(&local_dir)? as f64 * ratio) as i64;
+                options.small_queue_local_dir = Some(local_dir.clone());
+                options.small_queue_capacity = capacity / MAIN_QUEUE_CAPACITY_FACTOR;
+                options.main_queue_local_dir = Some(local_dir);
+                options.main_queue_capacity = capacity - options.small_queue_capacity;
+            }
+            IaCapacity::SmallInMemoryMainInDisk {
+                mem_ratio,
+                local_dir,
+                disk_ratio,
+            } => {
+                let mem_cap = (SysQuota::memory_limit_in_bytes() as f64 * mem_ratio) as i64;
+                options.small_queue_local_dir = None;
+                options.small_queue_capacity = mem_cap;
+
+                let disk_cap = (get_disk_capacity(&local_dir)? as f64 * disk_ratio) as i64;
+                options.main_queue_local_dir = Some(local_dir);
+                options.main_queue_capacity = disk_cap;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct IaManagerOptionsBuilder {
+    capacity: Option<IaCapacity>,
+    segment_size: Option<u64>,
+}
+
+impl IaManagerOptionsBuilder {
+    pub fn with_capacity(mut self, capacity: IaCapacity) -> Self {
+        self.capacity = Some(capacity);
+        self
+    }
+
+    pub fn segment_size(mut self, size: u64) -> Self {
+        self.segment_size = Some(size);
+        self
+    }
+
+    pub fn build(mut self) -> Result<IaManagerOptions> {
+        let mut options = IaManagerOptions::default();
+
+        let cap = self.capacity.take().unwrap_or_default();
+        cap.build_options(&mut options)?;
+
+        options.segment_size = self.segment_size.unwrap_or(FILE_SEGMENT_SIZE_DEF);
+        Ok(options)
+    }
+}
+
+fn get_disk_capacity(dir: &Path) -> Result<u64> {
+    let sys = Sys::new_all();
+    // find the mounted disk of the data dir.
+    let mut data_disk = None;
+    let mut mount_point_len = 0;
+    for disk in sys.disks() {
+        let mp = disk.mount_point();
+        if dir.starts_with(mp) && mp.len() > mount_point_len {
+            data_disk = Some(disk);
+            mount_point_len = mp.len();
+        }
+    }
+    data_disk
+        .map(|disk| disk.total_space())
+        .ok_or_else(|| Error::Io(format!("Unable to find disk for dir: {:?}", dir)))
 }
 
 #[cfg(test)]

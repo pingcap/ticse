@@ -19,7 +19,7 @@ use crate::{
     ia::{
         ia_file::IaFile,
         queue::{FifoItem, FifoItemPos, S3Fifo},
-        types::{FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
+        types::{CachePos, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
     table::{Error, Result},
@@ -73,6 +73,17 @@ impl<'a> ReadOption<'a> {
     }
 }
 
+// Note that the capacity is not strictly limited for performance. So
+// some additional buffer (maybe 10%) should be reserved.
+#[derive(Default)]
+pub struct IaManagerOptions {
+    pub small_queue_local_dir: Option<PathBuf>,
+    pub small_queue_capacity: i64,
+    pub main_queue_local_dir: Option<PathBuf>,
+    pub main_queue_capacity: i64,
+    pub segment_size: u64,
+}
+
 #[derive(Clone)]
 pub struct IaManager {
     core: Arc<IaManagerCore>,
@@ -87,37 +98,47 @@ impl ops::Deref for IaManager {
 }
 
 impl IaManager {
-    // Note that the `cache_capacity` is not strictly limited for performance. So
-    // some additional buffer (maybe 10%) should be reserved.
     pub async fn new(
-        local_dir: Option<PathBuf>,
+        opts: IaManagerOptions,
         s3fs: S3Fs,
         runtime: tokio::runtime::Handle,
-        cache_capacity: i64,
-        segment_size: u64,
     ) -> Result<Self> {
-        let store = if let Some(local_dir) = local_dir {
-            Arc::new(LocalFileStore::new(local_dir)) as Arc<dyn LocalStore>
+        let main_store: Arc<dyn LocalStore> =
+            if let Some(local_dir) = opts.main_queue_local_dir.as_ref() {
+                Arc::new(LocalFileStore::new(local_dir.to_path_buf())) as _
+            } else {
+                Arc::new(LocalMemoryStore::default()) as _
+            };
+
+        let small_store = if opts.small_queue_local_dir == opts.main_queue_local_dir {
+            main_store.clone()
         } else {
-            Arc::new(LocalMemoryStore::default()) as Arc<dyn LocalStore>
+            if let Some(local_dir) = opts.small_queue_local_dir.as_ref() {
+                Arc::new(LocalFileStore::new(local_dir.to_path_buf())) as _
+            } else {
+                Arc::new(LocalMemoryStore::default()) as _
+            }
         };
 
-        let segment_cnt = cache_capacity / segment_size as i64;
+        let main_queue_len = opts.main_queue_capacity as u64 / opts.segment_size;
+        let evict_channel_len =
+            (main_queue_len as usize / 10).clamp(EVICT_CHANNEL_SIZE_MIN, EVICT_CHANNEL_SIZE_MAX);
+        let (evict_tx, evict_rx) = mpsc::channel(evict_channel_len);
 
-        let evict_channel_size =
-            (segment_size as usize / 10).clamp(EVICT_CHANNEL_SIZE_MIN, EVICT_CHANNEL_SIZE_MAX);
-        let (evict_tx, evict_rx) = mpsc::channel(evict_channel_size);
-
-        // 4 x queue length as there are fragments of size less than segment_size.
-        let queue_len = segment_cnt * 4;
         let core = Arc::new(IaManagerCore {
-            segment_size,
+            segment_size: opts.segment_size,
             s3fs,
             runtime,
-            store,
+            main_store,
+            small_store,
             local_segments: Default::default(),
             footers: Default::default(),
-            fifo: S3Fifo::new(cache_capacity, queue_len as usize, evict_tx.clone()),
+            fifo: S3Fifo::new(
+                opts.main_queue_capacity,
+                opts.small_queue_capacity,
+                opts.segment_size,
+                evict_tx.clone(),
+            ),
             evict_tx,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
@@ -218,7 +239,8 @@ pub struct IaManagerCore {
     segment_size: u64,
     s3fs: S3Fs,
     runtime: tokio::runtime::Handle,
-    store: Arc<dyn LocalStore>,
+    main_store: Arc<dyn LocalStore>,
+    small_store: Arc<dyn LocalStore>,
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
@@ -235,12 +257,19 @@ pub struct IaManagerCore {
 /// - Should always acquire segment lock first, then operate on `DashMap`.
 impl IaManagerCore {
     async fn init(&self) -> Result<()> {
-        let mut entries = self.store.init().await?;
+        let mut entries = self.main_store.init().await?;
         if let Some(footers) = entries.remove("footer") {
             self.init_footers(footers).await?;
         }
         if let Some(segments) = entries.remove("seg") {
-            self.init_segments(segments).await?;
+            self.init_segments(segments, CachePos::Main).await?;
+        }
+
+        if self.small_store.path() != self.main_store.path() {
+            let mut entries = self.small_store.init().await?;
+            if let Some(segments) = entries.remove("seg") {
+                self.init_segments(segments, CachePos::Small).await?;
+            }
         }
         Ok(())
     }
@@ -249,24 +278,33 @@ impl IaManagerCore {
         for k in keys {
             if let Some(file_id) = FooterInfo::parse_local_filename(&k) {
                 let (footer_info, _) =
-                    FooterInfo::read_from_local(self.store.clone(), file_id, None::<fn()>).await?;
+                    FooterInfo::read_from_local(self.main_store.clone(), file_id, None::<fn()>)
+                        .await?;
                 self.footers.get_locked(file_id).await.replace(footer_info);
             }
         }
         Ok(())
     }
 
-    async fn init_segments(&self, keys: Vec<String>) -> Result<()> {
+    async fn init_segments(&self, keys: Vec<String>, pos: CachePos) -> Result<()> {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-                guard.cached = true;
+                guard.cached = Some(pos);
                 self.fifo
                     .read(FifoItem { ident, segment }, Some(move || drop(guard)))
                     .await?;
             }
         }
         Ok(())
+    }
+
+    fn get_store(&self, pos: CachePos) -> Option<&dyn LocalStore> {
+        match pos {
+            CachePos::Main => Some(self.main_store.as_ref()),
+            CachePos::Small => Some(self.small_store.as_ref()),
+            CachePos::Unknown => None,
+        }
     }
 
     /// Offset in `opt` are absolute offsets of the file.
@@ -292,9 +330,9 @@ impl IaManagerCore {
         let start_time = Instant::now_coarse();
         let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
         debug!("read segment"; "ident" => %ident, "status" => ?guard, "start_off" => start_off, "end_off" => end_off);
-        if !guard.cached {
+        if guard.cached.is_none() {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
-            guard.cached = true;
+            guard.cached = Some(CachePos::Unknown);
             guard.data = Some(data.clone());
 
             // Reserve the capacity for this segment first.
@@ -305,11 +343,12 @@ impl IaManagerCore {
             // Note: the `guard` must be moved in `fifo.read` and released before evict
             // other items. Otherwise, the guard will block eviction and lead to
             // deadlock.
-            self.fifo
+            let pos = self
+                .fifo
                 .read(item.clone(), Some(move || drop(guard)))
                 .await?;
 
-            if let Err(err) = self.save_segment_to_local(&ident, data.clone()).await {
+            if let Err(err) = self.save_segment_to_local(pos, &ident, data.clone()).await {
                 debug_assert!(
                     false,
                     "save segment to local failed, ident: {:?}, err: {:?}",
@@ -322,7 +361,13 @@ impl IaManagerCore {
 
             {
                 let (_, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-                debug_assert!(guard.cached, "ident {:?}, guard {:?}", ident, guard);
+                debug_assert!(
+                    guard.cached.is_some(),
+                    "ident {:?}, guard {:?}",
+                    ident,
+                    guard
+                );
+                guard.cached = Some(pos);
                 guard.data = None;
             }
 
@@ -338,7 +383,12 @@ impl IaManagerCore {
                 opt.read_from_segment_bytes(&ident, &data)
             } else {
                 match self
-                    .read_segment_from_local(&ident, opt, Some(|| drop(guard)))
+                    .read_segment_from_local(
+                        guard.cached.unwrap(),
+                        &ident,
+                        opt,
+                        Some(|| drop(guard)),
+                    )
                     .await
                 {
                     Ok(seg_data) => seg_data,
@@ -379,14 +429,21 @@ impl IaManagerCore {
         Ok(self.s3fs.get_object(file_key, filename, opts).await?)
     }
 
-    async fn save_segment_to_local(&self, ident: &FileSegmentIdent, data: Bytes) -> Result<()> {
-        self.store
+    async fn save_segment_to_local(
+        &self,
+        pos: CachePos,
+        ident: &FileSegmentIdent,
+        data: Bytes,
+    ) -> Result<()> {
+        self.get_store(pos)
+            .unwrap()
             .save(ident.file_id, &ident.local_filename(), data)
             .await
     }
 
     async fn read_segment_from_local(
         &self,
+        pos: CachePos,
         ident: &FileSegmentIdent,
         opt: ReadOption<'_>,
         on_open: Option<impl FnOnce() + Send + 'static>,
@@ -395,7 +452,8 @@ impl IaManagerCore {
         let on_open = on_open.map(|f| Box::new(f) as _);
         match opt {
             ReadOption::Read { start_off, end_off } => Ok(Some(
-                self.store
+                self.get_store(pos)
+                    .unwrap()
                     .read(
                         ident.file_id,
                         &ident.local_filename(),
@@ -406,7 +464,8 @@ impl IaManagerCore {
                     .await?,
             )),
             ReadOption::ReadAt { buf, offset } => {
-                self.store
+                self.get_store(pos)
+                    .unwrap()
                     .read_at(
                         ident.file_id,
                         &ident.local_filename(),
@@ -423,21 +482,22 @@ impl IaManagerCore {
     /// Use when meet error on opening/reading local segment.
     async fn drop_segment_from_local(&self, ident: &FileSegmentIdent) -> Result<()> {
         let (_, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-        if guard.cached {
-            let key = ident.local_filename();
-            let res = self.store.remove(ident.file_id, &key).await;
-            guard.cached = false;
+        if let Some(pos) = guard.cached.clone() {
+            if let Some(store) = self.get_store(pos) {
+                let key = ident.local_filename();
+                let res = store.remove(ident.file_id, &key).await;
+                guard.cached = None;
 
-            if let Err(err) = res.as_ref() {
-                warn!("drop segment from local failed";
+                if let Err(err) = res.as_ref() {
+                    warn!("drop segment from local failed";
                     "ident" => %ident,
                     "key" => key,
                     "err" => ?err);
+                }
+                return res;
             }
-            res
-        } else {
-            Ok(())
         }
+        Ok(())
     }
 
     async fn read_footer(
@@ -448,11 +508,11 @@ impl IaManagerCore {
         let mut guard = self.footers.get_locked(file_id).await;
         if let Some(footer_info) = guard.clone() {
             match FooterInfo::read_from_local(
-                self.store.clone(),
+                self.main_store.clone(),
                 footer_info.file_id,
                 Some(|| drop(guard)),
             )
-                .await
+            .await
             {
                 Ok((local_info, footer)) => {
                     debug_assert_eq!(local_info, footer_info);
@@ -480,7 +540,10 @@ impl IaManagerCore {
                 ftype,
                 file_total_size: total_size,
             };
-            if let Err(err) = footer_info.save_to_local(self.store.clone(), &footer).await {
+            if let Err(err) = footer_info
+                .save_to_local(self.main_store.clone(), &footer)
+                .await
+            {
                 error!("save footer to local failed"; "file_id" => file_id, "err" => ?err);
                 debug_assert!(false);
             } else {
@@ -494,7 +557,7 @@ impl IaManagerCore {
     async fn drop_footer_from_local(&self, file_id: u64) -> Result<()> {
         let mut guard = self.footers.get_locked(file_id).await;
         if let Some(footer_info) = guard.clone() {
-            let res = footer_info.drop_from_local(self.store.clone()).await;
+            let res = footer_info.drop_from_local(self.main_store.clone()).await;
             *guard = None;
 
             if let Err(err) = res.as_ref() {
@@ -552,16 +615,21 @@ impl IaManagerCore {
                     warn!("evict item: skip remove local segment not saved to local yet. Retry later"; "ident" => %item.ident);
                     self.evict_later(item);
                     false
-                } else if guard.cached {
-                    let key = item.ident.local_filename();
-                    if let Err(err) = self.store.remove(item.ident.file_id, &key).await {
-                        warn!("evict item: remove segment file failed";
+                } else if let Some(pos) = guard.cached.clone() {
+                    if let Some(store) = self.get_store(pos) {
+                        let key = item.ident.local_filename();
+                        if let Err(err) = store.remove(item.ident.file_id, &key).await {
+                            warn!("evict item: remove segment file failed";
                             "ident" => %item.ident,
                             "key" => key,
                             "err" => ?err);
+                        }
+                        guard.cached = None;
+                        true
+                    } else {
+                        info!("evict item: cache pos is unknown, skip evict"; "ident" => %item.ident);
+                        false
                     }
-                    guard.cached = false;
-                    true
                 } else {
                     false
                 }
