@@ -15,11 +15,11 @@ use tikv_util::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::{
-    dfs::{FileType, S3Fs},
+    dfs::{Dfs, FileType, S3Fs},
     ia::{
         ia_file::IaFile,
         queue::{FifoItem, FifoItemPos, S3Fifo},
-        types::{FileSegmentIdent, FileSegmentStatus, FooterInfo, GuardMap, LocalSegmentMap},
+        types::{FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
     table::{Error, Result},
@@ -92,6 +92,7 @@ impl FileSegmentManager {
     pub async fn new(
         local_dir: Option<PathBuf>,
         s3fs: S3Fs,
+        runtime: tokio::runtime::Handle,
         cache_capacity: i64,
         segment_size: u64,
     ) -> Result<Self> {
@@ -112,6 +113,7 @@ impl FileSegmentManager {
         let core = Arc::new(FileSegmentManagerCore {
             segment_size,
             s3fs,
+            runtime,
             store,
             local_segments: Default::default(),
             footers: Default::default(),
@@ -191,7 +193,7 @@ impl FileSegmentManager {
             let mgr = self.clone();
             // We do not limit concurrency here as the segment size should be large
             // than block size of file, so there are at most 2 segments.
-            handles.push(tokio::spawn(async move {
+            handles.push(self.runtime.spawn(async move {
                 mgr.read_segment(
                     ident,
                     ftype,
@@ -215,6 +217,7 @@ impl FileSegmentManager {
 pub struct FileSegmentManagerCore {
     segment_size: u64,
     s3fs: S3Fs,
+    runtime: tokio::runtime::Handle,
     store: Arc<dyn LocalStore>,
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
@@ -369,6 +372,7 @@ impl FileSegmentManagerCore {
         };
         let file_key = self.s3fs.file_key(ident.file_id, ftype);
         let filename = format!("{ident}.seg");
+        let _enter = self.s3fs.get_runtime().enter();
         Ok(self.s3fs.get_object(file_key, filename, opts).await?)
     }
 
@@ -561,7 +565,9 @@ impl FileSegmentManagerCore {
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub async fn get_local_segments(&self) -> Vec<(FileSegmentIdent, FileSegmentStatus)> {
+    pub async fn get_local_segments(
+        &self,
+    ) -> Vec<(FileSegmentIdent, crate::ia::types::FileSegmentStatus)> {
         let local_segments = self
             .local_segments
             .iter()
