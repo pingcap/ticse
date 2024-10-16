@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU16;
 use kvengine::SnapAccess;
 use tikv::storage::txn::CloudStoreScanner;
 use tikv_util::info;
-use txn_types::TsSet;
+use txn_types::{Key, TsSet};
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
@@ -15,23 +15,31 @@ pub(crate) fn alloc_node_id() -> u16 {
     node_id
 }
 
+pub(crate) const KEY_PREFIX: &str = "x123";
+
 pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
-    format!("x123key_{:05}", i).into_bytes()
+    format!("{KEY_PREFIX}key_{:08}", i).into_bytes()
 }
 
 pub(crate) fn i_to_val(i: usize) -> Vec<u8> {
     format!("val_{:05}", i).into_bytes().repeat(100)
 }
 
-pub(crate) fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner {
+pub(crate) fn new_scanner(
+    snap: &SnapAccess,
+    desc: bool,
+    read_ts: u64,
+    lower_bound: Option<Key>,
+    upper_bound: Option<Key>,
+) -> CloudStoreScanner {
     CloudStoreScanner::new(
         snap.clone(),
         desc,
         true,
         TsSet::Empty,
         read_ts,
-        None,
-        None,
+        lower_bound,
+        upper_bound,
         false,
     )
     .unwrap()
