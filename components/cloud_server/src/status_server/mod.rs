@@ -2031,7 +2031,7 @@ fn tls_incoming(
                         error!(
                             "Status server error: TLS handshake error";
                             "remote_addr" => ssl_stream.get_ref().remote_addr(),
-                            "err" => ?e
+                            "err" => e.to_string()
                         );
                         continue;
                     },
