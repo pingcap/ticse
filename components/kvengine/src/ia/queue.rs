@@ -48,9 +48,11 @@ use std::{
     assert_matches::debug_assert_matches,
     cmp, fmt,
     sync::atomic::{AtomicI64, Ordering::Relaxed},
+    time::Duration,
 };
 
 use crossbeam_queue::SegQueue;
+use tikv_util::time::UnixSecs;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::{
@@ -101,8 +103,11 @@ pub(crate) struct S3Fifo {
     ghost_queue: Vec<Mutex<Option<FileSegmentIdent>>>,
     pub(crate) worker_tx: mpsc::Sender<WorkerTask>,
 
-    // Whether to notify that an item is moved from small to main queue.
+    /// Whether to notify that an item is moved from small to main queue.
     notify_items_move_to_main: bool,
+
+    /// Minimum interval to update `FileSegmentQueueInfo.freq`.
+    freq_update_interval: Duration,
 }
 
 impl S3Fifo {
@@ -112,6 +117,7 @@ impl S3Fifo {
         avg_item_size: i64,
         worker_tx: mpsc::Sender<WorkerTask>,
         notify_items_move_to_main: bool,
+        freq_update_interval: Duration,
     ) -> Self {
         let main_queue_len = main_cap / avg_item_size;
         let mut ghost_queue = vec![];
@@ -122,6 +128,7 @@ impl S3Fifo {
             ghost_queue,
             worker_tx,
             notify_items_move_to_main,
+            freq_update_interval,
         }
     }
 
@@ -143,7 +150,11 @@ impl S3Fifo {
         }
         let mut queue_info = item.segment.lock_queue_info().await;
         let pos = if matches!(queue_info.pos, FifoItemPos::Main | FifoItemPos::Small) {
-            queue_info.freq = cmp::min(queue_info.freq + 1, 3);
+            let now = UnixSecs::now().into_inner();
+            if now.saturating_sub(queue_info.access_time) >= self.freq_update_interval.as_secs() {
+                queue_info.freq = cmp::min(queue_info.freq + 1, 3);
+                queue_info.access_time = now;
+            }
             queue_info.pos
         } else {
             queue_info.freq = 0;

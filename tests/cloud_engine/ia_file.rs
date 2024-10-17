@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, path::PathBuf};
+use std::{assert_matches::assert_matches, path::PathBuf, time::Duration};
 
 use bytes::{Buf, Bytes};
 use kvengine::{
@@ -21,6 +21,9 @@ use rstest::rstest;
 use test_cloud_server::oss::prepare_dfs;
 use test_util::init_log_for_test;
 use tikv_util::{debug, info};
+
+const SEGMENT_SIZE: i64 = 10;
+const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 prop_compose! {
     fn arb_range_args(min: u64, max: u64)
@@ -45,7 +48,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
     init_log_for_test();
 
     const FILE_SIZE: u64 = 1024;
-    const SEGMENT_SIZE: i64 = 10;
 
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
@@ -64,6 +66,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
     let options = IaManagerOptionsBuilder::default()
         .capacity(ia_cap)
         .segment_size(SEGMENT_SIZE)
+        .freq_update_interval(FREQ_UPDATE_INTERVAL)
         .build()
         .unwrap();
     let cache_capacity = options.total_capacity();
@@ -137,8 +140,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
 fn test_init() {
     init_log_for_test();
 
-    const SEGMENT_SIZE: i64 = 10;
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -164,6 +165,7 @@ fn test_init() {
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
+            .freq_update_interval(FREQ_UPDATE_INTERVAL)
             .build()
             .unwrap();
         {
@@ -237,8 +239,6 @@ fn test_init() {
 fn test_abnormal_local_file() {
     init_log_for_test();
 
-    const SEGMENT_SIZE: i64 = 10;
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
     let local_path = temp_dir.join("ia");
@@ -269,6 +269,7 @@ fn test_abnormal_local_file() {
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
+            .freq_update_interval(FREQ_UPDATE_INTERVAL)
             .build()
             .unwrap();
         let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();

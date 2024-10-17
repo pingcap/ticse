@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -367,6 +368,7 @@ pub(crate) fn split_to_segments(
 
 const FILE_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
+const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
 
 pub enum IaCapacity {
     Manual {
@@ -474,6 +476,7 @@ impl IaCapacity {
 pub struct IaManagerOptionsBuilder {
     capacity: Option<IaCapacity>,
     segment_size: Option<i64>,
+    freq_update_interval: Option<Duration>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -487,6 +490,11 @@ impl IaManagerOptionsBuilder {
         self
     }
 
+    pub fn freq_update_interval(mut self, interval: Duration) -> Self {
+        self.freq_update_interval = Some(interval);
+        self
+    }
+
     pub fn build(mut self) -> Result<IaManagerOptions> {
         let mut options = IaManagerOptions::default();
 
@@ -494,6 +502,8 @@ impl IaManagerOptionsBuilder {
         cap.build_options(&mut options)?;
 
         options.segment_size = self.segment_size.unwrap_or(FILE_SEGMENT_SIZE_DEF);
+        options.freq_update_interval = self.freq_update_interval.unwrap_or(FREQ_UPDATE_INTERVAL);
+
         Ok(options)
     }
 }
@@ -534,6 +544,7 @@ pub mod test_util {
         let mut cached_size = 0;
         let mut pos_mismatch_cnt = 0;
         for (ident, status, queue_info) in segments {
+            debug!("verify_local_segments"; "ident" => ?ident, "status" => ?status, "queue_info" => ?queue_info);
             total_size += ident.size();
             if status.get_cached().is_some() {
                 cached_size += ident.size();

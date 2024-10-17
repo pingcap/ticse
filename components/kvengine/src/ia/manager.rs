@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
     },
+    time::Duration,
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -88,6 +89,12 @@ pub struct IaManagerOptions {
     pub small_queue: QueueOptions,
     pub main_queue: QueueOptions,
     pub segment_size: i64,
+
+    /// The minimum interval to update "freq" counter in queue.
+    ///
+    /// Used to handle the scene that a single request touch multiple slice of a
+    /// segment and increase the freq unexpectedly.
+    pub freq_update_interval: Duration,
 }
 
 impl IaManagerOptions {
@@ -154,6 +161,7 @@ impl IaManager {
                 opts.segment_size,
                 worker_tx.clone(),
                 notify_items_move_to_main,
+                opts.freq_update_interval,
             ),
             worker_tx,
             cache_hit_counter: Default::default(),
