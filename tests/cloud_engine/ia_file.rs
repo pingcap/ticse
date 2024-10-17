@@ -1,12 +1,17 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{assert_matches::assert_matches, path::PathBuf};
+
 use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
         manager::IaManager,
-        types::{CachePos, FileSegmentIdent, FileSegmentStatus, FooterInfo},
-        util::{LocalFileStore, LocalStore},
+        types::{FileSegmentIdent, FooterInfo, LocalStorePos},
+        util::{
+            test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
+            LocalStore,
+        },
     },
     table::file::File,
 };
@@ -31,14 +36,17 @@ prop_compose! {
 }
 
 #[rstest]
-#[case(false, 800)]
-#[case::in_memory(true, 800)]
-#[case::big_capacity(false, 2000)]
-#[case::small_capacity(false, 200)]
-fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
+#[case::disk(IaCapacity::DiskCap(PathBuf::from("ia"), 800))]
+#[case::memory(IaCapacity::MemoryCap(800))]
+#[case::both(IaCapacity::MemoryAndDiskCap(80, PathBuf::from("ia"), 720))]
+#[case::big_cap(IaCapacity::MemoryAndDiskCap(200, PathBuf::from("ia"), 1800))]
+#[case::small_cap(IaCapacity::MemoryAndDiskCap(20, PathBuf::from("ia"), 180))]
+fn test_read(#[case] mut ia_cap: IaCapacity) {
     init_log_for_test();
 
     const FILE_SIZE: u64 = 1024;
+    const SEGMENT_SIZE: i64 = 10;
+
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -51,6 +59,16 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         .build()
         .unwrap();
     let rt = runtime.handle().clone();
+
+    ia_cap.set_parent_dir(temp_dir.to_path_buf());
+    let options = IaManagerOptionsBuilder::default()
+        .capacity(ia_cap)
+        .segment_size(SEGMENT_SIZE)
+        .build()
+        .unwrap();
+    let cache_capacity = options.total_capacity();
+    let is_different_store = options.small_queue.path != options.main_queue.path;
+
     let (mgr, file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
@@ -72,10 +90,7 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
         .await
         .unwrap();
 
-        let local_path = (!in_memory).then(|| temp_dir.join("ia"));
-        let mgr = IaManager::new(local_path, s3fs.clone(), rt, cache_capacity, 10)
-            .await
-            .unwrap();
+        let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
         let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
 
         let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
@@ -103,23 +118,14 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
     });
 
     runtime.block_on(async {
-        mgr.flush_evict_tasks().await;
+        mgr.flush_worker_tasks().await;
 
-        let mut segments = mgr.get_local_segments().await;
-        segments.sort_unstable_by(|m, n| m.0.cmp(&n.0));
-        let total_size = segments.iter().map(|seg| seg.0.size()).sum::<u64>();
-        assert_eq!(total_size, FILE_SIZE);
-        let cached_total_size = segments
-            .iter()
-            .filter_map(|seg| seg.1.cached.map(|| seg.0.size()))
-            .sum::<u64>();
-        assert!(
-            cached_total_size <= cache_capacity as u64,
-            "total_size: {}, cached_total_size: {} cache_capacity: {}, segments: {:?}",
-            total_size,
-            cached_total_size,
+        let segments = mgr.get_local_segments().await;
+        verify_local_segments(
+            &segments,
+            is_different_store,
             cache_capacity,
-            segments
+            Some(FILE_SIZE),
         );
     });
 
@@ -130,6 +136,9 @@ fn test_read(#[case] in_memory: bool, #[case] cache_capacity: i64) {
 #[test]
 fn test_init() {
     init_log_for_test();
+
+    const SEGMENT_SIZE: i64 = 10;
+
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -151,8 +160,14 @@ fn test_init() {
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
+        let ia_cap = IaCapacity::DiskCap(local_path, 1000);
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(ia_cap)
+            .segment_size(SEGMENT_SIZE)
+            .build()
+            .unwrap();
         {
-            let mgr = IaManager::new(Some(local_path.clone()), s3fs.clone(), rt.clone(), 1000, 10)
+            let mgr = IaManager::new(options.clone(), s3fs.clone(), rt.clone())
                 .await
                 .unwrap();
 
@@ -179,12 +194,10 @@ fn test_init() {
         }
 
         {
-            let mgr = IaManager::new(Some(local_path), s3fs.clone(), rt, 1000, 10)
-                .await
-                .unwrap();
+            let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
 
             let mut segments_ident = mgr.get_local_segments().await;
-            segments_ident.sort_by(|m, n| m.0.cmp(&n.0));
+            segments_ident.sort_by(|(m_ident, ..), (n_ident, ..)| m_ident.cmp(n_ident));
             let expected_segments = [
                 // file_id, start_off, end_off
                 (1u64, 0u64, 10u64),
@@ -193,21 +206,23 @@ fn test_init() {
                 (2, 30, 40),
             ]
             .iter()
-            .map(|&(file_id, start_off, end_off)| {
-                (
-                    FileSegmentIdent {
-                        file_id,
-                        start_off,
-                        end_off,
-                    },
-                    FileSegmentStatus {
-                        cached: Some(CachePos::Small),
-                        data: None,
-                    },
-                )
+            .map(|&(file_id, start_off, end_off)| FileSegmentIdent {
+                file_id,
+                start_off,
+                end_off,
             })
             .collect::<Vec<_>>();
-            assert_eq!(segments_ident, expected_segments);
+            assert_eq!(segments_ident.len(), expected_segments.len());
+            for (seg, expected) in segments_ident
+                .into_iter()
+                .zip(expected_segments.into_iter())
+            {
+                assert_eq!(seg.0, expected);
+                assert_matches!(
+                    seg.1.get_cached_local_store(),
+                    Some(LocalStorePos::MainStore)
+                );
+            }
 
             let mut footers = mgr.get_footers_file_id();
             footers.sort();
@@ -221,6 +236,8 @@ fn test_init() {
 #[test]
 fn test_abnormal_local_file() {
     init_log_for_test();
+
+    const SEGMENT_SIZE: i64 = 10;
 
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
@@ -248,9 +265,13 @@ fn test_abnormal_local_file() {
         .await
         .unwrap();
 
-        let mgr = IaManager::new(Some(local_path.clone()), s3fs.clone(), rt, 100000, 10)
-            .await
+        let ia_cap = IaCapacity::DiskCap(local_path.clone(), 100000);
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(ia_cap)
+            .segment_size(SEGMENT_SIZE)
+            .build()
             .unwrap();
+        let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
 
         {
             let ia_file = mgr.open_file(file_id, file_type).await.unwrap();

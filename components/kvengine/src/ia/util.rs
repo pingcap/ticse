@@ -18,7 +18,10 @@ use tokio::{
 };
 
 use crate::{
-    ia::{manager::IaManagerOptions, types::FileSegmentIdent},
+    ia::{
+        manager::{IaManagerOptions, QueueOptions},
+        types::FileSegmentIdent,
+    },
     table::{Error, Result},
     IoContext,
 };
@@ -362,33 +365,26 @@ pub(crate) fn split_to_segments(
     segs
 }
 
-const FILE_SEGMENT_SIZE_DEF: u64 = 1 << 20; // 1MB
+const FILE_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
 pub enum IaCapacity {
     Manual {
-        small_queue_local_dir: Option<PathBuf>,
-        small_queue_capacity: i64,
-        main_queue_local_dir: Option<PathBuf>,
-        main_queue_capacity: i64,
+        small_queue: QueueOptions,
+        main_queue: QueueOptions,
     },
-    MemoryRatio {
-        ratio: f64,
-    },
-    DiskRatio {
-        local_dir: PathBuf,
-        ratio: f64,
-    },
-    SmallInMemoryMainInDisk {
-        mem_ratio: f64,
-        local_dir: PathBuf,
-        disk_ratio: f64,
-    },
+    MemoryRatio(f64),
+    MemoryCap(i64),
+    DiskRatio(PathBuf, f64),
+    DiskCap(PathBuf, i64),
+    /// Small queue in memory & main queue in disk.
+    MemoryAndDiskRatio(f64 /* mem_ratio */, PathBuf, f64 /* disk_ratio */),
+    MemoryAndDiskCap(i64 /* mem_cap */, PathBuf, i64 /* disk_ratio */),
 }
 
 impl Default for IaCapacity {
     fn default() -> Self {
-        IaCapacity::MemoryRatio { ratio: 0.2 }
+        IaCapacity::MemoryRatio(0.2)
     }
 }
 
@@ -396,61 +392,97 @@ impl IaCapacity {
     fn build_options(self, options: &mut IaManagerOptions) -> Result<()> {
         match self {
             IaCapacity::Manual {
-                small_queue_local_dir,
-                small_queue_capacity,
-                main_queue_local_dir,
-                main_queue_capacity,
+                small_queue,
+                main_queue,
             } => {
-                options.small_queue_local_dir = small_queue_local_dir;
-                options.small_queue_capacity = small_queue_capacity;
-                options.main_queue_local_dir = main_queue_local_dir;
-                options.main_queue_capacity = main_queue_capacity;
+                options.small_queue = small_queue;
+                options.main_queue = main_queue;
             }
-            IaCapacity::MemoryRatio { ratio } => {
-                let cap = (SysQuota::memory_limit_in_bytes() as f64 * ratio) as i64;
-                options.small_queue_local_dir = None;
-                options.small_queue_capacity = cap / MAIN_QUEUE_CAPACITY_FACTOR;
-                options.main_queue_local_dir = None;
-                options.main_queue_capacity = cap - options.small_queue_capacity;
+            IaCapacity::MemoryRatio(ratio) => {
+                let mem_cap = (SysQuota::memory_limit_in_bytes() as f64 * ratio) as i64;
+                Self::set_options_by_mem_cap(mem_cap, options);
             }
-            IaCapacity::DiskRatio { local_dir, ratio } => {
-                let capacity = (get_disk_capacity(&local_dir)? as f64 * ratio) as i64;
-                options.small_queue_local_dir = Some(local_dir.clone());
-                options.small_queue_capacity = capacity / MAIN_QUEUE_CAPACITY_FACTOR;
-                options.main_queue_local_dir = Some(local_dir);
-                options.main_queue_capacity = capacity - options.small_queue_capacity;
+            IaCapacity::MemoryCap(cap) => {
+                Self::set_options_by_mem_cap(cap, options);
             }
-            IaCapacity::SmallInMemoryMainInDisk {
-                mem_ratio,
-                local_dir,
-                disk_ratio,
-            } => {
+            IaCapacity::DiskRatio(local_dir, ratio) => {
+                let disk_cap = (get_disk_capacity(&local_dir)? as f64 * ratio) as i64;
+                Self::set_options_by_disk_cap(local_dir, disk_cap, options);
+            }
+            IaCapacity::DiskCap(local_dir, disk_cap) => {
+                Self::set_options_by_disk_cap(local_dir, disk_cap, options);
+            }
+            IaCapacity::MemoryAndDiskRatio(mem_ratio, local_dir, disk_ratio) => {
                 let mem_cap = (SysQuota::memory_limit_in_bytes() as f64 * mem_ratio) as i64;
-                options.small_queue_local_dir = None;
-                options.small_queue_capacity = mem_cap;
+                options.small_queue.path = None;
+                options.small_queue.cap = mem_cap;
 
                 let disk_cap = (get_disk_capacity(&local_dir)? as f64 * disk_ratio) as i64;
-                options.main_queue_local_dir = Some(local_dir);
-                options.main_queue_capacity = disk_cap;
+                options.main_queue.path = Some(local_dir);
+                options.main_queue.cap = disk_cap;
+            }
+            IaCapacity::MemoryAndDiskCap(mem_cap, local_dir, disk_cap) => {
+                options.small_queue.path = None;
+                options.small_queue.cap = mem_cap;
+                options.main_queue.path = Some(local_dir);
+                options.main_queue.cap = disk_cap;
             }
         }
         Ok(())
+    }
+
+    fn set_options_by_mem_cap(mem_cap: i64, options: &mut IaManagerOptions) {
+        options.small_queue.path = None;
+        options.small_queue.cap = mem_cap / MAIN_QUEUE_CAPACITY_FACTOR;
+        options.main_queue.path = None;
+        options.main_queue.cap = mem_cap - options.small_queue.cap;
+    }
+
+    fn set_options_by_disk_cap(local_dir: PathBuf, disk_cap: i64, options: &mut IaManagerOptions) {
+        options.small_queue.path = Some(local_dir.clone());
+        options.small_queue.cap = disk_cap / MAIN_QUEUE_CAPACITY_FACTOR;
+        options.main_queue.path = Some(local_dir);
+        options.main_queue.cap = disk_cap - options.small_queue.cap;
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_parent_dir(&mut self, parent: PathBuf) {
+        match self {
+            IaCapacity::Manual {
+                small_queue,
+                main_queue,
+            } => {
+                if let Some(ref mut path) = small_queue.path {
+                    *path = parent.join(&path);
+                }
+                if let Some(ref mut path) = main_queue.path {
+                    *path = parent.join(&path);
+                }
+            }
+            IaCapacity::DiskRatio(dir, _)
+            | IaCapacity::DiskCap(dir, _)
+            | IaCapacity::MemoryAndDiskRatio(_, dir, _)
+            | IaCapacity::MemoryAndDiskCap(_, dir, _) => {
+                *dir = parent.join(&dir);
+            }
+            _ => {}
+        }
     }
 }
 
 #[derive(Default)]
 pub struct IaManagerOptionsBuilder {
     capacity: Option<IaCapacity>,
-    segment_size: Option<u64>,
+    segment_size: Option<i64>,
 }
 
 impl IaManagerOptionsBuilder {
-    pub fn with_capacity(mut self, capacity: IaCapacity) -> Self {
+    pub fn capacity(mut self, capacity: IaCapacity) -> Self {
         self.capacity = Some(capacity);
         self
     }
 
-    pub fn segment_size(mut self, size: u64) -> Self {
+    pub fn segment_size(mut self, size: i64) -> Self {
         self.segment_size = Some(size);
         self
     }
@@ -483,8 +515,94 @@ fn get_disk_capacity(dir: &Path) -> Result<u64> {
         .ok_or_else(|| Error::Io(format!("Unable to find disk for dir: {:?}", dir)))
 }
 
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util {
+    use std::assert_matches::assert_matches;
+
+    use crate::ia::{
+        queue::FifoItemPos,
+        types::{FileSegmentIdent, FileSegmentQueueInfo, FileSegmentStatus, LocalStorePos},
+    };
+
+    pub fn verify_local_segments(
+        segments: &[(FileSegmentIdent, FileSegmentStatus, FileSegmentQueueInfo)],
+        is_different_store: bool,
+        cache_capacity: i64,
+        expected_total_size: Option<u64>,
+    ) {
+        let mut total_size = 0;
+        let mut cached_size = 0;
+        let mut pos_mismatch_cnt = 0;
+        for (ident, status, queue_info) in segments {
+            total_size += ident.size();
+            if status.get_cached().is_some() {
+                cached_size += ident.size();
+            }
+
+            match queue_info.pos {
+                FifoItemPos::Null => assert_matches!(status.get_cached(), None),
+                FifoItemPos::Small => {
+                    assert_matches!(
+                        status.get_cached(),
+                        Some(LocalStorePos::SmallStore) | Some(LocalStorePos::MainStore)
+                    );
+                    if is_different_store
+                        && !matches!(status.get_cached(), Some(LocalStorePos::SmallStore))
+                    {
+                        warn!("pos mismatch, expect small store"; "ident" => ?ident, "status" => ?status, "queue_info" => ?queue_info);
+                        pos_mismatch_cnt += 1;
+                    }
+                }
+                FifoItemPos::Main => {
+                    assert_matches!(
+                        status.get_cached(),
+                        Some(LocalStorePos::SmallStore) | Some(LocalStorePos::MainStore)
+                    );
+                    if is_different_store
+                        && !matches!(status.get_cached(), Some(LocalStorePos::MainStore))
+                    {
+                        warn!("pos mismatch, export main store"; "ident" => ?ident, "status" => ?status, "queue_info" => ?queue_info);
+                        pos_mismatch_cnt += 1;
+                    }
+                }
+                FifoItemPos::ToEvict => {
+                    assert!(false, "ToEvict is not expected");
+                }
+            }
+        }
+
+        if let Some(expected_total_size) = expected_total_size {
+            assert_eq!(total_size, expected_total_size);
+        }
+
+        assert!(
+            cached_size <= cache_capacity as u64,
+            "total_size: {}, cached_total_size: {} cache_capacity: {}, segments: {:?}",
+            total_size,
+            cached_size,
+            cache_capacity,
+            segments
+        );
+
+        // The item position in store and queue is not strong consistent. So we tolerate
+        // a small number of mismatch.
+        if pos_mismatch_cnt > 0 {
+            warn!("pos mismatch count: {}", pos_mismatch_cnt);
+            let threshold = (segments.len() / 5).max(10);
+            assert!(
+                pos_mismatch_cnt <= threshold,
+                "too many pos mismatch: {}, segments: {:?}",
+                pos_mismatch_cnt,
+                segments
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
+
     use super::*;
 
     #[test]
@@ -524,5 +642,19 @@ mod tests {
                 expected,
             );
         }
+    }
+
+    #[test]
+    fn test_ia_capacity() {
+        let mut options = IaManagerOptions::default();
+
+        let ia_cap = IaCapacity::MemoryRatio(0.2);
+        ia_cap.build_options(&mut options).unwrap();
+        println!("options for MemoryRatio(0.2): {:?}", options);
+
+        let temp_dir = TempDir::new().unwrap();
+        let ia_cap = IaCapacity::DiskRatio(temp_dir.path().to_path_buf(), 0.1);
+        ia_cap.build_options(&mut options).unwrap();
+        println!("options for DiskRatio(0.1): {:?}", options);
     }
 }
