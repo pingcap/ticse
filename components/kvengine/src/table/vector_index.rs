@@ -5,7 +5,7 @@ use std::{collections::HashSet, ops::Deref, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut};
-use tidb_query_datatype::codec::table::{encode_common_handle_for_test, encode_row_key};
+use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 use usearch::IndexOptions;
 
 use crate::{
@@ -245,9 +245,6 @@ pub struct VectorIndexFileCore {
     index: usearch::Index,
     file_data: MmapData,
 }
-
-unsafe impl Send for VectorIndexFileCore {}
-unsafe impl Sync for VectorIndexFileCore {}
 
 impl VectorIndexFile {
     pub fn new(file: Arc<dyn File>) -> Result<Self> {
@@ -570,13 +567,17 @@ impl VectorIndexBuilder {
             let vec_val = vec_column.get_value(i);
             if self.is_common_handle {
                 let common_handle = block.handles.get_not_null_value(i);
-                self.update_common_handle(common_handle);
+                if i == 0 || i == vec_column.length() - 1 {
+                    self.update_common_handle(common_handle);
+                }
                 if vec_val.is_some() {
                     self.common_handles.push(common_handle.to_vec());
                 }
             } else {
                 let handle = block.handles.get_int_handle_value(i);
-                self.update_int_handle(handle);
+                if i == 0 || i == vec_column.length() - 1 {
+                    self.update_int_handle(handle);
+                }
                 if vec_val.is_some() {
                     self.int_handles.push(handle);
                 }
@@ -617,12 +618,12 @@ impl VectorIndexBuilder {
         self.footer.index_size = index_size as u32;
         if self.is_common_handle {
             self.smallest
-                .extend_from_slice(&encode_common_handle_for_test(
+                .extend_from_slice(&encode_common_handle_row_key(
                     self.table_id,
                     self.smallest_common_handle.as_slice(),
                 ));
             self.biggest
-                .extend_from_slice(&encode_common_handle_for_test(
+                .extend_from_slice(&encode_common_handle_row_key(
                     self.table_id,
                     self.biggest_common_handle.as_slice(),
                 ));
@@ -707,7 +708,7 @@ mod tests {
         codec::{
             data_type::VectorFloat32,
             mysql::VectorFloat32Encoder,
-            table::{encode_common_handle_for_test, encode_row_key},
+            table::{encode_common_handle_row_key, encode_row_key},
         },
         FieldTypeAccessor, FieldTypeTp,
     };
@@ -737,11 +738,11 @@ mod tests {
             if common_handle {
                 assert_eq!(
                     vec_idx.smallest.as_bytes(),
-                    encode_common_handle_for_test(1, &i_to_common_handle(100)).as_slice()
+                    encode_common_handle_row_key(1, &i_to_common_handle(100)).as_slice()
                 );
                 assert_eq!(
                     vec_idx.biggest.as_bytes(),
-                    encode_common_handle_for_test(1, &i_to_common_handle(199)).as_slice()
+                    encode_common_handle_row_key(1, &i_to_common_handle(199)).as_slice()
                 );
             } else {
                 assert_eq!(

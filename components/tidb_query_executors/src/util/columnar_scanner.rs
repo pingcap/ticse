@@ -17,7 +17,7 @@ use tidb_query_datatype::{
         data_type::{ChunkedVec, Enum, Real, VectorValue},
         mysql::{DecimalDecoder, Duration, JsonDecoder, Set, Time, VectorFloat32Decoder},
         table,
-        table::{encode_common_handle_for_test, encode_row_key, PREFIX_LEN},
+        table::{encode_common_handle_row_key, encode_row_key, PREFIX_LEN},
     },
     expr::EvalContext,
     EvalType, FieldTypeTp,
@@ -82,7 +82,7 @@ impl AdvancedScanner for ColumnarScanner {
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
         let table_id = schema.table_id;
         let mut upper = if schema.is_common_handle() {
-            let end = encode_common_handle_for_test(
+            let end = encode_common_handle_row_key(
                 table_id,
                 self.working_end_handle.as_ref().unwrap_or(&vec![]),
             );
