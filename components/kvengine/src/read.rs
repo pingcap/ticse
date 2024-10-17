@@ -18,7 +18,7 @@ use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use pb::SchemaMeta;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::{encode_common_handle_for_test, encode_row_key};
+use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
@@ -1528,7 +1528,7 @@ impl SnapAccessCore {
         let mut key_buf = ApiV2::get_txn_keyspace_prefix(self.get_keyspace_id());
         for vec_item in vec_items {
             let table_key = if vec_item.is_common_handle {
-                encode_common_handle_for_test(table_id, &vec_item.handle)
+                encode_common_handle_row_key(table_id, &vec_item.handle)
             } else {
                 encode_row_key(table_id, vec_item.get_int_handle())
             };

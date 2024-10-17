@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    ops::Deref,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
@@ -10,6 +11,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use memmap2::Mmap;
 
 use crate::{error::IoContext, table::table};
 
@@ -20,26 +22,57 @@ pub trait File: Sync + Send {
     // id returns the id of the file.
     fn id(&self) -> u64;
 
-    // size returns the size of the file.
+    /// `size` returns the size of the file.
     fn size(&self) -> u64;
 
-    // path returns the file path.
+    /// `path` returns the file path.
     fn path(&self) -> Option<PathBuf> {
         None
     }
 
-    // read reads the data at given offset.
+    /// `read` reads the data at given offset.
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes>;
 
-    // read_at reads the data to the buffer.
+    /// `read_at` reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
 
-    // expire_open_file closes the file if it's idle for a long time.
-    // It will be reopened and cached on next read.
+    /// `read_footer` reads last `footer_length` bytes of the file by default.
+    ///
+    /// Some implementation can have better performance (e.g. `IaFile`).
+    fn read_footer(&self, footer_length: usize) -> table::Result<Bytes> {
+        let size = self.size();
+        if size < footer_length as u64 {
+            error!("invalid file size"; "file_id" => self.id(), "size" => size, "footer_length" => footer_length);
+            return Err(table::Error::InvalidFileSize);
+        }
+        self.read(size - footer_length as u64, footer_length)
+    }
+
+    /// `expire_open_file` closes the file if it's idle for a long time.
+    ///
+    /// It will be reopened and cached on next read.
     fn expire_open_file(&self) {}
 
     fn is_open(&self) -> bool {
         false
+    }
+
+    fn mmap(&self) -> table::Result<MmapData>;
+}
+
+pub enum MmapData {
+    Local(Arc<Mmap>),
+    InMem(Bytes),
+}
+
+impl Deref for MmapData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            MmapData::Local(mmap) => mmap.deref(),
+            MmapData::InMem(data) => data.deref(),
+        }
     }
 }
 
@@ -48,6 +81,7 @@ pub struct LocalFile {
     size: u64,
     path: PathBuf,
     fd: TtlCache<std::fs::File>,
+    mmap: Mutex<Option<Arc<Mmap>>>,
 }
 
 impl LocalFile {
@@ -62,6 +96,7 @@ impl LocalFile {
             size: meta.size(),
             path: path.to_path_buf(),
             fd: TtlCache::default(),
+            mmap: Mutex::new(None),
         };
         Ok(local_file)
     }
@@ -107,6 +142,17 @@ impl File for LocalFile {
     fn is_open(&self) -> bool {
         self.fd.is_loaded()
     }
+
+    fn mmap(&self) -> table::Result<MmapData> {
+        let mut gurad = self.mmap.lock().unwrap();
+        if gurad.is_none() {
+            let fd = self.get_file()?;
+            let mmap = unsafe { Mmap::map(&fd).table_ctx(self.id(), "local.mmap")? };
+            *gurad = Some(Arc::new(mmap));
+        }
+        let mmap = gurad.as_ref().unwrap().clone();
+        Ok(MmapData::Local(mmap))
+    }
 }
 
 #[derive(Clone)]
@@ -142,6 +188,10 @@ impl File for InMemFile {
         let length = buf.len();
         buf.copy_from_slice(&self.data[off_usize..off_usize + length]);
         Ok(())
+    }
+
+    fn mmap(&self) -> table::Result<MmapData> {
+        Ok(MmapData::InMem(self.data.clone()))
     }
 }
 

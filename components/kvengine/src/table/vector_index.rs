@@ -1,17 +1,21 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
+#![allow(dead_code)]
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
 use api_version::ApiV2;
-use bytes::{Buf, BufMut, Bytes};
-use tidb_query_datatype::codec::table::{encode_common_handle_for_test, encode_row_key};
+use bytes::{Buf, BufMut};
+use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 use usearch::IndexOptions;
 
 use crate::{
     table,
     table::{
-        columnar::Block, file::File, search, Error, Error::Other, InnerKey,
-        Iterator as TableIterator, Result, Value,
+        columnar::Block,
+        file::{File, MmapData},
+        search, Error,
+        Error::Other,
+        InnerKey, Iterator as TableIterator, Result, Value,
     },
 };
 
@@ -209,11 +213,11 @@ impl VectorIndexFile {
     }
 
     pub fn smallest(&self) -> &[u8] {
-        self.core.smallest.chunk()
+        &self.core.smallest
     }
 
     pub fn biggest(&self) -> &[u8] {
-        self.core.biggest.chunk()
+        &self.core.biggest
     }
 }
 
@@ -232,23 +236,23 @@ pub struct VectorIndexFileCore {
     index_id: i32,
     column_id: i32,
     is_common_handle: bool,
-    smallest: Bytes,
-    biggest: Bytes,
-    handles: Bytes,
-    handle_offsets: Bytes,
-    versions: Bytes,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    handles_start: usize,
+    handles_end: usize,
+    versions_start: usize,
+    versions_end: usize,
     index: usearch::Index,
+    file_data: MmapData,
 }
-
-unsafe impl Send for VectorIndexFileCore {}
-unsafe impl Sync for VectorIndexFileCore {}
 
 impl VectorIndexFile {
     pub fn new(file: Arc<dyn File>) -> Result<Self> {
         let mut footer = VectorIndexFileFooter::default();
+        let file_data = file.mmap()?;
         let footer_size = std::mem::size_of::<VectorIndexFileFooter>();
-        let footer_data = file.read(file.size() - footer_size as u64, footer_size)?;
-        footer.unmarshal(&footer_data);
+        let footer_data = &file_data[file_data.len() - footer_size..];
+        footer.unmarshal(footer_data);
         if footer.magic_number != MAGIC_NUMBER {
             return Err(Error::InvalidMagicNumber);
         }
@@ -259,9 +263,8 @@ impl VectorIndexFile {
             )));
         }
         let prop_size = footer.props_size as usize;
-        let prop_offset = file.size() - footer_size as u64 - prop_size as u64;
-        let prop_data = file.read(prop_offset, prop_size)?;
-        let mut prop_data_buf = prop_data.chunk();
+        let prop_offset = file_data.len() - footer_size - prop_size;
+        let mut prop_data_buf = &file_data[prop_offset..prop_offset + prop_size];
         let mut snap_version = 0;
         let mut table_id = 0;
         let mut index_id = 0;
@@ -298,72 +301,87 @@ impl VectorIndexFile {
                 snap_version = prop_value.get_u64_le();
             }
         }
-        let index_data = file.read(0, footer.index_size as usize)?;
+        let index_data = &file_data[..footer.index_size as usize];
         let mut opts = new_index_opts();
         opts.metric.repr = metric_repr;
-        let index = usearch::Index::new(&opts).unwrap();
-        index.load_from_buffer(&index_data).unwrap();
-        let versions_offset = index_data.len() as u64;
-        let version_length = index.size() * 8;
-        let versions = file.read(versions_offset, version_length)?;
-        let file_offset = versions_offset + version_length as u64;
-        let (handles, handle_offsets) = if is_common_handle {
-            let handle_offsets_length = (index.size() + 1) * 4;
-            let handle_offsets = file.read(file_offset, handle_offsets_length)?;
-            let handle_data_offset = file_offset + handle_offsets_length as u64;
+        let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
+        unsafe {
+            index
+                .view_from_buffer(index_data)
+                .map_err(|e| Other(e.to_string()))?;
+        }
+        let versions_start = (index_data.len() + 7) & !7; // aligned to 8 bytes
+        let versions_end = versions_start + index.size() * 8;
+        let mut handles_start = versions_end;
+        let handles_end;
+        if is_common_handle {
+            handles_start = versions_end + (index.size() + 1) * 4;
+            let handle_offsets = &file_data[versions_end..handles_start];
             let handle_data_length =
                 (&handle_offsets[handle_offsets.len() - 4..]).get_u32_le() as usize;
-            let common_handles = file.read(handle_data_offset, handle_data_length)?;
-            (common_handles, handle_offsets)
+            handles_end = handles_start + handle_data_length;
         } else {
-            let handles_length = index.size() * 8;
-            let int_handles = file.read(file_offset, handles_length)?;
-            (int_handles, Bytes::new())
+            handles_end = handles_start + index.size() * 8;
         };
         Ok(VectorIndexFile {
             core: Arc::new(VectorIndexFileCore {
                 file,
-                smallest: Bytes::from(smallest),
-                biggest: Bytes::from(biggest),
+                smallest,
+                biggest,
                 snap_version,
                 table_id,
                 index_id,
                 column_id,
                 is_common_handle,
-                handles,
-                handle_offsets,
-                versions,
+                versions_start,
+                versions_end,
+                handles_start,
+                handles_end,
                 index,
+                file_data,
             }),
         })
     }
 
-    fn get_handle_data(&self, key: u64) -> &[u8] {
+    fn get_versions(&self) -> &[u64] {
+        bytemuck::cast_slice(&self.file_data[self.versions_start..self.versions_end])
+    }
+
+    fn get_handles_offsets(&self) -> &[u32] {
+        bytemuck::cast_slice(&self.file_data[self.versions_end..self.handles_start])
+    }
+
+    fn get_handles_data(&self) -> &[u8] {
+        &self.file_data[self.handles_start..self.handles_end]
+    }
+
+    fn get_handle(&self, key: u64) -> &[u8] {
+        let handles = self.get_handles_data();
         if self.is_common_handle {
-            let handle_offsets: &[u32] = bytemuck::cast_slice(self.handle_offsets.chunk());
+            let handle_offsets = self.get_handles_offsets();
             let start = handle_offsets[key as usize] as usize;
             let end = handle_offsets[key as usize + 1] as usize;
-            &self.handles[start..end]
+            &handles[start..end]
         } else {
             let offset = key as usize * 8;
-            &self.handles[offset..offset + 8]
+            &handles[offset..offset + 8]
         }
     }
 
     pub fn search(&self, target: &[f32], count: usize, start_ts: u64) -> Result<Vec<VectorItem>> {
-        let versions: &[u64] = bytemuck::cast_slice(self.versions.chunk());
+        let versions = self.get_versions();
         let mut results = vec![];
         let matches = self
             .index
             .filtered_search(target, count, |key| {
-                let handle = self.get_handle_data(key);
+                let handle = self.get_handle(key);
                 let version = versions[key as usize];
                 if version > start_ts {
                     return false;
                 }
                 if key > 0 {
                     let prev_key = key - 1;
-                    let prev_handle = self.get_handle_data(prev_key);
+                    let prev_handle = self.get_handle(prev_key);
                     if prev_handle == handle {
                         let prev_version = versions[prev_key as usize];
                         debug_assert!(prev_version > version);
@@ -376,8 +394,8 @@ impl VectorIndexFile {
             })
             .map_err(|e| Other(e.to_string()))?;
         for (i, &key) in matches.keys.iter().enumerate() {
-            let handle = self.get_handle_data(key);
-            let version = (&self.versions[key as usize * 8..]).get_u64_le();
+            let handle = self.get_handle(key);
+            let version = versions[key as usize];
             let mut value = vec![0f32; self.index.dimensions()];
             self.index
                 .get(key, &mut value)
@@ -549,13 +567,17 @@ impl VectorIndexBuilder {
             let vec_val = vec_column.get_value(i);
             if self.is_common_handle {
                 let common_handle = block.handles.get_not_null_value(i);
-                self.update_common_handle(common_handle);
+                if i == 0 || i == vec_column.length() - 1 {
+                    self.update_common_handle(common_handle);
+                }
                 if vec_val.is_some() {
                     self.common_handles.push(common_handle.to_vec());
                 }
             } else {
                 let handle = block.handles.get_int_handle_value(i);
-                self.update_int_handle(handle);
+                if i == 0 || i == vec_column.length() - 1 {
+                    self.update_int_handle(handle);
+                }
                 if vec_val.is_some() {
                     self.int_handles.push(handle);
                 }
@@ -596,12 +618,12 @@ impl VectorIndexBuilder {
         self.footer.index_size = index_size as u32;
         if self.is_common_handle {
             self.smallest
-                .extend_from_slice(&encode_common_handle_for_test(
+                .extend_from_slice(&encode_common_handle_row_key(
                     self.table_id,
                     self.smallest_common_handle.as_slice(),
                 ));
             self.biggest
-                .extend_from_slice(&encode_common_handle_for_test(
+                .extend_from_slice(&encode_common_handle_row_key(
                     self.table_id,
                     self.biggest_common_handle.as_slice(),
                 ));
@@ -637,6 +659,7 @@ impl VectorIndexBuilder {
         self.index
             .save_to_buffer(&mut buf)
             .map_err(|e| Other(e.to_string()))?;
+        buf.resize((buf.len() + 7) & !7, 0); // align to 8 bytes
         buf.extend_from_slice(bytemuck::cast_slice(&self.versions));
         if self.is_common_handle {
             let mut handle_offsets = Vec::with_capacity(entry_count + 1);
@@ -678,14 +701,14 @@ fn new_index_opts() -> IndexOptions {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{fs, sync::Arc};
 
     use bstr::ByteSlice;
     use tidb_query_datatype::{
         codec::{
             data_type::VectorFloat32,
             mysql::VectorFloat32Encoder,
-            table::{encode_common_handle_for_test, encode_row_key},
+            table::{encode_common_handle_row_key, encode_row_key},
         },
         FieldTypeAccessor, FieldTypeTp,
     };
@@ -696,54 +719,16 @@ mod tests {
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
             Block, Schema, SchemaBuf,
         },
-        vector_index::{VectorIndexBuilder, VectorIndexFile},
+        file::LocalFile,
+        vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
     };
 
+    const TEST_DIMENSION: usize = 3;
+
     #[test]
-    fn test_vector_index_build() {
-        let i_to_common_handle = |i: i64| -> Vec<u8> { format!("{:08x}", i).as_bytes().to_vec() };
+    fn test_vector_index_file() {
         for common_handle in [true, false] {
-            let dimension = 3;
-            let mut builder =
-                VectorIndexBuilder::new(dimension, "cosine", 1, 4, 1, 1, 1, 1, common_handle)
-                    .unwrap();
-            let mut schema_buf = SchemaBuf::default();
-            if common_handle {
-                schema_buf.handle_column = new_common_handle_column_info();
-            } else {
-                schema_buf.handle_column = new_int_handle_column_info();
-            }
-            schema_buf.version_column = new_version_column_info();
-            let mut vec_col_info = ColumnInfo::new();
-            vec_col_info.set_column_id(1);
-            vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
-            vec_col_info.set_flen(dimension as isize);
-            schema_buf.columns.push(vec_col_info);
-            let schema = Schema::new(schema_buf);
-            let mut block = Block::new(&schema);
-            for i in 100..200i64 {
-                if common_handle {
-                    block.handles.push_value(&i_to_common_handle(i));
-                } else {
-                    block.handles.push_value(&i.to_le_bytes());
-                }
-                block.versions.push_value(&1u64.to_le_bytes());
-            }
-            let vec_col_buf = &mut block.columns[0];
-            for i in 100..200i64 {
-                let mut vec_f32_val = vec![];
-                for _ in 0..dimension {
-                    vec_f32_val.push(i as f32);
-                }
-                let vec_f32 = VectorFloat32::copy_from_f32(&[i as f32, i as f32, i as f32]);
-                let mut buf = vec![];
-                buf.write_vector_float32(vec_f32.as_ref()).unwrap();
-                vec_col_buf.push_value(&buf);
-            }
-            builder.add_block(&block, 0).unwrap();
-            let data = builder.build().unwrap();
-            let mem_file = Arc::new(crate::table::file::InMemFile::new(1, data.into()));
-            let vec_idx = VectorIndexFile::new(mem_file).unwrap();
+            let vec_idx = build_vector_index_file(common_handle, 100, 200, 1);
             assert_eq!(vec_idx.index.size(), 100);
             assert_eq!(vec_idx.table_id, 1);
             assert_eq!(vec_idx.index_id, 1);
@@ -753,11 +738,11 @@ mod tests {
             if common_handle {
                 assert_eq!(
                     vec_idx.smallest.as_bytes(),
-                    encode_common_handle_for_test(1, &i_to_common_handle(100)).as_slice()
+                    encode_common_handle_row_key(1, &i_to_common_handle(100)).as_slice()
                 );
                 assert_eq!(
                     vec_idx.biggest.as_bytes(),
-                    encode_common_handle_for_test(1, &i_to_common_handle(199)).as_slice()
+                    encode_common_handle_row_key(1, &i_to_common_handle(199)).as_slice()
                 );
             } else {
                 assert_eq!(
@@ -770,21 +755,110 @@ mod tests {
                 );
             }
             for key in 0u64..100 {
-                let mut vec_val = vec![0f32; dimension];
+                let mut vec_val = vec![0f32; TEST_DIMENSION];
                 let cnt = vec_idx.index.get(key, &mut vec_val).unwrap();
                 assert_eq!(cnt, 1);
                 if common_handle {
                     assert_eq!(
-                        vec_idx.get_handle_data(key),
+                        vec_idx.get_handle(key),
                         i_to_common_handle(100 + key as i64)
                     );
                 } else {
-                    assert_eq!(
-                        vec_idx.get_handle_data(key),
-                        &(100 + key as i64).to_le_bytes()
-                    );
+                    assert_eq!(vec_idx.get_handle(key), &(100 + key as i64).to_le_bytes());
                 }
             }
+            let items = vec_idx
+                .search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX)
+                .unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
+            assert_eq!(items[1].value, vec![51.0f32, 151.0f32, 251.0f32]);
+            assert_eq!(items[2].value, vec![49.0f32, 149.0f32, 249.0f32]);
         }
+    }
+
+    fn i_to_common_handle(i: i64) -> Vec<u8> {
+        format!("{:08x}", i).as_bytes().to_vec()
+    }
+
+    fn build_vector_index_file(
+        common_handle: bool,
+        start: i64,
+        end: i64,
+        snap_version: u64,
+    ) -> VectorIndexFile {
+        let mut builder =
+            VectorIndexBuilder::new(3, "cosine", 1, 4, snap_version, 1, 1, 1, common_handle)
+                .unwrap();
+        let mut schema_buf = SchemaBuf::default();
+        if common_handle {
+            schema_buf.handle_column = new_common_handle_column_info();
+        } else {
+            schema_buf.handle_column = new_int_handle_column_info();
+        }
+        schema_buf.version_column = new_version_column_info();
+        let mut vec_col_info = ColumnInfo::new();
+        vec_col_info.set_column_id(1);
+        vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+        vec_col_info.set_flen(TEST_DIMENSION as isize);
+        schema_buf.columns.push(vec_col_info);
+        let schema = Schema::new(schema_buf);
+        let mut block = Block::new(&schema);
+        for i in start..end {
+            if common_handle {
+                block.handles.push_value(&i_to_common_handle(i));
+            } else {
+                block.handles.push_value(&i.to_le_bytes());
+            }
+            block.versions.push_value(&snap_version.to_le_bytes());
+        }
+        let vec_col_buf = &mut block.columns[0];
+        for i in start..end {
+            let mut vec_f32_val = vec![];
+            for _ in 0..TEST_DIMENSION {
+                vec_f32_val.push(i as f32);
+            }
+            let vec_f32 =
+                VectorFloat32::copy_from_f32(&[(i - 100) as f32, i as f32, (i + 100) as f32]);
+            let mut buf = vec![];
+            buf.write_vector_float32(vec_f32.as_ref()).unwrap();
+            vec_col_buf.push_value(&buf);
+        }
+        builder.add_block(&block, 0).unwrap();
+        let data = builder.build().unwrap();
+        let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&temp_path, data).unwrap();
+        let local_file = LocalFile::open(1, &temp_path, false).unwrap();
+        VectorIndexFile::new(Arc::new(local_file)).unwrap()
+    }
+
+    #[test]
+    fn test_vector_index_deduplication() {
+        // Create multiple vector index files with duplicate handles
+        let mut vector_index = VectorIndex::new(1, 1, 1);
+        vector_index
+            .files
+            .push(build_vector_index_file(false, 100, 200, 1));
+        vector_index
+            .files
+            .push(build_vector_index_file(false, 150, 200, 2));
+        vector_index
+            .files
+            .push(build_vector_index_file(false, 151, 200, 3));
+        vector_index.sort();
+
+        // Perform a search
+        let query_vector = vec![50.0f32, 150.0f32, 250.0f32];
+        let mut items = vector_index.search(&query_vector, 3, u64::MAX).unwrap();
+
+        // each file returns 3， total is 9, remains 5 after deduplicate.
+        assert_eq!(items.len(), 5);
+        items.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
+        assert_eq!(items[0].version, 2);
+        assert_eq!(items[1].value, vec![51.0f32, 151.0f32, 251.0f32]);
+        assert_eq!(items[1].version, 3);
+        assert_eq!(items[2].value, vec![49.0f32, 149.0f32, 249.0f32]);
+        assert_eq!(items[2].version, 1);
     }
 }
