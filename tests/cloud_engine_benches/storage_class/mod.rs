@@ -8,10 +8,11 @@ use criterion::{black_box, Bencher, Criterion};
 use futures::executor::block_on;
 use kvengine::{SnapAccess, WRITE_CF};
 use pd_client::PdClient;
+use rfstore::store::RegionSnapshot;
 use test_cloud_server::{must_wait, ServerCluster};
-use tikv::storage::Scanner;
+use tikv::storage::{CloudStore, Scanner, Store as _};
 use tikv_util::{config::ReadableSize, info};
-use txn_types::Key;
+use txn_types::{Key, TsSet};
 
 use crate::util::*;
 
@@ -103,15 +104,52 @@ fn cloud_store_async_scan(b: &mut Bencher<'_>, options: &(usize, bool, SnapAcces
     })
 }
 
+fn cloud_store_async_get(b: &mut Bencher<'_>, options: &(usize, bool, SnapAccess, u64)) {
+    let (data_count, use_async, snap, read_ts) = (options.0, options.1, &options.2, options.3);
+
+    b.iter(|| {
+        let snapshot = RegionSnapshot::from_snapshot(snap.clone());
+        let mut store = CloudStore::new(snapshot, read_ts, TsSet::Empty, true);
+        if use_async {
+            block_on(async move {
+                for i in 0..data_count {
+                    let key = Key::from_raw(&i_to_key(i));
+                    let val = store.incremental_get_async(&key).await.unwrap();
+                    black_box(val);
+                }
+            })
+        } else {
+            for i in 0..data_count {
+                let key = Key::from_raw(&i_to_key(i));
+                let val = store.incremental_get(&key).unwrap();
+                black_box(val);
+            }
+        }
+    });
+}
+
 fn bench_cloud_store_async(c: &mut Criterion, snap: SnapAccess, read_ts: u64) {
     let mut group = c.benchmark_group("cloud_store_async");
+
     for data_count in [10, 100, 1000, 10000, DATA_COUNT] {
         for use_async in [false, true] {
             group.bench_with_input(
-                format!("cloud_store_async/{}/async:{}", data_count, use_async),
+                format!("cloud_store_async_get/{}/async:{}", data_count, use_async),
+                &(data_count, use_async, snap.clone(), read_ts),
+                cloud_store_async_get,
+            );
+        }
+    }
+
+    for data_count in [10, 100, 1000, 10000, DATA_COUNT] {
+        for use_async in [false, true] {
+            group.bench_with_input(
+                format!("cloud_store_async_scan/{}/async:{}", data_count, use_async),
                 &(data_count, use_async, snap.clone(), read_ts),
                 cloud_store_async_scan,
             );
         }
     }
+
+    group.finish();
 }
