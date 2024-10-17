@@ -1574,7 +1574,7 @@ impl ShardDataCore {
     }
 
     pub fn has_unconverted_l0s(&self) -> bool {
-        self.col_levels.unconverted_l0s.len() > 0
+        !self.col_levels.unconverted_l0s.is_empty()
     }
 }
 
