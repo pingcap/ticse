@@ -577,7 +577,7 @@ pub mod test_util {
                     }
                 }
                 FifoItemPos::ToEvict => {
-                    assert!(false, "ToEvict is not expected");
+                    panic!("ToEvict is not expected");
                 }
             }
         }

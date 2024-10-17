@@ -8,7 +8,10 @@ use bytes::Bytes;
 use crate::{
     dfs::FileType,
     ia::manager::{IaManager, ReadOption},
-    table::{file::File, Error, Result},
+    table::{
+        file::{File, MmapData},
+        Error, Result,
+    },
 };
 
 pub struct IaFile {
@@ -94,5 +97,9 @@ impl File for IaFile {
             .read_range(self.id, self.ftype, self.size, opt)
             .await
             .map(|_| ())
+    }
+
+    fn mmap(&self) -> Result<MmapData> {
+        unimplemented!()
     }
 }

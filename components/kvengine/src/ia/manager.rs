@@ -130,12 +130,10 @@ impl IaManager {
         };
         let small_store = if opts.small_queue.path == opts.main_queue.path {
             main_store.clone()
+        } else if let Some(local_dir) = opts.small_queue.path.as_ref() {
+            Arc::new(LocalFileStore::new(local_dir.to_path_buf())) as _
         } else {
-            if let Some(local_dir) = opts.small_queue.path.as_ref() {
-                Arc::new(LocalFileStore::new(local_dir.to_path_buf())) as _
-            } else {
-                Arc::new(LocalMemoryStore::default()) as _
-            }
+            Arc::new(LocalMemoryStore::default()) as _
         };
 
         let main_queue_len = opts.main_queue.cap / opts.segment_size;
@@ -373,7 +371,7 @@ impl IaManagerCore {
         let start_time = Instant::now_coarse();
         let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
         debug!("read segment"; "ident" => %ident, "status" => ?guard, "start_off" => start_off, "end_off" => end_off);
-        if let Some(pos) = guard.get_cached().clone() {
+        if let Some(pos) = guard.get_cached() {
             let seg_data = if let Some(data) = guard.get_cached_data().cloned() {
                 drop(guard);
                 opt.read_from_segment_bytes(&ident, &data)
@@ -524,7 +522,7 @@ impl IaManagerCore {
     /// Use when meet error on opening/reading local segment.
     async fn drop_segment_from_local(&self, ident: &FileSegmentIdent) -> Result<()> {
         let (_, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-        if let Some(pos) = guard.get_cached_local_store().clone() {
+        if let Some(pos) = guard.get_cached_local_store() {
             let key = ident.local_filename();
             let res = self
                 .get_store(pos)
@@ -656,7 +654,7 @@ impl IaManagerCore {
 
                 debug!("evict item: remove local segment"; "ident" => %item.ident);
                 let (_, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
-                match guard.get_cached().clone() {
+                match guard.get_cached() {
                     Some(LocalStorePos::Unknown) => {
                         // Happens when the segment is evicted after read from remote but not saved
                         // to local yet.
@@ -718,7 +716,7 @@ impl IaManagerCore {
         drop(queue_info);
         if let FifoItemPos::Main = queue_pos {
             let (_, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
-            match guard.get_cached().clone() {
+            match guard.get_cached() {
                 Some(LocalStorePos::SmallStore) => {
                     let key = item.ident.local_filename();
 
