@@ -1154,7 +1154,7 @@ impl ColumnarRowTableReader {
         col_info: &ColumnInfo,
         col_val: &[u8],
     ) {
-        let ft = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
+        let ft = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
         match ft {
             FieldTypeTp::Tiny
             | FieldTypeTp::Short

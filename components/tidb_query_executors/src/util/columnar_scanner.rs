@@ -55,7 +55,7 @@ impl ColumnarScanner {
             } else {
                 schema.columns[offset as usize].get_tp()
             };
-            let tp = FieldTypeTp::from_u8(col_tp as u8).unwrap();
+            let tp = FieldTypeTp::from_i32(col_tp).unwrap();
             let eval_type = EvalType::try_from(tp).unwrap();
             eval_types.push(eval_type);
         }
@@ -165,7 +165,7 @@ impl AdvancedScanner for ColumnarScanner {
                     }
                     VectorValue::DateTime(cv) => {
                         let fsp = column_info.get_decimal() as i8;
-                        let time_type = FieldTypeTp::from_u8(column_info.get_tp() as u8)
+                        let time_type = FieldTypeTp::from_i32(column_info.get_tp())
                             .unwrap()
                             .try_into()
                             .unwrap();
