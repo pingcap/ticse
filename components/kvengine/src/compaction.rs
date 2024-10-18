@@ -1054,11 +1054,8 @@ impl Engine {
             // assert the l0.version().
             if unconverted_l0s.contains(&l0.id()) {
                 info!("{} skip unconverted l0 {}", tag, l0.id());
-                continue;
-            }
-            if shard.get_schema_file().is_some() {
                 assert!(
-                    l0.id() > columnar_snap_version,
+                    l0.version() > columnar_snap_version,
                     "{} unconverted l0 {} snap_version: {} columnar_snap_version: {} l0 version: {}, unconverted_l0s: {:?}",
                     tag,
                     l0.id(),
@@ -1067,6 +1064,7 @@ impl Engine {
                     l0.version(),
                     data.get_unconverted_l0s()
                 );
+                continue;
             }
 
             if smallest > l0.smallest() {
@@ -1171,11 +1169,8 @@ impl Engine {
             // Avoid unconverted l0s compaction.
             if unconverted_l0s.contains(&l0_tbl.id()) {
                 info!("{} skip unconverted l0 {}", tag, l0_tbl.id());
-                continue;
-            }
-            if shard.get_schema_file().is_some() {
                 assert!(
-                    l0_tbl.id() > columnar_snap_version,
+                    l0_tbl.version() > columnar_snap_version,
                     "{} unconverted l0 {} snap_version: {} columnar_snap_version: {} l0 version: {}, unconverted_l0s: {:?}",
                     tag,
                     l0_tbl.id(),
@@ -1184,6 +1179,7 @@ impl Engine {
                     l0_tbl.version(),
                     shard_data.get_unconverted_l0s()
                 );
+                continue;
             }
             let l0_write_cf_tbl = l0_tbl.get_cf(WRITE_CF).as_ref().unwrap();
             let l0_write_cf_bound = l0_write_cf_tbl.data_bound();
