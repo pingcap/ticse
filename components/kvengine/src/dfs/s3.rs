@@ -252,7 +252,7 @@ impl S3FsCore {
         }
         let caps = RE.captures(key)?;
 
-        if &caps["filetype"] != &caps["subdir"] {
+        if caps["filetype"] != caps["subdir"] {
             return None;
         }
         let file_type = FileType::try_from(&caps["filetype"]).ok()?;
