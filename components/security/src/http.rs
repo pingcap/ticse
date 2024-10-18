@@ -225,13 +225,13 @@ impl RestfulClient {
                             self.set_last_endpoint_idx(current_ep_idx);
                         }
                         return Ok(body);
-                    } else if status.is_server_error() {
-                        err = Some(box_err!(
+                    } else if status.is_client_error() {
+                        return Err(box_err!(
                             "{tag}: return error: {status}: {}",
                             body.to_str_lossy()
                         ));
                     } else {
-                        return Err(box_err!(
+                        err = Some(box_err!(
                             "{tag}: return error: {status}: {}",
                             body.to_str_lossy()
                         ));
