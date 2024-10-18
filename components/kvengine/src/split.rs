@@ -99,6 +99,10 @@ impl Engine {
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
             store_u64(&new_shard.snap_version, old_shard.get_snap_version());
+            store_u64(
+                &new_shard.col_snap_version,
+                old_shard.get_columnar_snap_version(),
+            );
             if !old_del_prefixes.is_empty() {
                 // We need to use the old shard's DEL_PREFIXES_KEY to overwrite the new shard's
                 // DEL_PREFIXES_KEY. because the destroy_range compaction may have not
@@ -187,7 +191,7 @@ impl Engine {
             } else {
                 self.shards.insert(id, shard.clone());
             }
-            let all_files = shard.get_all_sst_files();
+            let all_files = shard.get_all_files();
             let all_col_files = shard.get_all_col_files();
             info!(
                 "split new shard {}, start {:x}, end {:x}, all files {:?}, all col_files: {:?}",
@@ -467,13 +471,15 @@ impl Engine {
         debug_assert_eq!(new_shard.range, new_shard.get_data().range);
 
         new_shard.parent_id = shard_id;
-        let all_files = new_shard.get_all_sst_files();
+        let all_files = new_shard.get_all_files();
+        let all_col_files = new_shard.get_all_col_files();
         info!(
-            "merged new shard {}, start {:x}, end {:x}, all files {:?}",
+            "merged new shard {}, start {:x}, end {:x}, all files {:?}, all columnar files {:?}",
             new_shard.tag(),
             new_shard.outer_start,
             new_shard.outer_end,
-            all_files
+            all_files,
+            all_col_files,
         );
         self.refresh_shard_states(&new_shard);
         self.shards.insert(shard_id, Arc::new(new_shard));
@@ -504,6 +510,14 @@ impl Engine {
         store_u64(
             &new_shard.estimated_kv_size,
             old_shard.get_estimated_kv_size(),
+        );
+        store_u64(
+            &new_shard.snap_version,
+            new_shard.get_base_version() + sequence,
+        );
+        store_u64(
+            &new_shard.col_snap_version,
+            old_shard.get_columnar_snap_version(),
         );
         new_shard
     }

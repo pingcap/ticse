@@ -13,7 +13,7 @@ use test_cloud_server::{
 use test_coprocessor::DagChunkSpliter;
 use tidb_query_datatype::{
     codec::{
-        table::{encode_common_handle_for_test, encode_row_key},
+        table::{encode_common_handle_row_key, encode_row_key},
         Datum,
     },
     expr::EvalContext,
@@ -51,7 +51,7 @@ fn test_coprocessor() {
     );
     let t2 = table_ids[1];
     let ddl_t2 = format!(
-        "create table t{} (c1 int, c2 varchar, c3 int, c4 varchar, pk(c3, c2))",
+        "create table t{} (c1 int, c2 varchar, c3 int, c4 varchar, c5 float, pk(c3, c2))",
         t2
     );
     let schema_t1 = test_cloud_server::copr::build_schema(&ddl_t1);
@@ -117,13 +117,17 @@ fn test_coprocessor() {
         );
     }
     let statements = vec![
-        ("select c1, c2, c3, c4 from t1", schema_t1.clone()),
-        ("select c3, c2 from t1", schema_t1.clone()),
-        ("select c3, c4 from t2", schema_t2.clone()),
-        ("select c2, c1 from t2", schema_t2.clone()),
+        (
+            format!("select c1, c2, c3, c4 from t{t1}"),
+            schema_t1.clone(),
+        ),
+        (format!("select c3, c2 from t{t1}"), schema_t1.clone()),
+        (format!("select c3, c4 from t{t2}"), schema_t2.clone()),
+        (format!("select c2, c1 from t{t2}"), schema_t2.clone()),
+        (format!("select c5 from t{t2}"), schema_t2.clone()),
     ];
     for (stmt, schema) in statements {
-        let dag = build_dag(stmt, &schema);
+        let dag = build_dag(&stmt, &schema);
         let tbl_id = schema.table_id;
         let dag_columns = dag
             .get_executors()
@@ -141,8 +145,8 @@ fn test_coprocessor() {
         let mut end_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let mut key_range = KeyRange::new();
         if schema.is_common_handle() {
-            start_key.extend_from_slice(&encode_common_handle_for_test(tbl_id, &[]));
-            end_key.extend_from_slice(&encode_common_handle_for_test(tbl_id, GLOBAL_SHARD_END_KEY));
+            start_key.extend_from_slice(&encode_common_handle_row_key(tbl_id, &[]));
+            end_key.extend_from_slice(&encode_common_handle_row_key(tbl_id, GLOBAL_SHARD_END_KEY));
         } else {
             start_key.extend_from_slice(&encode_row_key(tbl_id, 0));
             end_key.extend_from_slice(&encode_row_key(tbl_id, i64::MAX));

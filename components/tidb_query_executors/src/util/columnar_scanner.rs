@@ -6,6 +6,7 @@ use std::{
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, KeyMode, KvFormat};
+use async_trait::async_trait;
 use bytes::buf::Buf;
 use kvengine::table::columnar::{Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID};
 use kvproto::coprocessor::KeyRange;
@@ -16,13 +17,15 @@ use tidb_query_datatype::{
         data_type::{ChunkedVec, Enum, Real, VectorValue},
         mysql::{DecimalDecoder, Duration, JsonDecoder, Set, Time, VectorFloat32Decoder},
         table,
-        table::{encode_common_handle_for_test, encode_row_key, PREFIX_LEN},
+        table::{encode_common_handle_row_key, encode_row_key, PREFIX_LEN},
     },
     expr::EvalContext,
     EvalType, FieldTypeTp,
 };
 use tikv_util::buffer_vec::BufferVec;
-use tipb::ColumnInfo;
+use tipb::TableScan;
+
+use crate::util::AdvancedScanner;
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -52,7 +55,7 @@ impl ColumnarScanner {
             } else {
                 schema.columns[offset as usize].get_tp()
             };
-            let tp = FieldTypeTp::from_u8(col_tp as u8).unwrap();
+            let tp = FieldTypeTp::from_i32(col_tp).unwrap();
             let eval_type = EvalType::try_from(tp).unwrap();
             eval_types.push(eval_type);
         }
@@ -68,15 +71,18 @@ impl ColumnarScanner {
             _scan_backward_in_range: false,
         }
     }
+}
 
-    pub fn take_scanned_range(&mut self) -> IntervalRange {
+#[async_trait]
+impl AdvancedScanner for ColumnarScanner {
+    fn take_scanned_range(&mut self) -> IntervalRange {
         let mut range = IntervalRange::default();
         range.lower_inclusive = self.start_range.clone();
         let schema = self.reader.get_schema();
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
         let table_id = schema.table_id;
         let mut upper = if schema.is_common_handle() {
-            let end = encode_common_handle_for_test(
+            let end = encode_common_handle_row_key(
                 table_id,
                 self.working_end_handle.as_ref().unwrap_or(&vec![]),
             );
@@ -99,7 +105,7 @@ impl ColumnarScanner {
         range
     }
 
-    pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
+    async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
         let mut column_vec: Vec<LazyBatchColumn> = Vec::with_capacity(self.output_offsets.len());
         for &eval_type in &self.eval_types {
             let vec_val = LazyBatchColumn::decoded_with_capacity_and_tp(scan_rows, eval_type);
@@ -159,7 +165,7 @@ impl ColumnarScanner {
                     }
                     VectorValue::DateTime(cv) => {
                         let fsp = column_info.get_decimal() as i8;
-                        let time_type = FieldTypeTp::from_u8(column_info.get_tp() as u8)
+                        let time_type = FieldTypeTp::from_i32(column_info.get_tp())
                             .unwrap()
                             .try_into()
                             .unwrap();
@@ -228,12 +234,12 @@ impl ColumnarScanner {
     }
 }
 
-pub fn build_columnar_scanner(
+pub fn build_advanced_scanner(
     snap: Option<&kvengine::SnapAccess>,
     key_ranges: &[KeyRange],
-    column_info: &[ColumnInfo],
+    table_scan: &TableScan,
     start_ts: u64,
-) -> Option<ColumnarScanner> {
+) -> Option<Box<dyn AdvancedScanner>> {
     let snap = snap?;
     if key_ranges.len() != 1 {
         return None;
@@ -256,10 +262,10 @@ pub fn build_columnar_scanner(
             return None;
         }
     };
-    let mut reader = snap.new_columnar_mvcc_reader(table_id, column_info, start_ts)?;
+    let mut reader = snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)?;
     let mut output_offsets = vec![];
     let mut col_offset = 0;
-    for col in column_info.iter() {
+    for col in table_scan.get_columns() {
         if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
             output_offsets.push(-1);
         } else {
@@ -285,10 +291,10 @@ pub fn build_columnar_scanner(
         };
         reader.set_int_handle_range(start_handle, end_handle).ok()?;
     };
-    Some(ColumnarScanner::new(
+    Some(Box::new(ColumnarScanner::new(
         reader,
         output_offsets,
         keyspace_id,
         key_range.start.clone(),
-    ))
+    )))
 }

@@ -26,16 +26,24 @@ pub struct ShardMeta {
     pub id: u64,
     pub ver: u64,
     pub range: ShardRange,
-    // sequence is the raft log index of the applied change set.
-    // Should be updated and ONLY be updated when LSM is changed.
+
+    /// `seq` is the raft log index of the applied change set.
+    ///
+    /// Should be updated and ONLY be updated when LSM is changed.
     pub seq: u64,
     pub(crate) files: HashMap<u64, FileMeta>,
 
     pub(crate) properties: Properties,
     pub base_version: u64,
-    // data_sequence is the raft log index of data included in the latest L0 file.
+
+    /// `data_sequence` is the raft log index of data included in the latest L0
+    /// file.
+    ///
+    /// Note: if meta is not initial flushed, the data persisted log index
+    /// should be got from parent. Use `ShardMeta::data_persisted_log_index`.
     pub data_sequence: u64,
-    // max_ts is the max ts in all sst files.
+
+    /// `max_ts` is the max ts in all sst files.
     pub max_ts: u64,
     pub parent: Option<Box<ShardMeta>>,
     pub schema_file_id: u64,
@@ -128,6 +136,11 @@ impl ShardMeta {
 
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
+    }
+
+    #[inline]
+    pub fn initial_flushed(&self) -> bool {
+        self.parent.is_none()
     }
 
     pub fn new_split(
@@ -352,7 +365,7 @@ impl ShardMeta {
             );
             return true;
         }
-        if cs.has_initial_flush() && self.parent.is_none() {
+        if cs.has_initial_flush() && self.initial_flushed() {
             info!(
                 "{} skip duplicated initial flush, already flushed",
                 self.tag()
@@ -550,6 +563,7 @@ impl ShardMeta {
         info!("{} apply_initial_flush", self.tag();
             "prop" => ?new_meta.properties,
             "data_seq" => new_meta.data_sequence,
+            "columnar_snap_version" => new_meta.columnar_snap_version,
             "max_ts" => new_meta.max_ts);
         *self = new_meta;
     }
@@ -758,6 +772,7 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
+            meta.columnar_snap_version = old.columnar_snap_version;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
@@ -797,14 +812,15 @@ impl ShardMeta {
             let new_flushed_l0s: Vec<u64> = self
                 .files
                 .iter()
-                .filter(|(id, fm)| fm.get_level() == 0 && !comp.row_l0s.contains(id))
+                .filter(|(id, fm)| {
+                    fm.get_level() == 0 && fm.is_sst_file() && !comp.row_l0s.contains(id)
+                })
                 .map(|(id, _)| *id)
                 .collect();
             self.unconverted_l0s.extend(new_flushed_l0s);
         }
         if comp.snap_version == 0 {
             self.schema_file_id = 0;
-            self.schema_file_ver = 0;
             self.columnar_snap_version = 0;
             self.unconverted_l0s.clear();
         } else {
@@ -942,6 +958,13 @@ impl ShardMeta {
         self.base_version + self.data_sequence
     }
 
+    pub fn data_persisted_log_index(&self) -> u64 {
+        match &self.parent {
+            Some(parent) if parent.id == self.id => parent.data_sequence,
+            _ => self.data_sequence,
+        }
+    }
+
     pub fn prepare_merge(&mut self, sequence: u64) {
         let parent = self.clone();
         self.ver += 1;
@@ -1036,12 +1059,13 @@ impl ShardMeta {
 
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
         let tag = self.tag();
+        let current_seq = self.txn_file_locks.seq();
 
         debug_assert!(
-            self.txn_file_locks.seq() < log_index,
+            current_seq < log_index,
             "{} duplicated merge txn file ref, seq {}, log_index {}, wb_ref {:?}",
             tag,
-            self.txn_file_locks.seq(),
+            current_seq,
             log_index,
             wb_ref
         );
@@ -1051,11 +1075,12 @@ impl ShardMeta {
                 .insert(log_index, wb_ref.start_ts, wb_ref.get_lock_val_prefix());
         } else {
             let existed = self.txn_file_locks.remove(log_index, wb_ref.start_ts);
-            debug_assert!(
-                existed,
-                "{} unexpected txn not existed, wb_ref {:?}, log_index {}, current locks {:?}",
-                tag, wb_ref, log_index, self.txn_file_locks
-            );
+            if !existed {
+                warn!(
+                    "{} unexpected txn not existed, wb_ref {:?}, log_index {}, last_seq {}, current locks {:?}",
+                    tag, wb_ref, log_index, current_seq, self.txn_file_locks
+                );
+            }
         }
         debug!("{} ShardMeta merge txn file ref", tag;
             "wb_ref" => ?wb_ref,
@@ -1127,6 +1152,14 @@ impl FileMeta {
         self.level == 0 || self.cf == LOCK_CF as i8
     }
 
+    pub fn is_schema_file(&self) -> bool {
+        self.file_type == FileType::Schema
+    }
+
+    pub fn is_sst_file(&self) -> bool {
+        self.file_type == FileType::Sst
+    }
+
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
         Self::new(
             -1,
@@ -1174,6 +1207,10 @@ impl FileMeta {
             table.get_biggest(),
             0,
         )
+    }
+
+    pub fn from_schema_meta() -> Self {
+        Self::new(0, 0, FileType::Schema, &[], &[], 0)
     }
 }
 

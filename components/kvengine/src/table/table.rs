@@ -117,6 +117,7 @@ impl From<u8> for ChecksumType {
             2 => ChecksumType::Crc32,
             _ => {
                 error!("unknown checksum type {}", v);
+                debug_assert!(false, "unknown checksum type {}", v);
                 ChecksumType::None
             }
         }
@@ -554,6 +555,7 @@ impl Deref for InnerKey<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct OwnedInnerKey {
     inner: bytes::Bytes,
 }
@@ -575,6 +577,10 @@ impl OwnedInnerKey {
 
     pub fn into_inner(self) -> bytes::Bytes {
         self.inner
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.inner.to_vec()
     }
 }
 

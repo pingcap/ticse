@@ -48,7 +48,7 @@ use crate::{
             GLOBAL_COMMON_HANDLE_END,
         },
         file::{File, InMemFile, LocalFile},
-        sstable::{self, builder::TableBuilderOptions, L0Builder, SsTable},
+        sstable::{self, builder::TableBuilderOptions, BlockCache, L0Builder, SsTable},
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
     Error::{
@@ -1044,7 +1044,29 @@ impl Engine {
         let mut smallest = data.l0_tbls[0].smallest();
         let mut biggest = data.l0_tbls[0].biggest();
         let mut estimated_blob_size = 0;
+        let columnar_snap_version = shard.get_columnar_snap_version();
+        let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
         for l0 in &data.l0_tbls {
+            // Skip unconverted l0s.
+            // After region merge there may have l0s with l0.version() <
+            // columnar_snap_version already converted exists and will not be added
+            // to unconverted_l0s. So we need check the unconverted_l0s and
+            // assert the l0.version().
+            if unconverted_l0s.contains(&l0.id()) {
+                info!("{} skip unconverted l0 {}", tag, l0.id());
+                assert!(
+                    l0.version() > columnar_snap_version,
+                    "{} unconverted l0 {} snap_version: {} columnar_snap_version: {} l0 version: {}, unconverted_l0s: {:?}",
+                    tag,
+                    l0.id(),
+                    shard.get_snap_version(),
+                    columnar_snap_version,
+                    l0.version(),
+                    data.get_unconverted_l0s()
+                );
+                continue;
+            }
+
             if smallest > l0.smallest() {
                 smallest = l0.smallest();
             }
@@ -1057,6 +1079,14 @@ impl Engine {
                     - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
             }
             total_size += l0.size();
+        }
+        if l0_tbls.is_empty() {
+            store_bool(&shard.compacting, false);
+            info!(
+                "{} trigger_l0_compaction, none l0 table after filtering",
+                tag
+            );
+            return None;
         }
 
         for cf in 0..NUM_CFS {
@@ -1128,8 +1158,27 @@ impl Engine {
             return None;
         }
         let mut move_down_l0s = vec![];
+        let columnar_snap_version = shard.get_columnar_snap_version();
+        let tag = shard.tag();
+        let unconverted_l0s: HashSet<u64> =
+            shard_data.get_unconverted_l0s().iter().cloned().collect();
         for (i, l0_tbl) in shard_data.l0_tbls.iter().enumerate() {
             if !l0_tbl.is_write_cf_only() {
+                continue;
+            }
+            // Avoid unconverted l0s compaction.
+            if unconverted_l0s.contains(&l0_tbl.id()) {
+                info!("{} skip unconverted l0 {}", tag, l0_tbl.id());
+                assert!(
+                    l0_tbl.version() > columnar_snap_version,
+                    "{} unconverted l0 {} snap_version: {} columnar_snap_version: {} l0 version: {}, unconverted_l0s: {:?}",
+                    tag,
+                    l0_tbl.id(),
+                    shard.get_snap_version(),
+                    columnar_snap_version,
+                    l0_tbl.version(),
+                    shard_data.get_unconverted_l0s()
+                );
                 continue;
             }
             let l0_write_cf_tbl = l0_tbl.get_cf(WRITE_CF).as_ref().unwrap();
@@ -1159,6 +1208,7 @@ impl Engine {
             move_down_l0s.push(table_create);
         }
         if move_down_l0s.is_empty() {
+            info!("{} no l0 to move down", tag);
             return None;
         }
         let mut cs = new_change_set(shard.id, shard.ver);
@@ -1188,6 +1238,7 @@ impl Engine {
         let lower_level = &scf.levels[level];
         if upper_level.tables.len() == 0 {
             store_bool(&shard.compacting, false);
+            info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
         let shard_bound = shard.data_bound();
@@ -1234,6 +1285,7 @@ impl Engine {
         }
         if upper_left_idx == upper_right_idx {
             store_bool(&shard.compacting, false);
+            info!("{} no candidate for l1_plus_compaction", tag);
             return None;
         }
         // Expand to left to include more tops as long as the ratio doesn't decrease and
@@ -1420,10 +1472,6 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        if data.col_levels.levels.iter().all(|l| l.files.is_empty()) {
-            store_bool(&shard.compacting, false);
-            return None;
-        }
         let mut old_columnar_tables = vec![];
         data.col_levels.levels.iter().for_each(|l| {
             l.files.iter().for_each(|f| {
@@ -1450,6 +1498,7 @@ impl Engine {
         let tag = shard.tag();
         let data = shard.get_data();
         if data.col_levels.unconverted_l0s.is_empty() {
+            info!("{} no unconverted l0s to convert to columnar", tag);
             store_bool(&shard.compacting, false);
             return None;
         }
@@ -1932,7 +1981,7 @@ fn files_to_l0_tables(
     files
         .into_iter()
         .map(|f| {
-            sstable::L0Table::new(f, None, false, encryption_key.clone())
+            sstable::L0Table::new(f, BlockCache::None, false, encryption_key.clone())
                 .unwrap()
                 .unwrap()
         })
@@ -1945,7 +1994,7 @@ fn files_to_tables(
 ) -> Vec<sstable::SsTable> {
     files
         .into_iter()
-        .map(|f| sstable::SsTable::new(f, None, encryption_key.clone()).unwrap())
+        .map(|f| sstable::SsTable::new(f, BlockCache::None, encryption_key.clone()).unwrap())
         .collect()
 }
 
@@ -2297,9 +2346,10 @@ fn compact_destroy_range(
         deletes.push(delete);
         let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest) = if level == 0 {
-            let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
-                .unwrap()
-                .unwrap();
+            let t =
+                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
+                    .unwrap()
+                    .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -2329,7 +2379,8 @@ fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
         } else {
-            let t = sstable::SsTable::new(file, None, ctx.encryption_key.clone()).unwrap();
+            let t =
+                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2551,9 +2602,10 @@ fn compact_truncate_ts(
         deletes.push(delete);
 
         let (data, smallest, biggest) = if level == 0 {
-            let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
-                .unwrap()
-                .unwrap();
+            let t =
+                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
+                    .unwrap()
+                    .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -2583,7 +2635,8 @@ fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
         } else {
-            let t = sstable::SsTable::new(file, None, ctx.encryption_key.clone()).unwrap();
+            let t =
+                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2802,9 +2855,10 @@ fn compact_trim_over_bound(
         deletes.push(delete);
 
         let (data, smallest, biggest) = if level == 0 {
-            let t = sstable::L0Table::new(file, None, false, ctx.encryption_key.clone())
-                .unwrap()
-                .unwrap();
+            let t =
+                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
+                    .unwrap()
+                    .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -2832,7 +2886,8 @@ fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest())
         } else {
-            let t = sstable::SsTable::new(file, None, ctx.encryption_key.clone()).unwrap();
+            let t =
+                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2899,7 +2954,7 @@ fn compact_trim_over_bound_for_columnar(
     let req = &ctx.req;
     let dfs = &ctx.dfs;
     assert!(!files.is_empty());
-    assert_eq!(files.len(), req.file_ids.len());
+    assert!(files.len() <= req.file_ids.len());
 
     let opts = dfs::Options::default()
         .with_shard(req.shard_id, req.shard_ver)
@@ -3623,7 +3678,9 @@ fn compact_table_for_columnar(
     allocate_id: &mut dyn FnMut() -> u64,
 ) -> Result<()> {
     let fs = &ctx.dfs;
-    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let mut block = Block::new(schema);
     let mut res = reader.read_block(&mut block, columnar_config.pack_max_row_count)?;
     let mut row_count = 0;
@@ -3888,7 +3945,9 @@ fn convert_row_file_to_columnar_file(
         .map(|(_, id)| *id)
         .collect();
     ret.set_row_l0s(row_l0s);
-    let opts = dfs::Options::default().with_type(FileType::Schema);
+    let opts = dfs::Options::default()
+        .with_type(FileType::Schema)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let runtime = ctx.dfs.get_runtime();
     let schema_file_id = columnar_compaction.schema_file_id;
     let schema_file_data = runtime.block_on(ctx.dfs.read_file(schema_file_id, opts))?;
@@ -4011,7 +4070,9 @@ fn compact_columnar_l0_files(
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
-    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let tbl_changes = ret.mut_columnar_change();
     let col_file_ids: Vec<u64> = columnar_compaction
         .source_columnar_files
@@ -4136,7 +4197,9 @@ fn compact_columnar_l1_files(
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
-    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let tbl_changes = ret.mut_columnar_change();
     let (l1_col_file_ids, l2_col_file_ids): (Vec<u64>, Vec<u64>) = columnar_compaction
         .source_columnar_files

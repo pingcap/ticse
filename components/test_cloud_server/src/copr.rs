@@ -9,7 +9,7 @@ use tidb_query_datatype::{
     codec::{
         datum::encode_key,
         row::v2::encoder_for_test::{Column, RowEncoder},
-        table::{encode_common_handle_for_test, encode_row_key},
+        table::{encode_common_handle_row_key, encode_row_key},
         Datum,
     },
     expr::EvalContext,
@@ -118,7 +118,7 @@ pub fn build_row_key(
             handle_datums.push(col_val_datum(col, i));
         }
         let common_handle = encode_key(ctx, &handle_datums).unwrap();
-        let row_key = encode_common_handle_for_test(schema.table_id, &common_handle);
+        let row_key = encode_common_handle_row_key(schema.table_id, &common_handle);
         key.extend_from_slice(&row_key);
     } else {
         key.extend_from_slice(&encode_row_key(schema.table_id, i as i64));
@@ -189,6 +189,7 @@ pub fn build_dag(select: &str, schema: &Schema) -> tipb::DagRequest {
     let mut tbl_scan = TableScan::default();
     tbl_scan.set_table_id(schema.table_id);
     tbl_scan.set_columns(columns.into());
+    tbl_scan.set_primary_column_ids(schema.pk_col_ids.clone());
     exec.set_tbl_scan(tbl_scan);
     let mut dag = tipb::DagRequest::new();
     dag.set_executors(vec![exec].into());
