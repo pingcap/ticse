@@ -385,7 +385,7 @@ impl GcWorker {
                 .filter_map(|obj| {
                     self.s3fs
                         .try_parse_all_file_id(&obj.key)
-                        .map(|file_id| S3Object::from_list_object_content(file_id, obj))
+                        .map(|(file_id, _)| S3Object::from_list_object_content(file_id, obj))
                         .filter(|obj| obj.last_modified < start_time)
                 })
                 .collect::<Vec<_>>();

@@ -649,6 +649,7 @@ impl Shard {
         let mut files = data.get_all_sst_files();
         files.extend(data.get_txn_chunks());
         files.extend(data.get_all_col_files());
+        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
         files
     }
 
@@ -1219,7 +1220,7 @@ impl fmt::Debug for ShardData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardData")
             .field("range", &self.range)
-            .field("files", &self.get_all_sst_files())
+            .field("sst_files", &self.get_all_sst_files())
             .field("txn_chunks", &self.get_txn_chunks())
             .field("columnar_files", &self.get_all_columnar_files())
             .field("mem_table_max_ts", &self.get_mem_table_max_ts())
