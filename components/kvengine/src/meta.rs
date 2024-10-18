@@ -1,6 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::max, collections::HashMap, iter::Iterator};
+use std::{
+    cmp::max,
+    collections::{HashMap, HashSet},
+    iter::Iterator,
+};
 
 use api_version::{
     api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
@@ -8,7 +12,7 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
-use kvenginepb::{SchemaMeta, TxnFileRef};
+use kvenginepb::{SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
 use slog_global::*;
 use util::TxnFileRefExt as _;
@@ -807,6 +811,19 @@ impl ShardMeta {
                     new_shard.files.insert(*fid, fm.clone());
                 }
             }
+            for vec_idx in &old.vector_indexes {
+                let mut files = vec![];
+                for vec_file in vec_idx.get_files() {
+                    if new_shard_bound.overlap_bound(vec_file.data_bound()) {
+                        files.push(vec_file.clone());
+                    }
+                }
+                if !files.is_empty() {
+                    let mut new_vec_idx = vec_idx.clone();
+                    new_vec_idx.set_files(files.into());
+                    new_shard.vector_indexes.push(new_vec_idx);
+                }
+            }
         }
         new_shards
     }
@@ -1037,7 +1054,9 @@ impl ShardMeta {
 
             // clear all files if exists
             parent.files.clear();
+            parent.vector_indexes.clear();
             self.files.clear();
+            self.vector_indexes.clear();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
         }
@@ -1047,6 +1066,9 @@ impl ShardMeta {
             }
             for (&id, source_file) in &source.files {
                 self.files.insert(id, source_file.clone());
+            }
+            for vec_idx in &source.vector_indexes {
+                self.merge_vector_index(vec_idx);
             }
 
             // `inner_key_off` will be different when merge regions of different keyspaces.
@@ -1089,6 +1111,23 @@ impl ShardMeta {
         self.data_sequence = sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+    }
+
+    fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
+        if let Some(old_idx) = self.vector_indexes.iter_mut().find(|v| {
+            v.table_id == vec_idx.table_id
+                && v.index_id == vec_idx.table_id
+                && v.col_id == vec_idx.col_id
+        }) {
+            let old_file_ids: HashSet<u64> = old_idx.files.iter().map(|f| f.id).collect();
+            for file in vec_idx.files.iter() {
+                if !old_file_ids.contains(&file.id) {
+                    old_idx.files.push(file.clone());
+                }
+            }
+        } else {
+            self.vector_indexes.push(vec_idx.clone());
+        }
     }
 
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
