@@ -60,7 +60,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::{
     ia::{
-        file_segment::EvictTask,
+        manager::{EvictTask, MoveMainTask, WorkerTask},
         types::{FileSegmentIdent, FileSegmentInfo, FileSegmentQueueGuard},
     },
     table::{Error, Result},
@@ -69,7 +69,7 @@ use crate::{
 /// Lifecycle of a segment:
 /// Null -> Small -> Main -> ToEvict -> Null
 #[repr(u8)]
-#[derive(Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub(crate) enum FifoItemPos {
     #[default]
     Null, // The item is newly created of has been dropped.
@@ -100,47 +100,47 @@ impl FifoItem {
     }
 }
 
-type OnEnqueueCallback = Box<dyn FnOnce() + Send>;
-
 pub(crate) struct S3Fifo {
-    main_queue: Queue,
     small_queue: Queue,
+    main_queue: Queue,
     ghost_queue: Vec<Mutex<Option<FileSegmentIdent>>>,
-    pub(crate) evict_tx: mpsc::Sender<EvictTask>,
+    pub(crate) worker_tx: mpsc::Sender<WorkerTask>,
+
+    /// Whether to notify that an item is moved from small to main queue.
+    notify_items_move_to_main: bool,
 
     /// Minimum interval to update `FileSegmentQueueInfo.freq`.
     freq_update_interval: Duration,
 }
 
 impl S3Fifo {
-    /// `queue_len` is the length of Fifo queue. Currently it is used to
-    /// calculate length of ghost queue. Normally it can be `capacity /
-    /// average item size`.
     pub(crate) fn new(
-        capacity: i64,
-        queue_len: usize,
-        evict_tx: mpsc::Sender<EvictTask>,
+        small_cap: i64,
+        main_cap: i64,
+        avg_item_size: i64,
+        worker_tx: mpsc::Sender<WorkerTask>,
+        notify_items_move_to_main: bool,
         freq_update_interval: Duration,
     ) -> Self {
-        let small_cap = capacity / 10;
-        let small_len = queue_len / 10;
+        let main_queue_len = main_cap / avg_item_size;
         let mut ghost_queue = vec![];
-        ghost_queue.resize_with(queue_len - small_len, || Mutex::new(None));
+        ghost_queue.resize_with(main_queue_len as usize, || Mutex::new(None));
         Self {
-            main_queue: Queue::new(capacity - small_cap),
             small_queue: Queue::new(small_cap),
+            main_queue: Queue::new(main_cap),
             ghost_queue,
-            evict_tx,
+            worker_tx,
+            notify_items_move_to_main,
             freq_update_interval,
         }
     }
 
-    /// `on_enqueue` will not be invoked if the item is already in the queue.
+    /// `on_enqueue` will NOT be invoked if the item is already in the queue.
     pub(crate) async fn read(
         &self,
         item: FifoItem,
-        on_enqueue: Option<OnEnqueueCallback>,
-    ) -> Result<()> {
+        on_enqueue: Option<impl FnOnce() + Send>,
+    ) -> Result<FifoItemPos> {
         let ident = item.ident.clone();
         debug!("fifo.read"; "ident" => %ident);
         if item.ident.size() > self.small_queue.capacity() as u64 {
@@ -151,28 +151,31 @@ impl S3Fifo {
             )));
         }
         let mut queue_info = item.segment.lock_queue_info().await;
-        if matches!(queue_info.pos, FifoItemPos::Main | FifoItemPos::Small) {
+        let pos = if matches!(queue_info.pos, FifoItemPos::Main | FifoItemPos::Small) {
             let now = UnixSecs::now().into_inner();
             if now.saturating_sub(queue_info.access_time) >= self.freq_update_interval.as_secs() {
                 queue_info.freq = cmp::min(queue_info.freq + 1, 3);
                 queue_info.access_time = now;
             }
+            queue_info.pos
         } else {
             queue_info.freq = 0;
             if self.is_in_ghost(&item.ident).await {
                 self.insert_main(item, queue_info, on_enqueue).await;
+                FifoItemPos::Main
             } else {
                 self.insert_small(item, queue_info, on_enqueue).await;
+                FifoItemPos::Small
             }
-        }
-        Ok(())
+        };
+        Ok(pos)
     }
 
     async fn insert_small(
         &self,
         item: FifoItem,
         mut queue_info: FileSegmentQueueGuard,
-        on_enqueue: Option<OnEnqueueCallback>,
+        on_enqueue: Option<impl FnOnce() + Send>,
     ) {
         let ident = item.ident.clone();
         queue_info.pos = FifoItemPos::Small;
@@ -188,6 +191,7 @@ impl S3Fifo {
     async fn evict_small(&self, ident: FileSegmentIdent) {
         debug!("fifo.evict_small"; "for" => %ident);
         let mut evicted_items = vec![];
+        let mut move_main_items = vec![];
 
         while self.small_queue.is_oversize() {
             let Some(tail) = self.small_queue.pop() else {
@@ -201,7 +205,11 @@ impl S3Fifo {
                 "queue_info" => ?queue_info,
                 "for" => %ident);
             if queue_info.freq > 1 {
-                self.insert_main(tail, queue_info, None).await;
+                self.insert_main(tail.clone(), queue_info, None::<fn()>)
+                    .await;
+                if self.notify_items_move_to_main {
+                    move_main_items.push(tail);
+                }
             } else {
                 self.insert_ghost(tail.ident.clone()).await;
                 queue_info.pos = FifoItemPos::ToEvict;
@@ -210,8 +218,12 @@ impl S3Fifo {
         }
 
         if !evicted_items.is_empty() {
-            debug!("fifo.evict_small send evict items"; "for" => %ident, "items" => ?evicted_items);
-            self.send_evict_items(evicted_items).await;
+            debug!("fifo.evict_small notify evict items"; "for" => %ident, "items" => ?evicted_items);
+            self.notify_evict_items(evicted_items).await;
+        }
+        if !move_main_items.is_empty() {
+            info!("fifo.evict_small notify move main items"; "for" => %ident, "items" => ?move_main_items);
+            self.notify_move_main_items(move_main_items).await;
         }
     }
 
@@ -219,7 +231,7 @@ impl S3Fifo {
         &self,
         item: FifoItem,
         mut queue_info: FileSegmentQueueGuard,
-        on_enqueue: Option<OnEnqueueCallback>,
+        on_enqueue: Option<impl FnOnce() + Send>,
     ) {
         debug!("fifo.insert_main"; "ident" => %item.ident);
         let ident = item.ident.clone();
@@ -259,7 +271,7 @@ impl S3Fifo {
 
         if !evicted_items.is_empty() {
             debug!("fifo.evict_main send evicted items"; "for" => %ident, "items" => ?evicted_items);
-            self.send_evict_items(evicted_items).await;
+            self.notify_evict_items(evicted_items).await;
         }
     }
 
@@ -280,9 +292,23 @@ impl S3Fifo {
         *guard = Some(ident);
     }
 
-    async fn send_evict_items(&self, items: Vec<FifoItem>) {
-        if let Err(err) = self.evict_tx.send(EvictTask { items, cb: None }).await {
+    async fn notify_evict_items(&self, items: Vec<FifoItem>) {
+        if let Err(err) = self
+            .worker_tx
+            .send(WorkerTask::Evict(EvictTask { items, cb: None }))
+            .await
+        {
             warn!("failed to send evict items to channel"; "err" => ?err);
+        }
+    }
+
+    async fn notify_move_main_items(&self, items: Vec<FifoItem>) {
+        if let Err(err) = self
+            .worker_tx
+            .send(WorkerTask::MoveMain(MoveMainTask { items }))
+            .await
+        {
+            warn!("failed to send move main items to channel"; "err" => ?err);
         }
     }
 }

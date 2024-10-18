@@ -3,7 +3,7 @@
 // TODO: remote this
 #![allow(dead_code)]
 
-use std::{fmt, hash::Hash, ops, sync::Arc};
+use std::{assert_matches::debug_assert_matches, fmt, hash::Hash, ops, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -71,17 +71,78 @@ impl fmt::Debug for FileSegmentIdent {
     }
 }
 
+/// `LocalStorePos` indicates the position of local store where the segment is
+/// saved.
+///
+/// Note that this position may NOT be consistent with the segment position in
+/// queue. Normally the position in local store is updated later than position
+/// in queue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LocalStorePos {
+    /// `Unknown`: When the segment has been in queue, but not saved to local
+    /// store yet. The segment data can be retrieved from
+    /// `FileSegmentStatus.data`.
+    Unknown,
+    SmallStore,
+    MainStore,
+}
+
 /// The status of a file segment to indicate whether it's cached (in local
 /// disk/memory).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileSegmentStatus {
-    pub cached: bool,
+    cached: Option<LocalStorePos>,
+
+    /// The data of the segment. When it's `Some`, it means that data has
+    /// been downloaded from remote, but not yet written to local store.
+    data: Option<Bytes>,
+}
+
+impl FileSegmentStatus {
+    pub fn set_unknown(&mut self, data: Bytes) {
+        self.cached = Some(LocalStorePos::Unknown);
+        self.data = Some(data);
+    }
+
+    pub fn set_local_pos(&mut self, local_pos: LocalStorePos) {
+        debug_assert_matches!(
+            local_pos,
+            LocalStorePos::SmallStore | LocalStorePos::MainStore,
+            "invalid local store pos: {:?}",
+            local_pos
+        );
+        self.cached = Some(local_pos);
+        self.data = None;
+    }
+
+    pub fn set_not_cached(&mut self) {
+        self.cached = None;
+        self.data = None;
+    }
+
+    pub fn get_cached(&self) -> Option<LocalStorePos> {
+        self.cached
+    }
+
+    pub fn get_cached_data(&self) -> Option<&Bytes> {
+        let data = self.data.as_ref()?;
+        debug_assert_matches!(self.cached, Some(LocalStorePos::Unknown));
+        Some(data)
+    }
+
+    /// Return in which local store the segment is cached.
+    pub fn get_cached_local_store(&self) -> Option<LocalStorePos> {
+        match self.cached? {
+            pos @ LocalStorePos::SmallStore | pos @ LocalStorePos::MainStore => Some(pos),
+            LocalStorePos::Unknown => None,
+        }
+    }
 }
 
 pub(crate) type FileSegmentGuard = OwnedMutexGuard<FileSegmentStatus>;
 
 /// The information of a file segment in the queue.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct FileSegmentQueueInfo {
     pub(crate) freq: u8,
     pub(crate) access_time: u64,
