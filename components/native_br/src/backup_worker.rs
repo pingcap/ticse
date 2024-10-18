@@ -8,6 +8,7 @@ use tikv_util::{
     config::ReadableDuration,
     debug, error, info,
     retry::try_wait_result_async,
+    warn,
     worker::{Builder as WorkerBuilder, Runnable, RunnableWithTimer, Scheduler, Worker},
 };
 
@@ -68,7 +69,10 @@ impl BackupWorker {
             BackupTask::InstantBackup { cb }
         };
         self.scheduler.schedule(task).unwrap();
-        fut.await.unwrap().map_err(|e| e.into())
+        fut.await.unwrap().map_err(|e| {
+            warn!("instant backup failed"; "error" => ?e);
+            e.into()
+        })
     }
 
     pub async fn instant_backup_with_retry(
@@ -82,7 +86,7 @@ impl BackupWorker {
             timeout,
             || Duration::from_millis(500),
         )
-            .await
+        .await
     }
 }
 

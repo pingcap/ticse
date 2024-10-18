@@ -505,7 +505,8 @@ pub fn need_full_backup(err: &Error) -> bool {
 
 async fn connect_etcd(config: &BackupConfig) -> Result<etcd_client::Client> {
     let option = generate_etcd_connect_opt(&config.security).unwrap();
-    etcd_client::Client::connect(&config.pd.endpoints, Some(option)).await
+    etcd_client::Client::connect(&config.pd.endpoints, Some(option))
+        .await
         .map_err(|err| {
             warn!("connect etcd failed"; "err" => ?err);
             Error::EtcdError(err)
@@ -529,7 +530,7 @@ async fn backup_pd_keyspace_meta(
                 backoff
             },
         )
-            .await?
+        .await?
     };
 
     let old_revision = cluster_backup_meta.meta_revision;
