@@ -104,7 +104,7 @@ impl FileSegmentManagerCore {
                 footer_info.file_id,
                 Some(|| drop(guard)),
             )
-                .await
+            .await
             {
                 Ok((local_info, footer)) => {
                     debug_assert_eq!(local_info, footer_info);
@@ -146,9 +146,7 @@ impl FileSegmentManagerCore {
     async fn drop_footer_from_local(&self, file_id: u64) -> Result<()> {
         let mut guard = self.footers.get_locked(file_id).await;
         if let Some(footer_info) = guard.clone() {
-            let res = footer_info
-                .drop_from_local(self.store.clone())
-                .await;
+            let res = footer_info.drop_from_local(self.store.clone()).await;
             *guard = None;
 
             if let Err(err) = res.as_ref() {
