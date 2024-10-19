@@ -245,15 +245,12 @@ impl Stats {
     fn append(&mut self, mut stats: Stats) {
         self.all_stat.append(stats.all_stat);
         for (ftype, stat) in stats.file_stat.drain() {
-            self.file_stat
-                .entry(ftype)
-                .or_insert_with(ObjectStat::default)
-                .append(stat);
+            self.file_stat.entry(ftype).or_default().append(stat);
         }
         for (ftype, stat) in stats.in_used_file_stat.drain() {
             self.in_used_file_stat
                 .entry(ftype)
-                .or_insert_with(ObjectStat::default)
+                .or_default()
                 .append(stat);
         }
         self.wal_stat.append(stats.wal_stat);
