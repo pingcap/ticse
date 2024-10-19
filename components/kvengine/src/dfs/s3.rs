@@ -775,7 +775,7 @@ impl S3FsCore {
         target_storage_class: Option<&str>,
     ) -> Result<(), dfs::Error> {
         let target_tagging = Tagging::new_single_deleted();
-        self.copy_object(&key, &key, Some(&target_tagging), target_storage_class)
+        self.copy_object(key, key, Some(&target_tagging), target_storage_class)
             .await
     }
 
