@@ -91,11 +91,13 @@ pub struct DfsGcArgs {
     pub start_time_safe_interval: ReadableDuration,
 
     /// File types whitelist, only files with these file types will be GCed.
-    #[clap(long, default_value = "[sst]")]
+    /// Use `,` to separate multiple file types. E.g. "sst,txn".
+    #[clap(long, value_delimiter = ',', default_value = "sst")]
     pub file_types_whitelist: Vec<String>,
 
     /// File types dry-run, which will only be logically but NOT permanently
     /// removed.
+    /// Use `,` to separate multiple file types. E.g. "sst,txn".
     #[clap(long)]
     pub file_types_dry_run: Vec<String>,
 
