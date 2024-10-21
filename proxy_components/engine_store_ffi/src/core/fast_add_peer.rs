@@ -607,7 +607,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             snap.mut_l0_creates().push(l0_create);
         }
         {
-            serverless_extra.mutate_snap(region_id, &mut change_set);.
+            serverless_extra.mutate_snap(region_id, &mut change_set);
         }
         let snap_data = encode_snap_data(&new_region, &change_set);
         pb_snapshot.set_data(snap_data);
