@@ -611,7 +611,7 @@ impl BackupReader {
                 tag,
                 self.s3fs.clone(),
                 meta.to_change_set(),
-                false,
+                true,
                 &self.master_key,
                 BlockCache::None,
                 None,
