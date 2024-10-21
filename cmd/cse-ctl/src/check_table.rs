@@ -202,9 +202,14 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
             RESOLVE_LOCKS_BATCH_SIZE,
             cluster.get_shard_meta_getter(),
         );
-        let resolved_locks = rt.block_on(lock_resolver.resolve_locks()).unwrap_or_else(|err| {
-            panic!("check table: resolve locks failed, keyspace {}, err {:?}", keyspace_id, err);
-        });
+        let resolved_locks = rt
+            .block_on(lock_resolver.resolve_locks())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "check table: resolve locks failed, keyspace {}, err {:?}",
+                    keyspace_id, err
+                );
+            });
         info!(
             "{} resolve {} locks / {} lock_txn_files of shards {:?}",
             cluster.tag(),
