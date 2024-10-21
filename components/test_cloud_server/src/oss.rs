@@ -267,9 +267,10 @@ impl ObjectStorageService {
             start,
             end
         );
-        let res = if let Ok(mut file) = File::open(file_path).await {
+        let res = if let Ok(mut file) = File::open(&file_path).await {
             ctx.do_delay().await;
 
+            let file_len = file.metadata().await?.len();
             let (body, content_range) = match (start, end) {
                 (None, None) => {
                     let stream = FramedRead::new(file, BytesCodec::new());
@@ -321,6 +322,17 @@ impl ObjectStorageService {
             if let Some(content_range) = content_range {
                 resp = resp.header("Content-Range", content_range);
             }
+            let body_bytes = hyper::body::to_bytes(body).await?;
+            let body_len = body_bytes.len();
+            let body = Body::from(body_bytes);
+            info!(
+                "handle_get_object: file_path {}, file_len: {}, body_length: {}, range [{:?}, {:?})",
+                file_path.to_str().unwrap(),
+                file_len,
+                body_len,
+                start,
+                end
+            );
             resp.status(StatusCode::OK).body(body).unwrap()
         } else {
             info!("handle_get_object: path not found: {}", parts.uri.path());
