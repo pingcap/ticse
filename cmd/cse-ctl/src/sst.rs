@@ -235,17 +235,26 @@ pub fn execute_scan_bad_table(args: ScanBadTableFileArgs) {
         .build()
         .unwrap();
     if args.local.is_dir() {
-        let mut handles = vec![];
-        let read_dir = fs::read_dir(args.local).ctx("read_dir").unwrap();
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            let h = rt.spawn_blocking(move || handle_table_file(&path));
-            handles.push(h);
-        }
+        let handles = iterate_dir(&args.local, &rt);
         rt.block_on(join_all(handles));
     } else {
         eprintln!("{} is not a directory", args.local.display());
     }
+}
+
+fn iterate_dir(path: &Path, rt: &tokio::runtime::Runtime) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut handles = vec![];
+    let read_dir = fs::read_dir(path).ctx("read_dir").unwrap();
+    for entry in read_dir.flatten() {
+        let sub_path = entry.path();
+        if sub_path.is_dir() {
+            handles.extend(iterate_dir(&sub_path, rt));
+        } else {
+            let h = rt.spawn_blocking(move || handle_table_file(&sub_path));
+            handles.push(h)
+        }
+    }
+    handles
 }
 
 fn handle_table_file(path: &Path) {
