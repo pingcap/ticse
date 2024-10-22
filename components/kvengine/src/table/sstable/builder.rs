@@ -467,7 +467,7 @@ impl Footer {
     /// Note:
     ///
     /// - As L0 tables also use the `MAGIC_NUMBER` as magic, L1+ SST tables
-    ///   should be checked first.
+    ///   should be checked first when detecting SST type.
     ///
     /// - The correctness depends on the `table_format_version` field, which is
     ///   not very reliable as it's overlapped with `num_cfs` field of L0

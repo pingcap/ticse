@@ -110,10 +110,6 @@ pub fn execute_show_sst(args: ShowSstArgs) {
     }
     config.dfs.override_from_env();
 
-    let tag = match &args.local {
-        Some(local) => local.to_string_lossy().to_string(),
-        None => args.id.to_string(),
-    };
     let data = match args.local {
         Some(local) => get_file_data_from_local(&local),
         None => get_file_data_from_dfs(args.id, config),
@@ -123,23 +119,21 @@ pub fn execute_show_sst(args: ShowSstArgs) {
     match sst_type {
         SstType::L0 => {
             let l0 = L0Table::new(file, BlockCache::None, false, None)
-                .unwrap_or_else(|err| panic!("failed to load L0 table: {}: {:?}", tag, err))
+                .unwrap()
                 .unwrap();
             print_l0_table(&l0);
         }
         SstType::Blob => {
-            let blob = BlobTable::new(file)
-                .unwrap_or_else(|err| panic!("failed to load blob table: {}: {:?}", tag, err));
+            let blob = BlobTable::new(file).unwrap();
             print_blob_table(&blob);
         }
         SstType::L1Plus => {
-            let ln = SsTable::new(file, BlockCache::None, None)
-                .unwrap_or_else(|err| panic!("failed to load SST file: {}: {:?}", tag, err));
+            let ln = SsTable::new(file, BlockCache::None, None).unwrap();
             println!("[SST {}, level 1+]", ln.id());
             print_sstable(&ln, 2);
         }
         SstType::Unknown => {
-            panic!("not a valid SST file: {}", tag);
+            eprintln!("Not a valid SST file");
         }
     }
 }
@@ -223,7 +217,7 @@ pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
 pub struct ScanBadTableFileArgs {
     /// The local path to scan SST files.
     #[clap(long)]
-    pub local: PathBuf,
+    pub path: PathBuf,
     #[clap(long, default_value_t = 4)]
     pub concurrency: usize,
 }
@@ -234,11 +228,11 @@ pub fn execute_scan_bad_table(args: ScanBadTableFileArgs) {
         .enable_all()
         .build()
         .unwrap();
-    if args.local.is_dir() {
-        let handles = iterate_dir(&args.local, &rt);
+    if args.path.is_dir() {
+        let handles = iterate_dir(&args.path, &rt);
         rt.block_on(join_all(handles));
     } else {
-        eprintln!("{} is not a directory", args.local.display());
+        eprintln!("{} is not a directory", args.path.display());
     }
 }
 
@@ -259,7 +253,7 @@ fn iterate_dir(path: &Path, rt: &tokio::runtime::Runtime) -> Vec<tokio::task::Jo
 
 fn handle_table_file(path: &Path) {
     if !path.extension().is_some_and(|ext| ext == OsStr::new("sst")) {
-        // TODO: support other file type
+        // TODO: support other file types
         return;
     }
     let tag = format!("{}", path.file_name().unwrap().to_string_lossy().as_ref());
