@@ -535,6 +535,27 @@ impl TableIterator for VectorIndexValuesIterator {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct VectorIndexBuildOptions {
+    // When the size of the non-indexed vector data exceed this value,
+    // a new vector index file is build.
+    pub delta_size: usize,
+    // When the file count of a vector index exceed this value, a new vector index is rebuild to
+    // replace the old vector index files.
+    pub rebuild_file_count: usize,
+}
+
+impl Default for VectorIndexBuildOptions {
+    fn default() -> Self {
+        VectorIndexBuildOptions {
+            delta_size: 16 * 1024 * 1024,
+            rebuild_file_count: 4,
+        }
+    }
+}
+
 pub struct VectorIndexBuilder {
     index: usearch::Index,
     int_handles: Vec<i64>,

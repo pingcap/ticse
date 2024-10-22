@@ -4471,7 +4471,9 @@ fn update_vector_index(
         .get(VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC)
         .unwrap()
         .to_str_lossy();
-    let opts = dfs::Options::default().with_type(FileType::Columnar);
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let col_file_ids: Vec<u64> = update_vec_idx
         .col_file_ids
         .iter()
