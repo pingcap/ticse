@@ -768,17 +768,6 @@ impl S3FsCore {
         }
     }
 
-    /// Logically delete the file on S3 by tagging with "deleted=true".
-    pub async fn logically_delete_object(
-        &self,
-        key: &str,
-        target_storage_class: Option<&str>,
-    ) -> Result<(), dfs::Error> {
-        let target_tagging = Tagging::new_single_deleted();
-        self.copy_object(key, key, Some(&target_tagging), target_storage_class)
-            .await
-    }
-
     /// Copy object from `source_file_id` to `target_file_id`.
     ///
     /// `source_file_id` and `target_file_id` can be the same. And it's the only
@@ -1005,9 +994,15 @@ impl Dfs for S3Fs {
         } else {
             None
         };
+        let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
         let _ = self
-            .logically_delete_object(&file_key, target_storage_class)
+            .copy_object(
+                &file_key,
+                &file_key,
+                Some(&target_tagging),
+                target_storage_class,
+            )
             .await;
     }
 

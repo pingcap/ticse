@@ -95,12 +95,6 @@ pub struct DfsGcArgs {
     #[clap(long, value_delimiter = ',', default_value = "sst")]
     pub file_types_whitelist: Vec<String>,
 
-    /// File types dry-run, which will only be logically but NOT permanently
-    /// removed.
-    /// Use `,` to separate multiple file types. E.g. "sst,txn".
-    #[clap(long)]
-    pub file_types_dry_run: Vec<String>,
-
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
@@ -139,8 +133,6 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
 
     let file_types_whitelist =
         convert_file_types(&arg.file_types_whitelist).expect("invalid file types whitelist");
-    let file_types_dry_run =
-        convert_file_types(&arg.file_types_dry_run).expect("invalid dry-run file types");
 
     let mut gc_worker = GcWorker::new(
         pd_client,
@@ -149,7 +141,6 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
         config.gc_lifetime,
         arg.concurrency,
         file_types_whitelist,
-        file_types_dry_run,
     );
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -252,7 +243,6 @@ struct GcWorker {
     gc_lifetime: Option<chrono::Duration>,
     concurrency: usize,
     file_types_whitelist: Vec<FileType>,
-    file_types_dry_run: Vec<FileType>,
 }
 
 #[derive(Default)]
@@ -311,7 +301,6 @@ impl GcWorker {
         gc_lifetime: Option<Duration>,
         concurrency: usize,
         file_types_whitelist: Vec<FileType>,
-        file_types_dry_run: Vec<FileType>,
     ) -> Self {
         Self {
             pd,
@@ -321,7 +310,6 @@ impl GcWorker {
             gc_lifetime: gc_lifetime.map(|d| chrono::Duration::from_std(d).unwrap()),
             concurrency,
             file_types_whitelist,
-            file_types_dry_run,
         }
     }
 
@@ -427,8 +415,7 @@ impl GcWorker {
             let mut objs_len = 0;
             for s3_obj in file_objs {
                 let in_whitelist = self.file_types_whitelist.contains(&s3_obj.ftype);
-                let dry_run = self.file_types_dry_run.contains(&s3_obj.ftype);
-                if !in_whitelist && !dry_run {
+                if !in_whitelist {
                     continue;
                 }
 
@@ -439,7 +426,6 @@ impl GcWorker {
                     sema.clone(),
                     s3_obj,
                     start_time,
-                    dry_run,
                 );
             }
 
@@ -478,14 +464,13 @@ impl GcWorker {
         sema: Arc<Semaphore>,
         s3_obj: S3Object,
         start_time: DateTime<chrono::Utc>,
-        dry_run: bool,
     ) {
         let gc_worker = self.clone();
         self.s3fs.get_runtime().spawn(async move {
             let permit = sema.acquire().await.unwrap();
             let exec_result = if !gc_worker.valid_files.contains(&s3_obj.file_id) {
                 gc_worker
-                    .remove_garbage_file(&s3_obj, &start_time, &mut stat, dry_run)
+                    .remove_garbage_file(&s3_obj, &start_time, &mut stat)
                     .await
             } else {
                 match gc_worker.is_file_removed(&s3_obj).await {
@@ -524,7 +509,6 @@ impl GcWorker {
         s3_obj: &S3Object,
         start_time: &DateTime<chrono::Utc>,
         stat: &mut Arc<Mutex<GcStat>>,
-        dry_run: bool,
     ) -> Result<()> {
         let opts = dfs::Options::default().with_type(s3_obj.ftype);
         let removed = match self.is_file_removed(s3_obj).await {
@@ -534,13 +518,6 @@ impl GcWorker {
                 return Err(e);
             }
         };
-
-        if dry_run {
-            if !removed {
-                self.remove_garbage_file_dry_run(s3_obj, start_time).await?;
-            }
-            return Ok(());
-        }
 
         if !removed {
             self.s3fs
@@ -571,22 +548,6 @@ impl GcWorker {
                 }
             }
         }
-        Ok(())
-    }
-
-    // Only perform logical delete by tagging.
-    async fn remove_garbage_file_dry_run(
-        &self,
-        s3_obj: &S3Object,
-        start_time: &DateTime<chrono::Utc>,
-    ) -> Result<()> {
-        self.s3fs.logically_delete_object(&s3_obj.key, None).await?;
-        let duration = *start_time - s3_obj.last_modified;
-        info!(
-            "remove_garbage_file_dry_run: {}.{}", s3_obj.file_id, s3_obj.ftype.suffix();
-            "s3obj" => ?s3_obj,
-            "duration" => ?duration,
-        );
         Ok(())
     }
 }
