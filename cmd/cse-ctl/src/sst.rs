@@ -256,27 +256,27 @@ fn handle_table_file(path: &Path) {
         // TODO: support other file types
         return;
     }
-    let tag = format!("{}", path.file_name().unwrap().to_string_lossy().as_ref());
+    let filename = path.file_name().unwrap().to_string_lossy();
     let data = get_file_data_from_local(path);
     let file = Arc::new(InMemFile::new(0, data));
     let sst_type = detect_sst_type(file.as_ref());
     match sst_type {
         SstType::L0 => {
             let _ = L0Table::new(file, BlockCache::None, false, None)
-                .unwrap_or_else(|err| panic!("{}({:?}) is invalid: {:?}", tag, sst_type, err))
+                .unwrap_or_else(|err| panic!("{}({:?}) is invalid: {:?}", filename, sst_type, err))
                 .unwrap();
         }
         SstType::Blob => {
             let _ = BlobTable::new(file)
-                .unwrap_or_else(|err| panic!("{}({:?}) is invalid {:?}", tag, sst_type, err));
+                .unwrap_or_else(|err| panic!("{}({:?}) is invalid {:?}", filename, sst_type, err));
         }
         SstType::L1Plus => {
             let _ = SsTable::new(file, BlockCache::None, None)
-                .unwrap_or_else(|err| panic!("{}({:?}) is invalid: {:?}", tag, sst_type, err));
+                .unwrap_or_else(|err| panic!("{}({:?}) is invalid: {:?}", filename, sst_type, err));
         }
         SstType::Unknown => {
-            panic!("{} is not a SST file", tag);
+            panic!("{} is not a SST file", filename);
         }
     }
-    println!("{tag}({sst_type:?}) is OK");
+    println!("{filename}({sst_type:?}) is OK");
 }
