@@ -13,7 +13,7 @@ use crate::{
     table::{
         columnar::Block,
         file::{File, MmapData},
-        search, Error,
+        search, BoundedDataSet, DataBound, Error,
         Error::Other,
         InnerKey, Iterator as TableIterator, Result, Value,
     },
@@ -47,7 +47,14 @@ impl VectorIndexes {
                 && index.index_id == vec_idx_file.index_id()
                 && index.col_id == vec_idx_file.column_id()
             {
-                index.files.push(vec_idx_file);
+                if !index
+                    .files
+                    .iter()
+                    .any(|f| f.file_id() == vec_idx_file.file_id())
+                {
+                    index.files.push(vec_idx_file);
+                    index.sort();
+                }
                 return;
             }
         }
@@ -87,9 +94,43 @@ impl VectorIndexes {
         None
     }
 
+    pub fn get_mut(
+        &mut self,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+    ) -> Option<&mut VectorIndex> {
+        self.indexes
+            .iter_mut()
+            .find(|i| i.table_id == table_id && i.index_id == index_id && i.col_id == col_id)
+    }
+
     pub fn sort(&mut self) {
         for index in &mut self.indexes {
             index.sort();
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for index in &other.indexes {
+            if let Some(self_index) = self.indexes.iter_mut().find(|i| {
+                i.table_id == index.table_id
+                    && i.index_id == index.index_id
+                    && i.col_id == index.col_id
+            }) {
+                let self_file_ids = self_index
+                    .files
+                    .iter()
+                    .map(|f| f.file_id())
+                    .collect::<HashSet<_>>();
+                for file in &index.files {
+                    if !self_file_ids.contains(&file.file_id()) {
+                        self_index.files.push(file.clone());
+                    }
+                }
+            } else {
+                self.indexes.push(index.clone());
+            }
         }
     }
 }
@@ -212,12 +253,12 @@ impl VectorIndexFile {
         self.core.column_id as i64
     }
 
-    pub fn smallest(&self) -> &[u8] {
-        &self.core.smallest
+    pub fn smallest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.core.smallest)
     }
 
-    pub fn biggest(&self) -> &[u8] {
-        &self.core.biggest
+    pub fn biggest(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.core.biggest)
     }
 }
 
@@ -226,6 +267,12 @@ impl Deref for VectorIndexFile {
 
     fn deref(&self) -> &Self::Target {
         &self.core
+    }
+}
+
+impl BoundedDataSet for VectorIndexFile {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.smallest(), self.biggest(), true)
     }
 }
 
