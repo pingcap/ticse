@@ -296,10 +296,7 @@ mod tests {
     #[case(false)]
     #[case::reverse(true)]
     fn test_concat_iterator_arb(#[case] reverse: bool) {
-        proptest!(|((tables, total_kvs) in arb_sstables(5, 10))| {
-            let max_rows = tables.iter().map(|t| t.entries).max().unwrap() as usize;
-            let table_count = tables.len();
-
+        proptest!(|((tables, total_kvs) in arb_sstables(5, 10), seek_keys in prop::collection::vec(0usize..=100, 20))| {
             // NOTE: the `ref_pos` is exclusive for reverse iterator, to avoid to handle negative `ref_pos`.
             let verify_next = |it: &mut ConcatIterator, ref_pos: usize| -> TestCaseResult {
                 let rng: Box<dyn StdIterator<Item=usize>> = if !reverse {
@@ -321,6 +318,16 @@ mod tests {
                 prop_assert!(!it.valid(), "{:?}", it);
                 Ok(())
             };
+            // The `ref_pos` is exclusive for reverse iterator.
+            let verify_valid = |it: &ConcatIterator, ref_pos: usize| -> TestCaseResult {
+                let expect_valid = if !reverse {
+                    ref_pos < total_kvs.len()
+                } else {
+                    ref_pos > 0
+                };
+                prop_assert_eq!(it.valid(), expect_valid);
+                Ok(())
+            };
 
             let mut it = ConcatIterator::new_with_tables(tables.clone(), reverse, true);
 
@@ -333,10 +340,8 @@ mod tests {
             it.rewind();
             verify_next(&mut it, first_pos)?;
 
-            proptest!(
-                |(i in 0..=table_count*max_rows*2)| {
-                    let mut it = ConcatIterator::new_with_tables(tables.clone(), reverse, true);
-
+            for seek_only in [false, true] {
+                for &i in &seek_keys {
                     let key = get_test_key("xkey", i);
                     it.seek(InnerKey::from_inner_buf(key.as_bytes()));
 
@@ -348,9 +353,15 @@ mod tests {
                         },
                         Err(pos) => pos
                     };
-                    verify_next(&mut it, ref_pos)?;
+
+                    if seek_only {
+                        // For https://github.com/tidbcloud/cloud-storage-engine/pull/1956. Which only happens without `next`.
+                        verify_valid(&it, ref_pos)?;
+                    } else {
+                        verify_next(&mut it, ref_pos)?;
+                    }
                 }
-            );
+            }
         })
     }
 }
