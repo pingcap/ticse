@@ -4,6 +4,7 @@ mod profile;
 
 use std::{
     borrow::Cow,
+    convert::TryInto,
     env::args,
     error::Error as StdError,
     net::SocketAddr,
@@ -1171,7 +1172,7 @@ impl StatusServer {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
             if let Some(file_type_str) = query_pairs.get("file_type") {
-                return file_type_str.as_ref().into();
+                return file_type_str.as_ref().try_into().unwrap_or(FileType::Sst);
             }
         }
         FileType::Sst
@@ -2027,10 +2028,11 @@ fn tls_incoming(
             };
             match tokio_openssl::SslStream::new(ssl, stream) {
                 Ok(mut ssl_stream) => match Pin::new(&mut ssl_stream).accept().await {
-                    Err(_) => {
+                    Err(e) => {
                         error!(
                             "Status server error: TLS handshake error";
-                            "remote_addr" => ssl_stream.get_ref().remote_addr()
+                            "remote_addr" => ssl_stream.get_ref().remote_addr(),
+                            "err" => e.to_string()
                         );
                         continue;
                     },

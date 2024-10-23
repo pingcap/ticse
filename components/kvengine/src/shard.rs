@@ -646,7 +646,16 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        data.get_all_files()
+        let mut files = data.get_all_sst_files();
+        files.extend(data.get_txn_chunks());
+        files.extend(data.get_all_col_files());
+        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
+        files
+    }
+
+    pub fn get_all_sst_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_sst_files()
     }
 
     pub fn get_txn_chunks(&self) -> Vec<u64> {
@@ -656,14 +665,7 @@ impl Shard {
 
     pub fn get_all_col_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut col_ids = vec![];
-        data.for_each_columnar_level(|cl| {
-            for tbl in cl.files.iter() {
-                col_ids.push(tbl.id());
-            }
-            false
-        });
-        col_ids
+        data.get_all_col_files()
     }
 
     #[inline]
@@ -747,6 +749,8 @@ impl Shard {
                 .inner_delete_bounds()
                 .any(|bound| mem_tbl.has_data_in_bound(bound))
         })
+        // No unconverted_l0s in the shard.
+        && !shard_data.has_unconverted_l0s()
     }
 
     fn ready_to_truncate_ts(truncate_ts: &Option<TruncateTs>, shard_data: &ShardData) -> bool {
@@ -755,10 +759,14 @@ impl Shard {
         && !shard_data.mem_tbls.iter().any(|mem_tbl| {
             mem_tbl.data_max_ts() > truncate_ts.unwrap().inner()
         })
+        // No unconverted_l0s in the shard.
+        && !shard_data.has_unconverted_l0s()
     }
 
     fn ready_to_trim_over_bound(trim_over_bound: bool, shard_data: &ShardData) -> bool {
-        trim_over_bound && !shard_data.has_mem_over_bound_data()
+        trim_over_bound
+            && !shard_data.has_mem_over_bound_data()
+            && !shard_data.has_unconverted_l0s_over_bound_data()
     }
 
     fn refresh_compaction_priority(&self) {
@@ -774,7 +782,7 @@ impl Shard {
         } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
-        } else if pending_ops.manual_major_compaction {
+        } else if pending_ops.manual_major_compaction && !data.has_unconverted_l0s() {
             // Set major compaction priority to 2.0 to make it less likely to be picked up
             // when there are other shards waiting to be compacted.
             *self.compaction_priority.write().unwrap() =
@@ -1212,7 +1220,7 @@ impl fmt::Debug for ShardData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardData")
             .field("range", &self.range)
-            .field("files", &self.get_all_files())
+            .field("sst_files", &self.get_all_sst_files())
             .field("txn_chunks", &self.get_txn_chunks())
             .field("columnar_files", &self.get_all_columnar_files())
             .field("mem_table_max_ts", &self.get_mem_table_max_ts())
@@ -1320,7 +1328,7 @@ impl ShardDataCore {
         &self.cfs[cf]
     }
 
-    pub(crate) fn get_all_files(&self) -> Vec<u64> {
+    pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let mut files = Vec::new();
         for l0 in &self.l0_tbls {
             files.push(l0.id());
@@ -1351,6 +1359,17 @@ impl ShardDataCore {
         }
         files.sort_unstable();
         files
+    }
+
+    pub(crate) fn get_all_col_files(&self) -> Vec<u64> {
+        let mut col_ids = vec![];
+        self.for_each_columnar_level(|cl| {
+            for tbl in cl.files.iter() {
+                col_ids.push(tbl.id());
+            }
+            false
+        });
+        col_ids
     }
 
     #[inline]
@@ -1499,6 +1518,16 @@ impl ShardDataCore {
         false
     }
 
+    pub(crate) fn has_unconverted_l0s_over_bound_data(&self) -> bool {
+        let shard_bound = self.data_bound();
+        for l0 in &self.col_levels.unconverted_l0s {
+            if !shard_bound.contains_bound(l0.data_bound()) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn has_file_over_bound_data(&self) -> bool {
         let shard_bound = self.data_bound();
         for l0 in &self.l0_tbls {
@@ -1513,6 +1542,13 @@ impl ShardDataCore {
                     if !shard_bound.contains_bound(level_bound) {
                         return true;
                     }
+                }
+            }
+        }
+        for cl in &self.col_levels.levels {
+            for col_file in &cl.files {
+                if !shard_bound.contains_bound(col_file.data_bound()) {
+                    return true;
                 }
             }
         }
@@ -1547,6 +1583,18 @@ impl ShardDataCore {
                 .levels
                 .iter()
                 .any(|l| !l.tables.is_empty())
+    }
+
+    pub fn get_unconverted_l0s(&self) -> Vec<u64> {
+        self.col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|l0| l0.id())
+            .collect()
+    }
+
+    pub fn has_unconverted_l0s(&self) -> bool {
+        !self.col_levels.unconverted_l0s.is_empty()
     }
 }
 
