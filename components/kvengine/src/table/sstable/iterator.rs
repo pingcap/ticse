@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt::Formatter, mem, ops::Deref, sync::Arc};
+use std::{fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
@@ -172,7 +172,7 @@ impl BlockIterator {
     }
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq)]
 enum IterState {
     NewVersion,
     OldVersion,
@@ -196,16 +196,14 @@ pub struct TableIterator {
     decryption_buf: Vec<u8>,
 }
 
-impl std::fmt::Debug for TableIterator {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for TableIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableIterator")
             .field("b_pos", &self.b_pos)
             .field("old_b_pos", &self.old_b_pos)
             .field("reversed", &self.reversed)
-            .field("fill_cache", &self.fill_cache)
             .field("err", &self.err)
             .field("key_buf", &self.key_buf)
-            .field("iter_state", &self.iter_state)
             .finish()
     }
 }

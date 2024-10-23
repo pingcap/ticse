@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, fmt::Formatter};
+use std::fmt;
 
 use crate::{
     table::{
@@ -25,12 +25,11 @@ pub(crate) struct ConcatIterator {
 }
 
 impl fmt::Debug for ConcatIterator {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConcatIterator")
             .field("idx", &self.idx)
             .field("iter", &self.iter)
             .field("reversed", &self.reversed)
-            .field("fill_cache", &self.fill_cache)
             .finish()
     }
 }
@@ -274,7 +273,6 @@ mod tests {
         max_tables: usize,
         max_rows: usize,
     ) -> impl Strategy<Value = (Vec<SsTable>, Vec<(String, String)>)> {
-        // assert!(max_tables < 100 && max_rows < 100);
         prop::collection::vec(1..=max_rows, 1..max_tables).prop_map(move |rows| {
             let mut total_kvs = Vec::with_capacity(rows.iter().sum());
             let mut tables = Vec::with_capacity(rows.len());

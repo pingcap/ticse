@@ -54,9 +54,6 @@ impl fmt::Debug for SsTable {
             .field("tombs", &self.tombs)
             .field("max_ts", &self.max_ts)
             .field("kv_size", &self.kv_size)
-            .field("in_use_total_blob_size", &self.in_use_total_blob_size)
-            .field("compression_type", &self.compression_type())
-            .field("encryption_ver", &self.encryption_ver())
             .field("l0_version", &self.l0_version)
             .finish()
     }
