@@ -1858,7 +1858,10 @@ impl BackupCluster {
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
                 for (&file_id, file_meta) in shard.meta.all_files() {
-                    if meta.overlap_bound(file_meta.data_bound()) {
+                    // Filter out non-sst files.
+                    // Columnar major compaction will be triggered after the schema file
+                    // installed after the restoration.
+                    if meta.overlap_bound(file_meta.data_bound()) && file_meta.is_sst_file() {
                         meta.add_file(file_id, file_meta.clone());
                         sstables_cnt += 1;
                     }
