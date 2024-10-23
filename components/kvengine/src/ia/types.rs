@@ -153,6 +153,9 @@ pub(crate) struct FileSegmentInfo {
     // Used to block concurrent operations on the same local file/memory.
     status: Arc<Mutex<FileSegmentStatus>>,
 
+    loading: Arc<Mutex<()>>,
+    segment_data: Option<Bytes>,
+
     queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
 }
 
@@ -175,6 +178,10 @@ impl FileSegmentInfo {
 
     pub(crate) async fn lock_queue_info(&self) -> FileSegmentQueueGuard {
         self.queue_info.clone().lock_owned().await
+    }
+
+    pub(crate) fn segment_data(&self) -> Option<&Bytes> {
+        self.segment_data.as_ref()
     }
 }
 
@@ -210,6 +217,10 @@ impl LocalSegmentMap {
                 (segment, guard)
             }
         }
+    }
+
+    pub(crate) fn get_segment(&self, ident: FileSegmentIdent) -> FileSegmentInfo {
+        self.core.entry(ident).or_default().value().clone()
     }
 }
 
@@ -271,9 +282,12 @@ impl FooterInfo {
     ) -> Result<(Self, Bytes)> {
         let on_open = on_open.map(|f| Box::new(f) as _);
         let mut data = Vec::with_capacity(FOOTER_LEN_HINT as usize);
-        store
+        let res = store
             .read_all(file_id, &Self::local_filename(file_id), &mut data, on_open)
             .await?;
+        if res.is_none() {
+            return Err(Error::Other("footer not found".to_string()));
+        }
         let data = Bytes::from(data);
 
         // ver + ftype + total_size

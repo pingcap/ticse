@@ -74,14 +74,16 @@ impl File for IaFile {
             return self.read_footer(length);
         }
 
+        let mut bytes = None;
         let opt = ReadOption::Read {
             start_off: off,
             end_off,
+            bytes: &mut bytes,
         };
         self.mgr
             .read_range(self.id, self.ftype, self.size, opt)
-            .await
-            .map(|x| x.unwrap())
+            .await?;
+        Ok(bytes.unwrap())
     }
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
@@ -96,7 +98,6 @@ impl File for IaFile {
         self.mgr
             .read_range(self.id, self.ftype, self.size, opt)
             .await
-            .map(|_| ())
     }
 
     fn mmap(&self) -> Result<MmapData> {

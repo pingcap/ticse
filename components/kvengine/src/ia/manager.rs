@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
 use tokio::sync::mpsc;
@@ -21,10 +21,14 @@ use crate::{
     ia::{
         ia_file::IaFile,
         queue::{FifoItem, FifoItemPos, S3Fifo},
-        types::{FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap, LocalStorePos},
+        types::{
+            FileSegmentGuard, FileSegmentIdent, FileSegmentInfo, FooterInfo, GuardMap,
+            LocalSegmentMap, LocalStorePos,
+        },
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
     table::{Error, Result},
+    try_some,
 };
 
 // The channel size should not be too large. Otherwise, if enqueue is faster
@@ -37,8 +41,15 @@ const EVICT_CHANNEL_SIZE_MAX: usize = 1024;
 // `ReadOption` help to handle these two kinds uniformly to reduce memory copy &
 // duplicated codes.
 pub(crate) enum ReadOption<'a> {
-    Read { start_off: u64, end_off: u64 },
-    ReadAt { buf: &'a mut [u8], offset: u64 },
+    Read {
+        start_off: u64,
+        end_off: u64,
+        bytes: &'a mut Option<Bytes>,
+    },
+    ReadAt {
+        buf: &'a mut [u8],
+        offset: u64,
+    },
 }
 
 impl<'a> ReadOption<'a> {
@@ -56,7 +67,7 @@ impl<'a> ReadOption<'a> {
         }
     }
 
-    fn read_from_segment_bytes(self, ident: &FileSegmentIdent, seg_data: &Bytes) -> Option<Bytes> {
+    fn read_from_segment_bytes(&mut self, ident: &FileSegmentIdent, seg_data: &Bytes) {
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
             start_off < end_off && ident.start_off <= start_off && end_off <= ident.end_off
@@ -66,10 +77,22 @@ impl<'a> ReadOption<'a> {
         // Must make a copy. Otherwise, the range will reference the whole segment even
         // after the segment has been evicted.
         match self {
-            ReadOption::Read { .. } => Some(Bytes::copy_from_slice(seg_slice.chunk())),
+            ReadOption::Read { bytes, .. } => {
+                let _ = bytes.insert(Bytes::copy_from_slice(&seg_slice));
+            }
             ReadOption::ReadAt { buf, .. } => {
                 buf.copy_from_slice(&seg_slice);
-                None
+            }
+        }
+    }
+
+    fn read_from_bytes(self, bs: &Bytes) {
+        match self {
+            ReadOption::Read { bytes, .. } => {
+                let _ = bytes.insert(bs.clone());
+            }
+            ReadOption::ReadAt { buf, .. } => {
+                buf.copy_from_slice(bs.as_ref());
             }
         }
     }
@@ -190,7 +213,7 @@ impl IaManager {
         ftype: FileType,
         total_size: u64,
         opt: ReadOption<'_>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<()> {
         let (start_off, end_off) = (opt.start_off(), opt.end_off());
         let mut segments = split_to_segments(
             file_id,
@@ -206,13 +229,8 @@ impl IaManager {
             let data = self
                 .read_from_multi_segments(ftype, start_off, end_off, segments)
                 .await?;
-            match opt {
-                ReadOption::Read { .. } => Ok(Some(data)),
-                ReadOption::ReadAt { buf, .. } => {
-                    buf.copy_from_slice(&data);
-                    Ok(None)
-                }
-            }
+            opt.read_from_bytes(&data);
+            Ok(())
         }
     }
 
@@ -239,7 +257,7 @@ impl IaManager {
             };
             let mut seg_buf = buf.split_to((seg_end_off - seg_start_off) as usize);
             let mgr = self.clone();
-            // We do not limit concurrency here as the segment size should be large
+            // We do not limit concurrency here as the segment size should be larger
             // than block size of file, so there are at most 2 segments.
             handles.push(self.runtime.spawn(async move {
                 mgr.read_segment(
@@ -353,8 +371,8 @@ impl IaManagerCore {
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
-        opt: ReadOption<'_>,
-    ) -> Result<Option<Bytes>> {
+        mut opt: ReadOption<'_>,
+    ) -> Result<()> {
         let (start_off, end_off) = (opt.start_off(), opt.end_off());
         if start_off >= end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
@@ -370,22 +388,28 @@ impl IaManagerCore {
 
         let start_time = Instant::now_coarse();
         let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
+        // let segment = self.local_segments.get_segment(ident.clone());
         debug!("read segment"; "ident" => %ident, "status" => ?guard, "start_off" => start_off, "end_off" => end_off);
         if let Some(pos) = guard.get_cached() {
-            let seg_data = if let Some(data) = guard.get_cached_data().cloned() {
+            if let Some(data) = guard.get_cached_data().cloned() {
                 drop(guard);
-                opt.read_from_segment_bytes(&ident, &data)
+                opt.read_from_segment_bytes(&ident, &data);
             } else {
-                match self
-                    .read_segment_from_local(pos, &ident, opt, Some(|| drop(guard)))
-                    .await
-                {
-                    Ok(seg_data) => seg_data,
+                let res = self
+                    .read_segment_from_local(pos, &ident, &mut opt, Some(|| drop(guard)))
+                    .await;
+                match res {
                     Err(err) => {
                         let _ = self.drop_segment_from_local(&ident).await;
                         error!("read segment from local failed"; "ident" => %ident, "err" => ?err);
                         return Err(err);
                     }
+                    Ok(None) => {
+                        let _ = self.drop_segment_from_local(&ident).await;
+                        error!("read segment from local failed: not found"; "ident" => %ident);
+                        return Err(Error::Other("segment not found".to_string()));
+                    }
+                    _ => {}
                 }
             };
 
@@ -399,7 +423,7 @@ impl IaManagerCore {
             debug!("read segment finished (cache hit)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
-            Ok(seg_data)
+            return Ok(());
         } else {
             let data = self.read_segment_from_remote(&ident, ftype).await?;
             guard.set_unknown(data.clone());
@@ -445,12 +469,12 @@ impl IaManagerCore {
                 guard.set_local_pos(pos);
             }
 
-            let seg_data = opt.read_from_segment_bytes(&ident, &data);
+            opt.read_from_segment_bytes(&ident, &data);
             self.cache_miss_counter.fetch_add(1, Relaxed);
             debug!("read segment finished (cache missed)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
-            Ok(seg_data)
+            Ok(())
         }
     }
 
@@ -481,28 +505,63 @@ impl IaManagerCore {
             .await
     }
 
+    async fn read_segment_from_cache(
+        &self,
+        ident: &FileSegmentIdent,
+        segment: &FileSegmentInfo,
+        guard: FileSegmentGuard,
+        opt: &mut ReadOption<'_>,
+    ) -> Result<Option<()>> {
+        // if let Some(data) = segment.segment_data() {
+        //     opt.read_from_segment_bytes(&ident, &data);
+        //     return Ok(Some(()));
+        // }
+        if let Some(data) = guard.get_cached_data().cloned() {
+            drop(guard);
+            opt.read_from_segment_bytes(&ident, &data);
+            return Ok(Some(()));
+        }
+
+        let res = self
+            .read_segment_from_local(LocalStorePos::MainStore, ident, opt, Some(|| drop(guard)))
+            .await;
+        if let Err(err) = &res {
+            let _ = self.drop_segment_from_local(&ident).await;
+            error!("read segment from local failed"; "ident" => %ident, "err" => ?err);
+        }
+        res
+    }
+
     async fn read_segment_from_local(
         &self,
         pos: LocalStorePos,
         ident: &FileSegmentIdent,
-        opt: ReadOption<'_>,
+        opt: &mut ReadOption<'_>,
         on_open: Option<impl FnOnce() + Send + 'static>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
         let on_open = on_open.map(|f| Box::new(f) as _);
         match opt {
-            ReadOption::Read { start_off, end_off } => Ok(Some(
-                self.get_store(pos)
+            ReadOption::Read {
+                start_off,
+                end_off,
+                bytes,
+            } => {
+                let data = self
+                    .get_store(pos)
                     .unwrap()
                     .read(
                         ident.file_id,
                         &ident.local_filename(),
-                        start_off - ident.start_off,
-                        end_off - ident.start_off,
+                        *start_off - ident.start_off,
+                        *end_off - ident.start_off,
                         on_open,
                     )
-                    .await?,
-            )),
+                    .await?;
+                let data = try_some!(data);
+                let _ = bytes.insert(data);
+                Ok(Some(()))
+            }
             ReadOption::ReadAt { buf, offset } => {
                 self.get_store(pos)
                     .unwrap()
@@ -510,11 +569,10 @@ impl IaManagerCore {
                         ident.file_id,
                         &ident.local_filename(),
                         buf,
-                        offset - ident.start_off,
+                        *offset - ident.start_off,
                         on_open,
                     )
-                    .await?;
-                Ok(None)
+                    .await
             }
         }
     }
