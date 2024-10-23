@@ -81,11 +81,7 @@ impl Iterator for ConcatIterator {
         }
         loop {
             if !self.reversed {
-                if self.idx == self.num_tables() as i32 - 1 {
-                    self.iter = None
-                } else {
-                    self.set_idx(self.idx + 1);
-                }
+                self.set_idx(self.idx + 1);
             } else {
                 self.set_idx(self.idx - 1);
             }
