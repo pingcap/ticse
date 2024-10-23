@@ -126,6 +126,7 @@ impl Iterator for ConcatIterator {
             }) as i32;
             if idx >= self.num_tables() as i32 {
                 self.iter = None;
+                self.idx = -1;
                 return;
             }
         } else {
@@ -135,6 +136,7 @@ impl Iterator for ConcatIterator {
             }) as i32;
             if ridx >= n as i32 {
                 self.iter = None;
+                self.idx = -1;
                 return;
             }
             idx = n as i32 - 1 - ridx;
