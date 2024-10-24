@@ -497,7 +497,8 @@ async fn create_new_keyspace(
     let stores = pd_client.get_all_stores(true).unwrap();
     if !keyspace_meta.schemas().is_empty() {
         let schema_version = 10;
-        let schema_data = build_schema_file(new_keyspace, schema_version, keyspace_meta.schemas());
+        let schema_data =
+            build_schema_file(new_keyspace, schema_version, keyspace_meta.schemas(), 0);
         let schema_file_id = pd_client.alloc_id().unwrap();
         fs.create(
             schema_file_id,

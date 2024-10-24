@@ -457,7 +457,7 @@ fn prepare_cluster(
         if !keyspace_meta.schemas().is_empty() {
             let schema_version = 10;
             let schema_data =
-                build_schema_file(keyspace_id, schema_version, keyspace_meta.schemas());
+                build_schema_file(keyspace_id, schema_version, keyspace_meta.schemas(), 0);
             let schema_file_id = pd_client.alloc_id().unwrap();
             runtime
                 .block_on(fs.create(
