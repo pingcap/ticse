@@ -17,8 +17,8 @@ use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY,
-    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    TRUNCATE_TS_KEY,
+    INITIAL_SNAP_VERSION, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE, TRUNCATE_TS_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -1526,6 +1526,16 @@ impl<'a> PeerMsgHandler<'a> {
         let update_schema_meta = change_set.mut_update_schema_meta();
         update_schema_meta.set_file_id(schema_file.get_file_id());
         update_schema_meta.set_version(schema_file.get_version());
+        if shard_meta.schema_restore_ver != schema_file.get_restore_version() {
+            info!(
+                "{} skip stale schema file id {}, restore_version not match, expected {}, actual {}",
+                tag,
+                schema_file.get_file_id(),
+                shard_meta.schema_restore_ver,
+                schema_file.get_restore_version()
+            );
+            return;
+        }
         if shard_meta.schema_file_ver >= schema_file.get_version() {
             info!("{} skip stale schema file", tag);
             return;
@@ -2386,6 +2396,9 @@ impl<'a> PeerMsgHandler<'a> {
             cmp::max(snap.base_version + snap.data_sequence, old_mem_tbl_version);
         snap.set_base_version(new_mem_tbl_version - write_seq);
         snap.set_data_sequence(write_seq); // not necessary but just keep fields consistency.
+        // Set columnar_snap_version to INITIAL_SNAP_VERSION to guarantee the
+        // unconverted_l0s can be converted.
+        snap.set_columnar_snap_version(INITIAL_SNAP_VERSION);
         info!("{} on_restore_shard, adjusted changeset: {:?}", tag, cs);
 
         // Set `learner_skip_idx` to skip "restore_shard" replicating to learner.
