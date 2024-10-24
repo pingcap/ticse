@@ -62,7 +62,7 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
-const INITIAL_SNAP_VERSION: u64 = 1;
+pub const INITIAL_SNAP_VERSION: u64 = 1;
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 

@@ -48,6 +48,7 @@ pub struct ShardMeta {
     pub parent: Option<Box<ShardMeta>>,
     pub schema_file_id: u64,
     pub schema_file_ver: i64,
+    pub schema_restore_ver: u64,
     pub columnar_snap_version: u64,
     pub unconverted_l0s: Vec<u64>,
 
@@ -119,6 +120,7 @@ impl ShardMeta {
             let sm = snap.get_schema_meta();
             meta.schema_file_id = sm.get_file_id();
             meta.schema_file_ver = sm.get_version();
+            meta.schema_restore_ver = sm.get_restore_version();
         }
         meta
     }
@@ -269,6 +271,7 @@ impl ShardMeta {
             let sm = cs.get_update_schema_meta();
             self.schema_file_id = sm.get_file_id();
             self.schema_file_ver = sm.get_version();
+            assert_eq!(self.schema_restore_ver, sm.get_restore_version());
             return;
         }
         if cs.has_columnar_compaction() {
@@ -778,6 +781,7 @@ impl ShardMeta {
             meta.max_ts = self.max_ts;
             meta.schema_file_id = self.schema_file_id;
             meta.schema_file_ver = self.schema_file_ver;
+            meta.schema_restore_ver = self.schema_restore_ver;
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
@@ -884,6 +888,7 @@ impl ShardMeta {
             let mut sm = SchemaMeta::new();
             sm.set_file_id(self.schema_file_id);
             sm.set_version(self.schema_file_ver);
+            sm.set_restore_version(self.schema_restore_ver);
             snap.set_schema_meta(sm);
         }
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
