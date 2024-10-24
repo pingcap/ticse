@@ -1890,12 +1890,25 @@ impl BackupCluster {
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
+                let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
                     if meta.overlap_bound(file_meta.data_bound()) {
                         meta.add_file(file_id, file_meta.clone());
                         sstables_cnt += 1;
+                        if file_meta.get_level() == 0 && file_meta.is_sst_file() {
+                            all_l0_ssts.insert(file_id);
+                        }
                     }
                 }
+                // Only add the filtered l0s from ShardMeta.unconverted_l0s
+                // to meta.unconverted_l0s
+                meta.unconverted_l0s.extend(
+                    shard
+                        .meta
+                        .unconverted_l0s
+                        .iter()
+                        .filter(|id| all_l0_ssts.contains(id)),
+                );
                 // Use `base_version` as table version, and `data_sequence` is 0.
                 // And they will be adjusted at server side in `restore_shard` procedure.
                 meta.base_version = cmp::max(meta.base_version, shard.table_version());
@@ -1911,7 +1924,6 @@ impl BackupCluster {
                     // meta.columnar_snap_version will be set to INITIAL_SNAP_VERSION in
                     // `apply_restore_shard`.
                     meta.columnar_snap_version = INITIAL_SNAP_VERSION; // This is not necessary but keep consistency.
-                    meta.unconverted_l0s = shard.meta.unconverted_l0s.clone();
                     update_schema_file = true;
                 }
             }
@@ -2011,6 +2023,7 @@ impl BackupCluster {
                 let mut cs = meta.to_change_set();
                 let snap = cs.take_snapshot();
                 cs.set_restore_shard(snap);
+                info!("{} generate_snapshot cs: {:?}", self.tag, cs);
                 cs
             })
             .collect()

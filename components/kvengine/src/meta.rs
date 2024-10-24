@@ -1,6 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::max, collections::HashMap, iter::Iterator};
+use std::{
+    cmp::max,
+    collections::{HashMap, HashSet},
+    iter::Iterator,
+};
 
 use api_version::{
     api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
@@ -626,6 +630,20 @@ impl ShardMeta {
         }
     }
 
+    fn apply_table_change_to_unconverted_l0s(&mut self, tc: &pb::TableChange) {
+        if self.unconverted_l0s.is_empty() {
+            return;
+        }
+        let mut unconverted_l0s: HashSet<u64> = self.unconverted_l0s.iter().cloned().collect();
+        for deleted in tc.get_table_deletes() {
+            unconverted_l0s.remove(&deleted.get_id());
+        }
+        for created in tc.get_table_creates() {
+            unconverted_l0s.insert(created.get_id());
+        }
+        self.unconverted_l0s = unconverted_l0s.into_iter().collect();
+    }
+
     fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_destroy_range());
         self.apply_table_change(cs.get_destroy_range());
@@ -648,6 +666,11 @@ impl ShardMeta {
         debug!("apply truncate ts in meta {:?}", self.id);
         assert!(cs.has_truncate_ts());
         self.apply_table_change(cs.get_truncate_ts());
+        // During keyspace restoration, truncate_ts will be triggered. We also need
+        // manipulate the unconverted_l0s.
+        // Note: InplaceCompaction is forbidden in server-side if there has
+        // unconverted_l0s.
+        self.apply_table_change_to_unconverted_l0s(cs.get_truncate_ts());
 
         // ChangeSet of TruncateTs contains the corresponding ts which should be cleaned
         // up.
