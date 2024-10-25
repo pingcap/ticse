@@ -1,7 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    assert_matches::debug_assert_matches,
     fmt, ops,
     path::PathBuf,
     sync::{
@@ -23,7 +22,7 @@ use crate::{
         queue::{FifoItem, FifoItemPos, S3Fifo},
         types::{
             FileSegmentGuard, FileSegmentIdent, FileSegmentInfo, FooterInfo, GuardMap,
-            LocalSegmentMap, LocalStorePos,
+            LocalSegmentMap, LocalStorePos, SegmentDataPos,
         },
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
@@ -145,6 +144,11 @@ impl IaManager {
         s3fs: S3Fs,
         runtime: tokio::runtime::Handle,
     ) -> Result<Self> {
+        assert!(
+            opts.small_queue.path.is_none(),
+            "small queue must be in memory"
+        );
+
         let main_store: Arc<dyn LocalStore> = if let Some(local_dir) = opts.main_queue.path.as_ref()
         {
             Arc::new(LocalFileStore::new(local_dir.to_path_buf())) as _
@@ -174,6 +178,7 @@ impl IaManager {
             runtime,
             small_store,
             main_store,
+            loadings: Default::default(),
             local_segments: Default::default(),
             footers: Default::default(),
             fifo: S3Fifo::new(
@@ -286,6 +291,8 @@ pub struct IaManagerCore {
     runtime: tokio::runtime::Handle,
     small_store: Arc<dyn LocalStore>,
     main_store: Arc<dyn LocalStore>,
+    // To block concurrent loading from remote for the same segment.
+    loadings: GuardMap<FileSegmentIdent, ()>,
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
@@ -339,13 +346,14 @@ impl IaManagerCore {
     async fn init_segments(&self, keys: Vec<String>, pos: LocalStorePos) -> Result<()> {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
-                let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-                guard.set_local_pos(pos);
+                let segment = self.local_segments.get_segment(ident.clone());
+                self.local_segments
+                    .replace_segment_data(ident.clone(), SegmentDataPos::InStore);
                 self.fifo
                     .read(
                         FifoItem { ident, segment },
-                        pos == LocalStorePos::MainStore,
-                        Some(move || drop(guard)),
+                        true,
+                        None::<fn()>, // Some(move || drop(guard)),
                     )
                     .await?;
             }
@@ -387,95 +395,84 @@ impl IaManagerCore {
         }
 
         let start_time = Instant::now_coarse();
-        let (segment, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-        // let segment = self.local_segments.get_segment(ident.clone());
-        debug!("read segment"; "ident" => %ident, "status" => ?guard, "start_off" => start_off, "end_off" => end_off);
-        if let Some(pos) = guard.get_cached() {
-            if let Some(data) = guard.get_cached_data().cloned() {
-                drop(guard);
-                opt.read_from_segment_bytes(&ident, &data);
-            } else {
-                let res = self
-                    .read_segment_from_local(pos, &ident, &mut opt, Some(|| drop(guard)))
-                    .await;
-                match res {
-                    Err(err) => {
-                        let _ = self.drop_segment_from_local(&ident).await;
-                        error!("read segment from local failed"; "ident" => %ident, "err" => ?err);
-                        return Err(err);
-                    }
-                    Ok(None) => {
-                        let _ = self.drop_segment_from_local(&ident).await;
-                        error!("read segment from local failed: not found"; "ident" => %ident);
-                        return Err(Error::Other("segment not found".to_string()));
-                    }
-                    _ => {}
-                }
-            };
-
-            let item = FifoItem {
-                ident: ident.clone(),
-                segment,
-            };
-            self.fifo.read(item, false, None::<fn()>).await?;
-
-            self.cache_hit_counter.fetch_add(1, Relaxed);
+        let segment = self.local_segments.get_segment(ident.clone());
+        debug!("read segment"; "ident" => %ident, "segment" => ?segment, "start_off" => start_off, "end_off" => end_off);
+        if let Some(()) = self
+            .read_segment_from_cache(&ident, &segment, &mut opt)
+            .await?
+        {
             debug!("read segment finished (cache hit)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
             return Ok(());
-        } else {
+        }
+
+        let data = {
+            let _loading_guard = self.loadings.get_locked(ident.clone()).await;
+
+            // Check cache again. Another thread may have filled the cache.
+            if let Some(()) = self
+                .read_segment_from_cache(&ident, &segment, &mut opt)
+                .await?
+            {
+                debug!("read segment finished (cache hit)";
+                    "ident" => %ident,
+                    "elapsed" => ?start_time.saturating_elapsed());
+                return Ok(());
+            }
+
             let data = self.read_segment_from_remote(&ident, ftype).await?;
-            guard.set_unknown(data.clone());
+            self.local_segments
+                .replace_segment_data(ident.clone(), SegmentDataPos::InMem(data.clone()));
+            data
+        };
 
-            // Reserve the capacity for this segment first.
-            let item = FifoItem {
-                ident: ident.clone(),
-                segment,
-            };
-            // Note: the `guard` must be moved in `fifo.read` and released before evict
-            // other items. Otherwise, the guard will block eviction and lead to
-            // deadlock.
-            let item_pos = self
-                .fifo
-                .read(item.clone(), false, Some(move || drop(guard)))
-                .await?;
-            let pos = match item_pos {
-                FifoItemPos::Main => LocalStorePos::MainStore,
-                FifoItemPos::Small => LocalStorePos::SmallStore,
-                _ => unreachable!(),
-            };
+        // Reserve the capacity for this segment first.
+        let item = FifoItem {
+            ident: ident.clone(),
+            segment,
+        };
+        let item_pos = self
+            .fifo
+            .read(
+                item.clone(),
+                false,
+                None::<fn()>, // Some(move || drop(guard))
+            )
+            .await?;
 
-            if let Err(err) = self.save_segment_to_local(pos, &ident, data.clone()).await {
+        if item_pos == FifoItemPos::Main {
+            let res = self
+                .save_segment_to_local_store(LocalStorePos::MainStore, &ident, data.clone())
+                .await;
+            if let Err(err) = res {
                 debug_assert!(
                     false,
                     "save segment to local failed, ident: {:?}, err: {:?}",
                     ident, err
                 );
 
+                // This lock store is full ?
                 // TODO: revert the occupied capacity in fifo.
                 error!("save segment to local failed"; "ident" => %ident, "err" => ?err);
-            }
 
-            {
-                let (_, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-                debug_assert_matches!(
-                    guard.get_cached(),
-                    Some(LocalStorePos::Unknown),
-                    "ident {:?}, guard {:?}",
-                    ident,
-                    guard
-                );
-                guard.set_local_pos(pos);
+                // Set to no cache as currently it's not able to change the position in queue.
+                // Otherwise, the segment would be in memory unexpectedly, and the capacity
+                // would be exceeded.
+                self.local_segments
+                    .replace_segment_data(ident.clone(), SegmentDataPos::NoCache);
+            } else {
+                self.local_segments
+                    .replace_segment_data(ident.clone(), SegmentDataPos::InStore);
             }
-
-            opt.read_from_segment_bytes(&ident, &data);
-            self.cache_miss_counter.fetch_add(1, Relaxed);
-            debug!("read segment finished (cache missed)";
-                "ident" => %ident,
-                "elapsed" => ?start_time.saturating_elapsed());
-            Ok(())
         }
+
+        opt.read_from_segment_bytes(&ident, &data);
+        self.cache_miss_counter.fetch_add(1, Relaxed);
+        debug!("read segment finished (cache missed)";
+            "ident" => %ident,
+            "elapsed" => ?start_time.saturating_elapsed());
+        Ok(())
     }
 
     async fn read_segment_from_remote(
@@ -483,6 +480,8 @@ impl IaManagerCore {
         ident: &FileSegmentIdent,
         ftype: FileType,
     ) -> Result<Bytes> {
+        // TODO: rate limit
+
         let opts = GetObjectOptions {
             start_off: Some(ident.start_off),
             end_off: Some(ident.end_off),
@@ -493,7 +492,7 @@ impl IaManagerCore {
         Ok(self.s3fs.get_object(file_key, filename, opts).await?)
     }
 
-    async fn save_segment_to_local(
+    async fn save_segment_to_local_store(
         &self,
         pos: LocalStorePos,
         ident: &FileSegmentIdent,
@@ -509,30 +508,38 @@ impl IaManagerCore {
         &self,
         ident: &FileSegmentIdent,
         segment: &FileSegmentInfo,
-        guard: FileSegmentGuard,
         opt: &mut ReadOption<'_>,
     ) -> Result<Option<()>> {
-        // if let Some(data) = segment.segment_data() {
-        //     opt.read_from_segment_bytes(&ident, &data);
-        //     return Ok(Some(()));
-        // }
-        if let Some(data) = guard.get_cached_data().cloned() {
-            drop(guard);
-            opt.read_from_segment_bytes(&ident, &data);
-            return Ok(Some(()));
-        }
+        let res = match segment.segment_data() {
+            SegmentDataPos::NoCache => None,
+            SegmentDataPos::InMem(data) => {
+                opt.read_from_segment_bytes(&ident, &data);
+                Some(())
+            }
+            SegmentDataPos::InStore => {
+                self.read_segment_from_local_store(
+                    LocalStorePos::MainStore,
+                    ident,
+                    opt,
+                    None::<fn()>, // Some(|| drop(guard))
+                )
+                .await?
+            }
+        };
 
-        let res = self
-            .read_segment_from_local(LocalStorePos::MainStore, ident, opt, Some(|| drop(guard)))
-            .await;
-        if let Err(err) = &res {
-            let _ = self.drop_segment_from_local(&ident).await;
-            error!("read segment from local failed"; "ident" => %ident, "err" => ?err);
+        if res.is_some() {
+            let item = FifoItem {
+                ident: ident.clone(),
+                segment: segment.clone(),
+            };
+            self.fifo.read(item, false, None::<fn()>).await?;
+
+            self.cache_hit_counter.fetch_add(1, Relaxed);
         }
-        res
+        Ok(res)
     }
 
-    async fn read_segment_from_local(
+    async fn read_segment_from_local_store(
         &self,
         pos: LocalStorePos,
         ident: &FileSegmentIdent,
@@ -577,28 +584,9 @@ impl IaManagerCore {
         }
     }
 
-    /// Use when meet error on opening/reading local segment.
-    async fn drop_segment_from_local(&self, ident: &FileSegmentIdent) -> Result<()> {
-        let (_, mut guard) = self.local_segments.get_locked(ident.clone()).await;
-        if let Some(pos) = guard.get_cached_local_store() {
-            let key = ident.local_filename();
-            let res = self
-                .get_store(pos)
-                .unwrap()
-                .remove(ident.file_id, &key)
-                .await;
-            guard.set_not_cached();
-
-            if let Err(err) = res.as_ref() {
-                warn!("drop segment from local failed";
-                    "ident" => %ident,
-                    "key" => key,
-                    "err" => ?err);
-            }
-            res
-        } else {
-            Ok(())
-        }
+    async fn drop_segment_from_local_store(&self, ident: &FileSegmentIdent) -> Result<Option<()>> {
+        let key = ident.local_filename();
+        self.main_store.remove(ident.file_id, &key).await
     }
 
     async fn read_footer(
@@ -663,12 +651,20 @@ impl IaManagerCore {
                 .await;
             *guard = None;
 
-            if let Err(err) = res.as_ref() {
-                warn!("drop footer from local failed";
-                    "footer" => ?footer_info,
-                    "err" => ?err);
+            match res {
+                Ok(Some(())) => Ok(()),
+                Ok(None) => {
+                    warn!("drop footer from local failed: not existed";
+                        "footer" => ?footer_info);
+                    Ok(())
+                }
+                Err(err) => {
+                    warn!("drop footer from local failed";
+                        "footer" => ?footer_info,
+                        "err" => ?err);
+                    Err(err)
+                }
             }
-            res
         } else {
             Ok(())
         }
@@ -697,47 +693,41 @@ impl IaManagerCore {
         debug!("evict item"; "ident" => %item.ident, "queue_info" => ?queue_info);
         match queue_info.pos {
             FifoItemPos::ToEvict => {
+                debug!("evict item: remove local segment"; "ident" => %item.ident);
+                let prev_pos = self
+                    .local_segments
+                    .replace_segment_data(item.ident.clone(), SegmentDataPos::NoCache);
+                let is_evicted = match prev_pos {
+                    SegmentDataPos::NoCache => {
+                        warn!("evict item: segment not cached"; "ident" => %item.ident);
+                        false
+                    }
+                    SegmentDataPos::InMem(_) => true,
+                    SegmentDataPos::InStore => {
+                        // NOTE: there will be chances that another thread just get segment from
+                        // remote and save to local store, and then remove by the following dropping
+                        // segment. But it's not a problem as `read_segment`
+                        // can handle this scene.
+                        match self.drop_segment_from_local_store(&item.ident).await {
+                            Ok(Some(())) => true,
+                            Ok(None) => {
+                                warn!("evict item: segment not in store"; "ident" => %item.ident);
+                                false
+                            }
+                            Err(err) => {
+                                warn!("evict item: remove segment file failed";
+                                    "ident" => %item.ident,
+                                    "err" => ?err);
+                                false
+                            }
+                        }
+                    }
+                };
+
                 queue_info.pos = FifoItemPos::Null;
                 drop(queue_info);
 
-                // `queue_info` lock is acquired before `segment.status` because:
-                //
-                // - The `segment.status` is a heavy lock which will be kept for a long time.
-                //
-                // - In enqueue process we acquire `segment.status` then `queue_info`.
-                //
-                // Note: there are chances that the segment enqueue just before
-                // the following removal. So we check the `segment.status` and
-                // skip the removal in this case.
-
-                debug!("evict item: remove local segment"; "ident" => %item.ident);
-                let (_, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
-                match guard.get_cached() {
-                    Some(LocalStorePos::Unknown) => {
-                        // Happens when the segment is evicted after read from remote but not saved
-                        // to local yet.
-                        warn!("evict item: skip remove local segment not saved to local yet. Retry later"; "ident" => %item.ident);
-                        self.evict_later(item);
-                        false
-                    }
-                    Some(pos @ LocalStorePos::MainStore | pos @ LocalStorePos::SmallStore) => {
-                        let key = item.ident.local_filename();
-                        if let Err(err) = self
-                            .get_store(pos)
-                            .unwrap()
-                            .remove(item.ident.file_id, &key)
-                            .await
-                        {
-                            warn!("evict item: remove segment file failed";
-                                "ident" => %item.ident,
-                                "key" => key,
-                                "err" => ?err);
-                        }
-                        guard.set_not_cached();
-                        true
-                    }
-                    None => false,
-                }
+                is_evicted
             }
             FifoItemPos::Main | FifoItemPos::Small => {
                 // The segment enqueue again before evict.
@@ -767,57 +757,37 @@ impl IaManagerCore {
         });
     }
 
-    async fn move_item_to_main_store(&self, item: &FifoItem) -> Result<()> {
+    async fn move_item_to_local_store(&self, item: &FifoItem) -> Result<()> {
         let queue_info = item.segment.lock_queue_info().await;
         info!("move item to main store"; "ident" => %item.ident, "queue_info" => ?queue_info);
         let queue_pos = queue_info.pos;
         drop(queue_info);
         if let FifoItemPos::Main = queue_pos {
-            let (_, mut guard) = self.local_segments.get_locked(item.ident.clone()).await;
-            match guard.get_cached() {
-                Some(LocalStorePos::SmallStore) => {
-                    let key = item.ident.local_filename();
-
-                    let mut data = Vec::new();
-                    self.small_store
-                        .read_all(
-                            item.ident.file_id,
-                            &key,
-                            &mut data,
-                            None::<Box<dyn FnOnce() + Send>>,
-                        )
-                        .await?;
-
-                    if let Err(err) = self.small_store.remove(item.ident.file_id, &key).await {
-                        error!("move item to main store: remove from small store failed";
-                            "ident" => %item.ident,
-                            "key" => &key,
-                            "err" => ?err);
+            let segment = self.local_segments.get_segment(item.ident.clone());
+            match segment.segment_data() {
+                SegmentDataPos::NoCache => {
+                    warn!("move item: skip, not cached"; "ident" => %item.ident);
+                }
+                SegmentDataPos::InMem(data) => {
+                    self.save_segment_to_local_store(
+                        LocalStorePos::MainStore,
+                        &item.ident,
+                        data.clone(),
+                    )
+                    .await?;
+                    let prev = self
+                        .local_segments
+                        .replace_segment_data(item.ident.clone(), SegmentDataPos::InStore);
+                    if matches!(prev, SegmentDataPos::InMem(_)) {
+                        warn!("move item: unexpected previous segment pos"; "ident" => %item.ident, "pos" => ?prev);
                     }
-
-                    self.main_store
-                        .save(item.ident.file_id, &key, Bytes::from(data))
-                        .await?;
-                    guard.set_local_pos(LocalStorePos::MainStore);
                 }
-                Some(LocalStorePos::Unknown) => {
-                    // Happens when the segment is moved to main queue after read from remote but
-                    // not saved to local yet.
-                    info!("move item to main store: skip move segment not saved to local yet. Retry later"; "ident" => %item.ident);
-                    let worker_tx = self.worker_tx.clone();
-                    let item = item.clone();
-                    self.runtime.spawn(async move {
-                        let _ = worker_tx
-                            .send(WorkerTask::MoveMain(MoveMainTask { items: vec![item] }))
-                            .await;
-                    });
-                }
-                pos => {
-                    info!("move item to main store: skip, not in small store"; "ident" => %item.ident, "pos" => ?pos);
+                SegmentDataPos::InStore => {
+                    info!("move item: skip, already in local store"; "ident" => %item.ident);
                 }
             }
         } else {
-            info!("move item to main store: skip, not in main queue"; "ident" => %item.ident);
+            info!("move item: skip, not in main queue"; "ident" => %item.ident);
         }
         Ok(())
     }
@@ -848,7 +818,7 @@ impl IaManagerCore {
         &self,
     ) -> Vec<(
         FileSegmentIdent,
-        crate::ia::types::FileSegmentStatus,
+        crate::ia::types::FileSegmentInfo,
         crate::ia::types::FileSegmentQueueInfo,
     )> {
         let local_segments = self
@@ -857,10 +827,10 @@ impl IaManagerCore {
             .map(|r| (r.key().clone(), r.value().clone()))
             .collect::<Vec<_>>();
         let mut segments = Vec::with_capacity(local_segments.len());
-        for (ident, seg) in local_segments {
-            let status = seg.lock().await.clone();
-            let queue_info = seg.lock_queue_info().await.clone();
-            segments.push((ident, status, queue_info));
+        for (ident, segment) in local_segments {
+            // let status = seg.lock().await.clone();
+            let queue_info = segment.lock_queue_info().await.clone();
+            segments.push((ident, segment, queue_info));
         }
         segments
     }
@@ -921,7 +891,7 @@ async fn start_worker(mgr: IaManager, mut worker_rx: mpsc::Receiver<WorkerTask>)
             WorkerTask::MoveMain(task) => {
                 info!("move main task"; "task" => ?task);
                 for item in task.items {
-                    if let Err(err) = mgr.move_item_to_main_store(&item).await {
+                    if let Err(err) = mgr.move_item_to_local_store(&item).await {
                         error!("move main task failed"; "item" => %item.ident, "err" => ?err);
                     }
                 }

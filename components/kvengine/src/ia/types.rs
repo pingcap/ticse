@@ -148,13 +148,21 @@ pub struct FileSegmentQueueInfo {
 
 pub(crate) type FileSegmentQueueGuard = OwnedMutexGuard<FileSegmentQueueInfo>;
 
+#[derive(Clone, Default, Debug)]
+pub enum SegmentDataPos {
+    #[default]
+    NoCache,
+    InMem(Bytes),
+    InStore,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct FileSegmentInfo {
+pub struct FileSegmentInfo {
     // Used to block concurrent operations on the same local file/memory.
     status: Arc<Mutex<FileSegmentStatus>>,
 
-    loading: Arc<Mutex<()>>,
-    segment_data: Option<Bytes>,
+    // in_mem_data: Option<Bytes>,
+    segment_data: SegmentDataPos,
 
     queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
 }
@@ -162,6 +170,7 @@ pub(crate) struct FileSegmentInfo {
 impl fmt::Debug for FileSegmentInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut de = f.debug_struct("FileSegmentInfo");
+        de.field("segment_data", &self.segment_data);
         if let Ok(queue_info) = self.queue_info.try_lock() {
             de.field("queue_info", &queue_info);
         } else {
@@ -180,8 +189,12 @@ impl FileSegmentInfo {
         self.queue_info.clone().lock_owned().await
     }
 
-    pub(crate) fn segment_data(&self) -> Option<&Bytes> {
-        self.segment_data.as_ref()
+    // pub(crate) fn in_mem_data(&self) -> Option<&Bytes> {
+    //     self.in_mem_data.as_ref()
+    // }
+
+    pub fn segment_data(&self) -> &SegmentDataPos {
+        &self.segment_data
     }
 }
 
@@ -219,12 +232,23 @@ impl LocalSegmentMap {
         }
     }
 
+    pub(crate) fn get_segment_opt(&self, ident: FileSegmentIdent) -> Option<FileSegmentInfo> {
+        self.core.get(&ident).map(|entry| entry.value().clone())
+    }
+
     pub(crate) fn get_segment(&self, ident: FileSegmentIdent) -> FileSegmentInfo {
         self.core.entry(ident).or_default().value().clone()
     }
+
+    pub(crate) fn replace_segment_data(
+        &self,
+        ident: FileSegmentIdent,
+        data: SegmentDataPos,
+    ) -> SegmentDataPos {
+        std::mem::replace(&mut self.core.entry(ident).or_default().segment_data, data)
+    }
 }
 
-#[derive(Default)]
 pub(crate) struct GuardMap<K: Eq + Hash, V> {
     core: DashMap<K, Arc<Mutex<V>>>,
 }
@@ -237,6 +261,18 @@ where
 
     fn deref(&self) -> &Self::Target {
         &self.core
+    }
+}
+
+impl<K, V> Default for GuardMap<K, V>
+where
+    K: Eq + Hash,
+    V: Default,
+{
+    fn default() -> Self {
+        Self {
+            core: DashMap::default(),
+        }
     }
 }
 
@@ -286,7 +322,7 @@ impl FooterInfo {
             .read_all(file_id, &Self::local_filename(file_id), &mut data, on_open)
             .await?;
         if res.is_none() {
-            return Err(Error::Other("footer not found".to_string()));
+            return Err(Error::Other(format!("footer not found: {file_id}")));
         }
         let data = Bytes::from(data);
 
@@ -338,7 +374,7 @@ impl FooterInfo {
             .await
     }
 
-    pub(crate) async fn drop_from_local(&self, store: Arc<dyn LocalStore>) -> Result<()> {
+    pub(crate) async fn drop_from_local(&self, store: Arc<dyn LocalStore>) -> Result<Option<()>> {
         store
             .remove(self.file_id, &Self::local_filename(self.file_id))
             .await

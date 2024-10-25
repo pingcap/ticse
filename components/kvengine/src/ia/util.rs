@@ -65,13 +65,25 @@ pub trait LocalStore: Send + Sync {
         on_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Option<()>>;
 
-    async fn remove(&self, file_id: u64, key: &str) -> Result<()>;
+    async fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
 }
 
 macro_rules! try_open {
     ($path:expr) => {{
         match tokio::fs::File::open($path).await {
             Ok(f) => Ok(f),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => Err(err),
+        }
+    }};
+}
+
+macro_rules! try_remove {
+    ($path:expr) => {{
+        match tokio::fs::remove_file($path).await {
+            Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(None);
             }
@@ -216,12 +228,10 @@ impl LocalStore for LocalFileStore {
         Ok(Some(()))
     }
 
-    async fn remove(&self, file_id: u64, key: &str) -> Result<()> {
+    async fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
         let path = self.dir.join(key);
-        fs::remove_file(&path)
-            .await
-            .table_ctx(file_id, format!("remove.{key}"))?;
-        Ok(())
+        try_remove!(&path).table_ctx(file_id, format!("remove.{key}"))?;
+        Ok(Some(()))
     }
 }
 
@@ -319,9 +329,8 @@ impl LocalStore for LocalMemoryStore {
         Ok(Some(()))
     }
 
-    async fn remove(&self, _file_id: u64, key: &str) -> Result<()> {
-        self.m.remove(key);
-        Ok(())
+    async fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
+        Ok(self.m.remove(key).map(|_| ()))
     }
 }
 
@@ -393,8 +402,6 @@ pub enum IaCapacity {
     },
     MemoryRatio(f64),
     MemoryCap(i64),
-    DiskRatio(PathBuf, f64),
-    DiskCap(PathBuf, i64),
     /// Small queue in memory & main queue in disk.
     MemoryAndDiskRatio(f64 /* mem_ratio */, PathBuf, f64 /* disk_ratio */),
     MemoryAndDiskCap(i64 /* mem_cap */, PathBuf, i64 /* disk_ratio */),
@@ -422,13 +429,6 @@ impl IaCapacity {
             }
             IaCapacity::MemoryCap(cap) => {
                 Self::set_options_by_mem_cap(cap, options);
-            }
-            IaCapacity::DiskRatio(local_dir, ratio) => {
-                let disk_cap = (get_disk_capacity(&local_dir)? as f64 * ratio) as i64;
-                Self::set_options_by_disk_cap(local_dir, disk_cap, options);
-            }
-            IaCapacity::DiskCap(local_dir, disk_cap) => {
-                Self::set_options_by_disk_cap(local_dir, disk_cap, options);
             }
             IaCapacity::MemoryAndDiskRatio(mem_ratio, local_dir, disk_ratio) => {
                 let mem_cap = (SysQuota::memory_limit_in_bytes() as f64 * mem_ratio) as i64;
@@ -477,10 +477,7 @@ impl IaCapacity {
                     *path = parent.join(&path);
                 }
             }
-            IaCapacity::DiskRatio(dir, _)
-            | IaCapacity::DiskCap(dir, _)
-            | IaCapacity::MemoryAndDiskRatio(_, dir, _)
-            | IaCapacity::MemoryAndDiskCap(_, dir, _) => {
+            IaCapacity::MemoryAndDiskRatio(_, dir, _) | IaCapacity::MemoryAndDiskCap(_, dir, _) => {
                 *dir = parent.join(&dir);
             }
             _ => {}
@@ -547,11 +544,14 @@ pub mod test_util {
 
     use crate::ia::{
         queue::FifoItemPos,
-        types::{FileSegmentIdent, FileSegmentQueueInfo, FileSegmentStatus, LocalStorePos},
+        types::{
+            FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo, FileSegmentStatus,
+            LocalStorePos, SegmentDataPos,
+        },
     };
 
     pub fn verify_local_segments(
-        segments: &[(FileSegmentIdent, FileSegmentStatus, FileSegmentQueueInfo)],
+        segments: &[(FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo)],
         is_different_store: bool,
         cache_capacity: i64,
         expected_total_size: Option<u64>,
@@ -559,36 +559,38 @@ pub mod test_util {
         let mut total_size = 0;
         let mut cached_size = 0;
         let mut pos_mismatch_cnt = 0;
-        for (ident, status, queue_info) in segments {
-            debug!("verify_local_segments"; "ident" => ?ident, "status" => ?status, "queue_info" => ?queue_info);
+        for (ident, segment, queue_info) in segments {
+            debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
             total_size += ident.size();
-            if status.get_cached().is_some() {
+            if matches!(
+                segment.segment_data(),
+                SegmentDataPos::InMem(_) | SegmentDataPos::InStore
+            ) {
                 cached_size += ident.size();
             }
 
+            let segment_data = segment.segment_data();
             match queue_info.pos {
-                FifoItemPos::Null => assert_matches!(status.get_cached(), None),
+                FifoItemPos::Null => assert_matches!(segment_data, SegmentDataPos::NoCache),
                 FifoItemPos::Small => {
                     assert_matches!(
-                        status.get_cached(),
-                        Some(LocalStorePos::SmallStore) | Some(LocalStorePos::MainStore)
+                        segment_data,
+                        SegmentDataPos::InMem(_) | SegmentDataPos::InStore
                     );
-                    if is_different_store
-                        && !matches!(status.get_cached(), Some(LocalStorePos::SmallStore))
-                    {
-                        warn!("pos mismatch, expect small store"; "ident" => ?ident, "status" => ?status, "queue_info" => ?queue_info);
+                    if !matches!(segment_data, SegmentDataPos::InMem(_)) {
+                        warn!("pos mismatch, expect small store"; "ident" =>
+                            ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
                         pos_mismatch_cnt += 1;
                     }
                 }
                 FifoItemPos::Main => {
                     assert_matches!(
-                        status.get_cached(),
-                        Some(LocalStorePos::SmallStore) | Some(LocalStorePos::MainStore)
+                        segment_data,
+                        SegmentDataPos::InMem(_) | SegmentDataPos::InStore
                     );
-                    if is_different_store
-                        && !matches!(status.get_cached(), Some(LocalStorePos::MainStore))
-                    {
-                        warn!("pos mismatch, export main store"; "ident" => ?ident, "status" => ?status, "queue_info" => ?queue_info);
+                    if !matches!(segment_data, SegmentDataPos::InStore) {
+                        warn!("pos mismatch, export main store"; "ident" =>
+                            ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
                         pos_mismatch_cnt += 1;
                     }
                 }

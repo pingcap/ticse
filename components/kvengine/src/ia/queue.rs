@@ -111,6 +111,7 @@ pub(crate) struct S3Fifo {
 }
 
 impl S3Fifo {
+    /// `small_cap` can be `0` to disable small queue for test.
     pub(crate) fn new(
         small_cap: i64,
         main_cap: i64,
@@ -119,6 +120,9 @@ impl S3Fifo {
         notify_items_move_to_main: bool,
         freq_update_interval: Duration,
     ) -> Self {
+        #[cfg(not(any(test, feature = "testexport")))]
+        assert!(small_cap > 0);
+
         let main_queue_len = main_cap / avg_item_size;
         let mut ghost_queue = vec![];
         ghost_queue.resize_with(main_queue_len as usize, || Mutex::new(None));
@@ -141,7 +145,8 @@ impl S3Fifo {
     ) -> Result<FifoItemPos> {
         let ident = item.ident.clone();
         debug!("fifo.read"; "ident" => %ident);
-        if item.ident.size() > self.small_queue.capacity() as u64 {
+        if self.small_queue.capacity() > 0 && item.ident.size() > self.small_queue.capacity() as u64
+        {
             return Err(Error::Other(format!(
                 "too large item, ident: {:?}, size: {}",
                 item.ident,
@@ -158,7 +163,10 @@ impl S3Fifo {
             queue_info.pos
         } else {
             queue_info.freq = 0;
-            if insert_main || self.is_in_ghost(&item.ident).await {
+            if insert_main
+                || self.small_queue.capacity() == 0
+                || self.is_in_ghost(&item.ident).await
+            {
                 self.insert_main(item, queue_info, on_enqueue).await;
                 FifoItemPos::Main
             } else {

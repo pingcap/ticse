@@ -7,7 +7,7 @@ use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
         manager::IaManager,
-        types::{FileSegmentIdent, FooterInfo, LocalStorePos},
+        types::{FileSegmentIdent, FooterInfo, LocalStorePos, SegmentDataPos},
         util::{
             test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
             LocalStore,
@@ -39,9 +39,8 @@ prop_compose! {
 }
 
 #[rstest]
-#[case::disk(IaCapacity::DiskCap(PathBuf::from("ia"), 800))]
+#[case(IaCapacity::MemoryAndDiskCap(80, PathBuf::from("ia"), 720))]
 #[case::memory(IaCapacity::MemoryCap(800))]
-#[case::both(IaCapacity::MemoryAndDiskCap(80, PathBuf::from("ia"), 720))]
 #[case::big_cap(IaCapacity::MemoryAndDiskCap(200, PathBuf::from("ia"), 1800))]
 #[case::small_cap(IaCapacity::MemoryAndDiskCap(20, PathBuf::from("ia"), 180))]
 fn test_read(#[case] mut ia_cap: IaCapacity) {
@@ -161,7 +160,7 @@ fn test_init() {
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
-        let ia_cap = IaCapacity::DiskCap(local_path, 1000);
+        let ia_cap = IaCapacity::MemoryAndDiskCap(0, local_path, 1000);
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
@@ -190,8 +189,10 @@ fn test_init() {
 
             let ia1 = mgr.open_file(1, FileType::Sst).await.unwrap();
             let _ = ia1.read_async(5, 10).await.unwrap();
+            let _ = ia1.read_async(5, 10).await.unwrap();
 
             let ia2 = mgr.open_file(2, FileType::Sst).await.unwrap();
+            let _ = ia2.read_async(20, 20).await.unwrap();
             let _ = ia2.read_async(20, 20).await.unwrap();
         }
 
@@ -215,15 +216,12 @@ fn test_init() {
             })
             .collect::<Vec<_>>();
             assert_eq!(segments_ident.len(), expected_segments.len());
-            for (seg, expected) in segments_ident
+            for ((ident, segment, _), expected) in segments_ident
                 .into_iter()
                 .zip(expected_segments.into_iter())
             {
-                assert_eq!(seg.0, expected);
-                assert_matches!(
-                    seg.1.get_cached_local_store(),
-                    Some(LocalStorePos::MainStore)
-                );
+                assert_eq!(ident, expected);
+                assert_matches!(segment.segment_data(), SegmentDataPos::InStore,);
             }
 
             let mut footers = mgr.get_footers_file_id();
@@ -265,7 +263,7 @@ fn test_abnormal_local_file() {
         .await
         .unwrap();
 
-        let ia_cap = IaCapacity::DiskCap(local_path.clone(), 100000);
+        let ia_cap = IaCapacity::MemoryAndDiskCap(0, local_path.clone(), 100000);
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
@@ -306,8 +304,7 @@ fn test_abnormal_local_file() {
             mgr.open_file(file_id, file_type).await.unwrap_err();
             let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
 
-            // First read failed due to local segment not found.
-            ia_file.read_async(0, file_data.len()).await.unwrap_err();
+            // Read can handle local segment not found by retry to get from remote.
             let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
             assert_eq!(seg, file_data);
         }
