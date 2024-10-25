@@ -16,6 +16,7 @@ use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
     table::columnar::{
         build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
+        NULL_STORAGE_CLASS,
     },
     ShardStats, WRITE_CF,
 };
@@ -1238,11 +1239,13 @@ fn test_restore_keyspace_with_schema() {
     for i in 0..=10 {
         let schema = SchemaBuf {
             table_id: i,
+            with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             txn_id_column: None,
             columns: vec![new_int_handle_column_info()],
             pk_col_ids: vec![],
+            storage_class: NULL_STORAGE_CLASS,
         }
         .into();
         schemas.push(schema);

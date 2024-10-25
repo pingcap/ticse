@@ -1361,13 +1361,19 @@ impl SnapAccessCore {
         }
         let schema_file = self.data.schema_file.as_ref()?;
         let table_schema = schema_file.get_table(table_id)?;
+        // TODO: handle table_schema without columnar
+        // if !table_schema.with_columnar {
+        //     return None;
+        // }
         let mut schema_buf = SchemaBuf {
             table_id,
+            with_columnar: true,
             handle_column: table_schema.handle_column.clone(),
             version_column: table_schema.version_column.clone(),
             txn_id_column: None,
             columns: columns.to_vec(),
             pk_col_ids: table_schema.pk_col_ids.clone(),
+            storage_class: table_schema.storage_class,
         };
         schema_buf
             .columns

@@ -18,7 +18,7 @@ use kvengine::{
         columnar,
         columnar::{
             build_schema_file, new_int_handle_column_info, new_txn_id_column_info,
-            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
+            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf, NULL_STORAGE_CLASS,
         },
         sstable::BlockCache,
     },
@@ -619,11 +619,13 @@ fn build_schemas(table_ids: Vec<i64>) -> Vec<Schema> {
         c2.set_collation(Collation::Utf8Mb4Bin as i32);
         let schema = SchemaBuf {
             table_id: columnar_table_id,
+            with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![c1, c2],
             pk_col_ids: vec![],
+            storage_class: NULL_STORAGE_CLASS,
         }
         .into();
         schemas.push(schema);

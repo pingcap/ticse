@@ -22,7 +22,8 @@ use kvengine::{
         columnar,
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_txn_id_column_info,
-            new_version_column_info, Schema, SchemaBuf, SchemaFile,
+            new_version_column_info, Schema, SchemaBuf, SchemaFile, IA_STORAGE_CLASS,
+            NULL_STORAGE_CLASS, STANDARD_STORAGE_CLASS,
         },
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
@@ -623,11 +624,7 @@ impl SchemaManager {
         };
         let mut to_be_removed = vec![];
         for ti in table_infos {
-            if ti.cols.as_ref().map(|c| c.is_empty()).unwrap_or(true) {
-                to_be_removed.push(ti.id);
-                continue;
-            }
-            if !ti.build_columnar() {
+            if !ti.with_columnar() && !ti.with_storage_class() {
                 to_be_removed.push(ti.id);
                 continue;
             }
@@ -653,6 +650,22 @@ impl SchemaManager {
 }
 
 fn table_info_to_schema(ti: &TableInfo) -> Schema {
+    let storage_class = if let Some(storage_class) = ti.storage_class() {
+        if storage_class.eq("IA") {
+            IA_STORAGE_CLASS
+        } else {
+            STANDARD_STORAGE_CLASS
+        }
+    } else {
+        NULL_STORAGE_CLASS
+    };
+    if !ti.with_columnar() {
+        let mut schema_buf = SchemaBuf::default();
+        schema_buf.table_id = ti.id;
+        schema_buf.with_columnar = false;
+        schema_buf.storage_class = storage_class;
+        return schema_buf.into();
+    }
     let ti_cols = ti.cols.as_ref().unwrap();
     let mut ti_pk_cols = vec![];
     if let Some(idx_info) = ti.index_info.as_ref() {
@@ -682,11 +695,13 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
     };
     SchemaBuf {
         table_id: ti.id,
+        with_columnar: true,
         handle_column,
         version_column: new_version_column_info(),
         txn_id_column: Some(new_txn_id_column_info()),
         columns,
         pk_col_ids,
+        storage_class,
     }
     .into()
 }
@@ -956,6 +971,7 @@ mod tests {
     use kvengine::table::{
         columnar::{
             build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
+            NULL_STORAGE_CLASS,
         },
         file::LocalFile,
     };
@@ -994,11 +1010,13 @@ mod tests {
         for i in 0..=10 {
             let schema = SchemaBuf {
                 table_id: i,
+                with_columnar: true,
                 handle_column: new_int_handle_column_info(),
                 version_column: new_version_column_info(),
                 txn_id_column: None,
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
+                storage_class: NULL_STORAGE_CLASS,
             }
             .into();
             schemas.push(schema);
@@ -1008,11 +1026,13 @@ mod tests {
         schemas.push(
             SchemaBuf {
                 table_id: 11,
+                with_columnar: true,
                 handle_column: new_int_handle_column_info(),
                 version_column: new_version_column_info(),
                 txn_id_column: None,
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
+                storage_class: NULL_STORAGE_CLASS,
             }
             .into(),
         );

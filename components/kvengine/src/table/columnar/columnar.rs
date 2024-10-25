@@ -23,16 +23,22 @@ pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
 pub(crate) const TXN_ID_COL_ID: i32 = -1034;
 
+pub const NULL_STORAGE_CLASS: u8 = 0;
+pub const STANDARD_STORAGE_CLASS: u8 = 1;
+pub const IA_STORAGE_CLASS: u8 = 2;
+
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct SchemaBuf {
     pub table_id: i64,
+    pub with_columnar: bool,
     pub handle_column: ColumnInfo,
     pub version_column: ColumnInfo,
     pub txn_id_column: Option<ColumnInfo>,
     pub columns: Vec<ColumnInfo>,
     pub pk_col_ids: Vec<i64>,
+    pub storage_class: u8,
 }
 
 impl SchemaBuf {
