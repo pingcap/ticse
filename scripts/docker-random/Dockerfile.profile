@@ -1,4 +1,4 @@
-FROM 2023.5.20241001.1
+FROM amazonlinux:2023.5.20241001.1
 
 RUN dnf update -y && dnf install -y \
     binutils \

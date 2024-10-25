@@ -12,8 +12,7 @@ RUN dnf update -y && dnf install -y \
     binutils \
     jemalloc-devel \
     graphviz \
-    ghostscript \
-    curl
+    ghostscript
 
 COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server
