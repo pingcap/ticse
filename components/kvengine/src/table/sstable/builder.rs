@@ -466,18 +466,15 @@ impl Footer {
 
     /// Note:
     ///
-    /// - As L0 tables also use the `MAGIC_NUMBER` as magic, L1+ SST tables
-    ///   should be checked first.
+    /// - As L0 tables also use the same value of magic, L1+ SST tables should
+    ///   be checked first when detecting SST type.
     ///
     /// - The correctness depends on the `table_format_version` field, which is
     ///   not very reliable as it's overlapped with `num_cfs` field of L0
     ///   footer.
-    ///
-    /// - The magic `MAGIC_NUMBER_SPLIT_L0` is also a valid one, but as it's
-    ///   only use for inner SST of L0 tables, it's not considered as "match"
-    ///   here.
     pub fn is_match(&self) -> bool {
-        self.magic == MAGIC_NUMBER && self.table_format_version == TABLE_FORMAT_V1
+        (self.magic == MAGIC_NUMBER || self.magic == MAGIC_NUMBER_SPLIT_L0)
+            && self.table_format_version == TABLE_FORMAT_V1
     }
 }
 
