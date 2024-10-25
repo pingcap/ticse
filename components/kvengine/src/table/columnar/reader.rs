@@ -1154,7 +1154,7 @@ impl ColumnarRowTableReader {
         flag.contains(FieldTypeFlag::UNSIGNED)
     }
 
-    fn decode_decimal_as_uint(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
+    fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
         let mut buf = vec![];
         let mut decimal_str = decimal.to_string();
         decimal_str.retain(|c| c != '.');
@@ -1222,7 +1222,7 @@ impl ColumnarRowTableReader {
                 // Marshal decimal in TiFlash compatible format.
                 let mut val = col_val;
                 let decimal = val.read_decimal().unwrap();
-                col_buf.push_value(&Self::decode_decimal_as_uint(col_info, &decimal));
+                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
             }
             FieldTypeTp::Unspecified
             | FieldTypeTp::NewDate
@@ -1277,7 +1277,7 @@ impl ColumnarRowTableReader {
                 //
                 // Marshal decimal to TiFlash compatible format.
                 let decimal = datum.read_decimal().unwrap();
-                col_buf.push_value(&Self::decode_decimal_as_uint(col_info, &decimal));
+                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG | VAR_UINT_FLAG | VAR_INT_FLAG | COMPACT_BYTES_FLAG => {
                 unreachable!("invalid flag {} in common handle", flag)
