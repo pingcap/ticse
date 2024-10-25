@@ -2,14 +2,10 @@
 
 use std::{convert::TryInto, ops::Deref, sync::Arc};
 
-use arrow_buffer::i256;
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
-use tidb_query_datatype::{
-    codec::mysql::DecimalDecoder, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
-};
-use tikv_util::panic_mark_is_on;
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use crate::table::{
@@ -792,26 +788,8 @@ impl ColumnBuffer {
             FieldTypeTp::NewDecimal => {
                 for idx in 0..self.length() {
                     match self.get_value(idx) {
-                        Some(mut v) => {
-                            let decimal = v.read_decimal().unwrap();
-                            let mut decimal_str = decimal.to_string();
-                            // Remove the digit
-                            decimal_str.retain(|c| c != '.');
-                            if prec <= 9 {
-                                let val = decimal_str.parse::<i32>().unwrap_or_default();
-                                buf.extend_from_slice(&val.to_le_bytes());
-                            } else if prec <= 18 {
-                                let val = decimal_str.parse::<i64>().unwrap_or_default();
-                                buf.extend_from_slice(&val.to_le_bytes());
-                            } else if prec <= 38 {
-                                let val = decimal_str.parse::<i128>().unwrap_or_default();
-                                buf.extend_from_slice(&val.to_le_bytes());
-                            } else if prec <= 65 {
-                                let val = decimal_str.parse::<i256>().unwrap_or_default();
-                                buf.extend_from_slice(&val.to_le_bytes());
-                            } else {
-                                panic!("unsupported precision: {}", prec);
-                            }
+                        Some(v) => {
+                            buf.extend_from_slice(v);
                         }
                         None => {
                             buf[idx] = 1;
