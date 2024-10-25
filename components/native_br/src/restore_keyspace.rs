@@ -1924,9 +1924,9 @@ impl BackupCluster {
                     meta.schema_file_id = new_schema_file_id.unwrap();
                     meta.schema_file_ver = shard.meta.schema_file_ver;
                     meta.schema_restore_ver = self.truncate_ts;
-                    // meta.columnar_snap_version will be set to INITIAL_SNAP_VERSION in
-                    // `apply_restore_shard`.
-                    meta.columnar_snap_version = INITIAL_SNAP_VERSION; // This is not necessary but keep consistency.
+                    // Update columnar_snap_version to initial value to guarantee the new flushed
+                    // l0s can be added to unconverted_l0s in target shard.
+                    meta.columnar_snap_version = INITIAL_SNAP_VERSION;
                 }
             }
 
