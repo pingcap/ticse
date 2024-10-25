@@ -1872,7 +1872,7 @@ impl BackupCluster {
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
         let inner_key_off = self.inner_key_off();
-        let mut update_schema_file = false;
+        let mut new_schema_file_id = None;
         for region in aligned_regions {
             let mut meta = ShardMeta::default();
             meta.id = region.target_region.id;
@@ -1913,18 +1913,20 @@ impl BackupCluster {
                 // And they will be adjusted at server side in `restore_shard` procedure.
                 meta.base_version = cmp::max(meta.base_version, shard.table_version());
                 properties_helper.merge_shard_meta(&shard.meta);
-                if !update_schema_file && shard.meta.schema_file_id > 0 {
-                    // Get the schema file and update schema_restore_version. Then put the new
-                    // schema file to dfs.
-                    let new_schema_file_id =
-                        self.update_schema_file_restore_version(shard.meta.schema_file_id)?;
-                    meta.schema_file_id = new_schema_file_id;
+                if shard.meta.schema_file_id > 0 {
+                    if new_schema_file_id.is_none() {
+                        // Get the schema file and update schema_restore_version. Then put the new
+                        // schema file to dfs.
+                        new_schema_file_id = Some(
+                            self.update_schema_file_restore_version(shard.meta.schema_file_id)?,
+                        );
+                    }
+                    meta.schema_file_id = new_schema_file_id.unwrap();
                     meta.schema_file_ver = shard.meta.schema_file_ver;
                     meta.schema_restore_ver = self.truncate_ts;
-                    // meta.columnar_snap_version will be set to INITIAL_SNAP_VERSION in
-                    // `apply_restore_shard`.
-                    meta.columnar_snap_version = INITIAL_SNAP_VERSION; // This is not necessary but keep consistency.
-                    update_schema_file = true;
+                    // Update columnar_snap_version to initial value to guarantee the new flushed
+                    // l0s can be added to unconverted_l0s in target shard.
+                    meta.columnar_snap_version = INITIAL_SNAP_VERSION;
                 }
             }
 
