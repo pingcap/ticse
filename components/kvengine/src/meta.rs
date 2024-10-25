@@ -635,12 +635,21 @@ impl ShardMeta {
             return;
         }
         let mut unconverted_l0s: HashSet<u64> = self.unconverted_l0s.iter().cloned().collect();
+        // `file_ids_map` is sst table file ids that each deleted file id followed by a
+        // created one. If there is no created file for a deleted file, it will not be
+        // contained in the `file_ids_map`.
+        let mut iter = tc.get_file_ids_map().iter();
+        while let (Some(delete_id), Some(create_id)) = (iter.next(), iter.next()) {
+            // Only add the corresponding created file if the deleted file is in the
+            // `unconverted_l0s`.
+            if unconverted_l0s.contains(delete_id) {
+                unconverted_l0s.insert(*create_id);
+            }
+        }
         for deleted in tc.get_table_deletes() {
             unconverted_l0s.remove(&deleted.get_id());
         }
-        for created in tc.get_table_creates() {
-            unconverted_l0s.insert(created.get_id());
-        }
+
         self.unconverted_l0s = unconverted_l0s.into_iter().collect();
     }
 
