@@ -2142,12 +2142,8 @@ fn merge_table_change(tb1: pb::TableChange, tb2: pb::TableChange) -> pb::TableCh
         .into_iter()
         .chain(tb2_deletes.into_iter())
         .collect();
-    let tb1_file_ids_map = tb1.file_ids_map;
-    let tb2_file_ids_map = tb2.file_ids_map;
-    tb.file_ids_map = tb1_file_ids_map
-        .into_iter()
-        .chain(tb2_file_ids_map.into_iter())
-        .collect();
+    tb.file_ids_map = tb1.file_ids_map;
+    tb.file_ids_map.extend(tb2.file_ids_map);
     tb
 }
 
