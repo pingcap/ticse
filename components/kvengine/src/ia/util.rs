@@ -456,13 +456,6 @@ impl IaCapacity {
         options.main_queue.cap = mem_cap - options.small_queue.cap;
     }
 
-    fn set_options_by_disk_cap(local_dir: PathBuf, disk_cap: i64, options: &mut IaManagerOptions) {
-        options.small_queue.path = Some(local_dir.clone());
-        options.small_queue.cap = disk_cap / MAIN_QUEUE_CAPACITY_FACTOR;
-        options.main_queue.path = Some(local_dir);
-        options.main_queue.cap = disk_cap - options.small_queue.cap;
-    }
-
     #[cfg(any(test, feature = "testexport"))]
     pub fn set_parent_dir(&mut self, parent: PathBuf) {
         match self {
@@ -480,7 +473,7 @@ impl IaCapacity {
             IaCapacity::MemoryAndDiskRatio(_, dir, _) | IaCapacity::MemoryAndDiskCap(_, dir, _) => {
                 *dir = parent.join(&dir);
             }
-            _ => {}
+            IaCapacity::MemoryCap(..) | IaCapacity::MemoryRatio(..) => {}
         }
     }
 }
@@ -544,15 +537,11 @@ pub mod test_util {
 
     use crate::ia::{
         queue::FifoItemPos,
-        types::{
-            FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo, FileSegmentStatus,
-            LocalStorePos, SegmentDataPos,
-        },
+        types::{FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo, SegmentDataPos},
     };
 
     pub fn verify_local_segments(
         segments: &[(FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo)],
-        is_different_store: bool,
         cache_capacity: i64,
         expected_total_size: Option<u64>,
     ) {
@@ -682,7 +671,7 @@ mod tests {
         println!("options for MemoryRatio(0.2): {:?}", options);
 
         let temp_dir = TempDir::new().unwrap();
-        let ia_cap = IaCapacity::DiskRatio(temp_dir.path().to_path_buf(), 0.1);
+        let ia_cap = IaCapacity::MemoryAndDiskRatio(0.1, temp_dir.path().to_path_buf(), 0.1);
         ia_cap.build_options(&mut options).unwrap();
         println!("options for DiskRatio(0.1): {:?}", options);
     }

@@ -21,8 +21,8 @@ use crate::{
         ia_file::IaFile,
         queue::{FifoItem, FifoItemPos, S3Fifo},
         types::{
-            FileSegmentGuard, FileSegmentIdent, FileSegmentInfo, FooterInfo, GuardMap,
-            LocalSegmentMap, LocalStorePos, SegmentDataPos,
+            FileSegmentIdent, FileSegmentInfo, FooterInfo, GuardMap, LocalSegmentMap,
+            SegmentDataPos,
         },
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
@@ -155,13 +155,6 @@ impl IaManager {
         } else {
             Arc::new(LocalMemoryStore::default()) as _
         };
-        let small_store = if opts.small_queue.path == opts.main_queue.path {
-            main_store.clone()
-        } else if let Some(local_dir) = opts.small_queue.path.as_ref() {
-            Arc::new(LocalFileStore::new(local_dir.to_path_buf())) as _
-        } else {
-            Arc::new(LocalMemoryStore::default()) as _
-        };
 
         let main_queue_len = opts.main_queue.cap / opts.segment_size;
         let worker_channel_len =
@@ -176,7 +169,6 @@ impl IaManager {
             segment_size: opts.segment_size,
             s3fs,
             runtime,
-            small_store,
             main_store,
             loadings: Default::default(),
             local_segments: Default::default(),
@@ -185,11 +177,10 @@ impl IaManager {
                 opts.small_queue.cap,
                 opts.main_queue.cap,
                 opts.segment_size,
-                worker_tx.clone(),
+                worker_tx,
                 notify_items_move_to_main,
                 opts.freq_update_interval,
             ),
-            worker_tx,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
         });
@@ -289,14 +280,12 @@ pub struct IaManagerCore {
     segment_size: i64,
     s3fs: S3Fs,
     runtime: tokio::runtime::Handle,
-    small_store: Arc<dyn LocalStore>,
     main_store: Arc<dyn LocalStore>,
     // To block concurrent loading from remote for the same segment.
     loadings: GuardMap<FileSegmentIdent, ()>,
     local_segments: LocalSegmentMap,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
     fifo: S3Fifo,
-    worker_tx: mpsc::Sender<WorkerTask>,
 
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
@@ -314,17 +303,9 @@ impl IaManagerCore {
             self.init_footers(footers).await?;
         }
         if let Some(segments) = entries.remove("seg") {
-            self.init_segments(segments, LocalStorePos::MainStore)
-                .await?;
+            self.init_segments(segments).await?;
         }
 
-        if self.small_store.path() != self.main_store.path() {
-            let mut entries = self.small_store.init().await?;
-            if let Some(segments) = entries.remove("seg") {
-                self.init_segments(segments, LocalStorePos::SmallStore)
-                    .await?;
-            }
-        }
         Ok(())
     }
 
@@ -343,7 +324,7 @@ impl IaManagerCore {
         Ok(())
     }
 
-    async fn init_segments(&self, keys: Vec<String>, pos: LocalStorePos) -> Result<()> {
+    async fn init_segments(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 let segment = self.local_segments.get_segment(ident.clone());
@@ -359,14 +340,6 @@ impl IaManagerCore {
             }
         }
         Ok(())
-    }
-
-    fn get_store(&self, pos: LocalStorePos) -> Option<&Arc<dyn LocalStore>> {
-        match pos {
-            LocalStorePos::MainStore => Some(&self.main_store),
-            LocalStorePos::SmallStore => Some(&self.small_store),
-            LocalStorePos::Unknown => None,
-        }
     }
 
     #[inline]
@@ -442,9 +415,7 @@ impl IaManagerCore {
             .await?;
 
         if item_pos == FifoItemPos::Main {
-            let res = self
-                .save_segment_to_local_store(LocalStorePos::MainStore, &ident, data.clone())
-                .await;
+            let res = self.save_segment_to_local_store(&ident, data.clone()).await;
             if let Err(err) = res {
                 debug_assert!(
                     false,
@@ -494,12 +465,10 @@ impl IaManagerCore {
 
     async fn save_segment_to_local_store(
         &self,
-        pos: LocalStorePos,
         ident: &FileSegmentIdent,
         data: Bytes,
     ) -> Result<()> {
-        self.get_store(pos)
-            .unwrap()
+        self.main_store
             .save(ident.file_id, &ident.local_filename(), data)
             .await
     }
@@ -513,12 +482,11 @@ impl IaManagerCore {
         let res = match segment.segment_data() {
             SegmentDataPos::NoCache => None,
             SegmentDataPos::InMem(data) => {
-                opt.read_from_segment_bytes(&ident, &data);
+                opt.read_from_segment_bytes(ident, data);
                 Some(())
             }
             SegmentDataPos::InStore => {
                 self.read_segment_from_local_store(
-                    LocalStorePos::MainStore,
                     ident,
                     opt,
                     None::<fn()>, // Some(|| drop(guard))
@@ -541,7 +509,6 @@ impl IaManagerCore {
 
     async fn read_segment_from_local_store(
         &self,
-        pos: LocalStorePos,
         ident: &FileSegmentIdent,
         opt: &mut ReadOption<'_>,
         on_open: Option<impl FnOnce() + Send + 'static>,
@@ -555,8 +522,7 @@ impl IaManagerCore {
                 bytes,
             } => {
                 let data = self
-                    .get_store(pos)
-                    .unwrap()
+                    .main_store
                     .read(
                         ident.file_id,
                         &ident.local_filename(),
@@ -570,8 +536,7 @@ impl IaManagerCore {
                 Ok(Some(()))
             }
             ReadOption::ReadAt { buf, offset } => {
-                self.get_store(pos)
-                    .unwrap()
+                self.main_store
                     .read_at(
                         ident.file_id,
                         &ident.local_filename(),
@@ -740,23 +705,6 @@ impl IaManagerCore {
         }
     }
 
-    fn evict_later(&self, item: FifoItem) {
-        let worker_tx = self.worker_tx.clone();
-        self.runtime.spawn(async move {
-            let mut queue_info = item.segment.lock_queue_info().await;
-            if queue_info.pos == FifoItemPos::Null {
-                queue_info.pos = FifoItemPos::ToEvict;
-                drop(queue_info);
-                let _ = worker_tx
-                    .send(WorkerTask::Evict(EvictTask {
-                        items: vec![item],
-                        cb: None,
-                    }))
-                    .await;
-            }
-        });
-    }
-
     async fn move_item_to_local_store(&self, item: &FifoItem) -> Result<()> {
         let queue_info = item.segment.lock_queue_info().await;
         info!("move item to main store"; "ident" => %item.ident, "queue_info" => ?queue_info);
@@ -769,12 +717,8 @@ impl IaManagerCore {
                     warn!("move item: skip, not cached"; "ident" => %item.ident);
                 }
                 SegmentDataPos::InMem(data) => {
-                    self.save_segment_to_local_store(
-                        LocalStorePos::MainStore,
-                        &item.ident,
-                        data.clone(),
-                    )
-                    .await?;
+                    self.save_segment_to_local_store(&item.ident, data.clone())
+                        .await?;
                     let prev = self
                         .local_segments
                         .replace_segment_data(item.ident.clone(), SegmentDataPos::InStore);

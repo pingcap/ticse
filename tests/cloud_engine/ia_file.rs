@@ -7,7 +7,7 @@ use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
         manager::IaManager,
-        types::{FileSegmentIdent, FooterInfo, LocalStorePos, SegmentDataPos},
+        types::{FileSegmentIdent, FooterInfo, SegmentDataPos},
         util::{
             test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
             LocalStore,
@@ -69,7 +69,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .build()
         .unwrap();
     let cache_capacity = options.total_capacity();
-    let is_different_store = options.small_queue.path != options.main_queue.path;
 
     let (mgr, file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
@@ -123,12 +122,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         mgr.flush_worker_tasks().await;
 
         let segments = mgr.get_local_segments().await;
-        verify_local_segments(
-            &segments,
-            is_different_store,
-            cache_capacity,
-            Some(FILE_SIZE),
-        );
+        verify_local_segments(&segments, cache_capacity, Some(FILE_SIZE));
     });
 
     info!("cache hit rate: {}", mgr.cache_hit_rate());
