@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt, ops,
+    cmp, fmt, ops,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -11,6 +11,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
+use dashmap::DashSet;
 use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
 use tokio::sync::mpsc;
@@ -170,8 +171,9 @@ impl IaManager {
             s3fs,
             runtime,
             main_store,
-            loadings: Default::default(),
-            local_segments: Default::default(),
+            loading_segments: Default::default(),
+            segments: Default::default(),
+            loading_footers: Default::default(),
             footers: Default::default(),
             fifo: S3Fifo::new(
                 opts.small_queue.cap,
@@ -274,6 +276,67 @@ impl IaManager {
         }
         Ok(buf_head.freeze())
     }
+
+    pub async fn prepare_footers(
+        &self,
+        files: &[(u64 /* file_id */, FileType)],
+        concurrency: usize,
+    ) -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(cmp::min(concurrency, files.len()));
+        let mut errs: Vec<Error> = vec![];
+        let mut msg_count: usize = 0;
+        for &(file_id, ftype) in files {
+            if self.footers.contains(&file_id) {
+                continue;
+            }
+
+            let mgr = self.clone();
+            let task = async move {
+                let _guard = mgr.loading_footers.get_locked(file_id).await;
+                if mgr.footers.contains(&file_id) {
+                    return Ok(());
+                }
+
+                let (footer, total_size) = mgr.read_footer_from_remote(file_id, ftype).await?;
+                let footer_info = FooterInfo {
+                    file_id,
+                    ftype,
+                    file_total_size: total_size,
+                };
+                footer_info
+                    .save_to_local(mgr.get_footer_store().as_ref(), &footer)
+                    .await?;
+                mgr.footers.insert(file_id);
+                Ok(())
+            };
+            let tx = tx.clone();
+            self.runtime.spawn(async move {
+                if let Err(err) = tx.send(task.await).await {
+                    warn!("prepare footers: send error"; "file_id" => file_id, "err" => ?err);
+                }
+            });
+            msg_count += 1;
+
+            if msg_count >= concurrency {
+                if let Some(Err(err)) = rx.recv().await {
+                    errs.push(err);
+                }
+                msg_count -= 1;
+            }
+        }
+
+        for _ in 0..msg_count {
+            if let Some(Err(err)) = rx.recv().await {
+                errs.push(err);
+            }
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Other(format!("prepare footers failed: {:?}", errs)))
+        }
+    }
 }
 
 pub struct IaManagerCore {
@@ -281,12 +344,14 @@ pub struct IaManagerCore {
     s3fs: S3Fs,
     runtime: tokio::runtime::Handle,
     main_store: Arc<dyn LocalStore>,
-    // To block concurrent loading from remote for the same segment.
-    loadings: GuardMap<FileSegmentIdent, ()>,
-    local_segments: LocalSegmentMap,
-    footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
-    fifo: S3Fifo,
 
+    loading_segments: GuardMap<FileSegmentIdent, ()>,
+    segments: LocalSegmentMap,
+
+    loading_footers: GuardMap<u64 /* file_id */, ()>,
+    footers: DashSet<u64 /* file_id */>,
+
+    fifo: S3Fifo,
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
 }
@@ -312,13 +377,7 @@ impl IaManagerCore {
     async fn init_footers(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(file_id) = FooterInfo::parse_local_filename(&k) {
-                let (footer_info, _) = FooterInfo::read_from_local(
-                    self.get_footer_store().clone(),
-                    file_id,
-                    None::<fn()>,
-                )
-                .await?;
-                self.footers.get_locked(file_id).await.replace(footer_info);
+                self.footers.insert(file_id);
             }
         }
         Ok(())
@@ -327,8 +386,8 @@ impl IaManagerCore {
     async fn init_segments(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
-                let segment = self.local_segments.get_segment(ident.clone());
-                self.local_segments
+                let segment = self.segments.get_segment(ident.clone());
+                self.segments
                     .replace_segment_data(ident.clone(), SegmentDataPos::InStore);
                 self.fifo
                     .read(
@@ -368,7 +427,7 @@ impl IaManagerCore {
         }
 
         let start_time = Instant::now_coarse();
-        let segment = self.local_segments.get_segment(ident.clone());
+        let segment = self.segments.get_segment(ident.clone());
         debug!("read segment"; "ident" => %ident, "segment" => ?segment, "start_off" => start_off, "end_off" => end_off);
         if let Some(()) = self
             .read_segment_from_cache(&ident, &segment, &mut opt)
@@ -381,7 +440,7 @@ impl IaManagerCore {
         }
 
         let data = {
-            let _loading_guard = self.loadings.get_locked(ident.clone()).await;
+            let _loading_guard = self.loading_segments.get_locked(ident.clone()).await;
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self
@@ -395,7 +454,7 @@ impl IaManagerCore {
             }
 
             let data = self.read_segment_from_remote(&ident, ftype).await?;
-            self.local_segments
+            self.segments
                 .replace_segment_data(ident.clone(), SegmentDataPos::InMem(data.clone()));
             data
         };
@@ -430,10 +489,10 @@ impl IaManagerCore {
                 // Set to no cache as currently it's not able to change the position in queue.
                 // Otherwise, the segment would be in memory unexpectedly, and the capacity
                 // would be exceeded.
-                self.local_segments
+                self.segments
                     .replace_segment_data(ident.clone(), SegmentDataPos::NoCache);
             } else {
-                self.local_segments
+                self.segments
                     .replace_segment_data(ident.clone(), SegmentDataPos::InStore);
             }
         }
@@ -559,73 +618,37 @@ impl IaManagerCore {
         file_id: u64,
         ftype: FileType,
     ) -> Result<(Bytes, u64 /* total_size */)> {
-        let mut guard = self.footers.get_locked(file_id).await;
-        if let Some(footer_info) = guard.clone() {
-            match FooterInfo::read_from_local(
-                self.get_footer_store().clone(),
-                footer_info.file_id,
-                Some(|| drop(guard)),
-            )
+        if !self.footers.contains(&file_id) {
+            return Err(Error::Other(format!(
+                "footer not prepared: file_id: {file_id}, ftype: {ftype:?}"
+            )));
+        };
+
+        match FooterInfo::read_from_local(self.get_footer_store().as_ref(), file_id, None::<fn()>)
             .await
-            {
-                Ok((local_info, footer)) => {
-                    debug_assert_eq!(local_info, footer_info);
-                    Ok((footer, footer_info.file_total_size))
-                }
-                Err(err) => {
-                    error!("read footer from local failed"; "file_id" => file_id, "err" => ?err);
-                    let _ = self.drop_footer_from_local(file_id).await;
-                    Err(err)
-                }
+        {
+            Ok((footer_info, footer)) => Ok((footer, footer_info.file_total_size)),
+            Err(err) => {
+                error!("read footer from local failed"; "file_id" => file_id, "err" => ?err);
+                let _ = self.drop_footer_from_local(file_id).await;
+                Err(err)
             }
-        } else {
-            let (footer, total_size) = self.read_footer_from_remote(file_id, ftype).await?;
-            if footer.len() != ftype.footer_size() {
-                return Err(Error::Other(format!(
-                    "invalid footer size, expect {}, got {}, file_id {}, footer {:?}",
-                    ftype.footer_size(),
-                    footer.len(),
-                    file_id,
-                    footer,
-                )));
-            }
-            let footer_info = FooterInfo {
-                file_id,
-                ftype,
-                file_total_size: total_size,
-            };
-            if let Err(err) = footer_info
-                .save_to_local(self.get_footer_store().clone(), &footer)
-                .await
-            {
-                error!("save footer to local failed"; "file_id" => file_id, "err" => ?err);
-                debug_assert!(false);
-            } else {
-                *guard = Some(footer_info);
-            }
-            Ok((footer, total_size))
         }
     }
 
     /// Use when meet error on opening/reading local footer.
     async fn drop_footer_from_local(&self, file_id: u64) -> Result<()> {
-        let mut guard = self.footers.get_locked(file_id).await;
-        if let Some(footer_info) = guard.clone() {
-            let res = footer_info
-                .drop_from_local(self.get_footer_store().clone())
-                .await;
-            *guard = None;
-
-            match res {
+        if self.footers.remove(&file_id).is_some() {
+            match FooterInfo::drop_from_local(file_id, self.get_footer_store().as_ref()).await {
                 Ok(Some(())) => Ok(()),
                 Ok(None) => {
                     warn!("drop footer from local failed: not existed";
-                        "footer" => ?footer_info);
+                        "file_id" => file_id);
                     Ok(())
                 }
                 Err(err) => {
                     warn!("drop footer from local failed";
-                        "footer" => ?footer_info,
+                        "file_id" => file_id,
                         "err" => ?err);
                     Err(err)
                 }
@@ -650,7 +673,20 @@ impl IaManagerCore {
             .s3fs
             .get_object_ext(file_key, filename, opts, true)
             .await?;
-        Ok((footer, total_size.unwrap()))
+
+        let total_size = total_size.unwrap();
+        if footer.len() != ftype.footer_size() {
+            return Err(Error::Other(format!(
+                "invalid footer size, expect {}, got {}, file_id {}, footer {:?}, total_size {}",
+                ftype.footer_size(),
+                footer.len(),
+                file_id,
+                footer,
+                total_size,
+            )));
+        }
+
+        Ok((footer, total_size))
     }
 
     async fn evict(&self, item: FifoItem) -> bool {
@@ -660,7 +696,7 @@ impl IaManagerCore {
             FifoItemPos::ToEvict => {
                 debug!("evict item: remove local segment"; "ident" => %item.ident);
                 let prev_pos = self
-                    .local_segments
+                    .segments
                     .replace_segment_data(item.ident.clone(), SegmentDataPos::NoCache);
                 let is_evicted = match prev_pos {
                     SegmentDataPos::NoCache => {
@@ -711,7 +747,7 @@ impl IaManagerCore {
         let queue_pos = queue_info.pos;
         drop(queue_info);
         if let FifoItemPos::Main = queue_pos {
-            let segment = self.local_segments.get_segment(item.ident.clone());
+            let segment = self.segments.get_segment(item.ident.clone());
             match segment.segment_data() {
                 SegmentDataPos::NoCache => {
                     warn!("move item: skip, not cached"; "ident" => %item.ident);
@@ -720,7 +756,7 @@ impl IaManagerCore {
                     self.save_segment_to_local_store(&item.ident, data.clone())
                         .await?;
                     let prev = self
-                        .local_segments
+                        .segments
                         .replace_segment_data(item.ident.clone(), SegmentDataPos::InStore);
                     if matches!(prev, SegmentDataPos::InMem(_)) {
                         warn!("move item: unexpected previous segment pos"; "ident" => %item.ident, "pos" => ?prev);
@@ -766,7 +802,7 @@ impl IaManagerCore {
         crate::ia::types::FileSegmentQueueInfo,
     )> {
         let local_segments = self
-            .local_segments
+            .segments
             .iter()
             .map(|r| (r.key().clone(), r.value().clone()))
             .collect::<Vec<_>>();

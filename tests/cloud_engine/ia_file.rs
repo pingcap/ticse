@@ -24,6 +24,7 @@ use tikv_util::{debug, info};
 
 const SEGMENT_SIZE: i64 = 10;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+const PREPARE_CONCURRENCY: usize = 2;
 
 prop_compose! {
     fn arb_range_args(min: u64, max: u64)
@@ -92,6 +93,9 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .unwrap();
 
         let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
+        mgr.prepare_footers(&[(file_id, file_type)], PREPARE_CONCURRENCY)
+            .await
+            .unwrap();
         let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
 
         let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
@@ -177,9 +181,12 @@ fn test_init() {
                 )
                 .await
                 .unwrap();
-
-                let _ = mgr.open_file(file_id, file_type).await.unwrap();
             }
+
+            let files = (1..10).map(|i| (i, FileType::Sst)).collect::<Vec<_>>();
+            mgr.prepare_footers(&files, PREPARE_CONCURRENCY)
+                .await
+                .unwrap();
 
             let ia1 = mgr.open_file(1, FileType::Sst).await.unwrap();
             let _ = ia1.read_async(5, 10).await.unwrap();
@@ -267,6 +274,9 @@ fn test_abnormal_local_file() {
         let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
 
         {
+            mgr.prepare_footers(&[(file_id, file_type)], PREPARE_CONCURRENCY)
+                .await
+                .unwrap();
             let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
             let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
             assert_eq!(seg, file_data);
@@ -296,6 +306,10 @@ fn test_abnormal_local_file() {
         {
             // First open file failed due to local footer not found.
             mgr.open_file(file_id, file_type).await.unwrap_err();
+            // Check another prepare can restore the lost footer.
+            mgr.prepare_footers(&[(file_id, file_type)], PREPARE_CONCURRENCY)
+                .await
+                .unwrap();
             let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
 
             // Read can handle local segment not found by retry to get from remote.
