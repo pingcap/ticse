@@ -427,20 +427,7 @@ impl LocalFileCheckPointStorage {
     pub fn flush_check_point_ctx(&mut self) -> Result<()> {
         let value: Value = self.check_point_ctx_to_binary().to_vec();
         self.write_atomic_file(value.as_slice())?;
-        self.print_log();
         Ok(())
-    }
-
-    pub fn print_log(&self) {
-        let cp = self.check_point_ctx.clone();
-        let duplicated_entries_size = cp.duplicated_entries.len();
-        debug!(
-            "{} [check point store] check point context:{:?},duplicated_entries_size:{},sst_metas.len():{},",
-            self.check_point_ctx.task_id,
-            cp,
-            duplicated_entries_size,
-            cp.sst_metas.len()
-        );
     }
 
     pub fn load_check_point_ctx(&self) -> LoadDataCheckPointCtx {

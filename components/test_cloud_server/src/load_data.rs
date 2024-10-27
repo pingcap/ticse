@@ -6,9 +6,9 @@ use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::{
     check_point_storage::LoadDataCheckPointCtx,
+    dispatcher::Dispatcher,
     task::{
-        FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskWorker, TaskContext,
+        FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, TaskContext,
     },
 };
 use tikv_util::{error, time::Instant};
@@ -31,18 +31,18 @@ pub fn init_task(
         encryption_key: None,
         new_client: true,
     };
-    let check_point_ctx = LoadDataCheckPointCtx::new(task_ctx.clone());
+    let checkpoint_ctx = LoadDataCheckPointCtx::new(task_ctx.clone());
 
-    let mut worker = LoadTaskWorker::new(
+    let mut dispatcher = Dispatcher::new(
         config,
         ctx,
         task_ctx,
-        check_point_ctx,
+        checkpoint_ctx,
         Arc::new(dashmap::DashMap::default()),
     );
-    let scheduler = worker.get_scheduler();
+    let scheduler = dispatcher.get_scheduler();
     let worker_handle = std::thread::spawn(move || {
-        worker.run();
+        dispatcher.run();
     });
 
     assert!(
@@ -156,6 +156,7 @@ where
             scheduler
                 .sender
                 .send(LoadTaskMsg::Flush {
+                    writer_id: 1,
                     flush_file_count: file_count,
                     cb,
                 })
