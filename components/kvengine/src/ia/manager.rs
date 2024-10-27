@@ -22,8 +22,8 @@ use crate::{
         ia_file::IaFile,
         queue::{FifoItem, FifoItemPos, S3Fifo},
         types::{
-            FileSegmentIdent, FileSegmentInfo, FooterInfo, GuardMap, LocalSegmentMap,
-            SegmentDataPos,
+            FileSegmentIdent, FileSegmentInfo, FooterInfo, GuardMap,
+            LocalSegmentMap, SegmentDataPos,
         },
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
@@ -381,12 +381,11 @@ impl IaManagerCore {
     async fn init_segments(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
-                let segment = self.segments.get_segment(ident.clone());
                 self.segments
                     .replace_segment_data(ident.clone(), SegmentDataPos::InStore);
                 self.fifo
                     .read(
-                        FifoItem { ident, segment },
+                        &ident,
                         true,
                         None::<fn()>, // Some(move || drop(guard)),
                     )
@@ -455,14 +454,10 @@ impl IaManagerCore {
         };
 
         // Reserve the capacity for this segment first.
-        let item = FifoItem {
-            ident: ident.clone(),
-            segment,
-        };
         let item_pos = self
             .fifo
             .read(
-                item.clone(),
+                &ident,
                 false,
                 None::<fn()>, // Some(move || drop(guard))
             )
@@ -550,12 +545,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            let item = FifoItem {
-                ident: ident.clone(),
-                segment: segment.clone(),
-            };
-            self.fifo.read(item, false, None::<fn()>).await?;
-
+            self.fifo.read(ident, false, None::<fn()>).await?;
             self.cache_hit_counter.fetch_add(1, Relaxed);
         }
         Ok(res)
@@ -685,7 +675,7 @@ impl IaManagerCore {
     }
 
     async fn evict(&self, item: FifoItem) -> bool {
-        let mut queue_info = item.segment.lock_queue_info().await;
+        let mut queue_info = item.queue_info.lock().await;
         debug!("evict item"; "ident" => %item.ident, "queue_info" => ?queue_info);
         match queue_info.pos {
             FifoItemPos::ToEvict => {
@@ -737,7 +727,7 @@ impl IaManagerCore {
     }
 
     async fn move_item_to_local_store(&self, item: &FifoItem) -> Result<()> {
-        let queue_info = item.segment.lock_queue_info().await;
+        let queue_info = item.queue_info.lock().await;
         info!("move item to main store"; "ident" => %item.ident, "queue_info" => ?queue_info);
         let queue_pos = queue_info.pos;
         drop(queue_info);
@@ -803,8 +793,7 @@ impl IaManagerCore {
             .collect::<Vec<_>>();
         let mut segments = Vec::with_capacity(local_segments.len());
         for (ident, segment) in local_segments {
-            // let status = seg.lock().await.clone();
-            let queue_info = segment.lock_queue_info().await.clone();
+            let queue_info = self.fifo.get_locked_item(ident.clone()).await.clone();
             segments.push((ident, segment, queue_info));
         }
         segments

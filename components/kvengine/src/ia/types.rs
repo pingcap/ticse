@@ -88,34 +88,18 @@ pub enum SegmentDataPos {
 
 #[derive(Clone, Default)]
 pub struct FileSegmentInfo {
-    // in_mem_data: Option<Bytes>,
     segment_data: SegmentDataPos,
-
-    queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
 }
 
 impl fmt::Debug for FileSegmentInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut de = f.debug_struct("FileSegmentInfo");
         de.field("segment_data", &self.segment_data);
-        if let Ok(queue_info) = self.queue_info.try_lock() {
-            de.field("queue_info", &queue_info);
-        } else {
-            de.field("queue_info", &"<locked>");
-        }
         de.finish()
     }
 }
 
 impl FileSegmentInfo {
-    pub(crate) async fn lock_queue_info(&self) -> FileSegmentQueueGuard {
-        self.queue_info.clone().lock_owned().await
-    }
-
-    // pub(crate) fn in_mem_data(&self) -> Option<&Bytes> {
-    //     self.in_mem_data.as_ref()
-    // }
-
     pub fn segment_data(&self) -> &SegmentDataPos {
         &self.segment_data
     }

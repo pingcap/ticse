@@ -47,18 +47,21 @@
 use std::{
     assert_matches::debug_assert_matches,
     cmp, fmt,
-    sync::atomic::{AtomicI64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicI64, Ordering::Relaxed},
+        Arc,
+    },
     time::Duration,
 };
 
 use crossbeam_queue::SegQueue;
 use tikv_util::time::UnixSecs;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
 
 use crate::{
     ia::{
         manager::{EvictTask, MoveMainTask, WorkerTask},
-        types::{FileSegmentIdent, FileSegmentInfo, FileSegmentQueueGuard},
+        types::{FileSegmentIdent, FileSegmentQueueGuard, FileSegmentQueueInfo, GuardMap},
     },
     table::{Error, Result},
 };
@@ -69,7 +72,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub(crate) enum FifoItemPos {
     #[default]
-    Null, // The item is newly created of has been dropped.
+    Null, // The item is newly created or has been dropped.
     Small,
     Main,
     ToEvict,
@@ -78,26 +81,24 @@ pub(crate) enum FifoItemPos {
 #[derive(Clone)]
 pub(crate) struct FifoItem {
     pub(crate) ident: FileSegmentIdent,
-    pub(crate) segment: FileSegmentInfo,
+    pub(crate) queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
 }
 
 impl fmt::Debug for FifoItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "FifoItem {{ ident: {}, segment: {:?} }}",
-            self.ident, self.segment
-        )
-    }
-}
-
-impl FifoItem {
-    fn size(&self) -> u64 {
-        self.ident.size()
+        let mut de = f.debug_struct("FifoItem");
+        de.field("ident", &self.ident);
+        if let Ok(queue_info) = self.queue_info.try_lock() {
+            de.field("queue_info", &queue_info);
+        } else {
+            de.field("queue_info", &"<locked>");
+        }
+        de.finish()
     }
 }
 
 pub(crate) struct S3Fifo {
+    items: GuardMap<FileSegmentIdent, FileSegmentQueueInfo>,
     small_queue: Queue,
     main_queue: Queue,
     ghost_queue: Vec<Mutex<Option<FileSegmentIdent>>>,
@@ -123,6 +124,7 @@ impl S3Fifo {
         let mut ghost_queue = vec![];
         ghost_queue.resize_with(main_queue_len as usize, || Mutex::new(None));
         Self {
+            items: Default::default(),
             small_queue: Queue::new(small_cap),
             main_queue: Queue::new(main_cap),
             ghost_queue,
@@ -134,21 +136,19 @@ impl S3Fifo {
     /// `on_enqueue` will NOT be invoked if the item is already in the queue.
     pub(crate) async fn read(
         &self,
-        item: FifoItem,
+        ident: &FileSegmentIdent,
         insert_main: bool,
         on_enqueue: Option<impl FnOnce() + Send>,
     ) -> Result<FifoItemPos> {
-        let ident = item.ident.clone();
         debug!("fifo.read"; "ident" => %ident);
-        if self.small_queue.capacity() > 0 && item.ident.size() > self.small_queue.capacity() as u64
-        {
+        if self.small_queue.capacity() > 0 && ident.size() > self.small_queue.capacity() as u64 {
             return Err(Error::Other(format!(
                 "too large item, ident: {:?}, size: {}",
-                item.ident,
-                item.ident.size()
+                ident,
+                ident.size()
             )));
         }
-        let mut queue_info = item.segment.lock_queue_info().await;
+        let mut queue_info = self.items.get_locked(ident.clone()).await;
         let pos = if matches!(queue_info.pos, FifoItemPos::Main | FifoItemPos::Small) {
             let now = UnixSecs::now().into_inner();
             if now.saturating_sub(queue_info.access_time) >= self.freq_update_interval.as_secs() {
@@ -158,14 +158,11 @@ impl S3Fifo {
             queue_info.pos
         } else {
             queue_info.freq = 0;
-            if insert_main
-                || self.small_queue.capacity() == 0
-                || self.is_in_ghost(&item.ident).await
-            {
-                self.insert_main(item, queue_info, on_enqueue).await;
+            if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(ident).await {
+                self.insert_main(ident.clone(), queue_info, on_enqueue).await;
                 FifoItemPos::Main
             } else {
-                self.insert_small(item, queue_info, on_enqueue).await;
+                self.insert_small(ident.clone(), queue_info, on_enqueue).await;
                 FifoItemPos::Small
             }
         };
@@ -174,22 +171,21 @@ impl S3Fifo {
 
     async fn insert_small(
         &self,
-        item: FifoItem,
+        ident: FileSegmentIdent,
         mut queue_info: FileSegmentQueueGuard,
         on_enqueue: Option<impl FnOnce() + Send>,
     ) {
-        let ident = item.ident.clone();
         queue_info.pos = FifoItemPos::Small;
-        self.small_queue.push(item);
+        self.small_queue.push(ident.clone());
         drop(queue_info);
         if let Some(cb) = on_enqueue {
             cb();
         }
 
-        self.evict_small(ident).await;
+        self.evict_small(&ident).await;
     }
 
-    async fn evict_small(&self, ident: FileSegmentIdent) {
+    async fn evict_small(&self, ident: &FileSegmentIdent) {
         debug!("fifo.evict_small"; "for" => %ident);
         let mut evicted_items = vec![];
         let mut move_main_items = vec![];
@@ -199,20 +195,26 @@ impl S3Fifo {
                 break;
             };
 
-            let mut queue_info = tail.segment.lock_queue_info().await;
+            let mut queue_info = self.items.get_locked(tail.clone()).await;
+            let mutex = OwnedMutexGuard::mutex(&queue_info).clone();
             debug_assert_matches!(queue_info.pos, FifoItemPos::Small);
             debug!("fifo.evict_tail (small)";
-                "tail" => %tail.ident,
+                "tail" => %tail,
                 "queue_info" => ?queue_info,
                 "for" => %ident);
             if queue_info.freq > 1 {
-                self.insert_main(tail.clone(), queue_info, None::<fn()>)
-                    .await;
-                move_main_items.push(tail);
+                self.insert_main(tail.clone(), queue_info, None::<fn()>).await;
+                move_main_items.push(FifoItem {
+                    ident: tail,
+                    queue_info: mutex,
+                });
             } else {
-                self.insert_ghost(tail.ident.clone()).await;
+                self.insert_ghost(tail.clone()).await;
                 queue_info.pos = FifoItemPos::ToEvict;
-                evicted_items.push(tail);
+                evicted_items.push(FifoItem {
+                    ident: tail,
+                    queue_info: mutex,
+                });
             };
         }
 
@@ -228,24 +230,23 @@ impl S3Fifo {
 
     async fn insert_main(
         &self,
-        item: FifoItem,
+        ident: FileSegmentIdent,
         mut queue_info: FileSegmentQueueGuard,
         on_enqueue: Option<impl FnOnce() + Send>,
     ) {
-        debug!("fifo.insert_main"; "ident" => %item.ident);
-        let ident = item.ident.clone();
+        debug!("fifo.insert_main"; "ident" => %ident);
 
         queue_info.pos = FifoItemPos::Main;
-        self.main_queue.push(item);
+        self.main_queue.push(ident.clone());
         drop(queue_info);
         if let Some(cb) = on_enqueue {
             cb();
         }
 
-        self.evict_main(ident).await;
+        self.evict_main(&ident).await;
     }
 
-    async fn evict_main(&self, ident: FileSegmentIdent) {
+    async fn evict_main(&self, ident: &FileSegmentIdent) {
         debug!("fifo.evict_main"; "for" => %ident);
         let mut evicted_items = vec![];
 
@@ -253,10 +254,10 @@ impl S3Fifo {
             let Some(tail) = self.main_queue.pop() else {
                 break;
             };
-            let mut queue_info = tail.segment.lock_queue_info().await;
+            let mut queue_info = self.items.get_locked(tail.clone()).await;
             debug_assert_matches!(queue_info.pos, FifoItemPos::Main);
             debug!("fifo.evict_tail (main)";
-                "tail" => %tail.ident,
+                "tail" => %tail,
                 "queue_info" => ?queue_info,
                 "for" => %ident);
             if queue_info.freq > 0 {
@@ -264,7 +265,10 @@ impl S3Fifo {
                 self.main_queue.push(tail);
             } else {
                 queue_info.pos = FifoItemPos::ToEvict;
-                evicted_items.push(tail);
+                evicted_items.push(FifoItem {
+                    ident: tail,
+                    queue_info: OwnedMutexGuard::mutex(&queue_info).clone(),
+                });
             };
         }
 
@@ -310,10 +314,15 @@ impl S3Fifo {
             warn!("failed to send move main items to channel"; "err" => ?err);
         }
     }
+
+    #[cfg(any(test, feature="testexport"))]
+    pub(crate) async fn get_locked_item(&self, ident: FileSegmentIdent) -> FileSegmentQueueGuard {
+        self.items.get_locked(ident).await
+    }
 }
 
 struct Queue {
-    queue: SegQueue<FifoItem>,
+    queue: SegQueue<FileSegmentIdent>,
     cap: i64,
     total_size: AtomicI64,
 }
@@ -327,12 +336,12 @@ impl Queue {
         }
     }
 
-    fn push(&self, item: FifoItem) {
+    fn push(&self, item: FileSegmentIdent) {
         self.total_size.fetch_add(item.size() as i64, Relaxed);
         self.queue.push(item);
     }
 
-    fn pop(&self) -> Option<FifoItem> {
+    fn pop(&self) -> Option<FileSegmentIdent> {
         let tail = self.queue.pop();
         if let Some(item) = tail.as_ref() {
             self.total_size.fetch_sub(item.size() as i64, Relaxed);

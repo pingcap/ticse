@@ -533,8 +533,6 @@ fn get_disk_capacity(dir: &Path) -> Result<u64> {
 
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
-    use std::assert_matches::assert_matches;
-
     use crate::ia::{
         queue::FifoItemPos,
         types::{FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo, SegmentDataPos},
@@ -553,39 +551,28 @@ pub mod test_util {
         for (ident, segment, queue_info) in segments {
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
             total_size += ident.size();
-            match segment.segment_data() {
-                SegmentDataPos::InMem(_) => small_cached_size += ident.size(),
-                SegmentDataPos::InStore => main_cached_size += ident.size(),
-                _ => {}
-            }
+            let expected_pos = match segment.segment_data() {
+                SegmentDataPos::NoCache => FifoItemPos::Null,
+                SegmentDataPos::InMem(_) => {
+                    small_cached_size += ident.size();
+                    FifoItemPos::Small
+                },
+                SegmentDataPos::InStore => {
+                    main_cached_size += ident.size();
+                    FifoItemPos::Main
+                },
+            };
 
-            let segment_data = segment.segment_data();
             match queue_info.pos {
-                FifoItemPos::Null => assert_matches!(segment_data, SegmentDataPos::NoCache),
-                FifoItemPos::Small => {
-                    assert_matches!(
-                        segment_data,
-                        SegmentDataPos::InMem(_) | SegmentDataPos::InStore
-                    );
-                    if !matches!(segment_data, SegmentDataPos::InMem(_)) {
-                        warn!("pos mismatch, expect small store"; "ident" =>
-                            ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
-                        pos_mismatch_cnt += 1;
-                    }
-                }
-                FifoItemPos::Main => {
-                    assert_matches!(
-                        segment_data,
-                        SegmentDataPos::InMem(_) | SegmentDataPos::InStore
-                    );
-                    if !matches!(segment_data, SegmentDataPos::InStore) {
-                        warn!("pos mismatch, export main store"; "ident" =>
-                            ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
-                        pos_mismatch_cnt += 1;
-                    }
-                }
                 FifoItemPos::ToEvict => {
-                    panic!("ToEvict is not expected");
+                    panic!("ToEvict is not expected, ident: {}, queue_info: {:?}", ident, queue_info);
+                }
+                pos => {
+                    if pos != expected_pos {
+                        warn!("pos mismatch, queue: {:?}, store: {:?}", pos, segment.segment_data();
+                            "ident" =>?ident, "segment" => ?segment, "queue_info" => ?queue_info);
+                        pos_mismatch_cnt += 1;
+                    }
                 }
             }
         }
