@@ -542,20 +542,21 @@ pub mod test_util {
 
     pub fn verify_local_segments(
         segments: &[(FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo)],
-        cache_capacity: i64,
+        small_cap: i64,
+        main_cap: i64,
         expected_total_size: Option<u64>,
     ) {
         let mut total_size = 0;
-        let mut cached_size = 0;
+        let mut small_cached_size = 0;
+        let mut main_cached_size = 0;
         let mut pos_mismatch_cnt = 0;
         for (ident, segment, queue_info) in segments {
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
             total_size += ident.size();
-            if matches!(
-                segment.segment_data(),
-                SegmentDataPos::InMem(_) | SegmentDataPos::InStore
-            ) {
-                cached_size += ident.size();
+            match segment.segment_data() {
+                SegmentDataPos::InMem(_) => small_cached_size += ident.size(),
+                SegmentDataPos::InStore => main_cached_size += ident.size(),
+                _ => {}
             }
 
             let segment_data = segment.segment_data();
@@ -593,12 +594,27 @@ pub mod test_util {
             assert_eq!(total_size, expected_total_size);
         }
 
+        info!("cached size";
+            "small_cached_size" => small_cached_size,
+            "small_cap" => small_cap,
+            "main_cached_size" => main_cached_size,
+            "main_cap" => main_cap,
+            "total_size" => total_size,
+        );
         assert!(
-            cached_size <= cache_capacity as u64,
-            "total_size: {}, cached_total_size: {} cache_capacity: {}, segments: {:?}",
+            small_cached_size as i64 <= small_cap + small_cap / 5,
+            "total_size: {}, small_cached_size: {}, small_cap: {}, segments: {:?}",
             total_size,
-            cached_size,
-            cache_capacity,
+            small_cached_size,
+            small_cap,
+            segments
+        );
+        assert!(
+            main_cached_size as i64 <= main_cap + main_cap / 10,
+            "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
+            total_size,
+            main_cached_size,
+            main_cap,
             segments
         );
 

@@ -103,9 +103,6 @@ pub(crate) struct S3Fifo {
     ghost_queue: Vec<Mutex<Option<FileSegmentIdent>>>,
     pub(crate) worker_tx: mpsc::Sender<WorkerTask>,
 
-    /// Whether to notify that an item is moved from small to main queue.
-    notify_items_move_to_main: bool,
-
     /// Minimum interval to update `FileSegmentQueueInfo.freq`.
     freq_update_interval: Duration,
 }
@@ -117,7 +114,6 @@ impl S3Fifo {
         main_cap: i64,
         avg_item_size: i64,
         worker_tx: mpsc::Sender<WorkerTask>,
-        notify_items_move_to_main: bool,
         freq_update_interval: Duration,
     ) -> Self {
         #[cfg(not(any(test, feature = "testexport")))]
@@ -131,7 +127,6 @@ impl S3Fifo {
             main_queue: Queue::new(main_cap),
             ghost_queue,
             worker_tx,
-            notify_items_move_to_main,
             freq_update_interval,
         }
     }
@@ -213,9 +208,7 @@ impl S3Fifo {
             if queue_info.freq > 1 {
                 self.insert_main(tail.clone(), queue_info, None::<fn()>)
                     .await;
-                if self.notify_items_move_to_main {
-                    move_main_items.push(tail);
-                }
+                move_main_items.push(tail);
             } else {
                 self.insert_ghost(tail.ident.clone()).await;
                 queue_info.pos = FifoItemPos::ToEvict;

@@ -66,10 +66,10 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
     let options = IaManagerOptionsBuilder::default()
         .capacity(ia_cap)
         .segment_size(SEGMENT_SIZE)
-        .freq_update_interval(FREQ_UPDATE_INTERVAL)
+        .freq_update_interval(Duration::ZERO)
         .build()
         .unwrap();
-    let cache_capacity = options.total_capacity();
+    let (small_cap, main_cap) = (options.small_queue.cap, options.main_queue.cap);
 
     let (mgr, file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
@@ -126,7 +126,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         mgr.flush_worker_tasks().await;
 
         let segments = mgr.get_local_segments().await;
-        verify_local_segments(&segments, cache_capacity, Some(FILE_SIZE));
+        verify_local_segments(&segments, small_cap, main_cap, Some(FILE_SIZE));
     });
 
     info!("cache hit rate: {}", mgr.cache_hit_rate());

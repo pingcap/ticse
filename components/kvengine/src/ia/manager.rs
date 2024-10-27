@@ -162,10 +162,6 @@ impl IaManager {
             (main_queue_len as usize / 10).clamp(EVICT_CHANNEL_SIZE_MIN, EVICT_CHANNEL_SIZE_MAX);
         let (worker_tx, worker_rx) = mpsc::channel(worker_channel_len);
 
-        // When the local store of small & main queue are different, manager need the
-        // notify to move item to main store.
-        let notify_items_move_to_main = opts.small_queue.path != opts.main_queue.path;
-
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
             s3fs,
@@ -180,7 +176,6 @@ impl IaManager {
                 opts.main_queue.cap,
                 opts.segment_size,
                 worker_tx,
-                notify_items_move_to_main,
                 opts.freq_update_interval,
             ),
             cache_hit_counter: Default::default(),
