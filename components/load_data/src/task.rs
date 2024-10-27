@@ -96,7 +96,7 @@ pub struct LoadTaskWorker {
     cached_file_ids: Vec<u64>,
     file_tx: Sender<UnhandledReader>,
     file_rx: Receiver<UnhandledReader>,
-    check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+    checkpoint_store: Arc<Mutex<LocalFileCheckPointStorage>>,
     key_comm_prefix: Vec<u8>,
 }
 
@@ -119,6 +119,7 @@ pub enum LoadTaskMsg {
         compression_type: u8,
     },
     Flush {
+        writer_id: u64,
         flush_file_count: Option<usize>,
         cb: Box<dyn FnOnce(FlushStates) + Send>,
     },
@@ -248,7 +249,7 @@ pub struct LoadTaskScheduler {
     pub states: Arc<Mutex<LoadTaskStates>>,
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
-    pub check_point_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+    pub checkpoint_store: Arc<Mutex<LocalFileCheckPointStorage>>,
     pub ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
                                                                    * Option<keyspace_id>) */
     pub keyspace_id: Arc<Mutex<Option<String>>>,
@@ -259,16 +260,15 @@ impl LoadTaskScheduler {
         warn!("canceled {}", err);
 
         let mut states = self.states.lock().unwrap();
-        let check_point_store_mutex = Arc::clone(&self.check_point_store);
-        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        check_point_store_guard
+        let mut checkpoint_store_guard = self.checkpoint_store.lock().unwrap();
+        checkpoint_store_guard
             .update_cancel_and_errmsg(true, err.clone())
             .unwrap();
         states.canceled = true;
         states.error = err;
 
         let ts = Utc::now().timestamp();
-        let task_id = check_point_store_guard.check_point_ctx.task_id.clone();
+        let task_id = checkpoint_store_guard.check_point_ctx.task_id.clone();
         LOAD_DATA_TASK_STATE
             .with_label_values(&[&task_id, "cancel"])
             .set(ts as f64);
@@ -398,60 +398,25 @@ impl LoadTaskWorker {
         config: LoadDataConfig,
         context: LoadDataContext,
         task_ctx: TaskContext,
-        check_point_ctx: LoadDataCheckPointCtx,
-        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
-                                                                   * Option<keyspace_id>) */
+        checkpoint_store: Arc<Mutex<LocalFileCheckPointStorage>>,
+        receiver: Receiver<LoadTaskMsg>,
+        scheduler: LoadTaskScheduler,
     ) -> Self {
-        let (sender, receiver) = tikv_util::mpsc::unbounded();
-        let mut states = LoadTaskStates::default();
-        let mut writers = WritersStates::default();
         let mut file_idx = 0;
         let mut key_comm_prefix = vec![];
-        if check_point_ctx.get_is_recover() {
-            if check_point_ctx.get_state() > LoadDataWorkerState::InitTask {
-                writers.flushed_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
-                writers.handled_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
-                file_idx = check_point_ctx.get_flushed_file_idx() + 1;
-                key_comm_prefix = check_point_ctx.get_key_comm_prefix();
-                info!(
-                    "{} [checkpoint] recover: writers.flushed_chunk_ids: {:?}, writers.handled_chunk_ids: {:?}, file_idx: {}",
-                    task_ctx.task_id,
-                    writers.flushed_chunk_ids,
-                    writers.handled_chunk_ids,
-                    file_idx
-                );
-            }
+        let checkpoint_store_mutex = checkpoint_store.clone();
+        let checkpoint_store_guard = checkpoint_store_mutex.lock().unwrap();
 
-            // recover LoadTaskStates
-            states.canceled = check_point_ctx.canceled;
-            if check_point_ctx.get_state() == LoadDataWorkerState::IngestedSst {
-                states.finished = true;
-            }
-            states.error = check_point_ctx.error.clone();
-            states.flushed_files = check_point_ctx.get_flushed_file_idx();
-            states.created_files = check_point_ctx.get_sst_metas().len();
-            states.duplicated_entries = check_point_ctx.get_duplicated_entries();
+        if checkpoint_store_guard.check_point_ctx.get_is_recover()
+            && checkpoint_store_guard.check_point_ctx.get_state() > LoadDataWorkerState::InitTask
+        {
+            file_idx = checkpoint_store_guard
+                .check_point_ctx
+                .get_flushed_file_idx()
+                + 1;
+            key_comm_prefix = checkpoint_store_guard.check_point_ctx.get_key_comm_prefix();
         }
 
-        // Init checkpoint info.
-        let mut check_point_store =
-            LocalFileCheckPointStorage::new(check_point_ctx.clone(), context.dir.clone()).unwrap();
-        if !check_point_ctx.get_is_recover() {
-            check_point_store.flush_check_point_ctx().unwrap();
-            check_point_store.print_log();
-        }
-        let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
-
-        states.task_id = task_ctx.task_id.clone();
-        let scheduler = LoadTaskScheduler {
-            sender,
-            states: Arc::new(Mutex::new(states)),
-            writers: Arc::new(Mutex::new(writers)),
-            thread_handle: None,
-            check_point_store: Arc::clone(&check_point_store_arc),
-            ended_tasks: Arc::clone(&ended_tasks),
-            keyspace_id: Arc::new(Mutex::new(None)),
-        };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
 
@@ -471,7 +436,7 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
-            check_point_store: Arc::clone(&check_point_store_arc),
+            checkpoint_store,
             key_comm_prefix,
         }
     }
@@ -500,7 +465,7 @@ impl LoadTaskWorker {
                                 - self.reader_errs.len()
                                 - self.readers.len()
                                 - self.unhandled_readers.len();
-                            let check_point_store_mutex = Arc::clone(&self.check_point_store);
+                            let check_point_store_mutex = Arc::clone(&self.checkpoint_store);
                             let mut check_point_store_guard =
                                 check_point_store_mutex.lock().unwrap();
                             let _ = self.recv_reader(recv_count, &mut check_point_store_guard);
@@ -529,6 +494,7 @@ impl LoadTaskWorker {
                     }
                 }
                 LoadTaskMsg::Flush {
+                    writer_id: _,
                     flush_file_count,
                     cb,
                 } => {
@@ -609,7 +575,7 @@ impl LoadTaskWorker {
         let file_count;
         match flush_file_count {
             Some(flush_file_count) => {
-                let checkpoint_store_mutex = Arc::clone(&self.check_point_store);
+                let checkpoint_store_mutex = Arc::clone(&self.checkpoint_store);
                 let mut checkpoint_store_guard = checkpoint_store_mutex.lock().unwrap();
                 let result = if self.file_idx < flush_file_count {
                     self.flush(&mut checkpoint_store_guard)
@@ -631,7 +597,7 @@ impl LoadTaskWorker {
                             - self.reader_errs.len()
                             - self.readers.len()
                             - self.unhandled_readers.len();
-                        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+                        let check_point_store_mutex = Arc::clone(&self.checkpoint_store);
                         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
                         let _ = self.recv_reader(recv_count, &mut check_point_store_guard);
                     }
@@ -746,7 +712,7 @@ impl LoadTaskWorker {
             self.key_comm_prefix = first_key
                 .slice(self.task_ctx.inner_key_off.unwrap()..)
                 .to_vec();
-            let mut checkpoint_store_gurad = self.check_point_store.lock().unwrap();
+            let mut checkpoint_store_gurad = self.checkpoint_store.lock().unwrap();
             checkpoint_store_gurad
                 .update_first_key_and_prefix(first_key, self.key_comm_prefix.clone())?;
         }
@@ -783,7 +749,7 @@ impl LoadTaskWorker {
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
         }
 
-        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let check_point_store_mutex = Arc::clone(&self.checkpoint_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
         if self.in_mem_size > self.config.max_in_mem_size {
             self.flush_mem_buf();
@@ -933,7 +899,7 @@ impl LoadTaskWorker {
     fn build(&mut self, compression_type: u8) -> Result<()> {
         info!("{} start build", self.task_ctx.task_id);
 
-        let check_point_store_mutex = Arc::clone(&self.check_point_store);
+        let check_point_store_mutex = Arc::clone(&self.checkpoint_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
         let mut sst_metas = vec![];
         if check_point_store_guard.get_state() < LoadDataWorkerState::BuildingSst {
@@ -1549,7 +1515,7 @@ impl LoadTaskWorker {
                 return;
             }
 
-            let check_point_store_mutex = Arc::clone(&self.check_point_store);
+            let check_point_store_mutex = Arc::clone(&self.checkpoint_store);
             let check_point_store_guard = check_point_store_mutex.lock().unwrap();
             let check_point_ctx = &check_point_store_guard.check_point_ctx;
             if check_point_ctx.get_is_recover() && !check_point_store_guard.check_point_ctx.canceled
@@ -1566,7 +1532,7 @@ impl LoadTaskWorker {
     }
 
     fn remove_local_files(&self) {
-        self.check_point_store
+        self.checkpoint_store
             .lock()
             .unwrap()
             .clean_check_point_data();
