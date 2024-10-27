@@ -7,7 +7,7 @@ use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
         manager::IaManager,
-        types::{FileSegmentIdent, FooterInfo, SegmentDataPos},
+        types::{FileSegmentData, FileSegmentIdent, FooterInfo},
         util::{
             test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
             LocalStore,
@@ -222,7 +222,7 @@ fn test_init() {
                 .zip(expected_segments.into_iter())
             {
                 assert_eq!(ident, expected);
-                assert_matches!(segment.segment_data(), SegmentDataPos::InStore,);
+                assert_matches!(segment, FileSegmentData::InStore);
             }
 
             let mut footers = mgr.get_footers_file_id();

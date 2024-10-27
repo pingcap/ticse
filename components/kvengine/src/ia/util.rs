@@ -535,11 +535,11 @@ fn get_disk_capacity(dir: &Path) -> Result<u64> {
 pub mod test_util {
     use crate::ia::{
         queue::FifoItemPos,
-        types::{FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo, SegmentDataPos},
+        types::{FileSegmentData, FileSegmentIdent, FileSegmentQueueInfo},
     };
 
     pub fn verify_local_segments(
-        segments: &[(FileSegmentIdent, FileSegmentInfo, FileSegmentQueueInfo)],
+        segments: &[(FileSegmentIdent, FileSegmentData, FileSegmentQueueInfo)],
         small_cap: i64,
         main_cap: i64,
         expected_total_size: Option<u64>,
@@ -551,25 +551,27 @@ pub mod test_util {
         for (ident, segment, queue_info) in segments {
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
             total_size += ident.size();
-            let expected_pos = match segment.segment_data() {
-                SegmentDataPos::NoCache => FifoItemPos::Null,
-                SegmentDataPos::InMem(_) => {
+            let expected_pos = match segment {
+                FileSegmentData::InMem(_) => {
                     small_cached_size += ident.size();
                     FifoItemPos::Small
-                },
-                SegmentDataPos::InStore => {
+                }
+                FileSegmentData::InStore => {
                     main_cached_size += ident.size();
                     FifoItemPos::Main
-                },
+                }
             };
 
             match queue_info.pos {
                 FifoItemPos::ToEvict => {
-                    panic!("ToEvict is not expected, ident: {}, queue_info: {:?}", ident, queue_info);
+                    panic!(
+                        "ToEvict is not expected, ident: {}, queue_info: {:?}",
+                        ident, queue_info
+                    );
                 }
                 pos => {
                     if pos != expected_pos {
-                        warn!("pos mismatch, queue: {:?}, store: {:?}", pos, segment.segment_data();
+                        warn!("pos mismatch, queue: {:?}, store: {:?}", pos, segment;
                             "ident" =>?ident, "segment" => ?segment, "queue_info" => ?queue_info);
                         pos_mismatch_cnt += 1;
                     }
@@ -578,7 +580,7 @@ pub mod test_util {
         }
 
         if let Some(expected_total_size) = expected_total_size {
-            assert_eq!(total_size, expected_total_size);
+            assert!(total_size <= expected_total_size);
         }
 
         info!("cached size";

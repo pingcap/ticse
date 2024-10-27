@@ -78,57 +78,50 @@ pub struct FileSegmentQueueInfo {
 
 pub(crate) type FileSegmentQueueGuard = OwnedMutexGuard<FileSegmentQueueInfo>;
 
-#[derive(Clone, Default, Debug)]
-pub enum SegmentDataPos {
-    #[default]
-    NoCache,
+#[derive(Clone, Debug)]
+pub enum FileSegmentData {
     InMem(Bytes),
     InStore,
 }
 
-#[derive(Clone, Default)]
-pub struct FileSegmentInfo {
-    segment_data: SegmentDataPos,
-}
-
-impl fmt::Debug for FileSegmentInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut de = f.debug_struct("FileSegmentInfo");
-        de.field("segment_data", &self.segment_data);
-        de.finish()
-    }
-}
-
-impl FileSegmentInfo {
-    pub fn segment_data(&self) -> &SegmentDataPos {
-        &self.segment_data
-    }
-}
-
-#[derive(Default)]
 pub(crate) struct LocalSegmentMap {
-    core: DashMap<FileSegmentIdent, FileSegmentInfo>,
+    core: DashMap<FileSegmentIdent, FileSegmentData>,
 }
 
 impl ops::Deref for LocalSegmentMap {
-    type Target = DashMap<FileSegmentIdent, FileSegmentInfo>;
+    type Target = DashMap<FileSegmentIdent, FileSegmentData>;
 
     fn deref(&self) -> &Self::Target {
         &self.core
     }
 }
 
+impl Default for LocalSegmentMap {
+    fn default() -> Self {
+        Self {
+            core: DashMap::default(),
+        }
+    }
+}
+
 impl LocalSegmentMap {
-    pub(crate) fn get_segment(&self, ident: FileSegmentIdent) -> FileSegmentInfo {
-        self.core.entry(ident).or_default().value().clone()
+    #[inline]
+    pub(crate) fn get_segment(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        self.core.get(ident).map(|x| x.value().clone())
     }
 
-    pub(crate) fn replace_segment_data(
+    #[inline]
+    pub(crate) fn set_segment_data(
         &self,
         ident: FileSegmentIdent,
-        data: SegmentDataPos,
-    ) -> SegmentDataPos {
-        std::mem::replace(&mut self.core.entry(ident).or_default().segment_data, data)
+        segment_data: FileSegmentData,
+    ) -> Option<FileSegmentData> {
+        self.core.insert(ident, segment_data)
+    }
+
+    #[inline]
+    pub(crate) fn remove_segment(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        self.core.remove(ident).map(|x| x.1)
     }
 }
 

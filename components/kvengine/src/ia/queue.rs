@@ -159,10 +159,12 @@ impl S3Fifo {
         } else {
             queue_info.freq = 0;
             if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(ident).await {
-                self.insert_main(ident.clone(), queue_info, on_enqueue).await;
+                self.insert_main(ident.clone(), queue_info, on_enqueue)
+                    .await;
                 FifoItemPos::Main
             } else {
-                self.insert_small(ident.clone(), queue_info, on_enqueue).await;
+                self.insert_small(ident.clone(), queue_info, on_enqueue)
+                    .await;
                 FifoItemPos::Small
             }
         };
@@ -203,7 +205,8 @@ impl S3Fifo {
                 "queue_info" => ?queue_info,
                 "for" => %ident);
             if queue_info.freq > 1 {
-                self.insert_main(tail.clone(), queue_info, None::<fn()>).await;
+                self.insert_main(tail.clone(), queue_info, None::<fn()>)
+                    .await;
                 move_main_items.push(FifoItem {
                     ident: tail,
                     queue_info: mutex,
@@ -315,7 +318,7 @@ impl S3Fifo {
         }
     }
 
-    #[cfg(any(test, feature="testexport"))]
+    #[cfg(any(test, feature = "testexport"))]
     pub(crate) async fn get_locked_item(&self, ident: FileSegmentIdent) -> FileSegmentQueueGuard {
         self.items.get_locked(ident).await
     }
