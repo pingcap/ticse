@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    assert_matches::debug_assert_matches,
     cmp, fmt, ops,
     path::PathBuf,
     sync::{
@@ -172,11 +173,12 @@ impl IaManager {
                 opts.small_queue.cap,
                 opts.main_queue.cap,
                 opts.segment_size,
-                worker_tx,
+                worker_tx.clone(),
                 opts.freq_update_interval,
             ),
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
+            worker_tx,
         });
 
         let mgr = Self { core };
@@ -346,6 +348,8 @@ pub struct IaManagerCore {
     fifo: S3Fifo,
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
+
+    worker_tx: mpsc::Sender<WorkerTask>,
 }
 
 /// Note for implementation
@@ -517,9 +521,9 @@ impl IaManagerCore {
         opt: &mut ReadOption<'_>,
     ) -> Result<Option<()>> {
         let segment_data = try_some!(self.segments.get_segment(ident));
-        let res = match segment_data {
+        let res = match &segment_data {
             FileSegmentData::InMem(data) => {
-                opt.read_from_segment_bytes(ident, &data);
+                opt.read_from_segment_bytes(ident, data);
                 Some(())
             }
             FileSegmentData::InStore => {
@@ -533,7 +537,20 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.fifo.read(ident, false, None::<fn()>).await?;
+            let item_pos = self.fifo.read(ident, false, None::<fn()>).await?;
+            if matches!(segment_data, FileSegmentData::InMem(_)) && item_pos == FifoItemPos::Main {
+                // Happens when the segment was to be evicted but enqueue again before actually
+                // evicted.
+                // We don't move segment from local store to memory as it's expensive, and local
+                // store should be big and able to handle a few extra segments.
+                if let Some(item) = self.fifo.get_item(ident.clone()) {
+                    let _ = self
+                        .worker_tx
+                        .send(WorkerTask::MoveMain(MoveMainTask { items: vec![item] }))
+                        .await;
+                }
+            }
+
             self.cache_hit_counter.fetch_add(1, Relaxed);
         }
         Ok(res)
@@ -663,52 +680,38 @@ impl IaManagerCore {
     }
 
     async fn evict(&self, item: FifoItem) -> bool {
-        let mut queue_info = item.queue_info.lock().await;
-        debug!("evict item"; "ident" => %item.ident, "queue_info" => ?queue_info);
-        match queue_info.pos {
-            FifoItemPos::ToEvict => {
-                debug!("evict item: remove local segment"; "ident" => %item.ident);
-                let prev = self.segments.remove_segment(&item.ident);
-                let is_evicted = match prev {
-                    None => {
-                        warn!("evict item: segment not cached"; "ident" => %item.ident);
-                        false
-                    }
-                    Some(FileSegmentData::InMem(_)) => true,
-                    Some(FileSegmentData::InStore) => {
-                        // NOTE: there will be chances that another thread just get segment from
-                        // remote and save to local store, and then remove by the following dropping
-                        // segment. But it's not a problem as `read_segment`
-                        // can handle this scene.
-                        match self.drop_segment_from_local_store(&item.ident).await {
-                            Ok(Some(())) => true,
-                            Ok(None) => {
-                                warn!("evict item: segment not in store"; "ident" => %item.ident);
-                                false
-                            }
-                            Err(err) => {
-                                warn!("evict item: remove segment file failed";
+        debug!("evict"; "ident" => %item.ident);
+        if let Some(queue_info) = self.fifo.evict_item(&item.ident).await {
+            debug!("evict: remove local segment"; "ident" => %item.ident, "queue_info" => ?queue_info);
+            debug_assert_matches!(queue_info.pos, FifoItemPos::Null);
+            let prev = self.segments.remove_segment(&item.ident);
+            match prev {
+                None => {
+                    warn!("evict: segment not cached"; "ident" => %item.ident);
+                    false
+                }
+                Some(FileSegmentData::InMem(_)) => true,
+                Some(FileSegmentData::InStore) => {
+                    // NOTE: there will be chances that another thread just get segment from
+                    // remote and save to local store, and then remove by the following dropping
+                    // segment. But it's not a problem as `read_segment` can handle this scene.
+                    match self.drop_segment_from_local_store(&item.ident).await {
+                        Ok(Some(())) => true,
+                        Ok(None) => {
+                            warn!("evict: segment not in store"; "ident" => %item.ident);
+                            false
+                        }
+                        Err(err) => {
+                            warn!("evict: remove segment file failed";
                                     "ident" => %item.ident,
                                     "err" => ?err);
-                                false
-                            }
+                            false
                         }
                     }
-                };
-
-                queue_info.pos = FifoItemPos::Null;
-                drop(queue_info);
-
-                is_evicted
+                }
             }
-            FifoItemPos::Main | FifoItemPos::Small => {
-                // The segment enqueue again before evict.
-                false
-            }
-            FifoItemPos::Null => {
-                info!("segment is already dropped, maybe reverted or duplicated evict"; "ident" => %item.ident);
-                false
-            }
+        } else {
+            false
         }
     }
 

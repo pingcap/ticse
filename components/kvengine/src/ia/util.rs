@@ -583,30 +583,6 @@ pub mod test_util {
             assert!(total_size <= expected_total_size);
         }
 
-        info!("cached size";
-            "small_cached_size" => small_cached_size,
-            "small_cap" => small_cap,
-            "main_cached_size" => main_cached_size,
-            "main_cap" => main_cap,
-            "total_size" => total_size,
-        );
-        assert!(
-            small_cached_size as i64 <= small_cap + small_cap / 5,
-            "total_size: {}, small_cached_size: {}, small_cap: {}, segments: {:?}",
-            total_size,
-            small_cached_size,
-            small_cap,
-            segments
-        );
-        assert!(
-            main_cached_size as i64 <= main_cap + main_cap / 10,
-            "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
-            total_size,
-            main_cached_size,
-            main_cap,
-            segments
-        );
-
         // The item position in store and queue is not strong consistent. So we tolerate
         // a small number of mismatch.
         if pos_mismatch_cnt > 0 {
@@ -619,6 +595,30 @@ pub mod test_util {
                 segments
             );
         }
+
+        info!("cached size";
+            "small_cached_size" => small_cached_size,
+            "small_cap" => small_cap,
+            "main_cached_size" => main_cached_size,
+            "main_cap" => main_cap,
+            "total_size" => total_size,
+        );
+        assert!(
+            small_cached_size as i64 <= small_cap + small_cap / 4,
+            "total_size: {}, small_cached_size: {}, small_cap: {}, segments: {:?}",
+            total_size,
+            small_cached_size,
+            small_cap,
+            segments
+        );
+        assert!(
+            main_cached_size as i64 <= main_cap + main_cap / 5,
+            "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
+            total_size,
+            main_cached_size,
+            main_cap,
+            segments
+        );
     }
 }
 

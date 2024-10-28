@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{fmt, hash::Hash, ops, sync::Arc};
+use std::intrinsics::unlikely;
 
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -76,6 +77,16 @@ pub struct FileSegmentQueueInfo {
     pub(crate) pos: FifoItemPos,
 }
 
+impl GuardMapValue for FileSegmentQueueInfo {
+    fn set_removed(&mut self) {
+        self.pos = FifoItemPos::Null;
+    }
+
+    fn is_removed(&self) -> bool {
+        matches!(self.pos, FifoItemPos::Null)
+    }
+}
+
 pub(crate) type FileSegmentQueueGuard = OwnedMutexGuard<FileSegmentQueueInfo>;
 
 #[derive(Clone, Debug)]
@@ -125,6 +136,20 @@ impl LocalSegmentMap {
     }
 }
 
+pub(crate) trait GuardMapValue: Default {
+    fn set_removed(&mut self);
+    fn is_removed(&self) -> bool;
+}
+
+impl GuardMapValue for () {
+    fn set_removed(&mut self) {
+        unimplemented!("remove is not supported")
+    }
+    fn is_removed(&self) -> bool {
+        false
+    }
+}
+
 pub(crate) struct GuardMap<K: Eq + Hash, V> {
     core: DashMap<K, Arc<Mutex<V>>>,
 }
@@ -143,7 +168,6 @@ where
 impl<K, V> Default for GuardMap<K, V>
 where
     K: Eq + Hash,
-    V: Default,
 {
     fn default() -> Self {
         Self {
@@ -154,22 +178,45 @@ where
 
 impl<K, V> GuardMap<K, V>
 where
-    K: Eq + Hash,
-    V: Default,
+    K: Eq + Hash + Clone + fmt::Debug,
+    V: GuardMapValue,
 {
     pub(crate) async fn get_locked(&self, key: K) -> OwnedMutexGuard<V> {
-        match self.core.entry(key) {
-            Entry::Occupied(entry) => {
-                let value = entry.get().clone();
-                drop(entry);
-                value.lock_owned().await
-            }
-            Entry::Vacant(entry) => {
-                let value = Arc::new(Mutex::new(Default::default()));
-                let guard = value.clone().try_lock_owned().unwrap();
-                entry.insert(value);
-                guard
-            }
+        loop {
+            return match self.core.entry(key.clone()) {
+                Entry::Occupied(entry) => {
+                    let mutex = entry.get().clone();
+                    drop(entry);
+                    let guard = mutex.lock_owned().await;
+                    if unlikely(guard.is_removed()) {
+                        info!("get_locked: removed, try again"; "key" =>?key);
+                        continue;
+                    }
+                    guard
+                }
+                Entry::Vacant(entry) => {
+                    let mutex = Arc::new(Mutex::new(Default::default()));
+                    let guard = mutex.clone().try_lock_owned().unwrap();
+                    entry.insert(mutex);
+                    guard
+                }
+            };
+        }
+    }
+
+    pub(crate) async fn try_remove_if(
+        &self,
+        key: &K,
+        f: impl FnOnce(&V) -> bool,
+    ) -> Option<OwnedMutexGuard<V>> {
+        let mutex = self.core.get(key)?.value().clone();
+        let mut guard = mutex.lock_owned().await;
+        if f(&guard) {
+            self.core.remove(key);
+            guard.set_removed();
+            Some(guard)
+        } else {
+            None
         }
     }
 }

@@ -298,6 +298,28 @@ impl S3Fifo {
         *guard = Some(ident);
     }
 
+    pub(crate) async fn evict_item(
+        &self,
+        ident: &FileSegmentIdent,
+    ) -> Option<FileSegmentQueueGuard> {
+        let check_evict = |queue_info: &FileSegmentQueueInfo| -> bool {
+            match queue_info.pos {
+                FifoItemPos::ToEvict => true,
+                FifoItemPos::Main | FifoItemPos::Small => {
+                    // The segment enqueue again before evict.
+                    info!("evict item: skip, the segment is in queue"; "ident" => %ident, "queue_info" => ?queue_info);
+                    false
+                }
+                FifoItemPos::Null => {
+                    info!("evict item: skip, the segment is already dropped"; "ident" => %ident);
+                    false
+                }
+            }
+        };
+
+        self.items.try_remove_if(ident, check_evict).await
+    }
+
     async fn notify_evict_items(&self, items: Vec<FifoItem>) {
         if let Err(err) = self
             .worker_tx
@@ -316,6 +338,11 @@ impl S3Fifo {
         {
             warn!("failed to send move main items to channel"; "err" => ?err);
         }
+    }
+
+    pub(crate) fn get_item(&self, ident: FileSegmentIdent) -> Option<FifoItem> {
+        let queue_info = self.items.get(&ident)?.value().clone();
+        Some(FifoItem { ident, queue_info })
     }
 
     #[cfg(any(test, feature = "testexport"))]
