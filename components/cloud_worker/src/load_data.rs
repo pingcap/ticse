@@ -417,7 +417,7 @@ impl LoadDataManager {
                 let mut dispatcher = Dispatcher::new(
                     self.config.clone(),
                     self.ctx.clone(),
-                    task_ctx.clone(),
+                    task_ctx,
                     checkpoint_ctx,
                     self.ended_tasks.clone(),
                 );
