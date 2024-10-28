@@ -145,18 +145,19 @@ fn test_build_vector_index() {
     let source_region = region_ids[0];
     let target_region = region_ids[1];
     pd_cli.must_merge(source_region, target_region);
-    let mut vector_file_count_after_merge = 0;
     must_wait(
         || {
             let all_ids_vers = kvengine.get_all_shard_id_vers();
             let mut vector_shard_count = 0;
-            vector_file_count_after_merge = 0;
             for &id_ver in &all_ids_vers {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
-                let vec_idx_files = shard.get_all_vec_idx_files();
+                let mut vec_idx_files = shard.get_all_vec_idx_files();
                 if !vec_idx_files.is_empty() {
                     vector_shard_count += 1;
-                    vector_file_count_after_merge += vec_idx_files.len();
+                    let count_before_dedup = vec_idx_files.len();
+                    vec_idx_files.sort();
+                    vec_idx_files.dedup();
+                    assert_eq!(count_before_dedup, vec_idx_files.len());
                 }
             }
             vector_shard_count == 1
@@ -164,7 +165,6 @@ fn test_build_vector_index() {
         20,
         || "failed to merge vector index region".to_string(),
     );
-    assert!(vector_file_count_after_merge < vector_files_count_after_split);
 }
 
 fn build_vector_schema(table_id: i64) -> Schema {
