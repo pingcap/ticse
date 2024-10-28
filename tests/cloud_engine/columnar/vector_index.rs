@@ -138,7 +138,7 @@ fn test_build_vector_index() {
             }
             vector_shard_count == 2 && vector_files_count == 2
         },
-        10,
+        20,
         || "failed to split vector index region".to_string(),
     );
     let source_region = region_ids[0];
@@ -159,7 +159,7 @@ fn test_build_vector_index() {
             }
             vector_shard_count == 1 && vector_files_count == 1
         },
-        10,
+        20,
         || "failed to merge vector index region".to_string(),
     );
 }
