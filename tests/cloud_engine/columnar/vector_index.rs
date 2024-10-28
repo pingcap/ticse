@@ -51,7 +51,7 @@ fn test_build_vector_index() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let t1 = table_ids[0];
     let schema = build_vector_schema(t1);
-    let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()]);
+    let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
     dfs.get_runtime()
