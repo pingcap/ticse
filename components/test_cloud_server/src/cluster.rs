@@ -887,7 +887,7 @@ where
 }
 
 /// Return `None` when then the premise is not satisfied.
-/// `retry_idx` starts from 1.
+/// `retry_idx` starts from 0.
 #[must_use]
 pub fn try_wait_with_premise<T, P, F>(premise: P, mut f: F, seconds: usize) -> Option<bool>
 where
@@ -899,17 +899,17 @@ where
     let timeout = Duration::from_secs(seconds as u64);
     while begin.saturating_elapsed() < timeout {
         let t = premise()?;
-        retry_idx += 1;
         if f(&t, retry_idx) {
             return Some(true);
         }
-        sleep(Duration::from_millis(100))
+        sleep(Duration::from_millis(100));
+        retry_idx += 1;
     }
     Some(false)
 }
 
 /// Return `None` when then the premise is not satisfied.
-/// `retry_idx` starts from 1.
+/// `retry_idx` starts from 0.
 #[must_use]
 pub fn must_wait_with_premise<T, P, F, FnMsg>(
     premise: P,
