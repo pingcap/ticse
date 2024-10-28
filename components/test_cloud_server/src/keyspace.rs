@@ -60,7 +60,7 @@ impl KeyspaceManagerCore {
         keyspace_names: Vec<String>,
         inner_key_off: usize,
         table_count: usize,
-        enable_schema_ration: f64,
+        enable_schema_ratio: f64,
         need_shuffle: Option<&mut ThreadRng>,
     ) {
         assert_eq!(keyspace_ids.len(), keyspace_names.len());
@@ -72,7 +72,7 @@ impl KeyspaceManagerCore {
                         keyspace_name,
                         inner_key_off,
                         table_count,
-                        enable_schema_ration,
+                        enable_schema_ratio,
                     ));
                 }
             }
@@ -90,14 +90,14 @@ impl KeyspaceManagerCore {
         keyspace_name: String,
         inner_key_off: usize,
         table_count: usize,
-        enable_schema_ration: f64,
+        enable_schema_ratio: f64,
         locked: bool,
     ) -> Option<OwnedRwLockWriteGuard<()>> {
         let ks_meta = KeyspaceMeta::new(
             keyspace_name,
             inner_key_off,
             table_count,
-            enable_schema_ration,
+            enable_schema_ratio,
         );
         let lock_opt = if locked {
             let lock = ks_meta.get_locks();
@@ -172,7 +172,7 @@ impl KeyspaceManagerCore {
         keyspace_id: u32,
         rng: &mut ThreadRng,
         include_schema: bool,
-    ) -> Option<i64 /* table_id */> {
+    ) -> Option<TableMeta> {
         self.keyspaces
             .get(&keyspace_id)
             .unwrap()
@@ -387,14 +387,14 @@ impl KeyspaceMeta {
         &self,
         rng: &mut ThreadRng,
         include_schema: bool,
-    ) -> Option<i64> {
+    ) -> Option<TableMeta> {
         self.tables
             .iter()
             .filter_map(|x| {
                 if !include_schema && x.is_schema_enabled() {
                     return None;
                 }
-                x.is_available().then_some(*x.key())
+                x.is_available().then_some(x.value().clone())
             })
             .choose(rng)
     }

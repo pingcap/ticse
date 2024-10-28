@@ -54,7 +54,7 @@ pub(crate) fn spawn_txn_file_write(
                 let table_id =
                     match keyspace_manager.get_random_available_table(keyspace_id, &mut rng, false)
                     {
-                        Some(table_id) => table_id,
+                        Some(table_meta) => table_meta.id(),
                         None => continue,
                     };
                 let i = rng.gen_range(begin..end);

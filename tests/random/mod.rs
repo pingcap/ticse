@@ -367,25 +367,21 @@ pub(crate) fn spawn_keyspace_write(
 
                 let random = || {
                     let mut rng = rand::thread_rng();
-                    let table_id = client.keyspace_manager().get_random_available_table(
+                    let table_meta = client.keyspace_manager().get_random_available_table(
                         keyspace_id,
                         &mut rng,
                         true,
                     );
                     let i = rng.gen_range(begin..end);
                     let put_kv = rng.gen_ratio(2, 3);
-                    (table_id, i, put_kv)
+                    (table_meta, i, put_kv)
                 };
-                let (table_id, i, put_kv) = random();
-                let table_id = match table_id {
-                    Some(table_id) => table_id,
+                let (table_meta, i, put_kv) = random();
+                let table_id = match table_meta.as_ref() {
+                    Some(table_meta) => table_meta.id(),
                     None => continue,
                 };
-                let table_meta = client
-                    .keyspace_manager()
-                    .get_table(keyspace_id, table_id)
-                    .unwrap();
-                let is_schema_enabled = table_meta.is_schema_enabled();
+                let is_schema_enabled = table_meta.unwrap().is_schema_enabled();
 
                 let ver = client.current_timestamp().await.unwrap().version();
                 info!(
