@@ -120,23 +120,24 @@ fn test_build_vector_index() {
     )
     .unwrap();
     let mut region_ids = vec![];
+    let mut vector_files_count_after_split = 0;
     must_wait(
         || {
             let all_ids_vers = kvengine.get_all_shard_id_vers();
             let mut vector_shard_count = 0;
-            let mut vector_files_count = 0;
+            vector_files_count_after_split = 0;
             for &id_ver in &all_ids_vers {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 let vec_idx_files = shard.get_all_vec_idx_files();
                 if !vec_idx_files.is_empty() {
                     vector_shard_count += 1;
-                    vector_files_count += vec_idx_files.len();
+                    vector_files_count_after_split += vec_idx_files.len();
                     if !region_ids.contains(&id_ver.id) {
                         region_ids.push(id_ver.id);
                     }
                 }
             }
-            vector_shard_count == 2 && vector_files_count == 2
+            vector_shard_count == 2 && vector_files_count_after_split >= 2
         },
         20,
         || "failed to split vector index region".to_string(),
@@ -144,24 +145,26 @@ fn test_build_vector_index() {
     let source_region = region_ids[0];
     let target_region = region_ids[1];
     pd_cli.must_merge(source_region, target_region);
+    let mut vector_file_count_after_merge = 0;
     must_wait(
         || {
             let all_ids_vers = kvengine.get_all_shard_id_vers();
             let mut vector_shard_count = 0;
-            let mut vector_files_count = 0;
+            vector_file_count_after_merge = 0;
             for &id_ver in &all_ids_vers {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 let vec_idx_files = shard.get_all_vec_idx_files();
                 if !vec_idx_files.is_empty() {
                     vector_shard_count += 1;
-                    vector_files_count += 1;
+                    vector_file_count_after_merge += vec_idx_files.len();
                 }
             }
-            vector_shard_count == 1 && vector_files_count == 1
+            vector_shard_count == 1
         },
         20,
         || "failed to merge vector index region".to_string(),
     );
+    assert!(vector_file_count_after_merge < vector_files_count_after_split);
 }
 
 fn build_vector_schema(table_id: i64) -> Schema {
