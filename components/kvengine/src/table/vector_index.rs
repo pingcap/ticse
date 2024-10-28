@@ -1,6 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![allow(dead_code)]
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
 use api_version::ApiV2;
@@ -108,29 +107,6 @@ impl VectorIndexes {
     pub fn sort(&mut self) {
         for index in &mut self.indexes {
             index.sort();
-        }
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        for index in &other.indexes {
-            if let Some(self_index) = self.indexes.iter_mut().find(|i| {
-                i.table_id == index.table_id
-                    && i.index_id == index.index_id
-                    && i.col_id == index.col_id
-            }) {
-                let self_file_ids = self_index
-                    .files
-                    .iter()
-                    .map(|f| f.file_id())
-                    .collect::<HashSet<_>>();
-                for file in &index.files {
-                    if !self_file_ids.contains(&file.file_id()) {
-                        self_index.files.push(file.clone());
-                    }
-                }
-            } else {
-                self.indexes.push(index.clone());
-            }
         }
     }
 }
