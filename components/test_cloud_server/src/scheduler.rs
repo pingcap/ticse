@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashSet,
-    marker::PhantomData,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -85,18 +84,19 @@ impl Scheduler {
 
     fn move_peer(&self, region_id: u64, store_id: u64) -> Option<()> {
         let peer_id = self.pd.alloc_id().unwrap();
+
+        // Add learner.
         let mut peer = Peer::new();
         peer.store_id = store_id;
         peer.id = peer_id;
         peer.role = PeerRole::Learner;
-
-        let mut add_learner =
-            CallWithInterval::new(|_| self.pd.add_peer(region_id, peer.clone()), 1000);
+        let add_learner = || self.pd.add_peer(region_id, peer.clone());
         must_wait_with_premise(
             || block_on(self.pd.get_region_by_id(region_id)).unwrap(),
-            |region| {
-                add_learner.call(());
-
+            |region, retry_idx| {
+                if retry_idx % 10 == 0 {
+                    add_learner();
+                }
                 // Wait until the learner complete restore snapshots, or the raft group will
                 // lost majority if leader down at this point.
                 let region_ver = region.get_region_epoch().get_version();
@@ -114,16 +114,18 @@ impl Scheduler {
             },
         )?;
 
+        // Add voter.
         let mut peer = Peer::new();
         peer.store_id = store_id;
         peer.id = peer_id;
         peer.role = PeerRole::Voter;
-        let mut add_voter =
-            CallWithInterval::new(|_| self.pd.add_peer(region_id, peer.clone()), 1000);
+        let add_voter = || self.pd.add_peer(region_id, peer.clone());
         must_wait_with_premise(
             || block_on(self.pd.get_region_by_id(region_id)).unwrap(),
-            |region| {
-                add_voter.call(());
+            |region, retry_idx| {
+                if retry_idx % 10 == 0 {
+                    add_voter();
+                }
                 region
                     .get_peers()
                     .iter()
@@ -141,11 +143,12 @@ impl Scheduler {
             },
         )?;
 
+        // Select target.
         let mut old_leader = Peer::default();
         let mut to_remove = Peer::default();
         must_wait_with_premise(
             || block_on(self.pd.get_region_leader_by_id(region_id)).unwrap(),
-            |(region, leader)| {
+            |(region, leader), _| {
                 old_leader = leader.clone();
                 let target = region
                     .peers
@@ -159,30 +162,29 @@ impl Scheduler {
             || format!("failed to get target peer, region id {}", region_id),
         )?;
 
-        let mut transfer_leader = CallWithInterval::new(
-            |_| {
-                self.pd.try_transfer_leader(region_id, old_leader.clone());
-                info!(
-                    "move_peer: transfer leader, region id {} old leader id {} to_remove id {}",
-                    region_id, old_leader.id, to_remove.id
-                );
-            },
-            3000,
-        );
-        let mut remove_peer = CallWithInterval::new(
-            |_| self.pd.try_remove_peer(region_id, to_remove.clone()),
-            3000,
-        );
+        // Remove peer.
+        let transfer_leader = || {
+            self.pd.try_transfer_leader(region_id, old_leader.clone());
+            info!(
+                "move_peer: transfer leader, region id {} old leader id {} to_remove id {}",
+                region_id, old_leader.id, to_remove.id
+            );
+        };
+        let remove_peer = || self.pd.try_remove_peer(region_id, to_remove.clone());
         must_wait_with_premise(
             || block_on(self.pd.get_region_leader_by_id(region_id)).unwrap(),
-            |(region, leader)| {
+            |(region, leader), retry_idx| {
                 let target_is_leader = leader.id == to_remove.id;
                 if target_is_leader {
-                    transfer_leader.call(());
+                    if retry_idx % 10 == 0 {
+                        transfer_leader();
+                    }
                     return false;
                 }
 
-                remove_peer.call(());
+                if retry_idx % 30 == 0 {
+                    remove_peer();
+                }
                 region.get_peers().len() == 3
             },
             30,
@@ -321,35 +323,5 @@ impl Scheduler {
             std::thread::sleep(Duration::from_millis(100));
         }
         false
-    }
-}
-
-struct CallWithInterval<T, F: FnMut(T)> {
-    f: F,
-    call_time: Option<Instant>,
-    interval: Duration,
-    _phantom: PhantomData<T>,
-}
-
-impl<T, F: FnMut(T)> CallWithInterval<T, F> {
-    pub fn new(f: F, interval_ms: usize) -> Self {
-        Self {
-            f,
-            call_time: None,
-            interval: Duration::from_millis(interval_ms as u64),
-            _phantom: PhantomData,
-        }
-    }
-
-    pub fn call(&mut self, t: T) {
-        if self
-            .call_time
-            .as_ref()
-            .map(|x| x.saturating_elapsed() >= self.interval)
-            .unwrap_or(true)
-        {
-            (self.f)(t);
-            self.call_time = Some(Instant::now_coarse());
-        }
     }
 }
