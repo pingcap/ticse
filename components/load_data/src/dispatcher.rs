@@ -92,7 +92,7 @@ impl Dispatcher {
         }
 
         Self {
-            worker_count: 1,
+            worker_count,
             scheduler,
             writer2worker: HashMap::default(),
             next_worker: 0,
