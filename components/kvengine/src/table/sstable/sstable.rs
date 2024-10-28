@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    fmt,
     future::Future,
     iter::Iterator as StdIterator,
     ops::Deref,
@@ -40,6 +41,21 @@ impl Deref for SsTable {
     type Target = SsTableCore;
     fn deref(&self) -> &Self::Target {
         &self.core
+    }
+}
+
+impl fmt::Debug for SsTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsTable")
+            .field("id", &self.id())
+            .field("size", &self.size())
+            .field("entries", &self.entries)
+            .field("old_entries", &self.old_entries)
+            .field("tombs", &self.tombs)
+            .field("max_ts", &self.max_ts)
+            .field("kv_size", &self.kv_size)
+            .field("l0_version", &self.l0_version)
+            .finish()
     }
 }
 
@@ -1374,6 +1390,27 @@ mod tests {
                 cnt += 1;
                 it.next();
             }
+        }
+    }
+
+    // For https://github.com/tidbcloud/cloud-storage-engine/issues/1957
+    #[test]
+    fn test_reset_old_block_iter() {
+        let kvs = generate_key_values("key", 10);
+        let (t, _) = create_multi_version_sst(kvs.clone());
+        let mut it = t.new_iterator(false, true);
+
+        for (k, _) in kvs {
+            it.seek(InnerKey::from_inner_buf(k.as_bytes()));
+            assert!(it.valid());
+            it.next_version();
+            it.next_version(); // Reach the second version in old block.
+
+            it.seek(InnerKey::from_inner_buf(k.as_bytes()));
+            assert!(it.valid());
+            // If old block iterator is not reset, it will point to the second version and
+            // panic for version not match.
+            it.next_version();
         }
     }
 
