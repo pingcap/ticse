@@ -46,6 +46,7 @@ pub struct EngineStats {
     pub kv_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
+    pub vector_indexes: VectorIndexStats,
     pub top_10_write: Vec<ShardStats>,
 }
 
@@ -227,7 +228,9 @@ pub struct ShardStats {
     pub txn_file_locks: usize,
     // Columnar Stats
     pub schema_version: i64,
+    pub schema_restore_version: u64,
     pub columnar_levels: Vec<ColumnarLevelStats>,
+    pub vector_indexes: VectorIndexStats,
 }
 
 impl ShardStats {
@@ -249,6 +252,7 @@ pub struct ShardStatsLite {
     // Total size of all SST files and blobs referenced by the shard (not blob table file size).
     pub total_size: u64,
     pub schema_version: i64,
+    pub schema_restore_version: u64,
 }
 
 impl From<ShardStats> for ShardStatsLite {
@@ -261,6 +265,7 @@ impl From<ShardStats> for ShardStatsLite {
             inner_key_off: s.inner_key_off,
             total_size: s.total_size,
             schema_version: s.schema_version,
+            schema_restore_version: s.schema_restore_version,
         }
     }
 }
@@ -276,6 +281,14 @@ pub struct CfStats {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ColumnarLevelStats {
+    pub num_files: usize,
+    pub data_size: u64,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct VectorIndexStats {
     pub num_files: usize,
     pub data_size: u64,
 }
@@ -494,10 +507,22 @@ impl super::Shard {
             .as_ref()
             .map(|sf| sf.get_version())
             .unwrap_or_default();
+        let schema_restore_version = data
+            .schema_file
+            .as_ref()
+            .map(|sf| sf.get_restore_version())
+            .unwrap_or_default();
         let mut columnar_levels = vec![ColumnarLevelStats::default(); COLUMNAR_LEVELS];
         for (i, l) in data.col_levels.levels.iter().enumerate() {
             columnar_levels[i].num_files = l.files.len();
             columnar_levels[i].data_size = l.files.iter().map(|c| c.get_file().size()).sum();
+        }
+        let mut vector_indexes = VectorIndexStats::default();
+        for vi in data.vector_indexes.get_all() {
+            vector_indexes.num_files += vi.files.len();
+            for f in &vi.files {
+                vector_indexes.data_size += f.file_size();
+            }
         }
         ShardStats {
             id: self.id,
@@ -545,7 +570,9 @@ impl super::Shard {
             trim_over_bound: pending_ops.trim_over_bound,
             txn_file_locks,
             schema_version,
+            schema_restore_version,
             columnar_levels,
+            vector_indexes,
         }
     }
 }
