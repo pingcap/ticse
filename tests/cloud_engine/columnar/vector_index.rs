@@ -1,7 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
+use api_version::ApiV2;
+use futures::executor::block_on;
 use kvengine::{
     dfs,
     dfs::FileType,
@@ -10,15 +12,18 @@ use kvengine::{
         VectorIndexDef,
     },
 };
+use pd_client::PdClient;
 use test_cloud_server::{
     copr::{build_row_key, build_row_val},
     must_wait, ServerCluster,
 };
 use tidb_query_datatype::{
-    expr::EvalContext, FieldTypeAccessor, FieldTypeTp, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
-    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE, VECTOR_INDEX_TYPE_VECTOR32_HNSW,
+    codec::table::encode_row_key, expr::EvalContext, FieldTypeAccessor, FieldTypeTp,
+    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE,
+    VECTOR_INDEX_TYPE_VECTOR32_HNSW,
 };
 use tipb::ColumnInfo;
+use txn_types::Key;
 
 use crate::{
     alloc_node_id,
@@ -104,6 +109,58 @@ fn test_build_vector_index() {
         },
         10,
         || "failed to build vector index file".to_string(),
+    );
+    let row_key = encode_row_key(t1, 500);
+    let mut split_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    split_key.extend_from_slice(&row_key);
+    let split_key = Key::from_raw(&split_key);
+    let pd_cli = cluster.get_pd_client();
+    block_on(
+        pd_cli.split_regions_with_retry(vec![split_key.into_encoded()], Duration::from_secs(10)),
+    )
+    .unwrap();
+    let mut region_ids = vec![];
+    must_wait(
+        || {
+            let all_ids_vers = kvengine.get_all_shard_id_vers();
+            let mut vector_shard_count = 0;
+            let mut vector_files_count = 0;
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                let vec_idx_files = shard.get_all_vec_idx_files();
+                if !vec_idx_files.is_empty() {
+                    vector_shard_count += 1;
+                    vector_files_count += vec_idx_files.len();
+                    if !region_ids.contains(&id_ver.id) {
+                        region_ids.push(id_ver.id);
+                    }
+                }
+            }
+            vector_shard_count == 2 && vector_files_count == 2
+        },
+        10,
+        || "failed to split vector index region".to_string(),
+    );
+    let source_region = region_ids[0];
+    let target_region = region_ids[1];
+    pd_cli.must_merge(source_region, target_region);
+    must_wait(
+        || {
+            let all_ids_vers = kvengine.get_all_shard_id_vers();
+            let mut vector_shard_count = 0;
+            let mut vector_files_count = 0;
+            for &id_ver in &all_ids_vers {
+                let shard = kvengine.get_shard(id_ver.id).unwrap();
+                let vec_idx_files = shard.get_all_vec_idx_files();
+                if !vec_idx_files.is_empty() {
+                    vector_shard_count += 1;
+                    vector_files_count += 1;
+                }
+            }
+            vector_shard_count == 1 && vector_files_count == 1
+        },
+        10,
+        || "failed to merge vector index region".to_string(),
     );
 }
 
