@@ -4528,8 +4528,11 @@ fn update_vector_index(
     }
     let buf = vec_builder.build()?;
     let file_id = allocate_id();
-    fs.get_runtime()
-        .block_on(fs.create(file_id, buf.into(), opts))?;
+    fs.get_runtime().block_on(fs.create(
+        file_id,
+        buf.into(),
+        opts.with_type(FileType::VectorIndex),
+    ))?;
     let mut vec_idx_file = pb::VectorIndexFile::new();
     vec_idx_file.id = file_id;
     vec_idx_file.snap_version = update_vec_idx.snap_version;
