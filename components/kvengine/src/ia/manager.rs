@@ -630,9 +630,12 @@ impl IaManagerCore {
 
     async fn evict(&self, ident: &FileSegmentIdent) -> bool {
         debug!("evict"; "ident" => %ident);
-        if let Some(queue_info) = self.fifo.evict_item(&ident).await {
-            debug!("evict: remove local segment"; "ident" => %ident, "queue_info" => ?queue_info);
-            debug_assert_matches!(queue_info.pos, FifoItemPos::Null);
+        if let Some(mut queue_info) = self.fifo.evict_item(&ident).await {
+            debug!("evict:"; "ident" => %ident, "queue_info" => ?queue_info);
+
+            debug_assert_matches!(queue_info.pos, FifoItemPos::ToEvict);
+            queue_info.pos = FifoItemPos::Null;
+
             let prev = self.segments.remove_segment(ident);
             match prev {
                 None => {
