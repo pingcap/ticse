@@ -1,6 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![allow(dead_code)]
 use std::{collections::HashSet, ops::Deref, sync::Arc};
 
 use api_version::ApiV2;
@@ -532,6 +531,27 @@ impl TableIterator for VectorIndexValuesIterator {
 
     fn valid(&self) -> bool {
         self.idx < self.keys.len()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct VectorIndexBuildOptions {
+    // When the size of the non-indexed vector data exceed this value,
+    // a new vector index file is build.
+    pub delta_size: usize,
+    // When the file count of a vector index exceed this value, a new vector index is rebuild to
+    // replace the old vector index files.
+    pub rebuild_file_count: usize,
+}
+
+impl Default for VectorIndexBuildOptions {
+    fn default() -> Self {
+        VectorIndexBuildOptions {
+            delta_size: 16 * 1024 * 1024,
+            rebuild_file_count: 4,
+        }
     }
 }
 

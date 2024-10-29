@@ -162,9 +162,6 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
-pub(crate) const VECTOR_INDEX_REBUILD_FILE_COUNTS: usize = 4;
-pub(crate) const VECTOR_INDEX_BUILD_DELTA_SIZE: usize = 16 * 1024 * 1024;
-
 impl Deref for Shard {
     type Target = ShardRange;
 
@@ -653,6 +650,7 @@ impl Shard {
         let mut files = data.get_all_sst_files();
         files.extend(data.get_txn_chunks());
         files.extend(data.get_all_col_files());
+        files.extend(data.get_all_vec_idx_files());
         files.extend(self.get_schema_file().map(|f| f.get_file_id()));
         files
     }
@@ -670,6 +668,11 @@ impl Shard {
     pub fn get_all_col_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_col_files()
+    }
+
+    pub fn get_all_vec_idx_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_vec_idx_files()
     }
 
     #[inline]
@@ -974,7 +977,7 @@ impl Shard {
         let mut max_score = 1.0;
         for schema in &schemas {
             for vec_idx in &schema.vector_indexes {
-                let (score, rebuild) = Self::vector_index_score(data, schema.table_id, vec_idx);
+                let (score, rebuild) = self.vector_index_score(data, schema.table_id, vec_idx);
                 if score > max_score {
                     max_score = score;
                     priority = Some(CompactionPriority::UpdateVectorIndex {
@@ -991,6 +994,7 @@ impl Shard {
     }
 
     fn vector_index_score(
+        &self,
         data: &ShardData,
         table_id: i64,
         vec_idx: &VectorIndexDef,
@@ -999,8 +1003,7 @@ impl Shard {
             data.vector_indexes
                 .get(table_id, vec_idx.index_id, vec_idx.col_id)
         {
-            if vec_idx.files.len() >= VECTOR_INDEX_REBUILD_FILE_COUNTS {
-                // rebuild for every 4 new files.
+            if vec_idx.files.len() >= self.opt.vector_index_build_options.rebuild_file_count {
                 return (1.1, true);
             }
             vec_idx.files.first().unwrap().snap_version()
@@ -1026,7 +1029,7 @@ impl Shard {
             }
         }
         let total_size = total_row_count * vec_idx.dimension * 4;
-        if total_size < VECTOR_INDEX_BUILD_DELTA_SIZE {
+        if total_size < self.opt.vector_index_build_options.delta_size {
             // We don't need to build vector index for small number of vectors.
             return (0.0, false);
         }
@@ -1487,6 +1490,16 @@ impl ShardDataCore {
         col_ids
     }
 
+    pub(crate) fn get_all_vec_idx_files(&self) -> Vec<u64> {
+        let mut vec_idx_file_ids = vec![];
+        for vec_idx in self.vector_indexes.get_all() {
+            for file in &vec_idx.files {
+                vec_idx_file_ids.push(file.file_id())
+            }
+        }
+        vec_idx_file_ids
+    }
+
     #[inline]
     pub(crate) fn has_txn_file_locks(&self) -> bool {
         !self.lock_txn_files.is_empty()
@@ -1657,6 +1670,13 @@ impl ShardDataCore {
                     if !shard_bound.contains_bound(level_bound) {
                         return true;
                     }
+                }
+            }
+        }
+        for cl in &self.col_levels.levels {
+            for col_file in &cl.files {
+                if !shard_bound.contains_bound(col_file.data_bound()) {
+                    return true;
                 }
             }
         }
