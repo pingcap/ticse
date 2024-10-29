@@ -10,7 +10,7 @@ use api_version::{ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
@@ -25,7 +25,11 @@ use kvengine::{
     txn_chunk_manager::TxnChunkManager,
     IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY,
 };
-use kvproto::{coprocessor::DelegateResponse, raft_serverpb::RegionLocalState};
+use kvproto::{
+    coprocessor::DelegateResponse,
+    metapb::{Peer, Store},
+    raft_serverpb::RegionLocalState,
+};
 use pd_client::PdClient;
 use protobuf::Message;
 use security::SecurityManager;
@@ -87,11 +91,62 @@ impl From<kvengine::Error> for Error {
 }
 
 #[derive(Clone)]
+pub struct PdClientWithCache {
+    pd_client: Arc<dyn PdClient>,
+    store_cache: Arc<DashMap<u64, Store>>, // store_id -> Store
+    region_cache: Arc<DashMap<u64, Peer>>, // region_id -> Peer
+}
+
+impl PdClientWithCache {
+    pub fn new(pd_client: Arc<dyn PdClient>) -> PdClientWithCache {
+        PdClientWithCache {
+            pd_client,
+            store_cache: Arc::new(DashMap::new()),
+            region_cache: Arc::new(DashMap::new()),
+        }
+    }
+
+    // Get the leader store by region id.
+    pub async fn get_leader_store_by_region_id(&self, region_id: u64) -> Result<Store, Error> {
+        let peer = match self.region_cache.entry(region_id) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let (_, peer) = self
+                    .pd_client
+                    .get_region_leader_by_id(region_id)
+                    .await?
+                    .ok_or(Error::Other("get leader region failed".into()))?;
+                entry.insert(peer.clone());
+                peer
+            }
+        };
+        let store_id = peer.get_store_id();
+        let store = match self.store_cache.entry(store_id) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                let store = self.pd_client.get_store(store_id)?;
+                entry.insert(store.clone());
+                store
+            }
+        };
+        Ok(store)
+    }
+
+    pub fn evict_region_cache(&self, region_id: u64) {
+        self.region_cache.remove(&region_id);
+    }
+
+    pub fn get_security_mgr(&self) -> Arc<SecurityManager> {
+        self.pd_client.get_security_mgr()
+    }
+}
+
+#[derive(Clone)]
 pub struct CloudHelper {
     dfs: Arc<dyn Dfs>,
     shard_map: Arc<DashMap<(IdVer, u64), Arc<Shard>>>,
     txn_chunk_mgr: TxnChunkManager,
-    pd_client: Option<Arc<dyn PdClient>>,
+    pd_client: Option<Arc<PdClientWithCache>>,
     // snapshot_cache:
     schema_files: Arc<DashMap<u64, SchemaFile>>,
 }
@@ -106,7 +161,7 @@ impl CloudHelper {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
-            pd_client,
+            pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             schema_files: Arc::new(DashMap::new()),
         }
     }
@@ -287,7 +342,7 @@ impl CloudHelper {
 }
 
 async fn request_snapshot_from_leader(
-    pd_client: Arc<dyn PdClient>,
+    pd_client: Arc<PdClientWithCache>,
     dfs: Arc<dyn dfs::Dfs>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
@@ -297,14 +352,6 @@ async fn request_snapshot_from_leader(
     timeout: Duration,
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
-    let resp = pd_client.get_region_leader_by_id(shard_id).await;
-    let mut leader_store_id: Option<u64>;
-    if let Ok(Some((_, leader))) = resp {
-        leader_store_id = Some(leader.get_store_id());
-    } else {
-        error!("get region leader failed");
-        return Err(Error::Other("get region leader failed".into()));
-    }
     let start_time = Instant::now_coarse();
     let mut last_err = None;
     let mut leader_changed = true;
@@ -312,9 +359,10 @@ async fn request_snapshot_from_leader(
     let mut store = None;
     while start_time.saturating_elapsed() < timeout {
         if leader_changed {
-            let store_res = pd_client.get_store(leader_store_id.unwrap());
+            let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
             if store_res.is_err() {
-                last_err = Some(Error::PdClientError(store_res.err().unwrap()));
+                last_err = Some(store_res.unwrap_err());
+                pd_client.evict_region_cache(shard_id);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -330,8 +378,7 @@ async fn request_snapshot_from_leader(
                 let mut delegate_resp = DelegateResponse::default();
                 delegate_resp.merge_from_bytes(&resp).unwrap();
                 if delegate_resp.get_region_error().has_not_leader() {
-                    let not_leader = delegate_resp.get_region_error().get_not_leader();
-                    leader_store_id = Some(not_leader.get_leader().get_store_id());
+                    pd_client.evict_region_cache(shard_id);
                     leader_changed = true;
                     last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -346,6 +393,7 @@ async fn request_snapshot_from_leader(
                         .unwrap()
                         .get_region_epoch()
                         .get_version();
+                    pd_client.evict_region_cache(shard_id);
                     last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
