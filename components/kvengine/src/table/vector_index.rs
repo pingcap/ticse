@@ -109,29 +109,6 @@ impl VectorIndexes {
             index.sort();
         }
     }
-
-    pub fn merge(&mut self, other: &Self) {
-        for index in &other.indexes {
-            if let Some(self_index) = self.indexes.iter_mut().find(|i| {
-                i.table_id == index.table_id
-                    && i.index_id == index.index_id
-                    && i.col_id == index.col_id
-            }) {
-                let self_file_ids = self_index
-                    .files
-                    .iter()
-                    .map(|f| f.file_id())
-                    .collect::<HashSet<_>>();
-                for file in &index.files {
-                    if !self_file_ids.contains(&file.file_id()) {
-                        self_index.files.push(file.clone());
-                    }
-                }
-            } else {
-                self.indexes.push(index.clone());
-            }
-        }
-    }
 }
 
 #[derive(Clone)]
