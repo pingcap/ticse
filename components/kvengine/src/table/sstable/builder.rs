@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryFrom, mem, ops::Deref};
+use std::{collections::HashMap, convert::TryFrom, mem, ops::Deref};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
@@ -231,6 +231,40 @@ impl Builder {
             + self.old_builder.block_size();
         size += size / 32; // reserve extra capacity to avoid reallocate.
         size
+    }
+
+    pub fn size_stats(&self) -> HashMap<String, usize> {
+        let mut stats: HashMap<String, usize> = HashMap::new();
+        stats.insert(
+            "block_builder_buf".to_string(),
+            self.block_builder.buf.len(),
+        );
+        stats.insert(
+            "block_builder_block_kv_size".to_string(),
+            self.block_builder.block.kv_size,
+        );
+        stats.insert(
+            "block_builder_block_keys".to_string(),
+            self.block_builder.block.tmp_keys.length(),
+        );
+        stats.insert(
+            "block_builder_block_common_prefix".to_string(),
+            self.block_builder.block.common_prefix_len,
+        );
+        stats.insert("old_builder_buf".to_string(), self.old_builder.buf.len());
+        stats.insert(
+            "old_builder_block_kv_size".to_string(),
+            self.old_builder.block.kv_size,
+        );
+        stats.insert(
+            "old_block_builder_block_keys".to_string(),
+            self.old_builder.block.tmp_keys.length(),
+        );
+        stats.insert(
+            "old_block_builder_block_common_prefix".to_string(),
+            self.old_builder.block.common_prefix_len,
+        );
+        stats
     }
 
     fn encrypt_blocks(

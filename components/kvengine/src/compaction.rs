@@ -3242,6 +3242,14 @@ fn persist_sst(
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
 ) {
+    let estimated_size = builder.estimated_size();
+    if estimated_size > u32::MAX as usize {
+        panic!(
+            "sst size too large: {}, size stats {:?}",
+            estimated_size,
+            builder.size_stats()
+        );
+    }
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = builder.finish(0, &mut buf);
     let mut tbl_create = pb::TableCreate::new();
