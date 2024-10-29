@@ -407,13 +407,10 @@ fn run_task(
             let mut idx_strs = vec![];
             for (i, &idx_id) in meta.idx_ids.iter().enumerate() {
                 let um = meta.idx_metas[i];
-                idx_strs.push(format!(
-                    "idx_{}_start_{}_commit_{}",
-                    idx_id, um.start_ts, um.commit_ts
-                ))
+                idx_strs.push(format!("idx_{}:{}:{}", idx_id, um.start_ts, um.commit_ts))
             }
             let row_str = format!(
-                "{}|start_{}|commit_{}|{}\n",
+                "{}|{}|{}|{}\n",
                 handle,
                 meta.user_meta.start_ts,
                 meta.user_meta.commit_ts,
