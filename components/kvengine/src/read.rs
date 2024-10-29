@@ -38,7 +38,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCache,
         table,
-        vector_index::VectorIndexValuesIterator,
+        vector_index::{VectorIndexValuesIterator, VectorItem},
         BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator, SkipOpTxnFileIterator,
         TxnFile, TxnFileIterator,
     },
@@ -1456,9 +1456,19 @@ impl SnapAccessCore {
         top_k: usize,
         columns: &[ColumnInfo],
         read_ts: u64,
+        outer_start_key: &[u8],
+        outer_end_key: &[u8],
     ) -> Option<ColumnarMvccReader> {
-        let vec_vals_iterator = self
-            .new_vector_index_values_iterator(table_id, index_id, col_id, target, top_k, read_ts)?;
+        let vec_vals_iterator = self.new_vector_index_values_iterator(
+            table_id,
+            index_id,
+            col_id,
+            target,
+            top_k,
+            read_ts,
+            outer_start_key,
+            outer_end_key,
+        )?;
         let schema = self.new_schema_from_columns(table_id, columns)?;
         let mut readers = self.collect_column_row_readers(&schema);
         for columnar_level in &self.data.col_levels.levels {
@@ -1503,8 +1513,20 @@ impl SnapAccessCore {
         target: &[f32],
         count: usize,
         read_ts: u64,
+        outer_start_key: &[u8],
+        outer_end_key: &[u8],
     ) -> Option<VectorIndexValuesIterator> {
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
+        if vector_index.snap_version() < self.data.col_levels.l2_snap_version {
+            // This should not happen as compaction override columnar compaction to update
+            // vector index. But we keep the check here for safety.
+            error!(
+                "{} vector index is outdated", self.tag;
+                "vec_idx_snap_ver" => vector_index.snap_version(),
+                "l2_snap_ver" => self.data.col_levels.l2_snap_version,
+            );
+            return None;
+        }
         let items = vector_index.search(target, count, read_ts);
         if items.is_err() {
             error!(
@@ -1513,32 +1535,39 @@ impl SnapAccessCore {
             );
             return None;
         }
+        struct KeyVecItemPair {
+            key: Vec<u8>,
+            vec_item: VectorItem,
+        }
         let snap_version = vector_index.snap_version();
         let mut vec_items = items.unwrap();
-        if !vec_items.is_empty() {
-            let is_common_handle = vec_items.first().unwrap().is_common_handle;
-            if is_common_handle {
-                vec_items.sort_by(|a, b| a.handle.cmp(&b.handle));
-            } else {
-                vec_items.sort_by(|a, b| a.get_int_handle().cmp(&b.get_int_handle()));
-            }
-        }
+        let mut key_buf = ApiV2::get_txn_keyspace_prefix(self.get_keyspace_id());
+        let mut pairs: Vec<KeyVecItemPair> = vec_items
+            .drain(..)
+            .map(|vec_item| {
+                let table_key = if vec_item.is_common_handle {
+                    encode_common_handle_row_key(table_id, &vec_item.handle)
+                } else {
+                    encode_row_key(table_id, vec_item.get_int_handle())
+                };
+                key_buf.truncate(KEYSPACE_PREFIX_LEN);
+                key_buf.extend_from_slice(&table_key);
+                KeyVecItemPair {
+                    key: key_buf.clone(),
+                    vec_item,
+                }
+            })
+            .collect();
+        pairs.retain(|v| v.key.as_slice() >= outer_start_key && v.key.as_slice() < outer_end_key);
+        pairs.sort_by(|a, b| a.key.cmp(&b.key));
         let mut keys = vec![];
         let mut vals = vec![];
-        let mut key_buf = ApiV2::get_txn_keyspace_prefix(self.get_keyspace_id());
-        for vec_item in vec_items {
-            let table_key = if vec_item.is_common_handle {
-                encode_common_handle_row_key(table_id, &vec_item.handle)
-            } else {
-                encode_row_key(table_id, vec_item.get_int_handle())
-            };
-            key_buf.truncate(KEYSPACE_PREFIX_LEN);
-            key_buf.extend_from_slice(&table_key);
-            let item = self.get(WRITE_CF, &key_buf, read_ts);
-            if item.is_valid() && item.version == vec_item.version {
-                keys.push(key_buf.clone());
+        for pair in pairs {
+            let item = self.get(WRITE_CF, &pair.key, read_ts);
+            if item.is_valid() && item.version == pair.vec_item.version {
                 let mut val = vec![0; item.encoded_size()];
                 item.encode(&mut val);
+                keys.push(pair.key);
                 vals.push(val);
             }
         }

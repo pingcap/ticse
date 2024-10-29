@@ -6,7 +6,6 @@ use std::{
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
-use async_trait::async_trait;
 use bytes::buf::Buf;
 use kvengine::table::columnar::{Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID};
 use kvproto::coprocessor::KeyRange;
@@ -24,8 +23,6 @@ use tidb_query_datatype::{
 };
 use tikv_util::buffer_vec::BufferVec;
 use tipb::TableScan;
-
-use crate::util::AdvancedScanner;
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -73,9 +70,8 @@ impl ColumnarScanner {
     }
 }
 
-#[async_trait]
-impl AdvancedScanner for ColumnarScanner {
-    fn take_scanned_range(&mut self) -> IntervalRange {
+impl ColumnarScanner {
+    pub fn take_scanned_range(&mut self) -> IntervalRange {
         let mut range = IntervalRange::default();
         range.lower_inclusive = self.start_range.clone();
         let schema = self.reader.get_schema();
@@ -105,7 +101,7 @@ impl AdvancedScanner for ColumnarScanner {
         range
     }
 
-    async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
+    pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
         let mut column_vec =
             new_lazy_batch_columns(&self.output_offsets, &self.eval_types, scan_rows);
         let read_size = self.reader.read_block(&mut self.block, scan_rows).unwrap();
@@ -258,12 +254,12 @@ fn get_output_offsets(table_scan: &TableScan) -> Vec<i32> {
     output_offsets
 }
 
-pub fn build_advanced_scanner(
+pub fn build_columnar_scanner(
     snap: Option<&kvengine::SnapAccess>,
     key_ranges: &[KeyRange],
     table_scan: &TableScan,
     start_ts: u64,
-) -> Option<Box<dyn AdvancedScanner>> {
+) -> Option<ColumnarScanner> {
     let snap = snap?;
     if key_ranges.len() != 1 {
         return None;
@@ -285,8 +281,8 @@ pub fn build_advanced_scanner(
     }
 
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
-    let start = &key_range.start[KEYSPACE_PREFIX_LEN..];
-    let end = &key_range.end[KEYSPACE_PREFIX_LEN..];
+    let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
+    let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
 
     let table_id = table_scan.get_table_id();
     let mut reader = if table_scan.has_ann_query() {
@@ -301,20 +297,22 @@ pub fn build_advanced_scanner(
             ann_query.get_top_k() as usize,
             table_scan.get_columns(),
             start_ts,
+            &key_range.start,
+            &key_range.end,
         )
         .or_else(|| snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts))
     } else {
         snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)
     }?;
     if reader.get_schema().is_common_handle() {
-        let start_handle = table::decode_common_handle(start).ok()?;
-        let end_handle = table::decode_common_handle(end).ok()?;
+        let start_handle = table::decode_common_handle(start_table_key).ok()?;
+        let end_handle = table::decode_common_handle(end_table_key).ok()?;
         reader.set_handle_range(start_handle, end_handle).ok()?;
     } else {
-        let start_handle = table::decode_int_handle(start).unwrap_or(i64::MIN);
+        let start_handle = table::decode_int_handle(start_table_key).unwrap_or(i64::MIN);
         let end_handle = {
-            let h = table::decode_int_handle(end).unwrap_or(i64::MAX);
-            if h == i64::MAX && end.len() > PREFIX_LEN + 8 {
+            let h = table::decode_int_handle(end_table_key).unwrap_or(i64::MAX);
+            if h == i64::MAX && end_table_key.len() > PREFIX_LEN + 8 {
                 // If the end handle is i64::MAX appended a 0, then we need to include the
                 // i64::MAX value, use None to represent there is no upper bound.
                 None
@@ -324,10 +322,10 @@ pub fn build_advanced_scanner(
         };
         reader.set_int_handle_range(start_handle, end_handle).ok()?;
     };
-    Some(Box::new(ColumnarScanner::new(
+    Some(ColumnarScanner::new(
         reader,
         get_output_offsets(table_scan),
         keyspace_id,
         key_range.start.clone(),
-    )))
+    ))
 }

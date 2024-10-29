@@ -1147,6 +1147,10 @@ impl Shard {
         self.data.read().unwrap().schema_file.clone()
     }
 
+    pub fn has_vector_index(&self) -> bool {
+        !self.get_data().vector_indexes.is_empty()
+    }
+
     pub(crate) fn ready_to_compact(&self) -> bool {
         self.is_active() && self.get_initial_flushed()
     }
