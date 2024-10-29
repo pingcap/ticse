@@ -1,7 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, hash::Hash, ops, sync::Arc};
-use std::intrinsics::unlikely;
+use std::{fmt, hash::Hash, intrinsics::unlikely, ops, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -132,7 +131,9 @@ impl LocalSegmentMap {
 
     #[inline]
     pub(crate) fn remove_segment(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
-        self.core.remove(ident).map(|x| x.1)
+        let prev = self.core.remove(ident).map(|x| x.1);
+        debug!("remove segment"; "ident" => %ident, "prev" => ?prev);
+        prev
     }
 }
 

@@ -195,6 +195,9 @@ fn test_init() {
             let ia2 = mgr.open_file(2, FileType::Sst).await.unwrap();
             let _ = ia2.read_async(20, 20).await.unwrap();
             let _ = ia2.read_async(20, 20).await.unwrap();
+
+            // To make sure that segments are written to local store.
+            mgr.flush_worker_tasks().await;
         }
 
         {

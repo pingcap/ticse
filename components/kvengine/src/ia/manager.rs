@@ -21,7 +21,7 @@ use crate::{
     dfs::{Dfs, FileType, S3Fs},
     ia::{
         ia_file::IaFile,
-        queue::{FifoItem, FifoItemPos, S3Fifo},
+        queue::{FifoItemPos, S3Fifo},
         types::{FileSegmentData, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
@@ -173,12 +173,11 @@ impl IaManager {
                 opts.small_queue.cap,
                 opts.main_queue.cap,
                 opts.segment_size,
-                worker_tx.clone(),
+                worker_tx,
                 opts.freq_update_interval,
             ),
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
-            worker_tx,
         });
 
         let mgr = Self { core };
@@ -348,8 +347,6 @@ pub struct IaManagerCore {
     fifo: S3Fifo,
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
-
-    worker_tx: mpsc::Sender<WorkerTask>,
 }
 
 /// Note for implementation
@@ -458,26 +455,8 @@ impl IaManagerCore {
             .await?;
 
         if item_pos == FifoItemPos::Main {
-            let res = self.save_segment_to_local_store(&ident, data.clone()).await;
-            if let Err(err) = res {
-                debug_assert!(
-                    false,
-                    "save segment to local failed, ident: {:?}, err: {:?}",
-                    ident, err
-                );
-
-                // This lock store is full ?
-                // TODO: revert the occupied capacity in fifo.
-                error!("save segment to local failed"; "ident" => %ident, "err" => ?err);
-
-                // Set to no cache as currently it's not able to change the position in queue.
-                // Otherwise, the segment would be in memory unexpectedly, and the capacity
-                // would be exceeded.
-                self.segments.remove_segment(&ident);
-            } else {
-                self.segments
-                    .set_segment_data(ident.clone(), FileSegmentData::InStore);
-            }
+            debug!("read segment: notify to move local store"; "ident" => %ident);
+            self.notify_move_local_store(&ident).await;
         }
 
         opt.read_from_segment_bytes(&ident, &data);
@@ -543,12 +522,8 @@ impl IaManagerCore {
                 // evicted.
                 // We don't move segment from local store to memory as it's expensive, and local
                 // store should be big and able to handle a few extra segments.
-                if let Some(item) = self.fifo.get_item(ident.clone()) {
-                    let _ = self
-                        .worker_tx
-                        .send(WorkerTask::MoveMain(MoveMainTask { items: vec![item] }))
-                        .await;
-                }
+                debug!("read segment from cache: notify to move local store"; "ident" => %ident);
+                self.fifo.notify_move_main_items(vec![ident.clone()]).await;
             }
 
             self.cache_hit_counter.fetch_add(1, Relaxed);
@@ -679,15 +654,15 @@ impl IaManagerCore {
         Ok((footer, total_size))
     }
 
-    async fn evict(&self, item: FifoItem) -> bool {
-        debug!("evict"; "ident" => %item.ident);
-        if let Some(queue_info) = self.fifo.evict_item(&item.ident).await {
-            debug!("evict: remove local segment"; "ident" => %item.ident, "queue_info" => ?queue_info);
+    async fn evict(&self, ident: &FileSegmentIdent) -> bool {
+        debug!("evict"; "ident" => %ident);
+        if let Some(queue_info) = self.fifo.evict_item(&ident).await {
+            debug!("evict: remove local segment"; "ident" => %ident, "queue_info" => ?queue_info);
             debug_assert_matches!(queue_info.pos, FifoItemPos::Null);
-            let prev = self.segments.remove_segment(&item.ident);
+            let prev = self.segments.remove_segment(ident);
             match prev {
                 None => {
-                    warn!("evict: segment not cached"; "ident" => %item.ident);
+                    warn!("evict: segment not cached"; "ident" => %ident);
                     false
                 }
                 Some(FileSegmentData::InMem(_)) => true,
@@ -695,15 +670,15 @@ impl IaManagerCore {
                     // NOTE: there will be chances that another thread just get segment from
                     // remote and save to local store, and then remove by the following dropping
                     // segment. But it's not a problem as `read_segment` can handle this scene.
-                    match self.drop_segment_from_local_store(&item.ident).await {
+                    match self.drop_segment_from_local_store(ident).await {
                         Ok(Some(())) => true,
                         Ok(None) => {
-                            warn!("evict: segment not in store"; "ident" => %item.ident);
+                            warn!("evict: segment not in store"; "ident" => %ident);
                             false
                         }
                         Err(err) => {
                             warn!("evict: remove segment file failed";
-                                    "ident" => %item.ident,
+                                    "ident" => %ident,
                                     "err" => ?err);
                             false
                         }
@@ -715,35 +690,59 @@ impl IaManagerCore {
         }
     }
 
-    async fn move_item_to_local_store(&self, item: &FifoItem) -> Result<()> {
-        let queue_info = item.queue_info.lock().await;
-        info!("move item to main store"; "ident" => %item.ident, "queue_info" => ?queue_info);
+    async fn move_item_to_local_store(&self, ident: &FileSegmentIdent) -> Result<()> {
+        let Some(mutex) = self.fifo.get_item(ident) else {
+            info!("move item: skip, not in queue"; "ident" => %ident);
+            return Ok(());
+        };
+        let queue_info = mutex.lock().await;
+        info!("move item"; "ident" => %ident, "queue_info" => ?queue_info);
         let queue_pos = queue_info.pos;
         drop(queue_info);
         if let FifoItemPos::Main = queue_pos {
-            let segment_data = self.segments.get_segment(&item.ident);
+            let segment_data = self.segments.get_segment(ident);
             match segment_data {
                 None => {
-                    warn!("move item: skip, not cached"; "ident" => %item.ident);
+                    warn!("move item: skip, not cached"; "ident" => %ident);
                 }
                 Some(FileSegmentData::InMem(data)) => {
-                    self.save_segment_to_local_store(&item.ident, data.clone())
-                        .await?;
-                    let prev = self
-                        .segments
-                        .set_segment_data(item.ident.clone(), FileSegmentData::InStore);
-                    if matches!(prev, Some(FileSegmentData::InMem(_))) {
-                        warn!("move item: unexpected previous segment pos"; "ident" => %item.ident, "pos" => ?prev);
+                    let res = self.save_segment_to_local_store(ident, data).await;
+                    if let Err(err) = res {
+                        // The local store is full ?
+                        // TODO: revert the occupied capacity in fifo.
+                        error!("save segment to local failed"; "ident" => %ident, "err" => ?err);
+
+                        debug_assert!(
+                            false,
+                            "save segment to local failed, ident: {:?}, err: {:?}",
+                            ident, err
+                        );
+
+                        // Set to no cache as currently it's not able to change the position in
+                        // queue. Otherwise, the segment would be in memory
+                        // unexpectedly, and the capacity would be exceeded.
+                        self.segments.remove_segment(&ident);
+                    } else {
+                        let prev = self
+                            .segments
+                            .set_segment_data(ident.clone(), FileSegmentData::InStore);
+                        if matches!(prev, Some(FileSegmentData::InMem(_))) {
+                            warn!("move item: unexpected previous segment pos"; "ident" => %ident, "pos" => ?prev);
+                        }
                     }
                 }
                 Some(FileSegmentData::InStore) => {
-                    info!("move item: skip, already in local store"; "ident" => %item.ident);
+                    info!("move item: skip, already in local store"; "ident" => %ident);
                 }
             }
         } else {
-            info!("move item: skip, not in main queue"; "ident" => %item.ident);
+            info!("move item: skip, not in main queue"; "ident" => %ident);
         }
         Ok(())
+    }
+
+    async fn notify_move_local_store(&self, ident: &FileSegmentIdent) {
+        self.fifo.notify_move_main_items(vec![ident.clone()]).await;
     }
 
     // Flush all evict tasks and wait for completion.
@@ -813,7 +812,7 @@ pub(crate) enum WorkerTask {
 }
 
 pub(crate) struct EvictTask {
-    pub(crate) items: Vec<FifoItem>,
+    pub(crate) items: Vec<FileSegmentIdent>,
     pub(crate) cb: Option<Box<dyn FnOnce(usize /* evicted_cnt */) + Send>>,
 }
 
@@ -827,7 +826,7 @@ impl fmt::Debug for EvictTask {
 
 #[derive(Debug)]
 pub(crate) struct MoveMainTask {
-    pub(crate) items: Vec<FifoItem>,
+    pub(crate) items: Vec<FileSegmentIdent>,
 }
 
 async fn start_worker(mgr: IaManager, mut worker_rx: mpsc::Receiver<WorkerTask>) {
@@ -835,8 +834,8 @@ async fn start_worker(mgr: IaManager, mut worker_rx: mpsc::Receiver<WorkerTask>)
         match task {
             WorkerTask::Evict(task) => {
                 let mut evicted_cnt = 0;
-                for item in task.items {
-                    evicted_cnt += mgr.evict(item).await as usize;
+                for ident in task.items {
+                    evicted_cnt += mgr.evict(&ident).await as usize;
                 }
                 if let Some(cb) = task.cb {
                     cb(evicted_cnt);
@@ -844,9 +843,9 @@ async fn start_worker(mgr: IaManager, mut worker_rx: mpsc::Receiver<WorkerTask>)
             }
             WorkerTask::MoveMain(task) => {
                 info!("move main task"; "task" => ?task);
-                for item in task.items {
-                    if let Err(err) = mgr.move_item_to_local_store(&item).await {
-                        error!("move main task failed"; "item" => %item.ident, "err" => ?err);
+                for ident in task.items {
+                    if let Err(err) = mgr.move_item_to_local_store(&ident).await {
+                        error!("move main task failed"; "ident" => %ident, "err" => ?err);
                     }
                 }
             }
