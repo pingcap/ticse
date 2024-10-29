@@ -3244,6 +3244,11 @@ fn persist_sst(
 ) {
     let estimated_size = builder.estimated_size();
     if estimated_size > u32::MAX as usize {
+        println!(
+            "sst size too large: {}, size stats {:?}",
+            estimated_size,
+            builder.size_stats()
+        );
         panic!(
             "sst size too large: {}, size stats {:?}",
             estimated_size,
