@@ -119,7 +119,6 @@ impl S3Fifo {
         &self,
         ident: &FileSegmentIdent,
         insert_main: bool,
-        on_enqueue: Option<impl FnOnce() + Send>,
     ) -> Result<FifoItemPos> {
         debug!("fifo.read"; "ident" => %ident);
         if self.small_queue.capacity() > 0 && ident.size() > self.small_queue.capacity() as u64 {
@@ -140,30 +139,20 @@ impl S3Fifo {
         } else {
             queue_info.freq = 0;
             if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(ident).await {
-                self.insert_main(ident.clone(), queue_info, on_enqueue)
-                    .await;
+                self.insert_main(ident.clone(), queue_info).await;
                 FifoItemPos::Main
             } else {
-                self.insert_small(ident.clone(), queue_info, on_enqueue)
-                    .await;
+                self.insert_small(ident.clone(), queue_info).await;
                 FifoItemPos::Small
             }
         };
         Ok(pos)
     }
 
-    async fn insert_small(
-        &self,
-        ident: FileSegmentIdent,
-        mut queue_info: FileSegmentQueueGuard,
-        on_enqueue: Option<impl FnOnce() + Send>,
-    ) {
+    async fn insert_small(&self, ident: FileSegmentIdent, mut queue_info: FileSegmentQueueGuard) {
         queue_info.pos = FifoItemPos::Small;
         self.small_queue.push(ident.clone());
         drop(queue_info);
-        if let Some(cb) = on_enqueue {
-            cb();
-        }
 
         self.evict_small(&ident).await;
     }
@@ -185,8 +174,7 @@ impl S3Fifo {
                 "queue_info" => ?queue_info,
                 "for" => %ident);
             if queue_info.freq > 1 {
-                self.insert_main(tail.clone(), queue_info, None::<fn()>)
-                    .await;
+                self.insert_main(tail.clone(), queue_info).await;
                 move_main_items.push(tail);
             } else {
                 self.insert_ghost(tail.clone()).await;
@@ -205,20 +193,12 @@ impl S3Fifo {
         }
     }
 
-    async fn insert_main(
-        &self,
-        ident: FileSegmentIdent,
-        mut queue_info: FileSegmentQueueGuard,
-        on_enqueue: Option<impl FnOnce() + Send>,
-    ) {
+    async fn insert_main(&self, ident: FileSegmentIdent, mut queue_info: FileSegmentQueueGuard) {
         debug!("fifo.insert_main"; "ident" => %ident);
 
         queue_info.pos = FifoItemPos::Main;
         self.main_queue.push(ident.clone());
         drop(queue_info);
-        if let Some(cb) = on_enqueue {
-            cb();
-        }
 
         self.evict_main(&ident).await;
     }

@@ -381,13 +381,7 @@ impl IaManagerCore {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
                     .set_segment_data(ident.clone(), FileSegmentData::InStore);
-                self.fifo
-                    .read(
-                        &ident,
-                        true,
-                        None::<fn()>, // Some(move || drop(guard)),
-                    )
-                    .await?;
+                self.fifo.read(&ident, true).await?;
             }
         }
         Ok(())
@@ -445,14 +439,7 @@ impl IaManagerCore {
         };
 
         // Reserve the capacity for this segment first.
-        let item_pos = self
-            .fifo
-            .read(
-                &ident,
-                false,
-                None::<fn()>, // Some(move || drop(guard))
-            )
-            .await?;
+        let item_pos = self.fifo.read(&ident, false).await?;
 
         if item_pos == FifoItemPos::Main {
             debug!("read segment: notify to move local store"; "ident" => %ident);
@@ -505,18 +492,11 @@ impl IaManagerCore {
                 opt.read_from_segment_bytes(ident, data);
                 Some(())
             }
-            FileSegmentData::InStore => {
-                self.read_segment_from_local_store(
-                    ident,
-                    opt,
-                    None::<fn()>, // Some(|| drop(guard))
-                )
-                .await?
-            }
+            FileSegmentData::InStore => self.read_segment_from_local_store(ident, opt).await?,
         };
 
         if res.is_some() {
-            let item_pos = self.fifo.read(ident, false, None::<fn()>).await?;
+            let item_pos = self.fifo.read(ident, false).await?;
             if matches!(segment_data, FileSegmentData::InMem(_)) && item_pos == FifoItemPos::Main {
                 // Happens when the segment was to be evicted but enqueue again before actually
                 // evicted.
@@ -535,10 +515,8 @@ impl IaManagerCore {
         &self,
         ident: &FileSegmentIdent,
         opt: &mut ReadOption<'_>,
-        on_open: Option<impl FnOnce() + Send + 'static>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
-        let on_open = on_open.map(|f| Box::new(f) as _);
         match opt {
             ReadOption::Read {
                 start_off,
@@ -552,7 +530,6 @@ impl IaManagerCore {
                         &ident.local_filename(),
                         *start_off - ident.start_off,
                         *end_off - ident.start_off,
-                        on_open,
                     )
                     .await?;
                 let data = try_some!(data);
@@ -566,7 +543,6 @@ impl IaManagerCore {
                         &ident.local_filename(),
                         buf,
                         *offset - ident.start_off,
-                        on_open,
                     )
                     .await
             }
@@ -589,9 +565,7 @@ impl IaManagerCore {
             )));
         };
 
-        match FooterInfo::read_from_local(self.get_footer_store().as_ref(), file_id, None::<fn()>)
-            .await
-        {
+        match FooterInfo::read_from_local(self.get_footer_store().as_ref(), file_id).await {
             Ok((footer_info, footer)) => Ok((footer, footer_info.file_total_size)),
             Err(err) => {
                 error!("read footer from local failed"; "file_id" => file_id, "err" => ?err);

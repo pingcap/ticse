@@ -45,7 +45,6 @@ pub trait LocalStore: Send + Sync {
         key: &str,
         buf: &mut [u8],
         offset: u64,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Option<()>>;
 
     async fn read(
@@ -54,16 +53,9 @@ pub trait LocalStore: Send + Sync {
         key: &str,
         start_off: u64,
         end_off: u64,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Option<Bytes>>;
 
-    async fn read_all(
-        &self,
-        file_id: u64,
-        key: &str,
-        buf: &mut Vec<u8>,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<Option<()>>;
+    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>>;
 
     async fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
 }
@@ -171,16 +163,10 @@ impl LocalStore for LocalFileStore {
         key: &str,
         buf: &mut [u8],
         offset: u64,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Option<()>> {
         let path = self.dir.join(key);
         debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
-        let f = try_open!(&path).table_ctx(file_id, format!("open.{key}"));
-        if let Some(cb) = on_open {
-            cb();
-        }
-
-        let mut f = f?;
+        let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
         if offset > 0 {
             f.seek(SeekFrom::Start(offset))
                 .await
@@ -198,30 +184,15 @@ impl LocalStore for LocalFileStore {
         key: &str,
         start_off: u64,
         end_off: u64,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Option<Bytes>> {
         let mut buf = vec![0; (end_off - start_off) as usize];
-        try_some!(
-            self.read_at(file_id, key, &mut buf, start_off, on_open)
-                .await?
-        );
+        try_some!(self.read_at(file_id, key, &mut buf, start_off).await?);
         Ok(Some(Bytes::from(buf)))
     }
 
-    async fn read_all(
-        &self,
-        file_id: u64,
-        key: &str,
-        buf: &mut Vec<u8>,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<Option<()>> {
+    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
         let path = self.dir.join(key);
-        let f = try_open!(&path).table_ctx(file_id, format!("open.{key}"));
-        if let Some(cb) = on_open {
-            cb();
-        }
-
-        let mut f = f?;
+        let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
         f.read_to_end(buf)
             .await
             .table_ctx(file_id, format!("read_to_end.{key}"))?;
@@ -280,15 +251,9 @@ impl LocalStore for LocalMemoryStore {
         key: &str,
         buf: &mut [u8],
         offset: u64,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Option<()>> {
         let end_off = offset + buf.len() as u64;
-        let data = self.get_with_check(key, end_off);
-        if let Some(cb) = on_open {
-            cb();
-        }
-
-        let data = try_some!(data?);
+        let data = try_some!(self.get_with_check(key, end_off)?);
         buf.copy_from_slice(&data[offset as usize..end_off as usize]);
         Ok(Some(()))
     }
@@ -299,32 +264,15 @@ impl LocalStore for LocalMemoryStore {
         key: &str,
         start_off: u64,
         end_off: u64,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<Option<Bytes>> {
-        let data = self.get_with_check(key, end_off);
-        if let Some(cb) = on_open {
-            cb();
-        }
-
-        let data = try_some!(data?);
+        let data = try_some!(self.get_with_check(key, end_off)?);
         Ok(Some(Bytes::copy_from_slice(
             data.slice(start_off as usize..end_off as usize).chunk(),
         )))
     }
 
-    async fn read_all(
-        &self,
-        _file_id: u64,
-        key: &str,
-        buf: &mut Vec<u8>,
-        on_open: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<Option<()>> {
-        let data = self.get(key);
-        if let Some(cb) = on_open {
-            cb();
-        }
-
-        let data = try_some!(data);
+    async fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
+        let data = try_some!(self.get(key));
         buf.extend_from_slice(&data);
         Ok(Some(()))
     }

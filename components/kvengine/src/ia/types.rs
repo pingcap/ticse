@@ -238,12 +238,10 @@ impl FooterInfo {
     pub(crate) async fn read_from_local(
         store: &dyn LocalStore,
         file_id: u64,
-        on_open: Option<impl FnOnce() + Send + 'static>,
     ) -> Result<(Self, Bytes)> {
-        let on_open = on_open.map(|f| Box::new(f) as _);
         let mut data = Vec::with_capacity(FOOTER_LEN_HINT as usize);
         let res = store
-            .read_all(file_id, &Self::local_filename(file_id), &mut data, on_open)
+            .read_all(file_id, &Self::local_filename(file_id), &mut data)
             .await?;
         if res.is_none() {
             return Err(Error::Other(format!("footer not found: {file_id}")));
@@ -370,7 +368,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (footer_info1, footer1) = FooterInfo::read_from_local(store.as_ref(), 1, None::<fn()>)
+        let (footer_info1, footer1) = FooterInfo::read_from_local(store.as_ref(), 1)
             .await
             .unwrap();
         assert_eq!(footer_info, footer_info1);
