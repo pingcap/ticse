@@ -15,7 +15,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicU16, AtomicUsize, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
     },
     thread::{sleep, JoinHandle},
     time::Duration,
@@ -396,7 +396,7 @@ pub(crate) fn spawn_keyspace_write(
                             table_id,
                             i..(i + 10),
                             gen_row_key_suffix,
-                            |i| gen_row_val(&Mutex::new(EvalContext::default()), i, ver),
+                            |i| gen_row_val(&mut EvalContext::default(), i, ver),
                         )
                         .await
                         .unwrap();
@@ -530,15 +530,14 @@ pub fn gen_row_key_suffix(i: usize) -> Vec<u8> {
     suffix
 }
 
-pub fn gen_row_val(ctx: &Mutex<EvalContext>, i: usize, ver: u64) -> Vec<u8> {
+pub fn gen_row_val(ctx: &mut EvalContext, i: usize, ver: u64) -> Vec<u8> {
     let mut row_val = vec![];
     let str_val = generate_random_string(format!("write-{}-", ver));
     let cols = vec![
         Column::new(1, Some(i as i64)),
         Column::new(2, Some(str_val(10))),
     ];
-    let mut guard = ctx.lock().unwrap();
-    row_val.write_row(&mut guard, cols).unwrap();
+    row_val.write_row(ctx, cols).unwrap();
     row_val
 }
 
