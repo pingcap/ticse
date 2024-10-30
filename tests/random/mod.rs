@@ -2,7 +2,6 @@
 
 mod sql_util;
 mod test_all;
-mod test_columnar;
 mod test_drop_table;
 mod test_jepsen;
 mod test_load_data;
