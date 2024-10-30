@@ -2,6 +2,7 @@
 
 mod sql_util;
 mod test_all;
+mod test_columnar;
 mod test_drop_table;
 mod test_jepsen;
 mod test_load_data;
@@ -389,25 +390,7 @@ pub(crate) fn spawn_keyspace_write(
                     idx, keyspace_id, table_id, is_schema_enabled, ver
                 );
 
-                if !is_schema_enabled {
-                    if put_kv {
-                        client
-                            .keyspace_put_kv(
-                                keyspace_id,
-                                table_id,
-                                i..(i + 10),
-                                i_to_key,
-                                generate_random_string(format!("write-{}-", ver)),
-                            )
-                            .await
-                            .unwrap();
-                    } else {
-                        client
-                            .keyspace_del_kv(keyspace_id, table_id, i..(i + 10), i_to_key)
-                            .await
-                            .unwrap();
-                    };
-                } else if put_kv {
+                if put_kv {
                     client
                         .keyspace_put_kv(
                             keyspace_id,
@@ -423,7 +406,7 @@ pub(crate) fn spawn_keyspace_write(
                         .keyspace_del_kv(keyspace_id, table_id, i..(i + 10), gen_row_key_suffix)
                         .await
                         .unwrap();
-                };
+                }
             }
             WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
         }
