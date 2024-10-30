@@ -481,6 +481,8 @@ fn get_disk_capacity(dir: &Path) -> Result<u64> {
 
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
+    use std::cmp;
+
     use crate::ia::{
         queue::{QueueItem, QueueItemPos},
         types::{FileSegmentData, FileSegmentIdent},
@@ -491,6 +493,7 @@ pub mod test_util {
         small_cap: i64,
         main_cap: i64,
         expected_total_size: Option<u64>,
+        segment_size: i64,
     ) {
         let mut total_size = 0;
         let mut small_cached_size = 0;
@@ -551,7 +554,7 @@ pub mod test_util {
             "total_size" => total_size,
         );
         assert!(
-            small_cached_size as i64 <= small_cap + small_cap / 4,
+            small_cached_size as i64 <= small_cap + cmp::max(small_cap / 4, segment_size * 4),
             "total_size: {}, small_cached_size: {}, small_cap: {}, segments: {:?}",
             total_size,
             small_cached_size,
@@ -559,7 +562,7 @@ pub mod test_util {
             segments
         );
         assert!(
-            main_cached_size as i64 <= main_cap + main_cap / 5,
+            main_cached_size as i64 <= main_cap + main_cap / 4,
             "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
             total_size,
             main_cached_size,

@@ -60,7 +60,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .enable_all()
         .build()
         .unwrap();
-    let rt = runtime.handle().clone();
 
     ia_cap.set_parent_dir(temp_dir.to_path_buf());
     let options = IaManagerOptionsBuilder::default()
@@ -71,6 +70,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .unwrap();
     let (small_cap, main_cap) = (options.small_queue.cap, options.main_queue.cap);
 
+    let rt = runtime.handle().clone();
     let (mgr, file_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
@@ -123,10 +123,16 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
     });
 
     runtime.block_on(async {
-        mgr.flush_worker_tasks().await;
+        mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
 
         let segments = mgr.get_local_segments().await;
-        verify_local_segments(&segments, small_cap, main_cap, Some(FILE_SIZE));
+        verify_local_segments(
+            &segments,
+            small_cap,
+            main_cap,
+            Some(FILE_SIZE),
+            SEGMENT_SIZE,
+        );
     });
 
     info!("cache hit rate: {}", mgr.cache_hit_rate());
@@ -197,7 +203,7 @@ fn test_init() {
             let _ = ia2.read_async(20, 20).await.unwrap();
 
             // To make sure that segments are written to local store.
-            mgr.flush_worker_tasks().await;
+            mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
         }
 
         {

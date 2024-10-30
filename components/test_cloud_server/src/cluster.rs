@@ -901,9 +901,9 @@ where
     false
 }
 
-pub async fn try_wait_result_async<F, E>(mut f: F, seconds: usize) -> std::result::Result<(), E>
+pub async fn try_wait_result_async<'a, F, E>(mut f: F, seconds: usize) -> std::result::Result<(), E>
 where
-    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<(), E>>,
+    F: FnMut() -> futures::future::BoxFuture<'a, std::result::Result<(), E>>,
 {
     let begin = Instant::now_coarse();
     let timeout = Duration::from_secs(seconds as u64);

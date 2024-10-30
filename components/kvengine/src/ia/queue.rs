@@ -7,6 +7,7 @@ use std::{
     cmp,
     collections::{HashMap, VecDeque},
     fmt,
+    sync::Arc,
     thread::JoinHandle,
     time::Duration,
 };
@@ -14,59 +15,59 @@ use std::{
 use tikv_util::{sys::thread::StdThreadBuildWrapper, time::UnixSecs};
 
 use crate::{
-    ia::{
-        manager::{EvictTask, MoveMainTask, WorkerTask},
-        types::FileSegmentIdent,
-    },
+    ia::{manager::SegmentDataContext, types::FileSegmentIdent},
     table::{Error, Result},
 };
 
-pub(crate) struct S3Fifo {
-    core_tx: crossbeam::channel::Sender<CoreTask>,
-    core_handle: Option<JoinHandle<()>>,
+/// A simple wrapper for `S3Fifo`.
+pub(crate) struct S3FifoHandle {
+    task_tx: crossbeam::channel::Sender<FifoTask>,
+    handle: Option<JoinHandle<()>>,
 }
 
-impl S3Fifo {
+impl S3FifoHandle {
     /// `small_cap` can be `0` to disable small queue for test.
     pub(crate) fn new(
         small_cap: i64,
         main_cap: i64,
         item_size: i64,
-        worker_tx: crossbeam::channel::Sender<WorkerTask>,
         freq_update_interval: Duration,
+        runtime: tokio::runtime::Handle,
+        segment_data_ctx: SegmentDataContext,
     ) -> Self {
-        let (core_tx, core_rx) = crossbeam::channel::unbounded();
-        let core_handle = std::thread::Builder::new()
+        let (task_tx, task_rx) = crossbeam::channel::unbounded();
+        let handle = std::thread::Builder::new()
             .name("s3fifo".to_string())
             .spawn_wrapper(move || {
-                let mut core = S3FifoCore::new(
+                let mut fifo = S3Fifo::new(
                     small_cap,
                     main_cap,
                     item_size,
                     freq_update_interval,
-                    core_rx,
-                    worker_tx,
+                    task_rx,
+                    runtime,
+                    segment_data_ctx,
                 );
-                core.run()
+                fifo.run()
             })
             .unwrap();
         Self {
-            core_tx,
-            core_handle: Some(core_handle),
+            task_tx,
+            handle: Some(handle),
         }
     }
 
     pub(crate) fn stop(&mut self) {
-        if let Some(handle) = self.core_handle.take() {
-            self.core_tx.send(CoreTask::Stop).unwrap();
+        if let Some(handle) = self.handle.take() {
+            self.task_tx.send(FifoTask::Stop).unwrap();
             handle.join().unwrap();
             info!("s3fifo stopped");
         }
     }
 
     pub(crate) fn read(&self, ident: FileSegmentIdent, insert_main: bool) -> Result<()> {
-        self.core_tx
-            .send(CoreTask::Read {
+        self.task_tx
+            .send(FifoTask::Read {
                 ident: ident.clone(),
                 insert_main,
             })
@@ -79,8 +80,8 @@ impl S3Fifo {
         let cb = Box::new(move |x| {
             let _ = tx.send(x);
         });
-        self.core_tx
-            .send(CoreTask::GetItem {
+        self.task_tx
+            .send(FifoTask::GetItem {
                 ident: ident.clone(),
                 cb,
             })
@@ -88,25 +89,25 @@ impl S3Fifo {
         Ok(rx.await.unwrap())
     }
 
-    pub(crate) async fn flush_tasks(&self) -> Result<()> {
+    pub(crate) async fn flush_tasks(&self) -> Result<usize /* pending_tasks */> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let cb = Box::new(move || {
-            let _ = tx.send(());
+        let cb = Box::new(move |pending_tasks: usize| {
+            let _ = tx.send(pending_tasks);
         });
-        self.core_tx
-            .send(CoreTask::Flush(cb))
+        self.task_tx
+            .send(FifoTask::Flush(cb))
             .map_err(|e| Error::IaMgr(format!("flush_tasks: send failed: {e:?}")))?;
         Ok(rx.await.unwrap())
     }
 }
 
-impl Drop for S3Fifo {
+impl Drop for S3FifoHandle {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-enum CoreTask {
+enum FifoTask {
     Read {
         ident: FileSegmentIdent,
         insert_main: bool,
@@ -115,28 +116,28 @@ enum CoreTask {
         ident: FileSegmentIdent,
         cb: Box<dyn FnOnce(Option<QueueItem>) + Send>,
     },
-    Flush(Box<dyn FnOnce() + Send>),
+    Flush(Box<dyn FnOnce(usize /* pending_tasks */) + Send>),
     Stop,
 }
 
-impl fmt::Debug for CoreTask {
+impl fmt::Debug for FifoTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CoreTask::Read { ident, insert_main } => f
+            FifoTask::Read { ident, insert_main } => f
                 .debug_struct("Read")
                 .field("ident", ident)
                 .field("insert_main", insert_main)
                 .finish(),
-            CoreTask::GetItem { ident, cb: _ } => {
+            FifoTask::GetItem { ident, cb: _ } => {
                 f.debug_struct("GetItem").field("ident", ident).finish()
             }
-            CoreTask::Flush(..) => f.debug_struct("Flush").finish(),
-            CoreTask::Stop => f.debug_struct("Stop").finish(),
+            FifoTask::Flush(..) => f.debug_struct("Flush").finish(),
+            FifoTask::Stop => f.debug_struct("Stop").finish(),
         }
     }
 }
 
-struct S3FifoCore {
+struct S3Fifo {
     // items: HashMap<FileSegmentIdent, Rc<RefCell<FileSegmentQueueInfo>>>,
     small_queue: Queue,
     main_queue: Queue,
@@ -145,19 +146,23 @@ struct S3FifoCore {
     /// Minimum interval to update `FileSegmentQueueInfo.freq`.
     freq_update_interval: Duration,
 
-    core_rx: crossbeam::channel::Receiver<CoreTask>,
-    worker_tx: crossbeam::channel::Sender<WorkerTask>,
+    task_rx: crossbeam::channel::Receiver<FifoTask>,
+
+    runtime: tokio::runtime::Handle,
+    segment_data_ctx: SegmentDataContext,
+    task_counter: Arc<()>,
 }
 
-impl S3FifoCore {
+impl S3Fifo {
     /// `small_cap` can be `0` to disable small queue for test.
     fn new(
         small_cap: i64,
         main_cap: i64,
         avg_item_size: i64,
         freq_update_interval: Duration,
-        core_rx: crossbeam::channel::Receiver<CoreTask>,
-        worker_tx: crossbeam::channel::Sender<WorkerTask>,
+        task_rx: crossbeam::channel::Receiver<FifoTask>,
+        runtime: tokio::runtime::Handle,
+        segment_data_ctx: SegmentDataContext,
     ) -> Self {
         #[cfg(not(any(test, feature = "testexport")))]
         assert!(small_cap > 0);
@@ -171,24 +176,26 @@ impl S3FifoCore {
             main_queue: Queue::new(main_cap, avg_item_size),
             ghost_queue,
             freq_update_interval,
-            core_rx,
-            worker_tx,
+            task_rx,
+            runtime,
+            segment_data_ctx,
+            task_counter: Default::default(),
         }
     }
 
     fn run(&mut self) {
         info!("s3fifo core started");
-        while let Ok(task) = self.core_rx.recv() {
+        while let Ok(task) = self.task_rx.recv() {
             match task {
-                CoreTask::Read { ident, insert_main } => match self.read(&ident, insert_main) {
+                FifoTask::Read { ident, insert_main } => match self.read(&ident, insert_main) {
                     Ok(pos) => debug!("read"; "ident" => %ident, "pos" => ?pos),
                     Err(err) => error!("read failed"; "ident" => %ident, "err" => ?err),
                 },
-                CoreTask::GetItem { ident, cb } => {
+                FifoTask::GetItem { ident, cb } => {
                     cb(self.get_item(&ident));
                 }
-                CoreTask::Flush(cb) => cb(),
-                CoreTask::Stop => {
+                FifoTask::Flush(cb) => cb(self.pending_tasks()),
+                FifoTask::Stop => {
                     break;
                 }
             }
@@ -269,7 +276,7 @@ impl S3FifoCore {
 
         if !evicted_items.is_empty() {
             debug!("fifo.evict_small notify evict items"; "for" => %ident, "items" => ?evicted_items);
-            self.notify_to_evict(evicted_items);
+            self.evict_items(evicted_items);
         }
     }
 
@@ -277,7 +284,7 @@ impl S3FifoCore {
         debug!("fifo.insert_main"; "ident" => %ident);
 
         self.main_queue.push(ident.clone(), item);
-        self.notify_enqueue_main(vec![ident.clone()]);
+        self.move_to_local_store(ident.clone());
 
         self.evict_main(&ident);
     }
@@ -304,7 +311,7 @@ impl S3FifoCore {
 
         if !evicted_items.is_empty() {
             debug!("fifo.evict_main send evicted items"; "for" => %ident, "items" => ?evicted_items);
-            self.notify_to_evict(evicted_items);
+            self.evict_items(evicted_items);
         }
     }
 
@@ -320,22 +327,26 @@ impl S3FifoCore {
         self.ghost_queue[idx] = Some(ident);
     }
 
-    fn notify_to_evict(&self, items: Vec<FileSegmentIdent>) {
-        if let Err(err) = self
-            .worker_tx
-            .send(WorkerTask::Evict(EvictTask { items, cb: None }))
-        {
-            warn!("failed to send evict items to channel"; "err" => ?err);
-        }
+    fn evict_items(&self, items: Vec<FileSegmentIdent>) {
+        let task_counter = self.task_counter.clone();
+        let ctx = self.segment_data_ctx.clone();
+        self.runtime.spawn(async move {
+            ctx.evict_items(items).await;
+            drop(task_counter);
+        });
     }
 
-    fn notify_enqueue_main(&self, items: Vec<FileSegmentIdent>) {
-        if let Err(err) = self
-            .worker_tx
-            .send(WorkerTask::MoveMain(MoveMainTask { items }))
-        {
-            warn!("failed to send move main items to channel"; "err" => ?err);
-        }
+    fn move_to_local_store(&self, ident: FileSegmentIdent) {
+        let task_counter = self.task_counter.clone();
+        let ctx = self.segment_data_ctx.clone();
+        self.runtime.spawn(async move {
+            ctx.move_to_local_store(ident).await;
+            drop(task_counter);
+        });
+    }
+
+    fn pending_tasks(&self) -> usize {
+        Arc::strong_count(&self.task_counter) - 1
     }
 }
 

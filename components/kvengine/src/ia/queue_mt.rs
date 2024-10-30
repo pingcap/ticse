@@ -48,7 +48,7 @@
 
 use std::{
     assert_matches::debug_assert_matches,
-    cmp,
+    cmp, fmt,
     sync::{
         atomic::{AtomicI64, Ordering::Relaxed},
         Arc,
@@ -61,12 +61,33 @@ use tikv_util::time::UnixSecs;
 use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
 
 use crate::{
-    ia::{
-        manager::{EvictTask, MoveMainTask, WorkerTask},
-        types::{FileSegmentIdent, GuardMap},
-    },
+    ia::types::{FileSegmentIdent, GuardMap},
     table::{Error, Result},
 };
+
+#[derive(Debug)]
+pub(crate) enum WorkerTask {
+    Evict(EvictTask),
+    MoveMain(MoveMainTask),
+}
+
+pub(crate) struct EvictTask {
+    pub(crate) items: Vec<FileSegmentIdent>,
+    pub(crate) cb: Option<Box<dyn FnOnce(usize /* evicted_cnt */) + Send>>,
+}
+
+impl fmt::Debug for EvictTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EvictTask")
+            .field("items", &self.items)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct MoveMainTask {
+    pub(crate) items: Vec<FileSegmentIdent>,
+}
 
 /// Lifecycle of a segment:
 /// Null -> Small -> Main -> ToEvict -> Null
