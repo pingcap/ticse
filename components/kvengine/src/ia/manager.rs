@@ -21,8 +21,7 @@ use crate::{
     dfs::{Dfs, FileType, S3Fs},
     ia::{
         ia_file::IaFile,
-        queue::S3Fifo,
-        queue_mt::FifoItemPos,
+        queue::{QueueItemPos, S3Fifo},
         types::{FileSegmentData, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
@@ -325,7 +324,7 @@ impl IaManager {
         if errs.is_empty() {
             Ok(())
         } else {
-            Err(Error::Other(format!("prepare footers failed: {:?}", errs)))
+            Err(Error::IaMgr(format!("prepare footers failed: {:?}", errs)))
         }
     }
 }
@@ -381,7 +380,7 @@ impl IaManagerCore {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
                     .set_segment_data(ident.clone(), FileSegmentData::InStore);
-                self.fifo.read(ident, true);
+                self.fifo.read(ident, true)?;
             }
         }
         Ok(())
@@ -406,7 +405,7 @@ impl IaManagerCore {
                 "invalid range, segment {:?}, range: {}-{}",
                 ident, start_off, end_off
             );
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "invalid range, ident: {:?}, range: {}-{}",
                 ident, start_off, end_off
             )));
@@ -439,7 +438,7 @@ impl IaManagerCore {
         };
 
         // Reserve the capacity for this segment first.
-        self.fifo.read(ident.clone(), false);
+        self.fifo.read(ident.clone(), false)?;
 
         opt.read_from_segment_bytes(&ident, &data);
         self.cache_miss_counter.fetch_add(1, Relaxed);
@@ -491,7 +490,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.fifo.read(ident.clone(), false);
+            self.fifo.read(ident.clone(), false)?;
             self.cache_hit_counter.fetch_add(1, Relaxed);
         }
         Ok(res)
@@ -546,7 +545,7 @@ impl IaManagerCore {
         ftype: FileType,
     ) -> Result<(Bytes, u64 /* total_size */)> {
         if !self.footers.contains(&file_id) {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "footer not prepared: file_id: {file_id}, ftype: {ftype:?}"
             )));
         };
@@ -601,7 +600,7 @@ impl IaManagerCore {
 
         let total_size = total_size.unwrap();
         if footer.len() != ftype.footer_size() {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "invalid footer size, expect {}, got {}, file_id {}, footer {:?}, total_size {}",
                 ftype.footer_size(),
                 footer.len(),
@@ -614,60 +613,52 @@ impl IaManagerCore {
         Ok((footer, total_size))
     }
 
-    async fn evict(&self, ident: &FileSegmentIdent) -> bool {
-        let queue_info_opt = self.fifo.get_item(ident.clone()).await;
-        debug!("evict"; "ident" => %ident, "queue_info" => ?queue_info_opt);
-        let to_evict = match &queue_info_opt {
-            Some(queue_info)
-                if matches!(queue_info.pos, FifoItemPos::ToEvict | FifoItemPos::Null) =>
-            {
-                true
-            }
-            None => true,
-            _ => false,
-        };
-        if to_evict {
-            info!("evict"; "ident" => %ident, "queue_info" => ?queue_info_opt);
+    async fn evict(&self, ident: &FileSegmentIdent) -> Result<bool> {
+        if let Some(queue_item) = self.fifo.get_item(ident.clone()).await? {
+            debug!("evict: skip, item in queue"; "ident" => %ident, "queue_item" => ?queue_item);
+            return Ok(false);
+        }
 
-            let prev = self.segments.remove_segment(ident);
-            match prev {
-                None => {
-                    warn!("evict: segment not cached"; "ident" => %ident);
-                    false
-                }
-                Some(FileSegmentData::InMem(_)) => true,
-                Some(FileSegmentData::InStore) => {
-                    // NOTE: there will be chances that another thread just get segment from
-                    // remote and save to local store, and then remove by the following dropping
-                    // segment. But it's not a problem as `read_segment` can handle this scene.
-                    match self.drop_segment_from_local_store(ident).await {
-                        Ok(Some(())) => true,
-                        Ok(None) => {
-                            warn!("evict: segment not in store"; "ident" => %ident);
-                            false
-                        }
-                        Err(err) => {
-                            warn!("evict: remove segment file failed";
-                                    "ident" => %ident,
-                                    "err" => ?err);
-                            false
-                        }
+        info!("evict"; "ident" => %ident);
+
+        let prev = self.segments.remove_segment(ident);
+        let evicted = match prev {
+            None => {
+                warn!("evict: segment not cached"; "ident" => %ident);
+                false
+            }
+            Some(FileSegmentData::InMem(_)) => true,
+            Some(FileSegmentData::InStore) => {
+                // NOTE: there will be chances that another thread just get segment from
+                // remote and save to local store, and then remove by the following dropping
+                // segment. But it's not a problem as `read_segment` can handle this scene.
+                match self.drop_segment_from_local_store(ident).await {
+                    Ok(Some(())) => true,
+                    Ok(None) => {
+                        warn!("evict: segment not in store"; "ident" => %ident);
+                        false
+                    }
+                    Err(err) => {
+                        warn!("evict: remove segment file failed";
+                                "ident" => %ident,
+                                "err" => ?err);
+                        false
                     }
                 }
             }
-        } else {
-            false
-        }
+        };
+        Ok(evicted)
     }
 
     async fn move_item_to_local_store(&self, ident: &FileSegmentIdent) -> Result<()> {
-        let Some(queue_info) = self.fifo.get_item(ident.clone()).await else {
+        let Some(queue_item) = self.fifo.get_item(ident.clone()).await? else {
             info!("move item: skip, not in queue"; "ident" => %ident);
             return Ok(());
         };
-        debug!("move item"; "ident" => %ident, "queue_info" => ?queue_info);
-        if let FifoItemPos::Main = queue_info.pos {
-            info!("move item"; "ident" => %ident, "queue_info" => ?queue_info);
+
+        debug!("move item"; "ident" => %ident, "queue_item" => ?queue_item);
+        if matches!(queue_item.pos, QueueItemPos::Main) {
+            info!("move item"; "ident" => %ident, "queue_item" => ?queue_item);
             let segment_data = self.segments.get_segment(ident);
             match segment_data {
                 None => {
@@ -713,7 +704,7 @@ impl IaManagerCore {
     // For test purpose.
     #[cfg(any(test, feature = "testexport"))]
     pub async fn flush_worker_tasks(&self) {
-        self.fifo.flush_tasks().await;
+        self.fifo.flush_tasks().await.unwrap();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let cb = move |evicted_cnt| {
@@ -736,7 +727,7 @@ impl IaManagerCore {
     ) -> Vec<(
         FileSegmentIdent,
         crate::ia::types::FileSegmentData,
-        crate::ia::queue_mt::FileSegmentQueueInfo,
+        Option<crate::ia::queue::QueueItem>,
     )> {
         let local_segments = self
             .segments
@@ -746,8 +737,8 @@ impl IaManagerCore {
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
         for (ident, segment) in local_segments {
-            let queue_info = self.fifo.get_item(ident.clone()).await.unwrap_or_default();
-            segments.push((ident, segment, queue_info));
+            let queue_item = self.fifo.get_item(ident.clone()).await.unwrap();
+            segments.push((ident, segment, queue_item));
         }
         segments
     }
@@ -800,7 +791,12 @@ fn start_worker(mgr: IaManager, worker_rx: Receiver<WorkerTask>) {
             WorkerTask::Evict(task) => {
                 let mut evicted_cnt = 0;
                 for ident in task.items {
-                    evicted_cnt += runtime.block_on(mgr.evict(&ident)) as usize;
+                    match runtime.block_on(mgr.evict(&ident)) {
+                        Ok(evicted) => evicted_cnt += evicted as usize,
+                        Err(err) => {
+                            warn!("evict failed"; "ident" => %ident, "err" => ?err);
+                        }
+                    }
                 }
                 if let Some(cb) = task.cb {
                     cb(evicted_cnt);

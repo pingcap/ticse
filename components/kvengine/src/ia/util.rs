@@ -482,12 +482,12 @@ fn get_disk_capacity(dir: &Path) -> Result<u64> {
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use crate::ia::{
-        queue_mt::{FifoItemPos, FileSegmentQueueInfo},
+        queue::{QueueItem, QueueItemPos},
         types::{FileSegmentData, FileSegmentIdent},
     };
 
     pub fn verify_local_segments(
-        segments: &[(FileSegmentIdent, FileSegmentData, FileSegmentQueueInfo)],
+        segments: &[(FileSegmentIdent, FileSegmentData, Option<QueueItem>)],
         small_cap: i64,
         main_cap: i64,
         expected_total_size: Option<u64>,
@@ -496,31 +496,30 @@ pub mod test_util {
         let mut small_cached_size = 0;
         let mut main_cached_size = 0;
         let mut pos_mismatch_cnt = 0;
-        for (ident, segment, queue_info) in segments {
-            debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment, "queue_info" => ?queue_info);
+        for (ident, segment, queue_item) in segments {
+            debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment, "queue_item" => ?queue_item);
             total_size += ident.size();
             let expected_pos = match segment {
                 FileSegmentData::InMem(_) => {
                     small_cached_size += ident.size();
-                    FifoItemPos::Small
+                    QueueItemPos::Small
                 }
                 FileSegmentData::InStore => {
                     main_cached_size += ident.size();
-                    FifoItemPos::Main
+                    QueueItemPos::Main
                 }
             };
 
-            match queue_info.pos {
-                FifoItemPos::ToEvict => {
-                    panic!(
-                        "ToEvict is not expected, ident: {}, queue_info: {:?}",
-                        ident, queue_info
-                    );
+            match queue_item {
+                None => {
+                    warn!("pos mismatch, queue: No, store: {:?}", segment;
+                            "ident" =>?ident, "segment" => ?segment);
+                    pos_mismatch_cnt += 1;
                 }
-                pos => {
-                    if pos != expected_pos {
-                        warn!("pos mismatch, queue: {:?}, store: {:?}", pos, segment;
-                            "ident" =>?ident, "segment" => ?segment, "queue_info" => ?queue_info);
+                Some(queue_item) => {
+                    if queue_item.pos != expected_pos {
+                        warn!("pos mismatch, queue: {:?}, store: {:?}", queue_item.pos, segment;
+                            "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item);
                         pos_mismatch_cnt += 1;
                     }
                 }

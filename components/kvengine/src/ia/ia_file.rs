@@ -59,7 +59,7 @@ impl File for IaFile {
 
     fn read_footer(&self, length: usize) -> Result<Bytes> {
         if self.footer.len() < length {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "invalid footer length, expect {}, got {}",
                 length,
                 self.footer.len()

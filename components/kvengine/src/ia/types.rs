@@ -208,7 +208,7 @@ impl FooterInfo {
             .read_all(file_id, &Self::local_filename(file_id), &mut data)
             .await?;
         if res.is_none() {
-            return Err(Error::Other(format!("footer not found: {file_id}")));
+            return Err(Error::IaMgr(format!("footer not found: {file_id}")));
         }
         let data = Bytes::from(data);
 
@@ -218,13 +218,13 @@ impl FooterInfo {
         let mut header = data.as_ref();
         let ver = header.get_u8();
         if ver != FOOTER_INFO_VER {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "invalid footer version, expect {}, got {}, file_id {}, data {:?}",
                 FOOTER_INFO_VER, ver, file_id, data
             )));
         }
         let Some(ftype) = FileType::from_u8(header.get_u8()) else {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "invalid file type, file_id {}, data {:?}",
                 file_id, data
             )));

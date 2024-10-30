@@ -133,7 +133,7 @@ impl S3FifoMt {
     ) -> Result<FifoItemPos> {
         debug!("fifo.read"; "ident" => %ident);
         if self.small_queue.capacity() > 0 && ident.size() > self.small_queue.capacity() as u64 {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "too large item, ident: {:?}, size: {}",
                 ident,
                 ident.size()
