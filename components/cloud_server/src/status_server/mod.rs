@@ -1577,6 +1577,17 @@ impl StatusServer {
     pub fn listening_addr(&self) -> SocketAddr {
         self.addr.unwrap()
     }
+
+    pub fn make_alloc_error() -> hyper::Result<Response<Body>> {
+        tikv_util::set_current_region(i64::MAX as u64 - 1);
+        let x = tikv_util::get_current_region() as usize;
+        let mut data: Vec<u8> = Vec::with_capacity(x);
+        data.extend_from_slice("ok".as_bytes());
+        Ok(hyper::Response::builder()
+            .status(200)
+            .body(hyper::Body::from(data))
+            .unwrap())
+    }
 }
 
 fn get_last_path_segment(path: &str) -> &str {
@@ -1796,6 +1807,9 @@ impl StatusServer {
                         }
 
                         match (method, path.as_ref()) {
+                            (Method::GET, "/make_alloc_error") => {
+                                Self::make_alloc_error()
+                            }
                             (Method::GET, "/metrics") => {
                                 Self::handle_get_metrics(req, &cfg_controller)
                             }
