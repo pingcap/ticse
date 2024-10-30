@@ -1,7 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    assert_matches::debug_assert_matches,
     cmp, fmt, ops,
     path::PathBuf,
     sync::{
@@ -12,27 +11,24 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
+use crossbeam::channel::{Receiver, Sender};
 use dashmap::DashSet;
 use engine_traits::GetObjectOptions;
-use tikv_util::time::Instant;
+use tikv_util::{sys::thread::StdThreadBuildWrapper, time::Instant};
 use tokio::sync::mpsc;
 
 use crate::{
     dfs::{Dfs, FileType, S3Fs},
     ia::{
         ia_file::IaFile,
-        queue::{FifoItemPos, S3Fifo},
+        queue::S3Fifo,
+        queue_mt::FifoItemPos,
         types::{FileSegmentData, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
         util::{split_to_segments, LocalFileStore, LocalMemoryStore, LocalStore},
     },
     table::{Error, Result},
     try_some,
 };
-
-// The channel size should not be too large. Otherwise, if enqueue is faster
-// than evict worker, the capacity of the cache will be exceeded.
-const EVICT_CHANNEL_SIZE_MIN: usize = 32;
-const EVICT_CHANNEL_SIZE_MAX: usize = 1024;
 
 // There are two kinds of read methods, `read` and `read_at`, and have different
 // efficiency on different condition.
@@ -155,10 +151,7 @@ impl IaManager {
             Arc::new(LocalMemoryStore::default()) as _
         };
 
-        let main_queue_len = opts.main_queue.cap / opts.segment_size;
-        let worker_channel_len =
-            (main_queue_len as usize / 10).clamp(EVICT_CHANNEL_SIZE_MIN, EVICT_CHANNEL_SIZE_MAX);
-        let (worker_tx, worker_rx) = mpsc::channel(worker_channel_len);
+        let (worker_tx, worker_rx) = crossbeam::channel::unbounded();
 
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
@@ -173,16 +166,21 @@ impl IaManager {
                 opts.small_queue.cap,
                 opts.main_queue.cap,
                 opts.segment_size,
-                worker_tx,
+                worker_tx.clone(),
                 opts.freq_update_interval,
             ),
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
+            worker_tx,
         });
 
         let mgr = Self { core };
         mgr.init().await?;
-        mgr.runtime.spawn(start_worker(mgr.clone(), worker_rx));
+        let mgr_clone = mgr.clone();
+        std::thread::Builder::new()
+            .name("ia-worker".to_string())
+            .spawn_wrapper(move || start_worker(mgr_clone, worker_rx))
+            .unwrap();
 
         Ok(mgr)
     }
@@ -347,6 +345,8 @@ pub struct IaManagerCore {
     fifo: S3Fifo,
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
+
+    worker_tx: Sender<WorkerTask>,
 }
 
 /// Note for implementation
@@ -381,7 +381,7 @@ impl IaManagerCore {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
                     .set_segment_data(ident.clone(), FileSegmentData::InStore);
-                self.fifo.read(&ident, true).await?;
+                self.fifo.read(ident, true);
             }
         }
         Ok(())
@@ -439,12 +439,7 @@ impl IaManagerCore {
         };
 
         // Reserve the capacity for this segment first.
-        let item_pos = self.fifo.read(&ident, false).await?;
-
-        if item_pos == FifoItemPos::Main {
-            debug!("read segment: notify to move local store"; "ident" => %ident);
-            self.notify_move_local_store(&ident).await;
-        }
+        self.fifo.read(ident.clone(), false);
 
         opt.read_from_segment_bytes(&ident, &data);
         self.cache_miss_counter.fetch_add(1, Relaxed);
@@ -496,16 +491,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            let item_pos = self.fifo.read(ident, false).await?;
-            if matches!(segment_data, FileSegmentData::InMem(_)) && item_pos == FifoItemPos::Main {
-                // Happens when the segment was to be evicted but enqueue again before actually
-                // evicted.
-                // We don't move segment from local store to memory as it's expensive, and local
-                // store should be big and able to handle a few extra segments.
-                debug!("read segment from cache: notify to move local store"; "ident" => %ident);
-                self.fifo.notify_move_main_items(vec![ident.clone()]).await;
-            }
-
+            self.fifo.read(ident.clone(), false);
             self.cache_hit_counter.fetch_add(1, Relaxed);
         }
         Ok(res)
@@ -629,12 +615,19 @@ impl IaManagerCore {
     }
 
     async fn evict(&self, ident: &FileSegmentIdent) -> bool {
-        debug!("evict"; "ident" => %ident);
-        if let Some(mut queue_info) = self.fifo.evict_item(&ident).await {
-            debug!("evict:"; "ident" => %ident, "queue_info" => ?queue_info);
-
-            debug_assert_matches!(queue_info.pos, FifoItemPos::ToEvict);
-            queue_info.pos = FifoItemPos::Null;
+        let queue_info_opt = self.fifo.get_item(ident.clone()).await;
+        debug!("evict"; "ident" => %ident, "queue_info" => ?queue_info_opt);
+        let to_evict = match &queue_info_opt {
+            Some(queue_info)
+                if matches!(queue_info.pos, FifoItemPos::ToEvict | FifoItemPos::Null) =>
+            {
+                true
+            }
+            None => true,
+            _ => false,
+        };
+        if to_evict {
+            info!("evict"; "ident" => %ident, "queue_info" => ?queue_info_opt);
 
             let prev = self.segments.remove_segment(ident);
             match prev {
@@ -668,15 +661,13 @@ impl IaManagerCore {
     }
 
     async fn move_item_to_local_store(&self, ident: &FileSegmentIdent) -> Result<()> {
-        let Some(mutex) = self.fifo.get_item(ident) else {
+        let Some(queue_info) = self.fifo.get_item(ident.clone()).await else {
             info!("move item: skip, not in queue"; "ident" => %ident);
             return Ok(());
         };
-        let queue_info = mutex.lock().await;
-        info!("move item"; "ident" => %ident, "queue_info" => ?queue_info);
-        let queue_pos = queue_info.pos;
-        drop(queue_info);
-        if let FifoItemPos::Main = queue_pos {
+        debug!("move item"; "ident" => %ident, "queue_info" => ?queue_info);
+        if let FifoItemPos::Main = queue_info.pos {
+            info!("move item"; "ident" => %ident, "queue_info" => ?queue_info);
             let segment_data = self.segments.get_segment(ident);
             match segment_data {
                 None => {
@@ -718,27 +709,23 @@ impl IaManagerCore {
         Ok(())
     }
 
-    async fn notify_move_local_store(&self, ident: &FileSegmentIdent) {
-        self.fifo.notify_move_main_items(vec![ident.clone()]).await;
-    }
-
     // Flush all evict tasks and wait for completion.
     // For test purpose.
     #[cfg(any(test, feature = "testexport"))]
     pub async fn flush_worker_tasks(&self) {
+        self.fifo.flush_tasks().await;
+
         let (tx, rx) = tokio::sync::oneshot::channel();
         let cb = move |evicted_cnt| {
             if let Err(err) = tx.send(evicted_cnt) {
                 warn!("flush evict tasks send failed"; "err" => ?err);
             }
         };
-        self.fifo
-            .worker_tx
+        self.worker_tx
             .send(WorkerTask::Evict(EvictTask {
                 items: vec![],
                 cb: Some(Box::new(cb)),
             }))
-            .await
             .unwrap();
         rx.await.unwrap();
     }
@@ -749,7 +736,7 @@ impl IaManagerCore {
     ) -> Vec<(
         FileSegmentIdent,
         crate::ia::types::FileSegmentData,
-        crate::ia::types::FileSegmentQueueInfo,
+        crate::ia::queue_mt::FileSegmentQueueInfo,
     )> {
         let local_segments = self
             .segments
@@ -759,7 +746,7 @@ impl IaManagerCore {
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
         for (ident, segment) in local_segments {
-            let queue_info = self.fifo.get_locked_item(ident.clone()).await.clone();
+            let queue_info = self.fifo.get_item(ident.clone()).await.unwrap_or_default();
             segments.push((ident, segment, queue_info));
         }
         segments
@@ -806,13 +793,14 @@ pub(crate) struct MoveMainTask {
     pub(crate) items: Vec<FileSegmentIdent>,
 }
 
-async fn start_worker(mgr: IaManager, mut worker_rx: mpsc::Receiver<WorkerTask>) {
-    while let Some(task) = worker_rx.recv().await {
+fn start_worker(mgr: IaManager, worker_rx: Receiver<WorkerTask>) {
+    let runtime = mgr.runtime.clone();
+    while let Ok(task) = worker_rx.recv() {
         match task {
             WorkerTask::Evict(task) => {
                 let mut evicted_cnt = 0;
                 for ident in task.items {
-                    evicted_cnt += mgr.evict(&ident).await as usize;
+                    evicted_cnt += runtime.block_on(mgr.evict(&ident)) as usize;
                 }
                 if let Some(cb) = task.cb {
                     cb(evicted_cnt);
@@ -821,7 +809,7 @@ async fn start_worker(mgr: IaManager, mut worker_rx: mpsc::Receiver<WorkerTask>)
             WorkerTask::MoveMain(task) => {
                 info!("move main task"; "task" => ?task);
                 for ident in task.items {
-                    if let Err(err) = mgr.move_item_to_local_store(&ident).await {
+                    if let Err(err) = runtime.block_on(mgr.move_item_to_local_store(&ident)) {
                         error!("move main task failed"; "ident" => %ident, "err" => ?err);
                     }
                 }

@@ -16,5 +16,6 @@
 pub mod ia_file;
 pub mod manager;
 mod queue;
+mod queue_mt;
 pub mod types;
 pub mod util;

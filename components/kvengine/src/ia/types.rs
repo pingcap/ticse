@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     dfs::FileType,
-    ia::{queue::FifoItemPos, util::LocalStore},
+    ia::util::LocalStore,
     table::{Error, Result},
 };
 
@@ -67,16 +67,6 @@ impl fmt::Debug for FileSegmentIdent {
         write!(f, "{}", self)
     }
 }
-
-/// The information of a file segment in the queue.
-#[derive(Debug, Default, Clone)]
-pub struct FileSegmentQueueInfo {
-    pub(crate) freq: u8,
-    pub(crate) access_time: u64,
-    pub(crate) pos: FifoItemPos,
-}
-
-pub(crate) type FileSegmentQueueGuard = OwnedMutexGuard<FileSegmentQueueInfo>;
 
 #[derive(Clone, Debug)]
 pub enum FileSegmentData {

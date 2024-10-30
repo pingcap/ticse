@@ -482,8 +482,8 @@ fn get_disk_capacity(dir: &Path) -> Result<u64> {
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use crate::ia::{
-        queue::FifoItemPos,
-        types::{FileSegmentData, FileSegmentIdent, FileSegmentQueueInfo},
+        queue_mt::{FifoItemPos, FileSegmentQueueInfo},
+        types::{FileSegmentData, FileSegmentIdent},
     };
 
     pub fn verify_local_segments(
