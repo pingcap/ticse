@@ -328,7 +328,7 @@ impl S3Fifo {
     fn evict_item(&self, ident: FileSegmentIdent) {
         match self
             .segment_data_ctx
-            .set_segment_data_when_in_mem(ident.clone(), None)
+            .remove_segment_data_from_mem(ident.clone())
         {
             Ok(()) => {
                 debug!("evict item: removed from mem"; "ident" => %ident);

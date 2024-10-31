@@ -717,9 +717,7 @@ impl SegmentDataContext {
                     // capacity would be exceeded.
                     self.segments.remove_segment(&ident);
                 } else {
-                    match self
-                        .set_segment_data_when_in_mem(ident.clone(), Some(FileSegmentData::InStore))
-                    {
+                    match self.set_segment_data_from_mem_to_store(ident.clone()) {
                         Ok(()) => {
                             debug!("move item: done"; "ident" => %ident);
                         }
@@ -752,7 +750,23 @@ impl SegmentDataContext {
         self.segments.is_segment_in_mem(ident)
     }
 
-    pub(crate) fn set_segment_data_when_in_mem(
+    #[inline]
+    pub(crate) fn set_segment_data_from_mem_to_store(
+        &self,
+        ident: FileSegmentIdent,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        self.compare_and_change_segment_data_in_mem(ident, Some(FileSegmentData::InStore))
+    }
+
+    #[inline]
+    pub(crate) fn remove_segment_data_from_mem(
+        &self,
+        ident: FileSegmentIdent,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        self.compare_and_change_segment_data_in_mem(ident, None)
+    }
+
+    fn compare_and_change_segment_data_in_mem(
         &self,
         ident: FileSegmentIdent,
         segment_data: Option<FileSegmentData>,
