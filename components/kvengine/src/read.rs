@@ -9,7 +9,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
@@ -18,7 +17,6 @@ use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use pb::SchemaMeta;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::{encode_common_handle_row_key, encode_row_key};
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
@@ -38,7 +36,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCache,
         table,
-        vector_index::{VectorIndexValuesIterator, VectorItem},
+        vector_index::VectorItemsReader,
         BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator, SkipOpTxnFileIterator,
         TxnFile, TxnFileIterator,
     },
@@ -1454,22 +1452,30 @@ impl SnapAccessCore {
         col_id: i64,
         target: &[f32],
         top_k: usize,
-        columns: &[ColumnInfo],
+        schema: Schema,
         read_ts: u64,
-        outer_start_key: &[u8],
-        outer_end_key: &[u8],
+        start_handle: &[u8],
+        end_handle: Option<&[u8]>,
     ) -> Option<ColumnarMvccReader> {
-        let vec_vals_iterator = self.new_vector_index_values_iterator(
-            table_id,
-            index_id,
-            col_id,
+        let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
+        let vector_items_reader = VectorItemsReader::new(
+            schema.clone(),
+            vector_index,
             target,
             top_k,
             read_ts,
-            outer_start_key,
-            outer_end_key,
-        )?;
-        let schema = self.new_schema_from_columns(table_id, columns)?;
+            start_handle,
+            end_handle,
+            &self.data.col_levels,
+            self.encryption_key.clone(),
+        )
+        .map_err(|e| {
+            warn!("{} failed to search vector index {:?}", self.tag, e,);
+            e
+        })
+        .ok()?;
+
+        info!("{} use vector index reader", self.tag);
         let mut readers = self.collect_column_row_readers(&schema);
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
@@ -1478,7 +1484,7 @@ impl SnapAccessCore {
             }
             for file in &columnar_level.files {
                 let snap_version = file.get_l0_version().unwrap_or_default();
-                if snap_version <= vec_vals_iterator.snap_version {
+                if snap_version <= vector_index.snap_version() {
                     continue;
                 }
                 if !file.has_table(schema.table_id) {
@@ -1489,94 +1495,10 @@ impl SnapAccessCore {
                 readers.push(Box::new(col_reader));
             }
         }
-        let vec_vals_reader = ColumnarRowTableReader::new(
-            self.data.keyspace_id,
-            self.data.inner_key_off,
-            schema.clone(),
-            Box::new(vec_vals_iterator),
-            None,
-            false,
-            self.encryption_key.clone(),
-        );
-        readers.push(Box::new(vec_vals_reader));
-        info!("{} use vector index reader", self.tag);
+        readers.push(Box::new(vector_items_reader));
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
-    }
-
-    fn new_vector_index_values_iterator(
-        &self,
-        table_id: i64,
-        index_id: i64,
-        col_id: i64,
-        target: &[f32],
-        count: usize,
-        read_ts: u64,
-        outer_start_key: &[u8],
-        outer_end_key: &[u8],
-    ) -> Option<VectorIndexValuesIterator> {
-        let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
-        if vector_index.snap_version() < self.data.col_levels.l2_snap_version {
-            // This should not happen as compaction override columnar compaction to update
-            // vector index. But we keep the check here for safety.
-            error!(
-                "{} vector index is outdated", self.tag;
-                "vec_idx_snap_ver" => vector_index.snap_version(),
-                "l2_snap_ver" => self.data.col_levels.l2_snap_version,
-            );
-            return None;
-        }
-        let items = vector_index.search(target, count, read_ts);
-        if items.is_err() {
-            error!(
-                "failed to search vector index, err: {:?}",
-                items.err().unwrap()
-            );
-            return None;
-        }
-        struct KeyVecItemPair {
-            key: Vec<u8>,
-            vec_item: VectorItem,
-        }
-        let snap_version = vector_index.snap_version();
-        let mut vec_items = items.unwrap();
-        let mut key_buf = ApiV2::get_txn_keyspace_prefix(self.get_keyspace_id());
-        let mut pairs: Vec<KeyVecItemPair> = vec_items
-            .drain(..)
-            .map(|vec_item| {
-                let table_key = if vec_item.is_common_handle {
-                    encode_common_handle_row_key(table_id, &vec_item.handle)
-                } else {
-                    encode_row_key(table_id, vec_item.get_int_handle())
-                };
-                key_buf.truncate(KEYSPACE_PREFIX_LEN);
-                key_buf.extend_from_slice(&table_key);
-                KeyVecItemPair {
-                    key: key_buf.clone(),
-                    vec_item,
-                }
-            })
-            .collect();
-        pairs.retain(|v| v.key.as_slice() >= outer_start_key && v.key.as_slice() < outer_end_key);
-        pairs.sort_by(|a, b| a.key.cmp(&b.key));
-        let mut keys = vec![];
-        let mut vals = vec![];
-        for pair in pairs {
-            let item = self.get(WRITE_CF, &pair.key, read_ts);
-            if item.is_valid() && item.version == pair.vec_item.version {
-                let mut val = vec![0; item.encoded_size()];
-                item.encode(&mut val);
-                keys.push(pair.key);
-                vals.push(val);
-            }
-        }
-        Some(VectorIndexValuesIterator::new(
-            snap_version,
-            keys,
-            vals,
-            self.get_inner_key_offset(),
-        ))
     }
 }
 

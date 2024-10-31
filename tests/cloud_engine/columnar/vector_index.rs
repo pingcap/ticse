@@ -18,7 +18,10 @@ use test_cloud_server::{
     must_wait, ServerCluster,
 };
 use tidb_query_datatype::{
-    codec::{mysql::VectorFloat32Decoder, table::encode_row_key},
+    codec::{
+        mysql::VectorFloat32Decoder,
+        table::{decode_int_handle, encode_row_key},
+    },
     expr::EvalContext,
     FieldTypeAccessor, FieldTypeTp, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE, VECTOR_INDEX_TYPE_VECTOR32_HNSW,
@@ -182,10 +185,10 @@ fn test_build_vector_index() {
             2,
             &target,
             5,
-            &schema.columns,
+            schema.clone(),
             u64::MAX,
-            &outer_start_key,
-            &outer_end_key,
+            &decode_int_handle(&start_table_key).unwrap().to_le_bytes(),
+            Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
         )
         .unwrap();
     vector_reader.set_int_handle_range(0, Some(1000)).unwrap();
