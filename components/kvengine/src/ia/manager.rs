@@ -13,7 +13,10 @@ use crate::{
     dfs::{FileType, S3Fs},
     ia::{
         queue::S3FifoHandle,
-        types::{FileSegmentData, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap},
+        types::{
+            FileSegmentData, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap,
+            FILE_SEGMENT_DATA_IN_MEMORY,
+        },
         util::{LocalFileStore, LocalMemoryStore, LocalStore},
     },
     table::{Error, Result},
@@ -250,17 +253,17 @@ impl SegmentDataContext {
     ) -> std::result::Result<(), Option<FileSegmentData>> {
         self.compare_and_set_segment_data(
             ident,
-            &FileSegmentData::IN_MEMORY,
+            &FILE_SEGMENT_DATA_IN_MEMORY,
             Some(FileSegmentData::InStore),
         )
     }
 
     fn is_pos_match(m: &FileSegmentData, n: &FileSegmentData) -> bool {
-        match (m, n) {
+        matches!(
+            (m, n),
             (FileSegmentData::InMem(_), FileSegmentData::InMem(_))
-            | (FileSegmentData::InStore, FileSegmentData::InStore) => true,
-            _ => false,
-        }
+                | (FileSegmentData::InStore, FileSegmentData::InStore)
+        )
     }
 
     fn compare_and_set_segment_data(
