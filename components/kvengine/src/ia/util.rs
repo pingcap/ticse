@@ -517,7 +517,7 @@ pub mod test_util {
                 None => {
                     warn!("pos mismatch, queue: No, store: {:?}", segment;
                             "ident" =>?ident, "segment" => ?segment);
-                    pos_mismatch_cnt += 1;
+                    panic!("pos mismatch, not in queue: ident: {}", ident);
                 }
                 Some(queue_item) => {
                     if queue_item.pos != expected_pos {

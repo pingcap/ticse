@@ -235,6 +235,15 @@ impl S3Fifo {
         }
         let pos = if let Some((queue_item, pos)) = self.get_item_ref(ident) {
             queue_item.access(self.freq_update_interval);
+
+            // Try to fix the mismatch.
+            // Happens when a delay evict make segment data empty but segment in main queue.
+            // Then the next read will lead to segment data in mem but segment still in main
+            // queue.
+            if matches!(pos, QueueItemPos::Main) && self.segment_data_ctx.is_segment_in_mem(ident) {
+                self.move_to_local_store(ident.clone());
+            }
+
             pos
         } else {
             if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(&ident) {
@@ -255,8 +264,6 @@ impl S3Fifo {
 
     fn evict_small(&mut self, ident: &FileSegmentIdent) {
         debug!("fifo.evict_small"; "for" => %ident);
-        let mut evicted_items = vec![];
-
         while self.small_queue.is_oversize() {
             let Some((tail, queue_item)) = self.small_queue.pop() else {
                 break;
@@ -270,13 +277,8 @@ impl S3Fifo {
                 self.insert_main(tail.clone(), Some(queue_item));
             } else {
                 self.insert_ghost(tail.clone());
-                evicted_items.push(tail);
+                self.evict_item(tail);
             };
-        }
-
-        if !evicted_items.is_empty() {
-            debug!("fifo.evict_small notify evict items"; "for" => %ident, "items" => ?evicted_items);
-            self.evict_items(evicted_items);
         }
     }
 
@@ -291,8 +293,6 @@ impl S3Fifo {
 
     fn evict_main(&mut self, ident: &FileSegmentIdent) {
         debug!("fifo.evict_main"; "for" => %ident);
-        let mut evicted_items = vec![];
-
         while self.main_queue.is_oversize() {
             let Some((tail, queue_item)) = self.main_queue.pop() else {
                 break;
@@ -305,13 +305,8 @@ impl S3Fifo {
                 queue_item.freq_desc();
                 self.main_queue.push(tail, Some(queue_item));
             } else {
-                evicted_items.push(tail);
+                self.evict_item(tail);
             };
-        }
-
-        if !evicted_items.is_empty() {
-            debug!("fifo.evict_main send evicted items"; "for" => %ident, "items" => ?evicted_items);
-            self.evict_items(evicted_items);
         }
     }
 
@@ -327,11 +322,11 @@ impl S3Fifo {
         self.ghost_queue[idx] = Some(ident);
     }
 
-    fn evict_items(&self, items: Vec<FileSegmentIdent>) {
+    fn evict_item(&self, ident: FileSegmentIdent) {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         self.runtime.spawn(async move {
-            ctx.evict_items(items).await;
+            ctx.evict(&ident).await;
             drop(task_counter);
         });
     }

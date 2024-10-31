@@ -100,6 +100,12 @@ impl LocalSegmentMap {
         self.core.get(ident).map(|x| x.value().clone())
     }
 
+    pub(crate) fn is_segment_in_mem(&self, ident: &FileSegmentIdent) -> bool {
+        self.core
+            .get(ident)
+            .is_some_and(|x| matches!(x.value(), FileSegmentData::InMem(_)))
+    }
+
     #[inline]
     pub(crate) fn set_segment_data(
         &self,
@@ -107,6 +113,24 @@ impl LocalSegmentMap {
         segment_data: FileSegmentData,
     ) -> Option<FileSegmentData> {
         self.core.insert(ident, segment_data)
+    }
+
+    pub(crate) fn set_segment_data_from_mem_to_store(
+        &self,
+        ident: FileSegmentIdent,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        match self.core.entry(ident) {
+            Entry::Occupied(mut entry) => {
+                let prev = entry.get();
+                if matches!(prev, FileSegmentData::InMem(_)) {
+                    entry.insert(FileSegmentData::InStore);
+                    Ok(())
+                } else {
+                    Err(Some(prev.clone()))
+                }
+            }
+            Entry::Vacant(_) => Err(None),
+        }
     }
 
     #[inline]

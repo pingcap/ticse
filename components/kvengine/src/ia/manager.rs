@@ -432,7 +432,6 @@ impl IaManagerCore {
             data
         };
 
-        // Reserve the capacity for this segment first.
         self.fifo.read(ident.clone(), false)?;
 
         opt.read_from_segment_bytes(&ident, &data);
@@ -654,12 +653,6 @@ pub(crate) struct SegmentDataContext {
 }
 
 impl SegmentDataContext {
-    pub(crate) async fn evict_items(&self, items: Vec<FileSegmentIdent>) {
-        for ident in items {
-            self.evict(&ident).await;
-        }
-    }
-
     pub(crate) async fn evict(&self, ident: &FileSegmentIdent) {
         info!("evict"; "ident" => %ident);
 
@@ -724,11 +717,28 @@ impl SegmentDataContext {
                     // capacity would be exceeded.
                     self.segments.remove_segment(&ident);
                 } else {
-                    let prev = self
+                    if let Err(prev) = self
                         .segments
-                        .set_segment_data(ident.clone(), FileSegmentData::InStore);
-                    if matches!(prev, Some(FileSegmentData::InMem(_))) {
-                        warn!("move item: unexpected previous segment pos"; "ident" => %ident, "pos" => ?prev);
+                        .set_segment_data_from_mem_to_store(ident.clone())
+                    {
+                        match prev {
+                            Some(FileSegmentData::InMem(_)) => unreachable!(),
+                            Some(FileSegmentData::InStore) => {
+                                info!("move item: duplicated, already in local store"; "ident" => %ident);
+                            }
+                            None => {
+                                // Aggressively remove from local store, as disk usage is more
+                                // important.
+                                warn!("move item: skip, segment has been evicted"; "ident" => %ident);
+                                if let Err(err) = self
+                                    .main_store
+                                    .remove(ident.file_id, &ident.local_filename())
+                                    .await
+                                {
+                                    error!("move item: remove failed"; "ident" => %ident, "err" => ?err);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -736,5 +746,9 @@ impl SegmentDataContext {
                 info!("move item: skip, already in local store"; "ident" => %ident);
             }
         }
+    }
+
+    pub(crate) fn is_segment_in_mem(&self, ident: &FileSegmentIdent) -> bool {
+        self.segments.is_segment_in_mem(ident)
     }
 }
