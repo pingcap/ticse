@@ -665,22 +665,6 @@ impl SegmentDataContext {
         )
     }
 
-    #[inline]
-    pub(crate) fn remove_segment_data_from_mem(
-        &self,
-        ident: FileSegmentIdent,
-    ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.compare_and_set_segment_data(ident, &FileSegmentData::IN_MEMORY, None)
-    }
-
-    #[inline]
-    pub(crate) fn remove_segment_data_from_store(
-        &self,
-        ident: FileSegmentIdent,
-    ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.compare_and_set_segment_data(ident, &FileSegmentData::InStore, None)
-    }
-
     fn is_pos_match(m: &FileSegmentData, n: &FileSegmentData) -> bool {
         match (m, n) {
             (FileSegmentData::InMem(_), FileSegmentData::InMem(_))
@@ -716,6 +700,11 @@ impl SegmentDataContext {
     #[inline]
     pub(crate) fn get_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
         self.segments.get_segment(ident)
+    }
+
+    #[inline]
+    pub(crate) fn remove_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        self.segments.remove(ident).map(|x| x.1)
     }
 
     #[inline]

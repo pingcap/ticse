@@ -122,7 +122,6 @@ enum FifoTask {
         ident: FileSegmentIdent,
         cb: Box<dyn FnOnce(Option<QueueItem>) + Send>,
     },
-    RemovedFromMainStore(FileSegmentIdent),
     SavedToMainStore(FileSegmentIdent),
     Flush(Box<dyn FnOnce(usize /* pending_tasks */) + Send>),
     Stop,
@@ -139,10 +138,6 @@ impl fmt::Debug for FifoTask {
             FifoTask::GetItem { ident, cb: _ } => {
                 f.debug_struct("GetItem").field("ident", ident).finish()
             }
-            FifoTask::RemovedFromMainStore(ident) => f
-                .debug_struct("RemovedFromMainStore")
-                .field("ident", ident)
-                .finish(),
             FifoTask::SavedToMainStore(ident) => f
                 .debug_struct("SavedToMainStore")
                 .field("ident", ident)
@@ -212,9 +207,6 @@ impl S3Fifo {
                 },
                 FifoTask::GetItem { ident, cb } => {
                     cb(self.get_item(&ident));
-                }
-                FifoTask::RemovedFromMainStore(ident) => {
-                    self.post_evict_item(ident);
                 }
                 FifoTask::SavedToMainStore(ident) => {
                     self.post_move_item_to_store(ident);
@@ -348,66 +340,37 @@ impl S3Fifo {
     }
 
     fn evict_item(&self, ident: FileSegmentIdent) {
-        match self
-            .segment_data_ctx
-            .remove_segment_data_from_mem(ident.clone())
-        {
-            Ok(()) => {
-                debug!("evict item: done, removed from mem"; "ident" => %ident);
-            }
-            Err(None) => {
+        match self.segment_data_ctx.remove_segment_data(&ident) {
+            None => {
                 warn!("evict item: skip, not cached"; "ident" => %ident);
             }
-            Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
-            Err(Some(FileSegmentData::InStore)) => {
-                self.spawn_remove_from_main_store(ident, true);
+            Some(FileSegmentData::InMem(_)) => {
+                debug!("evict item: done, removed from mem"; "ident" => %ident);
+            }
+            Some(FileSegmentData::InStore) => {
+                self.spawn_remove_from_main_store(ident);
             }
         }
     }
 
-    fn spawn_remove_from_main_store(&self, ident: FileSegmentIdent, for_evict: bool) {
+    fn spawn_remove_from_main_store(&self, ident: FileSegmentIdent) {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
-        let task_tx = for_evict.then(|| self.task_tx.clone());
         self.runtime.spawn(async move {
             match ctx.remove_from_main_store(&ident).await {
                 Ok(Some(())) => {
-                    debug!("remove from main store: done"; "ident" => %ident, "for_evict" => for_evict);
-                    if let Some(task_tx) = task_tx {
-                        if let Err(err) = task_tx.send(FifoTask::RemovedFromMainStore(ident.clone())) {
-                            warn!("remove from main store: send task failed"; "ident" => %ident, "err" => ?err);
-                        }
-                    }
+                    debug!("remove from main store: done"; "ident" => %ident);
                 }
                 Ok(None) => {
                     // There should be another evict task for the same segment.
-                    warn!("remove from main store: failed, not in main store"; "ident" => %ident, "for_evict" => for_evict);
+                    warn!("remove from main store: failed, not in main store"; "ident" => %ident);
                 }
                 Err(err) => {
-                    error!("remove from main store: failed"; "ident" => %ident, "for_evict" => for_evict, "err" => ?err);
+                    error!("remove from main store: failed"; "ident" => %ident, "err" => ?err);
                 }
             }
             drop(task_counter);
         });
-    }
-
-    fn post_evict_item(&self, ident: FileSegmentIdent) {
-        if let Some((_, pos)) = self.get_item_ref(&ident) {
-            warn!("post evict item: skip, segment in queue"; "ident" => ?ident, "pos" => ?pos);
-            return;
-        }
-
-        match self
-            .segment_data_ctx
-            .remove_segment_data_from_store(ident.clone())
-        {
-            Ok(()) => {
-                debug!("post evict item: done"; "ident" => ?ident);
-            }
-            Err(current) => {
-                warn!("post evict item: skip, not in store"; "ident" => ?ident, "current" => ?current);
-            }
-        }
     }
 
     fn move_item_to_store(&self, ident: FileSegmentIdent) {
@@ -464,7 +427,7 @@ impl S3Fifo {
             Err(None) => {
                 // Aggressively remove from main store, as disk usage is more important.
                 warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                self.spawn_remove_from_main_store(ident, false);
+                self.spawn_remove_from_main_store(ident);
             }
         }
     }
