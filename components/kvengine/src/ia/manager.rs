@@ -32,19 +32,19 @@ impl fmt::Debug for EvictTask {
 }
 
 #[derive(Clone)]
-pub struct FileSegmentManager {
-    core: Arc<FileSegmentManagerCore>,
+pub struct IaManager {
+    core: Arc<IaManagerCore>,
 }
 
-impl ops::Deref for FileSegmentManager {
-    type Target = FileSegmentManagerCore;
+impl ops::Deref for IaManager {
+    type Target = IaManagerCore;
 
     fn deref(&self) -> &Self::Target {
         &self.core
     }
 }
 
-impl FileSegmentManager {
+impl IaManager {
     // TODO: specify local store type for small & main queue separately.
     pub async fn new(local_dir: Option<PathBuf>, s3fs: S3Fs) -> Result<Self> {
         let store = if let Some(local_dir) = local_dir {
@@ -53,7 +53,7 @@ impl FileSegmentManager {
             Arc::new(LocalMemoryStore::default()) as Arc<dyn LocalStore>
         };
 
-        let core = Arc::new(FileSegmentManagerCore {
+        let core = Arc::new(IaManagerCore {
             s3fs,
             store,
             footers: Default::default(),
@@ -66,13 +66,13 @@ impl FileSegmentManager {
     }
 }
 
-pub struct FileSegmentManagerCore {
+pub struct IaManagerCore {
     s3fs: S3Fs,
     store: Arc<dyn LocalStore>,
     footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
 }
 
-impl FileSegmentManagerCore {
+impl IaManagerCore {
     async fn init(&self) -> Result<()> {
         let mut entries = self.store.init().await?;
         if let Some(footers) = entries.remove("footer") {
