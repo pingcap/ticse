@@ -15,7 +15,10 @@ use std::{
 use tikv_util::{sys::thread::StdThreadBuildWrapper, time::UnixSecs};
 
 use crate::{
-    ia::{manager::SegmentDataContext, types::FileSegmentIdent},
+    ia::{
+        manager::SegmentDataContext,
+        types::{FileSegmentData, FileSegmentIdent},
+    },
     table::{Error, Result},
 };
 
@@ -323,12 +326,26 @@ impl S3Fifo {
     }
 
     fn evict_item(&self, ident: FileSegmentIdent) {
-        let task_counter = self.task_counter.clone();
-        let ctx = self.segment_data_ctx.clone();
-        self.runtime.spawn(async move {
-            ctx.evict(&ident).await;
-            drop(task_counter);
-        });
+        match self
+            .segment_data_ctx
+            .set_segment_data_when_in_mem(ident.clone(), None)
+        {
+            Ok(()) => {
+                debug!("evict item: removed from mem"; "ident" => %ident);
+            }
+            Err(None) => {
+                warn!("evict item: skip, not cached"; "ident" => %ident);
+            }
+            Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
+            Err(Some(FileSegmentData::InStore)) => {
+                let task_counter = self.task_counter.clone();
+                let ctx = self.segment_data_ctx.clone();
+                self.runtime.spawn(async move {
+                    ctx.evict(&ident).await;
+                    drop(task_counter);
+                });
+            }
+        }
     }
 
     fn move_to_local_store(&self, ident: FileSegmentIdent) {

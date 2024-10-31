@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use dashmap::DashSet;
+use dashmap::{mapref::entry::Entry, DashSet};
 use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
 use tokio::sync::mpsc;
@@ -659,7 +659,7 @@ impl SegmentDataContext {
         let prev = self.segments.remove_segment(ident);
         match prev {
             None => {
-                warn!("evict: segment not cached"; "ident" => %ident);
+                warn!("evict: skip, not cached"; "ident" => %ident);
             }
             Some(FileSegmentData::InMem(_)) => {
                 debug!("evict: removed from mem"; "ident" => %ident);
@@ -717,26 +717,26 @@ impl SegmentDataContext {
                     // capacity would be exceeded.
                     self.segments.remove_segment(&ident);
                 } else {
-                    if let Err(prev) = self
-                        .segments
-                        .set_segment_data_from_mem_to_store(ident.clone())
+                    match self
+                        .set_segment_data_when_in_mem(ident.clone(), Some(FileSegmentData::InStore))
                     {
-                        match prev {
-                            Some(FileSegmentData::InMem(_)) => unreachable!(),
-                            Some(FileSegmentData::InStore) => {
-                                info!("move item: duplicated, already in local store"; "ident" => %ident);
-                            }
-                            None => {
-                                // Aggressively remove from local store, as disk usage is more
-                                // important.
-                                warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                                if let Err(err) = self
-                                    .main_store
-                                    .remove(ident.file_id, &ident.local_filename())
-                                    .await
-                                {
-                                    error!("move item: remove failed"; "ident" => %ident, "err" => ?err);
-                                }
+                        Ok(()) => {
+                            debug!("move item: done"; "ident" => %ident);
+                        }
+                        Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
+                        Err(Some(FileSegmentData::InStore)) => {
+                            info!("move item: duplicated, already in local store"; "ident" => %ident);
+                        }
+                        Err(None) => {
+                            // Aggressively remove from local store, as disk usage is more
+                            // important.
+                            warn!("move item: skip, segment has been evicted"; "ident" => %ident);
+                            if let Err(err) = self
+                                .main_store
+                                .remove(ident.file_id, &ident.local_filename())
+                                .await
+                            {
+                                error!("move item: remove failed"; "ident" => %ident, "err" => ?err);
                             }
                         }
                     }
@@ -750,5 +750,28 @@ impl SegmentDataContext {
 
     pub(crate) fn is_segment_in_mem(&self, ident: &FileSegmentIdent) -> bool {
         self.segments.is_segment_in_mem(ident)
+    }
+
+    pub(crate) fn set_segment_data_when_in_mem(
+        &self,
+        ident: FileSegmentIdent,
+        segment_data: Option<FileSegmentData>,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        match self.segments.entry(ident) {
+            Entry::Occupied(mut entry) => {
+                let prev = entry.get();
+                if matches!(prev, FileSegmentData::InMem(_)) {
+                    if let Some(segment_data) = segment_data {
+                        entry.insert(segment_data);
+                    } else {
+                        entry.remove();
+                    }
+                    Ok(())
+                } else {
+                    Err(Some(prev.clone()))
+                }
+            }
+            Entry::Vacant(_) => Err(None),
+        }
     }
 }
