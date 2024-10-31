@@ -68,10 +68,23 @@ impl fmt::Debug for FileSegmentIdent {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum FileSegmentData {
     InMem(Bytes),
     InStore,
+}
+
+impl fmt::Debug for FileSegmentData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InMem(_) => write!(f, "InMem"),
+            Self::InStore => write!(f, "InStore"),
+        }
+    }
+}
+
+impl FileSegmentData {
+    pub const IN_MEMORY: Self = FileSegmentData::InMem(Bytes::new());
 }
 
 pub(crate) struct LocalSegmentMap {
@@ -100,12 +113,6 @@ impl LocalSegmentMap {
         self.core.get(ident).map(|x| x.value().clone())
     }
 
-    pub(crate) fn is_segment_in_mem(&self, ident: &FileSegmentIdent) -> bool {
-        self.core
-            .get(ident)
-            .is_some_and(|x| matches!(x.value(), FileSegmentData::InMem(_)))
-    }
-
     #[inline]
     pub(crate) fn set_segment_data(
         &self,
@@ -113,13 +120,6 @@ impl LocalSegmentMap {
         segment_data: FileSegmentData,
     ) -> Option<FileSegmentData> {
         self.core.insert(ident, segment_data)
-    }
-
-    #[inline]
-    pub(crate) fn remove_segment(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
-        let prev = self.core.remove(ident).map(|x| x.1);
-        debug!("remove segment"; "ident" => %ident, "prev" => ?prev);
-        prev
     }
 }
 

@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use tikv_util::{sys::thread::StdThreadBuildWrapper, time::UnixSecs};
 
 use crate::{
@@ -39,6 +40,7 @@ impl S3FifoHandle {
         segment_data_ctx: SegmentDataContext,
     ) -> Self {
         let (task_tx, task_rx) = crossbeam::channel::unbounded();
+        let task_tx_clone = task_tx.clone();
         let handle = std::thread::Builder::new()
             .name("s3fifo".to_string())
             .spawn_wrapper(move || {
@@ -47,6 +49,7 @@ impl S3FifoHandle {
                     main_cap,
                     item_size,
                     freq_update_interval,
+                    task_tx_clone,
                     task_rx,
                     runtime,
                     segment_data_ctx,
@@ -119,6 +122,8 @@ enum FifoTask {
         ident: FileSegmentIdent,
         cb: Box<dyn FnOnce(Option<QueueItem>) + Send>,
     },
+    RemovedFromMainStore(FileSegmentIdent),
+    SavedToMainStore(FileSegmentIdent),
     Flush(Box<dyn FnOnce(usize /* pending_tasks */) + Send>),
     Stop,
 }
@@ -134,6 +139,14 @@ impl fmt::Debug for FifoTask {
             FifoTask::GetItem { ident, cb: _ } => {
                 f.debug_struct("GetItem").field("ident", ident).finish()
             }
+            FifoTask::RemovedFromMainStore(ident) => f
+                .debug_struct("RemovedFromMainStore")
+                .field("ident", ident)
+                .finish(),
+            FifoTask::SavedToMainStore(ident) => f
+                .debug_struct("SavedToMainStore")
+                .field("ident", ident)
+                .finish(),
             FifoTask::Flush(..) => f.debug_struct("Flush").finish(),
             FifoTask::Stop => f.debug_struct("Stop").finish(),
         }
@@ -149,6 +162,7 @@ struct S3Fifo {
     /// Minimum interval to update `FileSegmentQueueInfo.freq`.
     freq_update_interval: Duration,
 
+    task_tx: crossbeam::channel::Sender<FifoTask>,
     task_rx: crossbeam::channel::Receiver<FifoTask>,
 
     runtime: tokio::runtime::Handle,
@@ -163,6 +177,7 @@ impl S3Fifo {
         main_cap: i64,
         avg_item_size: i64,
         freq_update_interval: Duration,
+        task_tx: crossbeam::channel::Sender<FifoTask>,
         task_rx: crossbeam::channel::Receiver<FifoTask>,
         runtime: tokio::runtime::Handle,
         segment_data_ctx: SegmentDataContext,
@@ -179,6 +194,7 @@ impl S3Fifo {
             main_queue: Queue::new(main_cap, avg_item_size),
             ghost_queue,
             freq_update_interval,
+            task_tx,
             task_rx,
             runtime,
             segment_data_ctx,
@@ -196,6 +212,12 @@ impl S3Fifo {
                 },
                 FifoTask::GetItem { ident, cb } => {
                     cb(self.get_item(&ident));
+                }
+                FifoTask::RemovedFromMainStore(ident) => {
+                    self.post_evict_item(ident);
+                }
+                FifoTask::SavedToMainStore(ident) => {
+                    self.post_move_item_to_store(ident);
                 }
                 FifoTask::Flush(cb) => cb(self.pending_tasks()),
                 FifoTask::Stop => {
@@ -243,8 +265,8 @@ impl S3Fifo {
             // Happens when a delay evict make segment data empty but segment in main queue.
             // Then the next read will lead to segment data in mem but segment still in main
             // queue.
-            if matches!(pos, QueueItemPos::Main) && self.segment_data_ctx.is_segment_in_mem(ident) {
-                self.move_to_local_store(ident.clone());
+            if matches!(pos, QueueItemPos::Main) {
+                self.move_item_to_store(ident.clone());
             }
 
             pos
@@ -289,7 +311,7 @@ impl S3Fifo {
         debug!("fifo.insert_main"; "ident" => %ident);
 
         self.main_queue.push(ident.clone(), item);
-        self.move_to_local_store(ident.clone());
+        self.move_item_to_store(ident.clone());
 
         self.evict_main(&ident);
     }
@@ -331,30 +353,120 @@ impl S3Fifo {
             .remove_segment_data_from_mem(ident.clone())
         {
             Ok(()) => {
-                debug!("evict item: removed from mem"; "ident" => %ident);
+                debug!("evict item: done, removed from mem"; "ident" => %ident);
             }
             Err(None) => {
                 warn!("evict item: skip, not cached"; "ident" => %ident);
             }
             Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
             Err(Some(FileSegmentData::InStore)) => {
-                let task_counter = self.task_counter.clone();
-                let ctx = self.segment_data_ctx.clone();
-                self.runtime.spawn(async move {
-                    ctx.evict(&ident).await;
-                    drop(task_counter);
-                });
+                self.spawn_remove_from_main_store(ident, true);
             }
         }
     }
 
-    fn move_to_local_store(&self, ident: FileSegmentIdent) {
+    fn spawn_remove_from_main_store(&self, ident: FileSegmentIdent, for_evict: bool) {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
+        let task_tx = for_evict.then(|| self.task_tx.clone());
         self.runtime.spawn(async move {
-            ctx.move_to_local_store(ident).await;
+            match ctx.remove_from_main_store(&ident).await {
+                Ok(Some(())) => {
+                    debug!("remove from main store: done"; "ident" => %ident, "for_evict" => for_evict);
+                    if let Some(task_tx) = task_tx {
+                        if let Err(err) = task_tx.send(FifoTask::RemovedFromMainStore(ident.clone())) {
+                            warn!("remove from main store: send task failed"; "ident" => %ident, "err" => ?err);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // There should be another evict task for the same segment.
+                    warn!("remove from main store: failed, not in main store"; "ident" => %ident, "for_evict" => for_evict);
+                }
+                Err(err) => {
+                    error!("remove from main store: failed"; "ident" => %ident, "for_evict" => for_evict, "err" => ?err);
+                }
+            }
             drop(task_counter);
         });
+    }
+
+    fn post_evict_item(&self, ident: FileSegmentIdent) {
+        if let Some((_, pos)) = self.get_item_ref(&ident) {
+            warn!("post evict item: skip, segment in queue"; "ident" => ?ident, "pos" => ?pos);
+            return;
+        }
+
+        match self
+            .segment_data_ctx
+            .remove_segment_data_from_store(ident.clone())
+        {
+            Ok(()) => {
+                debug!("post evict item: done"; "ident" => ?ident);
+            }
+            Err(current) => {
+                warn!("post evict item: skip, not in store"; "ident" => ?ident, "current" => ?current);
+            }
+        }
+    }
+
+    fn move_item_to_store(&self, ident: FileSegmentIdent) {
+        match self.segment_data_ctx.get_segment_data(&ident) {
+            Some(FileSegmentData::InMem(bytes)) => {
+                self.spawn_save_to_main_store(ident, bytes);
+            }
+            Some(FileSegmentData::InStore) => {
+                debug!("move item: skip, already in main store"; "ident" => %ident);
+            }
+            None => {
+                warn!("move item: skip, not cached"; "ident" => %ident);
+            }
+        }
+    }
+
+    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
+        let task_counter = self.task_counter.clone();
+        let ctx = self.segment_data_ctx.clone();
+        let task_tx = self.task_tx.clone();
+        self.runtime.spawn(async move {
+            match ctx.save_to_main_store(&ident, bytes).await {
+                Ok(()) => {
+                    debug!("save to main store: done"; "ident" => %ident);
+                }
+                Err(err) => {
+                    // The main store is full ?
+                    // Still notify to remove data from memory. Otherwise, the memory usage would be
+                    // exceeded.
+                    // `read_segment` can handle the scene that segment is not existed in main
+                    // store.
+                    error!("save to main store: failed"; "ident" => %ident, "err" => ?err);
+                }
+            }
+            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident.clone())) {
+                warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
+            }
+            drop(task_counter);
+        });
+    }
+
+    fn post_move_item_to_store(&self, ident: FileSegmentIdent) {
+        match self
+            .segment_data_ctx
+            .set_segment_data_from_mem_to_store(ident.clone())
+        {
+            Ok(()) => {
+                debug!("post move item: done"; "ident" => %ident);
+            }
+            Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
+            Err(Some(FileSegmentData::InStore)) => {
+                warn!("post move item: duplicated, already in store"; "ident" => %ident);
+            }
+            Err(None) => {
+                // Aggressively remove from main store, as disk usage is more important.
+                warn!("move item: skip, segment has been evicted"; "ident" => %ident);
+                self.spawn_remove_from_main_store(ident, false);
+            }
+        }
     }
 
     fn pending_tasks(&self) -> usize {

@@ -653,109 +653,16 @@ pub(crate) struct SegmentDataContext {
 }
 
 impl SegmentDataContext {
-    pub(crate) async fn evict(&self, ident: &FileSegmentIdent) {
-        info!("evict"; "ident" => %ident);
-
-        let prev = self.segments.remove_segment(ident);
-        match prev {
-            None => {
-                warn!("evict: skip, not cached"; "ident" => %ident);
-            }
-            Some(FileSegmentData::InMem(_)) => {
-                debug!("evict: removed from mem"; "ident" => %ident);
-            }
-            Some(FileSegmentData::InStore) => {
-                // NOTE: there will be chances that another thread just get segment from
-                // remote and save to local store, and then remove by the following dropping
-                // segment. But it's not a problem as `read_segment` can handle this scene.
-                match self
-                    .main_store
-                    .remove(ident.file_id, &ident.local_filename())
-                    .await
-                {
-                    Ok(Some(())) => {
-                        debug!("evict: removed from local store"; "ident" => %ident);
-                    }
-                    Ok(None) => {
-                        warn!("evict: segment not in store"; "ident" => %ident);
-                    }
-                    Err(err) => {
-                        warn!("evict: remove segment file failed";
-                                "ident" => %ident,
-                                "err" => ?err);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) async fn move_to_local_store(&self, ident: FileSegmentIdent) {
-        info!("move item"; "ident" => %ident);
-        let segment_data = self.segments.get_segment(&ident);
-        match segment_data {
-            None => {
-                warn!("move item: skip, not cached"; "ident" => %ident);
-            }
-            Some(FileSegmentData::InMem(data)) => {
-                let res = self
-                    .main_store
-                    .save(ident.file_id, &ident.local_filename(), data)
-                    .await;
-                if let Err(err) = res {
-                    // The local store is full ?
-                    // TODO: revert the occupied capacity in fifo.
-                    error!("save segment to local failed"; "ident" => %ident, "err" => ?err);
-
-                    debug_assert!(
-                        false,
-                        "save segment to local failed, ident: {:?}, err: {:?}",
-                        ident, err
-                    );
-
-                    // Set to no cache as currently it's not able to change the position in
-                    // queue. Otherwise, the segment would be in memory unexpectedly, and the
-                    // capacity would be exceeded.
-                    self.segments.remove_segment(&ident);
-                } else {
-                    match self.set_segment_data_from_mem_to_store(ident.clone()) {
-                        Ok(()) => {
-                            debug!("move item: done"; "ident" => %ident);
-                        }
-                        Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
-                        Err(Some(FileSegmentData::InStore)) => {
-                            info!("move item: duplicated, already in local store"; "ident" => %ident);
-                        }
-                        Err(None) => {
-                            // Aggressively remove from local store, as disk usage is more
-                            // important.
-                            warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                            if let Err(err) = self
-                                .main_store
-                                .remove(ident.file_id, &ident.local_filename())
-                                .await
-                            {
-                                error!("move item: remove failed"; "ident" => %ident, "err" => ?err);
-                            }
-                        }
-                    }
-                }
-            }
-            Some(FileSegmentData::InStore) => {
-                info!("move item: skip, already in local store"; "ident" => %ident);
-            }
-        }
-    }
-
-    pub(crate) fn is_segment_in_mem(&self, ident: &FileSegmentIdent) -> bool {
-        self.segments.is_segment_in_mem(ident)
-    }
-
     #[inline]
     pub(crate) fn set_segment_data_from_mem_to_store(
         &self,
         ident: FileSegmentIdent,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.compare_and_change_segment_data_in_mem(ident, Some(FileSegmentData::InStore))
+        self.compare_and_set_segment_data(
+            ident,
+            &FileSegmentData::IN_MEMORY,
+            Some(FileSegmentData::InStore),
+        )
     }
 
     #[inline]
@@ -763,18 +670,35 @@ impl SegmentDataContext {
         &self,
         ident: FileSegmentIdent,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.compare_and_change_segment_data_in_mem(ident, None)
+        self.compare_and_set_segment_data(ident, &FileSegmentData::IN_MEMORY, None)
     }
 
-    fn compare_and_change_segment_data_in_mem(
+    #[inline]
+    pub(crate) fn remove_segment_data_from_store(
         &self,
         ident: FileSegmentIdent,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        self.compare_and_set_segment_data(ident, &FileSegmentData::InStore, None)
+    }
+
+    fn is_pos_match(m: &FileSegmentData, n: &FileSegmentData) -> bool {
+        match (m, n) {
+            (FileSegmentData::InMem(_), FileSegmentData::InMem(_))
+            | (FileSegmentData::InStore, FileSegmentData::InStore) => true,
+            _ => false,
+        }
+    }
+
+    fn compare_and_set_segment_data(
+        &self,
+        ident: FileSegmentIdent,
+        expected: &FileSegmentData,
         segment_data: Option<FileSegmentData>,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
         match self.segments.entry(ident) {
             Entry::Occupied(mut entry) => {
                 let prev = entry.get();
-                if matches!(prev, FileSegmentData::InMem(_)) {
+                if Self::is_pos_match(prev, expected) {
                     if let Some(segment_data) = segment_data {
                         entry.insert(segment_data);
                     } else {
@@ -787,5 +711,31 @@ impl SegmentDataContext {
             }
             Entry::Vacant(_) => Err(None),
         }
+    }
+
+    #[inline]
+    pub(crate) fn get_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        self.segments.get_segment(ident)
+    }
+
+    #[inline]
+    pub(crate) async fn remove_from_main_store(
+        &self,
+        ident: &FileSegmentIdent,
+    ) -> Result<Option<()>> {
+        self.main_store
+            .remove(ident.file_id, &ident.local_filename())
+            .await
+    }
+
+    #[inline]
+    pub(crate) async fn save_to_main_store(
+        &self,
+        ident: &FileSegmentIdent,
+        bytes: Bytes,
+    ) -> Result<()> {
+        self.main_store
+            .save(ident.file_id, &ident.local_filename(), bytes)
+            .await
     }
 }
