@@ -23,7 +23,7 @@ use kvengine::{
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_txn_id_column_info,
             new_version_column_info, Schema, SchemaBuf, SchemaFile, IA_STORAGE_CLASS,
-            NULL_STORAGE_CLASS, STANDARD_STORAGE_CLASS,
+            STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
         },
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
@@ -581,6 +581,7 @@ impl SchemaManager {
                     keyspace_id, cur_schema_version, shard_stats.schema_version,
                 );
                 need_broadcast = true;
+                break;
             }
         }
         // Broadcast schema update to stores without building schema again.
@@ -657,7 +658,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
             STANDARD_STORAGE_CLASS
         }
     } else {
-        NULL_STORAGE_CLASS
+        UNSPECIFIED_STORAGE_CLASS
     };
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
@@ -971,7 +972,7 @@ mod tests {
     use kvengine::table::{
         columnar::{
             build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
-            NULL_STORAGE_CLASS,
+            UNSPECIFIED_STORAGE_CLASS,
         },
         file::LocalFile,
     };
@@ -1016,7 +1017,7 @@ mod tests {
                 txn_id_column: None,
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
-                storage_class: NULL_STORAGE_CLASS,
+                storage_class: UNSPECIFIED_STORAGE_CLASS,
             }
             .into();
             schemas.push(schema);
@@ -1032,7 +1033,7 @@ mod tests {
                 txn_id_column: None,
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
-                storage_class: NULL_STORAGE_CLASS,
+                storage_class: UNSPECIFIED_STORAGE_CLASS,
             }
             .into(),
         );

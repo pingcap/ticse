@@ -15,15 +15,14 @@ use crate::table::{
     columnar::{
         builder::{new_txn_id_column_info, new_version_column_info},
         columnar::Schema,
-        get_primary_key, SchemaBuf,
+        get_primary_key, SchemaBuf, UNSPECIFIED_STORAGE_CLASS,
     },
     file::File,
     ChecksumType, InnerKey, NO_COMPRESSION,
 };
 
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
-pub const SCHEMA_FILE_FORMAT_V1: u16 = 1;
-pub const SCHEMA_FILE_FORMAT_V2: u16 = 2;
+pub const SCHEMA_FILE_FORMAT_VER: u16 = 1;
 
 #[derive(Clone)]
 pub struct SchemaFile {
@@ -48,12 +47,12 @@ pub struct SchemaFileFooter {
 }
 
 impl SchemaFileFooter {
-    pub(crate) fn new(format_version: u16) -> Self {
+    pub(crate) fn new() -> Self {
         SchemaFileFooter {
             checksum: 0,
             checksum_type: ChecksumType::Crc32.value(),
             compression_type: NO_COMPRESSION,
-            format_version,
+            format_version: SCHEMA_FILE_FORMAT_VER,
             magic: SCHEMA_FILE_MAGIC,
         }
     }
@@ -95,10 +94,7 @@ impl SchemaFile {
         if footer.magic != SCHEMA_FILE_MAGIC {
             return Err(table::Error::InvalidMagicNumber);
         }
-        assert!(
-            footer.format_version == SCHEMA_FILE_FORMAT_V1
-                || footer.format_version == SCHEMA_FILE_FORMAT_V2
-        );
+        assert_eq!(footer.format_version, SCHEMA_FILE_FORMAT_VER);
         assert_eq!(footer.compression_type, NO_COMPRESSION);
         let checksum_type = ChecksumType::from(footer.checksum_type);
         let got_checksum = checksum_type.checksum(data);
@@ -110,7 +106,6 @@ impl SchemaFile {
         }
         let keyspace_id = data.get_u32_le();
         let schema_version = data.get_i64_le();
-        let is_format_v2 = footer.format_version == SCHEMA_FILE_FORMAT_V2;
         let mut tables = HashMap::new();
         while !data.is_empty() {
             let table_info_len = data.get_u32_le() as usize;
@@ -136,9 +131,7 @@ impl SchemaFile {
                 schema_buf.columns = columns;
                 schema_buf.pk_col_ids = pk_col_ids;
             }
-            if is_format_v2 {
-                schema_buf.storage_class = data.get_u8();
-            }
+            schema_buf.storage_class = data.get_u8();
             tables.insert(table_id, Schema::new(schema_buf));
         }
         let core = SchemaFileCore {
@@ -187,6 +180,14 @@ impl SchemaFile {
         }
         let start_table_id = decode_table_id(start_key).unwrap_or(0);
         let mut end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
+        for &table_id in self.core.tables.keys() {
+            if start_table_id <= table_id && table_id <= end_table_id {
+                let schema = self.get_table(table_id).unwrap();
+                if schema.storage_class != UNSPECIFIED_STORAGE_CLASS {
+                    return true;
+                }
+            }
+        }
         if end_key.len() >= TABLE_PREFIX_KEY_LEN
             && &end_key[TABLE_PREFIX_KEY_LEN..] < RECORD_PREFIX_SEP
         {
@@ -251,32 +252,6 @@ impl SchemaFile {
 }
 
 pub fn build_schema_file(keyspace_id: u32, schema_version: i64, tables: Vec<Schema>) -> Vec<u8> {
-    build_schema_file_v1(keyspace_id, schema_version, tables)
-}
-
-pub fn build_schema_file_v1(keyspace_id: u32, schema_version: i64, tables: Vec<Schema>) -> Vec<u8> {
-    let mut data = Vec::new();
-    data.put_u32_le(keyspace_id);
-    data.put_i64_le(schema_version);
-    for schema in &tables {
-        let mut columns = Vec::with_capacity(schema.columns.len() + 1);
-        columns.extend_from_slice(&schema.columns);
-        columns.push(schema.handle_column.clone());
-        let mut table_info = TableInfo::new();
-        table_info.set_table_id(schema.table_id);
-        table_info.set_columns(protobuf::RepeatedField::from_vec(columns));
-        let table_info_data = table_info.write_to_bytes().unwrap();
-        data.put_u32_le(table_info_data.len() as u32);
-        data.extend_from_slice(&table_info_data);
-    }
-    let mut footer = SchemaFileFooter::new(SCHEMA_FILE_FORMAT_V1);
-    let checksum_type = ChecksumType::Crc32;
-    footer.checksum = checksum_type.checksum(&data);
-    footer.write_to(&mut data);
-    data
-}
-
-pub fn build_schema_file_v2(keyspace_id: u32, schema_version: i64, tables: Vec<Schema>) -> Vec<u8> {
     let mut data = Vec::new();
     data.put_u32_le(keyspace_id);
     data.put_i64_le(schema_version);
@@ -294,7 +269,7 @@ pub fn build_schema_file_v2(keyspace_id: u32, schema_version: i64, tables: Vec<S
         data.extend_from_slice(&table_info_data);
         data.put_u8(schema.storage_class);
     }
-    let mut footer = SchemaFileFooter::new(SCHEMA_FILE_FORMAT_V2);
+    let mut footer = SchemaFileFooter::new();
     let checksum_type = ChecksumType::Crc32;
     footer.checksum = checksum_type.checksum(&data);
     footer.write_to(&mut data);
@@ -313,7 +288,7 @@ mod tests {
     use crate::table::{
         columnar::{
             builder::{new_common_handle_column_info, new_int_handle_column_info},
-            IA_STORAGE_CLASS, NULL_STORAGE_CLASS, STANDARD_STORAGE_CLASS,
+            IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
         },
         file::InMemFile,
     };
@@ -331,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_file() {
+    fn test_schema_file_with_columnar() {
         let keyspace_id = 1;
         let schema_version = 1234i64;
         let schema_1 = Schema::new(SchemaBuf {
@@ -342,7 +317,7 @@ mod tests {
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
-            storage_class: 0,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schema_2 = Schema::new(SchemaBuf {
             table_id: 20,
@@ -352,7 +327,7 @@ mod tests {
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
-            storage_class: 0,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schemas = vec![schema_1, schema_2];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
@@ -429,6 +404,215 @@ mod tests {
     }
 
     #[test]
+    fn test_schema_file_with_storage_class() {
+        let keyspace_id = 1;
+        let schema_version = 1234i64;
+        let mut schema_buf_1 = SchemaBuf::default();
+        schema_buf_1.table_id = 10;
+        schema_buf_1.storage_class = IA_STORAGE_CLASS;
+        let schema_1 = Schema::new(schema_buf_1);
+        let mut schema_buf_2 = SchemaBuf::default();
+        schema_buf_2.table_id = 20;
+        schema_buf_2.storage_class = STANDARD_STORAGE_CLASS;
+        let schema_2 = Schema::new(schema_buf_2);
+        let schemas = vec![schema_1, schema_2];
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
+        let file = Arc::new(InMemFile::new(100, data.into()));
+        let schema_file = SchemaFile::open(file).unwrap();
+        assert_eq!(&schemas[0], schema_file.get_table(10).unwrap());
+        assert_eq!(&schemas[1], schema_file.get_table(20).unwrap());
+        assert_eq!(schema_version, schema_file.get_version());
+
+        for case in vec![
+            OverlapCase {
+                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                end_key: encode_meta_key(keyspace_id, b"def"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 19, true, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 21, false, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_meta_key(keyspace_id, b"abc"),
+                end_key: encode_meta_key(keyspace_id, b"def"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_meta_key(keyspace_id, b"abc"),
+                end_key: encode_table_key(keyspace_id, 13, true, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 9, true, b""),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 10, false, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 10, true, b""),
+                end_key: encode_table_key(keyspace_id, 13, false, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 10, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 10, false, b"123"),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 10, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 10, true, b"123"),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 10, true, b"012"),
+                end_key: encode_table_key(keyspace_id, 10, true, b"123"),
+                overlap: true,
+            },
+        ] {
+            assert_eq!(
+                schema_file.overlap(&case.start_key, &case.end_key, keyspace_id),
+                case.overlap,
+                "{:?}",
+                case
+            );
+        }
+    }
+
+    #[test]
+    fn test_schema_file_with_columnar_and_storage_class() {
+        let keyspace_id = 1;
+        let schema_version = 1234i64;
+        let schema_1 = Schema::new(SchemaBuf {
+            table_id: 10,
+            with_columnar: true,
+            handle_column: new_common_handle_column_info(),
+            version_column: new_version_column_info(),
+            txn_id_column: Some(new_txn_id_column_info()),
+            columns: vec![new_column_info(3, true), new_column_info(4, false)],
+            pk_col_ids: vec![],
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
+        });
+        let schema_2 = Schema::new(SchemaBuf {
+            table_id: 20,
+            with_columnar: true,
+            handle_column: new_int_handle_column_info(),
+            version_column: new_version_column_info(),
+            txn_id_column: Some(new_txn_id_column_info()),
+            columns: vec![new_column_info(3, false), new_column_info(4, true)],
+            pk_col_ids: vec![],
+            storage_class: STANDARD_STORAGE_CLASS,
+        });
+        let mut schema_buf_3 = SchemaBuf::default();
+        schema_buf_3.table_id = 30;
+        schema_buf_3.storage_class = IA_STORAGE_CLASS;
+        let schema_3 = Schema::new(schema_buf_3);
+        let schemas = vec![schema_1, schema_2, schema_3];
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
+        let file = Arc::new(InMemFile::new(100, data.into()));
+        let schema_file = SchemaFile::open(file).unwrap();
+        assert_eq!(&schemas[0], schema_file.get_table(10).unwrap());
+        assert_eq!(&schemas[1], schema_file.get_table(20).unwrap());
+        assert_eq!(&schemas[2], schema_file.get_table(30).unwrap());
+        assert_eq!(schema_version, schema_file.get_version());
+
+        for case in vec![
+            OverlapCase {
+                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                end_key: encode_meta_key(keyspace_id, b"def"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 29, true, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 31, false, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_meta_key(keyspace_id, b"abc"),
+                end_key: encode_meta_key(keyspace_id, b"def"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_meta_key(keyspace_id, b"abc"),
+                end_key: encode_table_key(keyspace_id, 23, true, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 11, false, b""),
+                end_key: encode_table_key(keyspace_id, 19, true, b""),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 11, true, b""),
+                end_key: encode_table_key(keyspace_id, 20, false, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 20, true, b""),
+                end_key: encode_table_key(keyspace_id, 23, false, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 19, true, b"012"),
+                end_key: encode_table_key(keyspace_id, 19, true, b"123"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 20, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 20, false, b"123"),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 20, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 20, true, b"123"),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 20, true, b"012"),
+                end_key: encode_table_key(keyspace_id, 20, true, b"123"),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 21, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 21, false, b"123"),
+                overlap: false,
+            },
+        ] {
+            assert_eq!(
+                schema_file.overlap(&case.start_key, &case.end_key, keyspace_id),
+                case.overlap,
+                "{:?}",
+                case
+            );
+        }
+    }
+
+    #[test]
     fn test_contains_schema() {
         let keyspace_id = 1;
         let schema_version = 1234i64;
@@ -440,7 +624,7 @@ mod tests {
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
-            storage_class: 0,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schema_2 = Schema::new(SchemaBuf {
             table_id: 20,
@@ -450,7 +634,7 @@ mod tests {
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
-            storage_class: 0,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schema_3 = Schema::new(SchemaBuf {
             table_id: 30,
@@ -460,7 +644,7 @@ mod tests {
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
-            storage_class: 0,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schemas = vec![schema_1.clone(), schema_2.clone()];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
@@ -473,77 +657,6 @@ mod tests {
         assert!(schema_file.contains(&single_schema));
         let more_schema = vec![schema_1, schema_2, schema_3];
         assert!(!schema_file.contains(&more_schema));
-    }
-
-    #[test]
-    fn test_schema_file_format() {
-        let keyspace_id = 1;
-        let schema_version = 1234i64;
-        let schema_1 = Schema::new(SchemaBuf {
-            table_id: 10,
-            with_columnar: true,
-            handle_column: new_common_handle_column_info(),
-            version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
-            columns: vec![new_column_info(3, true), new_column_info(4, false)],
-            pk_col_ids: vec![],
-            storage_class: NULL_STORAGE_CLASS,
-        });
-        let schema_2 = Schema::new(SchemaBuf {
-            table_id: 20,
-            with_columnar: true,
-            handle_column: new_int_handle_column_info(),
-            version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
-            columns: vec![new_column_info(3, false), new_column_info(4, true)],
-            pk_col_ids: vec![],
-            storage_class: STANDARD_STORAGE_CLASS,
-        });
-        let schema_3 = Schema::new(SchemaBuf {
-            table_id: 30,
-            with_columnar: true,
-            handle_column: new_int_handle_column_info(),
-            version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
-            columns: vec![new_column_info(3, false), new_column_info(4, true)],
-            pk_col_ids: vec![],
-            storage_class: IA_STORAGE_CLASS,
-        });
-        let schemas_v1 = vec![schema_1.clone(), schema_2.clone(), schema_3.clone()];
-        let data_v1 = build_schema_file_v1(keyspace_id, schema_version, schemas_v1.clone());
-        let file_v1 = Arc::new(InMemFile::new(101, data_v1.into()));
-        let schema_file_v1 = SchemaFile::open(file_v1).unwrap();
-        let mut schema_buf_1_v1 = schema_1.to_schema_buf();
-        schema_buf_1_v1.storage_class = 0;
-        let mut schema_buf_2_v1 = schema_2.to_schema_buf();
-        schema_buf_2_v1.storage_class = 0;
-        let mut schema_buf_3_v1 = schema_3.to_schema_buf();
-        schema_buf_3_v1.storage_class = 0;
-        assert_eq!(
-            schema_file_v1.get_table(10).unwrap(),
-            &Schema::new(schema_buf_1_v1)
-        );
-        assert_eq!(
-            schema_file_v1.get_table(20).unwrap(),
-            &Schema::new(schema_buf_2_v1)
-        );
-        assert_eq!(
-            schema_file_v1.get_table(30).unwrap(),
-            &Schema::new(schema_buf_3_v1)
-        );
-        let mut schema_buf_4 = SchemaBuf::default();
-        schema_buf_4.table_id = 40;
-        schema_buf_4.storage_class = STANDARD_STORAGE_CLASS;
-        let schema_4 = Schema::new(schema_buf_4);
-        let mut schema_buf_5 = SchemaBuf::default();
-        schema_buf_5.table_id = 50;
-        schema_buf_5.storage_class = IA_STORAGE_CLASS;
-        let schema_5 = Schema::new(schema_buf_5);
-        let schemas_v2 = vec![schema_1, schema_2, schema_3, schema_4, schema_5];
-        let data_v2 = build_schema_file_v2(keyspace_id, schema_version + 100, schemas_v2.clone());
-        let file_v2 = Arc::new(InMemFile::new(102, data_v2.into()));
-        let schema_file_v2 = SchemaFile::open(file_v2).unwrap();
-        assert!(schema_file_v2.contains(&schemas_v2));
     }
 
     #[derive(Debug)]

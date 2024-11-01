@@ -18,7 +18,8 @@ use kvengine::{
         columnar,
         columnar::{
             build_schema_file, new_int_handle_column_info, new_txn_id_column_info,
-            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf, NULL_STORAGE_CLASS,
+            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
+            UNSPECIFIED_STORAGE_CLASS,
         },
         sstable::BlockCache,
     },
@@ -625,7 +626,7 @@ fn build_schemas(table_ids: Vec<i64>) -> Vec<Schema> {
             txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![c1, c2],
             pk_col_ids: vec![],
-            storage_class: NULL_STORAGE_CLASS,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         }
         .into();
         schemas.push(schema);

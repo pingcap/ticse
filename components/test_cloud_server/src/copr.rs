@@ -48,6 +48,7 @@ pub fn build_schema(ddl: &str) -> Schema {
     }
     let mut schema_buf = SchemaBuf::default();
     schema_buf.table_id = tbl_id;
+    schema_buf.with_columnar = true;
     let mut pk_is_handle = false;
     if pk_ids.is_empty() {
         schema_buf.handle_column = new_int_handle_column_info();

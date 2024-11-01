@@ -23,7 +23,7 @@ pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
 pub(crate) const TXN_ID_COL_ID: i32 = -1034;
 
-pub const NULL_STORAGE_CLASS: u8 = 0;
+pub const UNSPECIFIED_STORAGE_CLASS: u8 = 0;
 pub const STANDARD_STORAGE_CLASS: u8 = 1;
 pub const IA_STORAGE_CLASS: u8 = 2;
 
