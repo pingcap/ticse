@@ -3,11 +3,12 @@
 // TODO: remote this
 #![allow(dead_code)]
 
-use std::{ops, path::PathBuf, sync::Arc, time::Duration};
+use std::{cmp, ops, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use dashmap::mapref::entry::Entry;
+use dashmap::{mapref::entry::Entry, DashSet};
 use engine_traits::GetObjectOptions;
+use tokio::sync::mpsc;
 
 use crate::{
     dfs::{FileType, S3Fs},
@@ -100,6 +101,7 @@ impl IaManager {
             runtime,
             main_store,
             segments,
+            loading_footers: Default::default(),
             footers: Default::default(),
             fifo,
         });
@@ -107,6 +109,70 @@ impl IaManager {
         let mgr = Self { core };
         mgr.init().await?;
         Ok(mgr)
+    }
+
+    pub async fn prepare_footers(
+        &self,
+        files: &[(u64 /* file_id */, FileType)],
+        concurrency: usize,
+    ) -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(cmp::min(concurrency, files.len()));
+        let mut errs: Vec<Error> = vec![];
+        let mut msg_count: usize = 0;
+        for &(file_id, ftype) in files {
+            if self.footers.contains(&file_id) {
+                continue;
+            }
+
+            let mgr = self.clone();
+            let task = async move {
+                let _guard = mgr.loading_footers.get_locked(file_id).await;
+                if mgr.footers.contains(&file_id) {
+                    return Ok(());
+                }
+
+                let (footer, total_size) = mgr.read_footer_from_remote(file_id, ftype).await?;
+                let footer_info = FooterInfo {
+                    file_id,
+                    ftype,
+                    file_total_size: total_size,
+                };
+                footer_info
+                    .save_to_local(mgr.get_footer_store().as_ref(), &footer)
+                    .await?;
+                mgr.footers.insert(file_id);
+                Ok(())
+            };
+            let tx = tx.clone();
+            self.runtime.spawn(async move {
+                let res = task.await;
+                if let Err(err) = tx.send(res).await {
+                    warn!("prepare footers: send error"; "file_id" => file_id, "err" => ?err);
+                }
+            });
+            msg_count += 1;
+
+            if msg_count >= concurrency {
+                let res = rx.recv().await.unwrap();
+                if let Err(err) = res {
+                    errs.push(err);
+                }
+                msg_count -= 1;
+            }
+        }
+
+        for _ in 0..msg_count {
+            let res = rx.recv().await.unwrap();
+            if let Err(err) = res {
+                errs.push(err);
+            }
+        }
+
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::IaMgr(format!("prepare footers failed: {:?}", errs)))
+        }
     }
 }
 
@@ -117,7 +183,9 @@ pub struct IaManagerCore {
     main_store: Arc<dyn LocalStore>,
 
     segments: Arc<LocalSegmentMap>,
-    footers: GuardMap<u64 /* file_id */, Option<FooterInfo>>,
+
+    loading_footers: GuardMap<u64 /* file_id */, ()>,
+    footers: DashSet<u64 /* file_id */>,
 
     fifo: S3FifoHandle,
 }
@@ -134,12 +202,15 @@ impl IaManagerCore {
     async fn init_footers(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(file_id) = FooterInfo::parse_local_filename(&k) {
-                let (footer_info, _) =
-                    FooterInfo::read_from_local(self.main_store.as_ref(), file_id).await?;
-                self.footers.get_locked(file_id).await.replace(footer_info);
+                self.footers.insert(file_id);
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn get_footer_store(&self) -> &Arc<dyn LocalStore> {
+        &self.main_store
     }
 
     async fn read_footer(
@@ -147,64 +218,34 @@ impl IaManagerCore {
         file_id: u64,
         ftype: FileType,
     ) -> Result<(Bytes, u64 /* total_size */)> {
-        let mut guard = self.footers.get_locked(file_id).await;
-        if let Some(footer_info) = guard.clone() {
-            match FooterInfo::read_from_local(self.main_store.as_ref(), footer_info.file_id).await {
-                Ok((local_info, footer)) => {
-                    debug_assert_eq!(local_info, footer_info);
-                    Ok((footer, footer_info.file_total_size))
-                }
-                Err(err) => {
-                    error!("read footer from local failed"; "file_id" => file_id, "err" => ?err);
-                    let _ = self.drop_footer_from_local(file_id).await;
-                    Err(err)
-                }
+        if !self.footers.contains(&file_id) {
+            return Err(Error::IaMgr(format!(
+                "footer not prepared: file_id: {file_id}, ftype: {ftype:?}"
+            )));
+        };
+
+        match FooterInfo::read_from_local(self.get_footer_store().as_ref(), file_id).await {
+            Ok((footer_info, footer)) => Ok((footer, footer_info.file_total_size)),
+            Err(err) => {
+                error!("read footer: failed"; "file_id" => file_id, "err" => ?err);
+                let _ = self.drop_footer_from_local(file_id).await;
+                Err(err)
             }
-        } else {
-            let (footer, total_size) = self.read_footer_from_remote(file_id, ftype).await?;
-            if footer.len() != ftype.footer_size() {
-                return Err(Error::Other(format!(
-                    "invalid footer size, expect {}, got {}, file_id {}, footer {:?}",
-                    ftype.footer_size(),
-                    footer.len(),
-                    file_id,
-                    footer,
-                )));
-            }
-            let footer_info = FooterInfo {
-                file_id,
-                ftype,
-                file_total_size: total_size,
-            };
-            if let Err(err) = footer_info
-                .save_to_local(self.main_store.as_ref(), &footer)
-                .await
-            {
-                error!("save footer to local failed"; "file_id" => file_id, "err" => ?err);
-                debug_assert!(false);
-            } else {
-                *guard = Some(footer_info);
-            }
-            Ok((footer, total_size))
         }
     }
 
     /// Use when meet error on opening/reading local footer.
     async fn drop_footer_from_local(&self, file_id: u64) -> Result<()> {
-        let mut guard = self.footers.get_locked(file_id).await;
-        if guard.is_some() {
-            let res = FooterInfo::drop_from_local(file_id, self.main_store.as_ref()).await;
-            *guard = None;
-
-            match res {
+        if self.footers.remove(&file_id).is_some() {
+            match FooterInfo::drop_from_local(file_id, self.get_footer_store().as_ref()).await {
                 Ok(Some(())) => Ok(()),
                 Ok(None) => {
-                    warn!("drop footer from local failed: not existed";
+                    warn!("drop footer: failed, not existed";
                         "file_id" => file_id);
                     Ok(())
                 }
                 Err(err) => {
-                    warn!("drop footer from local failed";
+                    warn!("drop footer: failed";
                         "file_id" => file_id,
                         "err" => ?err);
                     Err(err)
@@ -230,7 +271,20 @@ impl IaManagerCore {
             .s3fs
             .get_object_ext(file_key, filename, opts, true)
             .await?;
-        Ok((footer, total_size.unwrap()))
+
+        let total_size = total_size.unwrap();
+        if footer.len() != ftype.footer_size() {
+            return Err(Error::IaMgr(format!(
+                "invalid footer size, expect {}, got {}, file_id {}, footer {:?}, total_size {}",
+                ftype.footer_size(),
+                footer.len(),
+                file_id,
+                footer,
+                total_size,
+            )));
+        }
+
+        Ok((footer, total_size))
     }
 
     #[cfg(any(test, feature = "testexport"))]
