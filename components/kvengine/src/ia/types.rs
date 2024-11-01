@@ -83,10 +83,11 @@ impl fmt::Debug for FileSegmentData {
     }
 }
 
-impl FileSegmentData {
-    pub const IN_MEMORY: Self = FileSegmentData::InMem(Bytes::new());
+lazy_static::lazy_static! {
+    pub static ref FILE_SEGMENT_DATA_IN_MEMORY: FileSegmentData = FileSegmentData::InMem(Bytes::new());
 }
 
+#[derive(Default)]
 pub(crate) struct LocalSegmentMap {
     core: DashMap<FileSegmentIdent, FileSegmentData>,
 }
@@ -96,14 +97,6 @@ impl ops::Deref for LocalSegmentMap {
 
     fn deref(&self) -> &Self::Target {
         &self.core
-    }
-}
-
-impl Default for LocalSegmentMap {
-    fn default() -> Self {
-        Self {
-            core: DashMap::default(),
-        }
     }
 }
 

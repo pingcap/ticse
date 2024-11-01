@@ -262,14 +262,12 @@ impl S3Fifo {
             }
 
             pos
+        } else if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(ident) {
+            self.insert_main(ident.clone());
+            QueueItemPos::Main
         } else {
-            if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(&ident) {
-                self.insert_main(ident.clone());
-                QueueItemPos::Main
-            } else {
-                self.insert_small(ident.clone());
-                QueueItemPos::Small
-            }
+            self.insert_small(ident.clone());
+            QueueItemPos::Small
         };
         Ok(pos)
     }
