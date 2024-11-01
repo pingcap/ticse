@@ -568,22 +568,22 @@ mod benches {
 
     #[bench]
     fn bench_s3fifo_st_1(b: &mut test::Bencher) {
-        bench_s3fifo_st_impl(b, 100, 900, 100000, 1000, 1);
+        bench_s3fifo_st_impl(b, 100, 900, 100000, 10000, 1);
     }
 
     #[bench]
     fn bench_s3fifo_st_8(b: &mut test::Bencher) {
-        bench_s3fifo_st_impl(b, 100, 900, 100000, 1000, 8);
+        bench_s3fifo_st_impl(b, 100, 900, 100000, 10000, 8);
     }
 
     #[bench]
     fn bench_s3fifo_mt_1(b: &mut test::Bencher) {
-        bench_s3fifo_mt_impl(b, 100, 900, 100000, 1000, 1);
+        bench_s3fifo_mt_impl(b, 100, 900, 100000, 10000, 1);
     }
 
     #[bench]
     fn bench_s3fifo_mt_8(b: &mut test::Bencher) {
-        bench_s3fifo_mt_impl(b, 100, 900, 100000, 1000, 8);
+        bench_s3fifo_mt_impl(b, 100, 900, 100000, 10000, 8);
     }
 
     fn bench_s3fifo_st_impl(
@@ -606,7 +606,9 @@ mod benches {
         ));
 
         let mut access_seqs = vec![];
-        access_seqs.resize_with(concurrency, || generate_access_seq(data_range, data_count));
+        access_seqs.resize_with(concurrency, || {
+            generate_access_seq(data_range, data_count / concurrency)
+        });
 
         b.iter(|| {
             let mut handles = Vec::with_capacity(concurrency);
@@ -653,7 +655,9 @@ mod benches {
         ));
 
         let mut access_seqs = vec![];
-        access_seqs.resize_with(concurrency, || generate_access_seq(data_range, data_count));
+        access_seqs.resize_with(concurrency, || {
+            generate_access_seq(data_range, data_count / concurrency)
+        });
 
         b.iter(|| {
             let mut handles = Vec::with_capacity(concurrency);
