@@ -266,7 +266,7 @@ impl S3Fifo {
 
             pos
         } else if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(ident) {
-            self.insert_main(ident.clone(), None);
+            self.insert_main(ident.clone());
             QueueItemPos::Main
         } else {
             self.insert_small(ident.clone());
@@ -276,7 +276,7 @@ impl S3Fifo {
     }
 
     fn insert_small(&mut self, ident: FileSegmentIdent) {
-        self.small_queue.push(ident.clone(), None);
+        self.small_queue.push(ident.clone());
         self.evict_small(&ident);
     }
 
@@ -292,7 +292,8 @@ impl S3Fifo {
                 "queue_item" => ?queue_item,
                 "for" => %ident);
             if queue_item.freq() > 1 {
-                self.insert_main(tail.clone(), Some(queue_item));
+                // Item meta is cleared when move to main queue.
+                self.insert_main(tail.clone());
             } else {
                 self.insert_ghost(tail.clone());
                 self.evict_item(tail);
@@ -300,10 +301,10 @@ impl S3Fifo {
         }
     }
 
-    fn insert_main(&mut self, ident: FileSegmentIdent, item: Option<QueueItemMeta>) {
+    fn insert_main(&mut self, ident: FileSegmentIdent) {
         debug!("fifo.insert_main"; "ident" => %ident);
 
-        self.main_queue.push(ident.clone(), item);
+        self.main_queue.push(ident.clone());
         self.move_item_to_store(ident.clone());
 
         self.evict_main(&ident);
@@ -312,19 +313,15 @@ impl S3Fifo {
     fn evict_main(&mut self, ident: &FileSegmentIdent) {
         debug!("fifo.evict_main"; "for" => %ident);
         while self.main_queue.is_oversize() {
-            let Some((tail, queue_item)) = self.main_queue.pop() else {
+            let Some((tail, queue_item)) = self.main_queue.pop_with_zero_freq() else {
                 break;
             };
+            debug_assert_eq!(queue_item.freq(), 0);
             debug!("fifo.evict_tail (main)";
                 "tail" => %tail,
                 "queue_item" => ?queue_item,
                 "for" => %ident);
-            if queue_item.freq() > 0 {
-                queue_item.freq_desc();
-                self.main_queue.push(tail, Some(queue_item));
-            } else {
-                self.evict_item(tail);
-            };
+            self.evict_item(tail);
         }
     }
 
@@ -522,22 +519,34 @@ impl Queue {
         self.items.get(ident)
     }
 
-    fn push(&mut self, ident: FileSegmentIdent, item_opt: Option<QueueItemMeta>) {
+    fn push(&mut self, ident: FileSegmentIdent) {
         self.total_size += ident.size() as i64;
-        self.items
-            .insert(ident.clone(), item_opt.unwrap_or_default());
+        self.items.insert(ident.clone(), QueueItemMeta::default());
         self.queue.push_back(ident);
     }
 
     fn pop(&mut self) -> Option<(FileSegmentIdent, QueueItemMeta)> {
-        let tail = self.queue.pop_front();
-        if let Some(ident) = tail {
-            self.total_size -= ident.size() as i64;
-            let item = self.items.remove(&ident).unwrap();
-            Some((ident, item))
-        } else {
-            None
+        let ident = self.queue.pop_front()?;
+        self.total_size -= ident.size() as i64;
+        let item = self.items.remove(&ident).unwrap();
+        Some((ident, item))
+    }
+
+    /// Pop item with `freq == 0`. Other items will decrease freq and push to
+    /// queue again.
+    fn pop_with_zero_freq(&mut self) -> Option<(FileSegmentIdent, QueueItemMeta)> {
+        while let Some(ident) = self.queue.pop_front() {
+            let item = self.items.get(&ident).unwrap();
+            if item.freq() > 0 {
+                item.freq_desc();
+                self.queue.push_back(ident);
+            } else {
+                self.total_size -= ident.size() as i64;
+                let item = self.items.remove(&ident).unwrap();
+                return Some((ident, item));
+            }
         }
+        None
     }
 
     fn is_oversize(&self) -> bool {
