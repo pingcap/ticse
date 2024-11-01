@@ -727,4 +727,12 @@ impl SegmentDataContext {
             .save(ident.file_id, &ident.local_filename(), bytes)
             .await
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self {
+            main_store: Arc::new(LocalMemoryStore::default()),
+            segments: Arc::new(LocalSegmentMap::default()),
+        }
+    }
 }
