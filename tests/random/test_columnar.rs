@@ -1,0 +1,434 @@
+// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{sync::atomic::Ordering::Relaxed, time::Duration};
+
+use anyhow::{Context, Result};
+use futures::future::join_all;
+use rand::prelude::*;
+use sqlx::{
+    types::{
+        chrono::{NaiveDate, NaiveDateTime, NaiveTime},
+        BigDecimal,
+    },
+    Column, MySql, Pool, Row, TypeInfo,
+};
+use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
+use tikv_util::{error, info, time::Instant};
+
+use crate::{
+    sql_util::{is_db_error_retryable, DEADLOCK_ERR_MSG},
+    COLUMNAR_INSERT_COUNTER, COLUMNAR_RETRY_COUNTER,
+};
+
+const COLUMNAR_DB_NAME: &str = "columnar_db";
+const COLUMNAR_TABLE_NAME: &str = "columnar_table";
+const WORKLOAD_CONCURRENCY: usize = 2;
+
+const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) async fn prepare_columnar(
+    tc: TidbCluster,
+    keyspace_manager: KeyspaceManager,
+    keyspace_id: u32,
+) {
+    let keyspace_name = keyspace_manager
+        .get_keyspace_meta(keyspace_id)
+        .unwrap()
+        .name();
+    let tag = format!("bank-{}[{}]", keyspace_id, keyspace_name);
+    let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
+    let params = tc.tidb.conn_params(tidb_idx);
+
+    let conn_string = params.conn_string("test");
+    let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+
+    info!("{} prepare columnar table", tag);
+
+    let decimal_precision: u8 = rand::random::<u8>() % 65;
+    let decimal_points: u8 = rand::random::<u8>() % (65 - decimal_precision);
+
+    let sqls = vec![
+        format!("drop database if exists `{COLUMNAR_DB_NAME}`"),
+        format!("create database `{COLUMNAR_DB_NAME}`"),
+        format!(
+            "create table `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` \
+            (id INT AUTO_INCREMENT PRIMARY KEY, \
+            int_col INT, \
+            tinyint_col TINYINT, \
+            smallint_col SMALLINT, \
+            mediumint_col MEDIUMINT, \
+            bigint_col BIGINT, \
+            float_col FLOAT, \
+            double_col DOUBLE, \
+            decimal_col DECIMAL({decimal_precision}, {decimal_points}), \
+            date_col DATE, \
+            datetime_col DATETIME, \
+            timestamp_col TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
+            time_col TIME, \
+            year_col YEAR, \
+            char_col CHAR(10), \
+            varchar_col VARCHAR(255), \
+            text_col TEXT, \
+            mediumtext_col MEDIUMTEXT, \
+            longtext_col LONGTEXT, \
+            binary_col BINARY(16), \
+            varbinary_col VARBINARY(255), \
+            blob_col BLOB, \
+            mediumblob_col MEDIUMBLOB, \
+            longblob_col LONGBLOB, \
+            enum_col ENUM('enum-1', 'enum-2', 'enum-3'), \
+            set_col SET('set-1', 'set-2', 'set-3'), \
+            bool_col BOOLEAN, \
+            json_col JSON, \
+            not_null_col VARCHAR(255) NOT NULL, \
+            default_col INT DEFAULT 100) COMMENT='columnar_engine'"
+        ),
+        // We should set tiflash replica to enable tidb plan tiflash replica.
+        format!("alter table `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` set tiflash replica 1"),
+    ];
+
+    for sql in sqls {
+        info!("{} prepare columnar table: executing sql", tag; "sql" => &sql);
+        sqlx::query(&sql).execute(&pool).await.unwrap();
+    }
+
+    wait_columnar_replicas_available(
+        &tag,
+        &pool,
+        COLUMNAR_DB_NAME,
+        COLUMNAR_TABLE_NAME,
+        COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
+    )
+    .await;
+}
+
+pub(crate) async fn run_columnar_workload(
+    tc: TidbCluster,
+    keyspace_manager: KeyspaceManager,
+    keyspace_id: u32,
+    timeout: Duration,
+) {
+    info!("run workload with columnar");
+    let keyspace_name = keyspace_manager
+        .get_keyspace_meta(keyspace_id)
+        .unwrap()
+        .name();
+    let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
+    let params = tc.tidb.conn_params(tidb_idx);
+    let conn_string = params.conn_string(COLUMNAR_DB_NAME);
+    let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+
+    let mut handles = Vec::with_capacity(WORKLOAD_CONCURRENCY);
+    for tid in 0..WORKLOAD_CONCURRENCY {
+        let pool = pool.clone();
+        let handle = tokio::spawn(async move {
+            let tag = format!("columnar-{}-{}", keyspace_id, tid);
+            let start_time = Instant::now();
+            while start_time.saturating_elapsed() < timeout {
+                let sqls = generate_insert_sqls(32);
+                let ok = insert_random_records(&tag, &pool, &sqls)
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("{} columnar insert error: {:?}", tag, err);
+                    });
+                if ok {
+                    COLUMNAR_INSERT_COUNTER.fetch_add(1, Relaxed);
+                } else {
+                    COLUMNAR_RETRY_COUNTER.fetch_add(1, Relaxed);
+                }
+            }
+        });
+        handles.push(handle);
+    }
+
+    let pool_copy = pool.clone();
+    handles.push(tokio::spawn(async move {
+        let start_time = Instant::now();
+        while start_time.saturating_elapsed() < timeout {
+            verify_data(&pool_copy, false).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }));
+
+    join_all(handles).await;
+
+    verify_data(&pool, true).await.unwrap();
+}
+
+fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
+    let real_len = if is_var { rng.gen_range(1..=len) } else { len };
+    (1..=real_len)
+        .map(|_| rng.sample(rand::distributions::Alphanumeric) as char)
+        .collect()
+}
+
+fn generate_insert_sqls(max_count: usize) -> Vec<String> {
+    let mut rng = rand::thread_rng();
+    let count = rng.gen_range(1..=max_count);
+    let int_col: i32 = rng.gen();
+    let smallint_col: i16 = rng.gen();
+    let tinyint_col: i8 = rng.gen();
+    let mediumint_col: i32 = rng.gen();
+    let bigint_col: i64 = rng.gen();
+    let float_col: f32 = rng.gen();
+    let double_col: f64 = rng.gen();
+    let decimal_col: f64 = rng.gen();
+    let naive_date: NaiveDate = NaiveDate::from_ymd_opt(
+        rng.gen_range(2000..2100),
+        rng.gen_range(1..=12),
+        rng.gen_range(1..=28),
+    )
+    .unwrap_or(NaiveDate::MIN);
+    let naive_time: NaiveTime = NaiveTime::from_hms_opt(
+        rng.gen_range(0..24),
+        rng.gen_range(0..60),
+        rng.gen_range(0..60),
+    )
+    .unwrap_or(NaiveTime::MIN);
+    let date_col = naive_date.clone();
+    let datetime_col = NaiveDateTime::new(naive_date.clone(), naive_time.clone());
+    let timestamp_col = "CURRENT_TIMESTAMP";
+    let time_col = naive_time.clone();
+    let year_col = rng.gen_range(2000..2100);
+    let char_col = random_str(&mut rng, 10, false);
+    let varchar_col = random_str(&mut rng, 255, true);
+    let text_col = random_str(&mut rng, 255, true);
+    let mediumtext_col = random_str(&mut rng, 512, true);
+    let longtext_col = random_str(&mut rng, 1024, true);
+    let binary_col = random_str(&mut rng, 16, false);
+    let varbinary_col = random_str(&mut rng, 255, true);
+    let blob_col = random_str(&mut rng, 255, true);
+    let mediumblob_col = random_str(&mut rng, 512, true);
+    let longblob_col = random_str(&mut rng, 1024, true);
+    let idx = rng.gen_range(1..=3);
+    let enum_col = format!("enum-{}", idx);
+    let set_col = format!("set-{}", idx);
+    let bool_col = rng.gen_bool(0.5);
+    let json_col = format!(
+        r#"{{"key": "key", "value": {}}}"#,
+        random_str(&mut rng, 10, true)
+    );
+
+    let mut sqls = vec![format!("begin optimistic")];
+    for _ in 0..count {
+        let sql = format!(
+            "INSERT INTO sample_table (
+                int_col, tinyint_col, smallint_col, mediumint_col, bigint_col,
+                float_col, double_col, decimal_col,
+                date_col, datetime_col, timestamp_col, time_col, year_col,
+                char_col, varchar_col, text_col, mediumtext_col, longtext_col,
+                binary_col, varbinary_col, blob_col, mediumblob_col, longblob_col,
+                enum_col, set_col,
+                bool_col,
+                json_col
+            ) VALUES (
+                {int_col}, {tinyint_col}, {smallint_col}, {mediumint_col}, {bigint_col},
+                {float_col}, {double_col}, {decimal_col},
+                {date_col}, {datetime_col}, {timestamp_col}, {time_col}, {year_col},
+                '{char_col}', '{varchar_col}', '{text_col}', '{mediumtext_col}', '{longtext_col}',
+                {binary_col}, {varbinary_col}, {blob_col}, {mediumblob_col}, {longblob_col},
+                '{enum_col}', '{set_col}',
+                {bool_col},
+                '{json_col}'
+            );"
+        );
+
+        sqls.push(sql);
+    }
+    sqls
+}
+
+async fn insert_random_records(tag: &str, pool: &Pool<MySql>, sqls: &[String]) -> Result<bool> {
+    let mut conn = pool.acquire().await.context("acquire")?;
+    for sql in sqls {
+        info!("{} columnar_workload: executing sql", tag; "sql" => sql);
+        match sqlx::query(sql).execute(&mut conn).await {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(err)) if err.message().contains(DEADLOCK_ERR_MSG) => {
+                info!("{} columnar_workload: ignore deadlock, retry", tag; "sql" => sql, "err" => ?err);
+                return Ok(false);
+            }
+            Err(err) => {
+                error!("{} columnar_workload: execute failed", tag; "sql" => sql, "err" => ?err);
+                return Err(err).with_context(|| format!("columnar_workload: sql: {}", sql));
+            }
+        }
+    }
+    match sqlx::query("commit").execute(&mut conn).await {
+        Ok(_) => Ok(true),
+        Err(err) if is_db_error_retryable(&err) => {
+            info!("{} columnar_workload: commit ignore retryable error", tag; "err" => ?err);
+            Ok(false)
+        }
+        Err(err) => {
+            error!("{} columnar_workload: commit failed", tag; "err" => ?err);
+            Err(err).context("columnar_workload commit")
+        }
+    }
+}
+
+async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
+    let mut tx = pool.begin().await.context("begin")?;
+    let query_engine = |use_tiflash: bool| {
+        format!(
+            "select {} count(*) as count from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
+            get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
+        )
+    };
+    // Verify the row count first.
+    let row_result = sqlx::query(&query_engine(false))
+        .fetch_one(&mut tx)
+        .await
+        .context("select count(*) row engine")?;
+    let col_result = sqlx::query(&query_engine(true))
+        .fetch_one(&mut tx)
+        .await
+        .context("select count(*) columnar engine")?;
+    let row_count: u64 = row_result.get("count");
+    let col_count: u64 = col_result.get("count");
+    assert_eq!(
+        row_count, col_count,
+        "row count {} != col count {}",
+        row_count, col_count
+    );
+
+    // Verify all records data.
+    let scan_engine = |use_tiflash: bool, offset: u64, limit: u64| {
+        format!(
+            "select {} * from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` offset {offset} limit {limit}",
+            get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
+        )
+    };
+
+    let (offset, limit) = if full_scan {
+        (0, row_count)
+    } else {
+        (
+            rand::random::<u64>() % row_count / 2,
+            rand::random::<u64>() % row_count / 2,
+        )
+    };
+
+    let row_result = sqlx::query(&scan_engine(false, offset, limit))
+        .fetch_all(&mut tx)
+        .await
+        .context("select * row engine")?;
+    let col_result = sqlx::query(&scan_engine(true, offset, limit))
+        .fetch_all(&mut tx)
+        .await
+        .context("select * columnar engine")?;
+    for (row1, row2) in row_result.iter().zip(col_result.iter()) {
+        compare_rows(row1, row2).unwrap();
+    }
+    Ok(())
+}
+
+fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> Result<()> {
+    assert_eq!(row1.len(), row2.len(), "Row length mismatch");
+
+    for (col1, col2) in row1.columns().iter().zip(row2.columns().iter()) {
+        assert_eq!(col1.name(), col2.name(), "Column name mismatch");
+        assert_eq!(col1.type_info(), col2.type_info(), "Column type mismatch");
+        match col1.type_info().name() {
+            "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT" => {
+                let value1: i64 = row1.get::<i64, _>(col1.ordinal());
+                let value2: i64 = row2.get::<i64, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "INT UNSIGNED" | "MEDIUMINT UNSIGNED"
+            | "BIGINT UNSIGNED" => {
+                let value1: u64 = row1.get::<u64, _>(col1.ordinal());
+                let value2: u64 = row2.get::<u64, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "FLOAT" | "DOUBLE" => {
+                let value1: f64 = row1.get::<f64, _>(col1.ordinal());
+                let value2: f64 = row2.get::<f64, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "NULL" => {
+                assert_eq!(col1.type_info().is_null(), col2.type_info().is_null());
+            }
+            "TIMESTAMP" | "DATETIME" => {
+                let value1: NaiveDateTime = row1.get::<NaiveDateTime, _>(col1.ordinal());
+                let value2: NaiveDateTime = row2.get::<NaiveDateTime, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "DATE" => {
+                let value1: NaiveDate = row1.get::<NaiveDate, _>(col1.ordinal());
+                let value2: NaiveDate = row2.get::<NaiveDate, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "TIME" => {
+                let value1: NaiveTime = row1.get::<NaiveTime, _>(col1.ordinal());
+                let value2: NaiveTime = row2.get::<NaiveTime, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "YEAR" => {
+                let value1: i32 = row1.get::<i32, _>(col1.ordinal());
+                let value2: i32 = row2.get::<i32, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "ENUM" | "SET" | "JSON" | "CHAR" | "VARCHAR" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB"
+            | "LONGBLOB" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
+                let value1: &str = row1.get::<&str, _>(col1.ordinal());
+                let value2: &str = row2.get::<&str, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "DECIMAL" => {
+                let value1: BigDecimal = row1.get::<BigDecimal, _>(col1.ordinal());
+                let value2: BigDecimal = row2.get::<BigDecimal, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// Hint: /*+ READ_FROM_STORAGE(TIFLASH[t1], TIKV[t2]) */
+fn get_engine_hint(use_tiflash: bool, tb: &str) -> String {
+    let engine = if use_tiflash { "TIFLASH" } else { "TIKV" };
+    format!("/*+ READ_FROM_STORAGE({engine}[{tb}]) */")
+}
+
+// TODO: the progress is not accurate for columnar_engine.
+async fn query_columnar_progress<'a, E>(
+    executor: E,
+    db: &str,
+    tb: &str,
+) -> Result<(bool /* available */, f64 /* progress */)>
+where
+    E: sqlx::Executor<'a, Database = MySql>,
+{
+    let sql = format!(
+        "select available, progress from information_schema.tiflash_replica where TABLE_SCHEMA='{db}' and TABLE_NAME='{tb}'"
+    );
+    let row = sqlx::query(&sql).fetch_one(executor).await.context(sql)?;
+    let available: i32 = row.get("available");
+    let progress: f64 = row.get("progress");
+    Ok((available != 0, progress))
+}
+
+async fn wait_columnar_replicas_available(
+    tag: &str,
+    pool: &sqlx::pool::Pool<MySql>,
+    db: &str,
+    tb: &str,
+    timeout: Duration,
+) {
+    let start = Instant::now_coarse();
+    while start.saturating_elapsed() < timeout {
+        let (available, progress) = query_columnar_progress(pool, db, tb).await.unwrap();
+        if available {
+            info!("{} Columnar replicas available", tag; "db" => db, "tb" => tb, "progress" => progress);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (available, progress) = query_columnar_progress(pool, db, tb).await.unwrap();
+    panic!(
+        "{} Columnar replicas not available, db {}, tb {}, available {}, progress {}",
+        tag, db, tb, available, progress,
+    );
+}
