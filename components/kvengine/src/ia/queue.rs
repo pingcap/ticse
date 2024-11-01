@@ -559,23 +559,126 @@ impl Queue {
 
 #[cfg(test)]
 mod benches {
+    use futures::future::join_all;
+    use rand::prelude::*;
+    use test::black_box;
+
     use super::*;
-    use crate::ia::{
-        types::LocalSegmentMap,
-        util::{LocalMemoryStore, LocalStore},
-    };
+    use crate::ia::queue_mt::S3FifoMt;
 
     #[bench]
-    fn bench_s3fifo(b: &mut test::Bencher) {
+    fn bench_s3fifo_st_1(b: &mut test::Bencher) {
+        bench_s3fifo_st_impl(b, 100, 900, 100000, 1000, 1);
+    }
+
+    #[bench]
+    fn bench_s3fifo_st_8(b: &mut test::Bencher) {
+        bench_s3fifo_st_impl(b, 100, 900, 100000, 1000, 8);
+    }
+
+    #[bench]
+    fn bench_s3fifo_mt_1(b: &mut test::Bencher) {
+        bench_s3fifo_mt_impl(b, 100, 900, 100000, 1000, 1);
+    }
+
+    #[bench]
+    fn bench_s3fifo_mt_8(b: &mut test::Bencher) {
+        bench_s3fifo_mt_impl(b, 100, 900, 100000, 1000, 8);
+    }
+
+    fn bench_s3fifo_st_impl(
+        b: &mut test::Bencher,
+        small_cap: i64,
+        main_cap: i64,
+        data_range: usize,
+        data_count: usize,
+        concurrency: usize,
+    ) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let segment_data_ctx = SegmentDataContext::new_for_test();
-        let fifo = S3FifoHandle::new(
-            100,
-            1000,
+        let fifo = Arc::new(S3FifoHandle::new(
+            small_cap,
+            main_cap,
             1,
             Duration::ZERO,
             runtime.handle().clone(),
             segment_data_ctx,
-        );
+        ));
+
+        let mut access_seqs = vec![];
+        access_seqs.resize_with(concurrency, || generate_access_seq(data_range, data_count));
+
+        b.iter(|| {
+            let mut handles = Vec::with_capacity(concurrency);
+            for seq in access_seqs.clone() {
+                let fifo = fifo.clone();
+                let h = runtime.spawn_blocking(move || {
+                    for i in seq {
+                        let ident = FileSegmentIdent {
+                            file_id: 42,
+                            start_off: i,
+                            end_off: i + 1,
+                        };
+                        black_box(fifo.read(ident, false).unwrap());
+                    }
+                });
+                handles.push(h);
+            }
+            runtime.block_on(join_all(handles));
+        })
+    }
+
+    fn bench_s3fifo_mt_impl(
+        b: &mut test::Bencher,
+        small_cap: i64,
+        main_cap: i64,
+        data_range: usize,
+        data_count: usize,
+        concurrency: usize,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (worker_tx, mut worker_rx) = tokio::sync::mpsc::channel(65536);
+        runtime.spawn(async move {
+            while let Some(task) = worker_rx.recv().await {
+                drop(task);
+            }
+        });
+
+        let fifo_mt = Arc::new(S3FifoMt::new(
+            small_cap,
+            main_cap,
+            1,
+            worker_tx,
+            Duration::ZERO,
+        ));
+
+        let mut access_seqs = vec![];
+        access_seqs.resize_with(concurrency, || generate_access_seq(data_range, data_count));
+
+        b.iter(|| {
+            let mut handles = Vec::with_capacity(concurrency);
+            for seq in access_seqs.clone() {
+                let fifo_mt = fifo_mt.clone();
+                let task = async move {
+                    for i in seq {
+                        let ident = FileSegmentIdent {
+                            file_id: 42,
+                            start_off: i,
+                            end_off: i + 1,
+                        };
+                        black_box(fifo_mt.read(&ident, false).await.unwrap());
+                    }
+                };
+                let h = runtime.spawn(task);
+                handles.push(h);
+            }
+            runtime.block_on(join_all(handles));
+        })
+    }
+
+    pub(crate) fn generate_access_seq(range: usize, count: usize) -> Vec<u64> {
+        let mut rng = thread_rng();
+        let zipf = zipf::ZipfDistribution::new(range, 1.03).unwrap();
+        (0..count).map(|_| zipf.sample(&mut rng) as u64).collect()
     }
 }
