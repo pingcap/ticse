@@ -299,7 +299,7 @@ impl ColumnarColumnReader {
     }
 
     fn load_pack(&mut self, pack_idx: usize) -> crate::table::Result<()> {
-        if pack_idx == self.pack_idx {
+        if pack_idx == self.pack_idx && self.pack_buffer.length() > 0 {
             return Ok(());
         }
         let num_packs = self.col_meta.pack_offsets.num_packs();

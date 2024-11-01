@@ -1428,7 +1428,7 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.col_levels.unconverted_l0s {
             if let Some(l0_write) = l0.get_cf(WRITE_CF) {
-                info!("add unconverted l0 columnar file {}", l0_write.id());
+                info!("{} add unconverted l0 columnar file {}", self.tag, l0_write.id());
                 let iter = l0_write.new_iterator(false, true);
                 let row_reader = ColumnarRowTableReader::new(
                     self.data.keyspace_id,

@@ -595,9 +595,9 @@ impl ColumnarReader for VectorItemsReader {
 
     fn seek(&mut self, mut handle: &[u8]) -> Result<()> {
         self.idx = if get_fixed_size(&self.schema.handle_column) > 0 {
-            let ind_handle = handle.get_i64_le();
+            let int_handle = handle.get_i64_le();
             search(self.items.len(), |i| {
-                self.items[i].handle.as_slice().get_i64_le() >= ind_handle
+                self.items[i].handle.as_slice().get_i64_le() >= int_handle
             })
         } else {
             search(self.items.len(), |i| {
