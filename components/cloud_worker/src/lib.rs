@@ -262,7 +262,7 @@ fn start_server(
     }
 
     // try recover task from checkpoint
-    load_manager.try_recover_or_clean_tasks_by_check_point();
+    load_manager.try_recover_or_clean_tasks_by_checkpoint();
 
     if config.register {
         let remote_compact_url = security_mgr

@@ -263,6 +263,10 @@ impl MergeIterator {
         !self.heap.is_empty()
     }
 
+    pub fn prev_key(&self) -> &[u8] {
+        self.prev_key.as_slice()
+    }
+
     pub fn next(&mut self) -> Result<()> {
         loop {
             let dup = self.next_maybe_dup()?;

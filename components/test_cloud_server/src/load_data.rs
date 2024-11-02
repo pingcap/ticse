@@ -5,7 +5,7 @@ use std::{collections::HashMap, mem, sync::Arc, time::Duration};
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::{
-    check_point_storage::LoadDataCheckPointCtx,
+    checkpoint_storage::LoadDataCheckpointCtx,
     dispatcher::Dispatcher,
     task::{
         FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, TaskContext,
@@ -30,7 +30,7 @@ pub fn init_task(
         outer_key_prefix: vec![],
         encryption_key: None,
     };
-    let checkpoint_ctx = LoadDataCheckPointCtx::new(task_ctx.clone());
+    let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone());
 
     let mut dispatcher = Dispatcher::new(
         config,
