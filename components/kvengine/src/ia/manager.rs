@@ -6,7 +6,7 @@
 use std::{cmp, ops, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use dashmap::{mapref::entry::Entry, DashSet};
+use dashmap::mapref::entry::Entry;
 use engine_traits::GetObjectOptions;
 use tokio::sync::mpsc;
 
@@ -15,13 +15,16 @@ use crate::{
     ia::{
         queue::S3FifoHandle,
         types::{
-            FileSegmentData, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap,
+            FileSegmentData, FileSegmentIdent, FooterInfo, LocalSegmentMap,
             FILE_SEGMENT_DATA_IN_MEMORY,
         },
-        util::{LocalFileStore, LocalMemoryStore, LocalStore},
+        util::{new_local_store, LocalStore},
     },
     table::{Error, Result},
 };
+
+pub const SEGMENTS_SUB_DIR: &str = "segment";
+pub const FOOTERS_SUB_DIR: &str = "footer";
 
 /// Note that the capacity is not strictly limited for performance. So some
 /// additional buffer (maybe 10%) should be reserved.
@@ -75,17 +78,25 @@ impl IaManager {
             "small queue must be in memory"
         );
 
-        let main_store: Arc<dyn LocalStore> = if let Some(local_dir) = opts.main_queue.path.as_ref()
-        {
-            Arc::new(LocalFileStore::new(local_dir.to_path_buf())) as _
-        } else {
-            Arc::new(LocalMemoryStore::default()) as _
-        };
+        let main_store = new_local_store(
+            opts.main_queue
+                .path
+                .as_ref()
+                .map(|x| x.join(SEGMENTS_SUB_DIR)),
+        );
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
             main_store: main_store.clone(),
         };
+
+        let footer_store = new_local_store(
+            opts.main_queue
+                .path
+                .as_ref()
+                .map(|x| x.join(FOOTERS_SUB_DIR)),
+        );
+
         let fifo = S3FifoHandle::new(
             opts.small_queue.cap,
             opts.main_queue.cap,
@@ -100,9 +111,8 @@ impl IaManager {
             s3fs,
             runtime,
             main_store,
+            footer_store,
             segments,
-            loading_footers: Default::default(),
-            footers: Default::default(),
             fifo,
         });
 
@@ -120,17 +130,16 @@ impl IaManager {
         let mut errs: Vec<Error> = vec![];
         let mut msg_count: usize = 0;
         for &(file_id, ftype) in files {
-            if self.footers.contains(&file_id) {
+            if self
+                .footer_store
+                .exists(file_id, &FooterInfo::local_filename(file_id))
+                .await
+            {
                 continue;
             }
 
             let mgr = self.clone();
             let task = async move {
-                let _guard = mgr.loading_footers.get_locked(file_id).await;
-                if mgr.footers.contains(&file_id) {
-                    return Ok(());
-                }
-
                 let (footer, total_size) = mgr.read_footer_from_remote(file_id, ftype).await?;
                 let footer_info = FooterInfo {
                     file_id,
@@ -138,9 +147,8 @@ impl IaManager {
                     file_total_size: total_size,
                 };
                 footer_info
-                    .save_to_local(mgr.get_footer_store().as_ref(), &footer)
+                    .save_to_local(mgr.footer_store.as_ref(), &footer)
                     .await?;
-                mgr.footers.insert(file_id);
                 Ok(())
             };
             let tx = tx.clone();
@@ -181,36 +189,21 @@ pub struct IaManagerCore {
     s3fs: S3Fs,
     runtime: tokio::runtime::Handle,
     main_store: Arc<dyn LocalStore>,
+    footer_store: Arc<dyn LocalStore>,
 
     segments: Arc<LocalSegmentMap>,
-
-    loading_footers: GuardMap<u64 /* file_id */, ()>,
-    footers: DashSet<u64 /* file_id */>,
 
     fifo: S3FifoHandle,
 }
 
 impl IaManagerCore {
     async fn init(&self) -> Result<()> {
-        let mut entries = self.main_store.init().await?;
-        if let Some(footers) = entries.remove("footer") {
-            self.init_footers(footers).await?;
-        }
-        Ok(())
-    }
+        self.footer_store.init().await?;
 
-    async fn init_footers(&self, keys: Vec<String>) -> Result<()> {
-        for k in keys {
-            if let Some(file_id) = FooterInfo::parse_local_filename(&k) {
-                self.footers.insert(file_id);
-            }
-        }
-        Ok(())
-    }
+        self.main_store.init().await?;
+        // TODO: self.main_store.scan() && self.init_segments
 
-    #[inline]
-    fn get_footer_store(&self) -> &Arc<dyn LocalStore> {
-        &self.main_store
+        Ok(())
     }
 
     async fn read_footer(
@@ -218,16 +211,10 @@ impl IaManagerCore {
         file_id: u64,
         ftype: FileType,
     ) -> Result<(Bytes, u64 /* total_size */)> {
-        if !self.footers.contains(&file_id) {
-            return Err(Error::IaMgr(format!(
-                "footer not prepared: file_id: {file_id}, ftype: {ftype:?}"
-            )));
-        };
-
-        match FooterInfo::read_from_local(self.get_footer_store().as_ref(), file_id).await {
+        match FooterInfo::read_from_local(self.footer_store.as_ref(), file_id).await {
             Ok((footer_info, footer)) => Ok((footer, footer_info.file_total_size)),
             Err(err) => {
-                error!("read footer: failed"; "file_id" => file_id, "err" => ?err);
+                error!("read footer: failed"; "file_id" => file_id, "ftype" => ?ftype, "err" => ?err);
                 let _ = self.drop_footer_from_local(file_id).await;
                 Err(err)
             }
@@ -236,23 +223,19 @@ impl IaManagerCore {
 
     /// Use when meet error on opening/reading local footer.
     async fn drop_footer_from_local(&self, file_id: u64) -> Result<()> {
-        if self.footers.remove(&file_id).is_some() {
-            match FooterInfo::drop_from_local(file_id, self.get_footer_store().as_ref()).await {
-                Ok(Some(())) => Ok(()),
-                Ok(None) => {
-                    warn!("drop footer: failed, not existed";
-                        "file_id" => file_id);
-                    Ok(())
-                }
-                Err(err) => {
-                    warn!("drop footer: failed";
-                        "file_id" => file_id,
-                        "err" => ?err);
-                    Err(err)
-                }
+        match FooterInfo::drop_from_local(file_id, self.footer_store.as_ref()).await {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => {
+                warn!("drop footer: failed, not existed";
+                    "file_id" => file_id);
+                Ok(())
             }
-        } else {
-            Ok(())
+            Err(err) => {
+                warn!("drop footer: failed";
+                    "file_id" => file_id,
+                    "err" => ?err);
+                Err(err)
+            }
         }
     }
 
@@ -285,11 +268,6 @@ impl IaManagerCore {
         }
 
         Ok((footer, total_size))
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub fn get_footers_file_id(&self) -> Vec<u64> {
-        self.footers.iter().map(|r| *r.key()).collect()
     }
 }
 
