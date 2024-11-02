@@ -6,7 +6,7 @@ use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
-        manager::IaManager,
+        manager::{IaManager, FOOTERS_SUB_DIR, SEGMENTS_SUB_DIR},
         types::{FileSegmentData, FileSegmentIdent, FooterInfo},
         util::{
             test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
@@ -234,9 +234,10 @@ fn test_init() {
                 assert_matches!(segment, FileSegmentData::InStore);
             }
 
-            let mut footers = mgr.get_footers_file_id();
-            footers.sort();
-            assert_eq!(footers, (1..10).collect::<Vec<u64>>());
+            // Open file to verify footers exist.
+            for file_id in 1..10 {
+                let _ = mgr.open_file(file_id, FileType::Sst).await.unwrap();
+            }
         }
     });
 
@@ -293,12 +294,14 @@ fn test_abnormal_local_file() {
 
         // Remove the local footer & segment.
         {
-            let local_store = LocalFileStore::new(local_path);
-            local_store
+            let footer_store = LocalFileStore::new(local_path.join(FOOTERS_SUB_DIR));
+            footer_store
                 .remove(file_id, &FooterInfo::local_filename(file_id))
                 .await
                 .unwrap();
-            local_store
+
+            let main_store = LocalFileStore::new(local_path.join(SEGMENTS_SUB_DIR));
+            main_store
                 .remove(
                     file_id,
                     &FileSegmentIdent {
