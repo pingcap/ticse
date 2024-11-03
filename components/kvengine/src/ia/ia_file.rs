@@ -3,11 +3,11 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::{
     dfs::FileType,
-    ia::manager::{IaManager, ReadOption},
+    ia::manager::{IaManager, ReadAt},
     table::{
         file::{File, MmapData},
         Error, Result,
@@ -74,16 +74,13 @@ impl File for IaFile {
             return self.read_footer(length);
         }
 
-        let mut bytes = None;
-        let opt = ReadOption::Read {
-            start_off: off,
-            end_off,
-            bytes: &mut bytes,
-        };
+        let mut buf = BytesMut::new();
+        buf.resize(length, 0);
+        let read_at = ReadAt::new(buf.as_mut(), off);
         self.mgr
-            .read_range(self.id, self.ftype, self.size, opt)
+            .read_range(self.id, self.ftype, self.size, read_at)
             .await?;
-        Ok(bytes.unwrap())
+        Ok(buf.freeze())
     }
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
@@ -94,9 +91,9 @@ impl File for IaFile {
             return Ok(());
         }
 
-        let opt = ReadOption::ReadAt { buf, offset };
+        let read_at = ReadAt::new(buf, offset);
         self.mgr
-            .read_range(self.id, self.ftype, self.size, opt)
+            .read_range(self.id, self.ftype, self.size, read_at)
             .await
     }
 

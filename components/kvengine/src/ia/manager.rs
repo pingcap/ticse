@@ -10,9 +10,10 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use engine_traits::GetObjectOptions;
+use futures::future::try_join_all;
 use tikv_util::time::Instant;
 use tokio::sync::mpsc;
 
@@ -34,35 +35,22 @@ use crate::{
 pub const SEGMENTS_SUB_DIR: &str = "segment";
 pub const FOOTERS_SUB_DIR: &str = "footer";
 
-// There are two kinds of read methods, `read` and `read_at`, and have different
-// efficiency on different condition.
-// `ReadOption` help to handle these two kinds uniformly to reduce memory copy &
-// duplicated codes.
-pub(crate) enum ReadOption<'a> {
-    Read {
-        start_off: u64,
-        end_off: u64,
-        bytes: &'a mut Option<Bytes>,
-    },
-    ReadAt {
-        buf: &'a mut [u8],
-        offset: u64,
-    },
+pub(crate) struct ReadAt<'a> {
+    buf: &'a mut [u8],
+    offset: u64,
 }
 
-impl<'a> ReadOption<'a> {
+impl<'a> ReadAt<'a> {
+    pub(crate) fn new(buf: &'a mut [u8], offset: u64) -> Self {
+        Self { buf, offset }
+    }
+
     fn start_off(&self) -> u64 {
-        match self {
-            ReadOption::Read { start_off, .. } => *start_off,
-            ReadOption::ReadAt { offset, .. } => *offset,
-        }
+        self.offset
     }
 
     fn end_off(&self) -> u64 {
-        match self {
-            ReadOption::Read { end_off, .. } => *end_off,
-            ReadOption::ReadAt { buf, offset } => *offset + buf.len() as u64,
-        }
+        self.offset + self.buf.len() as u64
     }
 
     fn read_from_segment_bytes(&mut self, ident: &FileSegmentIdent, seg_data: &Bytes) {
@@ -72,27 +60,7 @@ impl<'a> ReadOption<'a> {
         );
         let seg_slice = seg_data
             .slice((start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize);
-        // Must make a copy. Otherwise, the range will reference the whole segment even
-        // after the segment has been evicted.
-        match self {
-            ReadOption::Read { bytes, .. } => {
-                let _ = bytes.insert(Bytes::copy_from_slice(&seg_slice));
-            }
-            ReadOption::ReadAt { buf, .. } => {
-                buf.copy_from_slice(&seg_slice);
-            }
-        }
-    }
-
-    fn read_from_bytes(self, bs: &Bytes) {
-        match self {
-            ReadOption::Read { bytes, .. } => {
-                let _ = bytes.insert(bs.clone());
-            }
-            ReadOption::ReadAt { buf, .. } => {
-                buf.copy_from_slice(bs.as_ref());
-            }
-        }
+        self.buf.copy_from_slice(&seg_slice);
     }
 }
 
@@ -210,9 +178,9 @@ impl IaManager {
         file_id: u64,
         ftype: FileType,
         total_size: u64,
-        opt: ReadOption<'_>,
+        read_at: ReadAt<'_>,
     ) -> Result<()> {
-        let (start_off, end_off) = (opt.start_off(), opt.end_off());
+        let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         let mut segments = split_to_segments(
             file_id,
             start_off,
@@ -222,12 +190,11 @@ impl IaManager {
         );
         debug!("read_range"; "start_off" => start_off, "end_off" => end_off, "segments" => ?segments);
         if segments.len() == 1 {
-            self.read_segment(segments.pop().unwrap(), ftype, opt).await
+            self.read_segment(segments.pop().unwrap(), ftype, read_at)
+                .await
         } else {
-            let data = self
-                .read_from_multi_segments(ftype, start_off, end_off, segments)
+            self.read_from_multi_segments(ftype, start_off, end_off, segments, read_at)
                 .await?;
-            opt.read_from_bytes(&data);
             Ok(())
         }
     }
@@ -238,13 +205,11 @@ impl IaManager {
         start_off: u64,
         end_off: u64,
         segments: Vec<FileSegmentIdent>,
-    ) -> Result<Bytes> {
-        let mut buf = BytesMut::new();
-        buf.resize((end_off - start_off) as usize, 0);
-
+        read_at: ReadAt<'_>,
+    ) -> Result<()> {
         let segments_len = segments.len();
         let mut handles = Vec::with_capacity(segments_len);
-        let mut buf_head = buf.split_to(0);
+
         debug!("read_from_multi_segments"; "start_off" => start_off, "end_off" => end_off, "segments" => ?segments);
         for (idx, ident) in segments.into_iter().enumerate() {
             let seg_start_off = if idx == 0 { start_off } else { ident.start_off };
@@ -253,28 +218,30 @@ impl IaManager {
             } else {
                 ident.end_off
             };
-            let mut seg_buf = buf.split_to((seg_end_off - seg_start_off) as usize);
-            let mgr = self.clone();
+
             // We do not limit concurrency here as the segment size should be larger
             // than block size of file, so there are at most 2 segments.
+            let mgr = self.clone();
             handles.push(self.runtime.spawn(async move {
-                mgr.read_segment(
-                    ident,
-                    ftype,
-                    ReadOption::ReadAt {
-                        buf: seg_buf.as_mut(),
-                        offset: seg_start_off,
-                    },
-                )
-                .await
-                .map(|_| seg_buf)
+                let mut buf = vec![];
+                buf.resize((seg_end_off - seg_start_off) as usize, 0);
+                let read_at = ReadAt::new(buf.as_mut_slice(), seg_start_off);
+                mgr.read_segment(ident, ftype, read_at).await.map(|()| buf)
             }));
         }
-        for h in handles {
-            let seg = h.await.unwrap()?;
-            buf_head.unsplit(seg)
+
+        let mut buf = read_at.buf;
+        for seg_slice in try_join_all(handles)
+            .await
+            .map_err(|e| Error::IaMgr(format!("read from multi segments: failed: {e:?}")))?
+        {
+            let seg_slice = seg_slice?;
+            let (left, right) = buf.split_at_mut(seg_slice.len());
+            left.copy_from_slice(&seg_slice);
+            buf = right;
         }
-        Ok(buf_head.freeze())
+        debug_assert!(buf.is_empty());
+        Ok(())
     }
 
     pub async fn prepare_footers(
@@ -381,14 +348,14 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Offset in `opt` are absolute offsets of the file.
+    /// Offset in `read_at` are absolute offsets of the file.
     async fn read_segment(
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
-        mut opt: ReadOption<'_>,
+        mut read_at: ReadAt<'_>,
     ) -> Result<()> {
-        let (start_off, end_off) = (opt.start_off(), opt.end_off());
+        let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off >= end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
                 false,
@@ -403,7 +370,7 @@ impl IaManagerCore {
 
         let start_time = Instant::now_coarse();
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        if let Some(()) = self.read_segment_from_cache(&ident, &mut opt).await? {
+        if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at).await? {
             debug!("read segment finished (cache hit)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
@@ -414,7 +381,7 @@ impl IaManagerCore {
             let _loading_guard = self.loading_segments.get_locked(ident.clone()).await;
 
             // Check cache again. Another thread may have filled the cache.
-            if let Some(()) = self.read_segment_from_cache(&ident, &mut opt).await? {
+            if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at).await? {
                 debug!("read segment finished (cache hit)";
                     "ident" => %ident,
                     "elapsed" => ?start_time.saturating_elapsed());
@@ -429,7 +396,7 @@ impl IaManagerCore {
 
         self.fifo.read(ident.clone(), false)?;
 
-        opt.read_from_segment_bytes(&ident, &data);
+        read_at.read_from_segment_bytes(&ident, &data);
         self.cache_miss_counter.fetch_add(1, Relaxed);
         debug!("read segment finished (cache missed)";
             "ident" => %ident,
@@ -457,15 +424,15 @@ impl IaManagerCore {
     async fn read_segment_from_cache(
         &self,
         ident: &FileSegmentIdent,
-        opt: &mut ReadOption<'_>,
+        read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         let segment_data = try_some!(self.segments.get_segment(ident));
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
-                opt.read_from_segment_bytes(ident, data);
+                read_at.read_from_segment_bytes(ident, data);
                 Some(())
             }
-            FileSegmentData::InStore => self.read_segment_from_local_store(ident, opt).await?,
+            FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at).await?,
         };
 
         if res.is_some() {
@@ -478,39 +445,17 @@ impl IaManagerCore {
     async fn read_segment_from_local_store(
         &self,
         ident: &FileSegmentIdent,
-        opt: &mut ReadOption<'_>,
+        read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
-        match opt {
-            ReadOption::Read {
-                start_off,
-                end_off,
-                bytes,
-            } => {
-                let data = self
-                    .main_store
-                    .read(
-                        ident.file_id,
-                        &ident.local_filename(),
-                        *start_off - ident.start_off,
-                        *end_off - ident.start_off,
-                    )
-                    .await?;
-                let data = try_some!(data);
-                let _ = bytes.insert(data);
-                Ok(Some(()))
-            }
-            ReadOption::ReadAt { buf, offset } => {
-                self.main_store
-                    .read_at(
-                        ident.file_id,
-                        &ident.local_filename(),
-                        buf,
-                        *offset - ident.start_off,
-                    )
-                    .await
-            }
-        }
+        self.main_store
+            .read_at(
+                ident.file_id,
+                &ident.local_filename(),
+                read_at.buf,
+                read_at.offset - ident.start_off,
+            )
+            .await
     }
 
     async fn read_footer(
