@@ -329,41 +329,20 @@ pub(crate) fn split_to_segments(
 ) -> Vec<FileSegmentIdent> {
     debug_assert!(start_off < end_off && end_off <= total_size);
 
-    let mut start_floor = start_off / segment_size * segment_size;
+    let start_floor = start_off / segment_size * segment_size;
     let end_ceil = (end_off + segment_size - 1) / segment_size * segment_size;
-    let mut segs_cnt = (end_ceil - start_floor) / segment_size;
-
-    // Round to the total_size.
-    let half_segment_size = segment_size / 2;
-    let seg_end = if total_size < end_ceil {
-        if total_size + half_segment_size < end_ceil {
-            if segs_cnt > 1 {
-                segs_cnt -= 1;
-            } else if start_floor >= segment_size {
-                start_floor -= segment_size;
-            }
-        }
-        total_size
-    } else if end_ceil + half_segment_size > total_size {
-        total_size
-    } else {
-        end_ceil
-    };
-
-    let mut start = start_floor;
-    let mut segs = (0..segs_cnt)
-        .map(|_| {
-            let seg = FileSegmentIdent {
-                file_id,
-                start_off: start,
-                end_off: start + segment_size,
-            };
-            start += segment_size;
-            seg
+    let mut segs = (start_floor..end_ceil)
+        .step_by(segment_size as usize)
+        .map(|start_off| FileSegmentIdent {
+            file_id,
+            start_off,
+            end_off: start_off + segment_size,
         })
         .collect::<Vec<_>>();
-    if let Some(last) = segs.last_mut() {
-        last.end_off = seg_end;
+
+    debug_assert!(!segs.is_empty());
+    if total_size < end_ceil {
+        segs.last_mut().unwrap().end_off = total_size;
     }
     segs
 }
@@ -530,11 +509,11 @@ mod tests {
             (5, 15, 30, vec![(0, 10), (10, 20)]),
             (5, 25, 28, vec![(0, 10), (10, 20), (20, 28)]),
             (5, 25, 30, vec![(0, 10), (10, 20), (20, 30)]),
-            (5, 25, 34, vec![(0, 10), (10, 20), (20, 34)]),
+            (5, 25, 34, vec![(0, 10), (10, 20), (20, 30)]),
             (5, 25, 35, vec![(0, 10), (10, 20), (20, 30)]),
-            (1020, 1021, 1024, vec![(1010, 1024)]),
-            (1010, 1021, 1021, vec![(1010, 1021)]),
-            (1010, 1024, 1024, vec![(1010, 1024)]),
+            (1020, 1021, 1024, vec![(1020, 1024)]),
+            (1010, 1021, 1021, vec![(1010, 1020), (1020, 1021)]),
+            (1010, 1024, 1024, vec![(1010, 1020), (1020, 1024)]),
             (1010, 1025, 1025, vec![(1010, 1020), (1020, 1025)]),
         ];
         for (start, end, total_size, expected) in cases {

@@ -383,12 +383,18 @@ impl IaManagerCore {
                 debug!("read segment finished (cache hit)";
                     "ident" => %ident,
                     "elapsed" => ?start_time.saturating_elapsed());
+
+                // Not necessary to remove ident from `loading_segments`, as there must be
+                // another concurrent request read the segment from remote.
                 return Ok(());
             }
 
             let data = self.read_segment_from_remote(&ident, ftype).await?;
             self.segments
                 .set_segment_data(ident.clone(), FileSegmentData::InMem(data.clone()));
+
+            self.loading_segments.remove(&ident);
+
             data
         };
 
