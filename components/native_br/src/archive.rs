@@ -725,14 +725,11 @@ pub async fn get_archived_object(s3fs: &S3Fs, archive_addr: ArchiveAddress) -> R
         })
 }
 
-pub fn get_archived_wals(
-    s3fs: &S3Fs,
-    date: &str,
+pub fn get_archived_wal_addresses(
     store_meta: &StoreMeta,
-) -> Result<Vec<(u32, Vec<Bytes>)>> {
+) -> Result<Vec<(u32, Vec<ObjectAddress>)>> {
     let mut wals = Vec::with_capacity(store_meta.wal_metas.len());
-    let mut handles = vec![];
-    let runtime = s3fs.get_runtime();
+    let mut wal_addrs = vec![];
     for wal_meta in &store_meta.wal_metas {
         let epoch = wal_meta.epoch_id;
         for wal_chunk_address in &wal_meta.wal_chunk_addresses {
@@ -741,21 +738,50 @@ pub fn get_archived_wals(
                 wal_chunk_address.package_id,
                 wal_chunk_address.offset,
             );
-            let wal_chunk_archive_addr = ArchiveAddress::new(date.to_string(), *wal_chunk_address);
-            let fs = s3fs.clone();
-            handles.push(runtime.spawn(async move {
-                get_archived_object(&fs, wal_chunk_archive_addr)
-                    .await
-                    .map(|data| (key, epoch, data))
-            }));
+            wal_addrs.push((key, epoch, *wal_chunk_address));
         }
     }
-    let mut wal_chunks = vec![];
+    wal_addrs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut last_wal = (0, vec![]);
+    for (_, epoch, addr) in wal_addrs {
+        if epoch == last_wal.0 {
+            last_wal.1.push(addr);
+            continue;
+        }
+        if !last_wal.1.is_empty() {
+            wals.push(last_wal)
+        }
+        last_wal = (epoch, vec![addr]);
+    }
+    if !last_wal.1.is_empty() {
+        wals.push(last_wal)
+    }
+    Ok(wals)
+}
+
+pub fn get_archived_wals_from_addresses(
+    s3fs: &S3Fs,
+    date: &str,
+    addrs: Vec<ObjectAddress>,
+) -> Result<Vec<Bytes>> {
+    let runtime = s3fs.get_runtime();
+    let addrs_len = addrs.len();
+    let mut handles = Vec::with_capacity(addrs_len);
+    for addr in addrs {
+        let wal_chunk_archive_addr = ArchiveAddress::new(date.to_string(), addr);
+        let fs = s3fs.clone();
+        handles.push(
+            runtime.spawn(async move { get_archived_object(&fs, wal_chunk_archive_addr).await }),
+        );
+    }
+
+    let mut wal_chunks = Vec::with_capacity(addrs_len);
     let mut errs = vec![];
+    // `join_all` will keep the order.
     for res in runtime.block_on(futures::future::join_all(handles)) {
         match res.unwrap() {
-            Ok((key, epoch, data)) => {
-                wal_chunks.push((key, epoch, data));
+            Ok(data) => {
+                wal_chunks.push(data);
             }
             Err(err) => {
                 errs.push(err);
@@ -765,20 +791,19 @@ pub fn get_archived_wals(
     if !errs.is_empty() {
         return Err(Error::ArchiveError(format!("{:?}", errs)));
     }
-    wal_chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut last_wal = (0, vec![]);
-    for (_, epoch, data) in wal_chunks.into_iter() {
-        if epoch == last_wal.0 {
-            last_wal.1.push(data);
-            continue;
-        }
-        if !last_wal.1.is_empty() {
-            wals.push(last_wal)
-        }
-        last_wal = (epoch, vec![data]);
-    }
-    if !last_wal.1.is_empty() {
-        wals.push(last_wal)
+    Ok(wal_chunks)
+}
+
+pub fn get_archived_wals(
+    s3fs: &S3Fs,
+    date: &str,
+    store_meta: &StoreMeta,
+) -> Result<Vec<(u32, Vec<Bytes>)>> {
+    let wal_addrs = get_archived_wal_addresses(store_meta)?;
+    let mut wals = Vec::with_capacity(wal_addrs.len());
+    for (epoch, addrs) in wal_addrs {
+        let wal_chunks = get_archived_wals_from_addresses(s3fs, date, addrs)?;
+        wals.push((epoch, wal_chunks));
     }
     Ok(wals)
 }

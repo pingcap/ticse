@@ -32,7 +32,7 @@ use slog_global::{error, warn};
 use tikv_util::{box_err, codec::bytes::decode_bytes, info, time::Instant};
 
 use crate::{
-    archive::{get_archived_wals, StoreMeta},
+    archive::{get_archived_wal_addresses, get_archived_wals_from_addresses, StoreMeta},
     backup::IncrementalBackupFile,
     error::{Error, Result},
 };
@@ -402,17 +402,16 @@ pub fn replay_wal_logs_from_archive(
     let backup_epoch = store_backup.get_epoch();
     let backup_offset = store_backup.get_offset();
 
-    let wals = get_archived_wals(&dfs, date, &store_meta)?;
-
-    // Replay epoch wal chunk files in order.
-    for (epoch_id, chunks) in wals {
+    let wal_addrs = get_archived_wal_addresses(&store_meta)?;
+    for (epoch, addrs) in wal_addrs {
+        let wal_chunks = get_archived_wals_from_addresses(&dfs, date, addrs)?;
         replay_wal_chunks(
             pd_client.clone(),
             dfs.clone(),
             store_id,
-            chunks,
+            wal_chunks,
             rf,
-            epoch_id,
+            epoch,
             backup_epoch,
             backup_offset,
             complete_wal_chunks,
