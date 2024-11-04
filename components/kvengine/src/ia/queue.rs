@@ -608,7 +608,7 @@ mod benches {
                             start_off: i,
                             end_off: i + 1,
                         };
-                        black_box(fifo.read(ident, false).unwrap());
+                        black_box(fifo.read(ident, false)).unwrap();
                     }
                 });
                 handles.push(h);
