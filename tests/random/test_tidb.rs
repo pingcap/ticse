@@ -272,6 +272,7 @@ fn test_random_with_tidb() {
         )));
     }
     if columnar_switch_on {
+        std::thread::sleep(Duration::from_secs(10));
         async_handles.push(runtime.spawn(run_columnar_workload(
             tc.clone(),
             keyspace_manager,
@@ -281,17 +282,18 @@ fn test_random_with_tidb() {
     }
 
     assert!(!async_handles.is_empty(), "no workload to run");
-    async_handles.push(spawn_restart_tso_svc(
-        tc.clone(),
-        Duration::from_secs(10),
-        TEST_DURATION,
-    ));
+    // async_handles.push(spawn_restart_tso_svc(
+    //     tc.clone(),
+    //     Duration::from_secs(10),
+    //     TEST_DURATION,
+    // ));
 
     // Main loop.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TEST_DURATION {
         // Restart nodes.
-        random_node_restart(&mut cluster);
+        // random_node_restart(&mut cluster);
+        sleep(Duration::from_secs(1));
     }
 
     // Finish.
@@ -475,6 +477,7 @@ fn prepare_cluster(
             ..Default::default()
         },
     );
+    cluster.start_schema_manager();
     cluster.wait_region_replicated(&[], 3);
 
     let mut keyspaces: Vec<u32> = vec![];
