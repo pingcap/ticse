@@ -223,8 +223,7 @@ impl IaManager {
             // than block size of file, so there are at most 2 segments.
             let mgr = self.clone();
             handles.push(self.runtime.spawn(async move {
-                let mut buf = vec![];
-                buf.resize((seg_end_off - seg_start_off) as usize, 0);
+                let mut buf = vec![0; (seg_end_off - seg_start_off) as usize];
                 let read_at = ReadAt::new(buf.as_mut_slice(), seg_start_off);
                 mgr.read_segment(ident, ftype, read_at).await.map(|()| buf)
             }));
