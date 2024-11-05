@@ -261,22 +261,24 @@ impl ObjectStorageService {
         let Ok((start, end)) = Self::parse_get_object_req_range(&parts.headers) else {
             return Ok(Self::bad_request("bad range".to_string()));
         };
-        info!(
-            "handle_get_object: file_path {}, range [{:?}, {:?})",
-            file_path.to_str().unwrap(),
-            start,
-            end
-        );
-        let res = if let Ok(mut file) = File::open(file_path).await {
+        let res = if let Ok(mut file) = File::open(&file_path).await {
             ctx.do_delay().await;
 
-            let (body, content_range) = match (start, end) {
+            let file_len = file.metadata().await.context("metadata")?.len();
+            info!(
+                "handle_get_object: file_path {}, len {}, range [{:?}, {:?})",
+                file_path.to_str().unwrap(),
+                file_len,
+                start,
+                end
+            );
+
+            let (body, content_length, content_range) = match (start, end) {
                 (None, None) => {
                     let stream = FramedRead::new(file, BytesCodec::new());
-                    (Body::wrap_stream(stream), None)
+                    (Body::wrap_stream(stream), file_len, None)
                 }
                 (start, end) => {
-                    let file_len = file.metadata().await.context("metadata")?.len();
                     let (start, end) = match (start, end) {
                         (Some(s), Some(e)) => (s, cmp::min(e, file_len)),
                         (Some(s), None) => (s, file_len),
@@ -314,10 +316,12 @@ impl ObjectStorageService {
                     // Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range.
                     let range_resp = format!("bytes {start}-{end}/{file_len}");
 
-                    (Body::wrap_stream(stream), Some(range_resp))
+                    (Body::wrap_stream(stream), read_total, Some(range_resp))
                 }
             };
-            let mut resp = Response::builder();
+            let mut resp = Response::builder()
+                .header("Content-Length", content_length)
+                .header("Content-Type", "application/octet-stream");
             if let Some(content_range) = content_range {
                 resp = resp.header("Content-Range", content_range);
             }
