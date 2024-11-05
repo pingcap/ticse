@@ -7,9 +7,10 @@ use kvengine::table::columnar::{
 };
 use tidb_query_datatype::{
     codec::{
+        data_type::VectorFloat32,
         datum::encode_key,
         row::v2::encoder_for_test::{Column, RowEncoder},
-        table::{encode_common_handle_for_test, encode_row_key},
+        table::{encode_common_handle_row_key, encode_row_key},
         Datum,
     },
     expr::EvalContext,
@@ -118,7 +119,7 @@ pub fn build_row_key(
             handle_datums.push(col_val_datum(col, i));
         }
         let common_handle = encode_key(ctx, &handle_datums).unwrap();
-        let row_key = encode_common_handle_for_test(schema.table_id, &common_handle);
+        let row_key = encode_common_handle_row_key(schema.table_id, &common_handle);
         key.extend_from_slice(&row_key);
     } else {
         key.extend_from_slice(&encode_row_key(schema.table_id, i as i64));
@@ -159,6 +160,14 @@ fn col_val_column(col_info: &ColumnInfo, i: usize) -> Column {
             FieldTypeTp::VarChar => {
                 let str_val = format!("value{:06}", i);
                 Column::new(col_info.get_column_id(), Some(str_val.into_bytes()))
+            }
+            FieldTypeTp::TiDbVectorFloat32 => {
+                let mut f32_vals = vec![];
+                for j in 0..col_info.get_column_len() {
+                    f32_vals.push(i as f32 + j as f32);
+                }
+                let vec_f32 = VectorFloat32::copy_from_f32(&f32_vals);
+                Column::new(col_info.get_column_id(), Some(vec_f32))
             }
             _ => unimplemented!(),
         }

@@ -12,6 +12,7 @@ use api_version::{
     api_v2::{KEYSPACE_ID_LEN, TXN_KEY_PREFIX},
     ApiV2,
 };
+use arrow_buffer::i256;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use tidb_query_datatype::{
@@ -21,10 +22,10 @@ use tidb_query_datatype::{
             BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG,
             JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG, VECTOR_FLOAT32_FLAG,
         },
-        mysql::{DecimalDecoder, DecimalEncoder},
+        mysql::{Decimal, DecimalDecoder},
         row::v2::{decode_v2_i64, decode_v2_u64, RowSlice},
         table::{
-            decode_common_handle, decode_int_handle, encode_common_handle_for_test, encode_row_key,
+            decode_common_handle, decode_int_handle, encode_common_handle_row_key, encode_row_key,
             PREFIX_LEN,
         },
     },
@@ -298,6 +299,9 @@ impl ColumnarColumnReader {
     }
 
     fn load_pack(&mut self, pack_idx: usize) -> crate::table::Result<()> {
+        if pack_idx == self.pack_idx && self.pack_buffer.length() > 0 {
+            return Ok(());
+        }
         let num_packs = self.col_meta.pack_offsets.num_packs();
         if pack_idx >= num_packs {
             self.pack_idx = num_packs;
@@ -1013,7 +1017,7 @@ fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
             return None;
         }
         FLOAT_FLAG => decode_f64(&mut default_val).unwrap().to_le_bytes().to_vec(),
-        DECIMAL_FLAG | JSON_FLAG => default_val.to_vec(),
+        JSON_FLAG => default_val.to_vec(),
         VAR_INT_FLAG => decode_var_i64(&mut default_val)
             .unwrap()
             .to_le_bytes()
@@ -1022,6 +1026,10 @@ fn parse_default_val(col_info: &ColumnInfo) -> Option<Vec<u8>> {
             .unwrap()
             .to_le_bytes()
             .to_vec(),
+        DECIMAL_FLAG => {
+            warn!("unimplemented decimal default");
+            return None;
+        }
         VECTOR_FLOAT32_FLAG => {
             warn!("unimplemented vector default");
             return None;
@@ -1149,12 +1157,35 @@ impl ColumnarRowTableReader {
         flag.contains(FieldTypeFlag::UNSIGNED)
     }
 
+    fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
+        let mut buf = vec![];
+        let mut decimal_str = decimal.to_string();
+        decimal_str.retain(|c| c != '.');
+        let prec = col_info.get_column_len();
+        if prec <= 9 {
+            let val = decimal_str.parse::<i32>().unwrap_or_default();
+            buf.extend_from_slice(&val.to_le_bytes());
+        } else if prec <= 18 {
+            let val = decimal_str.parse::<i64>().unwrap_or_default();
+            buf.extend_from_slice(&val.to_le_bytes());
+        } else if prec <= 38 {
+            let val = decimal_str.parse::<i128>().unwrap_or_default();
+            buf.extend_from_slice(&val.to_le_bytes());
+        } else if prec <= 65 {
+            let val = decimal_str.parse::<i256>().unwrap_or_default();
+            buf.extend_from_slice(&val.to_le_bytes());
+        } else {
+            panic!("unsupported precision: {}", prec);
+        }
+        buf
+    }
+
     fn push_col_buf_with_field_type(
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         col_val: &[u8],
     ) {
-        let ft = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
+        let ft = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
         match ft {
             FieldTypeTp::Tiny
             | FieldTypeTp::Short
@@ -1190,11 +1221,16 @@ impl ColumnarRowTableReader {
             FieldTypeTp::Null => {
                 col_buf.push_null();
             }
+            FieldTypeTp::NewDecimal => {
+                // Marshal decimal in TiFlash compatible format.
+                let mut val = col_val;
+                let decimal = val.read_decimal().unwrap();
+                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
+            }
             FieldTypeTp::Unspecified
             | FieldTypeTp::NewDate
             | FieldTypeTp::VarChar
             | FieldTypeTp::Json
-            | FieldTypeTp::NewDecimal
             | FieldTypeTp::TinyBlob
             | FieldTypeTp::MediumBlob
             | FieldTypeTp::LongBlob
@@ -1235,12 +1271,16 @@ impl ColumnarRowTableReader {
                 col_buf.push_value(&v.to_le_bytes());
             }
             DECIMAL_FLAG => {
-                let v = datum.read_decimal().unwrap();
-                let mut buf = vec![];
-                let prec = col_info.get_column_len() as u8;
-                let frac = col_info.get_decimal() as u8;
-                buf.write_decimal(&v, prec, frac).unwrap();
-                col_buf.push_value(&buf);
+                // let v = datum.read_decimal().unwrap();
+                // let mut buf = vec![];
+                // let prec = col_info.get_column_len() as u8;
+                // let frac = col_info.get_decimal() as u8;
+                // buf.write_decimal(&v, prec, frac).unwrap();
+                // col_buf.push_value(&buf);
+                //
+                // Marshal decimal to TiFlash compatible format.
+                let decimal = datum.read_decimal().unwrap();
+                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG | VAR_UINT_FLAG | VAR_INT_FLAG | COMPACT_BYTES_FLAG => {
                 unreachable!("invalid flag {} in common handle", flag)
@@ -1261,7 +1301,7 @@ impl ColumnarReader for ColumnarRowTableReader {
         let row_key = if self.is_int_handle && !handle.is_empty() {
             encode_row_key(self.schema.table_id, (&handle[..]).get_i64_le())
         } else {
-            encode_common_handle_for_test(self.schema.table_id, handle)
+            encode_common_handle_row_key(self.schema.table_id, handle)
         };
         self.iter.seek(InnerKey::from_inner_buf(&row_key));
         Ok(())
@@ -1379,7 +1419,7 @@ impl ColumnarReader for ColumnarConcatReader {
         let mut row_key = if get_fixed_size(&self.schema.handle_column) > 0 {
             encode_row_key(self.schema.table_id, (&handle[..]).get_i64_le())
         } else {
-            encode_common_handle_for_test(self.schema.table_id, handle)
+            encode_common_handle_row_key(self.schema.table_id, handle)
         };
         if let Some(prefix) = ApiV2::get_keyspace_prefix(self.files[0].get_smallest().deref()) {
             let mut buf = Vec::with_capacity(prefix.len() + row_key.len());
@@ -1576,7 +1616,7 @@ pub mod tests {
         let mut wb = WriteBatch::new();
         for ref_row in ref_rows.iter().rev() {
             let row_key = if is_common_handle {
-                encode_common_handle_for_test(schema.table_id, ref_row.handle.as_slice())
+                encode_common_handle_row_key(schema.table_id, ref_row.handle.as_slice())
             } else {
                 encode_row_key(schema.table_id, ref_row.handle.as_slice().get_i64_le())
             };

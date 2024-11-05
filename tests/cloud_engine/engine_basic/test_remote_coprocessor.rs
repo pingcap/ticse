@@ -7,7 +7,10 @@ use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
     dfs::S3Fs,
-    ia::file_segment::FileSegmentManager,
+    ia::{
+        manager::IaManager,
+        util::{IaCapacity, IaManagerOptionsBuilder},
+    },
     table::{
         sstable::{BlockCache, BlockCacheType},
         table::Row,
@@ -2335,7 +2338,7 @@ struct DagTest<'a> {
     master_key: MasterKey,
     cache: BlockCache,
     txn_chunk_manager: TxnChunkManager,
-    file_segment_manager: Option<FileSegmentManager>,
+    ia_mgr: Option<IaManager>,
     ctx: DagTestContext,
 }
 
@@ -2385,7 +2388,7 @@ impl<'a> DagTest<'a> {
             master_key,
             cache,
             txn_chunk_manager,
-            file_segment_manager: None,
+            ia_mgr: None,
             ctx,
         }
     }
@@ -2581,7 +2584,7 @@ impl<'a> DagTest<'a> {
                 self.cache.clone(),
                 None,
                 self.txn_chunk_manager.clone(),
-                self.file_segment_manager.clone(),
+                self.ia_mgr.clone(),
             )
             .await
             .unwrap();
@@ -2601,22 +2604,26 @@ impl<'a> DagTest<'a> {
     }
 
     pub fn set_enable_ia(&mut self, enable_ia: bool) {
-        self.file_segment_manager = enable_ia.then(|| {
+        self.ia_mgr = enable_ia.then(|| {
+            let opts = IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryCap(64 * IA_SEGMENT_SIZE as i64))
+                .segment_size(IA_SEGMENT_SIZE as i64)
+                .freq_update_interval(Duration::from_secs(1))
+                .build()
+                .unwrap();
             self.ctx
                 .rt
-                .block_on(FileSegmentManager::new(
-                    None,
+                .block_on(IaManager::new(
+                    opts,
                     self.ctx.s3fs.clone(),
                     self.ctx.rt.handle().clone(),
-                    64 * IA_SEGMENT_SIZE as i64,
-                    IA_SEGMENT_SIZE as u64,
                 ))
                 .unwrap()
         });
     }
 
     pub fn check_ia(&self) {
-        if let Some(mgr) = self.file_segment_manager.as_ref() {
+        if let Some(mgr) = self.ia_mgr.as_ref() {
             let segments = block_on(mgr.get_local_segments());
             info!("segments: {:?}", segments);
             assert!(!segments.is_empty());

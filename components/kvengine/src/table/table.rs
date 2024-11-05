@@ -470,6 +470,8 @@ pub enum Error {
     SchemaOutOfDate(String),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
+    #[error("IA manager error: {0}")]
+    IaMgr(String),
     #[error("{0}")]
     Other(String),
 }
@@ -793,6 +795,16 @@ impl BoundedDataSet for kvenginepb::TableCreate {
 }
 
 impl BoundedDataSet for kvenginepb::BlobCreate {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.get_smallest()),
+            InnerKey::from_inner_buf(self.get_biggest()),
+            true,
+        )
+    }
+}
+
+impl BoundedDataSet for kvenginepb::VectorIndexFile {
     fn data_bound(&self) -> DataBound<'_> {
         DataBound::new(
             InnerKey::from_inner_buf(self.get_smallest()),

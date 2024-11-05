@@ -23,7 +23,7 @@ use tidb_query_datatype::{
 use tipb::{FieldType, TableScan};
 
 use super::util::scan_executor::*;
-use crate::{interface::*, util::columnar_scanner::build_advanced_scanner};
+use crate::{interface::*, util::columnar_scanner::build_columnar_scanner};
 
 pub struct BatchTableScanExecutor<S: Storage, F>(ScanExecutor<S, TableScanExecutorImpl, F>);
 
@@ -49,7 +49,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         is_scanned_range_aware: bool,
         snap: Option<SnapAccess>,
     ) -> Result<Self> {
-        let advanced_scanner = build_advanced_scanner(
+        let advanced_scanner = build_columnar_scanner(
             snap.as_ref(),
             &key_ranges,
             &table_scan,
@@ -1375,13 +1375,13 @@ mod tests {
         }
 
         let handle = datum::encode_key(&mut EvalContext::default(), &handle).unwrap();
-        let key = table::encode_common_handle_for_test(TABLE_ID, &handle);
+        let key = table::encode_common_handle_row_key(TABLE_ID, &handle);
         let value = table::encode_row(&mut EvalContext::default(), row, &column_ids).unwrap();
 
         // Constructs a range that includes the constructed key.
         let mut key_range = KeyRange::default();
-        let begin = table::encode_common_handle_for_test(TABLE_ID - 1, &handle);
-        let end = table::encode_common_handle_for_test(TABLE_ID + 1, &handle);
+        let begin = table::encode_common_handle_row_key(TABLE_ID - 1, &handle);
+        let end = table::encode_common_handle_row_key(TABLE_ID + 1, &handle);
         key_range.set_start(begin);
         key_range.set_end(end);
 
@@ -1556,13 +1556,13 @@ mod tests {
 
         let handle = datum::encode_key(&mut EvalContext::default(), &handle).unwrap();
 
-        let key = table::encode_common_handle_for_test(TABLE_ID, &handle);
+        let key = table::encode_common_handle_row_key(TABLE_ID, &handle);
         let value = table::encode_row(&mut EvalContext::default(), row, &column_ids).unwrap();
 
         // Constructs a range that includes the constructed key.
         let mut key_range = KeyRange::default();
-        let begin = table::encode_common_handle_for_test(TABLE_ID - 1, &handle);
-        let end = table::encode_common_handle_for_test(TABLE_ID + 1, &handle);
+        let begin = table::encode_common_handle_row_key(TABLE_ID - 1, &handle);
+        let end = table::encode_common_handle_row_key(TABLE_ID + 1, &handle);
         key_range.set_start(begin);
         key_range.set_end(end);
 

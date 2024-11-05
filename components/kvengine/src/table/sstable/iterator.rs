@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{mem, ops::Deref, sync::Arc};
+use std::{fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
@@ -197,6 +197,18 @@ pub struct TableIterator {
     decryption_buf: Vec<u8>,
 }
 
+impl fmt::Debug for TableIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableIterator")
+            .field("b_pos", &self.b_pos)
+            .field("old_b_pos", &self.old_b_pos)
+            .field("reversed", &self.reversed)
+            .field("err", &self.err)
+            .field("key_buf", &self.key_buf)
+            .finish()
+    }
+}
+
 impl TableIterator {
     #[maybe_async::both]
     pub async fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
@@ -223,6 +235,7 @@ impl TableIterator {
         self.b_pos = 0;
         self.err = None;
         self.iter_state = IterState::NewVersion;
+        self.old_bi.reset_current_entry();
     }
 
     pub fn error(&self) -> &Option<table::Error> {

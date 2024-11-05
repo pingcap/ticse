@@ -1420,7 +1420,11 @@ impl Peer {
                 return;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
-            let bucket_size = ctx.cfg.region_bucket_size.0;
+            let mut bucket_size = ctx.cfg.region_bucket_size.0;
+            if shard.has_vector_index() {
+                // increase the bucket size to better serve vector index.
+                bucket_size *= 2;
+            }
             let estimated_size = shard.get_estimated_size();
             let expected_bucket_count = (estimated_size + bucket_size - 1) / bucket_size;
             let mut bucket_keys = vec![self.region().get_start_key().to_vec()];
@@ -2208,6 +2212,13 @@ impl<'a> PreprocessRef<'a> {
             // Error response is returned by `exec_admin_cmd`, so do not return error here.
             warn!("{} preprocess_prepare_merge denied, shard has txn file locks", tag;
                 "txn_file_locks" => ?self.shard_meta().txn_file_locks());
+            return;
+        }
+        if !shard_meta.unconverted_l0s.is_empty() {
+            warn!(
+                "{} preprocess_prepare_merge denied, unconverted l0s : {:?}",
+                tag, shard_meta.unconverted_l0s
+            );
             return;
         }
 
@@ -3385,7 +3396,7 @@ impl Peer {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
                 let cs = custom_log.get_change_set().unwrap();
-                if !cs.has_initial_flush() {
+                if !cs.has_initial_flush() && !cs.has_columnar_compaction() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }

@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryFrom,
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -29,7 +30,7 @@ use rusoto_s3::{
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{self, metrics::*, Dfs, Error, FileType, Options};
+use crate::dfs::{self, config::Config, metrics::*, Dfs, Error, FileType, Options};
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
@@ -65,6 +66,17 @@ impl S3Fs {
             endpoint, key_id, secret_key, region, bucket, prefix,
         ));
         Self { core }
+    }
+
+    pub fn new_from_config(conf: Config) -> Self {
+        Self::new(
+            conf.prefix,
+            conf.s3_endpoint,
+            conf.s3_key_id,
+            conf.s3_secret_key,
+            conf.s3_region,
+            conf.s3_bucket,
+        )
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -223,22 +235,40 @@ impl S3FsCore {
         suffix.to_string()
     }
 
-    pub fn parse_file_id(&self, key: &str) -> u64 {
-        let end_idx = key.len() - 4;
-        let start_idx = end_idx - 16;
-        let file_part = &key[start_idx..end_idx];
-        u64::from_str_radix(file_part, 16).unwrap()
+    // Try to parse the sst file id from file key.
+    // Note: do NOT use in performance critical path as regex is used.
+    pub fn try_parse_all_file_id(&self, key: &str) -> Option<(u64, FileType)> {
+        self.try_parse_sst_file_id(key)
+            .or_else(|| self.try_parse_other_file_id(key))
     }
 
-    // Try to parse the sst file id from file key.
     // Expected file key format: "/{prefix}/{idx}/{file_id}.sst".
-    // Note: do NOT use in performance critical path as regex is used.
-    pub fn try_parse_file_id(&self, key: &str) -> Option<u64> {
+    pub fn try_parse_sst_file_id(&self, key: &str) -> Option<(u64, FileType)> {
+        if !key.ends_with(".sst") {
+            return None;
+        }
+
         lazy_static::lazy_static! {
             static ref RE: Regex = Regex::new(r"/[0-9a-f]{2}/([0-9a-f]{16})\.sst$").unwrap();
         }
         let caps = RE.captures(key)?;
-        Some(u64::from_str_radix(&caps[1], 16).unwrap())
+        Some((u64::from_str_radix(&caps[1], 16).unwrap(), FileType::Sst))
+    }
+
+    // Expected file key format:
+    // "/{prefix}/{file_type}/{idx}/{file_id}.{file_type}".
+    pub fn try_parse_other_file_id(&self, key: &str) -> Option<(u64, FileType)> {
+        lazy_static::lazy_static! {
+            static ref RE: Regex = Regex::new(r"/(?<subdir>[a-z]+)/[0-9a-f]{2}/(?<fileid>[0-9a-f]{16})\.(?<filetype>[a-z]+)$").unwrap();
+        }
+        let caps = RE.captures(key)?;
+
+        if caps["filetype"] != caps["subdir"] {
+            return None;
+        }
+        let file_type = FileType::try_from(&caps["filetype"]).ok()?;
+        let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
+        Some((file_id, file_type))
     }
 
     fn is_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
@@ -1316,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_sst_file() {
+    fn test_parse_file_id() {
         let s3fs = new_test_s3fs(b"abcdefgh");
 
         let file_key = s3fs.file_key(random(), FileType::Sst);
@@ -1327,14 +1357,50 @@ mod tests {
 
         for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
             let file_key = s3fs.file_key(file_id, FileType::Sst);
-            assert_eq!(s3fs.try_parse_file_id(&file_key), Some(file_id));
+            assert_eq!(
+                s3fs.try_parse_sst_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+            assert_eq!(
+                s3fs.try_parse_all_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+        }
+
+        for file_type in [
+            FileType::Blob,
+            FileType::TxnChunk,
+            FileType::Schema,
+            FileType::Columnar,
+            FileType::VectorIndex,
+        ] {
+            for file_key in [
+                "".to_string(),
+                "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+                s3fs.file_key(42, file_type),
+            ] {
+                assert_eq!(s3fs.try_parse_sst_file_id(&file_key), None);
+            }
+
+            for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+                let file_key = s3fs.file_key(file_id, file_type);
+                assert_eq!(
+                    s3fs.try_parse_other_file_id(&file_key),
+                    Some((file_id, file_type))
+                );
+                assert_eq!(
+                    s3fs.try_parse_all_file_id(&file_key),
+                    Some((file_id, file_type))
+                );
+            }
         }
 
         for file_key in [
-            "",
-            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal",
+            "".to_string(),
+            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+            s3fs.file_key(42, FileType::Sst),
         ] {
-            assert_eq!(s3fs.try_parse_file_id(file_key), None);
+            assert_eq!(s3fs.try_parse_other_file_id(&file_key), None);
         }
     }
 
