@@ -335,7 +335,7 @@ impl S3FsCore {
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&prefix, &mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -384,7 +384,7 @@ impl S3FsCore {
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&prefix, &mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -425,7 +425,7 @@ impl S3FsCore {
                 .await;
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body_res = self.read_body(&mut resp).await;
+                let body_res = self.read_body(file_key, &mut resp).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -524,14 +524,14 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
+    async fn read_body(&self, key: &str, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
         // let cap = resp
         //     .headers
         //     .remove("Content-Length")
         //     .map(|value| value.parse::<usize>().unwrap())
         //     .unwrap_or_default();
         // let mut buf = Vec::with_capacity(cap);
-        info!("read body"; "header" => ?resp.headers);
+        // info!("read body"; "key" => key, "header" => ?resp.headers);
         // while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
         //     .await
         //     .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
@@ -539,15 +539,18 @@ impl S3FsCore {
         //     let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
         //     buf.extend_from_slice(chunk.chunk());
         // }
-        match tokio::time::timeout(READ_BODY_TIMEOUT, resp.buffer()).await {
-            Err(e) => {
-                Err(HttpDispatchError::new(format!("read body timeout {:?}", e)))
-            }
-            Ok(Err(e)) => {
-                Err(HttpDispatchError::new(format!("{:?}", e)))
-            }
-            Ok(Ok(resp)) => Ok(resp.body)
-        }
+        // match tokio::time::timeout(READ_BODY_TIMEOUT, resp.buffer()).await {
+        //     Err(e) => {
+        //         Err(HttpDispatchError::new(format!("read body timeout {:?}", e)))
+        //     }
+        //     Ok(Err(e)) => {
+        //         Err(HttpDispatchError::new(format!("{:?}", e)))
+        //     }
+        //     Ok(Ok(resp)) => Ok(resp.body)
+        // }
+        let resp = resp.buffer().await.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
+        info!("read body"; "key" => key, "resp" => ?resp);
+        Ok(resp.body)
         // Ok(Bytes::from(buf))
     }
 
@@ -579,7 +582,7 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body = self.read_body(&mut resp).await;
+                let body = self.read_body(&key, &mut resp).await;
                 match body {
                     Ok(data) => {
                         info!(
