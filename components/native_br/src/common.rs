@@ -343,6 +343,49 @@ async fn fetch_rfengine_wal_chunk(
         })
 }
 
+// TODO: Filter out the write batches of specified keyspace to replay to save
+// memory.
+pub fn replay_wal_logs(
+    pd_client: Arc<dyn PdClient>,
+    dfs: Arc<S3Fs>,
+    store_id: u64,
+    cluster_backup: &ClusterBackupMeta,
+    rf: &RfEngine,
+    complete_wal_chunks: bool,
+    full_restore: bool,
+    fetch_wal_timeout: Duration,
+    archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
+    snap_epoch: u32,
+) -> Result<()> {
+    if let Some((date, store_meta)) = archive_store_meta {
+        replay_wal_logs_from_archive(
+            &date,
+            store_meta,
+            pd_client,
+            dfs,
+            store_id,
+            cluster_backup,
+            rf,
+            complete_wal_chunks,
+            full_restore,
+            fetch_wal_timeout,
+        )?;
+    } else {
+        replay_wal_logs_from_backup(
+            pd_client,
+            dfs,
+            store_id,
+            cluster_backup,
+            rf,
+            complete_wal_chunks,
+            full_restore,
+            fetch_wal_timeout,
+            snap_epoch,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn replay_wal_logs_from_backup(
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
@@ -363,13 +406,15 @@ pub fn replay_wal_logs_from_backup(
     let backup_offset = store_meta.get_offset();
 
     // Replay epoch wal chunk files in order.
+    // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
+    // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in snap_epoch + 1..=backup_epoch {
-        let wals = collect_wal_chunks_with_retry(dfs.clone(), store_id, epoch_id, backup_epoch)?;
+        let chunks = collect_wal_chunks_with_retry(dfs.clone(), store_id, epoch_id, backup_epoch)?;
         replay_wal_chunks(
             pd_client.clone(),
             dfs.clone(),
             store_id,
-            wals,
+            chunks,
             rf,
             epoch_id,
             backup_epoch,
@@ -382,7 +427,7 @@ pub fn replay_wal_logs_from_backup(
     Ok(())
 }
 
-pub fn replay_wal_logs_from_archive(
+fn replay_wal_logs_from_archive(
     date: &str,
     store_meta: StoreMeta,
     pd_client: Arc<dyn PdClient>,
@@ -404,12 +449,12 @@ pub fn replay_wal_logs_from_archive(
 
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
-        let wal_chunks = get_archived_wals_from_addresses(&dfs, date, addrs)?;
+        let chunks = get_archived_wals_from_addresses(&dfs, date, addrs)?;
         replay_wal_chunks(
             pd_client.clone(),
             dfs.clone(),
             store_id,
-            wal_chunks,
+            chunks,
             rf,
             epoch,
             backup_epoch,
@@ -793,10 +838,11 @@ pub fn collect_store_wal_rlog_files(
         .find(|x| x.store_id == store_id)
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
-    let mut total_wals = Vec::with_capacity((backup_epoch - store_rlog.snap_epoch) as usize);
+    let mut wals = Vec::with_capacity((backup_epoch - store_rlog.snap_epoch) as usize);
     for epoch_id in store_rlog.snap_epoch + 1..=backup_epoch {
-        let wals = collect_wal_chunks_with_retry(s3fs.clone(), store_id, epoch_id, backup_epoch)?;
-        total_wals.push((epoch_id, wals))
+        let epoch_wals =
+            collect_wal_chunks_with_retry(s3fs.clone(), store_id, epoch_id, backup_epoch)?;
+        wals.push((epoch_id, epoch_wals))
     }
 
     let store_wal_rlog_files = StoreWalRlog::new(
@@ -804,7 +850,7 @@ pub fn collect_store_wal_rlog_files(
         store_rlog.snap_epoch,
         store_rlog.snap_meta,
         store_rlog.snap_rlog,
-        total_wals,
+        wals,
     );
     info!("collect {}", store_wal_rlog_files);
     Ok(store_wal_rlog_files)

@@ -29,6 +29,7 @@ use crate::{
         get_latest_backup_meta, replay_wal_logs_from_backup,
     },
     error::{Error, Result},
+    restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
 };
 
 const PD_ROOT_PATH: &str = "/pd";
@@ -249,7 +250,7 @@ fn setup_raft_engine(
     path: &str,
     dfs: Arc<S3Fs>,
 ) -> Result<()> {
-    let snap_epoch = if lightweight {
+    let snap_epoch_opt = if lightweight {
         let rlog_files = collect_snapshot_meta_rlog_files(
             dfs.clone(),
             &dfs.get_prefix(),
@@ -278,9 +279,7 @@ fn setup_raft_engine(
     let rf_engine = TikvServer::init_raft_engine(conf)?;
     rf_engine.set_engine_id(store_id);
 
-    if let Some(snap_epoch) = snap_epoch {
-        // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
-        // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
+    if lightweight {
         replay_wal_logs_from_backup(
             Arc::new(MockPdClient {}),
             dfs,
@@ -290,7 +289,7 @@ fn setup_raft_engine(
             true,
             true,
             Duration::from_secs(1), // NOTE: Retry is unnecessary for full restoration.
-            snap_epoch,
+            snap_epoch_opt.unwrap(),
         )?;
     }
     setup_raft_engine_new_store_id(&rf_engine, cluster_backup, store_id, alloc_id);
@@ -494,6 +493,8 @@ pub struct RestoreConfig {
     pub timeout_split_regions: ReadableDuration,
     /// The timeout for PD control.
     pub timeout_pd_control: ReadableDuration,
+    /// Concurrency on number of TiKV stores when perform restoration.
+    pub store_concurrency: usize,
 }
 
 impl Default for RestoreConfig {
@@ -513,6 +514,7 @@ impl Default for RestoreConfig {
             max_retry: DEFAULT_RESTORE_MAX_RETRY,
             tolerate_err: 0,
             strict_tolerate: false,
+            store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
         }
     }
 }

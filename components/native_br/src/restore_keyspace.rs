@@ -53,8 +53,8 @@ use crate::{
     },
     common::{
         collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
-        replay_wal_logs_from_archive, replay_wal_logs_from_backup, retain_sst_files,
-        send_request_to_store, RawRegion, RegionMetaGetter, StorePeer, TableFile,
+        replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
+        StorePeer, TableFile,
     },
     error::{
         Error,
@@ -810,7 +810,7 @@ impl BackupCluster {
                 let _ = tx.send(res.map(|rf_engine| (store_id, store_config, rf_engine)));
             });
 
-            if msg_count < RESTORE_RFENGINE_CONCURRENCY {
+            if msg_count < restore_conf.store_concurrency {
                 msg_count += 1;
             } else {
                 recv_restore_rfengine(&result_rx)?;
@@ -872,32 +872,18 @@ impl BackupCluster {
 
         // When archiving, the dfs should have complete wal chunks.
         let complete_wal_chunks = archiving;
-        if let Some((data, store_meta)) = archive_store_meta {
-            replay_wal_logs_from_archive(
-                &data,
-                store_meta,
-                pd_client.clone(),
-                dfs.clone(),
-                store_id,
-                cluster_backup,
-                &rf_engine,
-                complete_wal_chunks,
-                false,
-                fetch_wal_timeout,
-            )?;
-        } else {
-            replay_wal_logs_from_backup(
-                pd_client.clone(),
-                dfs,
-                store_id,
-                cluster_backup,
-                &rf_engine,
-                complete_wal_chunks,
-                false,
-                fetch_wal_timeout,
-                rlog_files.snap_epoch,
-            )?;
-        }
+        replay_wal_logs(
+            pd_client,
+            dfs,
+            store_id,
+            cluster_backup,
+            &rf_engine,
+            complete_wal_chunks,
+            false,
+            fetch_wal_timeout,
+            archive_store_meta,
+            rlog_files.snap_epoch,
+        )?;
         Ok(rf_engine)
     }
 

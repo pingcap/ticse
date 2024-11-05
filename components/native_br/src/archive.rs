@@ -233,6 +233,7 @@ pub struct ArchiveConfig {
     pub start_archive_duration: Duration,
     pub expiration_date: String,
     pub concurrency: usize,
+    pub store_concurrency: usize,
     pub skip_no_meta_days: usize,
     pub skip_shards: Option<HashSet<u64>>,
     pub dry_run: bool,
@@ -251,6 +252,7 @@ impl ArchiveConfig {
             start_archive_duration: Duration::from_secs(0),
             expiration_date,
             concurrency: LOAD_FILE_CONCURRENCY,
+            store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
             skip_no_meta_days: 0,
             skip_shards: None,
             dry_run: true,
@@ -451,7 +453,7 @@ fn write_archive_packages_and_index(
                     collect_store_wal_rlog_files(dfs, &cluster_backup_meta, store_id);
                 let _ = tx.send(store_wal_rlog_files);
             });
-            if msg_count < RESTORE_RFENGINE_CONCURRENCY {
+            if msg_count < config.store_concurrency {
                 msg_count += 1;
             } else {
                 recv_store_wal_rlog_files(&result_rx)?;
@@ -742,6 +744,7 @@ pub fn get_archived_wal_addresses(
         }
     }
     wal_addrs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
     let mut last_wal = (0, vec![]);
     for (_, epoch, addr) in wal_addrs {
         if epoch == last_wal.0 {
@@ -767,6 +770,10 @@ pub fn get_archived_wals_from_addresses(
     let runtime = s3fs.get_runtime();
     let addrs_len = addrs.len();
     let mut handles = Vec::with_capacity(addrs_len);
+
+    // There is no rate limit here, as the number of WAL chunks should be limited.
+    // By default, there are 4 chunks per epoch (wal_size/wal_chunk_target_file_size
+    // = 512MB/128MB).
     for addr in addrs {
         let wal_chunk_archive_addr = ArchiveAddress::new(date.to_string(), addr);
         let fs = s3fs.clone();
