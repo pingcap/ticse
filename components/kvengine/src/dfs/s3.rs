@@ -10,10 +10,9 @@ use std::{
 
 use async_trait::async_trait;
 use bstr::ByteSlice;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use farmhash::fingerprint64;
-use futures::StreamExt;
 use http::{header::CONTENT_RANGE, StatusCode};
 use hyper_tls::HttpsConnector;
 use regex::Regex;
@@ -548,8 +547,12 @@ impl S3FsCore {
         //     }
         //     Ok(Ok(resp)) => Ok(resp.body)
         // }
+        let content_length = resp.headers.get("Content-Length").and_then(|v| v.parse::<usize>().ok()).unwrap_or_default();
         let resp = resp.buffer().await.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
-        info!("read body"; "key" => key, "resp" => ?resp);
+        info!("read body"; "key" => key, "resp" => ?resp, "content_length" => content_length);
+        if resp.body.len() != content_length {
+            warn!("read body length not match"; "key" => key, "resp" => ?resp, "content_length" => content_length);
+        }
         Ok(resp.body)
         // Ok(Bytes::from(buf))
     }
