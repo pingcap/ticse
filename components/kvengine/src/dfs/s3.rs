@@ -525,20 +525,30 @@ impl S3FsCore {
     }
 
     async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
-        let cap = resp
-            .headers
-            .remove("Content-Length")
-            .map(|value| value.parse::<usize>().unwrap())
-            .unwrap_or_default();
-        let mut buf = Vec::with_capacity(cap);
-        while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
-            .await
-            .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
-        {
-            let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
-            buf.extend_from_slice(chunk.chunk());
+        // let cap = resp
+        //     .headers
+        //     .remove("Content-Length")
+        //     .map(|value| value.parse::<usize>().unwrap())
+        //     .unwrap_or_default();
+        // let mut buf = Vec::with_capacity(cap);
+        info!("read body"; "header" => ?resp.headers);
+        // while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
+        //     .await
+        //     .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
+        // {
+        //     let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
+        //     buf.extend_from_slice(chunk.chunk());
+        // }
+        match tokio::time::timeout(READ_BODY_TIMEOUT, resp.buffer()).await {
+            Err(e) => {
+                Err(HttpDispatchError::new(format!("read body timeout {:?}", e)))
+            }
+            Ok(Err(e)) => {
+                Err(HttpDispatchError::new(format!("{:?}", e)))
+            }
+            Ok(Ok(resp)) => Ok(resp.body)
         }
-        Ok(Bytes::from(buf))
+        // Ok(Bytes::from(buf))
     }
 
     pub async fn get_object(
