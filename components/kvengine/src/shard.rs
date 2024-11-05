@@ -1898,7 +1898,8 @@ impl LevelHandler {
         }
     }
 
-    pub fn get(
+    #[maybe_async::both]
+    pub async fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -1906,9 +1907,11 @@ impl LevelHandler {
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
         self.get_in_table(key, version, key_hash, self.get_table(key), out_val_owner)
+            .await
     }
 
-    fn get_in_table(
+    #[maybe_async::both]
+    async fn get_in_table(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -1921,6 +1924,7 @@ impl LevelHandler {
         }
         tbl.unwrap()
             .get(key, version, key_hash, out_val_owner, self.level)
+            .await
     }
 
     // Note: the `key` may be on the left outside the returned sstable.

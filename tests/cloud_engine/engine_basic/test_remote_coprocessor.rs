@@ -45,7 +45,7 @@ use tidb_query_datatype::{
 use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    info,
+    debug, info,
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
@@ -1938,6 +1938,89 @@ fn test_output_counts() {
     assert_eq!(resp.get_output_counts(), &[rows.len() as i64]);
 }
 
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_point_get(#[case] enable_ia: bool) {
+    test_util::init_log_for_test();
+
+    let make_row = |i| -> (i64, Option<String>, i64) {
+        let id = i;
+        let name = format!("v:{i}");
+        let count = 1;
+        (id, Some(name), count)
+    };
+
+    let write_rows = |dag_test: &mut DagTest<'_>, i, j| -> Vec<Mutation> {
+        let rows: Vec<_> = (i..j).map(make_row).collect();
+        let rows_ref: Vec<_> = rows
+            .iter()
+            .map(|(id, name, count)| (*id, name.as_deref(), *count))
+            .collect();
+
+        let mut row_cache = dag_test.get_row_cache();
+        row_cache.add_rows(&rows_ref);
+
+        let mut txn = Txn::new();
+        txn.begin(dag_test.get_ts());
+
+        txn.prewrite(dag_test.get_inserter(), row_cache);
+        txn.commit();
+
+        txn.prewrites
+            .into_iter()
+            .flat_map(|(_, muts)| muts)
+            .collect()
+    };
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
+    let _enter = dag_test.enter_runtime();
+
+    let muts = write_rows(&mut dag_test, 1000, 4000);
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snap_access =
+        dag_test.get_snap_access(dag_test.get_ts().into_inner(), vec![select_key_range]);
+
+    let read_ts = dag_test.get_ts().into_inner();
+    let task = async move {
+        for m in muts {
+            let item = snap_access.get_async(WRITE_CF, m.get_key(), read_ts).await;
+            debug!(
+                "get_async key {:?}, item {:?}, expect {:?}",
+                m.get_key(),
+                item.get_value(),
+                m.get_value()
+            );
+            if m.get_value() == &[0] {
+                assert!(
+                    item.is_value_empty() || item.get_value() == &[0],
+                    "item {:?}, expect {:?}",
+                    item.get_value(),
+                    m.get_value()
+                );
+            } else {
+                assert_eq!(
+                    item.get_value(),
+                    m.get_value(),
+                    "item {:?}, expect {:?}",
+                    item.get_value(),
+                    m.get_value()
+                );
+            }
+        }
+    };
+    dag_test.ctx.rt.block_on(task);
+
+    dag_test.check_ia();
+}
+
 #[cfg(test)]
 struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
 
@@ -2603,6 +2686,30 @@ impl<'a> DagTest<'a> {
         self.ctx.rt.block_on(f)
     }
 
+    pub fn get_snap_access(
+        &mut self,
+        start_ts: u64,
+        key_ranges: Vec<coppb::KeyRange>,
+    ) -> SnapAccess {
+        let snapshot = self.fetch_snapshot(start_ts, key_ranges);
+        let f = async {
+            SnapAccess::construct_snapshot(
+                "snapshot".to_string(),
+                self.cluster.get_dfs().unwrap(),
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+                &self.master_key,
+                self.cache.clone(),
+                None,
+                self.txn_chunk_manager.clone(),
+                self.ia_mgr.clone(),
+            )
+            .await
+            .unwrap()
+        };
+        self.ctx.rt.block_on(f)
+    }
+
     pub fn set_enable_ia(&mut self, enable_ia: bool) {
         self.ia_mgr = enable_ia.then(|| {
             let opts = IaManagerOptionsBuilder::default()
@@ -2634,8 +2741,10 @@ impl<'a> DagTest<'a> {
         let pd_client = self.cluster.get_pd_client();
         request_major_compaction(&self.ctx.rt, pd_client.as_ref(), KEYSPACE_ID);
 
-        let expect =
-            |stats: &ShardStats| stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0);
+        let expect = |stats: &ShardStats| {
+            stats.compaction_score < 1.0
+                && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
+        };
         wait_for_keyspace_stats(
             &self.ctx.rt,
             &self.cluster,
