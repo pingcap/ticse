@@ -122,7 +122,7 @@ enum FifoTask {
         ident: FileSegmentIdent,
         cb: Box<dyn FnOnce(Option<QueueItem>) + Send>,
     },
-    SavedToMainStore(FileSegmentIdent),
+    SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
     Flush(Box<dyn FnOnce(usize /* pending_tasks */) + Send>),
     Stop,
 }
@@ -138,7 +138,7 @@ impl fmt::Debug for FifoTask {
             FifoTask::GetItem { ident, cb: _ } => {
                 f.debug_struct("GetItem").field("ident", ident).finish()
             }
-            FifoTask::SavedToMainStore(ident) => f
+            FifoTask::SavedToMainStore(ident, _) => f
                 .debug_struct("SavedToMainStore")
                 .field("ident", ident)
                 .finish(),
@@ -208,7 +208,7 @@ impl S3Fifo {
                 FifoTask::GetItem { ident, cb } => {
                     cb(self.get_item(&ident));
                 }
-                FifoTask::SavedToMainStore(ident) => {
+                FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
                 }
                 FifoTask::Flush(cb) => cb(self.pending_tasks()),
@@ -400,10 +400,11 @@ impl S3Fifo {
                     error!("save to main store: failed"; "ident" => %ident, "err" => ?err);
                 }
             }
-            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident.clone())) {
+            // Hold the `task_counter` to help detecting there is another new task.
+            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident.clone(), task_counter))
+            {
                 warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
             }
-            drop(task_counter);
         });
     }
 

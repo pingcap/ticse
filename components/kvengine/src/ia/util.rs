@@ -487,8 +487,6 @@ fn get_disk_capacity(dir: &Path) -> Result<u64> {
 
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
-    use std::cmp;
-
     use crate::ia::{
         queue::{QueueItem, QueueItemPos},
         types::{FileSegmentData, FileSegmentIdent},
@@ -499,7 +497,6 @@ pub mod test_util {
         small_cap: i64,
         main_cap: i64,
         expected_total_size: Option<u64>,
-        segment_size: i64,
     ) {
         let mut total_size = 0;
         let mut small_cached_size = 0;
@@ -539,18 +536,11 @@ pub mod test_util {
             assert!(total_size <= expected_total_size);
         }
 
-        // The item position in store and queue is not strong consistent. So we tolerate
-        // a small number of mismatch.
-        if pos_mismatch_cnt > 0 {
-            warn!("pos mismatch count: {}", pos_mismatch_cnt);
-            let threshold = (segments.len() / 5).max(10);
-            assert!(
-                pos_mismatch_cnt <= threshold,
-                "too many pos mismatch: {}, segments: {:?}",
-                pos_mismatch_cnt,
-                segments
-            );
-        }
+        assert_eq!(
+            pos_mismatch_cnt, 0,
+            "pos mismatch: {}, segments: {:?}",
+            pos_mismatch_cnt, segments
+        );
 
         info!("cached size";
             "small_cached_size" => small_cached_size,
@@ -560,7 +550,7 @@ pub mod test_util {
             "total_size" => total_size,
         );
         assert!(
-            small_cached_size as i64 <= small_cap + cmp::max(small_cap / 4, segment_size * 4),
+            small_cached_size as i64 <= small_cap,
             "total_size: {}, small_cached_size: {}, small_cap: {}, segments: {:?}",
             total_size,
             small_cached_size,
@@ -568,7 +558,7 @@ pub mod test_util {
             segments
         );
         assert!(
-            main_cached_size as i64 <= main_cap + main_cap / 4,
+            main_cached_size as i64 <= main_cap,
             "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
             total_size,
             main_cached_size,

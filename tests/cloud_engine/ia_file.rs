@@ -131,7 +131,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
             small_cap,
             main_cap,
             Some(FILE_SIZE),
-            SEGMENT_SIZE,
         );
     });
 
