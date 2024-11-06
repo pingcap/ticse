@@ -18,6 +18,7 @@ use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
+    next_version, next_version_async,
     table::{
         file::{File, TtlCache},
         table::{Iterator, Result},
@@ -121,7 +122,7 @@ impl SsTable {
             return table::Value::new();
         }
         while it.value().version > version {
-            if !it.next_version().await {
+            if !next_version!(it).await {
                 return table::Value::new();
             }
         }

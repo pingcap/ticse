@@ -1881,6 +1881,7 @@ pub struct LevelHandler {
     pub(crate) tables: Arc<Vec<SsTable>>,
     pub(crate) level: usize,
     pub(crate) max_ts: u64,
+    is_sync: bool,
 }
 
 impl LevelHandler {
@@ -1891,11 +1892,17 @@ impl LevelHandler {
                 max_ts = tbl.max_ts;
             }
         }
+        let is_sync = tables.iter().all(|t| t.is_sync());
         Self {
             tables: Arc::new(tables),
             level,
             max_ts,
+            is_sync,
         }
+    }
+
+    pub fn is_sync(&self) -> bool {
+        self.is_sync
     }
 
     #[maybe_async::both]
@@ -1906,8 +1913,12 @@ impl LevelHandler {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        self.get_in_table(key, version, key_hash, self.get_table(key), out_val_owner)
-            .await
+        let t = self.get_table(key);
+        if t.is_some_and(|t| !t.is_sync()) {
+            self.get_in_table(key, version, key_hash, t, out_val_owner).await
+        } else {
+            self.get_in_table(key, version, key_hash, t, out_val_owner)
+        }
     }
 
     #[maybe_async::both]

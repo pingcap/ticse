@@ -581,7 +581,7 @@ impl SnapAccessCore {
                 if txn_file.version() > version {
                     continue;
                 }
-                let (_, val) = txn_file.get_value(inner_key, out_val_owner).await;
+                let (_, val) = txn_file.get_value(inner_key, out_val_owner);
                 if val.is_valid() {
                     return val;
                 }
@@ -616,7 +616,11 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
-            let v = lh.get(inner_key, version, key_hash, out_val_owner).await;
+            let v = if cf == WRITE_CF && !lh.is_sync() {
+                lh.get(inner_key, version, key_hash, out_val_owner).await
+            } else {
+                lh.get(inner_key, version, key_hash, out_val_owner)
+            };
             path.ln += 1;
             if v.is_valid() {
                 return v;

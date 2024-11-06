@@ -221,6 +221,7 @@ enum TtlCacheMutex<T> {
 pub struct TtlCache<T> {
     access_ns: AtomicU64,
     data: TtlCacheMutex<Option<Arc<T>>>,
+    async_data: tokio::sync::Mutex<Option<Arc<T>>>,
 }
 
 impl<T> TtlCache<T> {
@@ -232,6 +233,7 @@ impl<T> TtlCache<T> {
             } else {
                 TtlCacheMutex::Async(Default::default())
             },
+            async_data: Default::default(),
         }
     }
 
@@ -248,8 +250,7 @@ impl<T> TtlCache<T> {
                 Ok(guard.as_ref().unwrap().clone())
             }
             _ => {
-                // TODO: unreachable!("incorrect TtlCache type: async")
-                Ok(Arc::new(init()?))
+                unreachable!("incorrect TtlCache type: async")
             }
         }
     }
@@ -271,7 +272,13 @@ impl<T> TtlCache<T> {
             }
             _ => {
                 // TODO: unreachable!("incorrect TtlCache type: sync")
-                Ok(Arc::new(init.await?))
+                // Ok(Arc::new(init.await?))
+                let mut guard = self.async_data.lock().await;
+                if guard.is_none() {
+                    let data = init.await?;
+                    *guard = Some(Arc::new(data));
+                }
+                Ok(guard.as_ref().unwrap().clone())
             }
         }
     }
