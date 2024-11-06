@@ -535,31 +535,13 @@ impl S3FsCore {
     }
 
     async fn read_body(&self, key: &str, resp: Response) -> Result<Bytes, HttpDispatchError> {
-        // let cap = resp
-        //     .headers
-        //     .remove("Content-Length")
-        //     .map(|value| value.parse::<usize>().unwrap())
-        //     .unwrap_or_default();
-        // let mut buf = Vec::with_capacity(cap);
-        // info!("read body"; "key" => key, "header" => ?resp.headers);
-        // while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT,
-        // resp.body.next())     .await
-        //     .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}",
-        // e)))? {
-        //     let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
-        //     buf.extend_from_slice(chunk.chunk());
-        // }
-
         let (body, headers) = (resp.resp.body, resp.resp.headers);
-
         let content_length = headers
             .get("Content-Length")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or_default();
 
-        debug!("read body"; "key" => key, "content_length" => content_length);
         let mut reader = body.into_async_read();
-
         let task = async move {
             if content_length > 0 {
                 let mut buf = BytesMut::new();
@@ -585,15 +567,13 @@ impl S3FsCore {
         }?;
 
         let read_len = bytes.len();
-        info!("read body"; "key" => key, "content_length" => content_length, "read_len" => read_len, "takes" => ?start_time.saturating_elapsed());
-
-        // let resp = resp.buffer().await.map_err(|e|
-        // HttpDispatchError::new(format!("{:?}", e)))?; info!("read body";
-        // "key" => key, "resp" => ?resp, "content_length" => content_length);
         if content_length == 0 {
             warn!("read body: content length is zero"; "key" => key, "headers" => ?headers, "read_len" => read_len);
         } else if read_len != content_length {
-            warn!("read body: content length not match"; "key" => key, "headers" => ?headers, "read_len" => read_len, "bytes" => ?bytes);
+            warn!("read body: content length not match"; "key" => key, "headers" => ?headers, "read_len" => read_len,
+                "takes" => ?start_time.saturating_elapsed());
+        } else {
+            debug!("read body"; "key" => key, "read_len" => read_len, "takes" => ?start_time.saturating_elapsed());
         }
         Ok(bytes)
     }

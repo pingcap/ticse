@@ -40,7 +40,7 @@ use tokio::{
     sync::oneshot,
     task::JoinHandle,
 };
-use tokio_util::codec::{BytesCodec, FramedRead};
+use tokio_util::io::ReaderStream;
 use url::form_urlencoded;
 
 const GET_OBJECT_BATCH_SIZE: usize = 16 * 1024;
@@ -275,7 +275,7 @@ impl ObjectStorageService {
 
             let (body, content_length, content_range) = match (start, end) {
                 (None, None) => {
-                    let stream = FramedRead::new(file, BytesCodec::new());
+                    let stream = ReaderStream::new(file);
                     (Body::wrap_stream(stream), file_len, None)
                 }
                 (start, end) => {
