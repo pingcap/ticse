@@ -820,6 +820,7 @@ mod tests {
         }
 
         runtime.block_on(futures::future::join_all(handles));
+        drop(s3fs);
         oss.graceful_shutdown();
     }
 
@@ -934,6 +935,7 @@ mod tests {
         }
 
         runtime.block_on(futures::future::join_all(handles));
+        drop(s3fs);
         oss.graceful_shutdown();
     }
 
@@ -1068,6 +1070,7 @@ mod tests {
             }
         });
 
+        drop(s3fs);
         oss.graceful_shutdown();
     }
 
@@ -1127,6 +1130,7 @@ mod tests {
             }
         });
 
+        drop(s3fs);
         oss.graceful_shutdown();
     }
 }
