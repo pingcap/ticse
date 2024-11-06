@@ -1914,8 +1914,10 @@ impl LevelHandler {
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
         let t = self.get_table(key);
+        #[allow(clippy::if_same_then_else)]
         if t.is_some_and(|t| !t.is_sync()) {
-            self.get_in_table(key, version, key_hash, t, out_val_owner).await
+            self.get_in_table(key, version, key_hash, t, out_val_owner)
+                .await
         } else {
             self.get_in_table(key, version, key_hash, t, out_val_owner)
         }

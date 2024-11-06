@@ -616,6 +616,7 @@ impl SnapAccessCore {
         }
         let scf = self.data.get_cf(cf);
         for lh in &scf.levels {
+            #[allow(clippy::if_same_then_else)]
             let v = if cf == WRITE_CF && !lh.is_sync() {
                 lh.get(inner_key, version, key_hash, out_val_owner).await
             } else {

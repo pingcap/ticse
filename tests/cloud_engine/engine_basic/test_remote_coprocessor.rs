@@ -1998,9 +1998,9 @@ fn test_point_get(#[case] enable_ia: bool) {
                 item.get_value(),
                 m.get_value()
             );
-            if m.get_value() == &[0] {
+            if m.get_value() == [0] {
                 assert!(
-                    item.is_value_empty() || item.get_value() == &[0],
+                    item.is_value_empty() || item.get_value() == [0],
                     "item {:?}, expect {:?}",
                     item.get_value(),
                     m.get_value()
