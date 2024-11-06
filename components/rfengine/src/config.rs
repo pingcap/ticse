@@ -32,7 +32,7 @@ pub struct Config {
 
     /// Target file size for wal chunk files.
     ///
-    /// Default: "64MB"
+    /// Default: "128MB"
     pub wal_chunk_target_file_size: ReadableSize,
 
     /// Open RfEngine in cli mode used by tools. Skip serde for this field to

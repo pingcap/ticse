@@ -410,6 +410,9 @@ pub fn replay_wal_logs_from_backup(
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in snap_epoch + 1..=backup_epoch {
         let chunks = collect_wal_chunks_with_retry(dfs.clone(), store_id, epoch_id, backup_epoch)?;
+        // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
+        // are fetched from online rfengine.
+        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
         replay_wal_chunks(
             pd_client.clone(),
             dfs.clone(),
@@ -474,8 +477,6 @@ pub fn collect_wal_chunks_with_retry(
     replay_epoch: u32,
     backup_epoch: u32,
 ) -> Result<Vec<Bytes>> {
-    // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found,
-    // the `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     let mut collect_wal_retry = 0;
     loop {
         match collect_wal_chunks(dfs.clone(), store_id, replay_epoch, backup_epoch) {
@@ -552,15 +553,15 @@ pub fn collect_wal_chunks(
     Ok(chunks_data)
 }
 
-// Collect wal chunk files concurrently and return the chunks data with order.
-// The data is compressed with lz4 and all chunks data size about 1GB at most,
-// so it's safe to keep all data in memory.
+// Collect wal chunk files of the specified epoch concurrently and return the
+// chunks data in order. The data is compressed with lz4 and all chunks data
+// size about 512MB (see `target_file_size`) at most, so it's safe to keep all
+// data in memory.
 fn collect_all_chunk_files(
     dfs: Arc<S3Fs>,
     epoch_id: u32,
     chunk_keys: Vec<String>,
 ) -> Result<Vec<Bytes>> {
-    // Should keep all epoch ids to properly handle epoch with no chunk.
     let chunk_keys_with_option = chunk_keys
         .into_iter()
         .map(|key| (key, GetObjectOptions::default()))
@@ -839,6 +840,8 @@ pub fn collect_store_wal_rlog_files(
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
     let mut wals = Vec::with_capacity((backup_epoch - store_rlog.snap_epoch) as usize);
+    // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
+    // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in store_rlog.snap_epoch + 1..=backup_epoch {
         let epoch_wals =
             collect_wal_chunks_with_retry(s3fs.clone(), store_id, epoch_id, backup_epoch)?;
