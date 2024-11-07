@@ -169,9 +169,11 @@ fn test_restore_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
             conf.coprocessor.region_split_size = ReadableSize::kb(128); // kv_opts.base_size = 8kb
             conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-            conf.rfengine.target_file_size = ReadableSize::mb(1);
+            // conf.rfengine.target_file_size = ReadableSize::mb(1);
+            conf.rfengine.target_file_size = ReadableSize::kb(32);
             conf.rfengine.lightweight_backup = options.lightweight;
-            conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+            // conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+            conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(8);
             conf.enable_inner_key_offset = options.enable_inner_key_off;
             conf.memory.enable_heap_profiling = false;
         },
@@ -412,6 +414,18 @@ fn test_restore_keyspace_impl(
     let truncate_ts_pitr = client.get_ts().into_inner();
     let ref_store_pitr = client.dump_ref_store();
 
+    let handle = {
+        let mut client = cluster.new_client();
+        std::thread::spawn(move || {
+            for _ in 0..1000 {
+                let _ = client.try_put_kv(10000..10100, &i_to_key, i_to_val(POST_BACKUP_DATA_LEN), MutateOptions::default());
+                let _ = client.try_del_kv(10000..10100, &i_to_key, MutateOptions::default());
+            }
+        })
+    };
+
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
     // Instant backup before restore
     let instant_backup_name = {
         let backup_ts = client.get_ts().into_inner();
@@ -439,17 +453,19 @@ fn test_restore_keyspace_impl(
     restore_keyspace::restore_keyspace(
         keyspace_id,
         keyspace_id,
-        &snapshot_backup_name,
+        &instant_backup_name,
         None,
         s3fs.clone(),
         RestoreConfig::default(),
         cluster.get_pd_client(),
         runtime,
-        truncate_ts,
+        None,
         reporter.clone(),
     )
     .unwrap();
     step!("restore done");
+
+    handle.join().unwrap();
 
     // Verify restored data.
     {

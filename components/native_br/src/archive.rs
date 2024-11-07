@@ -237,6 +237,7 @@ pub struct ArchiveConfig {
     pub skip_no_meta_days: usize,
     pub skip_shards: Option<HashSet<u64>>,
     pub dry_run: bool,
+    pub fetch_wal_timeout: Duration,
 }
 
 impl ArchiveConfig {
@@ -256,6 +257,7 @@ impl ArchiveConfig {
             skip_no_meta_days: 0,
             skip_shards: None,
             dry_run: true,
+            fetch_wal_timeout: Duration::from_secs(300), // 5 minutes
         }
     }
 
@@ -449,8 +451,12 @@ fn write_archive_packages_and_index(
             let cluster_backup_meta = cluster_backup.clone();
             let tx = result_tx.clone();
             std::thread::spawn(move || {
-                let store_wal_rlog_files =
-                    collect_store_wal_rlog_files(dfs, &cluster_backup_meta, store_id);
+                let store_wal_rlog_files = collect_store_wal_rlog_files(
+                    dfs,
+                    &cluster_backup_meta,
+                    store_id,
+                    config.fetch_wal_timeout,
+                );
                 let _ = tx.send(store_wal_rlog_files);
             });
             if msg_count < config.store_concurrency {

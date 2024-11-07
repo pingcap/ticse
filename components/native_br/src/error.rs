@@ -56,6 +56,8 @@ pub enum Error {
     RegionNotFoundOrNoLeader(u64 /* region id */),
     #[error("HTTP error {0}")]
     HttpError(#[from] hyper::Error),
+    #[error("HTTP service error {0}:{1}")]
+    HttpSvcError(http::StatusCode, String),
     #[error("Retry limit exceeded, last error {0}")]
     RetryLimitExceeded(Box<Error>),
     #[error("Keyspace {0} inner_key_off not enabled")]
@@ -82,6 +84,10 @@ pub enum Error {
     IncrementalBackupToleratedError(u64 /* store id */),
     #[error("Fetch RfEngine WAL chunk HTTP error {0}")]
     RfengineHttpError(hyper::Error),
+    #[error("Fetch RfEngine WAL chunk service error {0}")]
+    RfengineHttpSvrError(String),
+    #[error("Fetch RfEngine WAL chunk error due to epoch {epoch_id} overwritten")]
+    RfengineWalEpochOverwritten { epoch_id: u32 },
 }
 
 impl From<dfs::Error> for Error {

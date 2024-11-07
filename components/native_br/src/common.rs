@@ -9,12 +9,13 @@ use std::{
     time::Duration,
 };
 
+use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
-use http::Request;
+use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::dfs::{self, Dfs, S3Fs};
 use kvproto::{metapb, metapb::Store};
@@ -96,7 +97,7 @@ pub async fn send_request_to_store(
     if let Err(err) = resp {
         error!(
             "send request to store failed, store {:?}, err {:?}, uri {:?}",
-            store, err, uri_str
+            store.id, err, uri_str
         );
         return Err(err.into());
     }
@@ -104,7 +105,12 @@ pub async fn send_request_to_store(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-        return Err(box_err!("{:?} {:?}: {:?}", store, status, body));
+        let err_msg = body.to_str_lossy().to_string();
+        error!(
+            "send request to store failed, store {:?}, status {:?}, err {}",
+            store.id, status, err_msg
+        );
+        return Err(Error::HttpSvcError(status, err_msg));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
         Ok(body) => Ok(body),
@@ -338,6 +344,14 @@ async fn fetch_rfengine_wal_chunk(
     send_request_to_store_with_retry(req, &store, security_mgr, timeout)
         .await
         .map_err(|err| match err {
+            Error::HttpSvcError(status, err_msg) => {
+                if status == StatusCode::GONE {
+                    info!("fetch rfengine wal chunk: epoch overwritten"; "epoch_id" => epoch_id, "msg" => err_msg);
+                    Error::RfengineWalEpochOverwritten {epoch_id}
+                } else {
+                    Error::RfengineHttpSvrError(format!("{status}:{err_msg}"))
+                }
+            }
             Error::HttpError(e) => Error::RfengineHttpError(e),
             _ => err,
         })
@@ -346,6 +360,7 @@ async fn fetch_rfengine_wal_chunk(
 // TODO: Filter out the write batches of specified keyspace to replay to save
 // memory.
 pub fn replay_wal_logs(
+    tag: &str,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
     store_id: u64,
@@ -372,6 +387,7 @@ pub fn replay_wal_logs(
         )?;
     } else {
         replay_wal_logs_from_backup(
+            tag,
             pd_client,
             dfs,
             store_id,
@@ -387,6 +403,7 @@ pub fn replay_wal_logs(
 }
 
 pub fn replay_wal_logs_from_backup(
+    tag: &str,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<S3Fs>,
     store_id: u64,
@@ -409,23 +426,50 @@ pub fn replay_wal_logs_from_backup(
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in snap_epoch + 1..=backup_epoch {
-        let chunks = collect_wal_chunks_with_retry(dfs.clone(), store_id, epoch_id, backup_epoch)?;
-        // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
-        // are fetched from online rfengine.
-        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
-        replay_wal_chunks(
-            pd_client.clone(),
-            dfs.clone(),
-            store_id,
-            chunks,
-            rf,
-            epoch_id,
-            backup_epoch,
-            backup_offset,
-            complete_wal_chunks,
-            full_restore,
-            fetch_wal_timeout,
-        )?;
+        let start_time = Instant::now_coarse();
+        let mut sleep_sec = 1;
+        'EACH_EPOCH: while start_time.saturating_elapsed() < fetch_wal_timeout {
+            let chunks = collect_wal_chunks_with_retry(
+                dfs.clone(),
+                store_id,
+                epoch_id,
+                backup_epoch,
+                fetch_wal_timeout,
+            )?;
+            if epoch_id == backup_epoch {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+            // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
+            // are fetched from online rfengine.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
+            match replay_wal_chunks(
+                pd_client.clone(),
+                dfs.clone(),
+                store_id,
+                chunks,
+                rf,
+                epoch_id,
+                backup_epoch,
+                backup_offset,
+                complete_wal_chunks,
+                full_restore,
+                fetch_wal_timeout,
+            ) {
+                Ok(()) => break 'EACH_EPOCH,
+                Err(Error::RfengineWalEpochOverwritten { .. }) => {
+                    // The epoch has been overwritten. Which means that the dfs worker of rfengine
+                    // is much slower than async WAL writer.
+                    // Retry from collect WAL chunks to wait for dfs worker to catch up.
+                    info!("{} replay wal logs: epoch overwritten, retry from collect WAL chunks", tag;
+                        "store_id" => store_id, "epoch_id" => epoch_id);
+                    std::thread::sleep(Duration::from_secs(sleep_sec));
+                    sleep_sec = sleep_sec << 1; // Exponential backoff.
+                    continue 'EACH_EPOCH;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        info!("{} replay wal logs for epoch: done", tag; "epoch_id" => epoch_id);
     }
     Ok(())
 }
@@ -476,7 +520,9 @@ pub fn collect_wal_chunks_with_retry(
     store_id: u64,
     replay_epoch: u32,
     backup_epoch: u32,
+    timeout: Duration,
 ) -> Result<Vec<Bytes>> {
+    let start_time = Instant::now_coarse();
     let mut collect_wal_retry = 0;
     loop {
         match collect_wal_chunks(dfs.clone(), store_id, replay_epoch, backup_epoch) {
@@ -488,12 +534,13 @@ pub fn collect_wal_chunks_with_retry(
                 // chunks are not uploaded to s3 in previous epoch. So we need to retry
                 // replay wal chunks when meet wal chunks integrity error.
                 collect_wal_retry += 1;
-                if collect_wal_retry > crate::restore_keyspace::WAL_CHUNK_INTEGRITY_CHECK_COUNT {
+                let elapsed = start_time.saturating_elapsed();
+                if elapsed >= timeout {
                     return Err(Error::WalChunkIntegrityError(msg));
                 }
                 warn!(
-                    "wal chunk integrity check failed, retry collect wal chunks, retry {} times.",
-                    collect_wal_retry
+                    "wal chunk integrity check failed, retry collect wal chunks, retry {} times, elapsed {:?}",
+                    collect_wal_retry, elapsed,
                 );
                 let sleep_secs = 2u64.pow(collect_wal_retry as u32);
                 std::thread::sleep(Duration::from_secs(sleep_secs));
@@ -604,11 +651,13 @@ fn replay_wal_chunks(
     let mut epoch_wal = assemble_wal_chunks(chunks)?;
 
     info!(
-        "assemble wal from chunks done, epoch {} wal size {} backup_epoch {} backup_offset {}",
+        "assemble wal from chunks done, store id {} epoch {} wal size {} backup_epoch {} backup_offset {} wals {:?}",
+        store_id,
         epoch_id,
         epoch_wal.len(),
         backup_epoch,
         backup_offset,
+        epoch_wal,
     );
     let end_offset = if backup_epoch == epoch_id && backup_offset <= epoch_wal.len() as u64 {
         // Replay finished.
@@ -647,7 +696,8 @@ fn replay_wal_chunks(
     };
 
     info!(
-        "replay wal chunk file for epoch {} size {} end_offset {}",
+        "replay wal chunk file for store id {} epoch {} size {} end_offset {}",
+        store_id,
         epoch_id,
         epoch_wal.len(),
         end_offset
@@ -823,6 +873,7 @@ pub fn collect_store_wal_rlog_files(
     s3fs: Arc<S3Fs>,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
+    timeout: Duration,
 ) -> Result<StoreWalRlog> {
     // collect snap files.
     let store_rlog = collect_snapshot_meta_rlog_files(
@@ -844,7 +895,7 @@ pub fn collect_store_wal_rlog_files(
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in store_rlog.snap_epoch + 1..=backup_epoch {
         let epoch_wals =
-            collect_wal_chunks_with_retry(s3fs.clone(), store_id, epoch_id, backup_epoch)?;
+            collect_wal_chunks_with_retry(s3fs.clone(), store_id, epoch_id, backup_epoch, timeout)?;
         wals.push((epoch_id, epoch_wals))
     }
 

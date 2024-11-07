@@ -9,7 +9,7 @@ use std::{
         Arc,
     },
 };
-
+use std::time::Duration;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::{DFSConfig, S3Fs};
@@ -356,7 +356,7 @@ impl ObjectStorageWorker {
                 return Err(Error::Other(err));
             }
         }
-
+        std::thread::sleep(Duration::from_millis(100));
         Ok(())
     }
 
