@@ -557,7 +557,7 @@ impl S3FsCore {
         let bytes = match tokio::time::timeout(READ_BODY_TIMEOUT, task).await {
             Err(e) => {
                 error!("read body: timeout"; "key" => key, "err" => ?e, "takes" => ?start_time.saturating_elapsed());
-                Err(HttpDispatchError::new(format!("read body timeout")))
+                Err(HttpDispatchError::new("read body timeout".to_string()))
             }
             Ok(Err(e)) => {
                 error!("read body: failed"; "key" => key, "err" => ?e);
