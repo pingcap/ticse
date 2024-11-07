@@ -1949,6 +1949,9 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_create(req, engine).await
                             }
+                            (Method::GET | Method::POST, path) if path.starts_with("/recovery/") => {
+                                recovery::handle_recovery(&req, &engine).await
+                            },
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         }
                     }

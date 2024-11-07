@@ -8,6 +8,7 @@ mod backup;
 mod check_table;
 mod dfsgc;
 mod mvcc;
+mod recovery;
 mod restore;
 mod sst;
 mod stats;
@@ -29,6 +30,7 @@ use crate::{
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
     mvcc::{execute_mvcc, MvccArgs},
+    recovery::{execute_recovery, RecoveryArgs},
     restore::{execute_restore_command, RestoreCommand},
     sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
     stats::{execute_stats, StatsArgs},
@@ -71,6 +73,9 @@ fn main() {
         Mvcc(args) => execute_mvcc(args),
         Show(args) => {
             execute_show(args);
+        }
+        Recovery(args) => {
+            execute_recovery(args);
         }
     }
 }
@@ -136,6 +141,8 @@ pub enum Commands {
     Mvcc(MvccArgs),
     /// Show some information.
     Show(ShowArgs),
+    /// Execute recovery mode commands.
+    Recovery(RecoveryArgs),
 }
 
 #[derive(Args)]
