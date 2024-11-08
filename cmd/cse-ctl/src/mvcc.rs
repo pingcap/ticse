@@ -4,8 +4,7 @@ use bytes::Buf;
 use clap::Args;
 use kvengine::{
     dfs::{DFSConfig, S3Fs},
-    encode_extra_txn_status_key,
-    UserMeta, EXTRA_CF, LOCK_CF,
+    encode_extra_txn_status_key, UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF,
 };
 use native_br::{
     common::create_pd_client,
@@ -64,7 +63,7 @@ impl MvccConfig {
             config.keyspace_id = args.keyspace_id;
         }
         if !args.keys.is_empty() {
-            config.keys = args.keys.split(",").collect();
+            config.keys = args.keys.split(',').map(|s| s.to_string()).collect();
         }
         config.dfs.override_from_env();
         config.security.master_key.override_from_env();
@@ -92,11 +91,11 @@ pub fn execute_mvcc(args: MvccArgs) {
         s3fs.clone(),
         restore_conf,
         config.keyspace_id,
-        0,
+        config.keyspace_id,
         cluster_backup.backup_ts,
-        true,
-        None,
         false,
+        None,
+        true,
     )
     .unwrap();
     let kv = cluster.get_kvengine();
@@ -108,33 +107,39 @@ pub fn execute_mvcc(args: MvccArgs) {
         .collect::<Vec<_>>();
     let mut shards = all_id_vers
         .iter()
-        .filter_map(|all_id_vers| kv.get_shard(all_id_vers.id))
+        .filter_map(|id_ver| kv.get_shard(id_ver.id))
         .collect::<Vec<_>>();
-    shards.sort_by(|a, b| a.get_start_key().cmp(b.get_start_key()));
-    for shard in shards {
-        kv.load_unloaded_tables(shard.id, shard.ver, false).unwrap();
-    }
+    shards.sort_by(|a, b| a.range.outer_start.cmp(&b.range.outer_start));
     for key in &binary_keys {
         for shard in &shards {
-            if shard.outer_start.chunk() <= key && key < shard.outer_end.chunk() {
+            if key.as_slice() < shard.outer_start.chunk()
+                || shard.outer_end.chunk() <= key.as_slice()
+            {
                 continue;
             }
+
             let snap = shard.new_snap_access();
-            let mut iter = snap.new_iterator(0, false, true, None, false);
+            let mut iter = snap.new_iterator(WRITE_CF, false, true, None, false);
             iter.seek(key);
             while iter.valid() && iter.key() == key {
-                let val = iter.val();
                 let um = UserMeta::from_slice(iter.user_meta());
+                let val = iter.val();
                 println!(
-                    "key: {:?}, start_ts: {}, commit_ts: {}, value: {:?}",
-                    key, um.start_ts, um.commit_ts, val
+                    "key: {}, start_ts: {}, commit_ts: {}, value: {}",
+                    hex::encode(key),
+                    um.start_ts,
+                    um.commit_ts,
+                    hex::encode(val)
                 );
+                iter.next();
             }
+
             let lock_val = snap.get(LOCK_CF, key, 0);
             if !lock_val.is_value_empty() {
                 let lock = txn_types::Lock::parse(lock_val.get_value()).unwrap();
-                println!("key: {:?}, lock: {:?}", key, lock);
+                println!("key: {}, lock: {:?}", hex::encode(key), lock);
             }
+
             let extra_seek_key = encode_extra_txn_status_key(key, 0);
             let mut extra_iter = snap.new_iterator(EXTRA_CF, false, true, None, false);
             extra_iter.seek(&extra_seek_key);
@@ -144,11 +149,15 @@ pub fn execute_mvcc(args: MvccArgs) {
             {
                 let um = UserMeta::from_slice(iter.user_meta());
                 println!(
-                    "key: {:?}, start_ts: {}, commit_ts: {}",
-                    key, um.start_ts, um.commit_ts,
+                    "key: {}, start_ts: {}, commit_ts: {}",
+                    hex::encode(key),
+                    um.start_ts,
+                    um.commit_ts,
                 );
                 extra_iter.next();
             }
+
+            break;
         }
     }
 }
