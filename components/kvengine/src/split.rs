@@ -33,6 +33,9 @@ pub struct CheckMergeResult {
 
     // source and target shards belong to same keyspace but with different encryption key.
     pub inconsistent_encryption_key: bool,
+    // source and target shards belong to same keyspace but with different specified storage
+    // classes.
+    pub inconsistent_storage_classes: bool,
 }
 
 impl Engine {
@@ -54,6 +57,9 @@ impl Engine {
             old_data.lock_txn_files
         );
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
+        let old_storage_classes = old_shard
+            .get_property(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
         for i in 0..=split.keys.len() {
             let (start_key, end_key) = get_splitting_start_end(
                 old_shard.outer_start.chunk(),
@@ -111,6 +117,13 @@ impl Engine {
                     old_del_prefixes.build_split(start_key, end_key, old_shard.inner_key_off);
                 if !new_del_prefixes.is_empty() {
                     new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
+                }
+            }
+            if let Some(storage_classes) = &old_storage_classes {
+                let new_storage_classes = storage_classes
+                    .build_split(new_shard.range.inner_start(), new_shard.range.inner_end());
+                if !new_storage_classes.is_empty() {
+                    new_shard.set_property(STORAGE_CLASS_KEY, &new_storage_classes.marshal());
                 }
             }
             new_shards.push(Arc::new(new_shard));
@@ -237,11 +250,17 @@ impl Engine {
         if source_shard.has_txn_file_locks() {
             return Err(Error::CheckMerge("source has txn file locks".to_string()));
         }
+        let source_storage_classes = source_shard
+            .get_property(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
 
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
+        let target_storage_classes = target_shard
+            .get_property(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
 
         let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
@@ -262,6 +281,22 @@ impl Engine {
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
 
+        let inconsistent_storage_classes = if belongs_to_same_keyspace {
+            if source_storage_classes.is_none() && target_storage_classes.is_none() {
+                false
+            } else {
+                let source_ready = source_storage_classes
+                    .map(|sc| sc.is_ready(source_shard.inner_start(), source_shard.inner_end()))
+                    .unwrap_or_default();
+                let target_ready = target_storage_classes
+                    .map(|sc| sc.is_ready(target_shard.inner_start(), target_shard.inner_end()))
+                    .unwrap_or_default();
+                source_ready || target_ready
+            }
+        } else {
+            source_storage_classes.is_some() || target_storage_classes.is_some()
+        };
+
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
         let shard_is_empty = |shard: &Shard| -> bool {
@@ -279,6 +314,7 @@ impl Engine {
             source_require_empty,
             target_require_empty,
             inconsistent_encryption_key,
+            inconsistent_storage_classes,
         })
     }
 
@@ -327,10 +363,29 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence, true);
         let source_snap = source.get_snapshot();
 
+        let mut source_properties = Properties::new();
+        source_properties = source_properties.apply_pb(source_snap.get_properties());
+        let source_storage_classes = source_properties
+            .get(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
+        let old_storage_classes = old_shard
+            .get_property(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
+
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
+        } else if source_storage_classes.is_some() && old_storage_classes.is_some() {
+            let mut target_storage_classes = old_storage_classes.unwrap();
+            target_storage_classes.merge(&source_storage_classes.unwrap());
+            old_shard.set_property(STORAGE_CLASS_KEY, &target_storage_classes.marshal());
+        } else if source_storage_classes.is_some() && old_storage_classes.is_none() {
+            let storage_classes = source_storage_classes.unwrap();
+            old_shard.set_property(STORAGE_CLASS_KEY, &storage_classes.marshal());
+        } else if source_storage_classes.is_none() && old_storage_classes.is_some() {
+            let storage_classes = old_storage_classes.unwrap();
+            old_shard.set_property(STORAGE_CLASS_KEY, &storage_classes.marshal());
         }
 
         let (clear_source, clear_target) =

@@ -211,14 +211,49 @@ impl SchemaFile {
         false
     }
 
-    pub fn overlap_tables(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> Vec<i64> {
+    pub fn overlap_columnar_tables(
+        &self,
+        smallest: InnerKey<'_>,
+        biggest: InnerKey<'_>,
+    ) -> Vec<i64> {
         let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
         let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
         self.core
             .tables
-            .keys()
-            .filter(|&&tid| start_table_id <= tid && tid <= end_table_id)
-            .copied()
+            .values()
+            .filter_map(|schema| {
+                if schema.with_columnar
+                    && start_table_id <= schema.table_id
+                    && schema.table_id <= end_table_id
+                {
+                    Some(schema.table_id)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn overlap_storage_class_tables(
+        &self,
+        smallest: InnerKey<'_>,
+        biggest: InnerKey<'_>,
+    ) -> Vec<(i64, u8)> {
+        let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
+        let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
+        self.core
+            .tables
+            .values()
+            .filter_map(|schema| {
+                if schema.storage_class != UNSPECIFIED_STORAGE_CLASS
+                    && start_table_id <= schema.table_id
+                    && schema.table_id <= end_table_id
+                {
+                    Some((schema.table_id, schema.storage_class))
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 

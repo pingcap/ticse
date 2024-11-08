@@ -269,6 +269,10 @@ impl ShardMeta {
             let sm = cs.get_update_schema_meta();
             self.schema_file_id = sm.get_file_id();
             self.schema_file_ver = sm.get_version();
+            if !cs.get_property_key().is_empty() {
+                assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+                self.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
+            }
             return;
         }
         if cs.has_columnar_compaction() {
@@ -735,6 +739,9 @@ impl ShardMeta {
         enable_inner_key_offset: bool,
     ) -> Vec<ShardMeta> {
         let old = self;
+        let old_storage_classes = old
+            .get_property(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
         let new_shards_len = split.get_new_shards().len();
         let mut new_shards = Vec::with_capacity(new_shards_len);
         let new_ver = old.ver + new_shards_len as u64 - 1;
@@ -778,6 +785,13 @@ impl ShardMeta {
             meta.max_ts = self.max_ts;
             meta.schema_file_id = self.schema_file_id;
             meta.schema_file_ver = self.schema_file_ver;
+            if let Some(storage_classes) = &old_storage_classes {
+                let new_storage_classes =
+                    storage_classes.build_split(meta.range.inner_start(), meta.range.inner_end());
+                if !new_storage_classes.is_empty() {
+                    meta.set_property(STORAGE_CLASS_KEY, &new_storage_classes.marshal());
+                }
+            }
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
@@ -979,12 +993,29 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+        let source_storage_classes = source
+            .get_property(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
+        let old_storage_classes = self
+            .get_property(STORAGE_CLASS_KEY)
+            .map(|val| StorageClasses::unmarshal(&val));
+
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
+        } else if source_storage_classes.is_some() && old_storage_classes.is_some() {
+            let mut target_storage_classes = old_storage_classes.unwrap();
+            target_storage_classes.merge(&source_storage_classes.unwrap());
+            self.set_property(STORAGE_CLASS_KEY, &target_storage_classes.marshal());
+        } else if source_storage_classes.is_some() && old_storage_classes.is_none() {
+            let storage_classes = source_storage_classes.unwrap();
+            self.set_property(STORAGE_CLASS_KEY, &storage_classes.marshal());
+        } else if source_storage_classes.is_none() && old_storage_classes.is_some() {
+            let storage_classes = old_storage_classes.unwrap();
+            self.set_property(STORAGE_CLASS_KEY, &storage_classes.marshal());
         }
 
         let (clear_source, clear_target) =

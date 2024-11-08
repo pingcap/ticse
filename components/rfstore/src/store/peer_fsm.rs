@@ -16,9 +16,9 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY,
-    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    TRUNCATE_TS_KEY,
+    table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, StorageClasses, TruncateTs,
+    DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE, STORAGE_CLASS_KEY, TRUNCATE_TS_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -852,6 +852,7 @@ impl<'a> PeerMsgHandler<'a> {
                 source_require_empty,
                 target_require_empty,
                 inconsistent_encryption_key,
+                inconsistent_storage_classes,
             } = check_result;
 
             // If the two regions belongs to different keyspaces,
@@ -859,6 +860,15 @@ impl<'a> PeerMsgHandler<'a> {
             if inconsistent_encryption_key {
                 return Err(kvengine::Error::CheckMerge(format!(
                     "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    IdVer::new(id, version),
+                    IdVer::new(target_id, target_version)
+                ))
+                .into());
+            }
+
+            if inconsistent_storage_classes {
+                return Err(kvengine::Error::CheckMerge(format!(
+                    "shards have inconsistent storage classes, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
                     IdVer::new(target_id, target_version)
                 ))
@@ -1537,6 +1547,15 @@ impl<'a> PeerMsgHandler<'a> {
             } else {
                 return;
             }
+        }
+        let overlap_storage_class_tables = schema_file.overlap_storage_class_tables(
+            shard_meta.range.inner_start(),
+            shard_meta.range.inner_end(),
+        );
+        if !overlap_storage_class_tables.is_empty() {
+            let storage_classes = StorageClasses::new(overlap_storage_class_tables);
+            change_set.set_property_key(STORAGE_CLASS_KEY.to_string());
+            change_set.set_property_value(storage_classes.marshal());
         }
         info!(
             "{} propose update schema file {}",

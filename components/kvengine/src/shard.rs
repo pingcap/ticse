@@ -19,6 +19,7 @@ use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
 use slog_global::*;
+use tidb_query_datatype::codec::table::decode_table_id;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
@@ -129,6 +130,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const ENCRYPTION_KEY: &str = "_encryption";
+pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
 // `ShardMeta.data_sequence` consistent with `TERM_KEY`.
@@ -2472,6 +2474,67 @@ impl ColumnarLevels {
     }
 }
 
+#[derive(Clone)]
+pub struct StorageClasses {
+    pub(crate) tables: Vec<(i64, u8)>, // table_id, storage_class
+}
+
+impl StorageClasses {
+    pub fn new(tables: Vec<(i64, u8)>) -> Self {
+        Self { tables }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    pub fn is_ready(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
+        let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
+        let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
+        if start_table_id != end_table_id {
+            return false;
+        }
+        !self
+            .tables
+            .iter()
+            .any(|(table_id, _)| *table_id != start_table_id)
+    }
+
+    /// Merge another `StorageClasses` into self.
+    pub fn merge(&mut self, other: &Self) {
+        self.tables.extend(other.tables.iter().copied());
+        let mut tables: Vec<_> = self.tables.drain(..).collect();
+        tables.dedup();
+        self.tables = tables
+    }
+
+    /// Retain tables in the `other_range`.
+    pub fn build_split(&self, other_smallest: InnerKey<'_>, other_biggest: InnerKey<'_>) -> Self {
+        let start_table_id = decode_table_id(other_smallest.deref()).unwrap_or(0);
+        let end_table_id = decode_table_id(other_biggest.deref()).unwrap_or(i64::MAX);
+        let mut new = self.clone();
+        new.tables
+            .retain(|(table_id, _)| start_table_id <= *table_id && *table_id <= end_table_id);
+        new
+    }
+    pub fn marshal(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (table_id, storage_class) in &self.tables {
+            buf.put_i64_le(*table_id);
+            buf.put_u8(*storage_class);
+        }
+        buf
+    }
+
+    pub fn unmarshal(mut data: &[u8]) -> Self {
+        let mut tables = vec![];
+        while !data.is_empty() {
+            let table_id = data.get_i64_le();
+            let storage_class = data.get_u8();
+            tables.push((table_id, storage_class));
+        }
+        Self { tables }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
