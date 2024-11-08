@@ -48,6 +48,7 @@ use txn_types::{Key, WriteType};
 
 use crate::{
     interfaces_ffi::{BaseBuffView, EngineIteratorSeekType},
+    Error::PdClientError,
     RaftStoreProxyEngineTrait,
 };
 
@@ -357,16 +358,24 @@ async fn request_snapshot_from_leader(
     let mut leader_changed = true;
     let tag = format!("{}:{}", shard_id, shard_ver);
     let mut store = None;
+    info!("{} request_snapshot_from_leader", tag);
     while start_time.saturating_elapsed() < timeout {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
-            if store_res.is_err() {
-                last_err = Some(store_res.unwrap_err());
-                pd_client.evict_region_cache(shard_id);
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+            match store_res {
+                Ok(s) => store = Some(s),
+                Err(PdClientError(pd_client::Error::RegionNotFound(id))) => {
+                    error!("{} get leader store failed, region not found", tag);
+                    pd_client.evict_region_cache(shard_id);
+                    return Err(PdClientError(pd_client::Error::RegionNotFound(id)));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    pd_client.evict_region_cache(shard_id);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             }
-            store = Some(store_res.unwrap());
         }
 
         let security_mgr = pd_client.get_security_mgr();
@@ -416,6 +425,8 @@ async fn request_snapshot_from_leader(
             }
             Err(err) => {
                 last_err = Some(err);
+                // region maybe merged and destroyed, set leader_changed and get region from pd.
+                leader_changed = true;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -692,12 +703,21 @@ impl CloudColumnarReader {
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
         let mut data = vec![];
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
-        self.block.get_column(col_id).serialize_for_tiflash(
-            &mut data,
-            col_info.get_tp() as i32,
-            Self::is_unsigned(&col_info),
-            col_info.get_column_len() as u8,
-        );
+        if col_info.get_pk_handle() {
+            self.block.get_handle_buf().serialize_for_tiflash(
+                &mut data,
+                col_info.get_tp() as i32,
+                Self::is_unsigned(&col_info),
+                col_info.get_column_len() as u8,
+            );
+        } else {
+            self.block.get_column(col_id).serialize_for_tiflash(
+                &mut data,
+                col_info.get_tp() as i32,
+                Self::is_unsigned(&col_info),
+                col_info.get_column_len() as u8,
+            );
+        }
         data
     }
 }
