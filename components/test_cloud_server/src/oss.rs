@@ -15,8 +15,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context};
-use async_stream::{try_stream, AsyncStream};
-use bytes::{Buf, Bytes};
+use bytes::Buf;
 use chrono::{DateTime, Utc};
 use engine_traits::ListObjectContent;
 use futures::{future::ok, StreamExt, TryStreamExt};
@@ -40,7 +39,6 @@ use tokio::{
     sync::oneshot,
     task::JoinHandle,
 };
-use tokio_util::io::ReaderStream;
 use url::form_urlencoded;
 
 const GET_OBJECT_BATCH_SIZE: usize = 16 * 1024;
@@ -273,10 +271,12 @@ impl ObjectStorageService {
                 end
             );
 
-            let (body, content_length, content_range) = match (start, end) {
+            let (body, content_range) = match (start, end) {
                 (None, None) => {
-                    let stream = ReaderStream::new(file);
-                    (Body::wrap_stream(stream), file_len, None)
+                    let mut buf = Vec::with_capacity(file_len as usize);
+                    let read_len = file.read_to_end(&mut buf).await.context("read_to_end")?;
+                    assert_eq!(read_len, file_len as usize);
+                    (Body::from(buf), None)
                 }
                 (start, end) => {
                     let (start, end) = match (start, end) {
@@ -297,31 +297,19 @@ impl ObjectStorageService {
 
                     file.seek(SeekFrom::Start(start)).await.context("seek")?;
                     let read_total = end - start;
-                    let batch_size = cmp::min(GET_OBJECT_BATCH_SIZE, read_total as usize);
-                    let mut buf = vec![0u8; batch_size];
-
-                    let stream: AsyncStream<Result<Bytes>, _> = try_stream! {
-                        let mut offset = 0;
-                        while offset < read_total {
-                            let read_size = cmp::min(batch_size, (read_total - offset) as usize);
-                            let read = file.read(&mut buf[..read_size]).await.context("read")?;
-                            if read == 0 {
-                                break;
-                            }
-                            yield Bytes::from(buf[..read].to_vec());
-                            offset += read as u64;
-                        }
-                    };
+                    let mut buf = vec![];
+                    buf.resize(read_total as usize, 0u8);
+                    file.read_exact(buf.as_mut_slice())
+                        .await
+                        .context("read_exact")?;
 
                     // Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range.
                     let range_resp = format!("bytes {start}-{end}/{file_len}");
 
-                    (Body::wrap_stream(stream), read_total, Some(range_resp))
+                    (Body::from(buf), Some(range_resp))
                 }
             };
-            let mut resp = Response::builder()
-                .header("Content-Length", content_length)
-                .header("Content-Type", "application/octet-stream");
+            let mut resp = Response::builder();
             if let Some(content_range) = content_range {
                 resp = resp.header("Content-Range", content_range);
             }

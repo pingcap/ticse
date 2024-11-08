@@ -10,9 +10,10 @@ use std::{
 
 use async_trait::async_trait;
 use bstr::ByteSlice;
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use farmhash::fingerprint64;
+use futures::StreamExt;
 use http::{header::CONTENT_RANGE, StatusCode};
 use hyper_tls::HttpsConnector;
 use regex::Regex;
@@ -27,7 +28,7 @@ use rusoto_s3::{
     ListObjectsV2Error, PutObjectError,
 };
 use tikv_util::time::Instant;
-use tokio::{io::AsyncReadExt as _, runtime::Runtime};
+use tokio::runtime::Runtime;
 
 use crate::dfs::{self, config::Config, metrics::*, Dfs, Error, FileType, Options};
 
@@ -344,8 +345,8 @@ impl S3FsCore {
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
-                let response = result.unwrap();
-                let body_res = self.read_body(&prefix, response).await;
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -393,8 +394,8 @@ impl S3FsCore {
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
-                let response = result.unwrap();
-                let body_res = self.read_body(&prefix, response).await;
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -434,8 +435,8 @@ impl S3FsCore {
                 .dispatch(req, GetObjectTaggingError::from_response)
                 .await;
             if result.is_ok() {
-                let resp = result.unwrap();
-                let body_res = self.read_body(file_key, resp).await;
+                let mut resp = result.unwrap();
+                let body_res = self.read_body(&mut resp).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -534,48 +535,21 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(&self, key: &str, resp: Response) -> Result<Bytes, HttpDispatchError> {
-        let (body, headers) = (resp.resp.body, resp.resp.headers);
-        let content_length = headers
-            .get("Content-Length")
-            .and_then(|v| v.parse::<usize>().ok())
+    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
+        let cap = resp
+            .headers
+            .remove("Content-Length")
+            .map(|value| value.parse::<usize>().unwrap())
             .unwrap_or_default();
-
-        let mut reader = body.into_async_read();
-        let task = async move {
-            if content_length > 0 {
-                let mut buf = BytesMut::new();
-                buf.resize(content_length, 0);
-                reader.read_exact(buf.as_mut()).await.map(|_| buf.freeze())
-            } else {
-                let mut buf = Vec::new();
-                reader.read_to_end(&mut buf).await.map(|_| Bytes::from(buf))
-            }
-        };
-
-        let start_time = Instant::now_coarse();
-        let bytes = match tokio::time::timeout(READ_BODY_TIMEOUT, task).await {
-            Err(e) => {
-                error!("read body: timeout"; "key" => key, "err" => ?e, "takes" => ?start_time.saturating_elapsed());
-                Err(HttpDispatchError::new("read body timeout".to_string()))
-            }
-            Ok(Err(e)) => {
-                error!("read body: failed"; "key" => key, "err" => ?e);
-                Err(HttpDispatchError::new(format!("read body failed: {:?}", e)))
-            }
-            Ok(Ok(bytes)) => Ok(bytes),
-        }?;
-
-        let read_len = bytes.len();
-        if content_length == 0 {
-            warn!("read body: content length is zero"; "key" => key, "headers" => ?headers, "read_len" => read_len);
-        } else if read_len != content_length {
-            warn!("read body: content length not match"; "key" => key, "headers" => ?headers, "read_len" => read_len,
-                "takes" => ?start_time.saturating_elapsed());
-        } else {
-            debug!("read body"; "key" => key, "read_len" => read_len, "takes" => ?start_time.saturating_elapsed());
+        let mut buf = Vec::with_capacity(cap);
+        while let Some(res) = tokio::time::timeout(READ_BODY_TIMEOUT, resp.body.next())
+            .await
+            .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
+        {
+            let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
+            buf.extend_from_slice(chunk.chunk());
         }
-        Ok(bytes)
+        Ok(Bytes::from(buf))
     }
 
     pub async fn get_object(
@@ -605,9 +579,8 @@ impl S3FsCore {
             let mut result = self.dispatch(req, GetObjectError::from_response).await;
 
             if result.is_ok() {
-                let resp = result.unwrap();
-                let content_range = resp.headers.get(CONTENT_RANGE).cloned();
-                let body = self.read_body(&key, resp).await;
+                let mut resp = result.unwrap();
+                let body = self.read_body(&mut resp).await;
                 match body {
                     Ok(data) => {
                         info!(
@@ -622,7 +595,7 @@ impl S3FsCore {
                             if opts.is_full_range() {
                                 Some(data.len() as u64)
                             } else {
-                                parse_content_range(content_range)
+                                parse_content_range(resp.headers.get(CONTENT_RANGE))
                             }
                         } else {
                             None
