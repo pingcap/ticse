@@ -13,8 +13,9 @@ use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use farmhash::fingerprint64;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use http::{header::CONTENT_RANGE, StatusCode};
+use hyper::body;
 use hyper_tls::HttpsConnector;
 use regex::Regex;
 use rusoto_core::{
