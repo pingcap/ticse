@@ -41,8 +41,6 @@ use tokio::{
 };
 use url::form_urlencoded;
 
-const GET_OBJECT_BATCH_SIZE: usize = 16 * 1024;
-
 type Result<T> = std::result::Result<T, anyhow::Error>;
 type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
 
@@ -297,8 +295,7 @@ impl ObjectStorageService {
 
                     file.seek(SeekFrom::Start(start)).await.context("seek")?;
                     let read_total = end - start;
-                    let mut buf = vec![];
-                    buf.resize(read_total as usize, 0u8);
+                    let mut buf = vec![0; read_total as usize];
                     file.read_exact(buf.as_mut_slice())
                         .await
                         .context("read_exact")?;
@@ -1064,6 +1061,8 @@ mod tests {
 
     #[test]
     fn test_oss_get_object() {
+        const OBJECT_SIZE: usize = 64 * 1024;
+
         test_util::init_log_for_test();
 
         let base_dir = tempfile::Builder::new()
@@ -1084,12 +1083,12 @@ mod tests {
         );
 
         let mut rng = thread_rng();
-        let data: Vec<u8> = (0..GET_OBJECT_BATCH_SIZE * 4 / U64_SIZE)
+        let data: Vec<u8> = (0..OBJECT_SIZE / U64_SIZE)
             .flat_map(|_| rng.gen::<u64>().to_be_bytes())
             .collect();
         let data = Bytes::from(data);
         let data_len = data.len();
-        assert_eq!(data_len, GET_OBJECT_BATCH_SIZE * 4);
+        assert_eq!(data_len, OBJECT_SIZE);
 
         let runtime = s3fs.get_runtime();
         runtime.block_on(async {
