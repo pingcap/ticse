@@ -272,7 +272,6 @@ fn test_random_with_tidb() {
         )));
     }
     if columnar_switch_on {
-        std::thread::sleep(Duration::from_secs(10));
         async_handles.push(runtime.spawn(run_columnar_workload(
             tc.clone(),
             keyspace_manager,

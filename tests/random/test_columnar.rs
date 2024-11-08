@@ -294,11 +294,11 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
     info!("verify_data, col_result: {:?}", col_result);
     let col_count: i64 = col_result.get("count");
 
-    // assert_eq!(
-    //     row_count, col_count,
-    //     "row count {} != col count {}",
-    //     row_count, col_count
-    // );
+    assert_eq!(
+        row_count, col_count,
+        "row count {} != col count {}",
+        row_count, col_count
+    );
 
     // Verify all records data.
     // let scan_engine = |use_tiflash: bool, offset: u64, limit: u64| {
