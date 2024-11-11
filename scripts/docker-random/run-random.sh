@@ -126,7 +126,7 @@ for i in $(seq -w 1 100000); do
     fi
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
-    TAR="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".tar.gz
+    CLUSTER_LOGS="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID"_tc
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
@@ -140,8 +140,9 @@ for i in $(seq -w 1 100000); do
 
         # For TiDB cluster logs
         if compgen -G "$TMPDIR/tc*" >/dev/null; then
-            chmod +r "$TMPDIR/tc*/*.log"
-            tar czf "$TAR" "$TMPDIR"/*.log "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml
+            chmod +r "$TMPDIR"/tc*/*.log
+            mkdir -p "$CLUSTER_LOGS"
+            cp "$TMPDIR"/*.log "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
         fi
 
         mv "$LOG" "$LOG_PATH"/error-logs/
