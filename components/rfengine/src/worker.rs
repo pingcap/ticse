@@ -865,7 +865,7 @@ mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::atomic::{AtomicBool, AtomicU32, AtomicU64},
+        sync::atomic::{AtomicU32, AtomicU64},
     };
 
     use bytes::Buf;
