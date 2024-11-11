@@ -778,8 +778,8 @@ pub fn get_archived_wals_from_addresses(
     let mut handles = Vec::with_capacity(addrs_len);
 
     // There is no rate limit here, as the number of WAL chunks should be limited.
-    // By default, there are 4 chunks per epoch (wal_size/wal_chunk_target_file_size
-    // = 512MB/128MB).
+    // By default, there are 8 chunks per epoch (wal_size/wal_chunk_target_file_size
+    // = 512MB/64MB).
     for addr in addrs {
         let wal_chunk_archive_addr = ArchiveAddress::new(date.to_string(), addr);
         let fs = s3fs.clone();
