@@ -125,7 +125,7 @@ pub fn execute_mvcc(args: MvccArgs) {
                 let um = UserMeta::from_slice(iter.user_meta());
                 let val = iter.val();
                 println!(
-                    "key: {}, start_ts: {}, commit_ts: {}, value: {}",
+                    "write key: {}, start_ts: {}, commit_ts: {}, value: {}",
                     hex::encode(key),
                     um.start_ts,
                     um.commit_ts,
@@ -137,7 +137,7 @@ pub fn execute_mvcc(args: MvccArgs) {
             let lock_val = snap.get(LOCK_CF, key, 0);
             if !lock_val.is_value_empty() {
                 let lock = txn_types::Lock::parse(lock_val.get_value()).unwrap();
-                println!("key: {}, lock: {:?}", hex::encode(key), lock);
+                println!("lock key: {}, lock: {:?}", hex::encode(key), lock);
             }
 
             let extra_seek_key = encode_extra_txn_status_key(key, 0);
@@ -149,7 +149,7 @@ pub fn execute_mvcc(args: MvccArgs) {
             {
                 let um = UserMeta::from_slice(iter.user_meta());
                 println!(
-                    "key: {}, start_ts: {}, commit_ts: {}",
+                    "extra key: {}, start_ts: {}, commit_ts: {}",
                     hex::encode(key),
                     um.start_ts,
                     um.commit_ts,
