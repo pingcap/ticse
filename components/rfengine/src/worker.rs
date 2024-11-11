@@ -187,34 +187,29 @@ impl Worker {
         callback: Box<dyn FnOnce(Result<Bytes>) + Send>,
     ) {
         if let Some(writer) = self.async_wal_writer.as_ref() {
+            let store_id = self.manifest.get_engine_id();
             // Check the WAL chunk meta is valid.
             if epoch_id > writer.epoch_id || start_off >= end_off {
                 let msg = format!(
                     "{}: invalid dump wal chunk epoch {} start_off {} end_off {} writer epoch {}, file_off {}",
-                    self.manifest.get_engine_id(),
-                    epoch_id,
-                    start_off,
-                    end_off,
-                    writer.epoch_id,
-                    writer.file_off
+                    store_id, epoch_id, start_off, end_off, writer.epoch_id, writer.file_off
                 );
                 error!("{}", msg);
                 callback(Err(Error::Other(msg)));
                 return;
             } else if epoch_id + 3 < writer.epoch_id {
                 // The epoch_id is too old and has been compacted.
-                info!("handle dump: epoch is compacted"; "epoch_id" => epoch_id, "writer.epoch_id" => writer.epoch_id);
+                info!(
+                    "{}: handle dump: epoch is compacted: epoch {} writer epoch {}",
+                    store_id, epoch_id, writer.epoch_id
+                );
                 callback(Err(Error::WalEpochCompacted { epoch_id }));
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.
             info!(
-                "{}: dump latest wal epoch {} start_off {} end_off {}, writer.epoch_id {}",
-                self.manifest.get_engine_id(),
-                epoch_id,
-                start_off,
-                end_off,
-                writer.epoch_id,
+                "{}: dump latest wal epoch {} start_off {} end_off {} writer epoch {}",
+                store_id, epoch_id, start_off, end_off, writer.epoch_id,
             );
             match dump_wal_chunk(&self.dir, epoch_id, start_off, end_off) {
                 Ok(chunk) => callback(Ok(chunk)),

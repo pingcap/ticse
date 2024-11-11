@@ -430,7 +430,7 @@ pub fn replay_wal_logs_from_backup(
     for epoch_id in snap_epoch + 1..=backup_epoch {
         let start_time = Instant::now_coarse();
         let mut sleep_sec = 1;
-        'EACH_EPOCH: while start_time.saturating_elapsed() < fetch_wal_timeout {
+        'INNER: while start_time.saturating_elapsed() < fetch_wal_timeout {
             let chunks = collect_wal_chunks_with_retry(
                 dfs.clone(),
                 store_id,
@@ -455,7 +455,7 @@ pub fn replay_wal_logs_from_backup(
                 full_restore,
                 fetch_wal_timeout,
             ) {
-                Ok(()) => break 'EACH_EPOCH,
+                Ok(()) => break 'INNER,
                 Err(Error::RfengineWalEpochCompacted { .. }) => {
                     // The epoch has been compacted. Which means that the dfs worker of rfengine
                     // is much slower than async WAL writer.
@@ -465,7 +465,7 @@ pub fn replay_wal_logs_from_backup(
                         "store_id" => store_id, "epoch_id" => epoch_id);
                     std::thread::sleep(Duration::from_secs(sleep_sec));
                     sleep_sec <<= 1; // Exponential backoff.
-                    continue 'EACH_EPOCH;
+                    continue;
                 }
                 Err(err) => return Err(err),
             }

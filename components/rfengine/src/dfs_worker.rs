@@ -360,10 +360,10 @@ impl ObjectStorageWorker {
         if snapshot_objects.is_empty() {
             return Ok(());
         }
-        // Snapshot objects should be put in order.
         let fs = self.s3fs.clone();
         let healthy = self.healthy.clone();
         self.s3fs.get_runtime().spawn_blocking(move || {
+            // Snapshot objects should be put in order.
             for obj in snapshot_objects {
                 if let Err(err) = fs.put_objects(vec![obj]) {
                     error!("{} put snapshot object failed", store_id; "err" => ?err);
