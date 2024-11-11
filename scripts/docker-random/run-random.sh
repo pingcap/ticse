@@ -126,6 +126,7 @@ for i in $(seq -w 1 100000); do
     fi
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
+    TAR="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".tar.gz
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
@@ -136,6 +137,13 @@ for i in $(seq -w 1 100000); do
         if [ -f "$TIKV_LOG" ]; then
             grep -E 'CRIT|FATAL' "$TIKV_LOG" >>"$LOG"
         fi
+
+        # For TiDB cluster logs
+        if compgen -G "$TMPDIR/tc*" >/dev/null; then
+            chmod +r "$TMPDIR/tc*/*.log"
+            tar czf "$TAR" "$TMPDIR"/*.log "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml
+        fi
+
         mv "$LOG" "$LOG_PATH"/error-logs/
         if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
             rm -rf "$TMPDIR" || true
