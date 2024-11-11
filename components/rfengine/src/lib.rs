@@ -59,8 +59,10 @@ pub enum Error {
         offset: u64,
         data: Vec<u8>,
     },
-    #[error("Epoch {epoch_id} is overwritten")]
-    EpochOverwritten { epoch_id: u32 },
+    #[error("WAL Epoch {epoch_id} is compacted")]
+    WalEpochCompacted { epoch_id: u32 },
+    #[error("Dfs worker current epoch {epoch_id} is compacted")]
+    DfsWorkerEpochCompacted { epoch_id: u32 },
     #[error("Other error: {0}")]
     Other(String),
 }

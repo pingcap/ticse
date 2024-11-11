@@ -64,6 +64,7 @@ pub fn restore_tikv(
     new_store_id_delta: u64,
     path: &str,
 ) {
+    let tag = format!("restore_tikv:{store_id}");
     let dfs_conf = config.dfs.clone();
     let s3fs = S3Fs::new(
         dfs_conf.prefix,
@@ -113,6 +114,7 @@ pub fn restore_tikv(
             );
         }
         setup_raft_engine(
+            &tag,
             store_id,
             alloc_id,
             &cluster_backup,
@@ -242,6 +244,7 @@ fn generate_store_config(path: &str, wal_target_size: ReadableSize) -> TikvConfi
 }
 
 fn setup_raft_engine(
+    tag: &str,
     store_id: u64,
     alloc_id: u64,
     cluster_backup: &ClusterBackupMeta,
@@ -281,7 +284,7 @@ fn setup_raft_engine(
 
     if lightweight {
         replay_wal_logs_from_backup(
-            "full_restore",
+            tag,
             Arc::new(MockPdClient {}),
             dfs,
             store_id,

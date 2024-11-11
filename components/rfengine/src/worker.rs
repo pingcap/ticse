@@ -8,7 +8,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
         Arc,
     },
     thread,
@@ -49,7 +49,7 @@ pub(crate) struct Worker {
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
-    dfs_worker_healthy: Arc<AtomicBool>,
+    dfs_worker_healthy: dfs_worker::Healthy,
 }
 
 impl Worker {
@@ -61,7 +61,7 @@ impl Worker {
         compacted_epoch: Arc<AtomicU32>,
         async_wal_writer: Option<WalWriter>,
         object_storage_config: Option<ObjectStorageConfig>,
-        dfs_worker_healthy: Arc<AtomicBool>,
+        dfs_worker_healthy: dfs_worker::Healthy,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let dfs_worker_handle = if let Some(config) = object_storage_config {
@@ -77,6 +77,7 @@ impl Worker {
                 epoch_id,
                 manifest.engine_id.clone(),
                 dfs_worker_healthy.clone(),
+                compacted_epoch.clone(),
                 rx,
                 callback,
             );
@@ -108,7 +109,7 @@ impl Worker {
     }
 
     fn is_dfs_worker_healthy(&self) -> bool {
-        self.dfs_worker_healthy.load(Ordering::Acquire)
+        self.dfs_worker_healthy.is_healthy()
     }
 
     pub(crate) fn run(&mut self) {
@@ -201,14 +202,9 @@ impl Worker {
                 callback(Err(Error::Other(msg)));
                 return;
             } else if epoch_id + 3 < writer.epoch_id {
-                // The epoch_id is too old and has been overwritten.
-                info!("handle dump: epoch is overwritten"; "epoch_id" => epoch_id, "writer.epoch_id" => writer.epoch_id);
-                callback(Err(Error::EpochOverwritten { epoch_id }));
-                return;
-            } else if epoch_id < writer.epoch_id {
-                // The epoch_id is too old and has been overwritten.
-                info!("handle dump: epoch is equal"; "epoch_id" => epoch_id, "writer.epoch_id" => writer.epoch_id);
-                callback(Err(Error::EpochOverwritten { epoch_id }));
+                // The epoch_id is too old and has been compacted.
+                info!("handle dump: epoch is compacted"; "epoch_id" => epoch_id, "writer.epoch_id" => writer.epoch_id);
+                callback(Err(Error::WalEpochCompacted { epoch_id }));
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.
@@ -880,6 +876,7 @@ mod tests {
     use tikv_util::defer;
 
     use crate::{
+        dfs_worker,
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
         raft_log_file_name, region_state_key, store_raft_log_file_key,
@@ -932,7 +929,7 @@ mod tests {
             AtomicU32::new(0).into(),
             None,
             None,
-            std::sync::Arc::new(AtomicBool::new(true)),
+            dfs_worker::Healthy::default(),
         );
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -1046,7 +1043,7 @@ mod tests {
             AtomicU32::new(0).into(),
             None,
             None,
-            std::sync::Arc::new(AtomicBool::new(true)),
+            dfs_worker::Healthy::default(),
         );
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
