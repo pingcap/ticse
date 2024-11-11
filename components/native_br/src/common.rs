@@ -464,7 +464,7 @@ pub fn replay_wal_logs_from_backup(
                     info!("{} replay wal logs: epoch compacted, retry from collect WAL chunks", tag;
                         "store_id" => store_id, "epoch_id" => epoch_id);
                     std::thread::sleep(Duration::from_secs(sleep_sec));
-                    sleep_sec = sleep_sec << 1; // Exponential backoff.
+                    sleep_sec <<= 1; // Exponential backoff.
                     continue 'EACH_EPOCH;
                 }
                 Err(err) => return Err(err),
