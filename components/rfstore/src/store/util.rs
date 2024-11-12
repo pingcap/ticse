@@ -430,8 +430,9 @@ impl CpuUtilCollector {
         let mut new_cpu_total = 0.0;
         let now = std::time::Instant::now();
         for tid in &self.thread_ids {
-            let stat = tikv_util::sys::thread::thread_stat(self.process_id, *tid).unwrap();
-            new_cpu_total += stat.total_cpu_time();
+            if let Ok(stat) = tikv_util::sys::thread::thread_stat(self.process_id, *tid) {
+                new_cpu_total += stat.total_cpu_time();
+            }
         }
         let delta_cpu_time = new_cpu_total - self.cpu_total;
         let delta_duration = now.saturating_duration_since(self.update_time);
