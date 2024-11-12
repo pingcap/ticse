@@ -323,7 +323,6 @@ proptest! {
                 reversed,
                 latest_offsets: iters_last_offs.pop().unwrap(),
                 ver_idx: 0,
-                check_async_req_on_sync_value: false,
             };
             iters.push(Box::new(iter));
         }

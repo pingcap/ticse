@@ -22,10 +22,6 @@ struct SimpleIterator {
 
     latest_offsets: Vec<usize>,
     ver_idx: usize,
-
-    // Indicate whether to check calling async methods (`next_async` & `next_version_async`) on
-    // sync values.
-    check_async_req_on_sync_value: bool,
 }
 
 impl SimpleIterator {
@@ -50,7 +46,6 @@ impl SimpleIterator {
             reversed,
             latest_offsets: latest_off,
             ver_idx: 0,
-            check_async_req_on_sync_value: false,
         }
     }
 
@@ -82,7 +77,6 @@ impl SimpleIterator {
             reversed,
             latest_offsets: last_offs,
             ver_idx: 0,
-            check_async_req_on_sync_value: false,
         }
     }
 
@@ -112,7 +106,6 @@ impl SimpleIterator {
             reversed,
             latest_offsets,
             ver_idx: 0,
-            check_async_req_on_sync_value: false,
         }
     }
 
@@ -160,10 +153,6 @@ impl SimpleIterator {
     fn value_is_sync(&self) -> bool {
         self.vals_is_sync[self.entry_idx()]
     }
-
-    fn check_async_req_on_sync_value(&mut self, enable: bool) -> bool {
-        std::mem::replace(&mut self.check_async_req_on_sync_value, enable)
-    }
 }
 
 #[maybe_async::async_trait]
@@ -172,14 +161,14 @@ impl Iterator for SimpleIterator {
         self.next_inner();
 
         if self.valid() {
-            assert!(self.value_is_sync(), "next: value is not sync: {:?}", self);
+            assert!(self.value_is_sync(), "next: value is async: {:?}", self);
         }
     }
 
     async fn next_async(&mut self) {
         self.next_inner();
 
-        if self.check_async_req_on_sync_value && self.valid() {
+        if self.valid() {
             assert!(
                 !self.value_is_sync(),
                 "next_async: value is sync: {:?}",
@@ -207,7 +196,7 @@ impl Iterator for SimpleIterator {
         if ok {
             assert!(
                 self.value_is_sync(),
-                "next_version: value is not sync: {:?}",
+                "next_version: value is async: {:?}",
                 self
             );
         }
@@ -217,7 +206,7 @@ impl Iterator for SimpleIterator {
     async fn next_version_async(&mut self) -> bool {
         let ok = self.next_version_inner();
 
-        if ok && self.check_async_req_on_sync_value {
+        if ok {
             assert!(
                 !self.value_is_sync(),
                 "next_version_async: value is sync: {:?}",
@@ -336,9 +325,7 @@ async fn test_simple_iterator_async() {
         .collect();
 
     {
-        let mut it = SimpleIterator::from_kvs(kvs.clone(), false);
-        it.check_async_req_on_sync_value(true);
-        let mut it = Box::new(it);
+        let mut it = Box::new(SimpleIterator::from_kvs(kvs.clone(), false));
 
         it.rewind_async().await;
         let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
@@ -378,9 +365,7 @@ async fn test_simple_iterator_async() {
 
     // Reversed:
     {
-        let mut it = SimpleIterator::from_kvs(kvs, true);
-        it.check_async_req_on_sync_value(true);
-        let mut it = Box::new(it);
+        let mut it = Box::new(SimpleIterator::from_kvs(kvs, true));
 
         it.rewind_async().await;
         let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
