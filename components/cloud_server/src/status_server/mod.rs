@@ -882,9 +882,9 @@ impl StatusServer {
         Ok(match future.await {
             Ok(resp) => match resp {
                 Ok(chunk) => Response::builder().body(Body::from(chunk)).unwrap(),
-                Err(Error::WalEpochCompacted { epoch_id }) => make_response(
+                Err(Error::WalEpochOverwritten { epoch_id }) => make_response(
                     StatusCode::GONE,
-                    format!("WAL epoch {epoch_id} is compacted"),
+                    format!("WAL epoch {epoch_id} is overwritten"),
                 ),
                 Err(err) => {
                     error!("rfengine_wal_chunk error: {}", err);

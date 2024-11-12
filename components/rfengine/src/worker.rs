@@ -77,7 +77,6 @@ impl Worker {
                 epoch_id,
                 manifest.engine_id.clone(),
                 dfs_worker_healthy.clone(),
-                compacted_epoch.clone(),
                 rx,
                 callback,
             );
@@ -198,12 +197,12 @@ impl Worker {
                 callback(Err(Error::Other(msg)));
                 return;
             } else if epoch_id + 3 < writer.epoch_id {
-                // The epoch_id is too old and has been compacted.
+                // The epoch_id is too old and has been overwritten.
                 info!(
-                    "{}: handle dump: epoch is compacted: epoch {} writer epoch {}",
+                    "{}: handle dump: epoch is overwritten: epoch {} writer epoch {}",
                     store_id, epoch_id, writer.epoch_id
                 );
-                callback(Err(Error::WalEpochCompacted { epoch_id }));
+                callback(Err(Error::WalEpochOverwritten { epoch_id }));
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.

@@ -86,8 +86,8 @@ pub enum Error {
     RfengineHttpRequestError(hyper::Error),
     #[error("Fetch RfEngine WAL chunk service error {0}")]
     RfengineHttpSvrError(String),
-    #[error("Fetch RfEngine WAL chunk error due to epoch {epoch_id} compacted")]
-    RfengineWalEpochCompacted { epoch_id: u32 },
+    #[error("Fetch RfEngine WAL chunk error due to epoch {epoch_id} overwritten")]
+    RfengineWalEpochOverwritten { epoch_id: u32 },
 }
 
 impl From<dfs::Error> for Error {

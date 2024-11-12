@@ -36,7 +36,7 @@ use crate::{
     archive::{get_archived_wal_addresses, get_archived_wals_from_addresses, StoreMeta},
     backup::IncrementalBackupFile,
     error::{Error, Result},
-    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_COMPACTED_ERROR,
+    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
 };
 
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
@@ -347,8 +347,8 @@ async fn fetch_rfengine_wal_chunk(
         .map_err(|err| match err {
             Error::HttpError(status, msg) => {
                 if status == StatusCode::GONE {
-                    info!("fetch rfengine wal chunk: epoch compacted"; "epoch_id" => epoch_id, "msg" => msg);
-                    Error::RfengineWalEpochCompacted {epoch_id}
+                    info!("fetch rfengine wal chunk: epoch overwritten"; "epoch_id" => epoch_id, "msg" => msg);
+                    Error::RfengineWalEpochOverwritten {epoch_id}
                 } else {
                     Error::RfengineHttpSvrError(format!("{status}:{msg}"))
                 }
@@ -431,12 +431,12 @@ fn replay_wal_logs_for_epoch(
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
         match replay_wal_chunks(tag, ctx, chunks, epoch_id, backup_epoch, backup_offset) {
             Ok(()) => return Ok(()),
-            Err(Error::RfengineWalEpochCompacted { .. }) => {
-                // The epoch has been compacted. Which means that the dfs worker of rfengine
+            Err(Error::RfengineWalEpochOverwritten { .. }) => {
+                // The epoch has been overwritten. Which means that the dfs worker of rfengine
                 // is much slower than async WAL writer.
                 // Retry from collect WAL chunks to wait for dfs worker to catch up.
-                NATIVE_BR_RFENGINE_WAL_EPOCH_COMPACTED_ERROR.inc();
-                info!("{} replay wal logs: epoch compacted, retry from collect WAL chunks", tag;
+                NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR.inc();
+                info!("{} replay wal logs: epoch overwritten, retry from collect WAL chunks", tag;
                         "store_id" => ctx.store_id, "epoch_id" => epoch_id);
                 std::thread::sleep(Duration::from_secs(sleep_sec));
                 sleep_sec <<= 1; // Exponential backoff.

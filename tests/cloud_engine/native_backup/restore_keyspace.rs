@@ -23,7 +23,7 @@ use kvproto::metapb;
 use native_br::{
     archive, backup,
     common::now,
-    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_COMPACTED_ERROR,
+    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     restore::RestoreConfig,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
@@ -1276,7 +1276,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         info!("backup_cluster result: {:?}", backup_meta);
     }
 
-    NATIVE_BR_RFENGINE_WAL_EPOCH_COMPACTED_ERROR.reset();
+    NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR.reset();
     let mut ok = false;
     for _ in 0..30 {
         // Restore keyspace.
@@ -1297,7 +1297,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         // Note: the counter is not reliable enough that the error must happen, as there
         // are other concurrent test cases. But it's enough to verify the
         // process.
-        if NATIVE_BR_RFENGINE_WAL_EPOCH_COMPACTED_ERROR.get() > 0 {
+        if NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR.get() > 0 {
             ok = true;
             break;
         }

@@ -5,7 +5,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -58,7 +58,6 @@ pub(crate) struct ObjectStorageWorker {
     sync_off: u64,  // The offset of the syncing of current wal.
     s3fs: Arc<S3Fs>,
     healthy: Healthy,
-    compacted_epoch: Arc<AtomicU32>,
 }
 
 impl ObjectStorageWorker {
@@ -67,7 +66,6 @@ impl ObjectStorageWorker {
         epoch_id: u32,
         engine_id: Arc<AtomicU64>,
         dfs_worker_healthy: Healthy,
-        compacted_epoch: Arc<AtomicU32>,
         task_rx: Receiver<ObjectStorageTask>,
         callback: Sender<Task>,
     ) -> Self {
@@ -94,7 +92,6 @@ impl ObjectStorageWorker {
             sync_off: 0,
             s3fs,
             healthy: dfs_worker_healthy,
-            compacted_epoch,
         }
     }
 
@@ -251,7 +248,6 @@ impl ObjectStorageWorker {
         );
         self.buf.resize(buf_end, 0);
         let bytes_read = fd.read(&mut self.buf[buf_start..buf_end])?;
-        self.check_epoch_not_compacted(|| format!("{store_id} rebuild wal chunk"))?;
         debug_assert_eq!(bytes_read, sync_len as usize);
 
         let file_key = last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, file_off);
@@ -279,9 +275,7 @@ impl ObjectStorageWorker {
     }
 
     fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
-        let store_id = self.get_engine_id();
         if epoch_id != self.epoch_id {
-            self.check_epoch_not_compacted(|| format!("{store_id} handle sync (check rebuild)"))?;
             // Need to rebuild all previous epoch.
             for rebuild_epoch in self.epoch_id..epoch_id {
                 self.rebuild_wal_chunk(0)?;
@@ -291,6 +285,7 @@ impl ObjectStorageWorker {
         debug_assert_eq!(epoch_id, self.epoch_id);
 
         let sync_len = file_off - self.sync_off;
+        let store_id = self.get_engine_id();
 
         if self.should_chunk(sync_len as usize) {
             if let Some(async_wal_file) = &self.async_wal_file {
@@ -326,7 +321,6 @@ impl ObjectStorageWorker {
         );
         self.buf.resize(buf_end, 0);
         let bytes_read = async_wal_file.read(&mut self.buf[buf_start..buf_end])?;
-        self.check_epoch_not_compacted(|| format!("{store_id} handle sync"))?;
         debug_assert_eq!(bytes_read, sync_len as usize);
 
         // Update the sync offset.
@@ -353,7 +347,7 @@ impl ObjectStorageWorker {
         let store_id = self.get_engine_id();
         debug!(
             "{}: handle_snapshot epoch {} objects {}",
-            self.get_engine_id(),
+            store_id,
             self.epoch_id,
             snapshot_objects.len()
         );
@@ -448,23 +442,6 @@ impl ObjectStorageWorker {
 
     fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::Acquire)
-    }
-
-    /// Check whether current epoch of `ObjectStorageWorker` is compacted.
-    ///
-    /// Used after and/or before read from async WAL writer.
-    #[inline]
-    fn check_epoch_not_compacted(&self, ctx: impl FnOnce() -> String) -> Result<()> {
-        let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
-        if self.epoch_id <= compacted_epoch {
-            error!("{}: current epoch is compacted", ctx();
-                "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
-            Err(Error::DfsWorkerEpochCompacted {
-                epoch_id: self.epoch_id,
-            })
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -648,7 +625,6 @@ mod tests {
             1,
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             Healthy::default(),
-            std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             rx,
             tx,
         );
