@@ -373,7 +373,7 @@ pub struct ReplayWalLogsContext<'a> {
 // memory.
 pub fn replay_wal_logs(
     tag: &str,
-    ctx: ReplayWalLogsContext,
+    ctx: ReplayWalLogsContext<'_>,
     archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
     snap_epoch: u32,
 ) -> Result<()> {
@@ -387,7 +387,7 @@ pub fn replay_wal_logs(
 
 pub fn replay_wal_logs_from_backup(
     tag: &str,
-    ctx: &ReplayWalLogsContext,
+    ctx: &ReplayWalLogsContext<'_>,
     snap_epoch: u32,
 ) -> Result<()> {
     let store_meta = ctx
@@ -403,7 +403,7 @@ pub fn replay_wal_logs_from_backup(
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in snap_epoch + 1..=backup_epoch {
-        replay_wal_logs_for_epoch(tag, &ctx, epoch_id, backup_epoch, backup_offset)?;
+        replay_wal_logs_for_epoch(tag, ctx, epoch_id, backup_epoch, backup_offset)?;
         info!("{} replay wal logs for epoch: done", tag; "epoch_id" => epoch_id);
     }
     Ok(())
@@ -411,7 +411,7 @@ pub fn replay_wal_logs_from_backup(
 
 fn replay_wal_logs_for_epoch(
     tag: &str,
-    ctx: &ReplayWalLogsContext,
+    ctx: &ReplayWalLogsContext<'_>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
@@ -451,7 +451,7 @@ fn replay_wal_logs_for_epoch(
 
 fn replay_wal_logs_from_archive(
     tag: &str,
-    ctx: &ReplayWalLogsContext,
+    ctx: &ReplayWalLogsContext<'_>,
     date: &str,
     store_meta: StoreMeta,
 ) -> Result<()> {
@@ -467,7 +467,7 @@ fn replay_wal_logs_from_archive(
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
         let chunks = get_archived_wals_from_addresses(&ctx.dfs, date, addrs)?;
-        replay_wal_chunks(tag, &ctx, chunks, epoch, backup_epoch, backup_offset)?;
+        replay_wal_chunks(tag, ctx, chunks, epoch, backup_epoch, backup_offset)?;
     }
 
     Ok(())
@@ -594,7 +594,7 @@ fn collect_all_chunk_files(
 
 fn replay_wal_chunks(
     tag: &str,
-    ctx: &ReplayWalLogsContext,
+    ctx: &ReplayWalLogsContext<'_>,
     chunks: Vec<Bytes>,
     epoch_id: u32,
     backup_epoch: u32,
