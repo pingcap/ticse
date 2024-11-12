@@ -103,6 +103,10 @@ pub struct Config {
     pub enable_inner_key_offset: bool,
 
     pub aux_worker_count: usize,
+
+    pub main_worker_max_util: usize,
+
+    pub aux_worker_max_util: usize,
 }
 
 impl Default for Config {
@@ -147,6 +151,13 @@ impl Default for Config {
             apply_follower_pool_size: 2,
             enable_inner_key_offset: false,
             aux_worker_count: 0,
+            // The CPU utilization determines how many aux worker we use.
+            // When the main raft worker utilization exceeds this value, we use aux worker
+            // to help.
+            main_worker_max_util: 80,
+            // The aux worker's max CPU utilization is lower because it must sync with main
+            // worker.
+            aux_worker_max_util: 60,
         }
     }
 }
@@ -219,6 +230,12 @@ impl Config {
             if cfg.local_file_gc_timeout.0 > cfg.raft_base_tick_interval.0 * 60 * 30 {
                 cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 60 * 30;
                 cfg.local_file_gc_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60 * 10;
+            }
+            if cfg.aux_worker_count == 0 {
+                // cover aux worker in test
+                cfg.aux_worker_count = 1;
+                cfg.main_worker_max_util = 16;
+                cfg.aux_worker_max_util = 12;
             }
         }
 

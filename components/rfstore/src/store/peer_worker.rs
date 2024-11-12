@@ -158,15 +158,6 @@ const MAX_BATCH_COUNT: usize = 1024;
 const MAX_BATCH_SIZE: usize = 1024 * 1024;
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 
-// The CPU utilization determines how many aux worker we use.
-// When the main raft worker utilization exceeds this value, we use aux worker
-// to help.
-const MAIN_MAX_CPU_UTIL: usize = 80;
-
-// The aux worker's max CPU utilization is lower because it must sync with main
-// worker.
-const AUX_MAX_CPU_UTIL: usize = 60;
-
 impl RaftWorker {
     pub(crate) fn new(
         ctx: StoreContext,
@@ -478,18 +469,19 @@ impl RaftWorker {
     }
 
     fn update_active_aux_count(&mut self) {
-        let aux_worker_count = self.ctx.cfg.aux_worker_count;
-        if aux_worker_count == 0 {
+        let cfg = &self.ctx.cfg;
+        if cfg.aux_worker_count == 0 {
             return;
         }
         let cpu_usage = self.cpu_util.load(Relaxed);
         let origin_active_aux_count = self.active_aux_count;
-        if cpu_usage < MAIN_MAX_CPU_UTIL {
+        if cpu_usage < cfg.main_worker_max_util {
             self.active_aux_count = 0;
         } else {
-            let expect_aux_usage = cpu_usage - MAIN_MAX_CPU_UTIL;
-            self.active_aux_count = ((expect_aux_usage + AUX_MAX_CPU_UTIL - 1) / AUX_MAX_CPU_UTIL)
-                .min(aux_worker_count);
+            let expect_aux_usage = cpu_usage - cfg.main_worker_max_util;
+            self.active_aux_count = ((expect_aux_usage + cfg.aux_worker_max_util - 1)
+                / cfg.aux_worker_max_util)
+                .min(cfg.aux_worker_count);
         }
         if self.active_aux_count != origin_active_aux_count {
             debug!(

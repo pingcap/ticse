@@ -802,11 +802,13 @@ impl<'a> StoreMsgHandler<'a> {
         if self.store.ticker.is_on_store_tick(STORE_TICK_LOCAL_FILE_GC) {
             self.on_local_file_gc();
         }
-        let _ = self
-            .ctx
-            .global
-            .pd_scheduler
-            .schedule(PdTask::UpdateRaftCpuUtil);
+        if self.ctx.cfg.aux_worker_count > 0 {
+            let _ = self
+                .ctx
+                .global
+                .pd_scheduler
+                .schedule(PdTask::UpdateRaftCpuUtil);
+        }
     }
 
     fn store_heartbeat_pd(&mut self) {
