@@ -322,7 +322,7 @@ fn test_simple_iterator() {
 
 #[tokio::test]
 async fn test_simple_iterator_async() {
-    let cases = vec![(1, 100), (2, 200), (2, 100), (3, 100)];
+    let cases = [(1, 100), (2, 200), (2, 100), (3, 100)];
     let kvs: Vec<_> = cases
         .iter()
         .map(|&(i, ver)| {
