@@ -231,12 +231,12 @@ impl Config {
                 cfg.local_file_gc_timeout.0 = cfg.raft_base_tick_interval.0 * 60 * 30;
                 cfg.local_file_gc_tick_interval.0 = cfg.raft_base_tick_interval.0 * 60 * 10;
             }
+            // cover aux worker in test
             if cfg.aux_worker_count == 0 {
-                // cover aux worker in test
                 cfg.aux_worker_count = 1;
-                cfg.main_worker_max_util = 16;
-                cfg.aux_worker_max_util = 12;
             }
+            cfg.main_worker_max_util = 16;
+            cfg.aux_worker_max_util = 12;
         }
 
         cfg.capacity = old.capacity;
