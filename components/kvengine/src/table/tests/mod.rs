@@ -5,13 +5,11 @@ mod test_merge_iter;
 
 use std::{cmp::Ordering::*, iter::Iterator as _, ops::Deref};
 
-use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
-use proptest::{prelude::*, test_runner::TestCaseResult};
 use rand::Rng;
 
 use super::table::*;
-use crate::{next, next_async, next_version_async};
+use crate::{next, next_async};
 
 #[derive(Debug)]
 struct SimpleIterator {
@@ -25,7 +23,8 @@ struct SimpleIterator {
     latest_offsets: Vec<usize>,
     ver_idx: usize,
 
-    // Indicate whether to check calling async methods (`next_async` & `next_version_async`) on sync values.
+    // Indicate whether to check calling async methods (`next_async` & `next_version_async`) on
+    // sync values.
     check_async_req_on_sync_value: bool,
 }
 
@@ -272,7 +271,7 @@ impl Iterator for SimpleIterator {
 }
 
 #[maybe_async::both]
-async fn get_all(mut it: Box<dyn Iterator>) -> (Vec<Bytes>, Vec<Bytes>) {
+async fn get_all(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>) {
     let mut keys = vec![];
     let mut vals = vec![];
     while it.valid() {
@@ -283,6 +282,22 @@ async fn get_all(mut it: Box<dyn Iterator>) -> (Vec<Bytes>, Vec<Bytes>) {
     }
     (keys, vals)
 }
+#[allow(dead_code)]
+#[maybe_async::both]
+async fn get_all_versions(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>, Vec<u64>) {
+    let mut keys = vec![];
+    let mut vals = vec![];
+    let mut vers = vec![];
+    while it.valid() {
+        let key_b = Bytes::copy_from_slice(it.key().deref());
+        keys.push(key_b);
+        let val = it.value();
+        vals.push(Bytes::copy_from_slice(val.get_value()));
+        vers.push(val.version);
+        it.next_all_version().await;
+    }
+    (keys, vals, vers)
+}
 
 fn i_to_key(i: usize) -> String {
     format!("{i:04}")
@@ -292,215 +307,13 @@ fn i_to_val(i: usize, ver: u64) -> String {
     format!("{i:04}-{ver:04}")
 }
 
-#[derive(Debug)]
-struct ArbSimpleIterators {
-    iters: Vec<SimpleIterator>,
-    ref_iter: SimpleIterator,
-    max_key: usize,
-}
-
-/// Generate arbitrary simple iterators.
-///
-/// - The number of iterators is in `[2, max_iters_count]`.
-/// - The range of keys is `[1, max_key]`.
-/// - The number of versions (distinct key & version) is in `[1,
-///   max_versions_count]`.
-fn arb_simple_iterators(
-    max_iters_count: usize,
-    max_key: usize,
-    max_versions_count: usize,
-    reverse: bool,
-    random_sync: bool,
-) -> impl Strategy<Value = ArbSimpleIterators> {
-    (2..=max_iters_count, 1..=max_versions_count)
-        .prop_flat_map(move |(iters_count, versions_count)| {
-            (
-                Just(iters_count),
-                Just(max_key),
-                prop::collection::vec(1..=max_key, versions_count),
-                prop::collection::vec(0..iters_count, versions_count),
-                prop::collection::vec(
-                    if random_sync {
-                        any::<bool>().boxed()
-                    } else {
-                        Just(true).boxed()
-                    },
-                    versions_count,
-                ),
-            )
-        })
-        .prop_map(move |(iters_count, max_key, keys, keys_pos, syncs)| {
-            // keys_pos: the key is in which iterator.
-
-            let versions_count = keys.len();
-
-            let mut iters_kvs = Vec::with_capacity(iters_count);
-            let mut all_kvs = Vec::with_capacity(versions_count);
-            for _ in 0..iters_count {
-                iters_kvs.push(vec![]);
-            }
-
-            for (idx, (k, (pos, is_sync))) in keys
-                .into_iter()
-                .zip(keys_pos.into_iter().zip(syncs.into_iter()))
-                .enumerate()
-            {
-                let ver = (versions_count - idx) as u64;
-                let key = i_to_key(k);
-                let val = i_to_val(k, ver);
-                let value = Value::encode_buf(0, &[], ver, val.as_bytes());
-                iters_kvs[pos].push((Bytes::from(key), value, is_sync))
-            }
-
-            let mut iters: Vec<SimpleIterator> = Vec::with_capacity(iters_count);
-            for mut iter_kvs in iters_kvs {
-                // Must be stable sort.
-                iter_kvs.sort_by(|a, b| a.0.cmp(&b.0));
-                all_kvs.extend_from_slice(&iter_kvs);
-
-                let iter = SimpleIterator::from_kvs(iter_kvs, reverse);
-                iters.push(iter);
-            }
-
-            // Must be stable sort to keep order of versions.
-            all_kvs.sort_by(|a, b| {
-                a.0.cmp(&b.0).then_with(|| {
-                    let val_a = Value::decode(&a.1);
-                    let val_b = Value::decode(&b.1);
-                    val_b.version.cmp(&val_a.version)
-                })
-            });
-            let ref_iter = SimpleIterator::from_kvs(all_kvs, reverse);
-
-            ArbSimpleIterators {
-                iters,
-                ref_iter,
-                max_key,
-            }
-        })
-}
-
-fn verify_kv(it: &dyn Iterator, ref_it: &SimpleIterator) -> TestCaseResult {
-    prop_assert_eq!(it.key(), ref_it.key());
-
-    let val = it.value();
-    let ref_val = ref_it.value();
-    prop_assert_eq!(val.get_value(), ref_val.get_value());
-    prop_assert_eq!(val.version, ref_val.version);
-    Ok(())
-}
-
-#[allow(dead_code)] // TODO: remove
-#[maybe_async::both]
-async fn verify_iter_core(
-    it: &mut dyn Iterator,
-    ref_it: &mut SimpleIterator,
-    check_versions: bool,
-) -> TestCaseResult {
-    while it.valid() {
-        prop_assert!(ref_it.valid());
-        verify_kv(it, ref_it)?;
-
-        if check_versions {
-            while it.next_version().await {
-                let ok = ref_it.next_version().await;
-                prop_assert!(ok);
-                verify_kv(it, ref_it)?;
-            }
-            let ok = ref_it.next_version();
-            prop_assert!(!ok);
-        }
-
-        it.next().await;
-        ref_it.next().await;
-    }
-    prop_assert!(!ref_it.valid());
-    Ok(())
-}
-
-#[allow(dead_code)] // TODO: remove
-// Verify with checking `is_next_sync` & `is_next_version_sync`.
-async fn verify_iter_optimized(
-    merge_it: &mut dyn Iterator,
-    ref_iter: &mut SimpleIterator,
-    check_versions: bool,
-) -> TestCaseResult {
-    let prev = ref_iter.check_async_req_on_sync_value(true);
-
-    while merge_it.valid() {
-        prop_assert!(ref_iter.valid());
-        verify_kv(merge_it, ref_iter)?;
-
-        if check_versions {
-            while next_version_async!(merge_it) {
-                let ok = next_version_async!(ref_iter);
-                prop_assert!(ok);
-                verify_kv(merge_it, ref_iter)?;
-            }
-            let ok = next_version_async!(ref_iter);
-            prop_assert!(!ok);
-        }
-
-        next_async!(merge_it);
-        next_async!(ref_iter);
-    }
-    prop_assert!(!ref_iter.valid());
-
-    ref_iter.check_async_req_on_sync_value(prev);
-    Ok(())
-}
-
-#[allow(dead_code)] // TODO: remove
-#[maybe_async::both]
-async fn init_iter(
-    merge_it: &mut dyn Iterator,
-    ref_iter: &mut SimpleIterator,
-    seek_key: Option<InnerKey<'_>>,
-) {
-    if let Some(key) = seek_key {
-        merge_it.seek(key).await;
-        ref_iter.seek(key).await;
-    } else {
-        merge_it.rewind().await;
-        ref_iter.rewind().await;
-    }
-}
-
-fn verify_iter(
-    merge_it: &mut dyn Iterator,
-    ref_iter: &mut SimpleIterator,
-    seek_key: Option<InnerKey<'_>>,
-) -> TestCaseResult {
-    for check_version in [false, true] {
-        init_iter(merge_it, ref_iter, seek_key);
-        verify_iter_core(merge_it, ref_iter, check_version)?;
-    }
-    Ok(())
-}
-
-#[allow(dead_code)] // TODO: remove
-async fn verify_iter_async(
-    merge_it: &mut dyn Iterator,
-    ref_iter: &mut SimpleIterator,
-    seek_key: Option<InnerKey<'_>>,
-) -> TestCaseResult {
-    for check_version in [false, true] {
-        init_iter_async(merge_it, ref_iter, seek_key).await;
-        verify_iter_core_async(merge_it, ref_iter, check_version).await?;
-
-        init_iter_async(merge_it, ref_iter, seek_key).await;
-        verify_iter_optimized(merge_it, ref_iter, check_version).await?;
-    }
-    Ok(())
-}
-
 #[test]
 fn test_simple_iterator() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
     let mut it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false, 1));
     it.rewind();
-    let (n_keys, n_vals) = get_all(it);
+    let (n_keys, n_vals) = get_all(it.as_mut());
     for i in 0..keys.len() {
         assert_eq!(keys[i].as_bytes(), n_keys[i]);
         assert_eq!(vals[i].as_bytes(), n_vals[i]);
@@ -509,25 +322,98 @@ fn test_simple_iterator() {
 
 #[tokio::test]
 async fn test_simple_iterator_async() {
-    let cases = vec![("1", "v1"), ("2", "v2"), ("3", "v3")];
+    let cases = vec![(1, 100), (2, 200), (2, 100), (3, 100)];
     let kvs: Vec<_> = cases
         .iter()
-        .map(|(k, v)| {
-            let val = Value::encode_buf(0, &[], 1, v.as_bytes());
+        .map(|&(i, ver)| {
+            let val = Value::encode_buf(0, &[], ver, i_to_val(i, ver).as_bytes());
             (
-                Bytes::from(k.as_bytes()),
+                Bytes::from(i_to_key(i)),
                 val,
-                false, // sync
+                false, // is_sync
             )
         })
         .collect();
-    let mut it = SimpleIterator::from_kvs(kvs, false);
-    it.check_async_req_on_sync_value(true);
-    let mut it = Box::new(it);
-    it.rewind_async().await;
-    let (n_keys, n_vals) = get_all_async(it).await;
-    for (i, (k, v)) in cases.into_iter().enumerate() {
-        assert_eq!(k.as_bytes(), n_keys[i].as_bytes());
-        assert_eq!(v.as_bytes(), n_vals[i].as_bytes());
+
+    {
+        let mut it = SimpleIterator::from_kvs(kvs.clone(), false);
+        it.check_async_req_on_sync_value(true);
+        let mut it = Box::new(it);
+
+        it.rewind_async().await;
+        let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
+        assert_eq!(
+            n_keys,
+            [1, 2, 3]
+                .map(|i| Bytes::from(i_to_key(i)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            n_vals,
+            [(1, 100), (2, 200), (3, 100)]
+                .map(|(i, ver)| Bytes::from(i_to_val(i, ver)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
+
+        it.rewind_async().await;
+        let (n_keys, n_vals, n_vers) = get_all_versions_async(it.as_mut()).await;
+        assert_eq!(
+            n_keys,
+            [1, 2, 2, 3]
+                .map(|i| Bytes::from(i_to_key(i)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            n_vals,
+            [(1, 100), (2, 200), (2, 100), (3, 100)]
+                .map(|(i, ver)| Bytes::from(i_to_val(i, ver)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(n_vers, vec![100, 200, 100, 100]);
+    }
+
+    // Reversed:
+    {
+        let mut it = SimpleIterator::from_kvs(kvs, true);
+        it.check_async_req_on_sync_value(true);
+        let mut it = Box::new(it);
+
+        it.rewind_async().await;
+        let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
+        assert_eq!(
+            n_keys,
+            [3, 2, 1]
+                .map(|i| Bytes::from(i_to_key(i)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            n_vals,
+            [(3, 100), (2, 200), (1, 100)]
+                .map(|(i, ver)| Bytes::from(i_to_val(i, ver)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
+
+        it.rewind_async().await;
+        let (n_keys, n_vals, _) = get_all_versions_async(it.as_mut()).await;
+        assert_eq!(
+            n_keys,
+            [3, 2, 2, 1]
+                .map(|i| Bytes::from(i_to_key(i)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            n_vals,
+            [(3, 100), (2, 200), (2, 100), (1, 100)]
+                .map(|(i, ver)| Bytes::from(i_to_val(i, ver)))
+                .iter()
+                .collect::<Vec<_>>()
+        );
     }
 }
