@@ -54,7 +54,7 @@ use crate::{
     common::{
         collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
         replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        StorePeer, TableFile,
+        ReplayWalLogsContext, StorePeer, TableFile,
     },
     error::{
         Error,
@@ -874,19 +874,17 @@ impl BackupCluster {
 
         // When archiving, the dfs should have complete wal chunks.
         let complete_wal_chunks = archiving;
-        replay_wal_logs(
-            tag,
+        let ctx = ReplayWalLogsContext {
             pd_client,
             dfs,
             store_id,
             cluster_backup,
-            &rf_engine,
+            rf_engine: &rf_engine,
             complete_wal_chunks,
-            false,
+            full_restore: false,
             fetch_wal_timeout,
-            archive_store_meta,
-            rlog_files.snap_epoch,
-        )?;
+        };
+        replay_wal_logs(tag, ctx, archive_store_meta, rlog_files.snap_epoch)?;
         Ok(rf_engine)
     }
 

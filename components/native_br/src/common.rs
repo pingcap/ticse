@@ -358,68 +358,43 @@ async fn fetch_rfengine_wal_chunk(
         })
 }
 
+pub struct ReplayWalLogsContext<'a> {
+    pub pd_client: Arc<dyn PdClient>,
+    pub dfs: Arc<S3Fs>,
+    pub store_id: u64,
+    pub cluster_backup: &'a ClusterBackupMeta,
+    pub rf_engine: &'a RfEngine,
+    pub complete_wal_chunks: bool,
+    pub full_restore: bool,
+    pub fetch_wal_timeout: Duration,
+}
+
 // TODO: Filter out the write batches of specified keyspace to replay to save
 // memory.
 pub fn replay_wal_logs(
     tag: &str,
-    pd_client: Arc<dyn PdClient>,
-    dfs: Arc<S3Fs>,
-    store_id: u64,
-    cluster_backup: &ClusterBackupMeta,
-    rf: &RfEngine,
-    complete_wal_chunks: bool,
-    full_restore: bool,
-    fetch_wal_timeout: Duration,
+    ctx: ReplayWalLogsContext,
     archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
     snap_epoch: u32,
 ) -> Result<()> {
     if let Some((date, store_meta)) = archive_store_meta {
-        replay_wal_logs_from_archive(
-            tag,
-            &date,
-            store_meta,
-            pd_client,
-            dfs,
-            store_id,
-            cluster_backup,
-            rf,
-            complete_wal_chunks,
-            full_restore,
-            fetch_wal_timeout,
-        )?;
+        replay_wal_logs_from_archive(tag, &ctx, &date, store_meta)?;
     } else {
-        replay_wal_logs_from_backup(
-            tag,
-            pd_client,
-            dfs,
-            store_id,
-            cluster_backup,
-            rf,
-            complete_wal_chunks,
-            full_restore,
-            fetch_wal_timeout,
-            snap_epoch,
-        )?;
+        replay_wal_logs_from_backup(tag, &ctx, snap_epoch)?;
     }
     Ok(())
 }
 
 pub fn replay_wal_logs_from_backup(
     tag: &str,
-    pd_client: Arc<dyn PdClient>,
-    dfs: Arc<S3Fs>,
-    store_id: u64,
-    cluster_backup: &ClusterBackupMeta,
-    rf: &RfEngine,
-    complete_wal_chunks: bool,
-    full_restore: bool,
-    fetch_wal_timeout: Duration,
+    ctx: &ReplayWalLogsContext,
     snap_epoch: u32,
 ) -> Result<()> {
-    let store_meta = cluster_backup
+    let store_meta = ctx
+        .cluster_backup
         .get_stores()
         .iter()
-        .find(|x| x.store_id == store_id)
+        .find(|x| x.store_id == ctx.store_id)
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
     let backup_offset = store_meta.get_offset();
@@ -428,91 +403,71 @@ pub fn replay_wal_logs_from_backup(
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in snap_epoch + 1..=backup_epoch {
-        let start_time = Instant::now_coarse();
-        let mut sleep_sec = 1;
-        'INNER: while start_time.saturating_elapsed() < fetch_wal_timeout {
-            let chunks = collect_wal_chunks_with_retry(
-                dfs.clone(),
-                store_id,
-                epoch_id,
-                backup_epoch,
-                fetch_wal_timeout,
-            )?;
-            // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
-            // are fetched from online rfengine.
-            // See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
-            match replay_wal_chunks(
-                tag,
-                pd_client.clone(),
-                dfs.clone(),
-                store_id,
-                chunks,
-                rf,
-                epoch_id,
-                backup_epoch,
-                backup_offset,
-                complete_wal_chunks,
-                full_restore,
-                fetch_wal_timeout,
-            ) {
-                Ok(()) => break 'INNER,
-                Err(Error::RfengineWalEpochCompacted { .. }) => {
-                    // The epoch has been compacted. Which means that the dfs worker of rfengine
-                    // is much slower than async WAL writer.
-                    // Retry from collect WAL chunks to wait for dfs worker to catch up.
-                    NATIVE_BR_RFENGINE_WAL_EPOCH_COMPACTED_ERROR.inc();
-                    info!("{} replay wal logs: epoch compacted, retry from collect WAL chunks", tag;
-                        "store_id" => store_id, "epoch_id" => epoch_id);
-                    std::thread::sleep(Duration::from_secs(sleep_sec));
-                    sleep_sec <<= 1; // Exponential backoff.
-                    continue;
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        replay_wal_logs_for_epoch(tag, &ctx, epoch_id, backup_epoch, backup_offset)?;
         info!("{} replay wal logs for epoch: done", tag; "epoch_id" => epoch_id);
     }
     Ok(())
 }
 
+fn replay_wal_logs_for_epoch(
+    tag: &str,
+    ctx: &ReplayWalLogsContext,
+    epoch_id: u32,
+    backup_epoch: u32,
+    backup_offset: u64,
+) -> Result<()> {
+    let start_time = Instant::now_coarse();
+    let mut sleep_sec = 1;
+    while start_time.saturating_elapsed() < ctx.fetch_wal_timeout {
+        let chunks = collect_wal_chunks_with_retry(
+            ctx.dfs.clone(),
+            ctx.store_id,
+            epoch_id,
+            backup_epoch,
+            ctx.fetch_wal_timeout,
+        )?;
+        // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
+        // are fetched from online rfengine.
+        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
+        match replay_wal_chunks(tag, ctx, chunks, epoch_id, backup_epoch, backup_offset) {
+            Ok(()) => return Ok(()),
+            Err(Error::RfengineWalEpochCompacted { .. }) => {
+                // The epoch has been compacted. Which means that the dfs worker of rfengine
+                // is much slower than async WAL writer.
+                // Retry from collect WAL chunks to wait for dfs worker to catch up.
+                NATIVE_BR_RFENGINE_WAL_EPOCH_COMPACTED_ERROR.inc();
+                info!("{} replay wal logs: epoch compacted, retry from collect WAL chunks", tag;
+                        "store_id" => ctx.store_id, "epoch_id" => epoch_id);
+                std::thread::sleep(Duration::from_secs(sleep_sec));
+                sleep_sec <<= 1; // Exponential backoff.
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    error!("{} replay wal logs for epoch timeout", tag; "epoch_id" => epoch_id);
+    Err(box_err!("replay wal logs for epoch {} timeout", epoch_id))
+}
+
 fn replay_wal_logs_from_archive(
     tag: &str,
+    ctx: &ReplayWalLogsContext,
     date: &str,
     store_meta: StoreMeta,
-    pd_client: Arc<dyn PdClient>,
-    dfs: Arc<S3Fs>,
-    store_id: u64,
-    cluster_backup: &ClusterBackupMeta,
-    rf: &RfEngine,
-    complete_wal_chunks: bool,
-    full_restore: bool,
-    fetch_wal_timeout: Duration,
 ) -> Result<()> {
-    let store_backup = cluster_backup
+    let store_backup = ctx
+        .cluster_backup
         .get_stores()
         .iter()
-        .find(|x| x.store_id == store_id)
+        .find(|x| x.store_id == ctx.store_id)
         .expect("store not found");
     let backup_epoch = store_backup.get_epoch();
     let backup_offset = store_backup.get_offset();
 
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
-        let chunks = get_archived_wals_from_addresses(&dfs, date, addrs)?;
-        replay_wal_chunks(
-            tag,
-            pd_client.clone(),
-            dfs.clone(),
-            store_id,
-            chunks,
-            rf,
-            epoch,
-            backup_epoch,
-            backup_offset,
-            complete_wal_chunks,
-            full_restore,
-            fetch_wal_timeout,
-        )?;
+        let chunks = get_archived_wals_from_addresses(&ctx.dfs, date, addrs)?;
+        replay_wal_chunks(tag, &ctx, chunks, epoch, backup_epoch, backup_offset)?;
     }
 
     Ok(())
@@ -639,17 +594,11 @@ fn collect_all_chunk_files(
 
 fn replay_wal_chunks(
     tag: &str,
-    pd_client: Arc<dyn PdClient>,
-    dfs: Arc<S3Fs>,
-    store_id: u64,
+    ctx: &ReplayWalLogsContext,
     chunks: Vec<Bytes>,
-    rf: &RfEngine,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
-    complete_wal_chunks: bool,
-    full_restore: bool,
-    fetch_wal_timeout: Duration,
 ) -> Result<()> {
     // Assemble WAL chunks in memory.
     let mut epoch_wal = assemble_wal_chunks(chunks)?;
@@ -668,22 +617,22 @@ fn replay_wal_chunks(
     } else if backup_epoch == epoch_id {
         // The cluster should have complete wal chunks in dfs,  but the wal chunk is not
         // integrated.
-        if complete_wal_chunks {
+        if ctx.complete_wal_chunks {
             return Err(box_err!(
                 "wal chunk is not integrated, choose a earlier backup"
             ));
         }
         // Need fetch the last chunk from server then append fetched data to epoch_wal.
-        let store = pd_client.get_store(store_id).unwrap();
-        let runtime = dfs.get_runtime();
-        let security_mgr = pd_client.get_security_mgr();
+        let store = ctx.pd_client.get_store(ctx.store_id).unwrap();
+        let runtime = ctx.dfs.get_runtime();
+        let security_mgr = ctx.pd_client.get_security_mgr();
         let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
             store,
             epoch_id,
             epoch_wal.len() as u64,
             backup_offset,
             security_mgr,
-            fetch_wal_timeout,
+            ctx.fetch_wal_timeout,
         ))?;
         info!(
             "fetched last wal chunk start_off {} end_off {} data len {}",
@@ -705,7 +654,8 @@ fn replay_wal_chunks(
         epoch_wal.len(),
         end_offset
     );
-    rf.replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, full_restore)?;
+    ctx.rf_engine
+        .replay_wal_file(epoch_wal.freeze(), epoch_id, end_offset, ctx.full_restore)?;
 
     Ok(())
 }

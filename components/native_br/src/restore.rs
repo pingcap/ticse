@@ -26,7 +26,7 @@ use crate::{
     backup::backup_file_full_path,
     common::{
         check_store_id_exists, collect_snapshot_meta_rlog_files, generate_etcd_connect_opt,
-        get_latest_backup_meta, replay_wal_logs_from_backup,
+        get_latest_backup_meta, replay_wal_logs_from_backup, ReplayWalLogsContext,
     },
     error::{Error, Result},
     restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
@@ -283,18 +283,18 @@ fn setup_raft_engine(
     rf_engine.set_engine_id(store_id);
 
     if lightweight {
-        replay_wal_logs_from_backup(
-            tag,
-            Arc::new(MockPdClient {}),
+        let ctx = ReplayWalLogsContext {
+            pd_client: Arc::new(MockPdClient {}),
             dfs,
             store_id,
             cluster_backup,
-            &rf_engine,
-            true,
-            true,
-            Duration::from_secs(1), // NOTE: Retry is unnecessary for full restoration.
-            snap_epoch_opt.unwrap(),
-        )?;
+            rf_engine: &rf_engine,
+            complete_wal_chunks: true,
+            full_restore: true,
+            fetch_wal_timeout: Duration::from_secs(1), /* NOTE: Retry is unnecessary for full
+                                                        * restoration. */
+        };
+        replay_wal_logs_from_backup(tag, &ctx, snap_epoch_opt.unwrap())?;
     }
     setup_raft_engine_new_store_id(&rf_engine, cluster_backup, store_id, alloc_id);
 
