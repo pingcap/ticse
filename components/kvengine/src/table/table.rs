@@ -63,6 +63,8 @@ macro_rules! next_version_async {
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
+    // TODO: add `async`. The method without `async` is a special case that generate
+    // stub default implementation as `unimplemented!()`.
     #[maybe_async]
     fn next(&mut self);
 
