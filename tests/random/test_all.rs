@@ -512,6 +512,9 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     // stats.
     verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(30));
 
+    #[cfg(feature = "debug-trace")]
+    tikv_util::tracer::TRACER.verify_mem_table_actions();
+
     check_br();
     check_load_data();
     check_gc();

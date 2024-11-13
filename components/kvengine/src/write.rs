@@ -143,6 +143,9 @@ impl Engine {
             mem_table.size(),
             force,
         );
+        #[cfg(feature = "debug-trace")]
+        trace_switch_mem_table(shard, &mem_table);
+
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
     }
@@ -245,8 +248,11 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
+
+        #[cfg(feature = "debug-trace")]
+        trace_write_mem_table(&shard, &mem_tbl, wb.sequence);
+
         let size = mem_tbl.size();
-        info!("{} write: size {} seq {}", shard.tag(), size, wb.sequence);
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false);
             if let Err(err) = self.trigger_flush(&shard) {
@@ -360,4 +366,28 @@ impl Engine {
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }
+}
+
+#[cfg(feature = "debug-trace")]
+fn trace_write_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable, log_idx: u64) {
+    use tikv_util::tracer::{MemTableAction, TRACER};
+
+    let action = MemTableAction::Write {
+        log_idx,
+        mem_tbl_size: mem_tbl.size(),
+        txn_files_size: mem_tbl.txn_files_size(),
+    };
+    TRACER.trace_mem_table(shard.id, shard.engine_id, action);
+}
+
+#[cfg(feature = "debug-trace")]
+fn trace_switch_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable) {
+    use tikv_util::tracer::{MemTableAction, TRACER};
+
+    let action = MemTableAction::Switch {
+        mem_tbl_ver: mem_tbl.get_version(),
+        mem_tbl_size: mem_tbl.size(),
+        txn_files_size: mem_tbl.txn_files_size(),
+    };
+    TRACER.trace_mem_table(shard.id, shard.engine_id, action);
 }

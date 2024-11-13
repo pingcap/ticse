@@ -48,7 +48,11 @@ impl SkipListExt {
     }
 
     pub fn size(&self) -> usize {
-        self.skl.size() as usize + self.txn_files.iter().map(|t| t.size()).sum::<usize>()
+        self.skl.size() as usize + self.txn_files_size()
+    }
+
+    pub fn txn_files_size(&self) -> usize {
+        self.txn_files.iter().map(|t| t.size()).sum()
     }
 
     pub fn is_empty(&self) -> bool {

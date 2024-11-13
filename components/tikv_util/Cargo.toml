@@ -8,6 +8,7 @@ publish = false
 failpoints = ["fail/failpoints"]
 test-cgroup = []
 env-logger = ["dep:slog-envlogger"]
+debug-trace = []
 
 [dependencies]
 async-speed-limit = "0.4.0"
@@ -20,6 +21,7 @@ collections = { workspace = true }
 cpu-time = "1.0.0"
 crc32fast = "1.2"
 crossbeam = "0.8"
+dashmap = "4.0"
 derive_more = "0.99.3"
 error_code = { workspace = true }
 fail = "0.5"
