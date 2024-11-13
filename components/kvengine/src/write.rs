@@ -144,7 +144,9 @@ impl Engine {
             force,
         );
         #[cfg(feature = "debug-trace")]
-        trace_switch_mem_table(shard, &mem_table);
+        if !self.opts.for_restore {
+            trace_switch_mem_table(shard, &mem_table);
+        }
 
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
@@ -250,7 +252,9 @@ impl Engine {
         store_u64(&shard.write_sequence, wb.sequence);
 
         #[cfg(feature = "debug-trace")]
-        trace_write_mem_table(&shard, &mem_tbl, wb.sequence);
+        if !self.opts.for_restore {
+            trace_write_mem_table(&shard, &mem_tbl, wb.sequence);
+        }
 
         let size = mem_tbl.size();
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
@@ -384,7 +388,11 @@ fn trace_write_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable, log_idx: u6
 fn trace_switch_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable) {
     use tikv_util::tracer::{MemTableAction, TRACER};
 
+    let log_idx = mem_tbl
+        .get_version()
+        .saturating_sub(shard.get_base_version());
     let action = MemTableAction::Switch {
+        log_idx,
         mem_tbl_ver: mem_tbl.get_version(),
         mem_tbl_size: mem_tbl.size(),
         txn_files_size: mem_tbl.txn_files_size(),

@@ -19,6 +19,7 @@ pub enum MemTableAction {
         txn_files_size: u64,
     },
     Switch {
+        log_idx: u64,
         mem_tbl_ver: u64,
         mem_tbl_size: u64,
         txn_files_size: u64,
