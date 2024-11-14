@@ -378,7 +378,7 @@ impl TikvServer {
     fn run_prometheus_push(&mut self) {
         let interval = self.config.server.push_metrics_interval;
         let push_addr = self.config.server.push_metrics_addr.clone();
-        let pod_name = std::env::var("POD_NAME").unwrap_or_default();
+        let pod_name = std::env::var("HOSTNAME").unwrap_or_default();
 
         self.background_worker.remote().spawn(async move {
             let mut interval = tokio::time::interval(interval.0);

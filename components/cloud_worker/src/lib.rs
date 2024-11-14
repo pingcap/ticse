@@ -309,7 +309,7 @@ fn start_server(
     });
 
     if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
-        let pod_name = std::env::var("POD_NAME").unwrap_or_default();
+        let pod_name = std::env::var("HOSTNAME").unwrap_or_default();
         let push_metrics_addr = config.push_metrics_addr;
         let mut interval = tokio::time::interval(config.push_metrics_interval.0);
 
