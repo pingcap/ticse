@@ -17,8 +17,8 @@ use kvengine::{
     dfs::{self, Dfs},
     table::{
         columnar::{
-            Block, ColumnarMergeReader, ColumnarReader, Schema, SchemaBuf, SchemaFile,
-            HANDLE_COL_ID,
+            Block, ColumnarFilterReader, ColumnarMvccReader, Schema, SchemaBuf, SchemaFile,
+            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         is_deleted,
     },
@@ -34,7 +34,11 @@ use pd_client::PdClient;
 use protobuf::Message;
 use security::SecurityManager;
 use thiserror::Error;
-use tidb_query_datatype::FieldTypeFlag;
+use tidb_query_common::util::convert_to_prefix_next;
+use tidb_query_datatype::{
+    codec::table::{decode_common_handle, decode_int_handle, encode_row_key_prefix},
+    FieldTypeFlag,
+};
 use tikv_util::{
     codec::{
         bytes::{encode_bytes, BytesEncoder},
@@ -116,7 +120,11 @@ impl PdClientWithCache {
                     .pd_client
                     .get_region_leader_by_id(region_id)
                     .await?
-                    .ok_or(Error::Other("get leader region failed".into()))?;
+                    .ok_or_else(|| {
+                        let mut error = kvproto::errorpb::Error::default();
+                        error.mut_region_not_found().set_region_id(region_id);
+                        Error::RegionError(error)
+                    })?;
                 entry.insert(peer.clone());
                 peer
             }
@@ -329,7 +337,7 @@ impl CloudHelper {
             Duration::from_secs(10),
             &master_key.unwrap(),
         ))?;
-        match CloudColumnarReader::new(snap, table_id, columns) {
+        match CloudColumnarReader::new(snap, table_id, columns, start_ts) {
             Ok(reader) => {
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id);
                 Ok(reader)
@@ -348,7 +356,7 @@ async fn request_snapshot_from_leader(
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
-    mut shard_ver: u64,
+    shard_ver: u64,
     start_ts: u64,
     timeout: Duration,
     master_key: &MasterKey,
@@ -364,10 +372,10 @@ async fn request_snapshot_from_leader(
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
             match store_res {
                 Ok(s) => store = Some(s),
-                Err(PdClientError(pd_client::Error::RegionNotFound(id))) => {
+                Err(Error::RegionError(err)) if err.has_region_not_found() => {
                     error!("{} get leader store failed, region not found", tag);
                     pd_client.evict_region_cache(shard_id);
-                    return Err(PdClientError(pd_client::Error::RegionNotFound(id)));
+                    return Err(Error::RegionError(err));
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -393,19 +401,9 @@ async fn request_snapshot_from_leader(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
-                leader_changed = false;
                 if delegate_resp.get_region_error().has_epoch_not_match() {
-                    let epoch_not_match = delegate_resp.get_region_error().get_epoch_not_match();
-                    shard_ver = epoch_not_match
-                        .get_current_regions()
-                        .first()
-                        .unwrap()
-                        .get_region_epoch()
-                        .get_version();
-                    pd_client.evict_region_cache(shard_id);
-                    last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
+                    // Return epoch not match error to TiDB to retry.
+                    return Err(Error::RegionError(delegate_resp.take_region_error()));
                 }
                 if delegate_resp.has_locked() {
                     let lock_info = delegate_resp.take_locked();
@@ -427,6 +425,7 @@ async fn request_snapshot_from_leader(
                 last_err = Some(err);
                 // region maybe merged and destroyed, set leader_changed and get region from pd.
                 leader_changed = true;
+                pd_client.evict_region_cache(shard_id);
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -615,7 +614,7 @@ impl Drop for CloudSstReader {
 }
 
 pub struct CloudColumnarReader {
-    reader: ColumnarMergeReader,
+    reader: Box<ColumnarMvccReader>,
     block: Block,
     schema: Schema,
 }
@@ -625,11 +624,14 @@ impl CloudColumnarReader {
         snap_access: SnapAccess,
         table_id: i64,
         columns: &[ColumnInfo],
+        start_ts: u64,
     ) -> Result<Self, crate::Error> {
-        let merge_reader = snap_access
-            .new_columnar_merge_reader(table_id, columns)
-            .ok_or(crate::Error::Other("no columnar available".to_string()))?;
-        let is_common_handle = merge_reader.schema().is_common_handle();
+        let mvcc_reader = Box::new(
+            snap_access
+                .new_columnar_mvcc_reader(table_id, columns, start_ts)
+                .ok_or(crate::Error::Other("no columnar available".to_string()))?,
+        );
+        let is_common_handle = mvcc_reader.get_schema().is_common_handle();
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
@@ -647,24 +649,70 @@ impl CloudColumnarReader {
         let block = Block::new(&schema);
 
         let mut reader = Self {
-            reader: merge_reader,
+            reader: mvcc_reader,
             block,
             schema: schema.clone(),
         };
+        let row_key_prefix = encode_row_key_prefix(table_id);
+        let mut row_key_prefix_next = row_key_prefix.clone();
+        convert_to_prefix_next(&mut row_key_prefix_next);
+        let start_key = snap_access.get_start_key();
+        let end_key = snap_access.get_end_key();
+        let bound_start = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(start_key) {
+            &start_key[keyspace_prefix.len()..]
+        } else {
+            start_key
+        };
+        let bound_end = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(end_key) {
+            if end_key == keyspace_prefix {
+                GLOBAL_SHARD_END_KEY
+            } else {
+                &end_key[keyspace_prefix.len()..]
+            }
+        } else {
+            end_key
+        };
+
         info!("new cloud columnar reader with schema: {:?}", schema);
         if is_common_handle {
-            info!("common_handle");
-            reader.reader.seek(&vec![]).unwrap();
+            let start_handle = if &*bound_start > row_key_prefix.as_slice() {
+                decode_common_handle(bound_start.as_ref()).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let end_handle = if &*bound_end < row_key_prefix_next.as_slice() {
+                decode_common_handle(bound_end.as_ref()).unwrap_or(GLOBAL_COMMON_HANDLE_END)
+            } else {
+                GLOBAL_COMMON_HANDLE_END
+            };
+            reader
+                .reader
+                .set_handle_range(start_handle, end_handle)
+                .unwrap();
         } else {
-            info!("int handle");
-            reader.reader.seek(&i64::MIN.to_le_bytes()).unwrap();
+            let start_handle = if &*bound_start > row_key_prefix.as_slice() {
+                decode_int_handle(bound_start.as_ref()).unwrap_or(i64::MIN)
+            } else {
+                i64::MIN
+            };
+            let end_handle = if &*bound_end < row_key_prefix_next.as_slice() {
+                decode_int_handle(bound_end.as_ref())
+                    .map(|h| Some(h))
+                    .unwrap_or(None)
+            } else {
+                None
+            };
+            reader
+                .reader
+                .set_int_handle_range(start_handle, end_handle)
+                .unwrap();
         }
         Ok(reader)
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
         self.block.reset();
-        self.reader.read(&mut self.block, read_limit)
+        self.reader.read_block(&mut self.block, read_limit)
     }
 
     pub fn ffi_read_handle(&mut self) -> Vec<u8> {
