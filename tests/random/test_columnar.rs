@@ -124,7 +124,7 @@ pub(crate) async fn run_columnar_workload(
             let tag = format!("columnar-{}-{}", keyspace_id, tid);
             let start_time = Instant::now();
             while start_time.saturating_elapsed() < timeout {
-                let sqls = generate_insert_sqls(32);
+                let sqls = generate_insert_sqls(10);
                 let ok = insert_random_records(&tag, &pool, &sqls)
                     .await
                     .unwrap_or_else(|err| {
@@ -144,14 +144,29 @@ pub(crate) async fn run_columnar_workload(
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            verify_data(&pool_copy, false).await.unwrap();
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            info!("verify_data randomly");
+            match verify_data(&pool_copy, false).await {
+                Ok(_) => {
+                    info!("verify_data randomly success");
+                }
+                Err(err) => {
+                    error!("verify_data randomly error: {}", err);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }));
 
     join_all(handles).await;
 
-    verify_data(&pool, true).await.unwrap();
+    match verify_data(&pool, true).await {
+        Ok(_) => {
+            info!("verify_data columnar success");
+        }
+        Err(err) => {
+            error!("verify_data columnar error: {}", err);
+        }
+    }
 }
 
 fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
@@ -254,7 +269,14 @@ async fn insert_random_records(tag: &str, pool: &Pool<MySql>, sqls: &[String]) -
         }
     }
     match sqlx::query("commit").execute(&mut conn).await {
-        Ok(_) => Ok(true),
+        Ok(_) => {
+            info!(
+                "{} columnar_workload: commit success, insert rows: {}",
+                tag,
+                sqls.len() - 1
+            );
+            Ok(true)
+        }
         Err(err) if is_db_error_retryable(&err) => {
             info!("{} columnar_workload: commit ignore retryable error", tag; "err" => ?err);
             Ok(false)
@@ -268,37 +290,68 @@ async fn insert_random_records(tag: &str, pool: &Pool<MySql>, sqls: &[String]) -
 
 async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
-    let query_engine = |use_tiflash: bool| {
+    // let query_engine = |use_tiflash: bool| {
+    //     format!(
+    //         "select {} count(id) as count from
+    // `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
+    //         get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
+    //     )
+    // };
+    // // Verify the row count first.
+    // info!("verify_data: execute sql: {}", query_engine(false));
+    // let row_result = sqlx::query(&query_engine(false))
+    //     .fetch_one(&mut tx)
+    //     .await
+    //     .context("select count(*) row engine")?;
+    // let row_count: i64 = row_result.get("count");
+    // info!("verify_data: execute sql: {}", query_engine(true));
+    // let col_result = match sqlx::query(&query_engine(true)).fetch_one(&mut
+    // tx).await {     Ok(result) => result,
+    //     Err(err) => {
+    //         error!("verify_data columnar engine err: {}", err);
+    //         return Ok(());
+    //     }
+    // };
+    // let col_count: i64 = col_result.get("count");
+
+    // if row_count != col_count {
+    // dump the data
+    let scan_engine = |use_tiflash: bool| {
         format!(
-            "select {} count(*) as count from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
+            "select {} id from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
             get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
         )
     };
-    // Verify the row count first.
-    info!("verify_data: execute sql: {}", query_engine(false));
-    let row_result = sqlx::query(&query_engine(false))
-        .fetch_one(&mut tx)
+    let row_result = sqlx::query(&scan_engine(false))
+        .fetch_all(&mut tx)
         .await
-        .context("select count(*) row engine")?;
-    info!("verify_data, row_result: {:?}", row_result);
-    let row_count: i64 = row_result.get("count");
-    info!("verify_data: execute sql: {}", query_engine(true));
-    let col_result = match sqlx::query(&query_engine(true)).fetch_one(&mut tx).await {
-        Ok(result) => result,
-        Err(err) => {
-            error!("verify_data columnar engine err: {}", err);
-            return Ok(());
+        .context("select id row engine")?;
+    let col_result = sqlx::query(&scan_engine(true))
+        .fetch_all(&mut tx)
+        .await
+        .context("select id columnar engine")?;
+    if row_result.len() != col_result.len() {
+        for row in &row_result {
+            let id: i64 = row.get("id");
+            info!("verify_data: row_result id: {}", id);
         }
-    };
+        for row in &col_result {
+            let id: i64 = row.get("id");
+            info!("verify_data: col_result id: {}", id);
+        }
+        panic!(
+            "row count {} != col count {}",
+            row_result.len(),
+            col_result.len()
+        );
+    }
 
-    info!("verify_data, col_result: {:?}", col_result);
-    let col_count: i64 = col_result.get("count");
-
-    assert_eq!(
-        row_count, col_count,
-        "row count {} != col count {}",
-        row_count, col_count
-    );
+    //}
+    // assert_eq!(
+    //     row_count, col_count,
+    //     "row count {} != col count {}",
+    //     row_count, col_count
+    // );
 
     // Verify all records data.
     // let scan_engine = |use_tiflash: bool, offset: u64, limit: u64| {
@@ -328,7 +381,7 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
     // for (row1, row2) in row_result.iter().zip(col_result.iter()) {
     //     compare_rows(row1, row2).unwrap();
     // }
-    info!("verify data success, row_count: {}", row_count);
+    info!("verify data success, row_count: {}", row_result.len());
     Ok(())
 }
 

@@ -100,7 +100,8 @@ const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size t
 
 #[test]
 fn test_random_with_tidb() {
-    let _logger_guard = test_util::init_log_for_test_async();
+    // let _logger_guard = test_util::init_log_for_test_async();
+    test_util::init_log_for_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
