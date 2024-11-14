@@ -1,124 +1,187 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
-use std::collections::hash_map::Entry;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Mutex;
-use dashmap::DashMap;
+use std::{
+    borrow::Cow,
+    collections::{hash_map::Entry, HashMap, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Mutex,
+    },
+};
+
+use dashmap::DashSet;
 use http::{Method, Request, Response, StatusCode};
 use hyper::Body;
+use lazy_static::lazy_static;
 
-pub static RECOVERY_MODE: AtomicBool = AtomicBool::new(false);
-pub static KEYSPACE_WHITE_LIST: DashMap<u32, ()> = DashMap::new();
-pub static KEYSPACE_REJECTS: Mutex<KeyspaceRejects> = Mutex::new(KeyspaceRejects::new(10000));
+lazy_static! {
+    static ref KEYSPACE_WHITE_LIST: DashSet<u32> = DashSet::new();
+    static ref KEYSPACE_REJECTS: Mutex<KeyspaceRejects> = Mutex::new(KeyspaceRejects::new(10000));
+    static ref RECOVERY_MODE: AtomicBool = AtomicBool::new(false);
+}
+
+pub fn is_in_recovery_mode() -> bool {
+    RECOVERY_MODE.load(Relaxed)
+}
+
+#[inline]
+pub fn check_request_rejected(keyspace_id: u32) -> bool {
+    if !is_in_recovery_mode() {
+        return false;
+    }
+    let rejected = !in_white_list(keyspace_id);
+    if rejected {
+        add_rejected_keyspace(keyspace_id);
+    }
+    rejected
+}
+
+pub fn set_recovery_mode(enable: bool) {
+    RECOVERY_MODE.store(enable, Relaxed);
+}
 
 pub fn add_white_list(keyspace: u32) {
-    KEYSPACE_WHITE_LIST.insert(keyspace, ());
+    KEYSPACE_WHITE_LIST.insert(keyspace);
 }
 
 pub fn in_white_list(keyspace: u32) -> bool {
-    KEYSPACE_WHITE_LIST.contains_key(&keyspace)
+    KEYSPACE_WHITE_LIST.contains(&keyspace)
 }
 
 pub fn add_rejected_keyspace(keyspace: u32) {
-    KEYSPACE_REJECTS.lock().unwrap().add_rejected_keyspace(keyspace);
+    KEYSPACE_REJECTS
+        .lock()
+        .unwrap()
+        .add_rejected_keyspace(keyspace);
 }
 
-pub fn handle_recovery(req: &Request<Body>, kv: &kvengine::Engine) -> hyper::Result<Response<Body>> {
-    let path = req.uri().path();
-    match path {
-        "/recovery/mode" => {
-            Ok(handle_recovery_mode(req))
-        },
-        "/recovery/rejected" => {
-            Ok(handle_recovery_rejected(req, kv))
-        },
-        "/recovery/white_list" => {
-            Ok(handle_recovery_while_list(req))
-        },
-        _ => Ok(make_response(StatusCode::NOT_FOUND, "Not Found")),
-    }
-}
-
-fn handle_recovery_mode(req: &Request<Body>) -> Response<Body> {
-    match req.method() {
-        &Method::GET => {
-            let status = RECOVERY_MODE.load(Relaxed).to_string();
-            make_response(StatusCode::OK, status)
-        },
-        &Method::POST => {
-            let query = parse_query(req);
-            let enable = query.get("enable") == Some("true".into());
-            RECOVERY_MODE.store(enable, Relaxed);
+pub fn handle_mode(req: Request<Body>) -> (Response<Body>, bool) {
+    let mut updated = false;
+    let body = match *req.method() {
+        Method::GET => make_response(StatusCode::OK, is_in_recovery_mode().to_string()),
+        Method::POST => {
+            let query = parse_query(&req);
+            let enable = get_query_param::<bool>(&query, "enable").unwrap_or(false);
+            let origin = is_in_recovery_mode();
+            set_recovery_mode(enable);
+            updated = origin != enable;
             make_response(StatusCode::OK, enable.to_string())
         }
-        _ => {
-            make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
-        },
-    }
+        _ => make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
+    };
+    (body, updated)
 }
 
-
-fn handle_recovery_rejected(req: &Request<Body>, kv: &kvengine::Engine) -> Response<Body> {
-    match req.method() {
-        &Method::GET => {
+pub fn handle_rejected(req: Request<Body>, pending_compact: Vec<(u64, u32)>) -> Response<Body> {
+    match *req.method() {
+        Method::GET => {
             let mut rejected = KEYSPACE_REJECTS.lock().unwrap().get_rejects();
-            // append the keyspaces that has pending compaction to the rejected list.
-            let mut all_id_vers = kv.get_all_shard_id_vers();
-            for id_ver in all_id_vers {
-                if let Some(shard) = kv.get_shard(id_ver.id) {
-                    let stats = shard.get_stats();
-                    if stats.compaction_score > 1.0 {
-                        rejected.push(shard.keyspace_id);
-                    }
-                }
+            for (_, keyspace_id) in pending_compact {
+                rejected.push(keyspace_id);
             }
             rejected.sort();
             rejected.dedup();
+            rejected.retain(|id| !KEYSPACE_WHITE_LIST.contains(id));
             let body_str = serde_json::to_string(&rejected).unwrap();
             make_response(StatusCode::OK, body_str)
-        },
-        _ => {
-            make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
-        },
+        }
+        _ => make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
     }
 }
 
-fn handle_recovery_while_list(req: &Request<Body>) -> Response<Body> {
-    match req.method() {
-        &Method::GET => {
-            let white_list = KEYSPACE_WHITE_LIST.iter().map(|r| *r.key()).collect::<Vec<u32>>();
+pub fn handle_while_list(req: Request<Body>) -> (Response<Body>, bool) {
+    let mut updated = false;
+    let resp = match *req.method() {
+        Method::GET => {
+            let white_list = KEYSPACE_WHITE_LIST
+                .iter()
+                .map(|r| *r.key())
+                .collect::<Vec<u32>>();
             let body_str = serde_json::to_string(&white_list).unwrap();
             make_response(StatusCode::OK, body_str)
-        },
-        &Method::POST => {
-            let query = parse_query(req);
-            if let Some(keyspace) = get_query_param(&query, "keyspace").and_then(|keyspace| keyspace.parse().ok()) {
-                if let Ok(keyspace_id) = keyspace.parse::<u32>() {
+        }
+        Method::POST => {
+            let query = parse_query(&req);
+            if let Some(keyspace_ids) = get_query_param::<String>(&query, "keyspace_ids") {
+                let keyspace_ids: Vec<u32> = serde_json::from_str(&keyspace_ids).unwrap();
+                for keyspace_id in keyspace_ids {
                     add_white_list(keyspace_id);
-                    make_response(StatusCode::OK, "OK")
-                } else {
-                    make_response(StatusCode::BAD_REQUEST, "Bad Request")
                 }
+                updated = true;
+                let white_list = KEYSPACE_WHITE_LIST
+                    .iter()
+                    .map(|r| *r.key())
+                    .collect::<Vec<u32>>();
+                let body_str = serde_json::to_string(&white_list).unwrap();
+                make_response(StatusCode::OK, body_str)
             } else {
                 make_response(StatusCode::BAD_REQUEST, "Bad Request")
             }
-        },
-        _ => {
-            make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
-        },
+        }
+        _ => make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
+    };
+    (resp, updated)
+}
+
+const BLACK_LIST_FILE_NAME: &str = "recovery_black_list";
+
+fn black_list_file_path(data_dir: &str) -> PathBuf {
+    Path::new(data_dir).join(BLACK_LIST_FILE_NAME)
+}
+
+pub fn load_black_list(data_dir: &str) -> Vec<u32> {
+    let black_list_path = black_list_file_path(data_dir);
+    if black_list_path.exists() {
+        fs::read(black_list_path.as_path())
+            .map(|data| serde_json::from_slice::<Vec<u32>>(&data).unwrap_or_default())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
     }
 }
 
-fn parse_query(req: &Request<Body>) -> HashMap<Cow<str>, Cow<str>> {
+pub fn handle_black_list(req: Request<Body>, data_dir: &str) -> Response<Body> {
+    let black_list_path = black_list_file_path(data_dir);
+    match *req.method() {
+        Method::GET => {
+            let black_list = load_black_list(data_dir);
+            make_response(StatusCode::OK, serde_json::to_vec(&black_list).unwrap())
+        }
+        Method::POST => {
+            let file_data = fs::read(black_list_path.as_path()).unwrap_or_default();
+            let mut black_list = serde_json::from_slice::<Vec<u32>>(&file_data).unwrap_or_default();
+            let added = parse_query(&req)
+                .get("keyspace_ids")
+                .map(|v| v.as_ref())
+                .and_then(|v| serde_json::from_str::<Vec<u32>>(v).ok())
+                .unwrap_or_default();
+            if !added.is_empty() {
+                black_list.extend_from_slice(&added);
+                black_list.sort();
+                black_list.dedup();
+            }
+            let new_black_list = serde_json::to_vec(&black_list).unwrap();
+            fs::write(black_list_path.as_path(), &new_black_list).unwrap();
+            make_response(StatusCode::OK, new_black_list)
+        }
+        _ => make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
+    }
+}
+
+fn parse_query(req: &Request<Body>) -> HashMap<Cow<'_, str>, Cow<'_, str>> {
     let query = req.uri().query().unwrap_or("");
     url::form_urlencoded::parse(query.as_bytes()).collect()
 }
 
-fn get_query_param<'a>(query_pairs: &'a HashMap<Cow<str>, Cow<str>>, key: &str) -> Option<&'a str> {
-    query_pairs.get(key).map(|v| v.as_ref())
+fn get_query_param<T: FromStr>(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    key: &str,
+) -> Option<T> {
+    let str = query_pairs.get(key).map(|v| v.as_ref())?;
+    T::from_str(str).ok()
 }
 
 fn make_response<T>(status_code: StatusCode, message: T) -> Response<Body>
