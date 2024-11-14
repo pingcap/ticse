@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
+    cell::Cell,
     collections::HashMap,
     fmt::{self, Formatter},
     sync::{
@@ -30,7 +31,7 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, warn};
-use tikv_util::{box_err, codec::bytes::decode_bytes, info, time::Instant};
+use tikv_util::{box_err, codec::bytes::decode_bytes, debug, info, time::Instant, Either};
 
 use crate::{
     archive::{get_archived_wal_addresses, get_archived_wals_from_addresses, StoreMeta},
@@ -90,7 +91,7 @@ pub fn get_tiflash_storage_stores(pd_client: &dyn PdClient) -> Result<Vec<Store>
 pub async fn send_request_to_store(
     req: Request<Body>,
     store: &Store,
-    security_mgr: Arc<SecurityManager>,
+    security_mgr: &SecurityManager,
 ) -> Result<Bytes> {
     let client = security_mgr.http_client(hyper::Client::builder())?;
     let uri_str = format!("{}", req.uri());
@@ -122,7 +123,7 @@ pub async fn send_request_to_store(
 pub async fn send_request_to_store_with_retry<F>(
     build_req: F,
     store: &Store,
-    security_mgr: Arc<SecurityManager>,
+    security_mgr: &SecurityManager,
     timeout: Duration,
 ) -> Result<Bytes>
 where
@@ -133,7 +134,7 @@ where
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {
         let req = build_req();
-        match send_request_to_store(req, store, security_mgr.clone()).await {
+        match send_request_to_store(req, store, security_mgr).await {
             Ok(resp) => return Ok(resp),
             Err(err) if is_error_retryable(&err) => {
                 last_err = Some(err);
@@ -329,20 +330,20 @@ fn retain_sst_files_in_batch(files: &[TableFile], s3fs: &S3Fs, first_batch: bool
 }
 
 async fn fetch_rfengine_wal_chunk(
-    store: Store,
+    store: &Store,
     epoch_id: u32,
     start_off: u64,
     end_off: u64,
-    security_mgr: Arc<SecurityManager>,
+    security_mgr: &SecurityManager,
     timeout: Duration,
 ) -> Result<Bytes> {
     let uri = security_mgr.build_uri(format!(
         "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
-        &store.status_address, epoch_id, start_off, end_off
+        store.status_address, epoch_id, start_off, end_off
     ))?;
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
     // Use distinct error type for caller to decide whether to tolerate the error.
-    send_request_to_store_with_retry(req, &store, security_mgr, timeout)
+    send_request_to_store_with_retry(req, store, security_mgr, timeout)
         .await
         .map_err(|err| match err {
             Error::HttpError(status, msg) => {
@@ -416,37 +417,19 @@ fn replay_wal_logs_for_epoch(
     backup_epoch: u32,
     backup_offset: u64,
 ) -> Result<()> {
-    let start_time = Instant::now_coarse();
-    let mut sleep_sec = 1;
-    while start_time.saturating_elapsed() < ctx.fetch_wal_timeout {
-        let chunks = collect_wal_chunks_with_retry(
-            ctx.dfs.clone(),
-            ctx.store_id,
-            epoch_id,
-            backup_epoch,
-            ctx.fetch_wal_timeout,
-        )?;
-        // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
-        // are fetched from online rfengine.
-        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1319.
-        match replay_wal_chunks(tag, ctx, chunks, epoch_id, backup_epoch, backup_offset) {
-            Ok(()) => return Ok(()),
-            Err(Error::RfengineWalEpochOverwritten { .. }) => {
-                // The epoch has been overwritten. Which means that the dfs worker of rfengine
-                // is much slower than async WAL writer.
-                // Retry from collect WAL chunks to wait for dfs worker to catch up.
-                NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR.inc();
-                info!("{} replay wal logs: epoch overwritten, retry from collect WAL chunks", tag;
-                        "store_id" => ctx.store_id, "epoch_id" => epoch_id);
-                std::thread::sleep(Duration::from_secs(sleep_sec));
-                sleep_sec <<= 1; // Exponential backoff.
-                continue;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    error!("{} replay wal logs for epoch timeout", tag; "epoch_id" => epoch_id);
-    Err(box_err!("replay wal logs for epoch {} timeout", epoch_id))
+    let collect_ctx = CollectWalChunksContext::from(ctx);
+    let (chunks, last_chunk) =
+        collect_wal_chunks_with_retry(tag, &collect_ctx, epoch_id, backup_epoch, backup_offset)?;
+
+    replay_wal_chunks(
+        tag,
+        ctx,
+        chunks,
+        last_chunk,
+        epoch_id,
+        backup_epoch,
+        backup_offset,
+    )
 }
 
 fn replay_wal_logs_from_archive(
@@ -467,65 +450,98 @@ fn replay_wal_logs_from_archive(
     let wal_addrs = get_archived_wal_addresses(&store_meta)?;
     for (epoch, addrs) in wal_addrs {
         let chunks = get_archived_wals_from_addresses(&ctx.dfs, date, addrs)?;
-        replay_wal_chunks(tag, ctx, chunks, epoch, backup_epoch, backup_offset)?;
+        replay_wal_chunks(tag, ctx, chunks, None, epoch, backup_epoch, backup_offset)?;
     }
 
     Ok(())
 }
 
-pub fn collect_wal_chunks_with_retry(
-    dfs: Arc<S3Fs>,
-    store_id: u64,
-    replay_epoch: u32,
-    backup_epoch: u32,
-    timeout: Duration,
-) -> Result<Vec<Bytes>> {
-    let start_time = Instant::now_coarse();
-    let mut collect_wal_retry = 0;
-    loop {
-        match collect_wal_chunks(dfs.clone(), store_id, replay_epoch, backup_epoch) {
-            Ok(wals) => {
-                return Ok(wals);
-            }
-            Err(Error::WalChunkIntegrityError(msg)) => {
-                // If the dfs_worker upload the wal chunk is slow, there may be some wal
-                // chunks are not uploaded to s3 in previous epoch. So we need to retry
-                // replay wal chunks when meet wal chunks integrity error.
-                collect_wal_retry += 1;
-                let elapsed = start_time.saturating_elapsed();
-                if elapsed >= timeout {
-                    return Err(Error::WalChunkIntegrityError(msg));
-                }
-                warn!(
-                    "wal chunk integrity check failed, retry collect wal chunks, retry {} times, elapsed {:?}",
-                    collect_wal_retry, elapsed,
-                );
-                let sleep_secs = 2u64.pow(collect_wal_retry as u32);
-                std::thread::sleep(Duration::from_secs(sleep_secs));
-                continue;
-            }
-            Err(e) => {
-                return Err(e);
-            }
+pub struct CollectWalChunksContext {
+    pub pd_client: Arc<dyn PdClient>,
+    pub dfs: Arc<S3Fs>,
+    pub store_id: u64,
+    pub complete_wal_chunks: bool,
+    pub fetch_wal_timeout: Duration,
+}
+
+impl From<&ReplayWalLogsContext<'_>> for CollectWalChunksContext {
+    fn from(ctx: &ReplayWalLogsContext<'_>) -> Self {
+        Self {
+            pd_client: ctx.pd_client.clone(),
+            dfs: ctx.dfs.clone(),
+            store_id: ctx.store_id,
+            complete_wal_chunks: ctx.complete_wal_chunks,
+            fetch_wal_timeout: ctx.fetch_wal_timeout,
         }
     }
 }
 
-pub fn collect_wal_chunks(
-    dfs: Arc<S3Fs>,
-    store_id: u64,
-    replay_epoch: u32,
+pub fn collect_wal_chunks_with_retry(
+    tag: &str,
+    ctx: &CollectWalChunksContext,
+    epoch_id: u32,
     backup_epoch: u32,
-) -> Result<Vec<Bytes>> {
-    let dfs_prefix = format!("{}/", dfs.get_prefix());
-    let scan_prefix = wal_chunk_file_prefix(store_id, replay_epoch);
+    backup_offset: u64,
+) -> Result<(Vec<Bytes>, Option<Bytes>)> {
+    let start_time = Instant::now_coarse();
+
+    let (chunk_keys, last_chunk) = if epoch_id == backup_epoch && !ctx.complete_wal_chunks {
+        collect_wal_chunk_keys_with_online_rfengine(
+            tag,
+            ctx,
+            backup_epoch,
+            backup_offset,
+            start_time,
+        )?
+    } else {
+        let chunk_keys = collect_complete_wal_chunk_keys_with_retry(
+            tag,
+            ctx,
+            epoch_id,
+            backup_epoch,
+            backup_offset,
+            start_time,
+        )?;
+        (chunk_keys, None)
+    };
+
+    let chunks_data = with_retry(
+        tag,
+        || collect_all_chunk_files(ctx.dfs.as_ref(), epoch_id, chunk_keys.clone()),
+        |err| {
+            warn!("{} collect wal chunks: collect chunk files failed", tag; "err" => ?err);
+            true
+        },
+        |dur| dur + dur,
+        Duration::from_secs(1),
+        ctx.fetch_wal_timeout,
+        Some(start_time),
+    )?;
+    Ok((chunks_data, last_chunk))
+}
+
+/// `end_off`:
+/// - 0: Means get the largest chunk currently.
+/// - u64::MAX: Means get all chunks of the epoch, the ".last" chunk must be
+///   included.
+/// - Other value: Get chunks with offset >= the value.
+///
+/// Return: the `end_off` of largest chunk.
+fn collect_wal_chunk_keys(
+    tag: &str,
+    ctx: &CollectWalChunksContext,
+    epoch_id: u32,
+    end_off: u64,
+) -> Result<(Vec<String>, u64 /* last_end_off */)> {
+    let dfs_prefix = format!("{}/", ctx.dfs.get_prefix());
+    let scan_prefix = wal_chunk_file_prefix(ctx.store_id, epoch_id);
     let scan_start = wal_chunk_file_suffix(0, 0);
     info!(
-        "replay_wal_logs list chunks with prefix {} start_after {} replay_epoch {} backup meta epoch {}",
-        scan_prefix, scan_start, replay_epoch, backup_epoch
+        "{} replay_wal_logs list chunks with prefix {} start_after {} epoch {} end_off {}",
+        tag, scan_prefix, scan_start, epoch_id, end_off
     );
 
-    let chunk_keys = match dfs.list_objects(&scan_start, Some(&scan_prefix), None) {
+    let chunk_keys = match ctx.dfs.list_objects(&scan_start, Some(&scan_prefix), None) {
         Ok((chunks, _)) => chunks
             .iter()
             .map(|chunk| {
@@ -538,24 +554,172 @@ pub fn collect_wal_chunks(
             })
             .collect::<Vec<_>>(),
         Err(err) => {
-            error!("list wal chunk files failed: {:?}", err);
+            error!("{} list wal chunk files failed: {:?}", tag, err);
             return Err(box_err!("list wal chunk files failed: {:?}", err));
         }
     };
 
     // Verify the wal chunk files integrity.
-    if !verify_wal_chunks_integrity(&chunk_keys, replay_epoch != backup_epoch) {
-        let err_msg = format!(
-            "wal chunk files integrity check failed, epoch_id: {} backup_epoch: {} chunk_keys: {:?}",
-            replay_epoch, backup_epoch, chunk_keys
-        );
-        return Err(Error::WalChunkIntegrityError(err_msg));
+    match verify_wal_chunks_integrity(&chunk_keys, end_off == u64::MAX) {
+        Ok(last_end_off) => {
+            if end_off == u64::MAX || last_end_off >= end_off {
+                Ok((chunk_keys, last_end_off))
+            } else {
+                error!("{} collect wal chunk keys: integrity check failed, required chunk not ready", tag;
+                    "epoch" => epoch_id, "end_off" => end_off, "chunk_keys" => ?chunk_keys);
+                Err(Error::WalChunkIntegrityError(format!(
+                    "chunk for offset {end_off} is not ready"
+                )))
+            }
+        }
+        Err(msg) => {
+            error!("{} collect wal chunk keys: integrity check failed", tag;
+                "epoch" => epoch_id, "end_off" => end_off, "chunk_keys" => ?chunk_keys, "msg" => &msg);
+            Err(Error::WalChunkIntegrityError(msg))
+        }
+    }
+}
+
+fn collect_complete_wal_chunk_keys_with_retry(
+    tag: &str,
+    ctx: &CollectWalChunksContext,
+    epoch_id: u32,
+    backup_epoch: u32,
+    backup_offset: u64,
+    start_time: Instant,
+) -> Result<Vec<String>> {
+    let end_off = if epoch_id == backup_epoch {
+        backup_offset
+    } else {
+        u64::MAX
+    };
+
+    let (chunk_keys, _) = with_retry(
+        tag,
+        || collect_wal_chunk_keys(tag, ctx, epoch_id, end_off),
+        |err| -> bool {
+            match err {
+                Error::WalChunkIntegrityError(msg) => {
+                    warn!("{} collect complete wal chunk keys: wal chunk integrity check failed", tag; "msg" => msg);
+                    true
+                }
+                _ => {
+                    error!("{} collect complete wal chunk keys: failed", tag; "err" => ?err);
+                    false
+                }
+            }
+        },
+        |dur| dur + dur,
+        Duration::from_secs(1),
+        ctx.fetch_wal_timeout,
+        Some(start_time),
+    )?;
+    Ok(chunk_keys)
+}
+
+fn collect_wal_chunk_keys_with_online_rfengine(
+    tag: &str,
+    ctx: &CollectWalChunksContext,
+    backup_epoch: u32,
+    backup_offset: u64,
+    start_time: Instant,
+) -> Result<(Vec<String>, Option<Bytes> /* last_chunk */)> {
+    // Note: the chunks of last epoch (i.e., backup_epoch) can be empty. All chunks
+    // are fetched from online rfengine.
+    let (chunk_keys, last_end_off) = with_retry(
+        tag,
+        || collect_wal_chunk_keys(tag, ctx, backup_epoch, 0),
+        |err| -> bool {
+            match err {
+                Error::WalChunkIntegrityError(msg) => {
+                    info!("{} collect wal chunk keys: wal chunk integrity check failed", tag; "msg" => msg);
+                    true
+                }
+                _ => {
+                    error!("{} collect wal chunk keys: failed", tag; "err" => ?err);
+                    false
+                }
+            }
+        },
+        |dur| dur + dur,
+        Duration::from_secs(1),
+        ctx.fetch_wal_timeout,
+        Some(start_time),
+    )?;
+
+    if last_end_off >= backup_offset {
+        return Ok((chunk_keys, None));
     }
 
-    // Download the wal chunk files concurrently.
-    let chunks_data = collect_all_chunk_files(dfs, replay_epoch, chunk_keys)?;
+    let rf_epoch_unavailable = Cell::new(false);
 
-    Ok(chunks_data)
+    let store = ctx.pd_client.get_store(ctx.store_id).map_err(|err| {
+        error!("{} collect wal chunks: get store failed", tag; "err" => ?err);
+        Error::PdError(err)
+    })?;
+    let runtime = ctx.dfs.get_runtime();
+    let security_mgr = ctx.pd_client.get_security_mgr();
+    let fetch = || -> Result<Either<Bytes, Vec<String>>> {
+        if !rf_epoch_unavailable.get() {
+            let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
+                &store,
+                backup_epoch,
+                last_end_off,
+                backup_offset,
+                security_mgr.as_ref(),
+                ctx.fetch_wal_timeout,
+            ))?;
+            info!("{} fetched last wal chunk from rfengine", tag;
+                "start_off" => last_end_off, "end_off" => backup_offset, "data_len" => last_chunk.len());
+            Ok(Either::Left(last_chunk))
+        } else {
+            let (chunk_keys, last_end_off) =
+                collect_wal_chunk_keys(tag, ctx, backup_epoch, backup_offset)?;
+            debug_assert!(last_end_off >= backup_offset);
+            Ok(Either::Right(chunk_keys))
+        }
+    };
+
+    let is_err_retryable = |err: &Error| -> bool {
+        match err {
+            Error::RfengineWalEpochOverwritten { epoch_id } => {
+                debug_assert_eq!(*epoch_id, backup_epoch);
+                // The epoch has been overwritten. Which means that the dfs worker of rfengine
+                // is much slower than async WAL writer.
+                // Retry to collect WAL chunk from DFS and wait for dfs worker to catch up.
+                NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR.inc();
+                info!("{} collect wal chunk: epoch of rfengine is overwritten", tag; "epoch" => epoch_id);
+                rf_epoch_unavailable.set(true);
+                true
+            }
+            Error::RfengineHttpSvrError(msg) => {
+                error!("{} collect wal chunk: rfengine svr error", tag; "msg" => msg);
+                false
+            }
+            Error::WalChunkIntegrityError(msg) => {
+                info!("{} collect wal chunk: chunk not ready", tag; "msg" => msg);
+                true
+            }
+            err => {
+                error!("{} collect wal chunk: failed", tag; "err" => ?err);
+                false
+            }
+        }
+    };
+    Ok(
+        match with_retry(
+            tag,
+            fetch,
+            is_err_retryable,
+            |dur| dur + dur,
+            Duration::from_secs(1),
+            ctx.fetch_wal_timeout,
+            Some(start_time),
+        )? {
+            Either::Left(last_chunk) => (chunk_keys, Some(last_chunk)),
+            Either::Right(chunk_keys) => (chunk_keys, None),
+        },
+    )
 }
 
 // Collect wal chunk files of the specified epoch concurrently and return the
@@ -563,7 +727,7 @@ pub fn collect_wal_chunks(
 // size about 512MB (see `target_file_size`) at most, so it's safe to keep all
 // data in memory.
 fn collect_all_chunk_files(
-    dfs: Arc<S3Fs>,
+    dfs: &S3Fs,
     epoch_id: u32,
     chunk_keys: Vec<String>,
 ) -> Result<Vec<Bytes>> {
@@ -596,13 +760,13 @@ fn replay_wal_chunks(
     tag: &str,
     ctx: &ReplayWalLogsContext<'_>,
     chunks: Vec<Bytes>,
+    last_chunk: Option<Bytes>,
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
 ) -> Result<()> {
     // Assemble WAL chunks in memory.
     let mut epoch_wal = assemble_wal_chunks(chunks)?;
-
     info!(
         "{} assemble wal from chunks done, epoch {} wal size {} backup_epoch {} backup_offset {}",
         tag,
@@ -611,37 +775,23 @@ fn replay_wal_chunks(
         backup_epoch,
         backup_offset,
     );
-    let end_offset = if backup_epoch == epoch_id && backup_offset <= epoch_wal.len() as u64 {
-        // Replay finished.
-        backup_offset
-    } else if backup_epoch == epoch_id {
-        // The cluster should have complete wal chunks in dfs,  but the wal chunk is not
-        // integrated.
-        if ctx.complete_wal_chunks {
-            return Err(box_err!(
-                "wal chunk is not integrated, choose a earlier backup"
-            ));
+
+    let end_offset = if backup_epoch == epoch_id {
+        if let Some(last_chunk) = last_chunk {
+            epoch_wal.extend(last_chunk);
+            if backup_offset != epoch_wal.len() as u64 {
+                error!("{} replay wal chunks: unexpected length of epoch WAL", tag;
+                    "epoch" => epoch_id, "epoch_wal" => epoch_wal.len(),
+                    "backup_epoch" => backup_epoch, "backup_offset" => backup_offset);
+                return Err(Error::Other(box_err!("unexpected length of WAL chunks")));
+            }
+        } else if backup_offset > epoch_wal.len() as u64 {
+            error!("{} replay wal chunks: unexpected length of epoch WAL", tag;
+                    "epoch" => epoch_id, "epoch_wal" => epoch_wal.len(),
+                    "backup_epoch" => backup_epoch, "backup_offset" => backup_offset);
+            return Err(Error::Other(box_err!("unexpected length of WAL chunks")));
         }
-        // Need fetch the last chunk from server then append fetched data to epoch_wal.
-        let store = ctx.pd_client.get_store(ctx.store_id).unwrap();
-        let runtime = ctx.dfs.get_runtime();
-        let security_mgr = ctx.pd_client.get_security_mgr();
-        let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
-            store,
-            epoch_id,
-            epoch_wal.len() as u64,
-            backup_offset,
-            security_mgr,
-            ctx.fetch_wal_timeout,
-        ))?;
-        info!(
-            "fetched last wal chunk start_off {} end_off {} data len {}",
-            epoch_wal.len(),
-            backup_offset,
-            last_chunk.len()
-        );
-        epoch_wal.extend(last_chunk);
-        epoch_wal.len() as u64
+        backup_offset
     } else {
         // This is a previous epoch, replay all chunks.
         u64::MAX
@@ -823,6 +973,8 @@ impl fmt::Debug for StoreRlog {
 }
 
 pub fn collect_store_wal_rlog_files(
+    tag: &str,
+    pd_client: Arc<dyn PdClient>,
     s3fs: Arc<S3Fs>,
     cluster_backup: &ClusterBackupMeta,
     store_id: u64,
@@ -843,12 +995,21 @@ pub fn collect_store_wal_rlog_files(
         .find(|x| x.store_id == store_id)
         .expect("store not found");
     let backup_epoch = store_meta.get_epoch();
+    let backup_offset = store_meta.get_offset();
     let mut wals = Vec::with_capacity((backup_epoch - store_rlog.snap_epoch) as usize);
+    let ctx = CollectWalChunksContext {
+        pd_client,
+        dfs: s3fs,
+        store_id,
+        complete_wal_chunks: true,
+        fetch_wal_timeout: timeout,
+    };
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in store_rlog.snap_epoch + 1..=backup_epoch {
-        let epoch_wals =
-            collect_wal_chunks_with_retry(s3fs.clone(), store_id, epoch_id, backup_epoch, timeout)?;
+        let (epoch_wals, last_chunk) =
+            collect_wal_chunks_with_retry(tag, &ctx, epoch_id, backup_epoch, backup_offset)?;
+        debug_assert!(last_chunk.is_none());
         wals.push((epoch_id, epoch_wals))
     }
 
@@ -1018,4 +1179,38 @@ impl RegionMetaGetter {
 pub struct TableFile {
     pub(crate) id: u64,
     pub(crate) ftype: kvengine::dfs::FileType,
+}
+
+pub fn with_retry<T, E, F, FnIsErrRetryable, FnNextSleep>(
+    tag: &str,
+    f: F,
+    is_err_retryable: FnIsErrRetryable,
+    next_sleep: FnNextSleep,
+    first_sleep: Duration,
+    timeout: Duration,
+    start_time: Option<Instant>,
+) -> std::result::Result<T, E>
+where
+    E: std::fmt::Debug,
+    F: Fn() -> std::result::Result<T, E>,
+    FnIsErrRetryable: Fn(&E) -> bool,
+    FnNextSleep: Fn(Duration) -> Duration,
+{
+    let start_time = start_time.unwrap_or_else(|| Instant::now_coarse());
+    let mut sleep_dur = first_sleep;
+    loop {
+        match f() {
+            Ok(t) => return Ok(t),
+            Err(err) => {
+                let retryable = is_err_retryable(&err); // Always check `is_err_retryable` to let caller write logs for errors.
+                let elapsed = start_time.saturating_elapsed();
+                debug!("{}: failed", tag; "err" => ?err, "takes" => ?elapsed);
+                if !retryable || elapsed >= timeout {
+                    return Err(err);
+                }
+                std::thread::sleep(sleep_dur);
+                sleep_dur = next_sleep(sleep_dur);
+            }
+        }
+    }
 }

@@ -802,10 +802,10 @@ impl BackupCluster {
                     archiving,
                     archive_store_meta,
                 );
-                if res.is_err() {
+                if let Err(err) = &res {
                     warn!(
-                        "Keyspace {} setup raft engine for store {} failed",
-                        keyspace_tag, store_id
+                        "Keyspace {} setup raft engine for store {} failed: {:?}",
+                        keyspace_tag, store_id, err,
                     );
                 }
                 let _ = tx.send(res.map(|rf_engine| (store_id, store_config, rf_engine)));
@@ -2525,7 +2525,7 @@ async fn request_restore_snapshot(
         let req = Request::post(uri)
             .body(Body::from(post_data.clone()))
             .unwrap();
-        match send_request_to_store(req, &store, security_mgr).await {
+        match send_request_to_store(req, &store, security_mgr.as_ref()).await {
             Ok(resp) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);

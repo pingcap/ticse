@@ -393,7 +393,7 @@ fn archive_backup_files(
                 .unwrap()
                 .eq(&backup_date)
         {
-            write_archive_packages_and_index(config, s3fs, old_archive_backup, &files)?
+            write_archive_packages_and_index(config, &pd_client, s3fs, old_archive_backup, &files)?
         } else {
             return Err(Error::ArchiveError(format!(
                 "old backup {} is not {}'s last day",
@@ -406,6 +406,7 @@ fn archive_backup_files(
 
 fn write_archive_packages_and_index(
     config: ArchiveConfig,
+    pd_client: &Arc<dyn PdClient>,
     s3fs: Arc<S3Fs>,
     archive_backup: ArchiveBackup,
     next_day_files: &HashMap<u64, FileType>,
@@ -434,7 +435,7 @@ fn write_archive_packages_and_index(
             config.max_archive_file_size,
             config.concurrency,
             s3fs.clone(),
-            format_date,
+            format_date.clone(),
             archive_backup.meta_data,
         );
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_backup.stores.len());
@@ -447,11 +448,15 @@ fn write_archive_packages_and_index(
         let mut msg_count = 0;
         for store in &cluster_backup.stores {
             let store_id = store.get_store_id();
+            let pd_client = pd_client.clone();
             let dfs = s3fs.clone();
             let cluster_backup_meta = cluster_backup.clone();
             let tx = result_tx.clone();
+            let tag = format!("archive:{format_date}:{store_id}");
             std::thread::spawn(move || {
                 let store_wal_rlog_files = collect_store_wal_rlog_files(
+                    &tag,
+                    pd_client,
                     dfs,
                     &cluster_backup_meta,
                     store_id,
