@@ -739,9 +739,7 @@ impl ShardMeta {
         enable_inner_key_offset: bool,
     ) -> Vec<ShardMeta> {
         let old = self;
-        let old_storage_classes = old
-            .get_property(STORAGE_CLASS_KEY)
-            .map(|val| StorageClasses::unmarshal(&val));
+        let old_storage_class = old.get_property(STORAGE_CLASS_KEY);
         let new_shards_len = split.get_new_shards().len();
         let mut new_shards = Vec::with_capacity(new_shards_len);
         let new_ver = old.ver + new_shards_len as u64 - 1;
@@ -785,12 +783,8 @@ impl ShardMeta {
             meta.max_ts = self.max_ts;
             meta.schema_file_id = self.schema_file_id;
             meta.schema_file_ver = self.schema_file_ver;
-            if let Some(storage_classes) = &old_storage_classes {
-                let new_storage_classes =
-                    storage_classes.build_split(meta.range.inner_start(), meta.range.inner_end());
-                if !new_storage_classes.is_empty() {
-                    meta.set_property(STORAGE_CLASS_KEY, &new_storage_classes.marshal());
-                }
+            if let Some(storage_class) = &old_storage_class {
+                meta.set_property(STORAGE_CLASS_KEY, storage_class);
             }
             new_shards.push(meta);
         }
@@ -993,12 +987,8 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
-        let source_storage_classes = source
-            .get_property(STORAGE_CLASS_KEY)
-            .map(|val| StorageClasses::unmarshal(&val));
-        let old_storage_classes = self
-            .get_property(STORAGE_CLASS_KEY)
-            .map(|val| StorageClasses::unmarshal(&val));
+        let source_storage_class = source.get_property(STORAGE_CLASS_KEY);
+        let old_storage_class = self.get_property(STORAGE_CLASS_KEY);
 
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
@@ -1006,16 +996,12 @@ impl ShardMeta {
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
-        } else if source_storage_classes.is_some() && old_storage_classes.is_some() {
-            let mut target_storage_classes = old_storage_classes.unwrap();
-            target_storage_classes.merge(&source_storage_classes.unwrap());
-            self.set_property(STORAGE_CLASS_KEY, &target_storage_classes.marshal());
-        } else if source_storage_classes.is_some() && old_storage_classes.is_none() {
-            let storage_classes = source_storage_classes.unwrap();
-            self.set_property(STORAGE_CLASS_KEY, &storage_classes.marshal());
-        } else if source_storage_classes.is_none() && old_storage_classes.is_some() {
-            let storage_classes = old_storage_classes.unwrap();
-            self.set_property(STORAGE_CLASS_KEY, &storage_classes.marshal());
+        } else if source_storage_class.is_some() && old_storage_class.is_some() {
+            let source_storage_class = source_storage_class.unwrap();
+            let target_storage_class = old_storage_class.unwrap();
+            if source_storage_class.eq(&target_storage_class) {
+                self.set_property(STORAGE_CLASS_KEY, &target_storage_class);
+            }
         }
 
         let (clear_source, clear_target) =

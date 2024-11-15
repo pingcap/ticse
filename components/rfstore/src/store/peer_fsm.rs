@@ -12,13 +12,15 @@ use std::{
     u64,
 };
 
-use bytes::Buf;
+use api_version::ApiV2;
+use bytes::{Buf, BufMut};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, StorageClasses, TruncateTs,
-    DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE, STORAGE_CLASS_KEY, TRUNCATE_TS_KEY,
+    table::columnar::{SchemaFile, IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS},
+    CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION,
+    MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE, STORAGE_CLASS_KEY,
+    TRUNCATE_TS_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -35,9 +37,13 @@ use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
+use tidb_query_datatype::codec::table::decode_table_id;
 use tikv_util::{
     box_err,
-    codec::bytes::decode_bytes,
+    codec::{
+        bytes::{decode_bytes, encode_bytes},
+        number::NumberEncoder,
+    },
     debug, error, info,
     store::{find_peer, is_learner, region_on_same_stores},
     time::duration_to_sec,
@@ -852,7 +858,7 @@ impl<'a> PeerMsgHandler<'a> {
                 source_require_empty,
                 target_require_empty,
                 inconsistent_encryption_key,
-                inconsistent_storage_classes,
+                inconsistent_storage_class,
             } = check_result;
 
             // If the two regions belongs to different keyspaces,
@@ -866,7 +872,7 @@ impl<'a> PeerMsgHandler<'a> {
                 .into());
             }
 
-            if inconsistent_storage_classes {
+            if inconsistent_storage_class {
                 return Err(kvengine::Error::CheckMerge(format!(
                     "shards have inconsistent storage classes, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
@@ -1197,9 +1203,12 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-            let estimated_size = shard.get_estimated_size();
+            let mut estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
+            if shard.get_storage_class() == IA_STORAGE_CLASS {
+                estimated_size = cmp::max(estimated_size, self.ctx.cfg.region_split_size.0);
+            }
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
@@ -1548,14 +1557,63 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
         }
-        let overlap_storage_class_tables = schema_file.overlap_storage_class_tables(
+        let mut ia_storage_class_tables = schema_file.overlap_storage_class_tables(
             shard_meta.range.inner_start(),
             shard_meta.range.inner_end(),
+            IA_STORAGE_CLASS,
         );
-        if !overlap_storage_class_tables.is_empty() {
-            let storage_classes = StorageClasses::new(overlap_storage_class_tables);
-            change_set.set_property_key(STORAGE_CLASS_KEY.to_string());
-            change_set.set_property_value(storage_classes.marshal());
+        ia_storage_class_tables.sort();
+        if !ia_storage_class_tables.is_empty() {
+            let start_table_id =
+                decode_table_id(shard_meta.range.inner_start().deref()).unwrap_or(0);
+            let end_table_id =
+                decode_table_id(shard_meta.range.inner_end().deref()).unwrap_or(i64::MAX);
+            if start_table_id != end_table_id {
+                let mut split_keys: Vec<Vec<u8>> = Vec::new();
+                let ia_tables_len = ia_storage_class_tables.len();
+                for table_id in ia_storage_class_tables {
+                    let mut prefix = ApiV2::get_txn_keyspace_prefix(shard_meta.range.keyspace_id);
+                    prefix.put_u8(b't');
+                    prefix.encode_i64(table_id).unwrap();
+                    prefix.put_u8(b'_');
+                    let mut table_start = prefix.clone();
+                    table_start.put_u8(b'i');
+                    let encoded_start_key = encode_bytes(&table_start);
+                    split_keys.push(encoded_start_key);
+                    let mut table_end = prefix;
+                    table_end.put_u8(b'r' + 1);
+                    let encoded_table_end = encode_bytes(&table_end);
+                    split_keys.push(encoded_table_end);
+                }
+                assert!(!split_keys.is_empty());
+                info!(
+                    "schedule ask split";
+                    "tag" => tag,
+                    "peer_id" => self.fsm.peer_id(),
+                    "ia_tables" => ia_tables_len,
+                );
+                self.schedule_ask_split(split_keys);
+                return;
+            } else if ia_storage_class_tables.len() == 1 {
+                change_set.set_property_key(STORAGE_CLASS_KEY.to_string());
+                change_set.set_property_value([IA_STORAGE_CLASS].to_vec());
+            }
+        } else {
+            let standard_storage_class_tables = schema_file.overlap_storage_class_tables(
+                shard_meta.range.inner_start(),
+                shard_meta.range.inner_end(),
+                STANDARD_STORAGE_CLASS,
+            );
+            if standard_storage_class_tables.len() == 1 {
+                let start_table_id =
+                    decode_table_id(shard_meta.range.inner_start().deref()).unwrap_or(0);
+                let end_table_id =
+                    decode_table_id(shard_meta.range.inner_end().deref()).unwrap_or(i64::MAX);
+                if start_table_id == end_table_id {
+                    change_set.set_property_key(STORAGE_CLASS_KEY.to_string());
+                    change_set.set_property_value([STANDARD_STORAGE_CLASS].to_vec());
+                }
+            }
         }
         info!(
             "{} propose update schema file {}",

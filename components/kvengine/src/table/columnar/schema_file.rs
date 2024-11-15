@@ -238,18 +238,19 @@ impl SchemaFile {
         &self,
         smallest: InnerKey<'_>,
         biggest: InnerKey<'_>,
-    ) -> Vec<(i64, u8)> {
+        storage_class: u8,
+    ) -> Vec<i64> {
         let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
         let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
         self.core
             .tables
             .values()
             .filter_map(|schema| {
-                if schema.storage_class != UNSPECIFIED_STORAGE_CLASS
+                if schema.storage_class == storage_class
                     && start_table_id <= schema.table_id
                     && schema.table_id <= end_table_id
                 {
-                    Some((schema.table_id, schema.storage_class))
+                    Some(schema.table_id)
                 } else {
                     None
                 }
