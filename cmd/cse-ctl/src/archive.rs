@@ -68,7 +68,7 @@ pub struct ArchiveArgs {
     #[clap(long)]
     pub dry_run: bool,
     /// The timeout for fetching WAL chunks.
-    #[clap(long, default_value = "5m")]
+    #[clap(long, default_value = "10m")]
     pub fetch_wal_timeout: ReadableDuration,
 }
 

@@ -257,7 +257,7 @@ impl ArchiveConfig {
             skip_no_meta_days: 0,
             skip_shards: None,
             dry_run: true,
-            fetch_wal_timeout: Duration::from_secs(300), // 5 minutes
+            fetch_wal_timeout: Duration::from_secs(600), // 10 minutes
         }
     }
 

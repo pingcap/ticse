@@ -400,36 +400,31 @@ pub fn replay_wal_logs_from_backup(
     let backup_epoch = store_meta.get_epoch();
     let backup_offset = store_meta.get_offset();
 
+    let collect_ctx = CollectWalChunksContext::from(ctx);
+
     // Replay epoch wal chunk files in order.
     // `snap_epoch` is the latest snapshot manifest epoch. If no snapshot found, the
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in snap_epoch + 1..=backup_epoch {
-        replay_wal_logs_for_epoch(tag, ctx, epoch_id, backup_epoch, backup_offset)?;
-        info!("{} replay wal logs for epoch: done", tag; "epoch_id" => epoch_id);
+        let (chunks, last_chunk) = collect_wal_chunks_with_retry(
+            tag,
+            &collect_ctx,
+            epoch_id,
+            backup_epoch,
+            backup_offset,
+        )?;
+        replay_wal_chunks(
+            tag,
+            ctx,
+            chunks,
+            last_chunk,
+            epoch_id,
+            backup_epoch,
+            backup_offset,
+        )?;
+        info!("{} replay wal logs for epoch: done", tag; "epoch" => epoch_id);
     }
     Ok(())
-}
-
-fn replay_wal_logs_for_epoch(
-    tag: &str,
-    ctx: &ReplayWalLogsContext<'_>,
-    epoch_id: u32,
-    backup_epoch: u32,
-    backup_offset: u64,
-) -> Result<()> {
-    let collect_ctx = CollectWalChunksContext::from(ctx);
-    let (chunks, last_chunk) =
-        collect_wal_chunks_with_retry(tag, &collect_ctx, epoch_id, backup_epoch, backup_offset)?;
-
-    replay_wal_chunks(
-        tag,
-        ctx,
-        chunks,
-        last_chunk,
-        epoch_id,
-        backup_epoch,
-        backup_offset,
-    )
 }
 
 fn replay_wal_logs_from_archive(
@@ -521,12 +516,11 @@ pub fn collect_wal_chunks_with_retry(
 }
 
 /// `end_off`:
-/// - 0: Means get the largest chunk currently.
-/// - u64::MAX: Means get all chunks of the epoch, the ".last" chunk must be
-///   included.
-/// - Other value: Get chunks with offset >= the value.
+/// - 0: Get the current chunks (must be continuous).
+/// - u64::MAX: Get all chunks of the epoch, the ".last" chunk must be included.
+/// - Other value: Get all chunks with offset <= the value.
 ///
-/// Return: the `end_off` of largest chunk.
+/// Return: the `end_off` of the last returned chunk.
 fn collect_wal_chunk_keys(
     tag: &str,
     ctx: &CollectWalChunksContext,
@@ -560,15 +554,16 @@ fn collect_wal_chunk_keys(
     };
 
     // Verify the wal chunk files integrity.
-    match verify_wal_chunks_integrity(&chunk_keys, end_off == u64::MAX) {
+    let check_last = end_off == u64::MAX;
+    match verify_wal_chunks_integrity(&chunk_keys, check_last) {
         Ok(last_end_off) => {
-            if end_off == u64::MAX || last_end_off >= end_off {
+            if check_last || last_end_off >= end_off {
                 Ok((chunk_keys, last_end_off))
             } else {
-                error!("{} collect wal chunk keys: integrity check failed, required chunk not ready", tag;
-                    "epoch" => epoch_id, "end_off" => end_off, "chunk_keys" => ?chunk_keys);
+                error!("{} collect wal chunk keys: chunks not ready", tag;
+                    "epoch" => epoch_id, "end_off" => end_off, "last_end_off" => last_end_off, "chunk_keys" => ?chunk_keys);
                 Err(Error::WalChunkIntegrityError(format!(
-                    "chunk for offset {end_off} is not ready"
+                    "chunks not ready for offset {end_off}"
                 )))
             }
         }
@@ -680,7 +675,7 @@ fn collect_wal_chunk_keys_with_online_rfengine(
         }
     };
 
-    let is_err_retryable = |err: &Error| -> bool {
+    let on_error = |err: &Error| -> bool {
         match err {
             Error::RfengineWalEpochOverwritten { epoch_id } => {
                 debug_assert_eq!(*epoch_id, backup_epoch);
@@ -694,7 +689,8 @@ fn collect_wal_chunk_keys_with_online_rfengine(
             }
             Error::RfengineHttpSvrError(msg) => {
                 error!("{} collect wal chunk: rfengine svr error", tag; "msg" => msg);
-                false
+                rf_epoch_unavailable.set(true);
+                true
             }
             Error::WalChunkIntegrityError(msg) => {
                 info!("{} collect wal chunk: chunk not ready", tag; "msg" => msg);
@@ -710,14 +706,14 @@ fn collect_wal_chunk_keys_with_online_rfengine(
         match with_retry(
             tag,
             fetch,
-            is_err_retryable,
+            on_error,
             |dur| dur + dur,
             Duration::from_secs(1),
             ctx.fetch_wal_timeout,
             Some(start_time),
         )? {
             Either::Left(last_chunk) => (chunk_keys, Some(last_chunk)),
-            Either::Right(chunk_keys) => (chunk_keys, None),
+            Either::Right(new_chunk_keys) => (new_chunk_keys, None),
         },
     )
 }
@@ -1181,10 +1177,10 @@ pub struct TableFile {
     pub(crate) ftype: kvengine::dfs::FileType,
 }
 
-pub fn with_retry<T, E, F, FnIsErrRetryable, FnNextSleep>(
+pub fn with_retry<T, E, F, FnOnError, FnNextSleep>(
     tag: &str,
     f: F,
-    is_err_retryable: FnIsErrRetryable,
+    on_error: FnOnError,
     next_sleep: FnNextSleep,
     first_sleep: Duration,
     timeout: Duration,
@@ -1193,7 +1189,7 @@ pub fn with_retry<T, E, F, FnIsErrRetryable, FnNextSleep>(
 where
     E: std::fmt::Debug,
     F: Fn() -> std::result::Result<T, E>,
-    FnIsErrRetryable: Fn(&E) -> bool,
+    FnOnError: Fn(&E) -> bool, // Return: retryable
     FnNextSleep: Fn(Duration) -> Duration,
 {
     let start_time = start_time.unwrap_or_else(|| Instant::now_coarse());
@@ -1202,9 +1198,9 @@ where
         match f() {
             Ok(t) => return Ok(t),
             Err(err) => {
-                let retryable = is_err_retryable(&err); // Always check `is_err_retryable` to let caller write logs for errors.
+                let retryable = on_error(&err);
                 let elapsed = start_time.saturating_elapsed();
-                debug!("{}: failed", tag; "err" => ?err, "takes" => ?elapsed);
+                debug!("{}: failed", tag; "err" => ?err, "retryable" => retryable, "takes" => ?elapsed);
                 if !retryable || elapsed >= timeout {
                     return Err(err);
                 }
