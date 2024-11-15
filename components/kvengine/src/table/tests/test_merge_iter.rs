@@ -1,12 +1,17 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{iter::Iterator as _, mem, ops::Deref};
+use std::{iter::Iterator as _, ops::Deref};
 
 use bytes::{Buf, Bytes};
+use futures::executor::block_on;
 use proptest::prelude::*;
-use rand::Rng;
+use rand::prelude::*;
+use rstest::rstest;
 
-use super::{get_all, SimpleIterator};
+use super::{
+    arb_simple_iterators, get_all, i_to_key, verify_iter, verify_iter_async, ArbSimpleIterators,
+    SimpleIterator,
+};
 use crate::table::*;
 
 #[test]
@@ -258,110 +263,58 @@ fn test_multi_version_merge_iterator() {
     }
 }
 
-prop_compose! {
-    fn arb_keys(max_iters_count: usize, max_keys_count: usize, max_versions_count: usize)
-    (iters_count in 2..=max_iters_count, versions_count in 1..=max_versions_count)
-    (
-        iters_count in Just(iters_count),
-        keys in prop::collection::vec(0..max_keys_count, versions_count),
-        keys_pos in prop::collection::vec(0..iters_count, versions_count),
-    ) -> (usize, Vec<usize>, Vec<usize>) {
-        (iters_count, keys, keys_pos)
-    }
+#[rstest]
+#[case::merge_iter(true, false)]
+#[case::merge_iter_reverse(true, true)]
+#[case::async_merge_iter(false, false)]
+#[case::async_merge_iter_reverse(false, true)]
+fn test_multi_version_merge_iterator_rnd(#[case] use_sync_merge_iter: bool, #[case] reverse: bool) {
+    proptest!(|(arb in arb_simple_iterators(10, 20, 50, reverse, false))| {
+        let ArbSimpleIterators{
+            iters,
+            mut ref_iter,
+            max_key,
+        } = arb;
+        let iters = iters.into_iter().map(|it| Box::new(it) as Box<dyn Iterator>).collect();
+        let mut merge_it = if use_sync_merge_iter {
+            new_merge_iterator(iters, reverse)
+        } else {
+            Box::new(AsyncMergeIterator::new(iters, reverse, false))
+        };
+
+        verify_iter(merge_it.as_mut(), &mut ref_iter, None)?;
+
+        let mut rng = thread_rng();
+        for i in (0..=max_key).choose_multiple(&mut rng, max_key / 2) {
+            let key = OwnedInnerKey::new(Bytes::from(i_to_key(i)));
+            verify_iter(merge_it.as_mut(), &mut ref_iter, Some(key.as_ref()))?;
+        }
+    });
 }
-proptest! {
-    #[test]
-    fn test_multi_version_merge_iterator_rnd((iters_count, keys, keys_pos) in arb_keys(2, 5, 10), reversed in any::<bool>()) {
-        let i_to_key = |i| format!("{i:04}");
-        let i_to_val = |i, ver| format!("{i:04}-{ver:04}");
 
-        let versions_count = keys.len();
+#[rstest]
+#[case(false)]
+#[case::reverse(true)]
+fn test_async_merge_iterator(#[case] reverse: bool) {
+    proptest!(|(arb in arb_simple_iterators(10, 20, 50, reverse, true))| {
+        let ArbSimpleIterators{
+            iters,
+            mut ref_iter,
+            max_key,
+        } = arb;
+        let iters = iters.into_iter().map(|it| Box::new(it) as Box<dyn Iterator>).collect();
+        let mut merge_it = Box::new(AsyncMergeIterator::new(iters, reverse, false));
 
-        let mut iters_data = Vec::with_capacity(iters_count);
-        let mut iters_last_offs = Vec::with_capacity(iters_count);
-        let mut iters_keys = Vec::with_capacity(iters_count);
-        let mut iters_vals = Vec::with_capacity(iters_count);
-        for _ in 0..iters_count {
-            iters_data.push(vec![]);
-            iters_last_offs.push(vec![]);
-            iters_keys.push(vec![]);
-            iters_vals.push(vec![]);
-        }
+        block_on(async {
+            verify_iter_async(merge_it.as_mut(), &mut ref_iter, None).await?;
 
-        for (idx, (k, pos)) in keys.into_iter().zip(keys_pos.into_iter()).enumerate() {
-            let ver = versions_count - idx;
-            let key = i_to_key(k);
-            let val = i_to_val(k, ver);
-            let value = Value::encode_buf(0, &[], ver as u64, val.as_bytes());
-            iters_data[pos].push((Bytes::from(key), value))
-        }
-        for (pos, mut iter_data) in iters_data.into_iter().enumerate() {
-            // Must be stable sort.
-            iter_data.sort_by(|a, b| a.0.cmp(&b.0));
-
-            let mut prev_key = None;
-            for (key, value) in iter_data {
-                let same_key = prev_key.as_ref().is_some_and(|x| x == &key);
-                if !same_key {
-                    iters_last_offs[pos].push(iters_keys[pos].len());
-                    prev_key = Some(key.clone());
-                }
-                iters_keys[pos].push(key);
-                iters_vals[pos].push(value);
+            let mut rng = thread_rng();
+            for i in (0..=max_key).choose_multiple(&mut rng, max_key / 2) {
+                let key = OwnedInnerKey::new(Bytes::from(i_to_key(i)));
+                verify_iter_async(merge_it.as_mut(), &mut ref_iter, Some(key.as_ref())).await?;
             }
-        }
 
-
-        let mut iters: Vec<Box<dyn Iterator>> = Vec::with_capacity(iters_count);
-        for _ in 0..iters_count {
-            let keys = iters_keys.pop().unwrap();
-            let iter = SimpleIterator {
-                vals_is_sync: vec![true; keys.len()],
-                keys,
-                vals: iters_vals.pop().unwrap(),
-                idx: 0,
-                reversed,
-                latest_offsets: iters_last_offs.pop().unwrap(),
-                ver_idx: 0,
-            };
-            iters.push(Box::new(iter));
-        }
-
-        let mut merge_it = new_merge_iterator(iters, reversed);
-        merge_it.rewind();
-
-        let mut keys = Vec::with_capacity(versions_count);
-        let mut vers = Vec::with_capacity(versions_count);
-        while merge_it.valid() {
-            keys.push(merge_it.key().to_vec());
-
-            let mut cur_ver = merge_it.value().version;
-            vers.push(cur_ver);
-
-            while merge_it.next_version() {
-                let key = merge_it.key();
-                prop_assert_eq!(keys.last().unwrap().as_slice(), key.deref());
-
-                let prev_ver = mem::replace(&mut cur_ver, merge_it.value().version);
-                prop_assert!(prev_ver > cur_ver);
-                vers.push(cur_ver);
-            }
-            merge_it.next();
-        }
-
-        let keys_is_sorted = keys.is_sorted_by(|a, b| {
-            let r = a.cmp(b);
-            Some(if reversed {
-                r.reverse()
-            } else {
-                r
-            })
-        });
-        prop_assert!(keys_is_sorted);
-
-        prop_assert_eq!(vers.len(), versions_count);
-        vers.sort();
-        let expected_vers = (1..=versions_count as u64).collect::<Vec<_>>();
-        prop_assert_eq!(vers, expected_vers);
-    }
+            Ok::<(), TestCaseError>(())
+        })?;
+    });
 }
