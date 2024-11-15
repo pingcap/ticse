@@ -1551,7 +1551,7 @@ impl LoadTaskWorker {
 
             let check_point_store_mutex = Arc::clone(&self.check_point_store);
             let check_point_store_guard = check_point_store_mutex.lock().unwrap();
-            if check_point_store_guard.check_point_ctx.get_is_recover()
+            if check_point_store_guard.check_point_ctx.get_state() != LoadDataWorkerState::InitTask
                 && !check_point_store_guard.check_point_ctx.canceled
             {
                 let check_point_ctx = check_point_store_guard.load_check_point_ctx();
