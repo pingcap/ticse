@@ -196,7 +196,7 @@ fn test_random_with_tidb() {
         runtime.block_on(async {
             for keyspace_id in keyspace_manager.get_all_keyspaces() {
                 let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
-                sqlx::query("SET GLOBAL tidb_disable_txn_file = 'ON'")
+                sqlx::query("SET GLOBAL tidb_enable_txn_file = 'OFF'")
                     .execute(&pool)
                     .await
                     .unwrap();
@@ -282,11 +282,11 @@ fn test_random_with_tidb() {
     }
 
     assert!(!async_handles.is_empty(), "no workload to run");
-    // async_handles.push(spawn_restart_tso_svc(
-    //     tc.clone(),
-    //     Duration::from_secs(10),
-    //     TEST_DURATION,
-    // ));
+    async_handles.push(spawn_restart_tso_svc(
+        tc.clone(),
+        Duration::from_secs(10),
+        TEST_DURATION,
+    ));
 
     // Main loop.
     let start_time = Instant::now();

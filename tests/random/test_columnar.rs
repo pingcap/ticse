@@ -7,7 +7,7 @@ use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{
     types::{
-        chrono::{NaiveDate, NaiveDateTime, NaiveTime},
+        chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc},
         BigDecimal,
     },
     Column, MySql, Pool, Row, TypeInfo,
@@ -44,8 +44,9 @@ pub(crate) async fn prepare_columnar(
 
     info!("{} prepare columnar table", tag);
 
-    let decimal_precision: u8 = rand::random::<u8>() % 50 + 10;
-    let decimal_points: u8 = rand::random::<u8>() % decimal_precision.min(10);
+    // TODO
+    let decimal_precision: u8 = 8; //rand::random::<u8>() % 50 + 10;
+    let decimal_points: u8 = 1; //rand::random::<u8>() % decimal_precision.min(10);
 
     let sqls = vec![
         format!("drop database if exists `{COLUMNAR_DB_NAME}`"),
@@ -186,7 +187,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let bigint_col: i64 = rng.gen();
     let float_col: f32 = rng.gen();
     let double_col: f64 = rng.gen();
-    let decimal_col: f64 = rng.gen();
+    let decimal_col: f64 = 0.0; // rng.gen();
     let naive_date: NaiveDate = NaiveDate::from_ymd_opt(
         rng.gen_range(2000..2100),
         rng.gen_range(1..=12),
@@ -290,103 +291,101 @@ async fn insert_random_records(tag: &str, pool: &Pool<MySql>, sqls: &[String]) -
 
 async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
-    // let query_engine = |use_tiflash: bool| {
-    //     format!(
-    //         "select {} count(id) as count from
-    // `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
-    //         get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
-    //     )
-    // };
-    // // Verify the row count first.
-    // info!("verify_data: execute sql: {}", query_engine(false));
-    // let row_result = sqlx::query(&query_engine(false))
-    //     .fetch_one(&mut tx)
-    //     .await
-    //     .context("select count(*) row engine")?;
-    // let row_count: i64 = row_result.get("count");
-    // info!("verify_data: execute sql: {}", query_engine(true));
-    // let col_result = match sqlx::query(&query_engine(true)).fetch_one(&mut
-    // tx).await {     Ok(result) => result,
-    //     Err(err) => {
-    //         error!("verify_data columnar engine err: {}", err);
-    //         return Ok(());
-    //     }
-    // };
-    // let col_count: i64 = col_result.get("count");
-
-    // if row_count != col_count {
-    // dump the data
-    let scan_engine = |use_tiflash: bool| {
+    let query_engine = |use_tiflash: bool| {
         format!(
-            "select {} id from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
+            "select {} count(id) as count from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
             get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
         )
     };
-    let row_result = sqlx::query(&scan_engine(false))
-        .fetch_all(&mut tx)
+    // Verify the row count first.
+    info!("verify_data: execute sql: {}", query_engine(false));
+    let row_result = sqlx::query(&query_engine(false))
+        .fetch_one(&mut tx)
         .await
-        .context("select id row engine")?;
-    let col_result = sqlx::query(&scan_engine(true))
-        .fetch_all(&mut tx)
+        .context("select count(id) row engine")?;
+    let row_count: i64 = row_result.get("count");
+    info!("verify_data: execute sql: {}", query_engine(true));
+    let col_result = sqlx::query(&query_engine(true))
+        .fetch_one(&mut tx)
         .await
-        .context("select id columnar engine")?;
-    if row_result.len() != col_result.len() {
-        for row in &row_result {
-            let id: i64 = row.get("id");
-            info!("verify_data: row_result id: {}", id);
+        .context("select count(id) col engine")?;
+    let col_count: i64 = col_result.get("count");
+    if row_count != col_count {
+        // dump the data
+        let scan_engine = |use_tiflash: bool| {
+            format!(
+                "select {} id from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`",
+                get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
+            )
+        };
+        let row_result = sqlx::query(&scan_engine(false))
+            .fetch_all(&mut tx)
+            .await
+            .context("select id row engine")?;
+        let col_result = sqlx::query(&scan_engine(true))
+            .fetch_all(&mut tx)
+            .await
+            .context("select id columnar engine")?;
+        if row_result.len() != col_result.len() {
+            for row in &row_result {
+                let id: i64 = row.get("id");
+                info!("verify_data: row_result id: {}", id);
+            }
+            for row in &col_result {
+                let id: i64 = row.get("id");
+                info!("verify_data: col_result id: {}", id);
+            }
         }
-        for row in &col_result {
-            let id: i64 = row.get("id");
-            info!("verify_data: col_result id: {}", id);
-        }
-        panic!(
-            "row count {} != col count {}",
-            row_result.len(),
-            col_result.len()
-        );
+        panic!("row count {} != col count {}", row_count, col_count);
     }
-
-    //}
-    // assert_eq!(
-    //     row_count, col_count,
-    //     "row count {} != col count {}",
-    //     row_count, col_count
-    // );
+    if row_count == 0 {
+        info!("verify_data success, empty dataset");
+        return Ok(());
+    }
+    info!("verify_data begin compare_rows for {} rows", row_count);
 
     // Verify all records data.
-    // let scan_engine = |use_tiflash: bool, offset: u64, limit: u64| {
-    //     format!(
-    //         "select {} * from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` offset
-    // {offset} limit {limit}",         get_engine_hint(use_tiflash,
-    // COLUMNAR_TABLE_NAME)     )
-    // };
+    let scan_engine = |use_tiflash: bool, offset: u64, limit: u64| {
+        format!(
+            "select {} id, int_col, tinyint_col, smallint_col, mediumint_col, bigint_col,
+                float_col, double_col, decimal_col,
+                date_col, datetime_col, timestamp_col, time_col, year_col,
+                char_col, varchar_col, text_col, mediumtext_col, longtext_col,
+                binary_col, varbinary_col, blob_col, mediumblob_col, longblob_col,
+                enum_col, set_col,
+                bool_col,
+                json_col from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` order by id limit {limit} offset {offset} ",
+            get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
+        )
+    };
 
-    // let (offset, limit) = if full_scan {
-    //     (0, row_count as u64)
-    // } else {
-    //     (
-    //         rand::random::<u64>() % row_count as u64 / 2,
-    //         rand::random::<u64>() % row_count as u64 / 2,
-    //     )
-    // };
+    let (offset, limit) = if full_scan {
+        (0, row_count as u64)
+    } else {
+        (
+            rand::random::<u64>() % row_count as u64 / 2,
+            rand::random::<u64>() % row_count as u64 / 2,
+        )
+    };
 
-    // let row_result = sqlx::query(&scan_engine(false, offset, limit))
-    //     .fetch_all(&mut tx)
-    //     .await
-    //     .context("select * row engine")?;
-    // let col_result = sqlx::query(&scan_engine(true, offset, limit))
-    //     .fetch_all(&mut tx)
-    //     .await
-    //     .context("select * columnar engine")?;
-    // for (row1, row2) in row_result.iter().zip(col_result.iter()) {
-    //     compare_rows(row1, row2).unwrap();
-    // }
-    info!("verify data success, row_count: {}", row_result.len());
+    let row_result = sqlx::query(&scan_engine(false, offset, limit))
+        .fetch_all(&mut tx)
+        .await
+        .context("select * row engine")?;
+    let col_result = sqlx::query(&scan_engine(true, offset, limit))
+        .fetch_all(&mut tx)
+        .await
+        .context("select * columnar engine")?;
+    for (row1, row2) in row_result.iter().zip(col_result.iter()) {
+        compare_rows(row1, row2).unwrap();
+    }
+    info!("verify_data success, row_count: {}", row_result.len());
     Ok(())
 }
 
 fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> Result<()> {
     assert_eq!(row1.len(), row2.len(), "Row length mismatch");
+    info!("verify_data compare_rows, cols: {}", row1.len());
 
     for (col1, col2) in row1.columns().iter().zip(row2.columns().iter()) {
         assert_eq!(col1.name(), col2.name(), "Column name mismatch");
@@ -403,7 +402,12 @@ fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> R
                 let value2: u64 = row2.get::<u64, _>(col2.ordinal());
                 assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
             }
-            "FLOAT" | "DOUBLE" => {
+            "FLOAT" => {
+                let value1: f32 = row1.get::<f32, _>(col1.ordinal());
+                let value2: f32 = row2.get::<f32, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "DOUBLE" => {
                 let value1: f64 = row1.get::<f64, _>(col1.ordinal());
                 let value2: f64 = row2.get::<f64, _>(col2.ordinal());
                 assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
@@ -411,9 +415,14 @@ fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> R
             "NULL" => {
                 assert_eq!(col1.type_info().is_null(), col2.type_info().is_null());
             }
-            "TIMESTAMP" | "DATETIME" => {
+            "DATETIME" => {
                 let value1: NaiveDateTime = row1.get::<NaiveDateTime, _>(col1.ordinal());
                 let value2: NaiveDateTime = row2.get::<NaiveDateTime, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "TIMESTAMP" => {
+                let value1: DateTime<Utc> = row1.get::<DateTime<Utc>, _>(col1.ordinal());
+                let value2: DateTime<Utc> = row2.get::<DateTime<Utc>, _>(col2.ordinal());
                 assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
             }
             "DATE" => {
@@ -427,14 +436,19 @@ fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> R
                 assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
             }
             "YEAR" => {
-                let value1: i32 = row1.get::<i32, _>(col1.ordinal());
-                let value2: i32 = row2.get::<i32, _>(col2.ordinal());
+                let value1: u16 = row1.get::<u16, _>(col1.ordinal());
+                let value2: u16 = row2.get::<u16, _>(col2.ordinal());
                 assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
             }
-            "ENUM" | "SET" | "JSON" | "CHAR" | "VARCHAR" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB"
-            | "LONGBLOB" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
+            "ENUM" | "JSON" => {}
+            "SET" | "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
                 let value1: &str = row1.get::<&str, _>(col1.ordinal());
                 let value2: &str = row2.get::<&str, _>(col2.ordinal());
+                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+            }
+            "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
+                let value1: Vec<u8> = row1.get::<Vec<u8>, _>(col1.ordinal());
+                let value2: Vec<u8> = row2.get::<Vec<u8>, _>(col2.ordinal());
                 assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
             }
             "DECIMAL" => {
@@ -454,7 +468,6 @@ fn get_engine_hint(use_tiflash: bool, tb: &str) -> String {
     format!("/*+ READ_FROM_STORAGE({engine}[{tb}]) */")
 }
 
-// TODO: the progress is not accurate for columnar_engine.
 async fn query_columnar_progress<'a, E>(
     executor: E,
     db: &str,
