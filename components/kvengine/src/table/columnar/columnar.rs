@@ -15,7 +15,7 @@ use crate::table::{
     },
     file::File,
     parse_prop_data, search,
-    sstable::PROP_KEY_ENCRYPTION_VER,
+    sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
     BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
 };
 
@@ -33,6 +33,46 @@ pub struct SchemaBuf {
     pub txn_id_column: Option<ColumnInfo>,
     pub columns: Vec<ColumnInfo>,
     pub pk_col_ids: Vec<i64>,
+    pub vector_indexes: Vec<VectorIndexDef>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct VectorIndexDef {
+    pub index_id: i64,
+    pub col_id: i64,
+    pub dimension: usize,
+    pub index_kind: String,
+    pub specs: HashMap<String, Vec<u8>>,
+}
+
+impl VectorIndexDef {
+    pub fn to_pb(&self) -> kvenginepb::VectorIndexDef {
+        let mut vec_idx_pb = kvenginepb::VectorIndexDef::new();
+        vec_idx_pb.set_index_id(self.index_id);
+        vec_idx_pb.set_col_id(self.col_id);
+        vec_idx_pb.set_index_kind(self.index_kind.clone());
+        for (k, v) in &self.specs {
+            vec_idx_pb.mut_spec_keys().push(k.clone());
+            vec_idx_pb.mut_spec_values().push(v.clone());
+        }
+        vec_idx_pb
+    }
+
+    pub fn from_pb(dimension: usize, vec_idx_pb: &kvenginepb::VectorIndexDef) -> Self {
+        let mut specs = HashMap::default();
+        for i in 0..vec_idx_pb.spec_keys.len() {
+            let key = vec_idx_pb.spec_keys[i].clone();
+            let val = vec_idx_pb.spec_values[i].clone();
+            specs.insert(key, val);
+        }
+        Self {
+            index_id: vec_idx_pb.index_id,
+            col_id: vec_idx_pb.col_id,
+            dimension,
+            index_kind: vec_idx_pb.index_kind.clone(),
+            specs,
+        }
+    }
 }
 
 impl SchemaBuf {
@@ -931,4 +971,65 @@ pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8
     let checksum = crc32fast::hash(&compressed_pack);
     compressed_pack.put_u32_le(checksum);
     compressed_pack
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ColumnarLevel {
+    pub(crate) level: usize,
+    pub(crate) files: Vec<ColumnarFile>,
+}
+
+impl ColumnarLevel {
+    pub(crate) fn new(level: usize) -> Self {
+        Self {
+            level,
+            files: vec![],
+        }
+    }
+
+    pub(crate) fn sort(&mut self) {
+        if self.level < 2 {
+            self.files.sort_by(|a, b| {
+                let a_l0_version = a.get_l0_version().unwrap();
+                let b_l0_version = b.get_l0_version().unwrap();
+                b_l0_version.cmp(&a_l0_version)
+            })
+        } else {
+            self.files
+                .sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ColumnarLevels {
+    pub(crate) unconverted_l0s: Vec<L0Table>,
+    pub(crate) levels: Vec<ColumnarLevel>,
+    pub(crate) l2_snap_version: u64,
+}
+
+impl ColumnarLevels {
+    pub(crate) fn new() -> Self {
+        Self {
+            unconverted_l0s: vec![],
+            levels: vec![
+                ColumnarLevel::new(0),
+                ColumnarLevel::new(1),
+                ColumnarLevel::new(2),
+            ],
+            l2_snap_version: 0,
+        }
+    }
+
+    pub(crate) fn sort(&mut self) {
+        self.levels.iter_mut().for_each(|l| l.sort());
+    }
+
+    pub(crate) fn add_file(&mut self, level: usize, file: ColumnarFile) {
+        self.levels[level].files.push(file);
+    }
+
+    pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
+        self.levels.iter_mut().for_each(|l| l.files.retain(&f));
+    }
 }

@@ -52,9 +52,9 @@ use crate::{
         ArchiveReader, StoreMeta,
     },
     common::{
-        collect_store_wal_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
+        collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
         replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        StorePeer, TableFile,
+        ReplayWalLogsContext, StorePeer, TableFile,
     },
     error::{
         Error,
@@ -73,8 +73,6 @@ const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_
 const REPLICAS: usize = 3; // Number of replicas for each region.
 
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
-
-pub const WAL_CHUNK_INTEGRITY_CHECK_COUNT: usize = 3;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
@@ -686,8 +684,9 @@ impl BackupCluster {
         };
         let security_conf = restore_conf.security.clone();
         let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
-            tag: make_keyspace_tag(keyspace_id, target_keyspace_id),
+            tag: tag.clone(),
             path,
             pd_client: pd_client.clone(),
             dfs,
@@ -729,7 +728,7 @@ impl BackupCluster {
         let fetch_wal_timeout = restore_conf.timeout_fetch_wal.0;
 
         let is_error_can_tolerate = |err: &Error| -> bool {
-            if matches!(err, Error::RfengineHttpError(_)) {
+            if matches!(err, Error::RfengineHttpRequestError(_)) {
                 true
             } else if !restore_conf.strict_tolerate {
                 crate::metrics::NATIVE_BR_RESTORE_ERROR
@@ -777,6 +776,7 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
+            let tag = format!("{tag}:{store_id}");
             let store_config = cluster.generate_store_config(store_id);
 
             let tx = result_tx.clone();
@@ -786,12 +786,13 @@ impl BackupCluster {
             let keyspace_tag = cluster.tag().to_string();
             let archive_store_meta = if let Some(archive_reader) = &cluster.archive_reader {
                 let store_meta = archive_reader.get_store_wal_rlog_meta(store_id)?;
-                Some((archive_reader.get_start_date(), store_meta))
+                Some((archive_reader.get_start_date().to_string(), store_meta))
             } else {
                 None
             };
             std::thread::spawn(move || {
                 let res = BackupCluster::setup_raft_engine(
+                    &tag,
                     store_id,
                     &cluster_backup_meta,
                     &store_config,
@@ -801,16 +802,16 @@ impl BackupCluster {
                     archiving,
                     archive_store_meta,
                 );
-                if res.is_err() {
+                if let Err(err) = &res {
                     warn!(
-                        "Keyspace {} setup raft engine for store {} failed",
-                        keyspace_tag, store_id
+                        "Keyspace {} setup raft engine for store {} failed: {:?}",
+                        keyspace_tag, store_id, err,
                     );
                 }
                 let _ = tx.send(res.map(|rf_engine| (store_id, store_config, rf_engine)));
             });
 
-            if msg_count < RESTORE_RFENGINE_CONCURRENCY {
+            if msg_count < restore_conf.store_concurrency {
                 msg_count += 1;
             } else {
                 recv_restore_rfengine(&result_rx)?;
@@ -836,11 +837,12 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    fn tag(&self) -> &str {
+    pub fn tag(&self) -> &str {
         &self.tag
     }
 
-    pub fn setup_raft_engine(
+    fn setup_raft_engine_for_lightweight(
+        tag: &str,
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
@@ -850,49 +852,85 @@ impl BackupCluster {
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
     ) -> Result<RfEngine> {
-        let wals = if cluster_backup.is_lightweight {
-            let wal_rlog_files = if let Some((date, store_meta)) = archive_store_meta {
-                ArchiveReader::read_store_wal_rlog_files(&dfs, date, store_meta)?
-            } else {
-                collect_store_wal_rlog_files(dfs.clone(), cluster_backup, store_id)?
-            };
-            rfengine::lightweight_restore(
-                Path::new(&conf.raft_store.raftdb_path),
-                wal_rlog_files.snap_epoch,
-                wal_rlog_files.snap_meta,
-                wal_rlog_files.snap_rlog,
-            )
-            .map_err(|x| Error::RfEngine(x))?;
-            Some(wal_rlog_files.wals)
+        let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
+            ArchiveReader::read_store_rlog_files(&dfs, date, store_meta)?
         } else {
-            rfengine::restore(
+            collect_snapshot_meta_rlog_files(
                 dfs.clone(),
+                &dfs.get_prefix(),
                 cluster_backup,
                 store_id,
-                Path::new(&conf.raft_store.raftdb_path),
-                None, // TODO: pass `Some(keyspace_id)` in.
-            );
-            None
+            )?
         };
+        rfengine::lightweight_restore(
+            Path::new(&conf.raft_store.raftdb_path),
+            rlog_files.snap_epoch,
+            rlog_files.snap_meta,
+            rlog_files.snap_rlog,
+        )
+        .map_err(|x| Error::RfEngine(x))?;
 
         let rf_engine = TikvServer::init_raft_engine(conf)?;
 
-        if let Some(wals) = wals {
-            // When archiving, the dfs should have complete wal chunks.
-            let complete_wal_chunks = archiving;
-            replay_wal_logs(
-                pd_client.clone(),
-                dfs,
+        // When archiving, the dfs should have complete wal chunks.
+        let complete_wal_chunks = archiving;
+        let ctx = ReplayWalLogsContext {
+            pd_client,
+            dfs,
+            store_id,
+            cluster_backup,
+            rf_engine: &rf_engine,
+            complete_wal_chunks,
+            full_restore: false,
+            fetch_wal_timeout,
+        };
+        replay_wal_logs(tag, ctx, archive_store_meta, rlog_files.snap_epoch)?;
+        Ok(rf_engine)
+    }
+
+    fn setup_raft_engine_for_normal(
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TikvConfig,
+        dfs: Arc<S3Fs>,
+    ) -> Result<RfEngine> {
+        rfengine::restore(
+            dfs.clone(),
+            cluster_backup,
+            store_id,
+            Path::new(&conf.raft_store.raftdb_path),
+            None, // TODO: pass `Some(keyspace_id)` in.
+        );
+        let rf_engine = TikvServer::init_raft_engine(conf)?;
+        Ok(rf_engine)
+    }
+
+    pub fn setup_raft_engine(
+        tag: &str,
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TikvConfig,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<S3Fs>,
+        fetch_wal_timeout: Duration,
+        archiving: bool,
+        archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
+    ) -> Result<RfEngine> {
+        if cluster_backup.is_lightweight {
+            Self::setup_raft_engine_for_lightweight(
+                tag,
                 store_id,
                 cluster_backup,
-                &rf_engine,
-                complete_wal_chunks,
-                false,
+                conf,
+                pd_client,
+                dfs,
                 fetch_wal_timeout,
-                wals,
-            )?;
+                archiving,
+                archive_store_meta,
+            )
+        } else {
+            Self::setup_raft_engine_for_normal(store_id, cluster_backup, conf, dfs)
         }
-        Ok(rf_engine)
     }
 
     // Take all raw metas to release memory.
@@ -2487,7 +2525,7 @@ async fn request_restore_snapshot(
         let req = Request::post(uri)
             .body(Body::from(post_data.clone()))
             .unwrap();
-        match send_request_to_store(req, &store, security_mgr).await {
+        match send_request_to_store(req, &store, security_mgr.as_ref()).await {
             Ok(resp) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);

@@ -254,6 +254,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-recursion"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b43422f69d8ff38f95f1b2bb76517c91589a924d1559a0e935d7c8ce0274c11"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.52",
+]
+
+[[package]]
 name = "async-speed-limit"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1446,6 +1457,7 @@ dependencies = [
  "test_raftstore",
  "test_util",
  "thiserror",
+ "tidb_query_datatype",
  "tikv",
  "tikv-client",
  "tikv_util",
@@ -3786,8 +3798,10 @@ dependencies = [
  "anyhow",
  "api_version",
  "arrow-buffer",
+ "async-recursion 1.1.1",
  "async-trait",
  "aws",
+ "backtrace",
  "base64 0.13.0",
  "bincode",
  "bstr",
@@ -3795,10 +3809,11 @@ dependencies = [
  "byteorder",
  "bytes",
  "cloud_encryption",
+ "codec",
  "collections",
  "crc32c",
  "crc32fast",
- "crossbeam-queue",
+ "crossbeam",
  "dashmap 4.0.2",
  "dyn-clone",
  "engine_panic",
@@ -3816,14 +3831,17 @@ dependencies = [
  "hyper-rustls",
  "hyper-tls",
  "itertools",
+ "keys",
  "kvenginepb",
  "kvproto",
  "lazy_static",
  "libc 0.2.161",
  "log_wrappers",
  "lz4",
+ "maybe-async",
  "memmap2 0.9.5",
  "moka",
+ "nix 0.24.3",
  "num_cpus",
  "prometheus",
  "prometheus-static-metric",
@@ -3846,6 +3864,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "sysinfo 0.26.9",
  "tempfile",
  "test_util",
  "thiserror",
@@ -3861,6 +3880,7 @@ dependencies = [
  "url",
  "usearch",
  "xorf",
+ "zipf 7.0.0",
  "zstd-sys",
 ]
 
@@ -4003,11 +4023,12 @@ checksum = "33a33a362ce288760ec6a508b94caaec573ae7d3bbbd91b87aa0bad4456839db"
 
 [[package]]
 name = "libmimalloc-sys"
-version = "0.1.21"
+version = "0.1.39"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2396cf99d2f58611cd69f0efeee4af3d2e2c7b61bed433515029163aa567e65c"
+checksum = "23aa6811d3bd4deb8a84dde645f943476d13b248d818edcf8ce0b2f37f036b44"
 dependencies = [
  "cc",
+ "libc 0.2.161",
 ]
 
 [[package]]
@@ -4211,6 +4232,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b87248edafb776e59e6ee64a79086f65890d3510f2c656c000bf2a7e8a0aea40"
 
 [[package]]
+name = "maybe-async"
+version = "0.2.6"
+source = "git+https://github.com/pingyu/maybe-async-rs?branch=cse#a48a423009593f443046724aa88d6b5408ec5d1b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 1.0.107",
+]
+
+[[package]]
 name = "md-5"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4279,9 +4310,9 @@ dependencies = [
 
 [[package]]
 name = "mimalloc"
-version = "0.1.25"
+version = "0.1.39"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e7c6b11afd1e5e689ac96b6d18b1fc763398fe3d7eed99e8773426bc2033dfb"
+checksum = "fa01922b5ea280a911e323e4d2fd24b7fe5cc4042e0d2cda3c40775cdc4bdc9c"
 dependencies = [
  "libmimalloc-sys",
 ]
@@ -7986,6 +8017,7 @@ dependencies = [
  "chrono",
  "cloud_server",
  "cloud_worker",
+ "codec",
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",
@@ -8251,6 +8283,7 @@ dependencies = [
  "perfcnt",
  "procinfo",
  "profiler",
+ "proptest",
  "protobuf",
  "raft",
  "raft_log_engine",
@@ -8566,6 +8599,7 @@ dependencies = [
  "log",
  "log_wrappers",
  "match-template",
+ "maybe-async",
  "memory_trace_macros",
  "mime",
  "moka",
@@ -8646,7 +8680,7 @@ name = "tikv-client"
 version = "0.3.0"
 source = "git+https://github.com/pingyu/client-rust.git?branch=txn-file#bc1ac81632507c8f3ed4b94f4fcafe02e5266114"
 dependencies = [
- "async-recursion",
+ "async-recursion 0.3.2",
  "async-trait",
  "derive-new",
  "either",
@@ -8927,7 +8961,7 @@ dependencies = [
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#f4c09bdeef76f69af2c2020222c174fc804430c6"
+source = "git+https://github.com/pingcap/tipb.git#0bcddae6783733c016a4877199b732d203f01b84"
 dependencies = [
  "futures 0.3.28",
  "grpcio",

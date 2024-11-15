@@ -56,6 +56,9 @@ pub struct ArchiveArgs {
     /// Concurrently do s3 requests.
     #[clap(long, default_value_t = LOAD_FILE_CONCURRENCY)]
     pub concurrency: usize,
+    /// Concurrency on number of TiKV stores when perform restoration.
+    #[clap(long, default_value_t = 3)]
+    pub store_concurrency: usize,
     /// Skip days without cluster backup meta.
     #[clap(long, default_value_t = 0)]
     pub skip_no_meta_days: usize,
@@ -64,6 +67,9 @@ pub struct ArchiveArgs {
     pub skip_abnormal_shards: Option<String>,
     #[clap(long)]
     pub dry_run: bool,
+    /// The timeout for fetching WAL chunks.
+    #[clap(long, default_value = "10m")]
+    pub fetch_wal_timeout: ReadableDuration,
 }
 
 pub fn execute_archive(args: ArchiveArgs) {
@@ -99,11 +105,13 @@ fn get_archive_config_from_args(args: &ArchiveArgs) -> ArchiveConfig {
     config.start_archive_duration = Duration::from(args.start_archive_duration);
     config.expiration_date = args.expiration_date.clone();
     config.concurrency = args.concurrency;
+    config.store_concurrency = args.store_concurrency;
     config.skip_no_meta_days = args.skip_no_meta_days;
     config.dry_run = args.dry_run;
     config.dfs.override_from_env();
     config.security.master_key.override_from_env();
     config.data_dir = args.data_dir.clone();
+    config.fetch_wal_timeout = args.fetch_wal_timeout.0;
     config.check_data_dir();
     config
 }
