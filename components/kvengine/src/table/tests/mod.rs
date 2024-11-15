@@ -27,6 +27,25 @@ struct SimpleIterator {
 
 impl SimpleIterator {
     fn new(keys: Vec<&'static str>, vals: Vec<&'static str>, reversed: bool, version: u64) -> Self {
+        Self::new_inner(keys, vals, reversed, version, true)
+    }
+
+    async fn new_async(
+        keys: Vec<&'static str>,
+        vals: Vec<&'static str>,
+        reversed: bool,
+        version: u64,
+    ) -> Self {
+        Self::new_inner(keys, vals, reversed, version, false)
+    }
+
+    fn new_inner(
+        keys: Vec<&'static str>,
+        vals: Vec<&'static str>,
+        reversed: bool,
+        version: u64,
+        is_sync: bool,
+    ) -> Self {
         let length = keys.len();
         let mut ks: Vec<Bytes> = vec![];
         let mut vs = vec![];
@@ -36,7 +55,7 @@ impl SimpleIterator {
             ks.push(Bytes::from(keys[i]));
             let val = Value::encode_buf(0, &[], version, vals[i].as_bytes());
             vs.push(val);
-            syncs.push(true);
+            syncs.push(is_sync);
             latest_off.push(i);
         }
         Self {
@@ -51,6 +70,14 @@ impl SimpleIterator {
     }
 
     fn new_multi_version(max_ver: u64, min_ver: u64, reversed: bool) -> Self {
+        Self::new_multi_version_inner(max_ver, min_ver, reversed, true)
+    }
+
+    async fn new_multi_version_async(max_ver: u64, min_ver: u64, reversed: bool) -> Self {
+        Self::new_multi_version_inner(max_ver, min_ver, reversed, false)
+    }
+
+    fn new_multi_version_inner(max_ver: u64, min_ver: u64, reversed: bool, is_sync: bool) -> Self {
         let mut last_offs = vec![];
         let mut keys = vec![];
         let mut vals = vec![];
@@ -64,7 +91,7 @@ impl SimpleIterator {
                 keys.push(key.clone());
                 let val = Value::encode_buf(0, &[], j, key.chunk());
                 vals.push(val);
-                syncs.push(true);
+                syncs.push(is_sync);
                 if rng.gen_range(0..4) == 0 {
                     break;
                 }
@@ -178,7 +205,7 @@ impl Iterator for SimpleIterator {
         }
     }
 
-    fn is_next_sync(&mut self) -> bool {
+    fn is_next_sync(&self) -> bool {
         let idx = if !self.reversed {
             self.idx + 1
         } else {
@@ -217,7 +244,7 @@ impl Iterator for SimpleIterator {
         ok
     }
 
-    fn is_next_version_sync(&mut self) -> bool {
+    fn is_next_version_sync(&self) -> bool {
         // Versions of the same key are usually in the same block (old block).
         // So the `ver_idx` out of bound is considered as sync.
         self.entry_idx_inner(self.idx, self.ver_idx + 1)
