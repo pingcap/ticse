@@ -201,9 +201,9 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     )
     .unwrap_or(NaiveTime::MIN);
     let date_col = naive_date.clone().to_string();
-    let datetime_col = NaiveDateTime::new(naive_date.clone(), naive_time.clone()).to_string();
+    let datetime_col = NaiveDateTime::new(naive_date, naive_time).to_string();
     let timestamp_col = "CURRENT_TIMESTAMP";
-    let time_col = naive_time.clone().to_string();
+    let time_col = naive_time.to_string();
     let year_col = rng.gen_range(2000..2100).to_string();
     let char_col = random_str(&mut rng, 10, false);
     let varchar_col = random_str(&mut rng, 255, true);
