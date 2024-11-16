@@ -21,7 +21,7 @@ use crate::{
     kv::{DuplicateEntry, SstMeta},
     metrics::{remove_metrics, LOAD_DATA_TASK_STATE},
     task::TaskContext,
-    worker::{FileMeta, MergeSortResult},
+    worker::FileMeta,
     Error,
 };
 
@@ -120,7 +120,16 @@ pub struct KvPairsWorkerCtx {
     pub flushed_chunk_ids: HashMap<u64, u64>,
 
     pub l0_file_metas: Vec<FileMeta>,
-    pub merge_sort_result: MergeSortResult,
+    pub l1_file_metas: Vec<FileMeta>,
+    pub duplicated_entries: Vec<DuplicateEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct BuildingWorkerCtx {
+    pub sst_metas: Vec<SstMeta>,
+    pub duplicated_entries: Vec<DuplicateEntry>,
+    pub ingested: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -139,8 +148,9 @@ pub struct LoadDataCheckpointCtx {
     sst_metas: Vec<SstMeta>,
     duplicated_entries: Vec<DuplicateEntry>,
 
-    // KVPairsWorker
+    // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
+    building_workers_ctx: HashMap<u64 /* worker_id */, BuildingWorkerCtx>,
 
     // common
     first_key: Bytes,
@@ -181,6 +191,7 @@ impl LoadDataCheckpointCtx {
             flushed_file_idx: 0,
             key_comm_prefix: vec![],
             kvpairs_workers_ctx: HashMap::default(),
+            building_workers_ctx: HashMap::default(),
             canceled: false,
             error: "".to_string(),
         }
@@ -244,6 +255,10 @@ impl LoadDataCheckpointCtx {
 
     pub fn get_kvpair_worker_ctx(&mut self, worker_id: u64) -> &KvPairsWorkerCtx {
         self.kvpairs_workers_ctx.entry(worker_id).or_default()
+    }
+
+    pub fn get_building_worker_ctx(&mut self, worker_id: u64) -> &BuildingWorkerCtx {
+        self.building_workers_ctx.entry(worker_id).or_default()
     }
 }
 
@@ -387,42 +402,6 @@ impl LocalFileCheckpointStorage {
         Ok(())
     }
 
-    pub fn update_l0_flushed_info(
-        &mut self,
-        worker_id: u64,
-        handled_chunk_ids: HashMap<u64, u64>,
-        l0_file_idx: usize,
-        mut l0_file_metas: Vec<FileMeta>,
-        key_comm_prefix: Vec<u8>,
-    ) -> Result<()> {
-        let worker_ctx = self
-            .checkpoint_ctx
-            .kvpairs_workers_ctx
-            .get_mut(&worker_id)
-            .unwrap();
-        worker_ctx.flushed_chunk_ids = handled_chunk_ids;
-        worker_ctx.l0_file_idx = l0_file_idx;
-        worker_ctx.key_comm_prefix = key_comm_prefix;
-        worker_ctx.l0_file_metas.append(&mut l0_file_metas);
-
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::AddingChunks)
-    }
-
-    pub fn update_merge_sort_result(
-        &mut self,
-        worker_id: u64,
-        result: MergeSortResult,
-    ) -> Result<()> {
-        let worker_ctx = self
-            .checkpoint_ctx
-            .kvpairs_workers_ctx
-            .get_mut(&worker_id)
-            .unwrap();
-        worker_ctx.merge_sort_result = result;
-
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
-    }
-
     pub fn update_first_key_and_prefix(
         &mut self,
         first_key: Bytes,
@@ -430,11 +409,6 @@ impl LocalFileCheckpointStorage {
     ) -> Result<()> {
         self.checkpoint_ctx.first_key = first_key;
         self.checkpoint_ctx.key_comm_prefix = key_comm_prefix;
-        self.flush_checkpoint_ctx()
-    }
-
-    pub fn update_first_key(&mut self, first_key: Bytes) -> Result<()> {
-        self.checkpoint_ctx.first_key = first_key;
         self.flush_checkpoint_ctx()
     }
 
@@ -484,6 +458,78 @@ impl LocalFileCheckpointStorage {
             self.checkpoint_ctx.task_id, checkpoint
         );
         checkpoint
+    }
+}
+
+impl LocalFileCheckpointStorage {
+    pub fn update_first_key(&mut self, first_key: Bytes) -> Result<()> {
+        self.checkpoint_ctx.first_key = first_key;
+        self.flush_checkpoint_ctx()
+    }
+
+    pub fn update_l0_flushed_info(
+        &mut self,
+        worker_id: u64,
+        handled_chunk_ids: HashMap<u64, u64>,
+        l0_file_idx: usize,
+        mut l0_file_metas: Vec<FileMeta>,
+        key_comm_prefix: Vec<u8>,
+    ) -> Result<()> {
+        let worker_ctx = self
+            .checkpoint_ctx
+            .kvpairs_workers_ctx
+            .get_mut(&worker_id)
+            .unwrap();
+        worker_ctx.flushed_chunk_ids = handled_chunk_ids;
+        worker_ctx.l0_file_idx = l0_file_idx;
+        worker_ctx.key_comm_prefix = key_comm_prefix;
+        worker_ctx.l0_file_metas.append(&mut l0_file_metas);
+
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::AddingChunks)
+    }
+
+    pub fn update_l1_flushed_info(
+        &mut self,
+        worker_id: u64,
+        l1_file_metas: Vec<FileMeta>,
+        duplicated_entries: Vec<DuplicateEntry>,
+    ) -> Result<()> {
+        let worker_ctx = self
+            .checkpoint_ctx
+            .kvpairs_workers_ctx
+            .get_mut(&worker_id)
+            .unwrap();
+        worker_ctx.l1_file_metas = l1_file_metas;
+        worker_ctx.duplicated_entries = duplicated_entries;
+
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+    }
+
+    pub fn update_sst_metas(
+        &mut self,
+        worker_id: u64,
+        sst_metas: Vec<SstMeta>,
+        duplicated_entries: Vec<DuplicateEntry>,
+    ) -> Result<()> {
+        let worker_ctx = self
+            .checkpoint_ctx
+            .building_workers_ctx
+            .get_mut(&worker_id)
+            .unwrap();
+
+        worker_ctx.sst_metas = sst_metas;
+        worker_ctx.duplicated_entries = duplicated_entries;
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+    }
+
+    pub fn set_ingested(&mut self, worker_id: u64) -> Result<()> {
+        let worker_ctx = self
+            .checkpoint_ctx
+            .building_workers_ctx
+            .get_mut(&worker_id)
+            .unwrap();
+        worker_ctx.ingested = true;
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
     }
 }
 
@@ -559,7 +605,7 @@ pub fn try_clean_checkpoint_file(path: PathBuf, cancelled_task_checkpoint_file_e
     if time_since_modified > cancelled_task_checkpoint_file_expire_sec {
         fs::remove_file(path.clone()).unwrap();
         info!(
-            "[checkpoint store] {:?} checkpoint file has been removed due to being modified over {} sec ago.",
+            "[checkpoint] {:?} checkpoint file has been removed due to being modified over {} sec ago.",
             path, cancelled_task_checkpoint_file_expire_sec
         );
     }

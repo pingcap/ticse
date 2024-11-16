@@ -1,7 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, HashSet},
+    mem,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -16,11 +18,13 @@ use tikv_util::{
 use crate::{
     checkpoint_storage::{LoadDataCheckpointCtx, LoadDataWorkerState, LocalFileCheckpointStorage},
     error::Result,
+    kv::DuplicateEntry,
     task::{
-        get_shard_meta, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskStates, PutChunkResult, TaskContext, WritersStates, GET_SHARD_META_TIMEOUT,
+        get_common_prefix, get_shard_meta, LoadDataConfig, LoadDataContext, LoadTaskMsg,
+        LoadTaskScheduler, LoadTaskStates, PutChunkResult, TaskContext, WritersStates,
+        GET_SHARD_META_TIMEOUT,
     },
-    worker::{KvPairsWorker, KvPairsWorkerMsg},
+    worker::{BuildingWorker, BuildingWorkerMsg, FileMeta, KvPairsWorker, KvPairsWorkerMsg},
 };
 
 pub struct Dispatcher {
@@ -30,7 +34,8 @@ pub struct Dispatcher {
     worker_count: u64,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
-    senders: HashMap<u64, Sender<KvPairsWorkerMsg>>,
+    kv_pairs_worker_senders: HashMap<u64, Sender<KvPairsWorkerMsg>>,
+    building_worker_senders: HashMap<u64, Sender<BuildingWorkerMsg>>,
     writer2worker: HashMap<u64, u64>,
     next_worker: u64,
     checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
@@ -45,7 +50,7 @@ impl Dispatcher {
         ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
                                                                    * Option<keyspace_id>) */
     ) -> Self {
-        let worker_count = 4_u64;
+        let worker_count = 1_u64;
 
         let mut writer2worker = HashMap::default();
         let (sender, receiver) = tikv_util::mpsc::unbounded();
@@ -82,7 +87,7 @@ impl Dispatcher {
             writers: Arc::new(RwLock::new(WritersStates::default())),
             checkpoint_store: checkpoint_store.clone(),
             thread_handle: None,
-            ended_tasks: Arc::clone(&ended_tasks),
+            ended_tasks,
             keyspace_id: Arc::new(Mutex::new(None)),
         };
 
@@ -95,12 +100,29 @@ impl Dispatcher {
             writer2worker,
             next_worker: 0,
             receiver,
-            senders: HashMap::default(),
+            kv_pairs_worker_senders: HashMap::default(),
+            building_worker_senders: HashMap::default(),
             checkpoint_store,
         }
     }
 
     pub fn run(&mut self) {
+        let mut first_key = None;
+        let checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        let checkpoint_ctx = &checkpoint_guard.checkpoint_ctx;
+        if checkpoint_ctx.get_state() != LoadDataWorkerState::InitTask {
+            first_key = Some(checkpoint_ctx.get_first_key());
+        }
+        drop(checkpoint_guard);
+        if first_key.is_some() {
+            if let Err(err) = self.set_inner_key_off_and_encryption_key(first_key.unwrap()) {
+                error!(
+                    "{} failed to set inner key off: {:?}",
+                    self.task_ctx.task_id, err
+                );
+                self.scheduler.cancel(format!("{:?}", err))
+            }
+        }
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 LoadTaskMsg::AddChunk {
@@ -141,8 +163,8 @@ impl Dispatcher {
                         .unwrap();
                 }
                 LoadTaskMsg::Build { compression_type } => {
-                    {
-                        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+                    let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+                    if checkpoint_guard.get_state() < LoadDataWorkerState::BuildingSst {
                         if let Err(err) = checkpoint_guard.update_build_msg(compression_type) {
                             error!(
                                 "{} failed to update build msg: {:?}",
@@ -152,27 +174,30 @@ impl Dispatcher {
                             continue;
                         }
                     }
-                    let mut futs = Vec::with_capacity(self.senders.len());
-                    for sender in self.senders.values() {
-                        let (cb, fut) = tikv_util::future::paired_future_callback();
-                        futs.push(fut);
-                        sender.send(KvPairsWorkerMsg::MergeSort { cb }).unwrap();
-                    }
+                    drop(checkpoint_guard);
 
-                    let mut l1_file_metas = vec![];
-                    let mut duplicated_entries = vec![];
-                    for fut in futs {
-                        let mut result = self.ctx.runtime.block_on(fut).unwrap();
-                        l1_file_metas.append(&mut result.l1_file_metas);
-                        duplicated_entries.append(&mut result.duplicated_entries);
+                    let (file_metas, mut duplicated_entries0, key_comm_prefix) =
+                        self.collect_file_metas();
+                    let mut duplicated_entries1 =
+                        self.build(file_metas, key_comm_prefix, compression_type);
+
+                    // merge duplicated entries
+                    duplicated_entries0.append(&mut duplicated_entries1);
+                    duplicated_entries0.sort_by(|a, b| a.key.cmp(&b.key));
+                    let mut duplicated_entries = Vec::with_capacity(duplicated_entries0.len());
+                    while !duplicated_entries0.is_empty() {
+                        let mut duplicated_entry = duplicated_entries0.pop().unwrap();
+                        while !duplicated_entries0.is_empty()
+                            && duplicated_entry.key == duplicated_entries0.last().unwrap().key
+                        {
+                            let mut cur_duplicated_entry = duplicated_entries0.pop().unwrap();
+                            duplicated_entry
+                                .values
+                                .append(&mut cur_duplicated_entry.values);
+                        }
+                        duplicated_entries.push(duplicated_entry);
                     }
-                    for l1_file_meta in &l1_file_metas {
-                        info!(
-                            "path: {:?}, fisrt key: {:?}, last key: {:?}",
-                            l1_file_meta.file_path, l1_file_meta.first_key, l1_file_meta.last_key
-                        );
-                    }
-                    // TODO: update state to ingesting
+                    self.scheduler.set_finished(duplicated_entries);
                 }
                 LoadTaskMsg::Flush {
                     writer_id,
@@ -180,7 +205,7 @@ impl Dispatcher {
                     cb,
                 } => {
                     let worker_id = self.pick_worker(writer_id);
-                    let sender = self.senders.get(&worker_id).unwrap();
+                    let sender = self.kv_pairs_worker_senders.get(&worker_id).unwrap();
                     sender
                         .send(KvPairsWorkerMsg::Flush {
                             writer_id,
@@ -216,22 +241,25 @@ impl Dispatcher {
     }
 
     fn get_worker_sender(&mut self, worker_id: u64) -> &Sender<KvPairsWorkerMsg> {
-        let sender = self.senders.entry(worker_id).or_insert_with(|| {
-            let (sender, receiver) = tikv_util::mpsc::unbounded();
-            let mut worker = KvPairsWorker::new(
-                worker_id,
-                self.config.clone(),
-                self.ctx.clone(),
-                self.task_ctx.clone(),
-                receiver,
-                self.scheduler.clone(),
-                self.checkpoint_store.clone(),
-            );
-            std::thread::spawn(move || {
-                worker.run();
+        let sender = self
+            .kv_pairs_worker_senders
+            .entry(worker_id)
+            .or_insert_with(|| {
+                let (sender, receiver) = tikv_util::mpsc::unbounded();
+                let mut worker = KvPairsWorker::new(
+                    worker_id,
+                    self.config.clone(),
+                    self.ctx.clone(),
+                    self.task_ctx.clone(),
+                    receiver,
+                    self.scheduler.clone(),
+                    self.checkpoint_store.clone(),
+                );
+                std::thread::spawn(move || {
+                    worker.run();
+                });
+                sender
             });
-            sender
-        });
         sender
     }
 
@@ -239,7 +267,7 @@ impl Dispatcher {
         self.scheduler.clone()
     }
 
-    pub fn set_inner_key_off_and_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
+    fn set_inner_key_off_and_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
@@ -262,5 +290,213 @@ impl Dispatcher {
             checkpoint_guard.update_first_key(first_key)?;
         }
         Ok(())
+    }
+
+    fn collect_file_metas(&mut self) -> (Vec<FileMeta>, Vec<DuplicateEntry>, Vec<u8>) {
+        let mut futs = Vec::with_capacity(self.kv_pairs_worker_senders.len());
+        let worker_ids: Vec<u64> = self
+            .writer2worker
+            .values()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for worker_id in worker_ids {
+            let (cb, fut) = tikv_util::future::paired_future_callback();
+            futs.push(fut);
+            let sender = self.get_worker_sender(worker_id);
+            sender
+                .send(KvPairsWorkerMsg::CollectFileMetas {
+                    skip_sort: false,
+                    cb,
+                })
+                .unwrap();
+        }
+
+        let mut l1_file_metas = vec![];
+        let mut duplicated_entries = vec![];
+        let checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        let first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
+        let mut key_comm_prefix = first_key
+            .slice(self.task_ctx.inner_key_off.unwrap()..)
+            .to_vec();
+        drop(checkpoint_guard);
+
+        for fut in futs {
+            let (mut cur_l1_file_metas, mut cur_duplicated_entries, cur_key_comm_prefix) =
+                self.ctx.runtime.block_on(fut).unwrap();
+            l1_file_metas.append(&mut cur_l1_file_metas);
+            duplicated_entries.append(&mut cur_duplicated_entries);
+            key_comm_prefix = get_common_prefix(&key_comm_prefix, &cur_key_comm_prefix);
+        }
+
+        l1_file_metas.sort_by(|a, b| {
+            let order = a.first_key.cmp(&b.first_key);
+            if order == Ordering::Equal {
+                return a.last_key.cmp(&b.last_key);
+            }
+            order
+        });
+        (l1_file_metas, duplicated_entries, key_comm_prefix)
+    }
+
+    fn build(
+        &mut self,
+        file_metas: Vec<FileMeta>,
+        key_comm_prefix: Vec<u8>,
+        compression_type: u8,
+    ) -> Vec<DuplicateEntry> {
+        for worker_id in 0..self.worker_count {
+            let (sender, receiver) = tikv_util::mpsc::unbounded();
+            self.building_worker_senders.insert(worker_id, sender);
+            let mut worker = BuildingWorker::new(
+                worker_id,
+                self.config.clone(),
+                self.ctx.clone(),
+                self.task_ctx.clone(),
+                key_comm_prefix.clone(),
+                receiver,
+                self.scheduler.clone(),
+                self.checkpoint_store.clone(),
+            );
+            std::thread::spawn(move || {
+                worker.run();
+            });
+        }
+
+        let mut total_kv_size = 0;
+        for file_meta in &file_metas {
+            total_kv_size += file_meta.kv_size;
+        }
+        let ranges_group_size = if self.worker_count == 1 {
+            total_kv_size
+        } else {
+            total_kv_size / (self.worker_count - 1) as usize
+        };
+
+        let mut ranges_splitter = RangesSplitter::new(file_metas, ranges_group_size);
+        let mut duplicated_entries = vec![];
+        let mut futs = Vec::with_capacity(self.worker_count as usize);
+        for worker_id in 0..self.worker_count {
+            let (first_key, last_key, file_metas) = ranges_splitter.split_one_ranges_group();
+            info!(
+                "{} split one group for worker {}, first_key: {:?}, last_key: {:?}, file metas count: {}",
+                self.task_ctx.task_id,
+                worker_id,
+                first_key,
+                last_key,
+                file_metas.len()
+            );
+
+            let (cb, fut) = tikv_util::future::paired_future_callback();
+            futs.push(fut);
+            self.building_worker_senders
+                .get(&worker_id)
+                .unwrap()
+                .send(BuildingWorkerMsg::BuildAndIngest {
+                    first_key,
+                    last_key,
+                    file_metas,
+                    compression_type,
+                    cb,
+                })
+                .unwrap();
+        }
+        assert!(ranges_splitter.is_empty());
+
+        for fut in futs {
+            let mut cur_duplicated_entries = self.ctx.runtime.block_on(fut).unwrap();
+            duplicated_entries.append(&mut cur_duplicated_entries);
+        }
+        duplicated_entries
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct HeapElem {
+    key: Vec<u8>,
+    file_meta: FileMeta,
+}
+
+impl Ord for HeapElem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+impl PartialOrd for HeapElem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct RangesSplitter {
+    ranges_heap: BinaryHeap<HeapElem>,
+    active_ranges_heap: BinaryHeap<HeapElem>,
+    ranges_group_size: usize,
+    cur_group_size: usize,
+    last_first_key: Vec<u8>,
+}
+
+impl RangesSplitter {
+    fn new(file_metas: Vec<FileMeta>, ranges_group_size: usize) -> RangesSplitter {
+        Self {
+            ranges_heap: BinaryHeap::from(
+                file_metas
+                    .into_iter()
+                    .map(|file_meta| HeapElem {
+                        key: file_meta.first_key.clone(),
+                        file_meta,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            active_ranges_heap: BinaryHeap::default(),
+            ranges_group_size,
+            cur_group_size: 0,
+            last_first_key: vec![],
+        }
+    }
+
+    fn split_one_ranges_group(&mut self) -> (Vec<u8>, Vec<u8>, Vec<FileMeta>) {
+        while let Some(heap_elem) = self.ranges_heap.pop() {
+            let last_first_key = heap_elem.key;
+            let file_meta = heap_elem.file_meta;
+            self.cur_group_size += file_meta.kv_size;
+            self.active_ranges_heap.push(HeapElem {
+                key: file_meta.last_key.clone(),
+                file_meta,
+            });
+
+            if self.cur_group_size > self.ranges_group_size {
+                let ranges_group: Vec<FileMeta> = self
+                    .active_ranges_heap
+                    .clone()
+                    .into_vec()
+                    .into_iter()
+                    .map(|heap_elem| heap_elem.file_meta)
+                    .collect();
+                while let Some(heap_elem) = self.active_ranges_heap.peek() {
+                    if heap_elem.key < last_first_key {
+                        self.active_ranges_heap.pop().unwrap();
+                        continue;
+                    }
+                    break;
+                }
+                let first_key = mem::take(&mut self.last_first_key);
+                self.last_first_key = last_first_key.clone();
+                self.cur_group_size = 0;
+                return (first_key, last_first_key, ranges_group);
+            }
+        }
+        let ranges_group: Vec<FileMeta> = self
+            .active_ranges_heap
+            .drain()
+            .map(|heap_elem| heap_elem.file_meta)
+            .collect();
+        (mem::take(&mut self.last_first_key), vec![], ranges_group)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges_heap.is_empty() && self.active_ranges_heap.is_empty()
     }
 }

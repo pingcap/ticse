@@ -40,10 +40,17 @@ pub struct KvPairsReader {
     next_offset: usize,
     buf_rx: Receiver<Result<Vec<u8>>>,
     key_comm_prefix_len: usize,
+    lower_bound: Vec<u8>,
+    upper_bound: Vec<u8>,
 }
 
 impl KvPairsReader {
-    pub fn new(count: usize, mut reader: DecrypterReader<File>) -> Self {
+    pub fn new(
+        count: usize,
+        mut reader: DecrypterReader<File>,
+        lower_bound: Vec<u8>,
+        upper_bound: Vec<u8>,
+    ) -> Self {
         let (buf_tx, buf_rx) = bounded(1);
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
@@ -69,7 +76,6 @@ impl KvPairsReader {
                 }
             }
         });
-
         Self {
             key_buf_len: 0,
             val_buf_len: 0,
@@ -82,11 +88,24 @@ impl KvPairsReader {
             next_offset: 0,
             buf_rx,
             key_comm_prefix_len: 0,
+            lower_bound,
+            upper_bound,
         }
     }
 
-    fn init(&mut self, key_comm_prefix_len: usize) {
+    fn init(&mut self, key_comm_prefix_len: usize) -> Result<()> {
         self.key_comm_prefix_len = key_comm_prefix_len;
+        if !self.upper_bound.is_empty() {
+            self.upper_bound = self.upper_bound[key_comm_prefix_len..].to_vec();
+        }
+        if !self.lower_bound.is_empty() {
+            self.lower_bound = self.lower_bound[key_comm_prefix_len..].to_vec();
+
+            while self.valid() && self.key_suffix() < &self.lower_bound[..] {
+                self.next()?;
+            }
+        }
+        Ok(())
     }
 
     fn key(&self) -> &[u8] {
@@ -109,6 +128,7 @@ impl KvPairsReader {
 
     fn valid(&self) -> bool {
         self.idx <= self.count
+            && (self.upper_bound.is_empty() || self.key_suffix() < &self.upper_bound[..])
     }
 
     fn next(&mut self) -> Result<()> {
@@ -116,7 +136,6 @@ impl KvPairsReader {
         if self.idx > self.count {
             return Ok(());
         }
-
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
             let buf = self.buf_rx.recv().unwrap();
@@ -187,7 +206,7 @@ impl MergeIterator {
     ) -> Result<Self> {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
-            reader.init(key_comm_prefix_len);
+            reader.init(key_comm_prefix_len)?;
             reader.next()?;
             heap.push(Box::new(reader));
         }
@@ -261,6 +280,10 @@ impl MergeIterator {
 
     pub fn valid(&self) -> bool {
         !self.heap.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.heap.len()
     }
 
     pub fn prev_key(&self) -> &[u8] {
@@ -377,7 +400,7 @@ mod tests {
         let key_comm_prefix_len = key_comm_prefix.len();
         let mut key_buf = key_comm_prefix;
 
-        reader.init(key_comm_prefix_len);
+        reader.init(key_comm_prefix_len).unwrap();
         ids.sort();
         for id in ids.iter() {
             reader.next().unwrap();
