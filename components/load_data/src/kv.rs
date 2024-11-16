@@ -282,10 +282,6 @@ impl MergeIterator {
         !self.heap.is_empty()
     }
 
-    pub fn len(&self) -> usize {
-        self.heap.len()
-    }
-
     pub fn prev_key(&self) -> &[u8] {
         self.prev_key.as_slice()
     }

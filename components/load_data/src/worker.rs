@@ -668,31 +668,30 @@ impl KvPairsWorker {
 
         let mut errs = vec![];
         let mut batches = vec![];
+        let mut kv_count = 0;
+        let mut kv_size = 0;
         while merge_iter.valid() {
-            let (batch, kv_count) = read_batch(&mut merge_iter, self.config.flush_batch_size, false)?;
+            let (batch, cur_kv_count) = read_batch(&mut merge_iter, self.config.flush_batch_size, false)?;
             if self.scheduler.is_canceled() {
                 break;
             }
             if batch.is_empty() {
-                if !batches.is_empty() {
-                    self.flush_batches(
-                        &mut batches,
-                        kv_count,
-                        merge_iter.prev_key().to_vec(),
-                        tx.clone(),
-                    );
-                }
                 break;
             }
-            self.in_mem_size += batch.len();
+
+            kv_size += batch.len();
+            kv_count += cur_kv_count;
             batches.push(batch);
-            if self.in_mem_size > self.config.max_in_mem_size {
+            if kv_size > self.config.max_in_mem_size {
                 self.flush_batches(
                     &mut batches,
+                    kv_size,
                     kv_count,
                     merge_iter.prev_key().to_vec(),
                     tx.clone(),
                 );
+                kv_size = 0;
+                kv_count = 0;
                 sent_count += 1;
                 if sent_count > FLUSH_FILE_CONCURRENCY {
                     recv_count += 1;
@@ -707,6 +706,16 @@ impl KvPairsWorker {
                     }
                 }
             }
+        }
+        if !batches.is_empty() {
+            self.flush_batches(
+                &mut batches,
+                kv_size,
+                kv_count,
+                merge_iter.prev_key().to_vec(),
+                tx.clone(),
+            );
+            sent_count += 1;
         }
         for _ in 0..(sent_count - recv_count) {
             match rx.recv().unwrap() {
@@ -793,21 +802,20 @@ impl KvPairsWorker {
     fn flush_batches(
         &mut self,
         batches: &mut Vec<Vec<u8>>,
+        kv_size: usize,
         kv_count: usize,
         last_key: Vec<u8>,
         tx: Sender<Result<FileMeta>>,
     ) {
         info!(
-            "{} worker-{} flush batches to local disk on in_mem_size {}",
-            self.task_ctx.task_id, self.worker_id, self.in_mem_size,
+            "{} worker-{} flush batches to local disk",
+            self.task_ctx.task_id, self.worker_id,
         );
         let batches = mem::take(batches);
         let task_ctx = self.task_ctx.clone();
-        let kv_size = self.in_mem_size;
         let file_idx = self.l1_file_idx;
         let file_path = self.l1_file_path(file_idx);
 
-        self.in_mem_size = 0;
         self.l1_file_idx += 1;
         std::thread::spawn(move || {
             let first_batch = &batches[0];
@@ -1195,7 +1203,6 @@ impl BuildingWorker {
     ) -> Result<()> {
         let task_ctx = self.task_ctx.clone();
         let readers = build_readers(task_ctx, file_metas, first_key, last_key);
-        let readers_count = readers.len();
 
         info!(
             "{} start build sst with key common prefix: {:?}",
@@ -1212,10 +1219,7 @@ impl BuildingWorker {
 
         let mut errs = vec![];
         while merge_iter.valid() {
-            let (batch, kv_count) = read_batch(&mut merge_iter, self.config.sst_file_size, true)?;
-            info!("read a batch, kv size: {}, batch kv count: {}, merge_iter: {}, total readers: {}, current readers: {}", 
-                batch.len(), kv_count, merge_iter.valid(), readers_count, merge_iter.len());
-
+            let (batch, _) = read_batch(&mut merge_iter, self.config.sst_file_size, true)?;
             if batch.is_empty() {
                 break;
             }
