@@ -26,11 +26,12 @@ use crate::{
     table::{
         self,
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFile, SchemaFile},
+        columnar::{ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef},
         file::InMemFile,
         memtable::{self, CfTable},
         search,
         sstable::{BlockCache, L0Table, SsTable},
+        vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, TxnFile,
     },
     txn_chunk_manager::TxnChunkManager,
@@ -646,7 +647,17 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        data.get_all_files()
+        let mut files = data.get_all_sst_files();
+        files.extend(data.get_txn_chunks());
+        files.extend(data.get_all_col_files());
+        files.extend(data.get_all_vec_idx_files());
+        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
+        files
+    }
+
+    pub fn get_all_sst_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_sst_files()
     }
 
     pub fn get_txn_chunks(&self) -> Vec<u64> {
@@ -656,14 +667,12 @@ impl Shard {
 
     pub fn get_all_col_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut col_ids = vec![];
-        data.for_each_columnar_level(|cl| {
-            for tbl in cl.files.iter() {
-                col_ids.push(tbl.id());
-            }
-            false
-        });
-        col_ids
+        data.get_all_col_files()
+    }
+
+    pub fn get_all_vec_idx_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_vec_idx_files()
     }
 
     #[inline]
@@ -747,6 +756,8 @@ impl Shard {
                 .inner_delete_bounds()
                 .any(|bound| mem_tbl.has_data_in_bound(bound))
         })
+        // No unconverted_l0s in the shard.
+        && !shard_data.has_unconverted_l0s()
     }
 
     fn ready_to_truncate_ts(truncate_ts: &Option<TruncateTs>, shard_data: &ShardData) -> bool {
@@ -755,10 +766,14 @@ impl Shard {
         && !shard_data.mem_tbls.iter().any(|mem_tbl| {
             mem_tbl.data_max_ts() > truncate_ts.unwrap().inner()
         })
+        // No unconverted_l0s in the shard.
+        && !shard_data.has_unconverted_l0s()
     }
 
     fn ready_to_trim_over_bound(trim_over_bound: bool, shard_data: &ShardData) -> bool {
-        trim_over_bound && !shard_data.has_mem_over_bound_data()
+        trim_over_bound
+            && !shard_data.has_mem_over_bound_data()
+            && !shard_data.has_unconverted_l0s_over_bound_data()
     }
 
     fn refresh_compaction_priority(&self) {
@@ -774,7 +789,7 @@ impl Shard {
         } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
-        } else if pending_ops.manual_major_compaction {
+        } else if pending_ops.manual_major_compaction && !data.has_unconverted_l0s() {
             // Set major compaction priority to 2.0 to make it less likely to be picked up
             // when there are other shards waiting to be compacted.
             *self.compaction_priority.write().unwrap() =
@@ -805,7 +820,8 @@ impl Shard {
                     in_use_blob_size as f64 / total_blob_size as f64
                 }
             };
-            if blob_table_utilization < self.opt.blob_table_gc_ratio {
+            if blob_table_utilization < self.opt.blob_table_gc_ratio && !data.has_unconverted_l0s()
+            {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::Major { score: f64::MAX });
                 return;
@@ -875,7 +891,7 @@ impl Shard {
                 }
             }
         }
-        let priority = if score > 1.0 {
+        let mut priority = if score > 1.0 {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 { score }
             } else {
@@ -903,9 +919,13 @@ impl Shard {
                 && (data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
                     || (col_l0_score < col_l1_score && col_l1_score > 1.0))
             {
-                Some(CompactionPriority::ColumnarL1 {
-                    score: col_l1_score,
-                })
+                if let Some(priority) = Self::maybe_override_by_vector_index(&data) {
+                    Some(priority)
+                } else {
+                    Some(CompactionPriority::ColumnarL1 {
+                        score: col_l1_score,
+                    })
+                }
             } else {
                 let handle_priority_none = || -> Option<CompactionPriority> {
                     if !data.l0_tbls.is_empty() {
@@ -919,8 +939,102 @@ impl Shard {
                 handle_priority_none()
             }
         };
+        if priority.is_none() {
+            // Only build vector index when there is no other compaction task.
+            priority = self.get_vector_index_priority(&data);
+        }
         let mut lock = self.compaction_priority.write().unwrap();
         *lock = priority;
+    }
+
+    // To prevent L1 columnar compaction invalidate existing vector index, we
+    // replace the L1 columnar compaction with update vector index.
+    fn maybe_override_by_vector_index(data: &ShardData) -> Option<CompactionPriority> {
+        if !data.vector_indexes.is_empty() {
+            let first_l1_columnar = data.col_levels.levels[1].files.first().unwrap();
+            let l2_snap_after_compaction = first_l1_columnar.get_l0_version().unwrap();
+            for vec_idx in data.vector_indexes.get_all() {
+                if vec_idx.snap_version() < l2_snap_after_compaction {
+                    return Some(CompactionPriority::UpdateVectorIndex {
+                        score: 2.0,
+                        table_id: vec_idx.table_id,
+                        index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
+                        rebuild: false,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn get_vector_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        if self.get_columnar_snap_version() == 0 {
+            return None;
+        }
+        let schema_file = data.schema_file.as_ref()?;
+        let schemas = schema_file.get_vector_index_schemas();
+        let mut priority = None;
+        let mut max_score = 1.0;
+        for schema in &schemas {
+            for vec_idx in &schema.vector_indexes {
+                let (score, rebuild) = self.vector_index_score(data, schema.table_id, vec_idx);
+                if score > max_score {
+                    max_score = score;
+                    priority = Some(CompactionPriority::UpdateVectorIndex {
+                        score,
+                        table_id: schema.table_id,
+                        index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
+                        rebuild,
+                    });
+                }
+            }
+        }
+        priority
+    }
+
+    fn vector_index_score(
+        &self,
+        data: &ShardData,
+        table_id: i64,
+        vec_idx: &VectorIndexDef,
+    ) -> (f64, bool) {
+        let snap_version = if let Some(vec_idx) =
+            data.vector_indexes
+                .get(table_id, vec_idx.index_id, vec_idx.col_id)
+        {
+            if vec_idx.files.len() >= self.opt.vector_index_build_options.rebuild_file_count {
+                return (1.1, true);
+            }
+            vec_idx.files.first().unwrap().snap_version()
+        } else {
+            0
+        };
+        let mut total_row_count = 0usize;
+        for col_level in &data.col_levels.levels {
+            if col_level.level == 2 && snap_version > 0 {
+                // The level 2 columnar files are already included in vector index.
+                continue;
+            }
+            for file in &col_level.files {
+                if !file.has_table(table_id) {
+                    continue;
+                }
+                if snap_version > 0 && file.get_l0_version().unwrap_or_default() <= snap_version {
+                    continue;
+                }
+                let tbl_meta = file.get_table(table_id);
+                let (_, row_count) = tbl_meta.handle_column.pack_offsets.end_offset();
+                total_row_count += row_count as usize;
+            }
+        }
+        let total_size = total_row_count * vec_idx.dimension * 4;
+        if total_size < self.opt.vector_index_build_options.delta_size {
+            // We don't need to build vector index for small number of vectors.
+            return (0.0, false);
+        }
+        (1.1, snap_version == 0)
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -955,7 +1069,8 @@ impl Shard {
 
         let write_entries = self.entries_write_cf.load(Ordering::Relaxed);
         let tombs_ratio = tombs as f64 / write_entries as f64;
-        if tombs_ratio >= self.opt.compaction_tombs_ratio {
+        if tombs_ratio >= self.opt.compaction_tombs_ratio && !self.get_data().has_unconverted_l0s()
+        {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
                 return false;
@@ -1032,6 +1147,10 @@ impl Shard {
 
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.data.read().unwrap().schema_file.clone()
+    }
+
+    pub fn has_vector_index(&self) -> bool {
+        !self.get_data().vector_indexes.is_empty()
     }
 
     pub(crate) fn ready_to_compact(&self) -> bool {
@@ -1118,6 +1237,7 @@ pub(crate) struct ShardDataBuilder {
     lock_txn_files: Option<Vec<TxnFile>>,
     schema_file: Option<Option<SchemaFile>>,
     columnar_levels: Option<ColumnarLevels>,
+    vector_indexes: Option<VectorIndexes>,
 }
 
 impl ShardDataBuilder {
@@ -1133,6 +1253,7 @@ impl ShardDataBuilder {
             lock_txn_files: None,
             schema_file: None,
             columnar_levels: None,
+            vector_indexes: None,
         }
     }
 
@@ -1172,6 +1293,10 @@ impl ShardDataBuilder {
         self.columnar_levels = Some(columnar_levels);
     }
 
+    pub(crate) fn set_vector_indexes(&mut self, vector_indexes: VectorIndexes) {
+        self.vector_indexes = Some(vector_indexes);
+    }
+
     pub(crate) fn build(mut self) -> ShardData {
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
@@ -1199,6 +1324,9 @@ impl ShardDataBuilder {
             self.columnar_levels
                 .take()
                 .unwrap_or_else(|| self.old.col_levels.clone()),
+            self.vector_indexes
+                .take()
+                .unwrap_or_else(|| self.old.vector_indexes.clone()),
         )
     }
 }
@@ -1212,8 +1340,9 @@ impl fmt::Debug for ShardData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardData")
             .field("range", &self.range)
-            .field("files", &self.get_all_files())
+            .field("sst_files", &self.get_all_sst_files())
             .field("txn_chunks", &self.get_txn_chunks())
+            .field("columnar_files", &self.get_all_columnar_files())
             .field("mem_table_max_ts", &self.get_mem_table_max_ts())
             .field("mem_table_size", &self.get_mem_table_size())
             .field("l0_total_size", &self.get_l0_total_size())
@@ -1251,6 +1380,7 @@ impl ShardData {
             INITIAL_UPDATE_COUNTER,
             None,
             ColumnarLevels::new(),
+            VectorIndexes::default(),
         )
     }
 
@@ -1266,6 +1396,7 @@ impl ShardData {
         update_counter: u64,
         schema_file: Option<SchemaFile>,
         col_levels: ColumnarLevels,
+        vector_indexes: VectorIndexes,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -1282,6 +1413,7 @@ impl ShardData {
                 update_counter,
                 schema_file,
                 col_levels,
+                vector_indexes,
             }),
         }
     }
@@ -1300,6 +1432,7 @@ pub(crate) struct ShardDataCore {
     pub update_counter: u64,
     pub(crate) schema_file: Option<SchemaFile>,
     pub(crate) col_levels: ColumnarLevels,
+    pub(crate) vector_indexes: VectorIndexes,
 }
 
 impl Deref for ShardDataCore {
@@ -1319,7 +1452,7 @@ impl ShardDataCore {
         &self.cfs[cf]
     }
 
-    pub(crate) fn get_all_files(&self) -> Vec<u64> {
+    pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let mut files = Vec::new();
         for l0 in &self.l0_tbls {
             files.push(l0.id());
@@ -1350,6 +1483,27 @@ impl ShardDataCore {
         }
         files.sort_unstable();
         files
+    }
+
+    pub(crate) fn get_all_col_files(&self) -> Vec<u64> {
+        let mut col_ids = vec![];
+        self.for_each_columnar_level(|cl| {
+            for tbl in cl.files.iter() {
+                col_ids.push(tbl.id());
+            }
+            false
+        });
+        col_ids
+    }
+
+    pub(crate) fn get_all_vec_idx_files(&self) -> Vec<u64> {
+        let mut vec_idx_file_ids = vec![];
+        for vec_idx in self.vector_indexes.get_all() {
+            for file in &vec_idx.files {
+                vec_idx_file_ids.push(file.file_id())
+            }
+        }
+        vec_idx_file_ids
     }
 
     #[inline]
@@ -1390,6 +1544,17 @@ impl ShardDataCore {
     pub(crate) fn get_col_table_counts(&self, level: usize) -> usize {
         assert!(level < 3);
         self.col_levels.levels[level].files.len()
+    }
+
+    pub(crate) fn get_all_columnar_files(&self) -> Vec<u64> {
+        let mut files = Vec::new();
+        for cl in self.col_levels.levels.iter() {
+            for f in cl.files.iter() {
+                files.push(f.id());
+            }
+        }
+        files.sort_unstable();
+        files
     }
 
     // Return (max_ts).
@@ -1487,6 +1652,16 @@ impl ShardDataCore {
         false
     }
 
+    pub(crate) fn has_unconverted_l0s_over_bound_data(&self) -> bool {
+        let shard_bound = self.data_bound();
+        for l0 in &self.col_levels.unconverted_l0s {
+            if !shard_bound.contains_bound(l0.data_bound()) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn has_file_over_bound_data(&self) -> bool {
         let shard_bound = self.data_bound();
         for l0 in &self.l0_tbls {
@@ -1501,6 +1676,13 @@ impl ShardDataCore {
                     if !shard_bound.contains_bound(level_bound) {
                         return true;
                     }
+                }
+            }
+        }
+        for cl in &self.col_levels.levels {
+            for col_file in &cl.files {
+                if !shard_bound.contains_bound(col_file.data_bound()) {
+                    return true;
                 }
             }
         }
@@ -1535,6 +1717,18 @@ impl ShardDataCore {
                 .levels
                 .iter()
                 .any(|l| !l.tables.is_empty())
+    }
+
+    pub fn get_unconverted_l0s(&self) -> Vec<u64> {
+        self.col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|l0| l0.id())
+            .collect()
+    }
+
+    pub fn has_unconverted_l0s(&self) -> bool {
+        !self.col_levels.unconverted_l0s.is_empty()
     }
 }
 
@@ -2344,71 +2538,6 @@ impl fmt::Debug for ShardRange {
             .field("inner_key_off", &self.inner_key_off)
             .field("keyspace_id", &self.keyspace_id)
             .finish()
-    }
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct ColumnarLevel {
-    pub(crate) level: usize,
-    pub(crate) files: Vec<ColumnarFile>,
-}
-
-impl ColumnarLevel {
-    pub(crate) fn new(level: usize) -> Self {
-        Self {
-            level,
-            files: vec![],
-        }
-    }
-
-    pub(crate) fn sort(&mut self) {
-        if self.level < 2 {
-            self.files.sort_by(|a, b| {
-                if a.get_l0_version().is_none() {
-                    info!("columnar file {} has no l0 version", a.id());
-                }
-                if b.get_l0_version().is_none() {
-                    info!("columnar file {} has no l0 version", b.id());
-                }
-                let a_l0_version = a.get_l0_version().unwrap();
-                let b_l0_version = b.get_l0_version().unwrap();
-                b_l0_version.cmp(&a_l0_version)
-            })
-        } else {
-            self.files
-                .sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()))
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ColumnarLevels {
-    pub(crate) unconverted_l0s: Vec<L0Table>,
-    pub(crate) levels: Vec<ColumnarLevel>,
-}
-
-impl ColumnarLevels {
-    pub(crate) fn new() -> Self {
-        Self {
-            unconverted_l0s: vec![],
-            levels: vec![
-                ColumnarLevel::new(0),
-                ColumnarLevel::new(1),
-                ColumnarLevel::new(2),
-            ],
-        }
-    }
-
-    pub(crate) fn sort(&mut self) {
-        self.levels.iter_mut().for_each(|l| l.sort());
-    }
-
-    pub(crate) fn add_file(&mut self, level: usize, file: ColumnarFile) {
-        self.levels[level].files.push(file);
-    }
-
-    pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
-        self.levels.iter_mut().for_each(|l| l.files.retain(&f));
     }
 }
 

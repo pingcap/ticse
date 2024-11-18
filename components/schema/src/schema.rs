@@ -106,6 +106,7 @@ pub struct ColumnInfo {
     // fix bug in version 0. For compatibility with version 0, we add version field in column info
     // struct.
     pub version: u64,
+    pub vector_index: Option<VectorIndexInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +121,14 @@ pub struct IndexInfo {
     pub is_invisible: bool,
     pub is_global: bool,
     pub mv_index: Option<bool>,
+    pub vector_index: Option<VectorIndexInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VectorIndexInfo {
+    pub kind: String,
+    pub dimension: u64,
+    pub distance_metric: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,10 +144,10 @@ pub struct IndexColumn {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct FieldType {
-    pub tp: i64,
-    pub flag: u64,
+    pub tp: i32,
+    pub flag: i32,
     pub flen: i64,
-    pub decimal: i64,
+    pub decimal: i32,
     pub charset: String,
     pub collate: String,
     pub elems: Option<Vec<String>>, // replace `()` with the appropriate type
@@ -232,10 +241,10 @@ pub fn convert_column_infos_to_tipb(
     for column_info in column_infos {
         let mut ci = tipb::ColumnInfo::new();
         ci.set_column_id(column_info.id);
-        ci.set_tp(column_info.field_type.tp as i32);
-        ci.set_flag(column_info.field_type.flag as i32);
-        ci.set_column_len(column_info.field_type.flen as i32);
-        ci.set_decimal(column_info.field_type.decimal as i32);
+        ci.set_tp(column_info.field_type.tp);
+        ci.set_flag(column_info.field_type.flag);
+        ci.set_column_len(column_info.field_type.flen.min(i32::MAX as i64) as i32);
+        ci.set_decimal(column_info.field_type.decimal);
         ci.set_elems(
             column_info
                 .field_type
@@ -272,7 +281,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Optio
     // return None if origin_default is none.
     c.origin_default.as_ref()?;
 
-    let field_type_tp = FieldTypeTp::from_u8(c.field_type.tp as u8).unwrap();
+    let field_type_tp = FieldTypeTp::from_i32(c.field_type.tp).unwrap();
     let field_flag = c.field_type.flag;
 
     let default = c.origin_default.as_ref().unwrap();

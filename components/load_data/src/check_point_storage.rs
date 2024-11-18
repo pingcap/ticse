@@ -136,9 +136,6 @@ pub struct LoadDataCheckPointCtx {
     flushed_file_idx: usize,
     key_comm_prefix: Vec<u8>,
 
-    // TODO(zeminzhou): remove new_client field when the old client is deprecated.
-    pub new_client: bool,
-
     // Used to recover LoadTaskStates.The lightning service periodically obtains the execution
     // progress from LoadTaskStates.
     pub canceled: bool,
@@ -173,7 +170,6 @@ impl LoadDataCheckPointCtx {
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
             key_comm_prefix: vec![],
-            new_client: task_ctx.new_client,
             canceled: false,
             error: "".to_string(),
         }
@@ -446,7 +442,7 @@ impl LocalFileCheckPointStorage {
     pub fn load_check_point_ctx(&self) -> LoadDataCheckPointCtx {
         let file_data = LocalFileCheckPointStorage::read_file(self.get_file_path());
         let check_point = LocalFileCheckPointStorage::binary_to_check_point(file_data.as_str());
-        info!(
+        debug!(
             "{} [check point store] loaded check point:{:?},",
             self.check_point_ctx.task_id, check_point
         );
@@ -551,7 +547,6 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
-            new_client: true,
         };
         let check_point = LoadDataCheckPointCtx::new(task_ctx);
 
@@ -750,7 +745,6 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
-            new_client: true,
         };
 
         let mut check_point = LoadDataCheckPointCtx::new(task_ctx);

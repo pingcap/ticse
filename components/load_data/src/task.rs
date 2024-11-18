@@ -240,8 +240,6 @@ pub struct TaskContext {
     pub inner_key_off: Option<usize>,
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
-    // TODO(zeminzhou): remove new_client field when the old client is deprecated.
-    pub new_client: bool,
 }
 
 #[derive(Clone)]
@@ -763,13 +761,11 @@ impl LoadTaskWorker {
             offset += 4;
             let val = chunk_data.slice(offset..offset + val_len as usize);
             offset += val_len as usize;
-            let mut row_id = Bytes::default();
-            if self.task_ctx.new_client {
-                let row_id_len = (&chunk_data[offset..]).get_u16_le();
-                offset += 2;
-                row_id = chunk_data.slice(offset..offset + row_id_len as usize);
-                offset += row_id_len as usize;
-            }
+            let row_id_len = (&chunk_data[offset..]).get_u16_le();
+            offset += 2;
+            let row_id = chunk_data.slice(offset..offset + row_id_len as usize);
+            offset += row_id_len as usize;
+
             let outer_key_prefix = key.slice(..inner_key_off);
             if outer_key_prefix.chunk() != self.task_ctx.outer_key_prefix.as_slice() {
                 let err_msg = format!(
@@ -926,7 +922,7 @@ impl LoadTaskWorker {
     }
 
     // Recover readers from checkpoint.
-    fn recover_readers(&mut self, check_point_ctx: LoadDataCheckPointCtx) {
+    fn recover_readers(&mut self, check_point_ctx: &LoadDataCheckPointCtx) {
         let paths = check_point_ctx.get_local_file_infos();
         for local_file_info in paths.iter() {
             let reader = reload_reader(local_file_info, self.task_ctx.clone());
@@ -1111,7 +1107,6 @@ impl LoadTaskWorker {
             readers,
             &self.task_ctx.outer_key_prefix,
             self.key_comm_prefix.len(),
-            self.task_ctx.new_client,
         )?;
 
         let mut errs = vec![];
@@ -1556,15 +1551,14 @@ impl LoadTaskWorker {
 
             let check_point_store_mutex = Arc::clone(&self.check_point_store);
             let check_point_store_guard = check_point_store_mutex.lock().unwrap();
-            if check_point_store_guard.check_point_ctx.get_is_recover()
-                && !check_point_store_guard.check_point_ctx.canceled
+            let check_point_ctx = &check_point_store_guard.check_point_ctx;
+            if check_point_ctx.get_is_recover() && !check_point_store_guard.check_point_ctx.canceled
             {
-                let check_point_ctx = check_point_store_guard.load_check_point_ctx();
-                info!("{} [check point] recover readers", self.task_ctx.task_id);
-                if let Err(err) =
-                    self.set_inner_key_off_and_encryption_key(check_point_ctx.get_first_key())
-                {
-                    self.scheduler.cancel(format!("{:?}", err))
+                let first_key = check_point_ctx.get_first_key();
+                if !first_key.is_empty() {
+                    if let Err(err) = self.set_inner_key_off_and_encryption_key(first_key) {
+                        self.scheduler.cancel(format!("{:?}", err))
+                    }
                 }
                 self.recover_readers(check_point_ctx);
             }

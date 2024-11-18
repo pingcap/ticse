@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     iter::Iterator as StdIterator,
     mem,
     ops::Deref,
@@ -97,6 +97,7 @@ pub(crate) struct InitialFlush {
     pub(crate) base_version: u64,
     pub(crate) data_sequence: u64,
     pub(crate) shard_data: ShardData,
+    pub(crate) columnar_snap_version: u64,
     pub(crate) max_ts: u64,
     pub(crate) properties: Option<kvenginepb::Properties>,
 }
@@ -188,11 +189,12 @@ impl Engine {
         let flush = task.initial.take().unwrap();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         info!(
-            "{} initial flush {} mem-tables, base_version {}, data_sequence {}",
+            "{} initial flush {} mem-tables, base_version {}, data_sequence {}, columnar_snap_version {}",
             tag,
             flush.mem_tbls.len(),
             flush.base_version,
-            flush.data_sequence
+            flush.data_sequence,
+            flush.columnar_snap_version
         );
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let initial_flush = cs.mut_initial_flush();
@@ -217,6 +219,7 @@ impl Engine {
             }
             initial_flush.set_properties(filtered_props);
         }
+        let mut l0_ids = HashSet::new();
         for l0 in &flush.shard_data.l0_tbls {
             if task.table_double_overbound(l0.smallest(), l0.biggest())
                 && !l0.has_data_in_bound(task.range.data_bound())
@@ -226,6 +229,7 @@ impl Engine {
             }
             let mut l0_create = L0Create::new();
             l0_create.set_id(l0.id());
+            l0_ids.insert(l0.id());
             l0_create.set_smallest(l0.smallest().to_vec());
             l0_create.set_biggest(l0.biggest().to_vec());
             initial_flush.mut_l0_creates().push(l0_create);
@@ -248,6 +252,7 @@ impl Engine {
             }
             false
         });
+
         for blob in flush.shard_data.blob_tbl_map.values() {
             let mut blob_create = pb::BlobCreate::new();
             blob_create.set_id(blob.id());
@@ -267,16 +272,55 @@ impl Engine {
                 schema_meta.set_version(schema_file.get_version());
                 schema_meta.set_keyspace_id(schema_file.get_keyspace_id());
                 initial_flush.set_schema_meta(schema_meta);
+                // Filter out the unconverted_l0s not in the l0s created in this flush.
                 let unconverted_l0s = flush
                     .shard_data
                     .col_levels
                     .unconverted_l0s
                     .iter()
-                    .map(|l0| l0.id())
+                    .filter_map(|l0| {
+                        if l0_ids.contains(&l0.id()) {
+                            Some(l0.id())
+                        } else {
+                            None
+                        }
+                    })
                     .collect();
                 initial_flush.set_unconverted_l0s(unconverted_l0s);
+
+                flush.shard_data.for_each_columnar_level(|cl| {
+                    for col_file in cl.files.iter() {
+                        // TODO: check col_file has_overlap with task.range to avoid useless flush.
+                        let mut tbl = pb::TableCreate::new();
+                        tbl.set_id(col_file.id());
+                        tbl.set_cf(WRITE_CF as i32);
+                        tbl.set_level(cl.level as u32);
+                        tbl.set_smallest(col_file.get_smallest().to_vec());
+                        tbl.set_biggest(col_file.get_biggest().to_vec());
+                        tbl.set_columnar_tables(col_file.table_count() as u32);
+                        initial_flush.mut_columnar_creates().push(tbl);
+                    }
+                    false
+                });
             }
         }
+        initial_flush.set_columnar_snap_version(flush.columnar_snap_version);
+        for vec_idx in flush.shard_data.vector_indexes.get_all() {
+            let mut vec_idx_pb = pb::VectorIndex::new();
+            vec_idx_pb.set_table_id(vec_idx_pb.table_id);
+            vec_idx_pb.set_index_id(vec_idx_pb.index_id);
+            vec_idx_pb.set_col_id(vec_idx_pb.col_id);
+            for vec_idx_file in &vec_idx.files {
+                let mut vec_idx_file_pb = pb::VectorIndexFile::new();
+                vec_idx_file_pb.set_id(vec_idx_file.file_id());
+                vec_idx_file_pb.set_smallest(vec_idx_file.smallest().to_vec());
+                vec_idx_file_pb.set_biggest(vec_idx_file.biggest().to_vec());
+                vec_idx_file_pb.set_snap_version(vec_idx_file.snap_version());
+                vec_idx_pb.mut_files().push(vec_idx_file_pb);
+            }
+            initial_flush.mut_vector_indexes().push(vec_idx_pb);
+        }
+
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {

@@ -1,6 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::max, collections::HashMap, iter::Iterator};
+use std::{
+    cmp::max,
+    collections::{HashMap, HashSet},
+    iter::Iterator,
+};
 
 use api_version::{
     api_v2::{is_whole_keyspace_range, KEYSPACE_PREFIX_LEN},
@@ -8,7 +12,7 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
-use kvenginepb::{SchemaMeta, TxnFileRef};
+use kvenginepb::{SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
 use slog_global::*;
 use util::TxnFileRefExt as _;
@@ -48,8 +52,10 @@ pub struct ShardMeta {
     pub parent: Option<Box<ShardMeta>>,
     pub schema_file_id: u64,
     pub schema_file_ver: i64,
+    pub schema_restore_ver: u64,
     pub columnar_snap_version: u64,
     pub unconverted_l0s: Vec<u64>,
+    pub vector_indexes: Vec<kvenginepb::VectorIndex>,
 
     /// The following are memory-based field(s).
     ///
@@ -119,6 +125,16 @@ impl ShardMeta {
             let sm = snap.get_schema_meta();
             meta.schema_file_id = sm.get_file_id();
             meta.schema_file_ver = sm.get_version();
+            meta.schema_restore_ver = sm.get_restore_version();
+        }
+        for vec_idx in snap.get_vector_indexes() {
+            meta.vector_indexes.push(vec_idx.clone());
+            for vec_idx_file in vec_idx.get_files() {
+                meta.add_file(
+                    vec_idx_file.id,
+                    FileMeta::from_vector_index_file(vec_idx_file),
+                );
+            }
         }
         meta
     }
@@ -269,10 +285,15 @@ impl ShardMeta {
             let sm = cs.get_update_schema_meta();
             self.schema_file_id = sm.get_file_id();
             self.schema_file_ver = sm.get_version();
+            assert_eq!(self.schema_restore_ver, sm.get_restore_version());
             return;
         }
         if cs.has_columnar_compaction() {
             self.apply_columnar_compaction(cs.get_columnar_compaction());
+            return;
+        }
+        if cs.has_update_vector_index() {
+            self.apply_update_vector_index(cs.get_update_vector_index());
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -563,6 +584,7 @@ impl ShardMeta {
         info!("{} apply_initial_flush", self.tag();
             "prop" => ?new_meta.properties,
             "data_seq" => new_meta.data_sequence,
+            "columnar_snap_version" => new_meta.columnar_snap_version,
             "max_ts" => new_meta.max_ts);
         *self = new_meta;
     }
@@ -622,6 +644,29 @@ impl ShardMeta {
         }
     }
 
+    fn apply_table_change_to_unconverted_l0s(&mut self, tc: &pb::TableChange) {
+        if self.unconverted_l0s.is_empty() {
+            return;
+        }
+        let mut unconverted_l0s: HashSet<u64> = self.unconverted_l0s.iter().cloned().collect();
+        // `file_ids_map` is sst table file ids that each deleted file id followed by a
+        // created one. If there is no created file for a deleted file, it will not be
+        // contained in the `file_ids_map`.
+        let mut iter = tc.get_file_ids_map().iter();
+        while let (Some(delete_id), Some(create_id)) = (iter.next(), iter.next()) {
+            // Only add the corresponding created file if the deleted file is in the
+            // `unconverted_l0s`.
+            if unconverted_l0s.contains(delete_id) {
+                unconverted_l0s.insert(*create_id);
+            }
+        }
+        for deleted in tc.get_table_deletes() {
+            unconverted_l0s.remove(&deleted.get_id());
+        }
+
+        self.unconverted_l0s = unconverted_l0s.into_iter().collect();
+    }
+
     fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_destroy_range());
         self.apply_table_change(cs.get_destroy_range());
@@ -644,6 +689,11 @@ impl ShardMeta {
         debug!("apply truncate ts in meta {:?}", self.id);
         assert!(cs.has_truncate_ts());
         self.apply_table_change(cs.get_truncate_ts());
+        // During keyspace restoration, truncate_ts will be triggered. We also need
+        // manipulate the unconverted_l0s.
+        // Note: InplaceCompaction is forbidden in server-side if there has
+        // unconverted_l0s.
+        self.apply_table_change_to_unconverted_l0s(cs.get_truncate_ts());
 
         // ChangeSet of TruncateTs contains the corresponding ts which should be cleaned
         // up.
@@ -771,11 +821,13 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
+            meta.columnar_snap_version = old.columnar_snap_version;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
             meta.schema_file_id = self.schema_file_id;
             meta.schema_file_ver = self.schema_file_ver;
+            meta.schema_restore_ver = self.schema_restore_ver;
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
@@ -789,6 +841,19 @@ impl ShardMeta {
                         new_shard.unconverted_l0s.push(*fid);
                     }
                     new_shard.files.insert(*fid, fm.clone());
+                }
+            }
+            for vec_idx in &old.vector_indexes {
+                let mut files = vec![];
+                for vec_file in vec_idx.get_files() {
+                    if new_shard_bound.overlap_bound(vec_file.data_bound()) {
+                        files.push(vec_file.clone());
+                    }
+                }
+                if !files.is_empty() {
+                    let mut new_vec_idx = vec_idx.clone();
+                    new_vec_idx.set_files(files.into());
+                    new_shard.vector_indexes.push(new_vec_idx);
                 }
             }
         }
@@ -810,7 +875,9 @@ impl ShardMeta {
             let new_flushed_l0s: Vec<u64> = self
                 .files
                 .iter()
-                .filter(|(id, fm)| fm.get_level() == 0 && !comp.row_l0s.contains(id))
+                .filter(|(id, fm)| {
+                    fm.get_level() == 0 && fm.is_sst_file() && !comp.row_l0s.contains(id)
+                })
                 .map(|(id, _)| *id)
                 .collect();
             self.unconverted_l0s.extend(new_flushed_l0s);
@@ -822,6 +889,28 @@ impl ShardMeta {
         } else {
             self.columnar_snap_version = self.columnar_snap_version.max(comp.snap_version);
         }
+    }
+
+    pub fn apply_update_vector_index(&mut self, update_vec_idx: &pb::UpdateVectorIndex) {
+        if let Some(old_idx) = self.vector_indexes.iter_mut().find(|vec_idx| {
+            vec_idx.table_id == update_vec_idx.table_id
+                && vec_idx.index_id == update_vec_idx.index_id
+                && vec_idx.col_id == update_vec_idx.col_id
+        }) {
+            let mut old_files = old_idx.take_files().into_vec();
+            old_files.retain(|f| !update_vec_idx.removed.contains(&f.id));
+            old_files.extend_from_slice(update_vec_idx.get_added());
+            old_idx.set_files(old_files.into());
+            return;
+        }
+        let mut vec_idx = kvenginepb::VectorIndex::new();
+        vec_idx.table_id = update_vec_idx.table_id;
+        vec_idx.index_id = update_vec_idx.index_id;
+        vec_idx.col_id = update_vec_idx.col_id;
+        for file in update_vec_idx.get_added() {
+            vec_idx.mut_files().push(file.clone());
+        }
+        self.vector_indexes.push(vec_idx)
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
@@ -870,19 +959,18 @@ impl ShardMeta {
                     blob.set_biggest(v.biggest.to_vec());
                     snap.mut_blob_creates().push(blob);
                 }
-                FileType::VectorIndex => {
-                    // TODO: support vector index
-                    unreachable!("todo")
-                }
+                FileType::VectorIndex => {} // already handled in vector_indexes.
             }
         }
         if self.schema_file_ver > 0 {
             let mut sm = SchemaMeta::new();
             sm.set_file_id(self.schema_file_id);
             sm.set_version(self.schema_file_ver);
+            sm.set_restore_version(self.schema_restore_ver);
             snap.set_schema_meta(sm);
         }
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
+        snap.set_vector_indexes(self.vector_indexes.clone().into());
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.to_change_set());
@@ -999,7 +1087,9 @@ impl ShardMeta {
 
             // clear all files if exists
             parent.files.clear();
+            parent.vector_indexes.clear();
             self.files.clear();
+            self.vector_indexes.clear();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
         }
@@ -1009,6 +1099,9 @@ impl ShardMeta {
             }
             for (&id, source_file) in &source.files {
                 self.files.insert(id, source_file.clone());
+            }
+            for vec_idx in &source.vector_indexes {
+                self.merge_vector_index(vec_idx);
             }
 
             // `inner_key_off` will be different when merge regions of different keyspaces.
@@ -1051,6 +1144,23 @@ impl ShardMeta {
         self.data_sequence = sequence;
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+    }
+
+    fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
+        if let Some(old_idx) = self.vector_indexes.iter_mut().find(|v| {
+            v.table_id == vec_idx.table_id
+                && v.index_id == vec_idx.table_id
+                && v.col_id == vec_idx.col_id
+        }) {
+            let old_file_ids: HashSet<u64> = old_idx.files.iter().map(|f| f.id).collect();
+            for file in vec_idx.files.iter() {
+                if !old_file_ids.contains(&file.id) {
+                    old_idx.files.push(file.clone());
+                }
+            }
+        } else {
+            self.vector_indexes.push(vec_idx.clone());
+        }
     }
 
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
@@ -1152,6 +1262,10 @@ impl FileMeta {
         self.file_type == FileType::Schema
     }
 
+    pub fn is_sst_file(&self) -> bool {
+        self.file_type == FileType::Sst
+    }
+
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
         Self::new(
             -1,
@@ -1190,13 +1304,13 @@ impl FileMeta {
         )
     }
 
-    pub fn from_vector_index_file(table: &kvenginepb::VectorIndexFile) -> Self {
+    pub fn from_vector_index_file(vec_idx_file: &kvenginepb::VectorIndexFile) -> Self {
         Self::new(
             0,
             0,
             FileType::VectorIndex,
-            table.get_smallest(),
-            table.get_biggest(),
+            vec_idx_file.get_smallest(),
+            vec_idx_file.get_biggest(),
             0,
         )
     }

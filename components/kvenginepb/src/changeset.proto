@@ -64,19 +64,22 @@ message SchemaMeta {
   uint32 keyspace_id = 1;
   uint64 file_id = 2;
   int64 version = 3;
+  uint64 restore_version = 4;
 }
 
 message ColumnarCompaction {
   TableChange columnar_change = 1;
   uint64 snap_version = 2;
   repeated uint64 row_l0s = 3;
+  uint32 target_level = 4;
 }
 
 message UpdateVectorIndex {
   int64 table_id = 1;
   int64 index_id = 2;
-  repeated VectorIndexFile added = 3;
-  repeated uint64 removed = 4;
+  int64 col_id = 3;
+  repeated VectorIndexFile added = 4;
+  repeated uint64 removed = 5;
 }
 
 message Flush {
@@ -158,6 +161,8 @@ message TableChange {
   repeated TableDelete tableDeletes = 1;
   // Tables that created by destroy range / truncate ts.
   repeated TableCreate tableCreates = 2;
+  // For in-place compaction that each deleted file id followed by a created file id.
+  repeated uint64 file_ids_map = 3;
 }
 
 message TxnFileRefs {
@@ -193,7 +198,8 @@ message Schema {
 message VectorIndex {
   int64 table_id = 1;
   int64 index_id = 2;
-  repeated VectorIndexFile files = 3;
+  int64 col_id = 3;
+  repeated VectorIndexFile files = 4;
 }
 
 message VectorIndexFile {

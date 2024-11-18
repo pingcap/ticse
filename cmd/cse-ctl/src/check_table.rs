@@ -24,6 +24,7 @@ use kvengine::{
 use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
 use native_br::{
     common::create_pd_client,
+    lock::LockResolver,
     restore::{get_cluster_backup_meta, RestoreConfig},
     restore_keyspace::BackupCluster,
 };
@@ -47,6 +48,7 @@ use txn_types::KvPair;
 use crate::check_table::Handle::{Common, Int};
 
 const TXN_CHUNK_WORKER_POOL_SIZE: usize = 2;
+const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 #[derive(Args)]
 pub struct CheckTableArgs {
@@ -70,6 +72,9 @@ pub struct CheckTableArgs {
     /// Effective only on first keyspace. Used as partition id as well.
     #[clap(long)]
     pub starts_from_table_id: Option<i64>,
+    /// Effective only on first keyspace. Used as partition id as well.
+    #[clap(long)]
+    pub ends_to_table_id: Option<i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -117,6 +122,7 @@ impl CheckTableConfig {
 }
 
 pub(crate) fn execute_check_table(args: CheckTableArgs) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
     let config = CheckTableConfig::from_args(&args);
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
@@ -189,7 +195,32 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         cluster_backup.backup_ts
     };
     for (idx, keyspace_id) in keyspace_ids.into_iter().enumerate() {
-        cluster.reset_keyspace(keyspace_id, keyspace_id).unwrap();
+        if idx > 0 {
+            cluster.reset_keyspace(keyspace_id, keyspace_id).unwrap();
+        }
+
+        let lock_resolver = LockResolver::new(
+            cluster.tag(),
+            cluster.get_kvengine(),
+            RESOLVE_LOCKS_BATCH_SIZE,
+            cluster.get_shard_meta_getter(),
+        );
+        let resolved_locks = rt
+            .block_on(lock_resolver.resolve_locks())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "check table: resolve locks failed, keyspace {}, err {:?}",
+                    keyspace_id, err
+                );
+            });
+        info!(
+            "{} resolve {} locks / {} lock_txn_files of shards {:?}",
+            cluster.tag(),
+            resolved_locks.total_normal_locks_cnt,
+            resolved_locks.total_lock_txn_files_cnt,
+            resolved_locks.resolved_shards
+        );
+
         let kv = cluster.get_kvengine();
         let shards = cluster.get_shard_metas_before_flush();
         let backup_reader = Arc::new(BackupReader::new(
@@ -207,7 +238,12 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         } else {
             None
         };
-        let tasks = create_check_table_tasks(dbs, starts_from_table_id);
+        let ends_to_table_id = if idx == 0 {
+            args.ends_to_table_id
+        } else {
+            None
+        };
+        let tasks = create_check_table_tasks(dbs, starts_from_table_id, ends_to_table_id);
         for task in tasks {
             info!("check table {:?}", task);
             run_task(
@@ -234,6 +270,7 @@ struct CheckTableTask {
 fn create_check_table_tasks(
     dbs: Vec<DbInfo>,
     starts_from_table_id: Option<i64>,
+    ends_to_table_id: Option<i64>,
 ) -> Vec<CheckTableTask> {
     let mut tasks = vec![];
     for db in dbs {
@@ -266,6 +303,9 @@ fn create_check_table_tasks(
                     if starts_from_table_id.is_some_and(|id| partition_def.id < id) {
                         continue;
                     }
+                    if ends_to_table_id.is_some_and(|id| partition_def.id > id) {
+                        continue;
+                    }
                     tasks.push(CheckTableTask {
                         table_name: tbl.name.o.clone(),
                         table_id: tbl.id,
@@ -277,6 +317,9 @@ fn create_check_table_tasks(
                 }
             } else {
                 if starts_from_table_id.is_some_and(|id| tbl.id < id) {
+                    continue;
+                }
+                if ends_to_table_id.is_some_and(|id| tbl.id > id) {
                     continue;
                 }
                 tasks.push(CheckTableTask {
@@ -364,9 +407,17 @@ fn run_task(
         let row_file = File::create(row_file_path).unwrap();
         let mut row_writer = BufWriter::new(row_file);
         for (handle, meta) in invalid_rows {
+            let mut idx_strs = vec![];
+            for (i, &idx_id) in meta.idx_ids.iter().enumerate() {
+                let um = meta.idx_metas[i];
+                idx_strs.push(format!("idx_{}:{}:{}", idx_id, um.start_ts, um.commit_ts))
+            }
             let row_str = format!(
-                "{}|{:?}|{}|{}\n",
-                handle, meta.idx_ids, meta.user_meta.start_ts, meta.user_meta.commit_ts
+                "{}|{}|{}|{}\n",
+                handle,
+                meta.user_meta.start_ts,
+                meta.user_meta.commit_ts,
+                idx_strs.join(",")
             );
             row_writer.write_all(row_str.as_bytes()).unwrap();
         }
@@ -478,6 +529,7 @@ impl Handle {
 struct RowMeta {
     user_meta: UserMeta,
     idx_ids: Vec<i16>,
+    idx_metas: Vec<UserMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -583,7 +635,7 @@ impl BackupReader {
                 tag,
                 self.s3fs.clone(),
                 meta.to_change_set(),
-                false,
+                true,
                 &self.master_key,
                 BlockCache::None,
                 None,
@@ -812,6 +864,7 @@ impl TableChecker {
             self.iterate_segment_idx_meta(segment_id, idx_id, |idx_meta| {
                 if let Some(row_meta) = row_metas.get_mut(&idx_meta.handle) {
                     row_meta.idx_ids.push(idx_id);
+                    row_meta.idx_metas.push(idx_meta.user_meta);
                 } else {
                     invalid_indices.push((idx_id, idx_meta));
                 }
@@ -839,6 +892,7 @@ impl TableChecker {
                 RowMeta {
                     user_meta,
                     idx_ids: Vec::with_capacity(self.idx_ids.len()),
+                    idx_metas: Vec::with_capacity(self.idx_ids.len()),
                 },
             );
         }

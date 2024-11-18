@@ -4,6 +4,7 @@ mod profile;
 
 use std::{
     borrow::Cow,
+    convert::TryInto,
     env::args,
     error::Error as StdError,
     net::SocketAddr,
@@ -50,7 +51,7 @@ use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfengine::{
-    load_store_ident, raft_state_key, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
+    load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
     RAFT_TRUNCATED_STATE_KEY,
 };
 use rfstore::{
@@ -514,6 +515,30 @@ impl StatusServer {
         }
     }
 
+    // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx
+    // Collect the columnar replica status of the table
+    async fn collect_columnar_status(
+        req: Request<Body>,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let keyspace_id = match u32::from_str(query_pairs.get("keyspace_id").unwrap()) {
+            Ok(id) => id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let table_id = match i64::from_str(query_pairs.get("table_id").unwrap()) {
+            Ok(id) => id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let resp = engine.collect_columnar_status(keyspace_id, table_id);
+        let resp_json = serde_json::to_string_pretty(&resp).unwrap();
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(resp_json))
+            .unwrap())
+    }
+
     // URI: /kvengine/snapshot/<shard_id>?start_ts=xxx&shard_ver=xxx
     // dump kvengine shard snapshot with start_ts
     async fn dump_kvengine_snapshot(
@@ -559,7 +584,13 @@ impl StatusServer {
         let mut res = match fut.await {
             Ok(res) => res,
             Err(e) => {
-                let err_msg = format!("{} check leader channel error: {:?}", shard_id, e);
+                let err_msg = format!(
+                    "{}:{}:{} check leader channel error: {:?}",
+                    engine.get_engine_id(),
+                    shard_id,
+                    shard_ver,
+                    e
+                );
                 error!("{}", err_msg);
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
@@ -601,7 +632,7 @@ impl StatusServer {
                     return Ok(make_ok_response(body));
                 }
                 let mem_data = snap_access.build_mem_data(&outer_ranges, start_ts);
-                let (_, snap_data) = shard.new_snap_access().marshal(
+                let (_, snap_data) = snap_access.marshal(
                     &[(shard.outer_start.clone(), shard.outer_end.clone())],
                     false,
                     false,
@@ -857,6 +888,10 @@ impl StatusServer {
         Ok(match future.await {
             Ok(resp) => match resp {
                 Ok(chunk) => Response::builder().body(Body::from(chunk)).unwrap(),
+                Err(Error::WalEpochOverwritten { epoch_id }) => make_response(
+                    StatusCode::GONE,
+                    format!("WAL epoch {epoch_id} is overwritten"),
+                ),
                 Err(err) => {
                     error!("rfengine_wal_chunk error: {}", err);
                     make_response(StatusCode::BAD_REQUEST, format!("bad request {}", err))
@@ -1171,7 +1206,7 @@ impl StatusServer {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
             if let Some(file_type_str) = query_pairs.get("file_type") {
-                return file_type_str.as_ref().into();
+                return file_type_str.as_ref().try_into().unwrap_or(FileType::Sst);
             }
         }
         FileType::Sst
@@ -1863,6 +1898,8 @@ impl StatusServer {
                             (Method::GET, path) if path.starts_with("/kvengine") => {
                                 if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, engine, router).await
+                                } else if path.starts_with("/kvengine/columnar_status") {
+                                    Self::collect_columnar_status(req, engine).await
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, engine).await
                                 } else {
@@ -2027,10 +2064,11 @@ fn tls_incoming(
             };
             match tokio_openssl::SslStream::new(ssl, stream) {
                 Ok(mut ssl_stream) => match Pin::new(&mut ssl_stream).accept().await {
-                    Err(_) => {
+                    Err(e) => {
                         error!(
                             "Status server error: TLS handshake error";
-                            "remote_addr" => ssl_stream.get_ref().remote_addr()
+                            "remote_addr" => ssl_stream.get_ref().remote_addr(),
+                            "err" => e.to_string()
                         );
                         continue;
                     },

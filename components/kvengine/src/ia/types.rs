@@ -1,8 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-// TODO: remote this
-#![allow(dead_code)]
-
 use std::{fmt, hash::Hash, ops, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
@@ -12,7 +9,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
     dfs::FileType,
-    ia::{queue::FifoItemPos, util::LocalStore},
+    ia::util::LocalStore,
     table::{Error, Result},
 };
 
@@ -37,7 +34,7 @@ impl FileSegmentIdent {
         self.end_off - self.start_off
     }
 
-    pub(crate) fn local_filename(&self) -> String {
+    pub fn local_filename(&self) -> String {
         format!("{}-{}-{}.seg", self.file_id, self.start_off, self.end_off)
     }
 
@@ -71,55 +68,54 @@ impl fmt::Debug for FileSegmentIdent {
     }
 }
 
-/// The status of a file segment to indicate whether it's cached (in local
-/// disk/memory).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FileSegmentStatus {
-    pub cached: bool,
+#[derive(Clone)]
+pub enum FileSegmentData {
+    InMem(Bytes),
+    InStore,
 }
 
-pub(crate) type FileSegmentGuard = OwnedMutexGuard<FileSegmentStatus>;
-
-/// The information of a file segment in the queue.
-#[derive(Debug, Default)]
-pub(crate) struct FileSegmentQueueInfo {
-    pub(crate) freq: u8,
-    pub(crate) pos: FifoItemPos,
-}
-
-pub(crate) type FileSegmentQueueGuard = OwnedMutexGuard<FileSegmentQueueInfo>;
-
-#[derive(Clone, Default)]
-pub(crate) struct FileSegmentInfo {
-    // Used to block concurrent operations on the same local file/memory.
-    status: Arc<Mutex<FileSegmentStatus>>,
-
-    queue_info: Arc<Mutex<FileSegmentQueueInfo>>,
-}
-
-impl fmt::Debug for FileSegmentInfo {
+impl fmt::Debug for FileSegmentData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut de = f.debug_struct("FileSegmentInfo");
-        if let Ok(queue_info) = self.queue_info.try_lock() {
-            de.field("queue_info", &queue_info);
-        } else {
-            de.field("queue_info", &"<locked>");
+        match self {
+            Self::InMem(_) => write!(f, "InMem"),
+            Self::InStore => write!(f, "InStore"),
         }
-        de.finish()
     }
 }
 
-impl FileSegmentInfo {
-    pub(crate) async fn lock(&self) -> FileSegmentGuard {
-        self.status.clone().lock_owned().await
-    }
-
-    pub(crate) async fn lock_queue_info(&self) -> FileSegmentQueueGuard {
-        self.queue_info.clone().lock_owned().await
-    }
+lazy_static::lazy_static! {
+    pub static ref FILE_SEGMENT_DATA_IN_MEMORY: FileSegmentData = FileSegmentData::InMem(Bytes::new());
 }
 
 #[derive(Default)]
+pub(crate) struct LocalSegmentMap {
+    core: DashMap<FileSegmentIdent, FileSegmentData>,
+}
+
+impl ops::Deref for LocalSegmentMap {
+    type Target = DashMap<FileSegmentIdent, FileSegmentData>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl LocalSegmentMap {
+    #[inline]
+    pub(crate) fn get_segment(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        self.core.get(ident).map(|x| x.value().clone())
+    }
+
+    #[inline]
+    pub(crate) fn set_segment_data(
+        &self,
+        ident: FileSegmentIdent,
+        segment_data: FileSegmentData,
+    ) -> Option<FileSegmentData> {
+        self.core.insert(ident, segment_data)
+    }
+}
+
 pub(crate) struct GuardMap<K: Eq + Hash, V> {
     core: DashMap<K, Arc<Mutex<V>>>,
 }
@@ -135,22 +131,33 @@ where
     }
 }
 
-impl<K, V> GuardMap<K, V>
+impl<K, V> Default for GuardMap<K, V>
 where
     K: Eq + Hash,
+{
+    fn default() -> Self {
+        Self {
+            core: DashMap::default(),
+        }
+    }
+}
+
+impl<K, V> GuardMap<K, V>
+where
+    K: Eq + Hash + Clone + fmt::Debug,
     V: Default,
 {
     pub(crate) async fn get_locked(&self, key: K) -> OwnedMutexGuard<V> {
         match self.core.entry(key) {
             Entry::Occupied(entry) => {
-                let value = entry.get().clone();
+                let mutex = entry.get().clone();
                 drop(entry);
-                value.lock_owned().await
+                mutex.lock_owned().await
             }
             Entry::Vacant(entry) => {
-                let value = Arc::new(Mutex::new(Default::default()));
-                let guard = value.clone().try_lock_owned().unwrap();
-                entry.insert(value);
+                let mutex = Arc::new(Mutex::new(Default::default()));
+                let guard = mutex.clone().try_lock_owned().unwrap();
+                entry.insert(mutex);
                 guard
             }
         }
@@ -162,8 +169,8 @@ const FOOTER_INFO_VER: u8 = 0;
 /// It's a hint for the footer length which should be enough for most cases.
 const FOOTER_LEN_HINT: u64 = 64;
 
-#[derive(PartialEq, Debug)]
-pub(crate) struct FooterInfo {
+#[derive(PartialEq, Debug, Clone)]
+pub struct FooterInfo {
     pub(crate) file_id: u64,
     pub(crate) ftype: FileType,
     pub(crate) file_total_size: u64,
@@ -171,13 +178,16 @@ pub(crate) struct FooterInfo {
 
 impl FooterInfo {
     pub(crate) async fn read_from_local(
-        store: Arc<dyn LocalStore>,
+        store: &dyn LocalStore,
         file_id: u64,
     ) -> Result<(Self, Bytes)> {
         let mut data = Vec::with_capacity(FOOTER_LEN_HINT as usize);
-        store
+        let res = store
             .read_all(file_id, &Self::local_filename(file_id), &mut data)
             .await?;
+        if res.is_none() {
+            return Err(Error::IaMgr(format!("footer not found: {file_id}")));
+        }
         let data = Bytes::from(data);
 
         // ver + ftype + total_size
@@ -186,13 +196,13 @@ impl FooterInfo {
         let mut header = data.as_ref();
         let ver = header.get_u8();
         if ver != FOOTER_INFO_VER {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "invalid footer version, expect {}, got {}, file_id {}, data {:?}",
                 FOOTER_INFO_VER, ver, file_id, data
             )));
         }
         let Some(ftype) = FileType::from_u8(header.get_u8()) else {
-            return Err(Error::Other(format!(
+            return Err(Error::IaMgr(format!(
                 "invalid file type, file_id {}, data {:?}",
                 file_id, data
             )));
@@ -207,11 +217,7 @@ impl FooterInfo {
         Ok((footer_info, footer))
     }
 
-    pub(crate) async fn save_to_local(
-        &self,
-        store: Arc<dyn LocalStore>,
-        footer: &[u8],
-    ) -> Result<()> {
+    pub(crate) async fn save_to_local(&self, store: &dyn LocalStore, footer: &[u8]) -> Result<()> {
         // ver + ftype + total_size + footer
         let mut data = Vec::with_capacity(U8_SIZE + U8_SIZE + U64_SIZE + footer.len());
         data.put_u8(FOOTER_INFO_VER);
@@ -228,14 +234,15 @@ impl FooterInfo {
             .await
     }
 
-    fn local_filename(file_id: u64) -> String {
-        format!("{}.footer", file_id)
+    pub(crate) async fn drop_from_local(
+        file_id: u64,
+        store: &dyn LocalStore,
+    ) -> Result<Option<()>> {
+        store.remove(file_id, &Self::local_filename(file_id)).await
     }
 
-    pub(crate) fn parse_local_filename(filename: &str) -> Option<u64> {
-        filename
-            .strip_suffix(".footer")
-            .and_then(|s| s.parse().ok())
+    pub fn local_filename(file_id: u64) -> String {
+        format!("{}.footer", file_id)
     }
 }
 
@@ -283,7 +290,6 @@ mod tests {
     #[tokio::test]
     async fn test_footer_info() {
         assert_eq!(FooterInfo::local_filename(1), "1.footer");
-        assert_eq!(FooterInfo::parse_local_filename("1.footer"), Some(1));
 
         let store = Arc::new(LocalMemoryStore::default());
         let footer_info = FooterInfo {
@@ -293,11 +299,13 @@ mod tests {
         };
         let footer = b"footer";
         footer_info
-            .save_to_local(store.clone(), footer)
+            .save_to_local(store.as_ref(), footer)
             .await
             .unwrap();
 
-        let (footer_info1, footer1) = FooterInfo::read_from_local(store, 1).await.unwrap();
+        let (footer_info1, footer1) = FooterInfo::read_from_local(store.as_ref(), 1)
+            .await
+            .unwrap();
         assert_eq!(footer_info, footer_info1);
         assert_eq!(footer, footer1.as_ref());
     }
