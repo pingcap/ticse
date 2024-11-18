@@ -1069,16 +1069,14 @@ pub(crate) mod test_util {
         (build_test_table_with_kvs(&kvs).await, kvs)
     }
 
+    // `kvs` must be sorted by key.
     #[maybe_async::both]
-    pub(crate) async fn create_multi_version_sst(
-        mut kvs: Vec<(String, String)>,
-    ) -> (SsTable, usize) {
+    pub(crate) async fn create_multi_version_sst(kvs: &[(String, String)]) -> (SsTable, usize) {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
-        kvs.sort_by(|a, b| a.0.cmp(&b.0));
         let mut all_cnt = kvs.len();
         let meta = 0u8;
-        for (k, v) in &kvs {
+        for (k, v) in kvs {
             let val_buf = Value::encode_buf(meta, &[0], 9, v.as_bytes());
             sst_builder.add(
                 InnerKey::from_inner_buf(k.as_bytes()),
@@ -1383,7 +1381,7 @@ mod tests {
     async fn test_iterate_multi_version() {
         let num = 4000;
         let kvs = generate_key_values("key", num);
-        let (t, all_cnt) = create_multi_version_sst(kvs).await;
+        let (t, all_cnt) = create_multi_version_sst(&kvs).await;
         let mut it = t.new_iterator(false, true).await;
         let mut it_cnt = 0;
         let mut last_key = BytesMut::new();
@@ -1477,7 +1475,7 @@ mod tests {
     #[maybe_async::test]
     async fn test_reset_old_block_iter() {
         let kvs = generate_key_values("key", 10);
-        let (t, _) = create_multi_version_sst(kvs.clone()).await;
+        let (t, _) = create_multi_version_sst(&kvs).await;
         let mut it = t.new_iterator(false, true).await;
 
         for (k, _) in kvs {
@@ -1508,7 +1506,7 @@ mod tests {
         // No more version.
         {
             let kvs = generate_key_values("key", 10);
-            let (t, _) = create_multi_version_sst_async(kvs).await;
+            let (t, _) = create_multi_version_sst_async(&kvs).await;
             let mut it = t.new_iterator_async(false, true).await;
             it.rewind_async().await;
             while next_version_async!(it) {}

@@ -341,7 +341,7 @@ mod tests {
             let mut tables = Vec::with_capacity(kvs_vec.len());
             let mut vers_cnt = Vec::with_capacity(kvs_vec.len());
             for kvs in kvs_vec {
-                let (t, ver_cnt) = create_multi_version_sst(kvs.clone());
+                let (t, ver_cnt) = create_multi_version_sst(&kvs);
                 tables.push(t);
                 vers_cnt.push(ver_cnt);
                 total_kvs.extend(kvs);
@@ -365,7 +365,7 @@ mod tests {
             let mut tables = Vec::with_capacity(kvs_vec.len());
             let mut vers_cnt = Vec::with_capacity(kvs_vec.len());
             for kvs in kvs_vec {
-                let (t, ver_cnt) = block_on(create_multi_version_sst_async(kvs.clone()));
+                let (t, ver_cnt) = block_on(create_multi_version_sst_async(&kvs));
                 tables.push(t);
                 vers_cnt.push(ver_cnt);
                 total_kvs.extend(kvs);
