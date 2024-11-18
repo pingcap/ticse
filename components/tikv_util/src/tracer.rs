@@ -118,6 +118,12 @@ impl Tracer {
             Entry::Occupied(e) => {
                 let previous = e.get();
                 if !previous.is_match(&action) {
+                    error!(
+                        "mem table action mismatch, region {}, log_idx {}, previous {:?}, incoming {:?}",
+                        region_id, log_idx, previous, action
+                    );
+                    drop(e);
+
                     let actions = self.get_mem_table_actions(region_id);
                     info!("mem table actions: region {}: {:?}", region_id, actions);
 
@@ -131,10 +137,7 @@ impl Tracer {
                     }
                     info!("raft log incoming: {}", hex_encode(raft_log));
 
-                    panic!(
-                        "mem table action mismatch, region {}, log_idx {}, previous {:?}, incoming {:?}",
-                        region_id, log_idx, previous, action
-                    );
+                    panic!("mem table action mismatch");
                 }
             }
             Entry::Vacant(e) => {
