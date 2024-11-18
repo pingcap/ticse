@@ -143,11 +143,6 @@ impl Engine {
             mem_table.size(),
             force,
         );
-        #[cfg(feature = "debug-trace")]
-        if !self.opts.for_restore {
-            trace_switch_mem_table(shard, &mem_table);
-        }
-
         let props = shard.properties.to_pb(shard.id);
         mem_table.set_properties(props);
     }
@@ -387,20 +382,4 @@ fn trace_write_mem_table(
         txn_files_size: mem_tbl.txn_files_size(),
     };
     TRACER.trace_mem_table(shard.id, log_idx, action, raft_log);
-}
-
-#[cfg(feature = "debug-trace")]
-fn trace_switch_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable) {
-    use tikv_util::tracer::{MemTableAction, TRACER};
-
-    let log_idx = mem_tbl
-        .get_version()
-        .saturating_sub(shard.get_base_version());
-    let action = MemTableAction::Switch {
-        store_id: shard.engine_id,
-        mem_tbl_ver: mem_tbl.get_version(),
-        mem_tbl_size: mem_tbl.size(),
-        txn_files_size: mem_tbl.txn_files_size(),
-    };
-    TRACER.trace_mem_table(shard.id, log_idx, action, &[]);
 }
