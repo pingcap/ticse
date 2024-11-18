@@ -724,7 +724,7 @@ impl Applier {
             }
             _ => panic!("unknown custom log type"),
         }
-        let mem_table_size = ctx.engine.write(wb);
+        let mem_table_size = ctx.engine.write(wb, cl.get_raw());
         wb.reset();
         let mem_states = self.mut_mem_table_state(engine);
         if mem_states.mem_table_size > 0 && mem_table_size == 0 {

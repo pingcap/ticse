@@ -152,7 +152,7 @@ impl Engine {
         mem_table.set_properties(props);
     }
 
-    pub fn write(&self, wb: &mut WriteBatch) -> u64 {
+    pub fn write(&self, wb: &mut WriteBatch, _cl: &[u8]) -> u64 {
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
@@ -253,7 +253,7 @@ impl Engine {
 
         #[cfg(feature = "debug-trace")]
         if !self.opts.for_restore {
-            trace_write_mem_table(&shard, &mem_tbl, wb.sequence);
+            trace_write_mem_table(&shard, &mem_tbl, wb.sequence, _cl);
         }
 
         let size = mem_tbl.size();
@@ -373,15 +373,20 @@ impl Engine {
 }
 
 #[cfg(feature = "debug-trace")]
-fn trace_write_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable, log_idx: u64) {
+fn trace_write_mem_table(
+    shard: &Shard,
+    mem_tbl: &memtable::CfTable,
+    log_idx: u64,
+    raft_log: &[u8],
+) {
     use tikv_util::tracer::{MemTableAction, TRACER};
 
     let action = MemTableAction::Write {
-        log_idx,
+        store_id: shard.engine_id,
         mem_tbl_size: mem_tbl.size(),
         txn_files_size: mem_tbl.txn_files_size(),
     };
-    TRACER.trace_mem_table(shard.id, shard.engine_id, action);
+    TRACER.trace_mem_table(shard.id, log_idx, action, raft_log);
 }
 
 #[cfg(feature = "debug-trace")]
@@ -392,10 +397,10 @@ fn trace_switch_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable) {
         .get_version()
         .saturating_sub(shard.get_base_version());
     let action = MemTableAction::Switch {
-        log_idx,
+        store_id: shard.engine_id,
         mem_tbl_ver: mem_tbl.get_version(),
         mem_tbl_size: mem_tbl.size(),
         txn_files_size: mem_tbl.txn_files_size(),
     };
-    TRACER.trace_mem_table(shard.id, shard.engine_id, action);
+    TRACER.trace_mem_table(shard.id, log_idx, action, &[]);
 }
