@@ -69,7 +69,7 @@ impl CtlContext {
     pub fn get_tikv_stores(&self, exclude_store_arg: &str) -> Vec<Store> {
         let excludes: Vec<u64> = exclude_store_arg
             .split(',')
-            .map(|x| x.parse().expect("invalid store id"))
+            .filter_map(|x| x.parse().ok())
             .collect();
         let mut stores =
             native_br::common::get_all_stores_except_tiflash(self.pd_client.as_ref()).unwrap();
