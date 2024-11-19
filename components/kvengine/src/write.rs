@@ -41,7 +41,8 @@ impl Default for WriteBatch {
 }
 
 impl WriteBatch {
-    pub fn new(shard_id: u64, inner_key_off: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(shard_id: u64, inner_key_off: usize) -> Self {
         let mut wb = Self::default();
         wb.shard_id = shard_id;
         wb.inner_key_off = inner_key_off;
