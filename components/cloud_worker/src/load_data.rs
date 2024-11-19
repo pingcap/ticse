@@ -341,7 +341,7 @@ impl LoadDataManager {
             self.ended_tasks.clone(),
         );
 
-        if !self.config.enable_check_point {
+        if !self.config.enable_checkpoint {
             return;
         }
         // recover tasks from checkpoint files

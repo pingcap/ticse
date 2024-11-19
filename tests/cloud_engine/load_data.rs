@@ -96,13 +96,14 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
     // Init task.
     // Total data size is about 1.3MB = 10000 * (23 + 120)
     let load_data_config = LoadDataConfig {
+        worker_count: 1,
         max_in_mem_size: 1024, // 1KB
         flush_batch_size: 512,
         block_size: 1024,
         sst_file_size: 4 * 1024,
         region_size: 16 * 1024,
         coarse_split_size: 128 * 1024,
-        enable_check_point: false,
+        enable_checkpoint: false,
         rg_config: None,
         checksum_type: ChecksumType::Crc32,
     };
@@ -258,13 +259,14 @@ fn test_load_data_overlap() {
     client.split_keyspace(KEYSPACE_ID);
 
     let load_data_config = LoadDataConfig {
+        worker_count: 1,
         max_in_mem_size: 1024, // 1KB
         flush_batch_size: 512,
         block_size: 1024,
         sst_file_size: 4 * 1024,
         region_size: 16 * 1024,
         coarse_split_size: 128 * 1024,
-        enable_check_point: false,
+        enable_checkpoint: false,
         rg_config: None,
         checksum_type: ChecksumType::Crc32,
     };

@@ -64,6 +64,7 @@ const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECK_POINT: bool = false;
+const DEFAULT_WORKER_COUNT: usize = 8;
 
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 pub const FLUSH_FILE_CONCURRENCY: usize = 8;
@@ -181,13 +182,14 @@ pub struct LoadTaskStates {
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct LoadDataConfig {
+    pub worker_count: usize,
     pub max_in_mem_size: usize,
     pub flush_batch_size: usize,
     pub block_size: usize,
     pub sst_file_size: usize,
     pub region_size: usize,
     pub coarse_split_size: usize,
-    pub enable_check_point: bool,
+    pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
 }
@@ -195,13 +197,14 @@ pub struct LoadDataConfig {
 impl Default for LoadDataConfig {
     fn default() -> Self {
         Self {
+            worker_count: DEFAULT_WORKER_COUNT,
             max_in_mem_size: DEFAULT_MAX_IN_MEM_SIZE,
             flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE,
             block_size: DEFAULT_BLOCK_SIZE,
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
-            enable_check_point: DEFAULT_ENABLE_CHECK_POINT,
+            enable_checkpoint: DEFAULT_ENABLE_CHECK_POINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
         }
@@ -334,6 +337,11 @@ impl LoadTaskScheduler {
     pub(crate) fn add_flushed_files(&self, n: usize) {
         let mut states = self.states.write().unwrap();
         states.flushed_files += n;
+    }
+
+    pub(crate) fn add_created_files(&self, n: usize) {
+        let mut states = self.states.write().unwrap();
+        states.created_files += n;
     }
 
     pub(crate) fn set_flushed_files(&self, flushed_files: usize) {
@@ -1513,7 +1521,7 @@ impl LoadTaskWorker {
                 self.scheduler.cancel(format!("{:?}", err))
             }
         } else {
-            if !self.config.enable_check_point {
+            if !self.config.enable_checkpoint {
                 return;
             }
 

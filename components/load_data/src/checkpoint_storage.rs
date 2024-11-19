@@ -252,7 +252,7 @@ impl LoadDataCheckpointCtx {
         self.task_id.clone()
     }
 
-    pub fn get_kvpair_worker_ctx(&mut self, worker_id: u64) -> &KvPairsWorkerCtx {
+    pub fn get_kvpairs_worker_ctx(&mut self, worker_id: u64) -> &KvPairsWorkerCtx {
         self.kvpairs_workers_ctx.entry(worker_id).or_default()
     }
 
@@ -312,11 +312,12 @@ impl LocalFileCheckpointStorage {
     }
 
     pub fn clean_checkpoint_data(&self) {
+        let task_id = self.checkpoint_ctx.task_id.clone();
         let file_path = self.get_file_path();
-        info!("remove checkpoint data :{:?}", file_path);
-        if let Err(e) = fs::remove_file(file_path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                error!("failed to delete checkpoint file: {}", e);
+        info!("{} remove checkpoint data {:?}", task_id, file_path);
+        if let Err(err) = fs::remove_file(file_path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                error!("{} failed to delete checkpoint file: {}", task_id, err);
             }
         }
     }

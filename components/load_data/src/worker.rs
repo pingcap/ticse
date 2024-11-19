@@ -88,20 +88,24 @@ pub struct KvPairsWorker {
     task_ctx: TaskContext,
     l0_data_dir: PathBuf,
     l1_data_dir: PathBuf,
+
     kv_pairs: Vec<KvPair>,
     in_mem_size: usize,
-    l0_file_idx: usize,
     l1_file_idx: usize,
-    l0_file_metas: Vec<FileMeta>,
-    l1_file_metas: Vec<FileMeta>,
-    dup_entries: Vec<DuplicateEntry>,
     flush_file_errs: Vec<Error>,
+    unhandled_flush_files: Vec<UnhandledFlushFile>,
+
     scheduler: LoadTaskScheduler,
     receiver: Receiver<KvPairsWorkerMsg>,
-    unhandled_flush_files: Vec<UnhandledFlushFile>,
     file_tx: Sender<Result<UnhandledFlushFile>>,
     file_rx: Receiver<Result<UnhandledFlushFile>>,
     checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
+
+    // the following fields need to be persisted
+    l0_file_idx: usize,
+    l0_file_metas: Vec<FileMeta>,
+    l1_file_metas: Vec<FileMeta>,
+    dup_entries: Vec<DuplicateEntry>,
     key_comm_prefix: Vec<u8>,
     handled_chunk_ids: HashMap<u64, u64>,
     flushed_chunk_ids: HashMap<u64, u64>,
@@ -120,7 +124,7 @@ impl KvPairsWorker {
         let mut checkpoint_guard = checkpoint_store.lock().unwrap();
         let worker_ctx = checkpoint_guard
             .checkpoint_ctx
-            .get_kvpair_worker_ctx(worker_id);
+            .get_kvpairs_worker_ctx(worker_id);
 
         let l0_file_metas = worker_ctx.l0_file_metas.clone();
         let l0_file_idx = l0_file_metas.len();
@@ -177,7 +181,7 @@ impl KvPairsWorker {
     pub fn run(&mut self) {
         self.init_task_dir();
         info!(
-            "{} run kvpairs worker-{}, key comm prefix: {:?}, l0 file idx: {}, l0 file meta count: {}, l1 file meta count: {}, duplicated entry count: {}",
+            "{} run kvpairs worker-{}, key comm prefix: {:?}, l0 file idx: {}, l0 file metas: {}, l1 file metas: {}, duplicated entries: {}",
             self.task_ctx.task_id,
             self.worker_id,
             self.key_comm_prefix,
@@ -199,13 +203,16 @@ impl KvPairsWorker {
                             "{} worker-{} failed to handle add chunk, error: {:?}",
                             self.task_ctx.task_id, self.worker_id, err
                         );
-                        self.scheduler.cancel(err.to_string());
+                        self.scheduler.cancel(format!(
+                            "{} worker-{} error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        ));
                         if self.l0_file_idx > self.flush_file_errs.len() + self.l0_file_metas.len()
                         {
                             let recv_count = self.l0_file_idx
-                                - self.flush_file_errs.len()
                                 - self.l0_file_metas.len()
-                                - self.flush_file_errs.len();
+                                - self.flush_file_errs.len()
+                                - self.unhandled_flush_files.len();
                             let _ = self.recv_flush_file(recv_count);
                         }
                     }
@@ -227,13 +234,27 @@ impl KvPairsWorker {
                                 "{} worker-{} failed to collect file metas, error: {:?}",
                                 self.task_ctx.task_id, self.worker_id, err
                             );
+                            self.scheduler.cancel(format!(
+                                "{} worker-{} error: {:?}",
+                                self.task_ctx.task_id, self.worker_id, err
+                            ));
                             cb((vec![], vec![], vec![]));
-                            self.scheduler.cancel(err.to_string());
                         }
                     }
                 }
                 KvPairsWorkerMsg::Cleanup => {
-                    // TODO: clean data dir
+                    if let Err(err) = fs::remove_dir_all(&self.l0_data_dir) {
+                        error!(
+                            "{} worker-{} failed to data dir {:?}, error {:?}",
+                            self.task_ctx.task_id, self.worker_id, self.l0_data_dir, err
+                        );
+                    }
+                    if let Err(err) = fs::remove_dir_all(&self.l1_data_dir) {
+                        error!(
+                            "{} worker-{} failed to data dir {:?}, error {:?}",
+                            self.task_ctx.task_id, self.worker_id, self.l0_data_dir, err
+                        );
+                    }
                     return;
                 }
             }
@@ -243,13 +264,20 @@ impl KvPairsWorker {
     fn init_task_dir(&mut self) {
         if !self.l0_data_dir.is_dir() {
             if let Err(err) = fs::create_dir_all(&self.l0_data_dir) {
-                self.scheduler
-                    .cancel(format!("worker-{} error: {:?}", self.worker_id, err));
+                error!(
+                    "{} worker-{} failed to create dir {:?}, error {:?}",
+                    self.task_ctx.task_id, self.worker_id, self.l0_data_dir, err
+                );
+                self.scheduler.cancel(format!(
+                    "{} worker-{} error: {:?}",
+                    self.task_ctx.task_id, self.worker_id, err
+                ));
                 return;
             }
         }
 
-        // cleaup l1 data after restart
+        // If load data worker restarts during the building l1 files phase, should clean
+        // up the previously created files after restarting.
         if self.l1_file_metas.is_empty() {
             if let Err(err) = fs::remove_dir_all(&self.l1_data_dir) {
                 error!(
@@ -260,8 +288,14 @@ impl KvPairsWorker {
         }
 
         if let Err(err) = fs::create_dir_all(&self.l1_data_dir) {
-            self.scheduler
-                .cancel(format!("worker-{} error: {:?}", self.worker_id, err));
+            error!(
+                "{} worker-{} failed to create dir {:?}, error {:?}",
+                self.task_ctx.task_id, self.worker_id, self.l1_data_dir, err
+            );
+            self.scheduler.cancel(format!(
+                "{} worker-{} error: {:?}",
+                self.task_ctx.task_id, self.worker_id, err
+            ));
         }
     }
 
@@ -292,7 +326,7 @@ impl KvPairsWorker {
         };
         if self.scheduler.is_canceled() {
             warn!(
-                "{} is canceled, worker-{} skip add chunk {}",
+                "{} is canceled, worker-{} skip chunk {}",
                 self.task_ctx.task_id, self.worker_id, chunk_id
             );
             cb(put_chunk_res);
@@ -300,7 +334,7 @@ impl KvPairsWorker {
         }
         if self.scheduler.is_finished() {
             warn!(
-                "{} is finished, worker-{} skip add chunk {}",
+                "{} is finished, worker-{} skip chunk {}",
                 self.task_ctx.task_id, self.worker_id, chunk_id
             );
             cb(put_chunk_res);
@@ -309,7 +343,7 @@ impl KvPairsWorker {
 
         if chunk_data.is_empty() {
             warn!(
-                "{} worker-{} skip add chunk, chunk {} is empty for writer {}",
+                "{} worker-{} skip chunk, chunk {} is empty for writer {}",
                 self.task_ctx.task_id, self.worker_id, chunk_id, writer_id
             );
             cb(put_chunk_res);
@@ -357,13 +391,14 @@ impl KvPairsWorker {
             let outer_key_prefix = key.slice(..inner_key_off);
             if outer_key_prefix.chunk() != self.task_ctx.outer_key_prefix.as_slice() {
                 let err_msg = format!(
-                    "{} worker-{} chunk data key prefix inconsistent, first chunk: {:?}, chunk: {:?}",
-                    self.task_ctx.task_id,
-                    self.worker_id,
+                    "key prefix inconsistent, first key: {:?}, current key: {:?}",
                     self.task_ctx.outer_key_prefix,
                     outer_key_prefix.chunk()
                 );
-                error!("{}", err_msg);
+                error!(
+                    "{} worker-{} {}",
+                    self.task_ctx.task_id, self.worker_id, err_msg
+                );
                 return Err(Error::CheckError(err_msg));
             }
 
@@ -383,8 +418,7 @@ impl KvPairsWorker {
                 self.recv_flush_file(1)?;
             }
         }
-        self.try_recv_flush_file()?;
-        Ok(())
+        self.try_recv_flush_file()
     }
 
     fn l0_file_path(&self, file_idx: usize) -> PathBuf {
@@ -446,7 +480,6 @@ impl KvPairsWorker {
 
             file_metas.push(unhandled_flush_file.file_meta);
         }
-        self.scheduler.add_flushed_files(need_handled);
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.update_l0_flushed_info(
@@ -455,6 +488,7 @@ impl KvPairsWorker {
             file_metas.clone(),
             last_key_comm_prefix.clone(),
         )?;
+        self.scheduler.add_flushed_files(need_handled);
 
         self.flushed_chunk_ids = handled_chunk_ids;
         self.key_comm_prefix = last_key_comm_prefix;
@@ -474,7 +508,7 @@ impl KvPairsWorker {
     ) {
         if self.scheduler.is_canceled() {
             warn!(
-                "{} is canceled, worker-{} skip flush",
+                "{} is canceled, worker-{} skip flushing",
                 self.task_ctx.task_id, self.worker_id
             );
             let flush_result = FlushResult {
@@ -489,7 +523,7 @@ impl KvPairsWorker {
 
         if self.scheduler.is_finished() {
             warn!(
-                "{} is finished, worker-{} skip flush",
+                "{} is finished, worker-{} skip flushing",
                 self.task_ctx.task_id, self.worker_id
             );
             let flush_result = FlushResult {
@@ -515,7 +549,12 @@ impl KvPairsWorker {
                         "{} worker-{} failed to flush {:?}",
                         self.task_ctx.task_id, self.worker_id, err
                     );
-                    self.scheduler.cancel(err.to_string());
+                    self.scheduler.cancel(format!(
+                        "{} worker-{} error: {:?}",
+                        self.task_ctx.task_id,
+                        self.worker_id,
+                        err.to_string()
+                    ));
                     let flush_result = FlushResult {
                         flushed_chunk_ids: HashMap::new(),
                         canceled: true,
@@ -545,7 +584,7 @@ impl KvPairsWorker {
 
         if self.l0_file_metas.len() + self.flush_file_errs.len() >= file_count {
             info!(
-                "{} worker-{} has flushed file count {}",
+                "{} worker-{} has flushed files {}",
                 self.task_ctx.task_id, self.worker_id, file_count
             );
             let flush_result = FlushResult {
@@ -571,11 +610,7 @@ impl KvPairsWorker {
             self.flush_mem_buf();
         }
 
-        self.try_recv_flush_file()?;
-        if !self.flush_file_errs.is_empty() {
-            return Err(self.flush_file_errs.pop().unwrap());
-        }
-        Ok(())
+        self.try_recv_flush_file()
     }
 
     fn recv_flush_file(&mut self, mut recv_count: usize) -> Result<()> {
@@ -602,17 +637,32 @@ impl KvPairsWorker {
     ) -> Result<(Vec<FileMeta>, Vec<DuplicateEntry>)> {
         if self.scheduler.is_canceled() {
             warn!(
-                "{} is canceled, worker-{} skip to collect file meats",
+                "{} is canceled, worker-{} skip collecting file meats",
                 self.task_ctx.task_id, self.worker_id,
             );
             return Ok((vec![], vec![]));
         }
         if self.scheduler.is_finished() {
             warn!(
-                "{} is finished, worker-{} skip to collect file meats",
+                "{} is finished, worker-{} skip collecting file meats",
                 self.task_ctx.task_id, self.worker_id,
             );
             return Ok((vec![], vec![]));
+        }
+
+        if !self.kv_pairs.is_empty() || self.l0_file_metas.len() < self.l0_file_idx {
+            error!(
+                "{} worker-{} has {} not yet flushed kv pairs, {} unhandled files",
+                self.task_ctx.task_id,
+                self.worker_id,
+                self.kv_pairs.len(),
+                self.l0_file_idx - self.l0_file_metas.len()
+            );
+            return Err(Error::CheckError(format!(
+                "has {} not yet flushed kv pairs, {} unhandled files",
+                self.kv_pairs.len(),
+                self.l0_file_idx - self.l0_file_metas.len()
+            )));
         }
 
         if skip_sort {
@@ -626,26 +676,9 @@ impl KvPairsWorker {
             ));
         }
 
-        if !self.kv_pairs.is_empty() || self.l0_file_metas.len() < self.l0_file_idx {
-            error!(
-                "{} worker-{} has {} not yet flushed kv pairs, {} unhandled files",
-                self.task_ctx.task_id,
-                self.worker_id,
-                self.kv_pairs.len(),
-                self.l0_file_idx - self.l0_file_metas.len()
-            );
-            return Err(Error::CheckError(format!(
-                "{} wokrer-{} has {} not yet flushed kv pairs, {} unhandled files",
-                self.task_ctx.task_id,
-                self.worker_id,
-                self.kv_pairs.len(),
-                self.l0_file_idx - self.l0_file_metas.len()
-            )));
-        }
-
         if self.l0_file_metas.is_empty() {
             info!(
-                "{} worker-{} skip to sort empty data",
+                "{} worker-{} skip sorting empty data",
                 self.task_ctx.task_id, self.worker_id
             );
             return Ok((vec![], vec![]));
@@ -655,7 +688,7 @@ impl KvPairsWorker {
             "{} worker-{} start to sort with key common prefix: {:?}",
             self.task_ctx.task_id, self.worker_id, self.key_comm_prefix
         );
-        self.in_mem_size = 0;
+        let start = Instant::now();
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
@@ -674,17 +707,14 @@ impl KvPairsWorker {
         let mut kv_count = 0;
         let mut kv_size = 0;
         while merge_iter.valid() {
-            let (batch, cur_kv_count) =
+            let (batch, batch_kv_count) =
                 read_batch(&mut merge_iter, self.config.flush_batch_size, false)?;
-            if self.scheduler.is_canceled() {
-                break;
-            }
             if batch.is_empty() {
                 break;
             }
 
             kv_size += batch.len();
-            kv_count += cur_kv_count;
+            kv_count += batch_kv_count;
             batches.push(batch);
             if kv_size > self.config.max_in_mem_size {
                 self.flush_batches(
@@ -725,7 +755,6 @@ impl KvPairsWorker {
             match rx.recv().unwrap() {
                 Ok(l1_file) => {
                     self.l1_file_metas.push(l1_file);
-                    self.scheduler.add_created_files_count();
                 }
                 Err(err) => {
                     errs.push(err);
@@ -753,9 +782,12 @@ impl KvPairsWorker {
             self.l1_file_metas.clone(),
             self.dup_entries.clone(),
         )?;
+        self.scheduler.add_flushed_files(self.l1_file_metas.len());
         info!(
-            "{} worker-{} finish sorting",
-            self.task_ctx.task_id, self.worker_id
+            "{} worker-{} finish sorting, takes {:?}",
+            self.task_ctx.task_id,
+            self.worker_id,
+            start.saturating_elapsed(),
         );
 
         Ok((
@@ -766,8 +798,8 @@ impl KvPairsWorker {
 
     fn flush_mem_buf(&mut self) {
         info!(
-            "{} worker-{} flush to local file on in_mem_size {}",
-            self.task_ctx.task_id, self.worker_id, self.in_mem_size
+            "{} worker-{} flush to local file on in_mem_size {}, file index {}",
+            self.task_ctx.task_id, self.worker_id, self.in_mem_size, self.l0_file_idx,
         );
         let kv_pairs = mem::take(&mut self.kv_pairs);
         let kv_count = kv_pairs.len();
@@ -1007,6 +1039,7 @@ fn read_batch(
         let row_id = merge_iter.row_id();
         let row_id_len = row_id.len();
 
+        // TODO: split partition table
         if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
             return Ok((buf, kv_count));
         }
@@ -1043,8 +1076,11 @@ pub struct BuildingWorker {
     scheduler: LoadTaskScheduler,
     receiver: Receiver<BuildingWorkerMsg>,
     cached_file_ids: Vec<u64>,
+
     key_comm_prefix: Vec<u8>,
     checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
+
+    // the following fields need to be persisted
     sst_metas: Vec<SstMeta>,
     dup_entries: Vec<DuplicateEntry>,
     ingested: bool,
@@ -1089,7 +1125,7 @@ impl BuildingWorker {
 
     pub fn run(&mut self) {
         info!(
-            "{} run building worker-{}, key comm prefix: {:?}, sst meta count: {}, duplicated entry count: {}",
+            "{} run building worker-{}, key comm prefix: {:?}, sst metas: {}, duplicated entries: {}",
             self.task_ctx.task_id,
             self.worker_id,
             self.key_comm_prefix,
@@ -1133,14 +1169,14 @@ impl BuildingWorker {
     ) -> Result<Vec<DuplicateEntry>> {
         if self.scheduler.is_canceled() {
             warn!(
-                "{} is canceled, worker-{} skip to build sst files",
+                "{} is canceled, worker-{} skip building sst files",
                 self.task_ctx.task_id, self.worker_id,
             );
             return Ok(vec![]);
         }
         if self.scheduler.is_finished() {
             warn!(
-                "{} is finished, worker-{} skip to build sst files",
+                "{} is finished, worker-{} skip building sst files",
                 self.task_ctx.task_id, self.worker_id,
             );
             return Ok(vec![]);
@@ -1152,7 +1188,7 @@ impl BuildingWorker {
 
         if file_metas.is_empty() {
             info!(
-                "{} worker-{} skip to build empty data",
+                "{} worker-{} skip building empty data",
                 self.task_ctx.task_id, self.worker_id
             );
             let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
@@ -1162,12 +1198,14 @@ impl BuildingWorker {
 
         if self.sst_metas.is_empty() {
             self.build_sst(file_metas, first_key, last_key, compression_type)?;
-            let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-            checkpoint_guard.update_sst_metas(
-                self.worker_id,
-                self.sst_metas.clone(),
-                self.dup_entries.clone(),
-            )?;
+        }
+
+        if self.scheduler.is_canceled() {
+            warn!(
+                "{} is canceled, worker-{} skip ingesting sst files",
+                self.task_ctx.task_id, self.worker_id,
+            );
+            return Ok(vec![]);
         }
 
         let keyspace_id = if !self.sst_metas.is_empty() {
@@ -1217,8 +1255,8 @@ impl BuildingWorker {
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.set_ingested(self.worker_id)?;
         info!(
-            "{} worker-{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
-            self.task_ctx.task_id, self.worker_id, data_size, wru, keyspace_id
+            "{} worker-{} ingest successfully, data size: {}, kvs: {}, ru consumption: {}, keyspace id: {}",
+            self.task_ctx.task_id, self.worker_id, data_size, total_kvs, wru, keyspace_id
         );
         Ok(mem::take(&mut self.dup_entries))
     }
@@ -1234,9 +1272,10 @@ impl BuildingWorker {
         let readers = build_readers(task_ctx, file_metas, first_key, last_key);
 
         info!(
-            "{} worker-{} start build sst with key common prefix: {:?}",
+            "{} worker-{} start to build sst with key common prefix: {:?}",
             self.task_ctx.task_id, self.worker_id, self.key_comm_prefix
         );
+        let start = Instant::now();
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
@@ -1268,7 +1307,6 @@ impl BuildingWorker {
                     }
                     Ok(sst_meta) => {
                         self.sst_metas.push(sst_meta);
-                        self.scheduler.add_created_files_count();
                     }
                 }
             }
@@ -1277,14 +1315,13 @@ impl BuildingWorker {
             match rx.recv().unwrap() {
                 Err(err) => {
                     error!(
-                        "{} worker-{} create file failed {}",
+                        "{} worker-{} failed to create sst file, error: {}",
                         self.task_ctx.task_id, self.worker_id, err
                     );
                     errs.push(err);
                 }
                 Ok(sst_meta) => {
                     self.sst_metas.push(sst_meta);
-                    self.scheduler.add_created_files_count();
                 }
             }
         }
@@ -1302,9 +1339,20 @@ impl BuildingWorker {
             self.dup_entries = merge_iter.duplicated_entries;
         }
 
+        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        checkpoint_guard.update_sst_metas(
+            self.worker_id,
+            self.sst_metas.clone(),
+            self.dup_entries.clone(),
+        )?;
+        self.scheduler.add_created_files(self.sst_metas.len());
         info!(
-            "{} worker-{} finish building, sst meta count: {}, duplicated entry count: {} ",
-            self.task_ctx.task_id, self.worker_id, self.sst_metas.len(), self.dup_entries.len(),
+            "{} worker-{} finish building, sst metas: {}, duplicated entries: {}, takes {:?}",
+            self.task_ctx.task_id,
+            self.worker_id,
+            self.sst_metas.len(),
+            self.dup_entries.len(),
+            start.saturating_elapsed(),
         );
         Ok(())
     }
@@ -1325,7 +1373,7 @@ impl BuildingWorker {
                 }
                 Err(err) => {
                     error!(
-                        "{} worker0-{} failed to allocate file id from PD {:?}",
+                        "{} worker-{} failed to allocate file id from PD {:?}",
                         self.task_ctx.task_id, self.worker_id, err
                     );
                     std::thread::sleep(Duration::from_secs(1));
@@ -1356,7 +1404,7 @@ impl BuildingWorker {
 
         self.ctx.runtime.spawn(async move {
             info!(
-                "{} worker-{} start build sst file {}",
+                "{} worker-{} start to build sst file {}",
                 task_id, worker_id, file_id
             );
             let mut builder = Builder::new(
@@ -1421,12 +1469,13 @@ impl BuildingWorker {
             return Ok(());
         }
         info!(
-            "{} worker-{} start ingest, sst meta count: {}",
+            "{} worker-{} start to ingest, sst metas: {}",
             self.task_ctx.task_id,
             self.worker_id,
             sst_metas.len()
         );
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
+        let start = Instant::now();
         let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let coarse_split_keys = gen_split_keys(
@@ -1438,7 +1487,10 @@ impl BuildingWorker {
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
         if let Err(err) = result {
-            error!("{} scatter regions failed {:?}", self.task_ctx.task_id, err);
+            error!(
+                "{} worker-{} scatter regions failed {:?}",
+                self.task_ctx.task_id, self.worker_id, err
+            );
         }
         for i in 0..coarse_split_keys.len() - 1 {
             let mut encoded_start_key = coarse_split_keys[i].as_slice();
@@ -1460,8 +1512,10 @@ impl BuildingWorker {
             self.ingest_group(group_ssts)?;
         }
         info!(
-            "{} worker-{} finished ingest",
-            self.task_ctx.task_id, self.worker_id
+            "{} worker-{} finish ingesting, takes {:?}",
+            self.task_ctx.task_id,
+            self.worker_id,
+            start.saturating_elapsed()
         );
         Ok(())
     }

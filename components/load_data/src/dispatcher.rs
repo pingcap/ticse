@@ -34,7 +34,7 @@ pub struct Dispatcher {
     worker_count: u64,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
-    kv_pairs_worker_senders: HashMap<u64, Sender<KvPairsWorkerMsg>>,
+    kvpairs_worker_senders: HashMap<u64, Sender<KvPairsWorkerMsg>>,
     building_worker_senders: HashMap<u64, Sender<BuildingWorkerMsg>>,
     writer2worker: HashMap<u64, u64>,
     next_worker: u64,
@@ -50,28 +50,41 @@ impl Dispatcher {
         ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
                                                                    * Option<keyspace_id>) */
     ) -> Self {
-        let worker_count = 4_u64;
+        let worker_count = config.worker_count as u64;
 
         let mut writer2worker = HashMap::default();
-        let (sender, receiver) = tikv_util::mpsc::unbounded();
-        let mut states = LoadTaskStates::default();
-        if checkpoint_ctx.get_is_recover() {
-            if checkpoint_ctx.get_state() == LoadDataWorkerState::AddingChunks {
-                for worker_id in 0..worker_count {
-                    let worker_ctx = checkpoint_ctx.get_kvpair_worker_ctx(worker_id);
-                    for writer_id in worker_ctx.flushed_chunk_ids.keys() {
-                        writer2worker.insert(*writer_id, worker_id);
-                    }
-                }
-            } else if checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst {
-                states.finished = true;
+        let mut flushed_files = 0;
+        let mut created_files = 0;
+        let mut duplicated_entries = vec![];
+        let finished = checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
+        for worker_id in 0..worker_count {
+            let worker_ctx = checkpoint_ctx.get_kvpairs_worker_ctx(worker_id);
+            for writer_id in worker_ctx.flushed_chunk_ids.keys() {
+                writer2worker.insert(*writer_id, worker_id);
             }
-            states.canceled = checkpoint_ctx.canceled;
-            states.error = checkpoint_ctx.error.clone();
-            states.flushed_files = checkpoint_ctx.get_flushed_file_idx();
-            states.created_files = checkpoint_ctx.get_sst_metas().len();
-            states.duplicated_entries = checkpoint_ctx.get_duplicated_entries();
+            flushed_files += worker_ctx.l0_file_metas.len() + worker_ctx.l1_file_metas.len();
+            if finished {
+                duplicated_entries.extend_from_slice(&worker_ctx.duplicated_entries);
+            }
+
+            let worker_ctx = checkpoint_ctx.get_building_worker_ctx(worker_id);
+            created_files += worker_ctx.sst_metas.len();
+            if finished {
+                duplicated_entries.extend_from_slice(&worker_ctx.duplicated_entries);
+            }
         }
+
+        let states = LoadTaskStates {
+            task_id: task_ctx.task_id.clone(),
+            canceled: checkpoint_ctx.canceled,
+            finished,
+            error: checkpoint_ctx.error.clone(),
+            flushed_files,
+            created_files,
+            total_kvs: 0,
+            ingested_regions: 0,
+            duplicated_entries,
+        };
 
         let mut checkpoint_store =
             LocalFileCheckpointStorage::new(checkpoint_ctx.clone(), ctx.dir.clone()).unwrap();
@@ -80,7 +93,7 @@ impl Dispatcher {
         }
         let checkpoint_store = Arc::new(Mutex::new(checkpoint_store));
 
-        states.task_id = task_ctx.task_id.clone();
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
         let scheduler = LoadTaskScheduler {
             sender,
             states: Arc::new(RwLock::new(states)),
@@ -100,29 +113,33 @@ impl Dispatcher {
             writer2worker,
             next_worker: 0,
             receiver,
-            kv_pairs_worker_senders: HashMap::default(),
+            kvpairs_worker_senders: HashMap::default(),
             building_worker_senders: HashMap::default(),
             checkpoint_store,
         }
     }
 
-    pub fn run(&mut self) {
-        let mut first_key = None;
+    fn init(&mut self) {
         let checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        let checkpoint_ctx = &checkpoint_guard.checkpoint_ctx;
-        if checkpoint_ctx.get_state() != LoadDataWorkerState::InitTask {
-            first_key = Some(checkpoint_ctx.get_first_key());
-        }
+        let first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
         drop(checkpoint_guard);
-        if first_key.is_some() {
-            if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key.unwrap()) {
+
+        if !first_key.is_empty() {
+            if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key) {
                 error!(
-                    "{} failed to set inner key off: {:?}",
+                    "{} dispatcher failed to set inner key off: {:?}",
                     self.task_ctx.task_id, err
                 );
-                self.scheduler.cancel(format!("{:?}", err))
+                self.scheduler.cancel(format!(
+                    "{} dispatcher error {:?}",
+                    self.task_ctx.task_id, err
+                ))
             }
         }
+    }
+
+    pub fn run(&mut self) {
+        self.init();
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 LoadTaskMsg::AddChunk {
@@ -131,33 +148,39 @@ impl Dispatcher {
                     chunk_data,
                     cb,
                 } => {
+                    if self.scheduler.is_canceled() || self.scheduler.is_finished() {
+                        cb(PutChunkResult {
+                            handled_chunk_id: 0,
+                            flushed_chunk_id: 0,
+                            canceled: self.scheduler.is_canceled(),
+                            finished: self.scheduler.is_finished(),
+                            error: self.scheduler.error_msg(),
+                        });
+                        continue;
+                    }
                     if self.task_ctx.inner_key_off.is_none() {
                         let key_len = (&chunk_data[0..]).get_u16_le();
                         let first_key = chunk_data.slice(2..2 + key_len as usize);
-                        let mut result: Result<()>;
-                        loop {
-                            result = self.set_inner_key_off_and_encryption_key(&first_key);
-                            if result.is_err() {
-                                break;
-                            }
-                            let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-                            result = checkpoint_guard.update_first_key(first_key);
-                            break;
-                        }
-                        if let Err(err) = result {
+                        if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key) {
                             error!(
-                                "{} failed to set inner key off: {:?}",
+                                "{} dispatcher failed to set inner key off, error: {:?}",
                                 self.task_ctx.task_id, err
                             );
-                            self.scheduler.cancel(err.to_string());
-                            cb(PutChunkResult {
-                                handled_chunk_id: 0,
-                                flushed_chunk_id: 0,
-                                canceled: true,
-                                finished: false,
-                                error: err.to_string(),
-                            });
-                            continue;
+                            self.scheduler.cancel(format!(
+                                "{} dispatcher error: {:?}",
+                                self.task_ctx.task_id, err
+                            ));
+                        }
+                        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+                        if let Err(err) = checkpoint_guard.update_first_key(first_key) {
+                            error!(
+                                "{} dispatcher failed to update first key, error: {:?}",
+                                self.task_ctx.task_id, err
+                            );
+                            self.scheduler.cancel(format!(
+                                "{} dispatcher error: {:?}",
+                                self.task_ctx.task_id, err
+                            ));
                         }
                     }
 
@@ -173,51 +196,10 @@ impl Dispatcher {
                         .unwrap();
                 }
                 LoadTaskMsg::Build { compression_type } => {
-                    let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-                    if checkpoint_guard.get_state() < LoadDataWorkerState::BuildingSst {
-                        if let Err(err) = checkpoint_guard.update_build_msg(compression_type) {
-                            error!(
-                                "{} failed to update build msg: {:?}",
-                                self.task_ctx.task_id, err
-                            );
-                            self.scheduler.cancel(err.to_string());
-                            continue;
-                        }
+                    if self.scheduler.is_canceled() || self.scheduler.is_finished() {
+                        continue;
                     }
-                    drop(checkpoint_guard);
-
-                    let (file_metas, mut dup_entries, key_comm_prefix) = self.collect_file_metas();
-
-                    if !file_metas.is_empty() {
-                        let mut building_dup_entries =
-                            self.build(file_metas, key_comm_prefix, compression_type);
-
-                        dup_entries.append(&mut building_dup_entries);
-                        dup_entries.sort_by(|a, b| a.key.cmp(&b.key));
-                        let mut tmp_dup_entries = Vec::with_capacity(dup_entries.len());
-                        while let Some(mut dup_entry) = dup_entries.pop() {
-                            while !dup_entries.is_empty()
-                                && dup_entry.key == dup_entries.last().unwrap().key
-                            {
-                                dup_entry
-                                    .values
-                                    .append(&mut dup_entries.pop().unwrap().values);
-                            }
-                            tmp_dup_entries.push(dup_entry);
-                        }
-                        dup_entries = tmp_dup_entries;
-                    }
-
-                    let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-                    if let Err(err) = checkpoint_guard
-                        .flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst)
-                    {
-                        error!(
-                            "{} failed to update load data worker state to IngestedSst, error: {:?}",
-                            self.task_ctx.task_id, err
-                        );
-                    }
-                    self.scheduler.set_finished(dup_entries);
+                    self.build(compression_type);
                 }
                 LoadTaskMsg::Flush {
                     writer_id,
@@ -225,7 +207,7 @@ impl Dispatcher {
                     cb,
                 } => {
                     let worker_id = self.pick_worker(writer_id);
-                    let sender = self.kv_pairs_worker_senders.get(&worker_id).unwrap();
+                    let sender = self.kvpairs_worker_senders.get(&worker_id).unwrap();
                     sender
                         .send(KvPairsWorkerMsg::Flush {
                             writer_id,
@@ -235,6 +217,16 @@ impl Dispatcher {
                         .unwrap();
                 }
                 LoadTaskMsg::Cleanup => {
+                    for sender in self.kvpairs_worker_senders.values() {
+                        sender.send(KvPairsWorkerMsg::Cleanup).unwrap();
+                    }
+                    for sender in self.building_worker_senders.values() {
+                        sender.send(BuildingWorkerMsg::Cleanup).unwrap();
+                    }
+                    self.checkpoint_store
+                        .lock()
+                        .unwrap()
+                        .clean_checkpoint_data();
                     return;
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
@@ -261,7 +253,7 @@ impl Dispatcher {
 
     fn get_worker_sender(&mut self, worker_id: u64) -> &Sender<KvPairsWorkerMsg> {
         let sender = self
-            .kv_pairs_worker_senders
+            .kvpairs_worker_senders
             .entry(worker_id)
             .or_insert_with(|| {
                 let (sender, receiver) = tikv_util::mpsc::unbounded();
@@ -309,7 +301,7 @@ impl Dispatcher {
     }
 
     fn collect_file_metas(&mut self) -> (Vec<FileMeta>, Vec<DuplicateEntry>, Vec<u8>) {
-        let mut futs = Vec::with_capacity(self.kv_pairs_worker_senders.len());
+        let mut futs = Vec::with_capacity(self.kvpairs_worker_senders.len());
         let worker_ids: Vec<u64> = self
             .writer2worker
             .values()
@@ -359,7 +351,72 @@ impl Dispatcher {
         (file_metas, dup_entries, key_comm_prefix)
     }
 
-    fn build(
+    fn build(&mut self, compression_type: u8) {
+        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        if checkpoint_guard.get_state() < LoadDataWorkerState::BuildingSst {
+            if let Err(err) = checkpoint_guard.update_build_msg(compression_type) {
+                error!(
+                    "{} dispatcher failed to update build msg: {:?}",
+                    self.task_ctx.task_id, err
+                );
+                self.scheduler.cancel(format!(
+                    "{} dispatcher error: {:?}",
+                    self.task_ctx.task_id, err
+                ));
+                return;
+            }
+        }
+        drop(checkpoint_guard);
+
+        let (file_metas, mut dup_entries, key_comm_prefix) = self.collect_file_metas();
+        if self.scheduler.is_canceled() {
+            info!(
+                "{} is canceled, error message: {}",
+                self.task_ctx.task_id,
+                self.scheduler.error_msg(),
+            );
+            return;
+        }
+
+        if !file_metas.is_empty() {
+            let mut building_dup_entries =
+                self.build_sst(file_metas, key_comm_prefix, compression_type);
+            if self.scheduler.is_canceled() {
+                info!(
+                    "{} is canceled, error message: {}",
+                    self.task_ctx.task_id,
+                    self.scheduler.error_msg(),
+                );
+                return;
+            }
+
+            dup_entries.append(&mut building_dup_entries);
+            dup_entries.sort_by(|a, b| a.key.cmp(&b.key));
+            let mut tmp_dup_entries = Vec::with_capacity(dup_entries.len());
+            while let Some(mut dup_entry) = dup_entries.pop() {
+                while !dup_entries.is_empty() && dup_entry.key == dup_entries.last().unwrap().key {
+                    dup_entry
+                        .values
+                        .append(&mut dup_entries.pop().unwrap().values);
+                }
+                tmp_dup_entries.push(dup_entry);
+            }
+            dup_entries = tmp_dup_entries;
+        }
+
+        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        if let Err(err) =
+            checkpoint_guard.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst)
+        {
+            error!(
+                "{} failed to update load data worker state to IngestedSst, error: {:?}",
+                self.task_ctx.task_id, err
+            );
+        }
+        self.scheduler.set_finished(dup_entries);
+    }
+
+    fn build_sst(
         &mut self,
         file_metas: Vec<FileMeta>,
         key_comm_prefix: Vec<u8>,
@@ -390,12 +447,11 @@ impl Dispatcher {
         let ranges_group_size = total_kv_size / self.worker_count as usize;
 
         let mut ranges_splitter = RangesSplitter::new(file_metas, ranges_group_size);
-        let mut duplicated_entries = vec![];
         let mut futs = Vec::with_capacity(self.worker_count as usize);
         for worker_id in 0..self.worker_count {
             let (first_key, last_key, file_metas) = ranges_splitter.split_one_ranges_group();
             info!(
-                "{} split one group for worker-{}, first_key: {:?}, last_key: {:?}, file metas count: {}",
+                "{} dispatcher splits one group for worker-{}, first_key: {:?}, last_key: {:?}, file metas: {}",
                 self.task_ctx.task_id,
                 worker_id,
                 first_key,
@@ -419,11 +475,12 @@ impl Dispatcher {
         }
         assert!(ranges_splitter.is_empty());
 
+        let mut dup_entries = vec![];
         for fut in futs {
-            let mut cur_duplicated_entries = self.ctx.runtime.block_on(fut).unwrap();
-            duplicated_entries.append(&mut cur_duplicated_entries);
+            let mut cur_dup_entries = self.ctx.runtime.block_on(fut).unwrap();
+            dup_entries.append(&mut cur_dup_entries);
         }
-        duplicated_entries
+        dup_entries
     }
 }
 
