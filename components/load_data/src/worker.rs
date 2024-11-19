@@ -94,7 +94,7 @@ pub struct KvPairsWorker {
     l1_file_idx: usize,
     l0_file_metas: Vec<FileMeta>,
     l1_file_metas: Vec<FileMeta>,
-    duplicated_entries: Vec<DuplicateEntry>,
+    dup_entries: Vec<DuplicateEntry>,
     flush_file_errs: Vec<Error>,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<KvPairsWorkerMsg>,
@@ -123,11 +123,11 @@ impl KvPairsWorker {
             .get_kvpair_worker_ctx(worker_id);
 
         let l0_file_metas = worker_ctx.l0_file_metas.clone();
-        let l0_file_idx = worker_ctx.l0_file_idx;
+        let l0_file_idx = l0_file_metas.len();
         let handled_chunk_ids = worker_ctx.flushed_chunk_ids.clone();
         let flushed_chunk_ids = worker_ctx.flushed_chunk_ids.clone();
         let l1_file_metas = worker_ctx.l1_file_metas.clone();
-        let duplicated_entries = worker_ctx.duplicated_entries.clone();
+        let dup_entries = worker_ctx.duplicated_entries.clone();
 
         let mut key_comm_prefix = worker_ctx.key_comm_prefix.clone();
         if key_comm_prefix.is_empty() {
@@ -170,15 +170,21 @@ impl KvPairsWorker {
             key_comm_prefix,
             handled_chunk_ids,
             flushed_chunk_ids,
-            duplicated_entries,
+            dup_entries,
         }
     }
 
     pub fn run(&mut self) {
         self.init_task_dir();
         info!(
-            "{} run kvpairs worker-{} with key_comm_prefix: {:?} and l0_file_idx: {}",
-            self.task_ctx.task_id, self.worker_id, self.key_comm_prefix, self.l0_file_idx
+            "{} run kvpairs worker-{}, key comm prefix: {:?}, l0 file idx: {}, l0 file meta count: {}, l1 file meta count: {}, duplicated entry count: {}",
+            self.task_ctx.task_id,
+            self.worker_id,
+            self.key_comm_prefix,
+            self.l0_file_idx,
+            self.l0_file_metas.len(),
+            self.l1_file_metas.len(),
+            self.dup_entries.len(),
         );
         while let Ok(msg) = self.receiver.recv() {
             match msg {
@@ -213,8 +219,8 @@ impl KvPairsWorker {
                 }
                 KvPairsWorkerMsg::CollectFileMetas { skip_sort, cb } => {
                     match self.collect_file_metas(skip_sort) {
-                        Ok((file_metas, duplicated_entries)) => {
-                            cb((file_metas, duplicated_entries, self.key_comm_prefix.clone()));
+                        Ok((file_metas, dup_entries)) => {
+                            cb((file_metas, dup_entries, self.key_comm_prefix.clone()));
                         }
                         Err(err) => {
                             error!(
@@ -431,7 +437,6 @@ impl KvPairsWorker {
         );
 
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
-        let mut last_file_idx = 0;
         let mut file_metas = vec![];
         let mut last_key_comm_prefix = self.key_comm_prefix.clone();
         for mut unhandled_flush_file in self.unhandled_flush_files.drain(0..need_handled) {
@@ -439,7 +444,6 @@ impl KvPairsWorker {
             last_key_comm_prefix =
                 get_common_prefix(&last_key_comm_prefix, &unhandled_flush_file.key_comm_prefix);
 
-            last_file_idx = unhandled_flush_file.file_idx;
             file_metas.push(unhandled_flush_file.file_meta);
         }
         self.scheduler.add_flushed_files(need_handled);
@@ -448,7 +452,6 @@ impl KvPairsWorker {
         checkpoint_guard.update_l0_flushed_info(
             self.worker_id,
             handled_chunk_ids.clone(),
-            last_file_idx,
             file_metas.clone(),
             last_key_comm_prefix.clone(),
         )?;
@@ -619,7 +622,7 @@ impl KvPairsWorker {
         if !self.l1_file_metas.is_empty() {
             return Ok((
                 mem::take(&mut self.l1_file_metas),
-                mem::take(&mut self.duplicated_entries),
+                mem::take(&mut self.dup_entries),
             ));
         }
 
@@ -671,7 +674,8 @@ impl KvPairsWorker {
         let mut kv_count = 0;
         let mut kv_size = 0;
         while merge_iter.valid() {
-            let (batch, cur_kv_count) = read_batch(&mut merge_iter, self.config.flush_batch_size, false)?;
+            let (batch, cur_kv_count) =
+                read_batch(&mut merge_iter, self.config.flush_batch_size, false)?;
             if self.scheduler.is_canceled() {
                 break;
             }
@@ -740,14 +744,14 @@ impl KvPairsWorker {
                 merge_iter.duplicated_entries.len(),
                 merge_iter.duplicated_entries_size
             );
-            self.duplicated_entries = merge_iter.duplicated_entries;
+            self.dup_entries = merge_iter.duplicated_entries;
         }
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.update_l1_flushed_info(
             self.worker_id,
             self.l1_file_metas.clone(),
-            self.duplicated_entries.clone(),
+            self.dup_entries.clone(),
         )?;
         info!(
             "{} worker-{} finish sorting",
@@ -756,7 +760,7 @@ impl KvPairsWorker {
 
         Ok((
             mem::take(&mut self.l1_file_metas),
-            mem::take(&mut self.duplicated_entries),
+            mem::take(&mut self.dup_entries),
         ))
     }
 
@@ -808,8 +812,8 @@ impl KvPairsWorker {
         tx: Sender<Result<FileMeta>>,
     ) {
         info!(
-            "{} worker-{} flush batches to local disk",
-            self.task_ctx.task_id, self.worker_id,
+            "{} worker-{} flush batches to local disk, file index: {}",
+            self.task_ctx.task_id, self.worker_id, self.l1_file_idx,
         );
         let batches = mem::take(batches);
         let task_ctx = self.task_ctx.clone();
@@ -954,7 +958,12 @@ fn flush_l0_file_to_local(
     Ok((first_key, last_key, key_comm_prefix, kv_size))
 }
 
-fn build_readers(task_ctx: TaskContext, file_metas: Vec<FileMeta>, lower_bound: Vec<u8>, upper_bound: Vec<u8>) -> Vec<KvPairsReader> {
+fn build_readers(
+    task_ctx: TaskContext,
+    file_metas: Vec<FileMeta>,
+    lower_bound: Vec<u8>,
+    upper_bound: Vec<u8>,
+) -> Vec<KvPairsReader> {
     let mut readers = Vec::with_capacity(file_metas.len());
     for file_meta in file_metas {
         let file = fs::File::open(file_meta.file_path).unwrap();
@@ -972,13 +981,22 @@ fn build_readers(task_ctx: TaskContext, file_metas: Vec<FileMeta>, lower_bound: 
             Iv::Empty
         };
         let decrypter_reader = DecrypterReader::new(file, method, key, iv).unwrap();
-        let reader = KvPairsReader::new(file_meta.kv_count, decrypter_reader, lower_bound.clone(), upper_bound.clone());
+        let reader = KvPairsReader::new(
+            file_meta.kv_count,
+            decrypter_reader,
+            lower_bound.clone(),
+            upper_bound.clone(),
+        );
         readers.push(reader);
     }
     readers
 }
 
-fn read_batch(merge_iter: &mut MergeIterator, batch_size: usize, skip_row_id: bool) -> Result<(Vec<u8>, usize)> {
+fn read_batch(
+    merge_iter: &mut MergeIterator,
+    batch_size: usize,
+    skip_row_id: bool,
+) -> Result<(Vec<u8>, usize)> {
     let mut buf = Vec::with_capacity(batch_size);
     let mut kv_count = 0;
     while merge_iter.valid() {
@@ -1028,7 +1046,7 @@ pub struct BuildingWorker {
     key_comm_prefix: Vec<u8>,
     checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
     sst_metas: Vec<SstMeta>,
-    duplicated_entries: Vec<DuplicateEntry>,
+    dup_entries: Vec<DuplicateEntry>,
     ingested: bool,
 }
 
@@ -1050,7 +1068,7 @@ impl BuildingWorker {
 
         let sst_metas = worker_ctx.sst_metas.clone();
         let ingested = worker_ctx.ingested;
-        let duplicated_entries = worker_ctx.duplicated_entries.clone();
+        let dup_entries = worker_ctx.duplicated_entries.clone();
         drop(checkpoint_guard);
 
         Self {
@@ -1064,12 +1082,20 @@ impl BuildingWorker {
             key_comm_prefix,
             checkpoint_store,
             sst_metas,
-            duplicated_entries,
+            dup_entries,
             ingested,
         }
     }
 
     pub fn run(&mut self) {
+        info!(
+            "{} run building worker-{}, key comm prefix: {:?}, sst meta count: {}, duplicated entry count: {}",
+            self.task_ctx.task_id,
+            self.worker_id,
+            self.key_comm_prefix,
+            self.sst_metas.len(),
+            self.dup_entries.len(),
+        );
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 BuildingWorkerMsg::BuildAndIngest {
@@ -1079,8 +1105,8 @@ impl BuildingWorker {
                     compression_type,
                     cb,
                 } => match self.build(file_metas, first_key, last_key, compression_type) {
-                    Ok(duplicated_entries) => {
-                        cb(duplicated_entries);
+                    Ok(dup_entries) => {
+                        cb(dup_entries);
                     }
                     Err(err) => {
                         error!(
@@ -1107,25 +1133,28 @@ impl BuildingWorker {
     ) -> Result<Vec<DuplicateEntry>> {
         if self.scheduler.is_canceled() {
             warn!(
-                "{} is canceled, skip to build sst files",
-                self.task_ctx.task_id
+                "{} is canceled, worker-{} skip to build sst files",
+                self.task_ctx.task_id, self.worker_id,
             );
             return Ok(vec![]);
         }
         if self.scheduler.is_finished() {
             warn!(
-                "{} is finished, skip to build sst files",
-                self.task_ctx.task_id
+                "{} is finished, worker-{} skip to build sst files",
+                self.task_ctx.task_id, self.worker_id,
             );
             return Ok(vec![]);
         }
 
         if self.ingested {
-            return Ok(mem::take(&mut self.duplicated_entries));
+            return Ok(mem::take(&mut self.dup_entries));
         }
 
         if file_metas.is_empty() {
-            info!("{} skip to build empty data", self.task_ctx.task_id);
+            info!(
+                "{} worker-{} skip to build empty data",
+                self.task_ctx.task_id, self.worker_id
+            );
             let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
             checkpoint_guard.set_ingested(self.worker_id)?;
             return Ok(vec![]);
@@ -1137,7 +1166,7 @@ impl BuildingWorker {
             checkpoint_guard.update_sst_metas(
                 self.worker_id,
                 self.sst_metas.clone(),
-                self.duplicated_entries.clone(),
+                self.dup_entries.clone(),
             )?;
         }
 
@@ -1188,10 +1217,10 @@ impl BuildingWorker {
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.set_ingested(self.worker_id)?;
         info!(
-            "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
-            self.task_ctx.task_id, data_size, wru, keyspace_id
+            "{} worker-{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
+            self.task_ctx.task_id, self.worker_id, data_size, wru, keyspace_id
         );
-        Ok(mem::take(&mut self.duplicated_entries))
+        Ok(mem::take(&mut self.dup_entries))
     }
 
     fn build_sst(
@@ -1205,8 +1234,8 @@ impl BuildingWorker {
         let readers = build_readers(task_ctx, file_metas, first_key, last_key);
 
         info!(
-            "{} start build sst with key common prefix: {:?}",
-            self.task_ctx.task_id, self.key_comm_prefix
+            "{} worker-{} start build sst with key common prefix: {:?}",
+            self.task_ctx.task_id, self.worker_id, self.key_comm_prefix
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -1247,7 +1276,10 @@ impl BuildingWorker {
         for _ in 0..(sent_count - recv_count) {
             match rx.recv().unwrap() {
                 Err(err) => {
-                    error!("{} create file failed {}", self.task_ctx.task_id, err);
+                    error!(
+                        "{} worker-{} create file failed {}",
+                        self.task_ctx.task_id, self.worker_id, err
+                    );
                     errs.push(err);
                 }
                 Ok(sst_meta) => {
@@ -1261,14 +1293,19 @@ impl BuildingWorker {
         }
         if !merge_iter.duplicated_entries.is_empty() {
             info!(
-                "{} got {} duplicated entries, size {}",
+                "{} worker-{} got {} duplicated entries, size {}",
                 self.task_ctx.task_id,
+                self.worker_id,
                 merge_iter.duplicated_entries.len(),
                 merge_iter.duplicated_entries_size
             );
-            self.duplicated_entries = merge_iter.duplicated_entries;
+            self.dup_entries = merge_iter.duplicated_entries;
         }
-        info!("{} finish building", self.task_ctx.task_id);
+
+        info!(
+            "{} worker-{} finish building, sst meta count: {}, duplicated entry count: {} ",
+            self.task_ctx.task_id, self.worker_id, self.sst_metas.len(), self.dup_entries.len(),
+        );
         Ok(())
     }
 
@@ -1288,8 +1325,8 @@ impl BuildingWorker {
                 }
                 Err(err) => {
                     error!(
-                        "{} failed to allocate file id from PD {:?}",
-                        self.task_ctx.task_id, err
+                        "{} worker0-{} failed to allocate file id from PD {:?}",
+                        self.task_ctx.task_id, self.worker_id, err
                     );
                     std::thread::sleep(Duration::from_secs(1));
                     if start.saturating_elapsed() > ALLOCATE_ID_TIMEOUT {
@@ -1310,6 +1347,7 @@ impl BuildingWorker {
         let ctx = self.ctx.clone();
         let block_size = self.config.block_size;
         let task_id = self.task_ctx.task_id.clone();
+        let worker_id = self.worker_id;
         let checksum_type = self.config.checksum_type;
         let encryption_key = self.task_ctx.encryption_key.clone();
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
@@ -1317,7 +1355,10 @@ impl BuildingWorker {
         let base_val_len = val_buf.len();
 
         self.ctx.runtime.spawn(async move {
-            info!("{} start build sst file {}", task_id, file_id);
+            info!(
+                "{} worker-{} start build sst file {}",
+                task_id, worker_id, file_id
+            );
             let mut builder = Builder::new(
                 file_id,
                 block_size,
@@ -1359,7 +1400,10 @@ impl BuildingWorker {
                 uncompressed_size,
                 keys: entries,
             };
-            info!("{} finish build sst file {:?}", task_id, sst_meta);
+            info!(
+                "{} worker-{} finish building sst file {:?}",
+                task_id, worker_id, sst_meta
+            );
             let opts = Options::default();
             let res = ctx
                 .dfs
@@ -1377,8 +1421,9 @@ impl BuildingWorker {
             return Ok(());
         }
         info!(
-            "{} start ingest with sst file count: {}",
+            "{} worker-{} start ingest, sst meta count: {}",
             self.task_ctx.task_id,
+            self.worker_id,
             sst_metas.len()
         );
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1414,14 +1459,17 @@ impl BuildingWorker {
             );
             self.ingest_group(group_ssts)?;
         }
-        info!("{} finished ingest", self.task_ctx.task_id);
+        info!(
+            "{} worker-{} finished ingest",
+            self.task_ctx.task_id, self.worker_id
+        );
         Ok(())
     }
 
     fn split_regions(&self, split_keys: &[Vec<u8>]) -> Result<Vec<u64>> {
         info!(
-            "{} start split, keys {:?}",
-            self.task_ctx.task_id, split_keys
+            "{} worker-{} start split, keys {:?}",
+            self.task_ctx.task_id, self.worker_id, split_keys
         );
         let mut retry = 0;
         let mut split_keys = split_keys.to_owned();
@@ -1446,10 +1494,13 @@ impl BuildingWorker {
                 .runtime
                 .block_on(self.ctx.pd.split_regions(unprocessed_keys.clone()));
             match result {
-                Err(e) => {
-                    error!("{} split failed {:?}", self.task_ctx.task_id, e);
+                Err(err) => {
+                    error!(
+                        "{} worker-{} split failed {:?}",
+                        self.task_ctx.task_id, self.worker_id, err
+                    );
                     if retry >= MAX_RETRY_TIMES {
-                        return Err(Error::PdError(e));
+                        return Err(Error::PdError(err));
                     }
                     std::thread::sleep(std::cmp::min(
                         MAX_SLEEP_DURATION,
@@ -1467,8 +1518,8 @@ impl BuildingWorker {
         new_regions_id.sort();
         new_regions_id.dedup();
         info!(
-            "{} finish split, new regions_id {:?}",
-            self.task_ctx.task_id, new_regions_id
+            "{} worker-{} finish split, new regions_id {:?}",
+            self.task_ctx.task_id, self.worker_id, new_regions_id
         );
         Ok(new_regions_id)
     }
@@ -1510,8 +1561,8 @@ impl BuildingWorker {
                 }
                 Err(err) if Self::is_ingest_error_retryable(&err) => {
                     warn!(
-                        "{} ingest_group_to_range failed {:?}, retry {}",
-                        self.task_ctx.task_id, err, retry
+                        "{} worker-{} ingest_group_to_range failed {:?}, retry {}",
+                        self.task_ctx.task_id, self.worker_id, err, retry
                     );
                     last_error = Some(err);
                     std::thread::sleep(std::cmp::min(
@@ -1559,8 +1610,8 @@ impl BuildingWorker {
             });
         }
         info!(
-            "{} scanned and filtered regions {:?}",
-            self.task_ctx.task_id, regions
+            "{} worker-{} scanned and filtered regions {:?}",
+            self.task_ctx.task_id, self.worker_id, regions
         );
 
         let mut errors = vec![];
@@ -1592,13 +1643,14 @@ impl BuildingWorker {
             }
             let pd_cli = self.ctx.pd.clone();
             let task_id = self.task_ctx.task_id.clone();
+            let worker_id = self.worker_id;
             let tx = tx.clone();
             self.ctx.runtime.spawn(async move {
                 let region = pd_region.take_region();
                 let leader = pd_region.take_leader();
                 info!(
-                    "{} ingest_group_to_range: region: {:?}, leader: {:?}, cs: {:?}",
-                    task_id, region, leader, cs
+                    "{} worker-{} ingest_group_to_range: region: {:?}, leader: {:?}, cs: {:?}",
+                    task_id, worker_id, region, leader, cs
                 );
                 let res = ingest_files_to_leader(pd_cli, cs, &region, leader).await;
                 let _ = tx.send(res.map(|_| region));

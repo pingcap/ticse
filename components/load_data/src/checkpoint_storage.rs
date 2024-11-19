@@ -115,7 +115,6 @@ impl LoadDataWorkerState {
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct KvPairsWorkerCtx {
-    pub l0_file_idx: usize,
     pub key_comm_prefix: Vec<u8>,
     pub flushed_chunk_ids: HashMap<u64, u64>,
 
@@ -471,7 +470,6 @@ impl LocalFileCheckpointStorage {
         &mut self,
         worker_id: u64,
         handled_chunk_ids: HashMap<u64, u64>,
-        l0_file_idx: usize,
         mut l0_file_metas: Vec<FileMeta>,
         key_comm_prefix: Vec<u8>,
     ) -> Result<()> {
@@ -481,7 +479,6 @@ impl LocalFileCheckpointStorage {
             .get_mut(&worker_id)
             .unwrap();
         worker_ctx.flushed_chunk_ids = handled_chunk_ids;
-        worker_ctx.l0_file_idx = l0_file_idx;
         worker_ctx.key_comm_prefix = key_comm_prefix;
         worker_ctx.l0_file_metas.append(&mut l0_file_metas);
 

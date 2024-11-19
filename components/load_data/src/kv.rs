@@ -94,14 +94,15 @@ impl KvPairsReader {
     }
 
     fn init(&mut self, key_comm_prefix_len: usize) -> Result<()> {
+        self.next()?;
+
         self.key_comm_prefix_len = key_comm_prefix_len;
         if !self.upper_bound.is_empty() {
             self.upper_bound = self.upper_bound[key_comm_prefix_len..].to_vec();
         }
         if !self.lower_bound.is_empty() {
             self.lower_bound = self.lower_bound[key_comm_prefix_len..].to_vec();
-
-            while self.valid() && self.key_suffix() < &self.lower_bound[..] {
+            while self.valid() && self.key_suffix() <= self.lower_bound.as_slice() {
                 self.next()?;
             }
         }
@@ -128,7 +129,7 @@ impl KvPairsReader {
 
     fn valid(&self) -> bool {
         self.idx <= self.count
-            && (self.upper_bound.is_empty() || self.key_suffix() < &self.upper_bound[..])
+            && (self.upper_bound.is_empty() || self.key_suffix() <= self.upper_bound.as_slice())
     }
 
     fn next(&mut self) -> Result<()> {
@@ -207,8 +208,9 @@ impl MergeIterator {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
             reader.init(key_comm_prefix_len)?;
-            reader.next()?;
-            heap.push(Box::new(reader));
+            if reader.valid() {
+                heap.push(Box::new(reader));
+            }
         }
 
         let mut it = Self {

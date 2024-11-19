@@ -1866,7 +1866,10 @@ pub fn flush_to_local_file(
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    Ok((KvPairsReader::new(kv_pairs.len(), reader, vec![], vec![]), key_comm_prefix))
+    Ok((
+        KvPairsReader::new(kv_pairs.len(), reader, vec![], vec![]),
+        key_comm_prefix,
+    ))
 }
 
 fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {

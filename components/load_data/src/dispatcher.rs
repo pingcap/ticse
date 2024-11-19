@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, HashSet},
     mem,
     sync::{Arc, Mutex, RwLock},
@@ -50,7 +50,7 @@ impl Dispatcher {
         ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
                                                                    * Option<keyspace_id>) */
     ) -> Self {
-        let worker_count = 1_u64;
+        let worker_count = 4_u64;
 
         let mut writer2worker = HashMap::default();
         let (sender, receiver) = tikv_util::mpsc::unbounded();
@@ -115,7 +115,7 @@ impl Dispatcher {
         }
         drop(checkpoint_guard);
         if first_key.is_some() {
-            if let Err(err) = self.set_inner_key_off_and_encryption_key(first_key.unwrap()) {
+            if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key.unwrap()) {
                 error!(
                     "{} failed to set inner key off: {:?}",
                     self.task_ctx.task_id, err
@@ -134,7 +134,17 @@ impl Dispatcher {
                     if self.task_ctx.inner_key_off.is_none() {
                         let key_len = (&chunk_data[0..]).get_u16_le();
                         let first_key = chunk_data.slice(2..2 + key_len as usize);
-                        if let Err(err) = self.set_inner_key_off_and_encryption_key(first_key) {
+                        let mut result: Result<()>;
+                        loop {
+                            result = self.set_inner_key_off_and_encryption_key(&first_key);
+                            if result.is_err() {
+                                break;
+                            }
+                            let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+                            result = checkpoint_guard.update_first_key(first_key);
+                            break;
+                        }
+                        if let Err(err) = result {
                             error!(
                                 "{} failed to set inner key off: {:?}",
                                 self.task_ctx.task_id, err
@@ -176,28 +186,38 @@ impl Dispatcher {
                     }
                     drop(checkpoint_guard);
 
-                    let (file_metas, mut duplicated_entries0, key_comm_prefix) =
-                        self.collect_file_metas();
-                    let mut duplicated_entries1 =
-                        self.build(file_metas, key_comm_prefix, compression_type);
+                    let (file_metas, mut dup_entries, key_comm_prefix) = self.collect_file_metas();
 
-                    // merge duplicated entries
-                    duplicated_entries0.append(&mut duplicated_entries1);
-                    duplicated_entries0.sort_by(|a, b| a.key.cmp(&b.key));
-                    let mut duplicated_entries = Vec::with_capacity(duplicated_entries0.len());
-                    while !duplicated_entries0.is_empty() {
-                        let mut duplicated_entry = duplicated_entries0.pop().unwrap();
-                        while !duplicated_entries0.is_empty()
-                            && duplicated_entry.key == duplicated_entries0.last().unwrap().key
-                        {
-                            let mut cur_duplicated_entry = duplicated_entries0.pop().unwrap();
-                            duplicated_entry
-                                .values
-                                .append(&mut cur_duplicated_entry.values);
+                    if !file_metas.is_empty() {
+                        let mut building_dup_entries =
+                            self.build(file_metas, key_comm_prefix, compression_type);
+
+                        dup_entries.append(&mut building_dup_entries);
+                        dup_entries.sort_by(|a, b| a.key.cmp(&b.key));
+                        let mut tmp_dup_entries = Vec::with_capacity(dup_entries.len());
+                        while let Some(mut dup_entry) = dup_entries.pop() {
+                            while !dup_entries.is_empty()
+                                && dup_entry.key == dup_entries.last().unwrap().key
+                            {
+                                dup_entry
+                                    .values
+                                    .append(&mut dup_entries.pop().unwrap().values);
+                            }
+                            tmp_dup_entries.push(dup_entry);
                         }
-                        duplicated_entries.push(duplicated_entry);
+                        dup_entries = tmp_dup_entries;
                     }
-                    self.scheduler.set_finished(duplicated_entries);
+
+                    let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+                    if let Err(err) = checkpoint_guard
+                        .flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst)
+                    {
+                        error!(
+                            "{} failed to update load data worker state to IngestedSst, error: {:?}",
+                            self.task_ctx.task_id, err
+                        );
+                    }
+                    self.scheduler.set_finished(dup_entries);
                 }
                 LoadTaskMsg::Flush {
                     writer_id,
@@ -215,7 +235,6 @@ impl Dispatcher {
                         .unwrap();
                 }
                 LoadTaskMsg::Cleanup => {
-                    // TODO:
                     return;
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
@@ -267,7 +286,7 @@ impl Dispatcher {
         self.scheduler.clone()
     }
 
-    fn set_inner_key_off_and_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
+    fn set_inner_key_off_and_encryption_key(&mut self, first_key: &Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
@@ -285,9 +304,6 @@ impl Dispatcher {
                         .decrypt_encryption_key(&exported_key)
                         .unwrap()
                 });
-
-            let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-            checkpoint_guard.update_first_key(first_key)?;
         }
         Ok(())
     }
@@ -301,6 +317,10 @@ impl Dispatcher {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+
+        if worker_ids.is_empty() {
+            return (vec![], vec![], vec![]);
+        }
         for worker_id in worker_ids {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             futs.push(fut);
@@ -313,8 +333,8 @@ impl Dispatcher {
                 .unwrap();
         }
 
-        let mut l1_file_metas = vec![];
-        let mut duplicated_entries = vec![];
+        let mut file_metas = vec![];
+        let mut dup_entries = vec![];
         let checkpoint_guard = self.checkpoint_store.lock().unwrap();
         let first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
         let mut key_comm_prefix = first_key
@@ -323,21 +343,20 @@ impl Dispatcher {
         drop(checkpoint_guard);
 
         for fut in futs {
-            let (mut cur_l1_file_metas, mut cur_duplicated_entries, cur_key_comm_prefix) =
-                self.ctx.runtime.block_on(fut).unwrap();
-            l1_file_metas.append(&mut cur_l1_file_metas);
-            duplicated_entries.append(&mut cur_duplicated_entries);
-            key_comm_prefix = get_common_prefix(&key_comm_prefix, &cur_key_comm_prefix);
+            let mut result = self.ctx.runtime.block_on(fut).unwrap();
+            file_metas.append(&mut result.0);
+            dup_entries.append(&mut result.1);
+            key_comm_prefix = get_common_prefix(&key_comm_prefix, &result.2);
         }
 
-        l1_file_metas.sort_by(|a, b| {
+        file_metas.sort_by(|a, b| {
             let order = a.first_key.cmp(&b.first_key);
             if order == Ordering::Equal {
                 return a.last_key.cmp(&b.last_key);
             }
             order
         });
-        (l1_file_metas, duplicated_entries, key_comm_prefix)
+        (file_metas, dup_entries, key_comm_prefix)
     }
 
     fn build(
@@ -368,11 +387,7 @@ impl Dispatcher {
         for file_meta in &file_metas {
             total_kv_size += file_meta.kv_size;
         }
-        let ranges_group_size = if self.worker_count == 1 {
-            total_kv_size
-        } else {
-            total_kv_size / (self.worker_count - 1) as usize
-        };
+        let ranges_group_size = total_kv_size / self.worker_count as usize;
 
         let mut ranges_splitter = RangesSplitter::new(file_metas, ranges_group_size);
         let mut duplicated_entries = vec![];
@@ -380,7 +395,7 @@ impl Dispatcher {
         for worker_id in 0..self.worker_count {
             let (first_key, last_key, file_metas) = ranges_splitter.split_one_ranges_group();
             info!(
-                "{} split one group for worker {}, first_key: {:?}, last_key: {:?}, file metas count: {}",
+                "{} split one group for worker-{}, first_key: {:?}, last_key: {:?}, file metas count: {}",
                 self.task_ctx.task_id,
                 worker_id,
                 first_key,
@@ -431,8 +446,8 @@ impl PartialOrd for HeapElem {
 }
 
 struct RangesSplitter {
-    ranges_heap: BinaryHeap<HeapElem>,
-    active_ranges_heap: BinaryHeap<HeapElem>,
+    ranges_heap: BinaryHeap<Reverse<HeapElem>>,
+    active_ranges_heap: BinaryHeap<Reverse<HeapElem>>,
     ranges_group_size: usize,
     cur_group_size: usize,
     last_first_key: Vec<u8>,
@@ -444,9 +459,11 @@ impl RangesSplitter {
             ranges_heap: BinaryHeap::from(
                 file_metas
                     .into_iter()
-                    .map(|file_meta| HeapElem {
-                        key: file_meta.first_key.clone(),
-                        file_meta,
+                    .map(|file_meta| {
+                        Reverse(HeapElem {
+                            key: file_meta.first_key.clone(),
+                            file_meta,
+                        })
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -459,13 +476,14 @@ impl RangesSplitter {
 
     fn split_one_ranges_group(&mut self) -> (Vec<u8>, Vec<u8>, Vec<FileMeta>) {
         while let Some(heap_elem) = self.ranges_heap.pop() {
-            let last_first_key = heap_elem.key;
-            let file_meta = heap_elem.file_meta;
+            let last_first_key = heap_elem.0.key;
+            let file_meta = heap_elem.0.file_meta;
+
             self.cur_group_size += file_meta.kv_size;
-            self.active_ranges_heap.push(HeapElem {
+            self.active_ranges_heap.push(Reverse(HeapElem {
                 key: file_meta.last_key.clone(),
                 file_meta,
-            });
+            }));
 
             if self.cur_group_size > self.ranges_group_size {
                 let ranges_group: Vec<FileMeta> = self
@@ -473,10 +491,10 @@ impl RangesSplitter {
                     .clone()
                     .into_vec()
                     .into_iter()
-                    .map(|heap_elem| heap_elem.file_meta)
+                    .map(|heap_elem| heap_elem.0.file_meta)
                     .collect();
                 while let Some(heap_elem) = self.active_ranges_heap.peek() {
-                    if heap_elem.key < last_first_key {
+                    if heap_elem.0.key < last_first_key {
                         self.active_ranges_heap.pop().unwrap();
                         continue;
                     }
@@ -491,7 +509,7 @@ impl RangesSplitter {
         let ranges_group: Vec<FileMeta> = self
             .active_ranges_heap
             .drain()
-            .map(|heap_elem| heap_elem.file_meta)
+            .map(|heap_elem| heap_elem.0.file_meta)
             .collect();
         (mem::take(&mut self.last_first_key), vec![], ranges_group)
     }
