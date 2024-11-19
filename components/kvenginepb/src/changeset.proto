@@ -122,13 +122,12 @@ message BlobCreate {
 }
 
 message TableCreate {
+  reserved 6; // deprecated field.
   uint64 ID = 1;
   uint32 level = 2;
   int32 CF = 3;
   bytes smallest = 4;
   bytes biggest = 5;
-  // Deprecated.
-  uint32 columnar_tables = 6;
   uint32 index_offset = 7;
 }
 

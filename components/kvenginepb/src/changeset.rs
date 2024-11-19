@@ -4792,7 +4792,6 @@ pub struct TableCreate {
     pub cf: i32,
     pub smallest: ::std::vec::Vec<u8>,
     pub biggest: ::std::vec::Vec<u8>,
-    pub columnar_tables: u32,
     pub index_offset: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -4907,21 +4906,6 @@ impl TableCreate {
         ::std::mem::replace(&mut self.biggest, ::std::vec::Vec::new())
     }
 
-    // uint32 columnar_tables = 6;
-
-
-    pub fn get_columnar_tables(&self) -> u32 {
-        self.columnar_tables
-    }
-    pub fn clear_columnar_tables(&mut self) {
-        self.columnar_tables = 0;
-    }
-
-    // Param is passed by value, moved
-    pub fn set_columnar_tables(&mut self, v: u32) {
-        self.columnar_tables = v;
-    }
-
     // uint32 index_offset = 7;
 
 
@@ -4974,13 +4958,6 @@ impl ::protobuf::Message for TableCreate {
                 5 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.biggest)?;
                 },
-                6 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint32()?;
-                    self.columnar_tables = tmp;
-                },
                 7 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
@@ -5015,9 +4992,6 @@ impl ::protobuf::Message for TableCreate {
         if !self.biggest.is_empty() {
             my_size += ::protobuf::rt::bytes_size(5, &self.biggest);
         }
-        if self.columnar_tables != 0 {
-            my_size += ::protobuf::rt::value_size(6, self.columnar_tables, ::protobuf::wire_format::WireTypeVarint);
-        }
         if self.index_offset != 0 {
             my_size += ::protobuf::rt::value_size(7, self.index_offset, ::protobuf::wire_format::WireTypeVarint);
         }
@@ -5041,9 +5015,6 @@ impl ::protobuf::Message for TableCreate {
         }
         if !self.biggest.is_empty() {
             os.write_bytes(5, &self.biggest)?;
-        }
-        if self.columnar_tables != 0 {
-            os.write_uint32(6, self.columnar_tables)?;
         }
         if self.index_offset != 0 {
             os.write_uint32(7, self.index_offset)?;
@@ -5116,11 +5087,6 @@ impl ::protobuf::Message for TableCreate {
                     |m: &mut TableCreate| { &mut m.biggest },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
-                    "columnar_tables",
-                    |m: &TableCreate| { &m.columnar_tables },
-                    |m: &mut TableCreate| { &mut m.columnar_tables },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "index_offset",
                     |m: &TableCreate| { &m.index_offset },
                     |m: &mut TableCreate| { &mut m.index_offset },
@@ -5152,7 +5118,6 @@ impl ::protobuf::Clear for TableCreate {
         self.cf = 0;
         self.smallest.clear();
         self.biggest.clear();
-        self.columnar_tables = 0;
         self.index_offset = 0;
         self.unknown_fields.clear();
     }
@@ -5168,7 +5133,6 @@ impl ::protobuf::PbPrint for TableCreate {
         ::protobuf::PbPrint::fmt(&self.cf, "cf", buf);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", buf);
         ::protobuf::PbPrint::fmt(&self.biggest, "biggest", buf);
-        ::protobuf::PbPrint::fmt(&self.columnar_tables, "columnar_tables", buf);
         ::protobuf::PbPrint::fmt(&self.index_offset, "index_offset", buf);
         if old_len < buf.len() {
           buf.push(' ');
@@ -5185,7 +5149,6 @@ impl ::std::fmt::Debug for TableCreate {
         ::protobuf::PbPrint::fmt(&self.cf, "cf", &mut s);
         ::protobuf::PbPrint::fmt(&self.smallest, "smallest", &mut s);
         ::protobuf::PbPrint::fmt(&self.biggest, "biggest", &mut s);
-        ::protobuf::PbPrint::fmt(&self.columnar_tables, "columnar_tables", &mut s);
         ::protobuf::PbPrint::fmt(&self.index_offset, "index_offset", &mut s);
         write!(f, "{}", s)
     }
@@ -9260,53 +9223,52 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\
     \x01(\x0cB\0:\0\"C\n\nBlobCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\
     \x12\x12\n\x08smallest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\
-    \x03\x20\x01(\x0cB\0:\0\"\x96\x01\n\x0bTableCreate\x12\x0c\n\x02ID\x18\
-    \x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\
-    \x02CF\x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\
-    \x0cB\0\x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0\x12\x19\n\x0fcolumn\
-    ar_tables\x18\x06\x20\x01(\rB\0\x12\x16\n\x0cindex_offset\x18\x07\x20\
-    \x01(\rB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\
-    \0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\x18\x03\x20\
-    \x01(\x05B\0:\0\"p\n\x0eColumnarCreate\x12\x0c\n\x02ID\x18\x01\x20\x01(\
-    \x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x12\n\x08smallest\
-    \x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\
-    \x12\x16\n\x0cindex_offset\x18\x05\x20\x01(\rB\0:\0\"1\n\x0eColumnarDele\
-    te\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\
-    \x20\x01(\rB\0:\0\"D\n\x05Split\x12)\n\tnewShards\x18\x01\x20\x03(\x0b2\
-    \x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\x0cB\0:\0\
-    \"\xd2\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\x0b2\x12.\
-    enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b2\x15.en\
-    ginepb.TableCreateB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.engin\
-    epb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\x04\x20\x03(\x0b2\x14.engine\
-    pb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\x05\x20\x01(\x04B\0:\0\"C\n\nPr\
-    operties\x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04keys\
-    \x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03(\x0cB\0:\0\"\
-    \xef\x01\n\x0bTableChange\x12-\n\x0ctableDeletes\x18\x01\x20\x03(\x0b2\
-    \x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\x0b\
-    2\x15.enginepb.TableCreateB\0\x12\x16\n\x0cfile_ids_map\x18\x03\x20\x03(\
-    \x04B\0\x123\n\x0fcolumnarDeletes\x18\x04\x20\x03(\x0b2\x18.enginepb.Col\
-    umnarDeleteB\0\x123\n\x0fcolumnarCreates\x18\x05\x20\x03(\x0b2\x18.engin\
-    epb.ColumnarCreateB\0:\0\">\n\x0bTxnFileRefs\x12-\n\rtxn_file_refs\x18\
-    \x01\x20\x03(\x0b2\x14.enginepb.TxnFileRefB\0:\0\"\xc9\x01\n\nTxnFileRef\
-    \x12\x12\n\x08start_ts\x18\x01\x20\x01(\x04B\0\x12\x13\n\tchunk_ids\x18\
-    \x02\x20\x03(\x04B\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\
-    \x13\n\tuser_meta\x18\x04\x20\x01(\x0cB\0\x12\x19\n\x0flock_val_prefix\
-    \x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshard_ver\x18\x06\x20\x01(\x04B\0\
-    \x12\x1b\n\x11inner_lower_bound\x18\x07\x20\x01(\x0cB\0\x12\x1b\n\x11inn\
-    er_upper_bound\x18\x08\x20\x01(\x0cB\0:\0\"{\n\x06Schema\x12\x12\n\x08ta\
-    ble_id\x18\x01\x20\x01(\x03B\0\x12\x11\n\x07columns\x18\x02\x20\x03(\x0c\
-    B\0\x12\x14\n\npk_col_ids\x18\x03\x20\x03(\x03B\0\x122\n\x0evector_index\
-    es\x18\x04\x20\x03(\x0b2\x18.enginepb.VectorIndexDefB\0:\0\"u\n\x0bVecto\
-    rIndex\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_\
-    id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x03\x20\x01(\x03B\0\
-    \x12*\n\x05files\x18\x04\x20\x03(\x0b2\x19.enginepb.VectorIndexFileB\0:\
-    \0\"`\n\x0fVectorIndexFile\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\
-    \x16\n\x0csnap_version\x18\x02\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\
-    \x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0:\0\"z\
-    \n\x0eVectorIndexDef\x12\x12\n\x08index_id\x18\x01\x20\x01(\x03B\0\x12\
-    \x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\x12\x14\n\nindex_kind\x18\x03\
-    \x20\x01(\tB\0\x12\x13\n\tspec_keys\x18\x04\x20\x03(\tB\0\x12\x15\n\x0bs\
-    pec_values\x18\x05\x20\x03(\x0cB\0:\0B\0b\x06proto3\
+    \x03\x20\x01(\x0cB\0:\0\"{\n\x0bTableCreate\x12\x0c\n\x02ID\x18\x01\x20\
+    \x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02CF\
+    \x18\x03\x20\x01(\x05B\0\x12\x12\n\x08smallest\x18\x04\x20\x01(\x0cB\0\
+    \x12\x11\n\x07biggest\x18\x05\x20\x01(\x0cB\0\x12\x16\n\x0cindex_offset\
+    \x18\x07\x20\x01(\rB\0:\0\"<\n\x0bTableDelete\x12\x0c\n\x02ID\x18\x01\
+    \x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x0c\n\x02C\
+    F\x18\x03\x20\x01(\x05B\0:\0\"p\n\x0eColumnarCreate\x12\x0c\n\x02ID\x18\
+    \x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\x20\x01(\rB\0\x12\x12\n\
+    \x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\
+    \x01(\x0cB\0\x12\x16\n\x0cindex_offset\x18\x05\x20\x01(\rB\0:\0\"1\n\x0e\
+    ColumnarDelete\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05leve\
+    l\x18\x02\x20\x01(\rB\0:\0\"D\n\x05Split\x12)\n\tnewShards\x18\x01\x20\
+    \x03(\x0b2\x14.enginepb.PropertiesB\0\x12\x0e\n\x04Keys\x18\x03\x20\x03(\
+    \x0cB\0:\0\"\xd2\x01\n\x0bIngestFiles\x12'\n\tl0Creates\x18\x01\x20\x03(\
+    \x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0ctableCreates\x18\x02\x20\x03(\
+    \x0b2\x15.enginepb.TableCreateB\0\x12*\n\nproperties\x18\x03\x20\x01(\
+    \x0b2\x14.enginepb.PropertiesB\0\x12+\n\x0bBlobCreates\x18\x04\x20\x03(\
+    \x0b2\x14.enginepb.BlobCreateB\0\x12\x10\n\x06max_ts\x18\x05\x20\x01(\
+    \x04B\0:\0\"C\n\nProperties\x12\x11\n\x07shardID\x18\x01\x20\x01(\x04B\0\
+    \x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\
+    \x03(\x0cB\0:\0\"\xef\x01\n\x0bTableChange\x12-\n\x0ctableDeletes\x18\
+    \x01\x20\x03(\x0b2\x15.enginepb.TableDeleteB\0\x12-\n\x0ctableCreates\
+    \x18\x02\x20\x03(\x0b2\x15.enginepb.TableCreateB\0\x12\x16\n\x0cfile_ids\
+    _map\x18\x03\x20\x03(\x04B\0\x123\n\x0fcolumnarDeletes\x18\x04\x20\x03(\
+    \x0b2\x18.enginepb.ColumnarDeleteB\0\x123\n\x0fcolumnarCreates\x18\x05\
+    \x20\x03(\x0b2\x18.enginepb.ColumnarCreateB\0:\0\">\n\x0bTxnFileRefs\x12\
+    -\n\rtxn_file_refs\x18\x01\x20\x03(\x0b2\x14.enginepb.TxnFileRefB\0:\0\"\
+    \xc9\x01\n\nTxnFileRef\x12\x12\n\x08start_ts\x18\x01\x20\x01(\x04B\0\x12\
+    \x13\n\tchunk_ids\x18\x02\x20\x03(\x04B\0\x12\x11\n\x07version\x18\x03\
+    \x20\x01(\x04B\0\x12\x13\n\tuser_meta\x18\x04\x20\x01(\x0cB\0\x12\x19\n\
+    \x0flock_val_prefix\x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshard_ver\x18\x06\
+    \x20\x01(\x04B\0\x12\x1b\n\x11inner_lower_bound\x18\x07\x20\x01(\x0cB\0\
+    \x12\x1b\n\x11inner_upper_bound\x18\x08\x20\x01(\x0cB\0:\0\"{\n\x06Schem\
+    a\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\x11\n\x07columns\x18\
+    \x02\x20\x03(\x0cB\0\x12\x14\n\npk_col_ids\x18\x03\x20\x03(\x03B\0\x122\
+    \n\x0evector_indexes\x18\x04\x20\x03(\x0b2\x18.enginepb.VectorIndexDefB\
+    \0:\0\"u\n\x0bVectorIndex\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\
+    \x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\
+    \x03\x20\x01(\x03B\0\x12*\n\x05files\x18\x04\x20\x03(\x0b2\x19.enginepb.\
+    VectorIndexFileB\0:\0\"`\n\x0fVectorIndexFile\x12\x0c\n\x02id\x18\x01\
+    \x20\x01(\x04B\0\x12\x16\n\x0csnap_version\x18\x02\x20\x01(\x04B\0\x12\
+    \x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\
+    \x20\x01(\x0cB\0:\0\"z\n\x0eVectorIndexDef\x12\x12\n\x08index_id\x18\x01\
+    \x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\x12\x14\n\n\
+    index_kind\x18\x03\x20\x01(\tB\0\x12\x13\n\tspec_keys\x18\x04\x20\x03(\t\
+    B\0\x12\x15\n\x0bspec_values\x18\x05\x20\x03(\x0cB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
