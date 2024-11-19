@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cell::{RefCell, RefMut},
     cmp::min,
     collections::{vec_deque, HashMap, VecDeque},
     fmt::{self, Debug, Formatter},
@@ -647,9 +648,8 @@ impl Applier {
                     .inner_key_off,
             );
         }
-        let wb = ctx
-            .wb
-            .reset(self.region.get_id(), self.inner_key_offset.unwrap());
+        let mut wb_ref = ctx.get_engine_wb(self.region.get_id(), self.inner_key_offset.unwrap());
+        let wb = &mut wb_ref;
         let engine = &ctx.engine;
         let log_index = ctx.exec_log_index;
         wb.set_sequence(log_index);
@@ -725,6 +725,7 @@ impl Applier {
             _ => panic!("unknown custom log type"),
         }
         let mem_table_size = ctx.engine.write(wb);
+        drop(wb_ref);
         let mem_states = self.mut_mem_table_state(engine);
         if mem_states.mem_table_size > 0 && mem_table_size == 0 {
             mem_states.set_switch_time(timer);
@@ -2257,7 +2258,8 @@ pub(crate) struct ApplyContext {
     pub(crate) exec_log_index: u64,
     pub(crate) exec_log_term: u64,
     // NOTE: `wb` must be `reset` before use.
-    pub(crate) wb: WriteBatch,
+    // Use `RefCell` to work around the borrow check.
+    wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
 }
@@ -2269,10 +2271,16 @@ impl ApplyContext {
             router,
             exec_log_index: Default::default(),
             exec_log_term: Default::default(),
-            wb: WriteBatch::default(),
+            wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
         }
+    }
+
+    pub(crate) fn get_engine_wb(&self, region_id: u64, inner_key_off: usize) -> RefMut<WriteBatch> {
+        let mut wb = self.wb.borrow_mut();
+        wb.reset(region_id, inner_key_off);
+        wb
     }
 
     pub fn finish_for(&self, applier: &mut Applier, results: VecDeque<ExecResult>) {

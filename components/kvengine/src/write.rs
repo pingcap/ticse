@@ -105,7 +105,7 @@ impl WriteBatch {
         num
     }
 
-    pub fn reset(&mut self, shard_id: u64, inner_key_off: usize) -> &mut Self {
+    pub fn reset(&mut self, shard_id: u64, inner_key_off: usize) {
         for wb in &mut self.cf_batches {
             wb.reset();
         }
@@ -114,7 +114,6 @@ impl WriteBatch {
         self.properties.clear();
         self.switch_mem_table = false;
         self.inner_key_off = inner_key_off;
-        self
     }
 
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
