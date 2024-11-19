@@ -2277,7 +2277,11 @@ impl ApplyContext {
         }
     }
 
-    pub(crate) fn get_engine_wb(&self, region_id: u64, inner_key_off: usize) -> RefMut<WriteBatch> {
+    pub(crate) fn get_engine_wb(
+        &self,
+        region_id: u64,
+        inner_key_off: usize,
+    ) -> RefMut<'_, WriteBatch> {
         let mut wb = self.wb.borrow_mut();
         wb.reset(region_id, inner_key_off);
         wb
