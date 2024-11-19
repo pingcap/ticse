@@ -1245,6 +1245,9 @@ struct BlackListConfig {
 }
 
 fn load_black_list(conf: &TikvConfig) -> Option<BlackList> {
+    if conf.recovery_mode {
+        recovery::set_recovery_mode(true);
+    }
     let recovery_black_list = recovery::load_black_list(&conf.storage.data_dir);
     if conf.black_list_path.is_empty() && recovery_black_list.is_empty() {
         return None;

@@ -21,8 +21,11 @@ pub struct RecoveryArgs {
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
     /// Exclude stores to execute the command.
-    #[clap(long)]
-    pub exclude_stores: Vec<u64>,
+    #[clap(long, default_value_t = String::new())]
+    pub exclude_stores: String,
+    /// Keyspace IDs to execute the command.
+    #[clap(long, default_value_t = String::new())]
+    pub keyspace_ids: String,
 }
 
 #[derive(Subcommand)]
@@ -30,28 +33,16 @@ pub enum RecoveryCommands {
     Status,
     Enable,
     Disable,
-    WhiteList(WhiteListArgs),
-    BlackList(BlackListArgs),
-}
-
-#[derive(Args)]
-pub struct WhiteListArgs {
-    #[clap(long)]
-    keyspace_ids: Vec<u32>,
-}
-
-#[derive(Args)]
-pub struct BlackListArgs {
-    #[clap(long)]
-    keyspace_ids: Vec<u32>,
-    #[clap(short, long)]
-    remove: bool,
+    AddWhiteList,
+    AddBlackList,
+    RemoveBlackList,
 }
 
 pub fn execute_recovery(args: RecoveryArgs) {
     let config = CommonConfig::from_args(args.config.as_path(), &args.pd);
     let ctx = config.create_context();
     let stores = ctx.get_tikv_stores(&args.exclude_stores);
+    let keyspace_ids = &args.keyspace_ids;
     match args.command {
         RecoveryCommands::Status => {
             execute_status(&ctx, &stores);
@@ -62,11 +53,14 @@ pub fn execute_recovery(args: RecoveryArgs) {
         RecoveryCommands::Disable => {
             execute_mode(&ctx, &stores, false);
         }
-        RecoveryCommands::WhiteList(args) => {
-            execute_white_list(&ctx, &stores, args);
+        RecoveryCommands::AddWhiteList => {
+            execute_add_white_list(&ctx, &stores, keyspace_ids);
         }
-        RecoveryCommands::BlackList(args) => {
-            execute_black_list(&ctx, &stores, args);
+        RecoveryCommands::AddBlackList => {
+            execute_black_list(&ctx, &stores, keyspace_ids, false);
+        }
+        RecoveryCommands::RemoveBlackList => {
+            execute_black_list(&ctx, &stores, keyspace_ids, true);
         }
     }
 }
@@ -119,14 +113,13 @@ fn execute_mode(ctx: &CtlContext, stores: &[Store], enable: bool) {
     }
 }
 
-fn execute_white_list(ctx: &CtlContext, stores: &[Store], args: WhiteListArgs) {
-    let keyspace_ids_str = serde_json::to_string(&args.keyspace_ids).unwrap();
+fn execute_add_white_list(ctx: &CtlContext, stores: &[Store], keyspace_ids: &str) {
     for store in stores {
         println!("store: {}", store.id);
         let uri = build_uri(
             ctx,
             store,
-            &format!("recovery/white_list?keyspace_ids={}", keyspace_ids_str),
+            &format!("recovery/white_list?keyspace_ids={}", keyspace_ids),
         );
         let (status, body) = send_request(ctx, true, uri, "");
         let str_body = String::from_utf8_lossy(&body);
@@ -138,8 +131,7 @@ fn execute_white_list(ctx: &CtlContext, stores: &[Store], args: WhiteListArgs) {
     }
 }
 
-fn execute_black_list(ctx: &CtlContext, stores: &[Store], args: BlackListArgs) {
-    let keyspace_ids_str = serde_json::to_string(&args.keyspace_ids).unwrap();
+fn execute_black_list(ctx: &CtlContext, stores: &[Store], keyspace_ids: &str, remove: bool) {
     for store in stores {
         println!("store: {}", store.id);
         let uri = build_uri(
@@ -147,7 +139,7 @@ fn execute_black_list(ctx: &CtlContext, stores: &[Store], args: BlackListArgs) {
             store,
             &format!(
                 "recovery/black_list?keyspace_ids={}&remove={}",
-                keyspace_ids_str, args.remove
+                keyspace_ids, remove
             ),
         );
         let (status, body) = send_request(ctx, true, uri, "");

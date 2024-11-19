@@ -4685,11 +4685,13 @@ impl CompactRunner {
                 return;
             }
         };
-        if is_compaction_blocked(&shard) {
+        if is_compaction_blocked(shard.keyspace_id) {
             self.blocked
                 .entry(shard.keyspace_id)
                 .or_default()
                 .insert(id_ver);
+            let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
+            info!("{} compaction blocked", tag);
             return;
         }
         if self.is_paused(id_ver, shard.get_meta_sequence()) {
@@ -4843,10 +4845,13 @@ impl CompactRunner {
         if self.blocked.is_empty() {
             return;
         }
-        for (_, blocked_ids) in self.blocked.extract_if(|keyspace_id, _| {
-            !recovery::is_in_recovery_mode() || recovery::in_white_list(*keyspace_id)
-        }) {
+        for (_, blocked_ids) in self
+            .blocked
+            .extract_if(|keyspace_id, _| !is_compaction_blocked(*keyspace_id))
+        {
             for id_ver in blocked_ids {
+                let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
+                info!("{} compaction unblocked", tag);
                 self.pending.insert(id_ver);
             }
         }
@@ -4854,6 +4859,6 @@ impl CompactRunner {
     }
 }
 
-fn is_compaction_blocked(shard: &Shard) -> bool {
-    recovery::is_in_recovery_mode() && !recovery::in_white_list(shard.keyspace_id)
+fn is_compaction_blocked(keyspace_id: u32) -> bool {
+    recovery::is_in_recovery_mode() && !recovery::in_white_list(keyspace_id)
 }

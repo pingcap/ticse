@@ -21,6 +21,8 @@ impl CommonConfig {
         if path.exists() {
             let data = std::fs::read(path).expect("failed to read config file");
             config = toml::from_slice(&data).unwrap();
+        } else if !path.as_os_str().is_empty() {
+            panic!("config file not found");
         }
         if !pd.is_empty() {
             config.pd.endpoints = pd.split(',').map(|x| x.to_owned()).collect();
@@ -64,7 +66,11 @@ pub struct CtlContext {
 }
 
 impl CtlContext {
-    pub fn get_tikv_stores(&self, excludes: &[u64]) -> Vec<Store> {
+    pub fn get_tikv_stores(&self, exclude_store_arg: &str) -> Vec<Store> {
+        let excludes: Vec<u64> = exclude_store_arg
+            .split(',')
+            .map(|x| x.parse().expect("invalid store id"))
+            .collect();
         let mut stores =
             native_br::common::get_all_stores_except_tiflash(self.pd_client.as_ref()).unwrap();
         stores.retain(|store| !excludes.contains(&store.get_id()));

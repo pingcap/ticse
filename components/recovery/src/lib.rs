@@ -58,21 +58,21 @@ pub fn add_rejected_keyspace(keyspace: u32) {
         .add_rejected_keyspace(keyspace);
 }
 
-pub fn handle_mode(req: Request<Body>) -> (Response<Body>, bool) {
-    let mut updated = false;
-    let body = match *req.method() {
+pub fn handle_mode<F>(req: Request<Body>, on_update: F) -> Response<Body>
+where
+    F: Fn(),
+{
+    match *req.method() {
         Method::GET => make_response(StatusCode::OK, is_in_recovery_mode().to_string()),
         Method::POST => {
             let query = parse_query(&req);
             let enable = get_query_param::<bool>(&query, "enable").unwrap_or(false);
-            let origin = is_in_recovery_mode();
             set_recovery_mode(enable);
-            updated = origin != enable;
+            on_update();
             make_response(StatusCode::OK, enable.to_string())
         }
         _ => make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
-    };
-    (body, updated)
+    }
 }
 
 pub fn handle_rejected(req: Request<Body>, pending_compact: Vec<(u64, u32)>) -> Response<Body> {
@@ -92,9 +92,11 @@ pub fn handle_rejected(req: Request<Body>, pending_compact: Vec<(u64, u32)>) -> 
     }
 }
 
-pub fn handle_while_list(req: Request<Body>) -> (Response<Body>, bool) {
-    let mut updated = false;
-    let resp = match *req.method() {
+pub fn handle_while_list<F>(req: Request<Body>, on_update: F) -> Response<Body>
+where
+    F: Fn(),
+{
+    match *req.method() {
         Method::GET => {
             let white_list = KEYSPACE_WHITE_LIST
                 .iter()
@@ -105,25 +107,24 @@ pub fn handle_while_list(req: Request<Body>) -> (Response<Body>, bool) {
         }
         Method::POST => {
             let query = parse_query(&req);
-            if let Some(keyspace_ids) = get_query_param::<String>(&query, "keyspace_ids") {
-                let keyspace_ids: Vec<u32> = serde_json::from_str(&keyspace_ids).unwrap();
+            let keyspace_ids = parse_keyspace_ids(&query);
+            if keyspace_ids.is_empty() {
+                make_response(StatusCode::BAD_REQUEST, "invalid keyspace_ids parameter")
+            } else {
                 for keyspace_id in keyspace_ids {
                     add_white_list(keyspace_id);
                 }
-                updated = true;
+                on_update();
                 let white_list = KEYSPACE_WHITE_LIST
                     .iter()
                     .map(|r| *r.key())
                     .collect::<Vec<u32>>();
                 let body_str = serde_json::to_string(&white_list).unwrap();
                 make_response(StatusCode::OK, body_str)
-            } else {
-                make_response(StatusCode::BAD_REQUEST, "Bad Request")
             }
         }
         _ => make_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
-    };
-    (resp, updated)
+    }
 }
 
 const BLACK_LIST_FILE_NAME: &str = "recovery_black_list";
@@ -153,15 +154,17 @@ pub fn handle_black_list(req: Request<Body>, data_dir: &str) -> Response<Body> {
         Method::POST => {
             let file_data = fs::read(black_list_path.as_path()).unwrap_or_default();
             let mut black_list = serde_json::from_slice::<Vec<u32>>(&file_data).unwrap_or_default();
-            let added = parse_query(&req)
-                .get("keyspace_ids")
-                .map(|v| v.as_ref())
-                .and_then(|v| serde_json::from_str::<Vec<u32>>(v).ok())
-                .unwrap_or_default();
-            if !added.is_empty() {
-                black_list.extend_from_slice(&added);
-                black_list.sort();
-                black_list.dedup();
+            let query = parse_query(&req);
+            let ids = parse_keyspace_ids(&query);
+            if !ids.is_empty() {
+                let remove = get_query_param::<bool>(&query, "remove").unwrap_or(false);
+                if remove {
+                    black_list.retain(|id| !ids.contains(id));
+                } else {
+                    black_list.extend_from_slice(&ids);
+                    black_list.sort();
+                    black_list.dedup();
+                }
             }
             let new_black_list = serde_json::to_vec(&black_list).unwrap();
             fs::write(black_list_path.as_path(), &new_black_list).unwrap();
@@ -182,6 +185,17 @@ fn get_query_param<T: FromStr>(
 ) -> Option<T> {
     let str = query_pairs.get(key).map(|v| v.as_ref())?;
     T::from_str(str).ok()
+}
+
+fn parse_keyspace_ids(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>) -> Vec<u32> {
+    let keyspace_ids_str = query_pairs
+        .get("keyspace_ids")
+        .map(|v| v.as_ref())
+        .unwrap_or("");
+    keyspace_ids_str
+        .split(',')
+        .filter_map(|s| u32::from_str(s).ok())
+        .collect()
 }
 
 fn make_response<T>(status_code: StatusCode, message: T) -> Response<Body>

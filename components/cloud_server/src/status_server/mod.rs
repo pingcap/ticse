@@ -1279,24 +1279,16 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         match path {
-            "/recovery/mode" => {
-                let (resp, updated) = recovery::handle_mode(req);
-                if updated {
-                    engine.unblock_keyspace_compaction();
-                }
-                Ok(resp)
-            }
+            "/recovery/mode" => Ok(recovery::handle_mode(req, || {
+                engine.unblock_keyspace_compaction()
+            })),
             "/recovery/rejected" => {
                 let pending_compact_shards = engine.get_pending_compaction_shards();
                 Ok(recovery::handle_rejected(req, pending_compact_shards))
             }
-            "/recovery/white_list" => {
-                let (resp, updated) = recovery::handle_while_list(req);
-                if updated {
-                    engine.unblock_keyspace_compaction();
-                }
-                Ok(resp)
-            }
+            "/recovery/white_list" => Ok(recovery::handle_while_list(req, || {
+                engine.unblock_keyspace_compaction()
+            })),
             "/recovery/black_list" => Ok(recovery::handle_black_list(req, data_dir)),
             _ => Ok(make_response(StatusCode::NOT_FOUND, "Not Found")),
         }

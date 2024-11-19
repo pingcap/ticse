@@ -17,14 +17,14 @@ pub struct HttpArgs {
     pub config: PathBuf,
     #[clap(short, long)]
     post: bool,
-    #[clap(long)]
+    #[clap(long, default_value = "")]
     body: String,
     #[clap(long)]
     path: String,
-    #[clap(long)]
+    #[clap(long, default_value = "")]
     pd: String,
-    #[clap(long)]
-    exclude_stores: Vec<u64>,
+    #[clap(long, default_value = "")]
+    exclude_stores: String,
 }
 
 pub fn execute_http(args: HttpArgs) {
