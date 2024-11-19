@@ -34,14 +34,7 @@ impl CommonConfig {
     }
 
     pub fn create_context(&self) -> CtlContext {
-        let s3fs = S3Fs::new(
-            self.dfs.prefix.clone(),
-            self.dfs.s3_endpoint.clone(),
-            self.dfs.s3_key_id.clone(),
-            self.dfs.s3_secret_key.clone(),
-            self.dfs.s3_region.clone(),
-            self.dfs.s3_bucket.clone(),
-        );
+        let s3fs = S3Fs::new_from_config(self.dfs.clone());
         let pd_client = Arc::new(native_br::common::create_pd_client(
             &self.security,
             &self.pd,
