@@ -615,12 +615,6 @@ impl<E: Engine> Endpoint<E> {
                 .boxed();
             }
         }
-        if recovery::check_request_rejected(req.get_context().keyspace_id) {
-            return async move {
-                make_error_response(Error::Other("rejected in recovery mode".into())).into()
-            }
-            .boxed();
-        }
         let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             req.get_context(),
             RequestType::Unknown,
