@@ -1144,28 +1144,7 @@ impl ColumnarRowTableReader {
         flag.contains(FieldTypeFlag::UNSIGNED)
     }
 
-    fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
-        let mut buf = vec![];
-        let mut decimal_str = decimal.to_string();
-        decimal_str.retain(|c| c != '.');
-        let prec = col_info.get_column_len();
-        if prec <= 9 {
-            let val = decimal_str.parse::<i32>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else if prec <= 18 {
-            let val = decimal_str.parse::<i64>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else if prec <= 38 {
-            let val = decimal_str.parse::<i128>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else if prec <= 65 {
-            let val = decimal_str.parse::<i256>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else {
-            panic!("unsupported precision: {}", prec);
-        }
-        buf
-    }
+
 
     fn push_col_buf_with_field_type(
         col_buf: &mut ColumnBuffer,
@@ -1212,7 +1191,7 @@ impl ColumnarRowTableReader {
                 // Marshal decimal in TiFlash compatible format.
                 let mut val = col_val;
                 let decimal = val.read_decimal().unwrap();
-                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
+                col_buf.push_value(&decode_decimal_as_int(col_info.get_column_len(), &decimal));
             }
             FieldTypeTp::Unspecified
             | FieldTypeTp::NewDate
@@ -1267,7 +1246,7 @@ impl ColumnarRowTableReader {
                 //
                 // Marshal decimal to TiFlash compatible format.
                 let decimal = datum.read_decimal().unwrap();
-                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
+                col_buf.push_value(&decode_decimal_as_int(col_info.get_column_len(), &decimal));
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG | VAR_UINT_FLAG | VAR_INT_FLAG | COMPACT_BYTES_FLAG => {
                 unreachable!("invalid flag {} in common handle", flag)
@@ -1443,6 +1422,28 @@ impl ColumnarReader for ColumnarConcatReader {
         }
         Ok(read_rows)
     }
+}
+
+pub(crate) fn decode_decimal_as_int(prec: i32, decimal: &Decimal) -> Vec<u8> {
+    let mut buf = vec![];
+    let mut decimal_str = decimal.to_string();
+    decimal_str.retain(|c| c != '.');
+    if prec <= 9 {
+        let val = decimal_str.parse::<i32>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else if prec <= 18 {
+        let val = decimal_str.parse::<i64>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else if prec <= 38 {
+        let val = decimal_str.parse::<i128>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else if prec <= 65 {
+        let val = decimal_str.parse::<i256>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else {
+        panic!("unsupported precision: {}", prec);
+    }
+    buf
 }
 
 #[cfg(test)]

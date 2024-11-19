@@ -4,6 +4,7 @@ mod builder;
 mod columnar;
 mod reader;
 mod schema_file;
+mod filter;
 
 pub use builder::*;
 pub use columnar::*;

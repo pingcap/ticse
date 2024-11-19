@@ -1,0 +1,419 @@
+// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+
+use byteorder::ReadBytesExt;
+use codec::number::NumberDecoder;
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+use tipb::{ColumnInfo, FieldType};
+use tidb_query_datatype::codec::mysql::DecimalDecoder;
+use crate::table::columnar::decode_decimal_as_int;
+
+#[derive(Debug, Default, Copy, Clone)]
+enum FilterType {
+    #[default]
+    Unsupported = 0,
+
+    // logical
+    Not = 1,
+    Or,
+    And,
+    // compare
+    Equal,
+    NotEqual,
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
+
+    In,
+    NotIn,
+    Like,
+    NotLike,
+    IsNull,
+}
+
+impl FilterType {
+    fn new_from_sig(sig: tipb::ScalarFuncSig) -> Self {
+        match sig {
+            tipb::ScalarFuncSig::LtInt => FilterType::Less,
+            tipb::ScalarFuncSig::LtReal => FilterType::Less,
+            tipb::ScalarFuncSig::LtString => FilterType::Less,
+            tipb::ScalarFuncSig::LtDecimal => FilterType::Less,
+            tipb::ScalarFuncSig::LtTime => FilterType::Less,
+            tipb::ScalarFuncSig::LtDuration => FilterType::Less,
+            tipb::ScalarFuncSig::LtJson => FilterType::Less,
+
+            tipb::ScalarFuncSig::LeInt => FilterType::LessEqual,
+            tipb::ScalarFuncSig::LeReal => FilterType::LessEqual,
+            tipb::ScalarFuncSig::LeString => FilterType::LessEqual,
+            tipb::ScalarFuncSig::LeDecimal => FilterType::LessEqual,
+            tipb::ScalarFuncSig::LeTime => FilterType::LessEqual,
+            tipb::ScalarFuncSig::LeDuration => FilterType::LessEqual,
+            tipb::ScalarFuncSig::LeJson => FilterType::LessEqual,
+
+            tipb::ScalarFuncSig::GtInt => FilterType::Greater,
+            tipb::ScalarFuncSig::GtReal => FilterType::Greater,
+            tipb::ScalarFuncSig::GtString => FilterType::Greater,
+            tipb::ScalarFuncSig::GtDecimal => FilterType::Greater,
+            tipb::ScalarFuncSig::GtTime => FilterType::Greater,
+            tipb::ScalarFuncSig::GtDuration => FilterType::Greater,
+            tipb::ScalarFuncSig::GtJson => FilterType::Greater,
+
+            tipb::ScalarFuncSig::GeInt => FilterType::GreaterEqual,
+            tipb::ScalarFuncSig::GeReal => FilterType::GreaterEqual,
+            tipb::ScalarFuncSig::GeString => FilterType::GreaterEqual,
+            tipb::ScalarFuncSig::GeDecimal => FilterType::GreaterEqual,
+            tipb::ScalarFuncSig::GeTime => FilterType::GreaterEqual,
+            tipb::ScalarFuncSig::GeDuration => FilterType::GreaterEqual,
+            tipb::ScalarFuncSig::GeJson => FilterType::GreaterEqual,
+
+            tipb::ScalarFuncSig::EqInt => FilterType::Equal,
+            tipb::ScalarFuncSig::EqReal => FilterType::Equal,
+            tipb::ScalarFuncSig::EqString => FilterType::Equal,
+            tipb::ScalarFuncSig::EqDecimal => FilterType::Equal,
+            tipb::ScalarFuncSig::EqTime => FilterType::Equal,
+            tipb::ScalarFuncSig::EqDuration => FilterType::Equal,
+            tipb::ScalarFuncSig::EqJson => FilterType::Equal,
+
+            tipb::ScalarFuncSig::NeInt => FilterType::NotEqual,
+            tipb::ScalarFuncSig::NeReal => FilterType::NotEqual,
+            tipb::ScalarFuncSig::NeString => FilterType::NotEqual,
+            tipb::ScalarFuncSig::NeDecimal => FilterType::NotEqual,
+            tipb::ScalarFuncSig::NeTime => FilterType::NotEqual,
+            tipb::ScalarFuncSig::NeDuration => FilterType::NotEqual,
+            tipb::ScalarFuncSig::NeJson => FilterType::NotEqual,
+
+            tipb::ScalarFuncSig::LogicalAnd => FilterType::And,
+            tipb::ScalarFuncSig::LogicalOr => FilterType::Or,
+
+            tipb::ScalarFuncSig::UnaryNotDecimal => FilterType::Not,
+            tipb::ScalarFuncSig::UnaryNotInt => FilterType::Not,
+            tipb::ScalarFuncSig::UnaryNotReal => FilterType::Not,
+
+            tipb::ScalarFuncSig::DecimalIsNull => FilterType::IsNull,
+            tipb::ScalarFuncSig::DurationIsNull => FilterType::IsNull,
+            tipb::ScalarFuncSig::RealIsNull => FilterType::IsNull,
+            tipb::ScalarFuncSig::StringIsNull => FilterType::IsNull,
+            tipb::ScalarFuncSig::TimeIsNull => FilterType::IsNull,
+            tipb::ScalarFuncSig::IntIsNull => FilterType::IsNull,
+            tipb::ScalarFuncSig::JsonIsNull => FilterType::IsNull,
+
+            tipb::ScalarFuncSig::InInt => FilterType::In,
+            tipb::ScalarFuncSig::InReal => FilterType::In,
+            tipb::ScalarFuncSig::InString => FilterType::In,
+            tipb::ScalarFuncSig::InDecimal => FilterType::In,
+            tipb::ScalarFuncSig::InTime => FilterType::In,
+            tipb::ScalarFuncSig::InDuration => FilterType::In,
+
+            _ => FilterType::Unsupported,
+        }
+    }
+}
+
+// This is a pre-check for filter support type.
+fn is_filter_support_type(field_type: FieldTypeTp) -> bool {
+    match field_type {
+        FieldTypeTp::Tiny
+        | FieldTypeTp::Short
+        | FieldTypeTp::Long
+        | FieldTypeTp::LongLong
+        | FieldTypeTp::Int24
+        | FieldTypeTp::Year => true,
+        // For these date-like types, they store UTC time and ignore time_zone
+        FieldTypeTp::NewDate
+        | FieldTypeTp::Date
+        | FieldTypeTp::Duration
+        | FieldTypeTp::DateTime
+        | FieldTypeTp::Timestamp => true,
+        // For these types, should take collation into consideration. Disable them.
+        FieldTypeTp::VarChar
+        | FieldTypeTp::Json
+        | FieldTypeTp::TinyBlob
+        | FieldTypeTp::MediumBlob
+        | FieldTypeTp::LongBlob
+        | FieldTypeTp::Blob
+        | FieldTypeTp::VarString
+        | FieldTypeTp::String => false,
+        // Unknown.
+        FieldTypeTp::TiDbVectorFloat32
+        | FieldTypeTp::Unspecified
+        | FieldTypeTp::NewDecimal
+        | FieldTypeTp::Float
+        | FieldTypeTp::Double
+        | FieldTypeTp::Null
+        | FieldTypeTp::Bit
+        | FieldTypeTp::Enum
+        | FieldTypeTp::Set
+        | FieldTypeTp::Geometry => false,
+    }
+}
+
+struct ParseCtx {
+    columns: Vec<ColumnInfo>,
+}
+
+enum OperandType {
+    Unknown = 0,
+    Column,
+    Literal,
+}
+
+fn parse_compare_expr(
+    expr: &tipb::Expr,
+    filter_type: FilterType,
+    ctx: &ParseCtx,
+) -> FilterOperator {
+    if expr.get_children().len() != 2 && !matches!(filter_type, FilterType::In | FilterType::NotIn)
+    {
+        return FilterOperator::default();
+    }
+    let mut left_type = OperandType::Unknown;
+    let mut right_type = OperandType::Unknown;
+    // Only support `column` `op` `literal`, and `column` in (literal1, literal2,
+    // ...) now.
+    let is_timestamp_column = expr.get_children().iter().any(|child| {
+        is_column_expr(child) && child.get_field_type().tp() == FieldTypeTp::Timestamp
+    });
+    let children_size = expr.get_children().len();
+    for (i, child) in expr.get_children().iter().enumerate() {
+        if is_column_expr(child) {
+            let tp = child.get_field_type().tp();
+            if !is_filter_support_type(tp) {
+                return FilterOperator::default();
+            }
+            // Only support `column` in/not in (literal1, literal2, ...) now.
+            if i != 0 && children_size != 2 {
+                return FilterOperator::default();
+            }
+            if i == 0 {
+                left_type = OperandType::Column;
+            } else if i == 1 {
+                right_type = OperandType::Column;
+            }
+        } else if is_not_null_literal_expr(expr) {
+
+        } else {
+            return FilterOperator::default();
+        }
+    }
+    FilterOperator::default()
+}
+
+fn parse_ti_expr(expr: &tipb::Expr, ctx: &ParseCtx) -> FilterOperator {
+    assert!(is_function_expr(expr));
+    let mut op_unsupported = FilterOperator::default();
+    if is_agg_function_expr(expr) {
+        return op_unsupported;
+    }
+    let filter_type = FilterType::new_from_sig(expr.get_sig());
+    match filter_type {
+        // Not/And/Or only support when the child is FunctionExpr, thus expr like `a and null` can
+        // not do filter here. If later we want to support Not/And/Or do filter not only
+        // FunctionExpr but also ColumnExpr and Literal, we must take a special
+        // consideration about null value, due to we just ignore the null value in other filter(such
+        // as equal, greater, etc.) Therefore, null value may bring some extra correctness
+        // problem if we expand Not/And/Or filtering areas.
+        FilterType::Not => {
+            if expr.get_children().len() != 1 {
+                return op_unsupported;
+            }
+            let child = &expr.get_children()[0];
+            if !is_function_expr(child) {
+                return op_unsupported;
+            }
+            FilterOperator::new(FilterType::Not, vec![parse_ti_expr(child, ctx)])
+        }
+        FilterType::And | FilterType::Or => {
+            FilterOperator::new(filter_type, parse_children(expr, ctx))
+        }
+        FilterType::Equal
+        | FilterType::NotEqual
+        | FilterType::Greater
+        | FilterType::GreaterEqual
+        | FilterType::Less
+        | FilterType::LessEqual
+        | FilterType::In
+        | FilterType::NotIn => parse_compare_expr(expr, filter_type, ctx),
+        FilterType::IsNull => {
+            // for IsNULL filter, we only support do filter when the child is ColumnExpr.
+            // That is, we only do filter when the statement likes `where a is null`, but
+            // not `where (a > 1) is null` because in other filter
+            // calculation(like Equal/Less/LessEqual/Greater/GreateEqual/NotEqual), we just
+            // make filter ignoring the null value. Therefore, if we support
+            // IsNull with sub expr, there could be correctness problem.
+            // For example, we have a table t(a int, b int), and the data is: (1, 2), (0,
+            // null), (null, 1) and then we execute `select * from t where (a >
+            // 1) is null`, we want to get (null, 1) but in RSResult (a > 1), we
+            // will get the result RSResult::None, and then we think the result is the empty
+            // set.
+            if expr.get_children().len() != 1 {
+                return op_unsupported;
+            }
+            let child = &expr.get_children()[0];
+            if !is_column_expr(child) {
+                return op_unsupported;
+            }
+            if !is_filter_support_type(child.get_field_type().tp()) {
+                return op_unsupported;
+            }
+            let compare = CompareOperator::new(get_column_offset(child), vec![]);
+            FilterOperator::new_compare(FilterType::IsNull, compare)
+        }
+        FilterType::Like | FilterType::NotLike | FilterType::Unsupported => op_unsupported,
+    }
+}
+
+fn parse_children(expr: &tipb::Expr, ctx: &ParseCtx) -> Vec<FilterOperator> {
+    expr.get_children()
+        .iter()
+        .map(|child| {
+            if is_function_expr(child) {
+                parse_ti_expr(child, ctx)
+            } else {
+                FilterOperator::default()
+            }
+        })
+        .collect()
+}
+
+fn is_column_expr(expr: &tipb::Expr) -> bool {
+    matches!(expr.get_tp(), tipb::ExprType::ColumnRef)
+}
+
+fn is_function_expr(expr: &tipb::Expr) -> bool {
+    is_scalar_function_expr(expr) || is_agg_function_expr(expr) || is_window_function_expr(expr)
+}
+
+fn is_scalar_function_expr(expr: &tipb::Expr) -> bool {
+    matches!(expr.get_tp(), tipb::ExprType::ScalarFunc)
+}
+
+fn is_agg_function_expr(expr: &tipb::Expr) -> bool {
+    matches!(
+        expr.get_tp(),
+        tipb::ExprType::Count
+            | tipb::ExprType::Sum
+            | tipb::ExprType::Avg
+            | tipb::ExprType::Min
+            | tipb::ExprType::Max
+            | tipb::ExprType::First
+            | tipb::ExprType::GroupConcat
+            | tipb::ExprType::AggBitAnd
+            | tipb::ExprType::AggBitOr
+            | tipb::ExprType::AggBitXor
+            | tipb::ExprType::Std
+            | tipb::ExprType::Stddev
+            | tipb::ExprType::StddevPop
+            | tipb::ExprType::StddevSamp
+            | tipb::ExprType::VarPop
+            | tipb::ExprType::VarSamp
+            | tipb::ExprType::Variance
+            | tipb::ExprType::JsonArrayAgg
+            | tipb::ExprType::JsonObjectAgg
+            | tipb::ExprType::ApproxCountDistinct
+    )
+}
+
+fn is_window_function_expr(expr: &tipb::Expr) -> bool {
+    matches!(
+        expr.get_tp(),
+        tipb::ExprType::RowNumber
+            | tipb::ExprType::Rank
+            | tipb::ExprType::DenseRank
+            | tipb::ExprType::Lead
+            | tipb::ExprType::Lag
+            | tipb::ExprType::FirstValue
+            | tipb::ExprType::LastValue
+    )
+}
+
+fn is_not_null_literal_expr(expr: &tipb::Expr) -> bool {
+    matches!(
+        expr.get_tp(),
+        tipb::ExprType::Int64
+            | tipb::ExprType::Uint64
+            | tipb::ExprType::Float32
+            | tipb::ExprType::Float64
+            | tipb::ExprType::String
+            | tipb::ExprType::Bytes
+            | tipb::ExprType::MysqlBit
+            | tipb::ExprType::MysqlDecimal
+            | tipb::ExprType::MysqlDuration
+            | tipb::ExprType::MysqlEnum
+            | tipb::ExprType::MysqlHex
+            | tipb::ExprType::MysqlSet
+            | tipb::ExprType::MysqlTime
+            | tipb::ExprType::MysqlJson
+            | tipb::ExprType::ValueList
+            | tipb::ExprType::TiDbVectorFloat32
+    )
+}
+
+fn get_column_offset(expr: &tipb::Expr) -> usize {
+    expr.get_val().read_i64().unwrap() as usize
+}
+
+fn decode_literal_value(expr: &tipb::Expr) -> Option<Vec<u8>> {
+    let mut val = expr.get_val();
+    let res = match expr.get_tp() {
+        tipb::ExprType::Int64 => {
+            val.read_i64().unwrap().to_be_bytes().to_vec()
+        }
+        tipb::ExprType::Uint64 => {
+            val.read_u64().unwrap().to_be_bytes().to_vec()
+        }
+        tipb::ExprType::Float32 => {
+            (val.read_f32().unwrap() as f64).to_le_bytes().to_vec()
+        }
+        tipb::ExprType::Float64 => {
+            val.read_f64().unwrap().to_le_bytes().to_vec()
+        }
+        tipb::ExprType::String | tipb::ExprType::Bytes => {
+            val.to_vec()
+        }
+        tipb::ExprType::MysqlTime => {
+            val.read_u64().unwrap().to_le_bytes().to_vec()
+        }
+        tipb::ExprType::MysqlDuration => {
+            val.read_i64().unwrap().to_le_bytes().to_vec()
+        }
+        _ => return None
+    };
+    Some(res)
+}
+
+#[derive(Debug, Default, Clone)]
+struct FilterOperator {
+    op: FilterType,
+    children: Vec<FilterOperator>,
+    compare: Option<CompareOperator>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct CompareOperator {
+    col_offset: usize,
+    values: Vec<Vec<u8>>,
+}
+
+impl CompareOperator {
+    fn new(col_offset: usize, values: Vec<Vec<u8>>) -> Self {
+        CompareOperator { col_offset, values }
+    }
+}
+
+impl FilterOperator {
+    fn new(op: FilterType, children: Vec<FilterOperator>) -> Self {
+        FilterOperator {
+            op,
+            children,
+            compare: None,
+        }
+    }
+
+    fn new_compare(op: FilterType, compare: CompareOperator) -> Self {
+        FilterOperator {
+            op,
+            children: vec![],
+            compare: Some(compare),
+        }
+    }
+}

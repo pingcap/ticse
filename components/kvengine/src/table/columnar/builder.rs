@@ -747,3 +747,20 @@ impl ColumnarColumnBuilder {
         }
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use parquet::data_type::Int64Type;
+    use parquet::encoding::{Encoder, RleValueEncoder};
+
+    #[test]
+    fn test_parquet_encoding() {
+        // Create a buffer to store encoded bytes
+        let mut encoder: RleValueEncoder<Int64Type> = RleValueEncoder::new();
+        let data = vec![1i64, 2i64, 2i64, 2i64, 2i64];
+        encoder.put(&data).unwrap();
+        let res = encoder.flush_buffer().unwrap();
+        println!("{:?}", res);
+    }
+}
