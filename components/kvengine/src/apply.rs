@@ -17,9 +17,10 @@ use crate::{
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFile, SchemaFile},
+        columnar::{ColumnarFile, ColumnarLevels, SchemaFile},
         file::File,
         sstable::{BlockCache, L0Table, SsTable},
+        vector_index::{VectorIndexFile, VectorIndexes},
         BoundedDataSet, TxnFile,
     },
     *,
@@ -35,6 +36,7 @@ pub struct ChangeSet {
     pub lock_txn_files: Vec<TxnFile>,
     pub schema_file: Option<SchemaFile>,
     pub col_files: HashMap<u64, ColumnarFile>,
+    pub vec_index_files: HashMap<u64, VectorIndexFile>,
 }
 
 impl Deref for ChangeSet {
@@ -62,6 +64,7 @@ impl ChangeSet {
             lock_txn_files: vec![],
             schema_file: None,
             col_files: HashMap::new(),
+            vec_index_files: HashMap::new(),
         }
     }
 
@@ -92,6 +95,10 @@ impl ChangeSet {
             }
             FileType::Schema => {
                 self.schema_file = Some(SchemaFile::open(file)?);
+            }
+            FileType::VectorIndex => {
+                let file = VectorIndexFile::new(file)?;
+                self.vec_index_files.insert(id, file);
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
         }
@@ -183,20 +190,35 @@ pub(crate) fn create_snapshot_tables(
         }
     }
     for &l0_id in snap.get_unconverted_l0s() {
-        let l0 = match l0_tbls.iter().find(|l0| l0.id() == l0_id) {
-            Some(l0) => l0.clone(),
-            None => {
-                panic!("l0_id: {}, l0 tables: {:?}", l0_id, snap);
-            }
-        };
-        col_levels.unconverted_l0s.push(l0.clone());
+        if let Some(unconverted_l0) = l0_tbls.iter().find(|l0| l0.id() == l0_id) {
+            col_levels.unconverted_l0s.push(unconverted_l0.clone());
+        } else {
+            assert!(
+                not_all_tables_loaded,
+                "unconverted_l0: {:?}, tables: {:?}",
+                l0_id, tables
+            );
+        }
     }
     col_levels.sort();
+    let mut vector_indexes = VectorIndexes::default();
+    for vec_idx_pb in snap.get_vector_indexes() {
+        for vec_idx_file_pb in vec_idx_pb.get_files() {
+            let vec_idx_file = tables
+                .vec_index_files
+                .get(&vec_idx_file_pb.get_id())
+                .unwrap()
+                .clone();
+            vector_indexes.add_index_file(vec_idx_file);
+        }
+    }
+    vector_indexes.sort();
     builder.set_l0_tbls(l0_tbls);
     builder.set_blob_tbls(blob_tbl_map);
     builder.set_cfs(scfs);
     builder.set_lock_txn_files(tables.lock_txn_files.clone());
     builder.set_columnar_levels(col_levels);
+    builder.set_vector_indexes(vector_indexes);
 }
 
 impl EngineCore {
@@ -239,6 +261,7 @@ impl EngineCore {
             || cs.has_trim_over_bound()
             || cs.has_major_compaction()
             || cs.has_columnar_compaction()
+            || cs.has_update_vector_index()
         {
             if cs.has_compaction() {
                 self.apply_compaction(&shard, &cs);
@@ -252,6 +275,8 @@ impl EngineCore {
                 self.apply_major_compaction(&shard, &cs);
             } else if cs.has_columnar_compaction() {
                 self.apply_columnar_compaction(&shard, &cs);
+            } else if cs.has_update_vector_index() {
+                self.apply_update_vector_index(&shard, &cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
@@ -362,6 +387,13 @@ impl EngineCore {
             !flushed
         });
         builder.set_mem_tbls(mem_tbls);
+        // Set schema file and col_snap_version is no needed in normal case. We set it
+        // here to ensure the schema file and col_snap_version consistency between
+        // peers in some corner cases. e.g. the parent shard has inconsistency schema
+        // file or col_snap_version.
+        builder.set_schema_file(cs.get_schema_file());
+        let col_snap_version = initial_flush.get_columnar_snap_version();
+        store_u64(&shard.col_snap_version, col_snap_version);
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
@@ -520,52 +552,24 @@ impl EngineCore {
     ) {
         let mut new_l0s = data.l0_tbls.clone();
         let mut new_cfs = data.cfs.clone();
-        let mut new_col_levels = data.col_levels.clone();
         // Group files by cf and level.
         let mut grouped = HashMap::new();
-        let mut all_deletes = HashSet::new();
         for deleted in tc.get_table_deletes() {
             grouped
-                .entry((
-                    deleted.get_cf(),
-                    deleted.get_level() as usize,
-                    deleted.columnar_tables > 0,
-                ))
+                .entry((deleted.get_cf(), deleted.get_level() as usize))
                 .or_insert_with(|| (Vec::new(), Vec::new()))
                 .0
                 .push(deleted.get_id());
-            all_deletes.insert(deleted.get_id());
-        }
-        for col_level in &mut new_col_levels.levels {
-            col_level
-                .files
-                .retain(|c| !all_deletes.contains(&c.get_file().id()));
         }
         for created in tc.get_table_creates() {
-            if created.columnar_tables > 0 {
-                let col_file = cs.col_files.get(&created.get_id()).unwrap().clone();
-                new_col_levels.add_file(created.get_level() as usize, col_file);
-                continue;
-            }
             grouped
-                .entry((
-                    created.get_cf(),
-                    created.get_level() as usize,
-                    created.columnar_tables > 0,
-                ))
+                .entry((created.get_cf(), created.get_level() as usize))
                 .or_insert_with(|| (Vec::new(), Vec::new()))
                 .1
                 .push(created.get_id());
         }
-        new_col_levels.sort();
 
-        for ((cf, level, is_columnar), (deletes, creates)) in grouped {
-            if is_columnar {
-                new_col_levels.levels[level]
-                    .files
-                    .retain(|col| !deletes.contains(&col.id()));
-                continue;
-            }
+        for ((cf, level), (deletes, creates)) in grouped {
             if level == 0 {
                 new_l0s.retain(|l0| {
                     let is_deleted = deletes.contains(&l0.id());
@@ -603,6 +607,22 @@ impl EngineCore {
         }
         buidler.set_l0_tbls(new_l0s);
         buidler.set_cfs(new_cfs);
+
+        let mut new_col_levels = data.col_levels.clone();
+        let mut columnar_deletes = HashSet::new();
+        for deleted in tc.get_columnar_deletes() {
+            columnar_deletes.insert(deleted.get_id());
+        }
+        for col_level in &mut new_col_levels.levels {
+            col_level
+                .files
+                .retain(|c| !columnar_deletes.contains(&c.get_file().id()));
+        }
+        for created in tc.get_columnar_creates() {
+            let col_file = cs.col_files.get(&created.get_id()).unwrap().clone();
+            new_col_levels.add_file(created.get_level() as usize, col_file);
+        }
+        new_col_levels.sort();
         buidler.set_columnar_levels(new_col_levels);
     }
 
@@ -860,13 +880,16 @@ impl EngineCore {
         let col_change = col_comp.get_columnar_change();
         let old_data = shard.get_data();
         let mut new_col_levels = old_data.col_levels.clone();
+        if col_comp.target_level == 2 {
+            new_col_levels.l2_snap_version = col_comp.get_snap_version();
+        }
         let deletes: HashSet<u64> = col_change
-            .get_table_deletes()
+            .get_columnar_deletes()
             .iter()
             .map(|del| del.get_id())
             .collect();
         new_col_levels.retain(|c| !deletes.contains(&c.get_file().id()));
-        for create in col_change.get_table_creates() {
+        for create in col_change.get_columnar_creates() {
             let col_file = cs.col_files.get(&create.get_id()).unwrap().clone();
             new_col_levels.add_file(create.get_level() as usize, col_file);
         }
@@ -893,6 +916,28 @@ impl EngineCore {
         builder.set_schema_file(schema_file);
         builder.set_columnar_levels(new_col_levels);
         shard.set_data(builder.build());
-        store_u64(&shard.col_snap_version, col_comp.get_snap_version());
+        if shard.get_columnar_snap_version() < col_comp.get_snap_version()
+            || col_comp.get_snap_version() == 0
+        {
+            store_u64(&shard.col_snap_version, col_comp.get_snap_version());
+        }
+    }
+
+    fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {
+        let update_vector_index = cs.get_update_vector_index();
+        let mut vector_indexes = shard.get_data().vector_indexes.clone();
+        for added in &update_vector_index.added {
+            let vec_idx_file = cs.vec_index_files.get(&added.id).unwrap().clone();
+            vector_indexes.add_index_file(vec_idx_file);
+        }
+        vector_indexes.remove_index_file(
+            update_vector_index.table_id,
+            update_vector_index.index_id,
+            update_vector_index.col_id,
+            &update_vector_index.removed,
+        );
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_vector_indexes(vector_indexes);
+        shard.set_data(builder.build());
     }
 }

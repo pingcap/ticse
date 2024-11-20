@@ -8,14 +8,12 @@ use protobuf::Message;
 use tidb_query_datatype::codec::table::{
     decode_table_id, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
 };
-use tipb::TableInfo;
 
 use crate::table::{
     self,
     columnar::{
-        builder::{new_txn_id_column_info, new_version_column_info},
-        columnar::Schema,
-        get_primary_key, SchemaBuf, UNSPECIFIED_STORAGE_CLASS,
+        builder::new_version_column_info, columnar::Schema, SchemaBuf, VectorIndexDef,
+        UNSPECIFIED_STORAGE_CLASS,
     },
     file::File,
     ChecksumType, InnerKey, NO_COMPRESSION,
@@ -34,6 +32,7 @@ pub(crate) struct SchemaFileCore {
     keyspace_id: u32,
     version: i64,
     tables: HashMap<i64, Schema>,
+    restore_version: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,30 +105,41 @@ impl SchemaFile {
         }
         let keyspace_id = data.get_u32_le();
         let schema_version = data.get_i64_le();
+        let restore_version = data.get_u64_le();
         let mut tables = HashMap::new();
         while !data.is_empty() {
-            let table_info_len = data.get_u32_le() as usize;
-            let mut table_info = TableInfo::new();
-            let table_pb = &data[..table_info_len];
-            table_info.merge_from_bytes(table_pb).unwrap();
-            data.advance(table_info_len);
-            let table_id = table_info.get_table_id();
+            let schema_pb_len = data.get_u32_le() as usize;
+            let mut schema_pb = kvenginepb::Schema::new();
+            schema_pb.merge_from_bytes(&data[..schema_pb_len]).unwrap();
+            data.advance(schema_pb_len);
+            let table_id = schema_pb.get_table_id();
             let mut schema_buf = SchemaBuf::default();
             schema_buf.table_id = table_id;
-            let mut columns = table_info.take_columns().into_vec();
-            if !columns.is_empty() {
-                let pk_col_ids: Vec<i64> = columns
-                    .iter()
-                    .filter(|c| get_primary_key(c))
-                    .map(|c| c.get_column_id())
-                    .collect();
+            let mut columns = Vec::with_capacity(schema_pb.columns.len());
+            if !schema_pb.columns.is_empty() {
+                for col_data in &schema_pb.columns {
+                    let mut column_info = tipb::ColumnInfo::new();
+                    column_info.merge_from_bytes(col_data).unwrap();
+                    columns.push(column_info);
+                }
                 let handle_column = columns.pop().unwrap();
+                let vector_indexes = schema_pb
+                    .vector_indexes
+                    .iter()
+                    .map(|vec_idx| {
+                        let vec_col = columns
+                            .iter()
+                            .find(|c| c.get_column_id() == vec_idx.col_id)
+                            .unwrap();
+                        VectorIndexDef::from_pb(vec_col.get_column_len() as usize, vec_idx)
+                    })
+                    .collect();
                 schema_buf.with_columnar = true;
                 schema_buf.handle_column = handle_column;
                 schema_buf.version_column = new_version_column_info();
-                schema_buf.txn_id_column = Some(new_txn_id_column_info());
                 schema_buf.columns = columns;
-                schema_buf.pk_col_ids = pk_col_ids;
+                schema_buf.pk_col_ids = schema_pb.pk_col_ids;
+                schema_buf.vector_indexes = vector_indexes;
             }
             schema_buf.storage_class = data.get_u8();
             tables.insert(table_id, Schema::new(schema_buf));
@@ -138,6 +148,7 @@ impl SchemaFile {
             file_id,
             keyspace_id,
             version: schema_version,
+            restore_version,
             tables,
         };
         Ok(SchemaFile {
@@ -149,12 +160,38 @@ impl SchemaFile {
         self.core.tables.get(&table_id)
     }
 
+    pub fn get_vector_index_schemas(&self) -> Vec<Schema> {
+        let mut schemas = vec![];
+        for schema in self.core.tables.values() {
+            if !schema.vector_indexes.is_empty() {
+                schemas.push(schema.clone())
+            }
+        }
+        schemas
+    }
+
     pub fn get_keyspace_id(&self) -> u32 {
         self.core.keyspace_id
     }
 
     pub fn get_version(&self) -> i64 {
         self.core.version
+    }
+
+    pub fn get_restore_version(&self) -> u64 {
+        self.core.restore_version
+    }
+
+    pub fn set_restore_version(self, restore_version: u64) -> Self {
+        Self {
+            core: Arc::new(SchemaFileCore {
+                file_id: self.core.file_id,
+                keyspace_id: self.core.keyspace_id,
+                version: self.core.version,
+                restore_version,
+                tables: self.core.tables.clone(),
+            }),
+        }
     }
 
     pub fn get_file_id(&self) -> u64 {
@@ -285,24 +322,45 @@ impl SchemaFile {
     pub fn schema_count(&self) -> usize {
         self.core.tables.len()
     }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        build_schema_file(
+            self.get_keyspace_id(),
+            self.get_version(),
+            self.core.tables.values().cloned().collect(),
+            self.get_restore_version(),
+        )
+    }
 }
 
-pub fn build_schema_file(keyspace_id: u32, schema_version: i64, tables: Vec<Schema>) -> Vec<u8> {
+pub fn build_schema_file(
+    keyspace_id: u32,
+    schema_version: i64,
+    tables: Vec<Schema>,
+    restore_version: u64,
+) -> Vec<u8> {
     let mut data = Vec::new();
     data.put_u32_le(keyspace_id);
     data.put_i64_le(schema_version);
+    data.put_u64_le(restore_version);
     for schema in &tables {
-        let mut table_info = TableInfo::new();
-        table_info.set_table_id(schema.table_id);
-        if schema.with_columnar {
+        let mut schema_pb = kvenginepb::Schema::new();
+        schema_pb.table_id = schema.table_id;
+        if schema.with_columnar || !schema.vector_indexes.is_empty() {
             let mut columns = Vec::with_capacity(schema.columns.len() + 1);
             columns.extend_from_slice(&schema.columns);
             columns.push(schema.handle_column.clone());
-            table_info.set_columns(protobuf::RepeatedField::from_vec(columns));
+            for col in &columns {
+                schema_pb.mut_columns().push(col.write_to_bytes().unwrap());
+            }
+            schema_pb.set_pk_col_ids(schema.pk_col_ids.clone());
+            for vec_idx in &schema.vector_indexes {
+                schema_pb.mut_vector_indexes().push(vec_idx.to_pb());
+            }
         }
-        let table_info_data = table_info.write_to_bytes().unwrap();
-        data.put_u32_le(table_info_data.len() as u32);
-        data.extend_from_slice(&table_info_data);
+        let schema_pb_data = schema_pb.write_to_bytes().unwrap();
+        data.put_u32_le(schema_pb_data.len() as u32);
+        data.extend_from_slice(&schema_pb_data);
         data.put_u8(schema.storage_class);
     }
     let mut footer = SchemaFileFooter::new();
@@ -350,9 +408,9 @@ mod tests {
             with_columnar: true,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schema_2 = Schema::new(SchemaBuf {
@@ -360,13 +418,13 @@ mod tests {
             with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schemas = vec![schema_1, schema_2];
-        let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
         let file = Arc::new(InMemFile::new(100, data.into()));
         let schema_file = SchemaFile::open(file).unwrap();
         assert_eq!(&schemas[0], schema_file.get_table(10).unwrap());
@@ -452,7 +510,7 @@ mod tests {
         schema_buf_2.storage_class = STANDARD_STORAGE_CLASS;
         let schema_2 = Schema::new(schema_buf_2);
         let schemas = vec![schema_1, schema_2];
-        let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
         let file = Arc::new(InMemFile::new(100, data.into()));
         let schema_file = SchemaFile::open(file).unwrap();
         assert_eq!(&schemas[0], schema_file.get_table(10).unwrap());
@@ -539,9 +597,9 @@ mod tests {
             with_columnar: true,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schema_2 = Schema::new(SchemaBuf {
@@ -549,9 +607,9 @@ mod tests {
             with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: STANDARD_STORAGE_CLASS,
         });
         let mut schema_buf_3 = SchemaBuf::default();
@@ -559,7 +617,7 @@ mod tests {
         schema_buf_3.storage_class = IA_STORAGE_CLASS;
         let schema_3 = Schema::new(schema_buf_3);
         let schemas = vec![schema_1, schema_2, schema_3];
-        let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
         let file = Arc::new(InMemFile::new(100, data.into()));
         let schema_file = SchemaFile::open(file).unwrap();
         assert_eq!(&schemas[0], schema_file.get_table(10).unwrap());
@@ -657,9 +715,9 @@ mod tests {
             with_columnar: true,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schema_2 = Schema::new(SchemaBuf {
@@ -667,9 +725,9 @@ mod tests {
             with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schema_3 = Schema::new(SchemaBuf {
@@ -677,13 +735,13 @@ mod tests {
             with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: UNSPECIFIED_STORAGE_CLASS,
         });
         let schemas = vec![schema_1.clone(), schema_2.clone()];
-        let data = build_schema_file(keyspace_id, schema_version, schemas.clone());
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
         let file = Arc::new(InMemFile::new(100, data.into()));
         let schema_file = SchemaFile::open(file).unwrap();
         assert!(schema_file.contains(&schemas));

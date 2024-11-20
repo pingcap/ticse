@@ -2953,6 +2953,10 @@ pub struct TikvConfig {
 
     #[doc(hidden)]
     #[online_config(skip)]
+    pub recovery_mode: bool,
+
+    #[doc(hidden)]
+    #[online_config(skip)]
     pub enable_inner_key_offset: bool,
 
     #[online_config(submodule)]
@@ -3064,6 +3068,7 @@ impl Default for TikvConfig {
             memory_usage_limit: None,
             memory_usage_high_water: 0.9,
             black_list_path: "".to_owned(),
+            recovery_mode: false,
             enable_inner_key_offset: false,
             log: LogConfig::default(),
             memory: MemoryConfig::default(),
@@ -3145,7 +3150,7 @@ impl TikvConfig {
         self.rfengine.wal_sync_dir = self
             .rfengine
             .wal_sync_dir
-            .replace("{data-dir}", &self.storage.data_dir);
+            .replace("${data-dir}", &self.storage.data_dir);
 
         let kv_db_path = self.infer_kv_engine_path(None)?;
         if kv_db_path == self.raft_store.raftdb_path {

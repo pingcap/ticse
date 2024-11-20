@@ -248,6 +248,7 @@ impl Engine {
                 tbl_create.set_level(lvl.level as u32);
                 tbl_create.set_smallest(tbl.smallest().to_vec());
                 tbl_create.set_biggest(tbl.biggest().to_vec());
+                tbl_create.set_index_offset(tbl.index_offset());
                 initial_flush.mut_table_creates().push(tbl_create);
             }
             false
@@ -291,13 +292,12 @@ impl Engine {
                 flush.shard_data.for_each_columnar_level(|cl| {
                     for col_file in cl.files.iter() {
                         // TODO: check col_file has_overlap with task.range to avoid useless flush.
-                        let mut tbl = pb::TableCreate::new();
+                        let mut tbl = pb::ColumnarCreate::new();
                         tbl.set_id(col_file.id());
-                        tbl.set_cf(WRITE_CF as i32);
                         tbl.set_level(cl.level as u32);
                         tbl.set_smallest(col_file.get_smallest().to_vec());
                         tbl.set_biggest(col_file.get_biggest().to_vec());
-                        tbl.set_columnar_tables(col_file.table_count() as u32);
+                        tbl.set_index_offset(col_file.get_index_offset());
                         initial_flush.mut_columnar_creates().push(tbl);
                     }
                     false
@@ -305,6 +305,21 @@ impl Engine {
             }
         }
         initial_flush.set_columnar_snap_version(flush.columnar_snap_version);
+        for vec_idx in flush.shard_data.vector_indexes.get_all() {
+            let mut vec_idx_pb = pb::VectorIndex::new();
+            vec_idx_pb.set_table_id(vec_idx_pb.table_id);
+            vec_idx_pb.set_index_id(vec_idx_pb.index_id);
+            vec_idx_pb.set_col_id(vec_idx_pb.col_id);
+            for vec_idx_file in &vec_idx.files {
+                let mut vec_idx_file_pb = pb::VectorIndexFile::new();
+                vec_idx_file_pb.set_id(vec_idx_file.file_id());
+                vec_idx_file_pb.set_smallest(vec_idx_file.smallest().to_vec());
+                vec_idx_file_pb.set_biggest(vec_idx_file.biggest().to_vec());
+                vec_idx_file_pb.set_snap_version(vec_idx_file.snap_version());
+                vec_idx_pb.mut_files().push(vec_idx_file_pb);
+            }
+            initial_flush.mut_vector_indexes().push(vec_idx_pb);
+        }
 
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;

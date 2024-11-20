@@ -1545,6 +1545,16 @@ impl<'a> PeerMsgHandler<'a> {
         let update_schema_meta = change_set.mut_update_schema_meta();
         update_schema_meta.set_file_id(schema_file.get_file_id());
         update_schema_meta.set_version(schema_file.get_version());
+        if shard_meta.schema_restore_ver != schema_file.get_restore_version() {
+            info!(
+                "{} skip stale schema file id {}, restore_version not match, expected {}, actual {}",
+                tag,
+                schema_file.get_file_id(),
+                shard_meta.schema_restore_ver,
+                schema_file.get_restore_version()
+            );
+            return;
+        }
         if shard_meta.schema_file_ver >= schema_file.get_version() {
             info!("{} skip stale schema file", tag);
             return;
@@ -1613,6 +1623,19 @@ impl<'a> PeerMsgHandler<'a> {
                     change_set.set_property_key(STORAGE_CLASS_KEY.to_string());
                     change_set.set_property_value([STANDARD_STORAGE_CLASS].to_vec());
                 }
+            }
+        }
+        let kv = self.ctx.global.engines.kv.clone();
+        // Ensure the shard has been initial flushed. If not initial flushed, reject the
+        // proposal. Update schema file will be proposed again by schema manager.
+        if let Some(shard) = kv.get_shard(shard_meta.id) {
+            if !shard.get_initial_flushed() {
+                warn!(
+                    "{} shard not initial flushed, reject propose update schema file {}",
+                    tag,
+                    schema_file.get_file_id()
+                );
+                return;
             }
         }
         info!(

@@ -15,21 +15,25 @@ use api_version::{
     api_v2::{KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX},
     ApiV2,
 };
+use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use http::StatusCode;
 use hyper::Client;
 use itertools::{Either, Itertools};
-use kvenginepb::{self as pb, TableDelete};
+use kvenginepb::{self as pb, ColumnarCreate};
 use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
 use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
 use tidb_query_common::util::convert_to_prefix_next;
-use tidb_query_datatype::codec::table::{
-    decode_common_handle, decode_int_handle, decode_table_id, encode_row_key,
-    encode_row_key_prefix, ID_LEN, TABLE_PREFIX_LEN,
+use tidb_query_datatype::{
+    codec::table::{
+        decode_common_handle, decode_int_handle, decode_table_id, encode_row_key,
+        encode_row_key_prefix, ID_LEN, TABLE_PREFIX_LEN,
+    },
+    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
 use tikv_util::mpsc;
 
@@ -49,6 +53,7 @@ use crate::{
         },
         file::{File, InMemFile, LocalFile},
         sstable::{self, builder::TableBuilderOptions, BlockCache, L0Builder, SsTable},
+        vector_index::VectorIndexBuilder,
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
     Error::{
@@ -62,7 +67,7 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
-const INITIAL_SNAP_VERSION: u64 = 1;
+pub const INITIAL_SNAP_VERSION: u64 = 1;
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -449,6 +454,17 @@ pub struct InPlaceCompactionCtx {
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
+pub struct VectorIndexUpdate {
+    table_id: i64,
+    index_id: i64,
+    col_id: i64,
+    snap_version: u64,
+    schema_file_id: u64,
+    col_file_ids: Vec<(u64, u32)>,
+    remove_file_ids: Vec<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub enum CompactionType {
     #[default]
     Unknown,
@@ -463,6 +479,7 @@ pub enum CompactionType {
     InPlaceWithColumnar(InPlaceCompactionCtx),
     Columnar(ColumnarCompaction),
     ColumnarMajor(ColumnarMajorCompaction),
+    VectorIndex(VectorIndexUpdate),
 }
 
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
@@ -569,6 +586,13 @@ impl Engine {
             Some(CompactionPriority::ColumnarClear) => {
                 self.trigger_remove_columnar_compaction(&shard)
             }
+            Some(CompactionPriority::UpdateVectorIndex {
+                table_id,
+                index_id,
+                col_id,
+                rebuild,
+                ..
+            }) => self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild),
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
                 store_bool(&shard.compacting, false);
@@ -690,15 +714,14 @@ impl Engine {
             false
         });
 
+        let mut columnar_deletes = vec![];
         data.for_each_columnar_level(|cl| {
             for t in cl.files.iter() {
                 if del_prefixes.cover_range(t.get_smallest(), t.get_biggest()) {
-                    let mut delete = pb::TableDelete::default();
+                    let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
-                    delete.set_cf(WRITE_CF as i32);
-                    delete.set_columnar_tables(t.table_count() as u32);
-                    deletes.push(delete);
+                    columnar_deletes.push(delete);
                 } else if del_prefixes.inner_delete_bounds().any(|bound| {
                     let start = bound.lower_bound;
                     let trim_keyspace_start =
@@ -732,7 +755,7 @@ impl Engine {
             "start destroying range for {}, {:?}, destroyed: {}, overlaps: {}, columnar overlaps: {}",
             shard.tag(),
             del_prefixes,
-            deletes.len(),
+            deletes.len() + columnar_deletes.len(),
             overlaps.len(),
             col_overlaps.len(),
         );
@@ -897,18 +920,17 @@ impl Engine {
             }
             false
         });
+        let mut columnar_deletes = vec![];
         data.for_each_columnar_level(|cl| {
             for t in cl.files.iter() {
                 let table_bound = t.data_bound();
                 if !shard_bound.overlap_bound(table_bound) {
                     // -----smallest-----biggest-----[start----------end)
                     // [start----------end)-----smallest-----biggest-----
-                    let mut delete = pb::TableDelete::default();
+                    let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
-                    delete.set_cf(WRITE_CF as i32);
-                    delete.set_columnar_tables(t.table_count() as u32);
-                    deletes.push(delete);
+                    columnar_deletes.push(delete);
                 } else if !shard_bound.contains_bound(table_bound) {
                     // -----smallest-----[start----------end)-----biggest-----
                     col_overlaps.push((t.id(), cl.level as u32));
@@ -1205,6 +1227,7 @@ impl Engine {
             table_create.set_cf(WRITE_CF as i32);
             table_create.set_smallest(l0_write_cf_tbl.smallest().to_vec());
             table_create.set_biggest(l0_write_cf_tbl.biggest().to_vec());
+            table_create.set_index_offset(l0_write_cf_tbl.index_offset());
             move_down_l0s.push(table_create);
         }
         if move_down_l0s.is_empty() {
@@ -1360,6 +1383,7 @@ impl Engine {
                     tbl_create.set_level(level as u32 + 1);
                     tbl_create.set_smallest(top_tbl.smallest().to_vec());
                     tbl_create.set_biggest(top_tbl.biggest().to_vec());
+                    tbl_create.set_index_offset(top_tbl.index_offset());
                     tbl_create
                 })
                 .collect::<Vec<_>>();
@@ -1630,6 +1654,7 @@ impl Engine {
         let mut smallest = l0_tbls[0].get_smallest();
         let mut biggest = l0_tbls[0].get_biggest();
         let mut l0_tbl_ids = Vec::with_capacity(l0_tbls.len());
+        let mut snap_version = 0;
         for col in l0_tbls {
             if smallest > col.get_smallest() {
                 smallest = col.get_smallest();
@@ -1637,6 +1662,8 @@ impl Engine {
             if biggest < col.get_biggest() {
                 biggest = col.get_biggest();
             }
+            let l0_version = col.get_l0_version().unwrap();
+            snap_version = snap_version.max(l0_version);
             l0_tbl_ids.push((0, col.get_file().id()));
             total_size += col.get_file().size();
         }
@@ -1648,7 +1675,7 @@ impl Engine {
         let col_compaction = ColumnarCompaction {
             level: 0,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
-            snap_version: shard.get_snap_version(),
+            snap_version,
             source_row_files: vec![],
             source_columnar_files: l0_tbl_ids,
             schema_file_id,
@@ -1689,6 +1716,7 @@ impl Engine {
         let mut smallest = l1_tbls[0].get_smallest();
         let mut biggest = l1_tbls[0].get_biggest();
         let mut l1_tbl_ids = Vec::with_capacity(l1_tbls.len());
+        let mut snap_version = 0;
         for col in l1_tbls {
             if smallest > col.get_smallest() {
                 smallest = col.get_smallest();
@@ -1696,6 +1724,8 @@ impl Engine {
             if biggest < col.get_biggest() {
                 biggest = col.get_biggest();
             }
+            let l0_version = col.get_l0_version().unwrap();
+            snap_version = snap_version.max(l0_version);
             l1_tbl_ids.push((1, col.get_file().id()));
             total_size += col.get_file().size();
         }
@@ -1729,7 +1759,6 @@ impl Engine {
             l1_tbl_ids.len() + l2_tbl_ids.len(),
             estimated_num_files,
         );
-        let snap_version = shard.get_snap_version();
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         let columnar_compaction = ColumnarCompaction {
             level,
@@ -1751,6 +1780,60 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
+    pub(crate) fn trigger_vector_index_update(
+        &self,
+        shard: &Shard,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        rebuild: bool,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        info!("{} trigger vector index update", tag);
+        let data = shard.get_data();
+        let snap_version = shard.get_columnar_snap_version();
+        let schema_file = data.schema_file.as_ref()?;
+        let table_schema = schema_file.get_table(table_id)?;
+        table_schema
+            .vector_indexes
+            .iter()
+            .find(|idx| idx.index_id == index_id && idx.col_id == col_id)?;
+        let mut remove_file_ids = vec![];
+        let old_idx_ver =
+            if let Some(old_vec_idx) = data.vector_indexes.get(table_id, index_id, col_id) {
+                if rebuild {
+                    for file in &old_vec_idx.files {
+                        remove_file_ids.push(file.file_id());
+                    }
+                    0
+                } else {
+                    old_vec_idx.snap_version()
+                }
+            } else {
+                0
+            };
+        let mut col_file_ids = vec![];
+        for col_lvl in &data.col_levels.levels {
+            for col_file in &col_lvl.files {
+                let l0_version = col_file.get_l0_version().unwrap_or(1);
+                if col_file.has_table(table_id) && l0_version > old_idx_ver {
+                    col_file_ids.push((col_file.get_file().id(), col_lvl.level as u32));
+                }
+            }
+        }
+        let mut req = self.new_compact_request_with_shard(shard);
+        req.compaction_tp = CompactionType::VectorIndex(VectorIndexUpdate {
+            table_id,
+            index_id,
+            col_id,
+            snap_version,
+            schema_file_id: schema_file.get_file_id(),
+            col_file_ids,
+            remove_file_ids,
+        });
+        Some(self.comp_client.compact(req))
+    }
+
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
     }
@@ -1758,17 +1841,38 @@ impl Engine {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum CompactionPriority {
-    L0 { score: f64 },
-    L1Plus { cf: isize, score: f64, level: usize },
-    Major { score: f64 },
+    L0 {
+        score: f64,
+    },
+    L1Plus {
+        cf: isize,
+        score: f64,
+        level: usize,
+    },
+    Major {
+        score: f64,
+    },
     DestroyRange,
     TruncateTs,
     TrimOverBound,
     L0ToColumnar,
-    ColumnarL0 { score: f64 },
-    ColumnarL1 { score: f64 },
-    ColumnarMajor { score: f64 },
+    ColumnarL0 {
+        score: f64,
+    },
+    ColumnarL1 {
+        score: f64,
+    },
+    ColumnarMajor {
+        score: f64,
+    },
     ColumnarClear,
+    UpdateVectorIndex {
+        score: f64,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        rebuild: bool,
+    },
 }
 
 impl CompactionPriority {
@@ -1785,6 +1889,7 @@ impl CompactionPriority {
             CompactionPriority::ColumnarL1 { score } => *score,
             CompactionPriority::ColumnarMajor { score } => *score,
             CompactionPriority::ColumnarClear => f64::MAX,
+            CompactionPriority::UpdateVectorIndex { score, .. } => *score,
         }
     }
 
@@ -1801,6 +1906,7 @@ impl CompactionPriority {
             CompactionPriority::ColumnarL1 { .. } => 1,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
+            CompactionPriority::UpdateVectorIndex { .. } => -1,
         }
     }
 
@@ -1817,6 +1923,7 @@ impl CompactionPriority {
             CompactionPriority::ColumnarL1 { .. } => -1,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
+            CompactionPriority::UpdateVectorIndex { .. } => -1,
         }
     }
 }
@@ -2128,20 +2235,17 @@ pub(crate) struct CompactionCtx {
     for_restore: bool,
 }
 
-fn merge_table_change(tb1: pb::TableChange, tb2: pb::TableChange) -> pb::TableChange {
+fn merge_table_change(
+    mut row_tbl: pb::TableChange,
+    mut col_tbl: pb::TableChange,
+) -> pb::TableChange {
     let mut tb = pb::TableChange::new();
-    let tb1_creates = tb1.table_creates;
-    let tb2_creates = tb2.table_creates;
-    tb.table_creates = tb1_creates
-        .into_iter()
-        .chain(tb2_creates.into_iter())
-        .collect();
-    let tb1_deletes = tb1.table_deletes;
-    let tb2_deletes = tb2.table_deletes;
-    tb.table_deletes = tb1_deletes
-        .into_iter()
-        .chain(tb2_deletes.into_iter())
-        .collect();
+    tb.set_table_deletes(row_tbl.take_table_deletes());
+    tb.set_table_creates(row_tbl.take_table_creates());
+    tb.set_columnar_deletes(col_tbl.take_columnar_deletes());
+    tb.set_columnar_creates(col_tbl.take_columnar_creates());
+    tb.file_ids_map = row_tbl.file_ids_map;
+    tb.file_ids_map.extend(col_tbl.file_ids_map);
     tb
 }
 
@@ -2303,6 +2407,9 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                 &mut allocate_id,
             )?);
         }
+        CompactionType::VectorIndex(update_vec_idx) => {
+            cs.set_update_vector_index(update_vector_index(ctx, update_vec_idx, &mut allocate_id)?);
+        }
         CompactionType::Unknown => unreachable!(),
     }
     Ok(cs)
@@ -2345,7 +2452,7 @@ fn compact_destroy_range(
         delete.set_cf(cf);
         deletes.push(delete);
         let file = table_files.remove(&id).unwrap();
-        let (data, smallest, biggest) = if level == 0 {
+        let (data, smallest, biggest, index_offset) = if level == 0 {
             let t =
                 sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
                     .unwrap()
@@ -2377,7 +2484,7 @@ fn compact_destroy_range(
                 continue;
             }
             let (mut l0_create, data) = builder.finish();
-            (data, l0_create.take_smallest(), l0_create.take_biggest())
+            (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
                 sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
@@ -2406,7 +2513,7 @@ fn compact_destroy_range(
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf);
-            (buf.into(), res.smallest, res.biggest)
+            (buf.into(), res.smallest, res.biggest, res.index_offset)
         };
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
@@ -2419,6 +2526,7 @@ fn compact_destroy_range(
         create.set_cf(cf);
         create.set_smallest(smallest);
         create.set_biggest(biggest);
+        create.set_index_offset(index_offset);
         creates.push(create);
     }
     let mut errors = creates
@@ -2490,11 +2598,9 @@ fn compact_destroy_range_for_columnar(
         let columnar_file = ColumnarFile::open(file).unwrap();
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
-        let mut delete = pb::TableDelete::new();
+        let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
-        delete.set_cf(WRITE_CF as i32);
-        delete.set_columnar_tables(overlap_tables.len() as u32);
         deletes.push(delete);
         if overlap_tables.is_empty() {
             continue;
@@ -2560,8 +2666,8 @@ fn compact_destroy_range_for_columnar(
         return Err(errors.pop().unwrap().into());
     }
     let mut destroy = pb::TableChange::new();
-    destroy.set_table_deletes(deletes.into());
-    destroy.set_table_creates(creates.into());
+    destroy.set_columnar_deletes(deletes.into());
+    destroy.set_columnar_creates(creates.into());
     Ok(destroy)
 }
 
@@ -2589,19 +2695,19 @@ fn compact_truncate_ts(
     .map(|file| (file.id(), file))
     .collect();
 
+    let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
     let mut creates = vec![];
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
         let file = table_files.remove(&id).unwrap();
-
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
         delete.set_cf(cf);
         deletes.push(delete);
 
-        let (data, smallest, biggest) = if level == 0 {
+        let (data, smallest, biggest, index_offset) = if level == 0 {
             let t =
                 sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
                     .unwrap()
@@ -2633,7 +2739,7 @@ fn compact_truncate_ts(
                 continue;
             }
             let (mut l0_create, data) = builder.finish();
-            (data, l0_create.take_smallest(), l0_create.take_biggest())
+            (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
                 sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
@@ -2662,7 +2768,7 @@ fn compact_truncate_ts(
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf);
-            (buf.into(), res.smallest, res.biggest)
+            (buf.into(), res.smallest, res.biggest, res.index_offset)
         };
 
         let tx = tx.clone();
@@ -2677,7 +2783,11 @@ fn compact_truncate_ts(
         create.set_cf(cf);
         create.set_smallest(smallest);
         create.set_biggest(biggest);
+        create.set_index_offset(index_offset);
         creates.push(create);
+
+        table_change.mut_file_ids_map().push(id);
+        table_change.mut_file_ids_map().push(new_id);
     }
 
     let mut errors = creates
@@ -2690,7 +2800,7 @@ fn compact_truncate_ts(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
-    let mut table_change = pb::TableChange::new();
+
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
     Ok(table_change)
@@ -2748,11 +2858,9 @@ fn compact_truncate_ts_for_columnar(
         let columnar_file = ColumnarFile::open(file).unwrap();
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
-        let mut delete = pb::TableDelete::new();
+        let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
-        delete.set_cf(WRITE_CF as i32);
-        delete.set_columnar_tables(overlap_tables.len() as u32);
         deletes.push(delete);
 
         if overlap_tables.is_empty() {
@@ -2808,8 +2916,8 @@ fn compact_truncate_ts_for_columnar(
         return Err(errors.pop().unwrap().into());
     }
     let mut table_change = pb::TableChange::new();
-    table_change.set_table_deletes(deletes.into());
-    table_change.set_table_creates(creates.into());
+    table_change.set_columnar_deletes(deletes.into());
+    table_change.set_columnar_creates(creates.into());
     info!(
         "finish columnar truncate_ts compaction, table_change {:?}",
         table_change
@@ -2854,7 +2962,7 @@ fn compact_trim_over_bound(
         delete.set_cf(cf);
         deletes.push(delete);
 
-        let (data, smallest, biggest) = if level == 0 {
+        let (data, smallest, biggest, index_offset) = if level == 0 {
             let t =
                 sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
                     .unwrap()
@@ -2884,7 +2992,7 @@ fn compact_trim_over_bound(
                 continue;
             }
             let (mut l0_create, data) = builder.finish();
-            (data, l0_create.take_smallest(), l0_create.take_biggest())
+            (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
             let t =
                 sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
@@ -2911,7 +3019,7 @@ fn compact_trim_over_bound(
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf);
-            (buf.into(), res.smallest, res.biggest)
+            (buf.into(), res.smallest, res.biggest, res.index_offset)
         };
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
@@ -2925,6 +3033,7 @@ fn compact_trim_over_bound(
         create.set_cf(cf);
         create.set_smallest(smallest);
         create.set_biggest(biggest);
+        create.set_index_offset(index_offset);
         creates.push(create);
     }
 
@@ -2996,11 +3105,9 @@ fn compact_trim_over_bound_for_columnar(
         let columnar_file = ColumnarFile::open(file).unwrap();
         let overlap_tables = schema_file
             .overlap_columnar_tables(columnar_file.get_smallest(), columnar_file.get_biggest());
-        let mut delete = pb::TableDelete::new();
+        let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
-        delete.set_cf(WRITE_CF as i32);
-        delete.set_columnar_tables(overlap_tables.len() as u32);
         deletes.push(delete);
         if overlap_tables.is_empty() {
             continue;
@@ -3104,8 +3211,8 @@ fn compact_trim_over_bound_for_columnar(
         return Err(errors.pop().unwrap().into());
     }
     let mut table_change = pb::TableChange::new();
-    table_change.set_table_deletes(deletes.into());
-    table_change.set_table_creates(creates.into());
+    table_change.set_columnar_deletes(deletes.into());
+    table_change.set_columnar_creates(creates.into());
     info!(
         "finish columnar trim over bound compaction, table_change: {:?}",
         table_change
@@ -3135,6 +3242,7 @@ fn persist_sst(
     tbl_create.set_level(target_lvl);
     tbl_create.set_smallest(res.smallest);
     tbl_create.set_biggest(res.biggest);
+    tbl_create.set_index_offset(res.index_offset);
 
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
@@ -3176,25 +3284,25 @@ fn persist_blob_table(
 fn persist_columnar_file(
     target_lvl: u32,
     builder: &mut ColumnarFileBuilder,
-    tx: mpsc::Sender<dfs::Result<pb::TableCreate>>,
+    tx: mpsc::Sender<dfs::Result<pb::ColumnarCreate>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
 ) {
     let id = builder.file_id;
-    let buf = builder.build();
-    let mut table_create = pb::TableCreate::new();
-    table_create.set_id(id);
-    table_create.set_smallest(builder.smallest.clone());
-    table_create.set_biggest(builder.biggest.clone());
-    table_create.set_columnar_tables(builder.num_tables() as u32);
-    table_create.set_level(target_lvl);
+    let (buf, index_offset) = builder.build();
+    let mut columnar_create = pb::ColumnarCreate::new();
+    columnar_create.set_id(id);
+    columnar_create.set_smallest(builder.smallest.clone());
+    columnar_create.set_biggest(builder.biggest.clone());
+    columnar_create.set_level(target_lvl);
+    columnar_create.set_index_offset(index_offset as u32);
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
         tx.send(
             fs_clone
                 .create(id, buf.into(), opts.with_type(FileType::Columnar))
                 .await
-                .map(|_| table_create),
+                .map(|_| columnar_create),
         )
         .unwrap();
     });
@@ -3673,7 +3781,7 @@ fn compact_table_for_columnar(
     schema: &Schema,
     target_lvl: u32,
     cnt: &mut usize,
-    tx: mpsc::Sender<dfs::Result<pb::TableCreate>>,
+    tx: mpsc::Sender<dfs::Result<pb::ColumnarCreate>>,
     columnar_config: &ColumnarTableBuildOptions,
     allocate_id: &mut dyn FnMut() -> u64,
 ) -> Result<()> {
@@ -3732,7 +3840,7 @@ fn transform_for_columnar(
     target_lvl: u32,
     columnar_config: &ColumnarTableBuildOptions,
     allocate_id: &mut dyn FnMut() -> u64,
-) -> Result<Vec<TableCreate>> {
+) -> Result<Vec<ColumnarCreate>> {
     let fs = &ctx.dfs;
     let opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
@@ -3807,14 +3915,14 @@ fn columnar_major_compact(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version);
+    ret.set_target_level(2);
     if major_compaction.snap_version == 0 {
         let columnar_changes = ret.mut_columnar_change();
         for &(level, file_id) in major_compaction.old_columnar_tables.iter() {
-            let mut tbl_delete = pb::TableDelete::new();
-            tbl_delete.set_cf(0);
+            let mut tbl_delete = pb::ColumnarDelete::new();
             tbl_delete.set_level(level as u32);
             tbl_delete.set_id(file_id);
-            columnar_changes.mut_table_deletes().push(tbl_delete);
+            columnar_changes.mut_columnar_deletes().push(tbl_delete);
         }
         return Ok(ret);
     }
@@ -3892,11 +4000,10 @@ fn columnar_major_compact(
     }
 
     for &(level, file_id) in major_compaction.old_columnar_tables.iter() {
-        let mut tbl_delete = pb::TableDelete::new();
-        tbl_delete.set_cf(0);
+        let mut tbl_delete = pb::ColumnarDelete::new();
         tbl_delete.set_level(level as u32);
         tbl_delete.set_id(file_id);
-        columnar_changes.mut_table_deletes().push(tbl_delete);
+        columnar_changes.mut_columnar_deletes().push(tbl_delete);
     }
 
     let columnar_creates = transform_for_columnar(
@@ -3910,7 +4017,9 @@ fn columnar_major_compact(
         allocate_id,
     )?;
     for columnar_create in columnar_creates {
-        columnar_changes.mut_table_creates().push(columnar_create);
+        columnar_changes
+            .mut_columnar_creates()
+            .push(columnar_create);
     }
     info!(
         "{} columnar_major_compaction, tbl_changes: {:?}",
@@ -3938,6 +4047,7 @@ fn convert_row_file_to_columnar_file(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(columnar_compaction.snap_version);
+    ret.set_target_level(columnar_compaction.level);
     let row_l0s: Vec<u64> = columnar_compaction
         .source_row_files
         .iter()
@@ -4028,8 +4138,8 @@ fn convert_row_file_to_columnar_file(
     for _ in 0..cnt {
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
-            Ok(tbl_create) => {
-                change.mut_table_creates().push(tbl_create);
+            Ok(col_create) => {
+                change.mut_columnar_creates().push(col_create);
             }
         }
     }
@@ -4058,6 +4168,7 @@ fn compact_columnar_l0_files(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
     ret.set_snap_version(columnar_compaction.snap_version);
+    ret.set_target_level(1);
     let tag = ctx.req.get_tag();
     let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
@@ -4083,10 +4194,10 @@ fn compact_columnar_l0_files(
         })
         .collect();
     for id in &col_file_ids {
-        let mut tbl_delete = TableDelete::default();
-        tbl_delete.set_id(*id);
-        tbl_delete.set_level(0);
-        tbl_changes.mut_table_deletes().push(tbl_delete);
+        let mut col_delete = pb::ColumnarDelete::default();
+        col_delete.set_id(*id);
+        col_delete.set_level(0);
+        tbl_changes.mut_columnar_deletes().push(col_delete);
     }
     let col_files = load_table_files(
         &col_file_ids,
@@ -4163,8 +4274,8 @@ fn compact_columnar_l0_files(
     for _ in 0..cnt {
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
-            Ok(tbl_create) => {
-                tbl_changes.mut_table_creates().push(tbl_create);
+            Ok(col_create) => {
+                tbl_changes.mut_columnar_creates().push(col_create);
             }
         }
     }
@@ -4185,6 +4296,7 @@ fn compact_columnar_l1_files(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
     ret.set_snap_version(columnar_compaction.snap_version);
+    ret.set_target_level(2);
     let tag = ctx.req.get_tag();
     let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
@@ -4227,10 +4339,10 @@ fn compact_columnar_l1_files(
     let mut smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
     let mut biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
     for tbl in &l1_tbls {
-        let mut tbl_delete = pb::TableDelete::default();
-        tbl_delete.set_id(tbl.get_file().id());
-        tbl_delete.set_level(1);
-        tbl_changes.mut_table_deletes().push(tbl_delete);
+        let mut col_delete = pb::ColumnarDelete::default();
+        col_delete.set_id(tbl.get_file().id());
+        col_delete.set_level(1);
+        tbl_changes.mut_columnar_deletes().push(col_delete);
     }
 
     let l2_tbl_files = load_table_files(
@@ -4245,10 +4357,10 @@ fn compact_columnar_l1_files(
     for tbl in &l2_tbls {
         smallest = smallest.min(tbl.get_smallest());
         biggest = biggest.max(tbl.get_biggest());
-        let mut tbl_delete = pb::TableDelete::default();
-        tbl_delete.set_id(tbl.get_file().id());
-        tbl_delete.set_level(2);
-        tbl_changes.mut_table_deletes().push(tbl_delete);
+        let mut col_delete = pb::ColumnarDelete::default();
+        col_delete.set_id(tbl.get_file().id());
+        col_delete.set_level(2);
+        tbl_changes.mut_columnar_deletes().push(col_delete);
     }
 
     let mut overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
@@ -4307,8 +4419,8 @@ fn compact_columnar_l1_files(
     for _ in 0..cnt {
         match rx.recv().unwrap() {
             Err(err) => errors.push(err),
-            Ok(tbl_create) => {
-                tbl_changes.mut_table_creates().push(tbl_create);
+            Ok(col_create) => {
+                tbl_changes.mut_columnar_creates().push(col_create);
             }
         }
     }
@@ -4320,6 +4432,110 @@ fn compact_columnar_l1_files(
         tag, tbl_changes
     );
 
+    Ok(ret)
+}
+
+fn update_vector_index(
+    ctx: &CompactionCtx,
+    update_vec_idx: &VectorIndexUpdate,
+    allocate_id: &mut dyn FnMut() -> u64,
+) -> Result<pb::UpdateVectorIndex> {
+    let fs = &ctx.dfs;
+    let schema_file_data = load_table_files(
+        &[update_vec_idx.schema_file_id],
+        fs.clone(),
+        dfs::Options::default().with_type(FileType::Schema),
+        ctx.local_dir.as_ref(),
+        false,
+    )?
+    .pop()
+    .unwrap();
+    let schema_file = SchemaFile::open(schema_file_data)?;
+    let full_schema = schema_file.get_table(update_vec_idx.table_id).unwrap();
+    let vec_idx_def = full_schema
+        .vector_indexes
+        .iter()
+        .find(|idx| idx.index_id == update_vec_idx.index_id)
+        .unwrap();
+    let mut schema_buf = full_schema.to_schema_buf();
+    schema_buf
+        .columns
+        .retain(|c| c.get_column_id() == vec_idx_def.col_id);
+    let vector_col_schema = Schema::new(schema_buf);
+    let dimension = vector_col_schema.columns[0].get_column_len() as usize;
+    let metric = vec_idx_def
+        .specs
+        .get(VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC)
+        .unwrap()
+        .to_str_lossy();
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
+    let col_file_ids: Vec<u64> = update_vec_idx
+        .col_file_ids
+        .iter()
+        .map(|&(id, _)| id)
+        .collect();
+    let files = load_table_files(
+        &col_file_ids,
+        fs.clone(),
+        opts,
+        ctx.local_dir.as_ref(),
+        false,
+    )?;
+    let mut columnar_files = vec![];
+    for file in files {
+        let columnar_file = ColumnarFile::open(file)?;
+        columnar_files.push(columnar_file);
+    }
+    let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+    for columnar_file in &columnar_files {
+        let reader = ColumnarTableReader::new(
+            columnar_file,
+            vector_col_schema.clone(),
+            ctx.encryption_key.clone(),
+        );
+        readers.push(Box::new(reader));
+    }
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&ctx.req.outer_start).unwrap_or_default();
+    let mut vec_builder = VectorIndexBuilder::new(
+        dimension,
+        metric.as_ref(),
+        keyspace_id,
+        ctx.req.inner_key_off,
+        update_vec_idx.snap_version,
+        update_vec_idx.table_id,
+        update_vec_idx.index_id,
+        update_vec_idx.col_id,
+        vector_col_schema.is_common_handle(),
+    )?;
+    let mut block = Block::new(&vector_col_schema);
+    let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
+    merge_reader.seek(&[])?;
+    let mut res = merge_reader.read(&mut block, 1024)?;
+    while res > 0 {
+        vec_builder.add_block(&block, 0)?;
+        block.reset();
+        res = merge_reader.read(&mut block, 1024)?;
+    }
+    let buf = vec_builder.build()?;
+    let file_id = allocate_id();
+    fs.get_runtime().block_on(fs.create(
+        file_id,
+        buf.into(),
+        opts.with_type(FileType::VectorIndex),
+    ))?;
+    let mut vec_idx_file = pb::VectorIndexFile::new();
+    vec_idx_file.id = file_id;
+    vec_idx_file.snap_version = update_vec_idx.snap_version;
+    vec_idx_file.smallest = vec_builder.smallest.clone();
+    vec_idx_file.biggest = vec_builder.biggest.clone();
+    let mut ret = pb::UpdateVectorIndex::new();
+    ret.set_table_id(update_vec_idx.table_id);
+    ret.set_index_id(update_vec_idx.index_id);
+    ret.set_removed(update_vec_idx.remove_file_ids.clone());
+    ret.set_added(vec![vec_idx_file].into());
+    info!("update vector index result {:?}", ret);
     Ok(ret)
 }
 
@@ -4354,6 +4570,9 @@ pub(crate) enum CompactMsg {
     /// `seq` is the maximum log index sequence of scheduled compactions.
     Pause { id_ver: IdVer, seq: u64 },
 
+    /// Resume compaction for previously blocked keyspace shards.
+    UnblockKeyspace,
+
     /// Stop background compact thread.
     Stop,
 }
@@ -4379,6 +4598,9 @@ pub(crate) struct CompactRunner {
     /// `paused_seq` is used to indicate that compaction should be paused until
     /// `Shard::meta_seq >= paused_seq`.
     paused_seq: HashMap<IdVer, u64>,
+
+    /// blocked contains the keyspace shards that are blocked for compaction.
+    blocked: HashMap<u32, HashSet<IdVer>>,
 }
 
 impl CompactRunner {
@@ -4391,6 +4613,7 @@ impl CompactRunner {
             notified: Default::default(),
             pending: Default::default(),
             paused_seq: Default::default(),
+            blocked: Default::default(),
         }
     }
 
@@ -4423,6 +4646,8 @@ impl CompactRunner {
                     );
                 }
 
+                CompactMsg::UnblockKeyspace => self.schedule_unblocked_compaction(),
+
                 CompactMsg::Stop => {
                     info!(
                         "Engine {} compaction worker receive stop msg and stop now",
@@ -4452,7 +4677,15 @@ impl CompactRunner {
                 return;
             }
         };
-
+        if is_compaction_blocked(shard.keyspace_id) {
+            self.blocked
+                .entry(shard.keyspace_id)
+                .or_default()
+                .insert(id_ver);
+            let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
+            info!("{} compaction blocked", tag);
+            return;
+        }
         if self.is_paused(id_ver, shard.get_meta_sequence()) {
             return;
         }
@@ -4599,4 +4832,25 @@ impl CompactRunner {
             Entry::Vacant(_) => false,
         }
     }
+
+    fn schedule_unblocked_compaction(&mut self) {
+        if self.blocked.is_empty() {
+            return;
+        }
+        for (_, blocked_ids) in self
+            .blocked
+            .extract_if(|keyspace_id, _| !is_compaction_blocked(*keyspace_id))
+        {
+            for id_ver in blocked_ids {
+                let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
+                info!("{} compaction unblocked", tag);
+                self.pending.insert(id_ver);
+            }
+        }
+        self.schedule_pending_compaction();
+    }
+}
+
+fn is_compaction_blocked(keyspace_id: u32) -> bool {
+    recovery::is_in_recovery_mode() && !recovery::in_white_list(keyspace_id)
 }

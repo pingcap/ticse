@@ -14,6 +14,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use file_system::{IoRateLimitMode, IoRateLimiter};
@@ -24,8 +25,8 @@ use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
-    IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag, ENCRYPTION_KEY,
-    GLOBAL_SHARD_END_KEY,
+    IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
+    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, INITIAL_SNAP_VERSION,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -35,8 +36,8 @@ use raft::eraftpb;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{
-    parse_raft_cmd, rlog, state::RaftState, ApplyMsgs, PeerTag, PreprocessContext, RegionIdVer,
-    StoreMsg,
+    parse_raft_cmd, rlog, state::RaftState, ApplyMsgs, PdIdAllocator, PeerTag, PreprocessContext,
+    RegionIdVer, StoreMsg,
 };
 use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
@@ -51,9 +52,9 @@ use crate::{
         ArchiveReader, StoreMeta,
     },
     common::{
-        collect_store_wal_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
+        collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
         replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        StorePeer, TableFile,
+        ReplayWalLogsContext, StorePeer, TableFile,
     },
     error::{
         Error,
@@ -72,8 +73,6 @@ const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_
 const REPLICAS: usize = 3; // Number of replicas for each region.
 
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
-
-pub const WAL_CHUNK_INTEGRITY_CHECK_COUNT: usize = 3;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
@@ -418,7 +417,7 @@ pub fn restore_keyspace(
         );
 
         // Gather sstables for target regions.
-        let (target_shards, sstables_cnt) = cluster.gather_sstables(aligned_regions);
+        let (target_shards, sstables_cnt) = cluster.gather_all_tables(aligned_regions)?;
         step!(
             "Keyspace {} gather {} SSTables for {} target regions",
             keyspace_tag,
@@ -655,6 +654,7 @@ pub struct BackupCluster {
     // `true` for "check_table" to read data from backup directly.
     load_all_tables: bool,
     // NOTE: New members need to check if need to clear in reset_keyspace.
+    id_allocator: Arc<dyn IdAllocator>,
 }
 
 impl Drop for BackupCluster {
@@ -684,10 +684,11 @@ impl BackupCluster {
         };
         let security_conf = restore_conf.security.clone();
         let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
-            tag: make_keyspace_tag(keyspace_id, target_keyspace_id),
+            tag: tag.clone(),
             path,
-            pd_client,
+            pd_client: pd_client.clone(),
             dfs,
             security_conf,
             master_key,
@@ -712,6 +713,7 @@ impl BackupCluster {
             tolerated_err: 0,
             txn_chunk_ids_in_wal: None,
             load_all_tables,
+            id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
         };
 
         let mut store_configs = HashMap::with_capacity(cluster_meta.stores.len());
@@ -726,7 +728,7 @@ impl BackupCluster {
         let fetch_wal_timeout = restore_conf.timeout_fetch_wal.0;
 
         let is_error_can_tolerate = |err: &Error| -> bool {
-            if matches!(err, Error::RfengineHttpError(_)) {
+            if matches!(err, Error::RfengineHttpRequestError(_)) {
                 true
             } else if !restore_conf.strict_tolerate {
                 crate::metrics::NATIVE_BR_RESTORE_ERROR
@@ -774,6 +776,7 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
+            let tag = format!("{tag}:{store_id}");
             let store_config = cluster.generate_store_config(store_id);
 
             let tx = result_tx.clone();
@@ -783,12 +786,13 @@ impl BackupCluster {
             let keyspace_tag = cluster.tag().to_string();
             let archive_store_meta = if let Some(archive_reader) = &cluster.archive_reader {
                 let store_meta = archive_reader.get_store_wal_rlog_meta(store_id)?;
-                Some((archive_reader.get_start_date(), store_meta))
+                Some((archive_reader.get_start_date().to_string(), store_meta))
             } else {
                 None
             };
             std::thread::spawn(move || {
                 let res = BackupCluster::setup_raft_engine(
+                    &tag,
                     store_id,
                     &cluster_backup_meta,
                     &store_config,
@@ -798,16 +802,16 @@ impl BackupCluster {
                     archiving,
                     archive_store_meta,
                 );
-                if res.is_err() {
+                if let Err(err) = &res {
                     warn!(
-                        "Keyspace {} setup raft engine for store {} failed",
-                        keyspace_tag, store_id
+                        "Keyspace {} setup raft engine for store {} failed: {:?}",
+                        keyspace_tag, store_id, err,
                     );
                 }
                 let _ = tx.send(res.map(|rf_engine| (store_id, store_config, rf_engine)));
             });
 
-            if msg_count < RESTORE_RFENGINE_CONCURRENCY {
+            if msg_count < restore_conf.store_concurrency {
                 msg_count += 1;
             } else {
                 recv_restore_rfengine(&result_rx)?;
@@ -833,11 +837,12 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    fn tag(&self) -> &str {
+    pub fn tag(&self) -> &str {
         &self.tag
     }
 
-    pub fn setup_raft_engine(
+    fn setup_raft_engine_for_lightweight(
+        tag: &str,
         store_id: u64,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
@@ -847,49 +852,85 @@ impl BackupCluster {
         archiving: bool,
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
     ) -> Result<RfEngine> {
-        let wals = if cluster_backup.is_lightweight {
-            let wal_rlog_files = if let Some((date, store_meta)) = archive_store_meta {
-                ArchiveReader::read_store_wal_rlog_files(&dfs, date, store_meta)?
-            } else {
-                collect_store_wal_rlog_files(dfs.clone(), cluster_backup, store_id)?
-            };
-            rfengine::lightweight_restore(
-                Path::new(&conf.raft_store.raftdb_path),
-                wal_rlog_files.snap_epoch,
-                wal_rlog_files.snap_meta,
-                wal_rlog_files.snap_rlog,
-            )
-            .map_err(|x| Error::RfEngine(x))?;
-            Some(wal_rlog_files.wals)
+        let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
+            ArchiveReader::read_store_rlog_files(&dfs, date, store_meta)?
         } else {
-            rfengine::restore(
+            collect_snapshot_meta_rlog_files(
                 dfs.clone(),
+                &dfs.get_prefix(),
                 cluster_backup,
                 store_id,
-                Path::new(&conf.raft_store.raftdb_path),
-                None, // TODO: pass `Some(keyspace_id)` in.
-            );
-            None
+            )?
         };
+        rfengine::lightweight_restore(
+            Path::new(&conf.raft_store.raftdb_path),
+            rlog_files.snap_epoch,
+            rlog_files.snap_meta,
+            rlog_files.snap_rlog,
+        )
+        .map_err(|x| Error::RfEngine(x))?;
 
         let rf_engine = TikvServer::init_raft_engine(conf)?;
 
-        if let Some(wals) = wals {
-            // When archiving, the dfs should have complete wal chunks.
-            let complete_wal_chunks = archiving;
-            replay_wal_logs(
-                pd_client.clone(),
-                dfs,
+        // When archiving, the dfs should have complete wal chunks.
+        let complete_wal_chunks = archiving;
+        let ctx = ReplayWalLogsContext {
+            pd_client,
+            dfs,
+            store_id,
+            cluster_backup,
+            rf_engine: &rf_engine,
+            complete_wal_chunks,
+            full_restore: false,
+            fetch_wal_timeout,
+        };
+        replay_wal_logs(tag, ctx, archive_store_meta, rlog_files.snap_epoch)?;
+        Ok(rf_engine)
+    }
+
+    fn setup_raft_engine_for_normal(
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TikvConfig,
+        dfs: Arc<S3Fs>,
+    ) -> Result<RfEngine> {
+        rfengine::restore(
+            dfs.clone(),
+            cluster_backup,
+            store_id,
+            Path::new(&conf.raft_store.raftdb_path),
+            None, // TODO: pass `Some(keyspace_id)` in.
+        );
+        let rf_engine = TikvServer::init_raft_engine(conf)?;
+        Ok(rf_engine)
+    }
+
+    pub fn setup_raft_engine(
+        tag: &str,
+        store_id: u64,
+        cluster_backup: &ClusterBackupMeta,
+        conf: &TikvConfig,
+        pd_client: Arc<dyn PdClient>,
+        dfs: Arc<S3Fs>,
+        fetch_wal_timeout: Duration,
+        archiving: bool,
+        archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
+    ) -> Result<RfEngine> {
+        if cluster_backup.is_lightweight {
+            Self::setup_raft_engine_for_lightweight(
+                tag,
                 store_id,
                 cluster_backup,
-                &rf_engine,
-                complete_wal_chunks,
-                false,
+                conf,
+                pd_client,
+                dfs,
                 fetch_wal_timeout,
-                wals,
-            )?;
+                archiving,
+                archive_store_meta,
+            )
+        } else {
+            Self::setup_raft_engine_for_normal(store_id, cluster_backup, conf, dfs)
         }
-        Ok(rf_engine)
     }
 
     // Take all raw metas to release memory.
@@ -1269,9 +1310,9 @@ impl BackupCluster {
                     continue;
                 }
             }
-            files.extend(shard.meta.all_file_keys().into_iter().map(|id| TableFile {
+            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
                 id,
-                ftype: FileType::Sst,
+                ftype: fm.file_type,
             }));
             files.extend(
                 shard
@@ -1833,13 +1874,43 @@ impl BackupCluster {
         split_keys
     }
 
-    fn gather_sstables(
+    fn update_schema_file_restore_version(&self, schema_file_id: u64) -> Result<u64> {
+        let runtime = self.dfs.get_runtime();
+        let schema_file = runtime.block_on(
+            self.kv_engine
+                .as_ref()
+                .unwrap()
+                .load_schema_file(schema_file_id),
+        )?;
+        info!(
+            "Keyspace {} set schema file {schema_file_id} restore version to {}",
+            self.tag(),
+            self.truncate_ts
+        );
+        let new_schema_file = schema_file.set_restore_version(self.truncate_ts);
+        let new_schema_file_id = *self.id_allocator.alloc_id(1)?.first().unwrap();
+        let schema_data = new_schema_file.to_bytes();
+        let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
+        runtime.block_on(
+            self.dfs
+                .create(new_schema_file_id, Bytes::from(schema_data), opts),
+        )?;
+        info!(
+            "Keyspace {} update schema file {schema_file_id} restore version to {}, new file id {new_schema_file_id}",
+            self.tag(),
+            self.truncate_ts
+        );
+        Ok(new_schema_file_id)
+    }
+
+    fn gather_all_tables(
         &self,
         aligned_regions: Vec<AlignedRegion>,
-    ) -> (Vec<ShardMeta>, usize /* number of sstables */) {
+    ) -> Result<(Vec<ShardMeta>, usize /* number of sstables */)> {
         let mut sstables_cnt = 0;
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
         let inner_key_off = self.inner_key_off();
+        let mut new_schema_file_id = None;
         for region in aligned_regions {
             let mut meta = ShardMeta::default();
             meta.id = region.target_region.id;
@@ -1857,22 +1928,50 @@ impl BackupCluster {
             properties_helper.set_rewrite_range_prefix(!self.is_inplace_restore());
             for shard_id in region.backup_shards_id {
                 let shard = self.get_shard(shard_id).unwrap();
+                let mut all_l0_ssts: HashSet<u64> = HashSet::default();
                 for (&file_id, file_meta) in shard.meta.all_files() {
                     if meta.overlap_bound(file_meta.data_bound()) {
                         meta.add_file(file_id, file_meta.clone());
                         sstables_cnt += 1;
+                        if file_meta.get_level() == 0 && file_meta.is_sst_file() {
+                            all_l0_ssts.insert(file_id);
+                        }
                     }
                 }
+                // Only add the filtered l0s from ShardMeta.unconverted_l0s
+                // to meta.unconverted_l0s
+                meta.unconverted_l0s.extend(
+                    shard
+                        .meta
+                        .unconverted_l0s
+                        .iter()
+                        .filter(|id| all_l0_ssts.contains(id)),
+                );
                 // Use `base_version` as table version, and `data_sequence` is 0.
                 // And they will be adjusted at server side in `restore_shard` procedure.
                 meta.base_version = cmp::max(meta.base_version, shard.table_version());
                 properties_helper.merge_shard_meta(&shard.meta);
+                if shard.meta.schema_file_id > 0 {
+                    if new_schema_file_id.is_none() {
+                        // Get the schema file and update schema_restore_version. Then put the new
+                        // schema file to dfs.
+                        new_schema_file_id = Some(
+                            self.update_schema_file_restore_version(shard.meta.schema_file_id)?,
+                        );
+                    }
+                    meta.schema_file_id = new_schema_file_id.unwrap();
+                    meta.schema_file_ver = shard.meta.schema_file_ver;
+                    meta.schema_restore_ver = self.truncate_ts;
+                    // Update columnar_snap_version to initial value to guarantee the new flushed
+                    // l0s can be added to unconverted_l0s in target shard.
+                    meta.columnar_snap_version = INITIAL_SNAP_VERSION;
+                }
             }
 
             properties_helper.build_to_shard_meta(&mut meta);
             target_shards.push(meta);
         }
-        (target_shards, sstables_cnt)
+        Ok((target_shards, sstables_cnt))
     }
 
     fn truncate_shard_ts(&mut self, shard_id: u64) -> Result<bool /* has_truncate_ts */> {
@@ -1962,10 +2061,9 @@ impl BackupCluster {
             .into_iter()
             .map(|meta| {
                 let mut cs = meta.to_change_set();
-                let mut snap = cs.take_snapshot();
-                // Reset schema meta before restore the shard to server.
-                snap.clear_schema_meta();
+                let snap = cs.take_snapshot();
                 cs.set_restore_shard(snap);
+                info!("{} generate_snapshot cs: {:?}", self.tag, cs);
                 cs
             })
             .collect()
@@ -2427,7 +2525,7 @@ async fn request_restore_snapshot(
         let req = Request::post(uri)
             .body(Body::from(post_data.clone()))
             .unwrap();
-        match send_request_to_store(req, &store, security_mgr).await {
+        match send_request_to_store(req, &store, security_mgr.as_ref()).await {
             Ok(resp) => {
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);

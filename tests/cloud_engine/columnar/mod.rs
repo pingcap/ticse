@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod copr;
+mod vector_index;
 
 use std::{
     sync::{Arc, Mutex},
@@ -10,6 +11,7 @@ use std::{
 use api_version::ApiV2;
 use bytes::Buf;
 use dashmap::DashMap;
+use futures::{future::ok, TryStreamExt};
 use hyper::Body;
 use kvengine::{
     dfs,
@@ -17,13 +19,12 @@ use kvengine::{
     table::{
         columnar,
         columnar::{
-            build_schema_file, new_int_handle_column_info, new_txn_id_column_info,
-            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
-            UNSPECIFIED_STORAGE_CLASS,
+            build_schema_file, new_int_handle_column_info, new_version_column_info,
+            ColumnarFilterReader, Schema, SchemaBuf, UNSPECIFIED_STORAGE_CLASS,
         },
         sstable::BlockCache,
     },
-    SnapAccess, WRITE_CF,
+    ColumnarStatusResp, SnapAccess, WRITE_CF,
 };
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
@@ -64,7 +65,7 @@ fn test_schema_file() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let schemas = build_schemas(vec![table_ids[1], table_ids[3]]);
     let schema_version = 10;
-    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
     dfs.get_runtime()
@@ -97,7 +98,7 @@ fn test_schema_file() {
     // test schema_file will be set to None if not longer overlap.
     let new_schemas = build_schemas(vec![table_ids[1]]);
     let new_schema_version = 11;
-    let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas);
+    let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);
     let new_schema_file_id = 101;
     dfs.get_runtime()
         .block_on(dfs.create(new_schema_file_id, new_schema_file_data.into(), opts))
@@ -144,6 +145,20 @@ fn test_schema_file() {
             assert_eq!(stats.schema_version, new_schema_version);
         }
     }
+
+    // test collect columnar status api
+    let columnar_status = dfs
+        .get_runtime()
+        .block_on(send_collect_columnar_status_request(
+            &status_addr,
+            keyspace_id,
+            table_ids[1],
+        ));
+    assert!(
+        columnar_status.total > 0 && columnar_status.ready == columnar_status.total,
+        "columnar status is not ready, columnar_status: {:#?}",
+        columnar_status
+    );
 }
 
 #[test]
@@ -166,11 +181,9 @@ fn test_covert_row_to_columnar() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let table_id = table_ids[1];
     let schemas = build_schemas(vec![table_id]);
-    let mut schema_buf = schemas[0].to_schema_buf();
-    schema_buf.txn_id_column = None;
-    let schema = Schema::new(schema_buf);
+    let schema = schemas[0].clone();
     let schema_version = 10;
-    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
     dfs.get_runtime()
@@ -288,10 +301,8 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let table_id = table_ids[1];
     let schemas = build_schemas(vec![table_id]);
-    let mut schema_buf = schemas[0].to_schema_buf();
-    schema_buf.txn_id_column = None;
     let schema_version = 10;
-    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
     dfs.get_runtime()
@@ -471,11 +482,9 @@ fn test_region_merge_with_columnar() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let table_id = table_ids[1];
     let schemas = build_schemas(vec![table_id]);
-    let mut schema_buf = schemas[0].to_schema_buf();
-    schema_buf.txn_id_column = None;
-    let schema = Schema::new(schema_buf);
+    let schema = schemas[0].clone();
     let schema_version = 10;
-    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas);
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
     dfs.get_runtime()
@@ -623,9 +632,9 @@ fn build_schemas(table_ids: Vec<i64>) -> Vec<Schema> {
             with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![c1, c2],
             pk_col_ids: vec![],
+            vector_indexes: vec![],
             storage_class: UNSPECIFIED_STORAGE_CLASS,
         }
         .into();
@@ -648,12 +657,40 @@ async fn send_schema_file_request(status_addr: &str, keyspace_id: u32, schema_fi
     assert!(resp.status().is_success());
 }
 
+async fn send_collect_columnar_status_request(
+    status_addr: &str,
+    keyspace_id: u32,
+    table_id: i64,
+) -> ColumnarStatusResp {
+    let request = hyper::http::Request::builder()
+        .method(http::method::Method::GET)
+        .uri(format!(
+            "http://{}/kvengine/columnar_status?keyspace_id={}&table_id={}",
+            status_addr, keyspace_id, table_id
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let http_client = hyper::client::Client::new();
+    let resp = http_client.request(request).await.unwrap();
+    assert!(resp.status().is_success());
+    let mut body = vec![];
+    resp.into_body()
+        .try_for_each(|bytes| {
+            body.extend(bytes);
+            ok(())
+        })
+        .await
+        .unwrap();
+    let columnar_status: ColumnarStatusResp = serde_json::from_slice(&body).unwrap();
+    columnar_status
+}
+
 async fn create_keyspace_and_split_tables(
     cluster: &mut ServerCluster,
     keyspace_id: u32,
 ) -> Vec<i64> {
     let km = cluster.keyspace_manager();
-    km.create_single_keyspace(keyspace_id, format!("ks{}", keyspace_id), 4, 4, false)
+    km.create_single_keyspace(keyspace_id, format!("ks{}", keyspace_id), 4, 4, 0.0, false)
         .await;
     let keyspace_split_keys = get_keyspace_split_keys(keyspace_id);
     let pd_client = cluster.get_pd_client();

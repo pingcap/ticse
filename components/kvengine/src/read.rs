@@ -2,6 +2,7 @@
 
 use core::panic;
 use std::{
+    collections::HashSet,
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
@@ -35,8 +36,10 @@ use crate::{
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::BlockCache,
-        table, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
-        SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
+        table,
+        vector_index::VectorItemsReader,
+        BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator, SkipOpTxnFileIterator,
+        TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -808,6 +811,7 @@ impl SnapAccessCore {
         snap.set_properties(properties);
         let mut count = 0;
         let mut overlapped_count = 0;
+        let mut l0_ids = HashSet::new();
         for v in &self.data.l0_tbls {
             count += 1;
             if ignore_locks {
@@ -840,6 +844,7 @@ impl SnapAccessCore {
             l0.set_smallest(v.smallest().to_vec());
             l0.set_biggest(v.biggest().to_vec());
             snap.mut_l0_creates().push(l0);
+            l0_ids.insert(v.id());
         }
         for (k, v) in self.data.blob_tbl_map.iter() {
             assert_eq!(k, &v.id());
@@ -882,6 +887,7 @@ impl SnapAccessCore {
                 tbl.set_level(lh.level as u32);
                 tbl.set_smallest(v.smallest().to_vec());
                 tbl.set_biggest(v.biggest().to_vec());
+                tbl.set_index_offset(v.index_offset());
                 snap.mut_table_creates().push(tbl);
             }
             false
@@ -905,16 +911,21 @@ impl SnapAccessCore {
                     continue;
                 }
                 overlapped_count += 1;
-                let mut tbl = pb::TableCreate::new();
+                let mut tbl = pb::ColumnarCreate::new();
                 tbl.set_id(col_file.id());
-                tbl.set_cf(WRITE_CF as i32);
                 tbl.set_level(cl.level as u32);
                 tbl.set_smallest(col_file.get_smallest().to_vec());
                 tbl.set_biggest(col_file.get_biggest().to_vec());
-                tbl.set_columnar_tables(col_file.table_count() as u32);
+                tbl.set_index_offset(col_file.get_index_offset());
                 snap.mut_columnar_creates().push(tbl);
             }
             false
+        });
+        self.data.col_levels.unconverted_l0s.iter().for_each(|l0| {
+            // l0 may be skip due to non-overlap
+            if l0_ids.contains(&l0.id()) {
+                snap.mut_unconverted_l0s().push(l0.id());
+            }
         });
         if let Some(schema_file) = &self.data.schema_file {
             let mut schema_meta = SchemaMeta::default();
@@ -926,10 +937,11 @@ impl SnapAccessCore {
         snap.set_columnar_snap_version(self.columnar_snap_version);
 
         info!(
-            "convert snap access to change set for {}, total files {}, overlapped files {}",
+            "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
             self.get_tag(),
             count,
             overlapped_count,
+            snap.get_unconverted_l0s().len(),
         );
         cs
     }
@@ -1350,6 +1362,25 @@ impl SnapAccessCore {
         &self.data.limiter
     }
 
+    pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
+        let schema_file = self.data.schema_file.as_ref()?;
+        let table_schema = schema_file.get_table(table_id)?;
+        let mut schema_buf = SchemaBuf {
+            table_id,
+            with_columnar: true,
+            handle_column: table_schema.handle_column.clone(),
+            version_column: table_schema.version_column.clone(),
+            columns: columns.to_vec(),
+            pk_col_ids: table_schema.pk_col_ids.clone(),
+            vector_indexes: table_schema.vector_indexes.clone(),
+            storage_class: table_schema.storage_class,
+        };
+        schema_buf
+            .columns
+            .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        Some(Schema::new(schema_buf))
+    }
+
     pub fn new_columnar_mvcc_reader(
         &self,
         table_id: i64,
@@ -1359,57 +1390,8 @@ impl SnapAccessCore {
         if self.columnar_snap_version == 0 {
             return None;
         }
-        let schema_file = self.data.schema_file.as_ref()?;
-        let table_schema = schema_file.get_table(table_id)?;
-        if !table_schema.with_columnar {
-            return None;
-        }
-        let mut schema_buf = SchemaBuf {
-            table_id,
-            with_columnar: true,
-            handle_column: table_schema.handle_column.clone(),
-            version_column: table_schema.version_column.clone(),
-            txn_id_column: None,
-            columns: columns.to_vec(),
-            pk_col_ids: table_schema.pk_col_ids.clone(),
-            storage_class: table_schema.storage_class,
-        };
-        schema_buf
-            .columns
-            .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
-        let schema = Schema::new(schema_buf);
-        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        for mem in &self.data.mem_tbls {
-            let skl = mem.get_cf(WRITE_CF);
-            if !skl.is_empty() {
-                let iter = skl.new_iterator(false);
-                let row_reader = ColumnarRowTableReader::new(
-                    self.data.keyspace_id,
-                    self.data.inner_key_off,
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
-            }
-        }
-        for l0 in &self.data.col_levels.unconverted_l0s {
-            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
-                let iter = l0_write.new_iterator(false, true);
-                let row_reader = ColumnarRowTableReader::new(
-                    self.data.keyspace_id,
-                    self.data.inner_key_off,
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
-            }
-        }
+        let schema = self.new_schema_from_columns(table_id, columns)?;
+        let mut readers = self.collect_column_row_readers(&schema);
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1432,6 +1414,103 @@ impl SnapAccessCore {
                 }
             }
         }
+        let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
+        Some(mvcc_reader)
+    }
+
+    fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for mem in &self.data.mem_tbls {
+            let skl = mem.get_cf(WRITE_CF);
+            if !skl.is_empty() {
+                let iter = skl.new_iterator(false);
+                let row_reader = ColumnarRowTableReader::new(
+                    self.data.keyspace_id,
+                    self.data.inner_key_off,
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        for l0 in &self.data.col_levels.unconverted_l0s {
+            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                info!(
+                    "{} add unconverted l0 columnar file {}",
+                    self.tag,
+                    l0_write.id()
+                );
+                let iter = l0_write.new_iterator(false, true);
+                let row_reader = ColumnarRowTableReader::new(
+                    self.data.keyspace_id,
+                    self.data.inner_key_off,
+                    schema.clone(),
+                    iter,
+                    None,
+                    false,
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(row_reader));
+            }
+        }
+        readers
+    }
+
+    pub fn new_vector_index_reader(
+        &self,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        target: &[f32],
+        top_k: usize,
+        schema: Schema,
+        read_ts: u64,
+        start_handle: &[u8],
+        end_handle: Option<&[u8]>,
+    ) -> Option<ColumnarMvccReader> {
+        let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
+        let vector_items_reader = VectorItemsReader::new(
+            schema.clone(),
+            vector_index,
+            target,
+            top_k,
+            read_ts,
+            start_handle,
+            end_handle,
+            &self.data.col_levels,
+            self.encryption_key.clone(),
+        )
+        .map_err(|e| {
+            warn!("{} failed to search vector index {:?}", self.tag, e,);
+            e
+        })
+        .ok()?;
+
+        info!("{} use vector index reader", self.tag);
+        let mut readers = self.collect_column_row_readers(&schema);
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                // level 2 columnar files are all included in the vector index.
+                break;
+            }
+            for file in &columnar_level.files {
+                let snap_version = file.get_l0_version().unwrap_or_default();
+                if snap_version <= vector_index.snap_version() {
+                    continue;
+                }
+                if !file.has_table(schema.table_id) {
+                    continue;
+                }
+                let col_reader =
+                    ColumnarTableReader::new(file, schema.clone(), self.encryption_key.clone());
+                readers.push(Box::new(col_reader));
+            }
+        }
+        readers.push(Box::new(vector_items_reader));
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
@@ -1683,7 +1762,7 @@ mod tests {
             self,
             file::InMemFile,
             memtable::CfTable,
-            sstable::{build_test_table_with_kvs, BlockCache},
+            sstable::{test_util::build_test_table_with_kvs, BlockCache},
             InnerKey, NoPrefixKey, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
             TxnFileId, OP_PUT,
         },
@@ -1748,7 +1827,7 @@ mod tests {
             )
         };
         let total_blocks_size = snap.estimated_range_blocks_size(&[build_range_fn(0, 10000)]);
-        assert_eq!(total_blocks_size, 1103598);
+        assert_eq!(total_blocks_size, 1103566);
 
         // verify that many small ranges are properly deduplicated, num blocks never
         // exceed total.
@@ -1758,15 +1837,15 @@ mod tests {
             many_small_ranges.push(small_range);
         }
         let many_small_ranges_blocks_size = snap.estimated_range_blocks_size(&many_small_ranges);
-        assert_eq!(many_small_ranges_blocks_size + 2, total_blocks_size);
+        assert_eq!(many_small_ranges_blocks_size + 112, total_blocks_size);
 
         let half_num_blocks = snap.estimated_range_blocks_size(&[build_range_fn(5000, 10000)]);
-        assert_eq!(half_num_blocks, 548238);
+        assert_eq!(half_num_blocks, 548206);
 
         for i in (100..10000).step_by(100) {
             let blocks_size = snap.estimated_range_blocks_size(&[build_range_fn(i, i + 1)]);
             // some range on level 1 doesn't overlap any table, so blocks_size may vary.
-            assert!(blocks_size == 10543 || blocks_size == 6983);
+            assert!(blocks_size == 11137 || blocks_size == 7577);
         }
 
         let blocks_size = snap.estimated_range_blocks_size(&[
@@ -1776,7 +1855,7 @@ mod tests {
             build_range_fn(4, 5),
         ]);
         // each level only access one block.
-        assert_eq!(blocks_size, 10543);
+        assert_eq!(blocks_size, 11137);
 
         let blocks_size = snap.estimated_range_blocks_size(&[
             build_range_fn(1, 2),
@@ -1785,7 +1864,7 @@ mod tests {
             build_range_fn(4000, 4001),
         ]);
         // each range on each level access one block.
-        assert_eq!(blocks_size, 42172);
+        assert_eq!(blocks_size, 44548);
     }
 
     const MAX_I: usize = 100;
