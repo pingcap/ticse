@@ -15,7 +15,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
-use tikv_util::{error, info};
+use tikv_util::{debug, error, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},

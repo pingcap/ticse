@@ -782,14 +782,12 @@ fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
 }
 
 fn calculate_max_in_mem_size(_pod_mem: f64) -> usize {
-    /*
-    if pod_mem >= 28.0 {
-        // align with calculate_num_cores
-        DEFAULT_MAX_IN_MEM_SIZE * 2
-    } else {
-        DEFAULT_MAX_IN_MEM_SIZE
-    }
-    */
+    // if pod_mem >= 28.0 {
+    // align with calculate_num_cores
+    // DEFAULT_MAX_IN_MEM_SIZE * 2
+    // } else {
+    // DEFAULT_MAX_IN_MEM_SIZE
+    // }
     DEFAULT_MAX_IN_MEM_SIZE
 }
 
