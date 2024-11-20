@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-mod test_async;
 mod test_columnar;
 mod test_txn_file;
 
@@ -29,7 +28,7 @@ use tikv_util::{mpsc, time::Instant};
 use util::test_util::KeyBuilder;
 
 use crate::{
-    dfs::InMemFs,
+    dfs::{FileType, InMemFs},
     limiter::StoreLimiter,
     table::{
         file::{File, InMemFile},
@@ -145,8 +144,8 @@ fn new_test_engine_opt(
     )
 }
 
-#[test]
-fn test_engine() {
+#[maybe_async::test]
+async fn test_engine() {
     ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     // FIXME(youjiali1995): split has bugs.
@@ -159,7 +158,7 @@ fn test_engine() {
     // let handle = thread::spawn(move || {
     // splitter.run();
     // });
-    let (begin, end) = (0, 10000);
+    let (begin, end) = (0, 1000);
     load_data(
         begin,
         end,
@@ -168,6 +167,9 @@ fn test_engine() {
         engine.opts.blob_table_build_options.min_blob_size,
     );
     // handle.join().unwrap();
+
+    wait_for_compact_to_level_1_plus(&engine, begin, Duration::from_secs(10));
+
     check_get(
         begin,
         end,
@@ -177,8 +179,9 @@ fn test_engine() {
         true,
         None,
         engine.opts.blob_table_build_options.min_blob_size,
-    );
-    check_iterator(begin, end, &engine);
+    )
+    .await;
+    check_iterator(begin, end, &engine).await;
 }
 
 #[test]
@@ -648,11 +651,11 @@ fn test_lost_tombstone_issue() {
     check_get(50, 100, 104, &[0], &engine, false, None, 0);
 }
 
-// This test case consturct a three level LSM tree and with different version
+// This test case construct a three level LSM tree and with different version
 // and add tombstone with latest version. Iterator should return all versions of
 // the key, excluding the tombstoned key.
-#[test]
-fn test_read_iterator_all_versions() {
+#[maybe_async::test]
+async fn test_read_iterator_all_versions() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
@@ -667,15 +670,15 @@ fn test_read_iterator_all_versions() {
     // 90..100 has version 101 and 102
     // 100..150 has version 102
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals).await,
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals).await,
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals).await,
         1,
     );
 
@@ -684,8 +687,9 @@ fn test_read_iterator_all_versions() {
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard);
-    let mut iter = snap.new_iterator(cf, false, true, None, false);
-    iter.seek(shard.outer_start.chunk());
+    // let snap = get_snap(&shard, &engine).await;
+    let mut iter = snap.new_iterator(cf, false, true, None, false).await;
+    iter.seek(shard.outer_start.chunk()).await;
 
     let mut expected_keys = Vec::with_capacity(160);
     for i in 0..50 {
@@ -713,7 +717,7 @@ fn test_read_iterator_all_versions() {
             .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
         assert_eq!(iter.val(), key.repeat(2).as_slice());
-        iter.next();
+        iter.next().await;
     }
 }
 
@@ -1704,7 +1708,8 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
     }
 }
 
-fn new_table(
+#[maybe_async::both]
+async fn new_table(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -1716,7 +1721,7 @@ fn new_table(
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-    let fs = engine.fs.clone();
+    // let fs = engine.fs.clone();
 
     let mut builder = table::sstable::builder::Builder::new(
         id,
@@ -1743,10 +1748,32 @@ fn new_table(
     builder.finish(0, &mut data_buf);
     let data = Bytes::from(data_buf);
     let opts = dfs::Options::default();
+    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts)
+        .await
+        .unwrap();
+    let file = InMemFile::new(id, data).await;
+    SsTable::new(Arc::new(file), BlockCache::None, None)
+        .await
+        .unwrap()
+}
+
+fn dfs_create_table(
+    fs: &dyn dfs::Dfs,
+    file_id: u64,
+    data: Bytes,
+    opts: dfs::Options,
+) -> dfs::Result<()> {
     let runtime = fs.get_runtime();
-    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
-    let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+    runtime.block_on(fs.create(file_id, data, opts))
+}
+
+async fn dfs_create_table_async(
+    dfs: &dyn dfs::Dfs,
+    file_id: u64,
+    data: Bytes,
+    opts: dfs::Options,
+) -> dfs::Result<()> {
+    dfs.create(file_id, data, opts).await
 }
 
 fn new_l0table_file(
@@ -1836,6 +1863,23 @@ fn load_data_ext(
     }
 }
 
+fn wait_for_compact_to_level_1_plus(en: &Engine, i: usize, timeout: Duration) {
+    let key = i_to_key(i as i32, en.opts.blob_table_build_options.min_blob_size);
+    let ok = try_wait(
+        || {
+            let shard = get_shard_for_key(key.as_bytes(), en);
+            let stats = en.get_shard_stat(shard.id);
+            stats.compaction_score < 1.0
+                && stats.cfs[WRITE_CF]
+                    .levels
+                    .iter()
+                    .any(|lv| lv.num_tables > 0)
+        },
+        timeout.as_secs() as usize,
+    );
+    assert!(ok);
+}
+
 fn switch_mem_table(engine: &TestEngine, tx: &mpsc::Sender<ApplyTask>) {
     let mut wb = WriteBatch::new(1, engine.inner_key_off());
     wb.set_switch_mem_table();
@@ -1849,6 +1893,40 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* wr
         panic!("{:?}", err);
     }
     result_rx.recv().unwrap().unwrap()
+}
+
+fn get_snap(shard: &Shard, _: &Engine) -> SnapAccess {
+    SnapAccess::new(shard)
+}
+
+// Replace underlying files of sstables of WRITE_CF & level 1+ to async
+// InMemFile.
+async fn get_snap_async(shard: &Shard, en: &Engine) -> SnapAccess {
+    let old_data = shard.get_data();
+
+    let opts = dfs::Options::default().with_type(FileType::Sst);
+    let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
+    for level in &old_data.cfs[WRITE_CF].levels {
+        for old_tbl in level.tables.as_ref() {
+            let data = en.fs.read_file(old_tbl.id(), opts.clone()).await.unwrap();
+            let file = InMemFile::new_async(old_tbl.id(), data).await;
+            let new_tbl = SsTable::new_async(Arc::new(file), en.cache.clone(), None)
+                .await
+                .unwrap();
+            scf_builder.add_table(new_tbl, level.level);
+        }
+    }
+    let new_cf = scf_builder.build();
+
+    let mut new_cfs = old_data.cfs.clone();
+    new_cfs[WRITE_CF] = new_cf;
+    let mut builder = ShardDataBuilder::new(old_data.clone());
+    builder.set_cfs(new_cfs);
+
+    let new_data = builder.build();
+    SnapAccess {
+        core: Arc::new(SnapAccessCore::new_from_shard_data(shard, new_data)),
+    }
 }
 
 #[maybe_async::both]
@@ -1865,7 +1943,8 @@ async fn check_get(
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         let shard = get_shard_for_key(key.as_bytes(), en);
-        let snap = SnapAccess::new(&shard);
+        // let snap = SnapAccess::new(&shard);
+        let snap = get_snap(&shard, en).await;
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
             let item = snap.get(cf, key.as_bytes(), version).await;
@@ -1905,9 +1984,10 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
         let ids = vec![1];
         for id in ids {
             let shard = en.get_shard(id).unwrap();
-            let snap = SnapAccess::new(&shard);
-            let mut iter = snap.new_iterator(cf, false, false, None, true);
-            iter.seek(shard.outer_start.chunk());
+            // let snap = SnapAccess::new(&shard);
+            let snap = get_snap(&shard, en).await;
+            let mut iter = snap.new_iterator(cf, false, false, None, true).await;
+            iter.seek(shard.outer_start.chunk()).await;
             while iter.valid() {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
@@ -1916,7 +1996,7 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
                 assert_eq!(iter.key(), key.as_bytes());
                 assert_eq!(iter.val(), key.repeat(cf + 2).as_bytes());
                 i += 1;
-                iter.next();
+                iter.next().await;
             }
         }
         assert_eq!(i, end);

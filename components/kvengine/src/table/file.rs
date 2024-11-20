@@ -267,6 +267,7 @@ impl File for InMemFile {
     #[inline]
     async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
         debug_assert!(!self.is_sync);
+        debug!("InMemFile::read_async"; "off" => off, "length" => length);
         self.read_inner(off, length)
     }
 
@@ -274,6 +275,7 @@ impl File for InMemFile {
     #[inline]
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         debug_assert!(!self.is_sync);
+        debug!("InMemFile::read_at_async"; "buf.len" => buf.len(),  "offset" => offset);
         self.read_at_inner(buf, offset)
     }
 

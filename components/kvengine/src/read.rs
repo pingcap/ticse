@@ -355,11 +355,14 @@ pub struct SnapAccessCore {
 
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
+        Self::new_from_shard_data(shard, shard.get_data())
+    }
+
+    pub(crate) fn new_from_shard_data(shard: &Shard, data: ShardData) -> Self {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let columnar_snap_version = shard.get_columnar_snap_version();
-        let data = shard.get_data();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -702,7 +705,8 @@ impl SnapAccessCore {
         }
 
         let sync_merge_iter: Box<dyn table::Iterator> = {
-            let mut sync_iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+            let mut sync_iters: Vec<Box<dyn table::Iterator>> =
+                Vec::with_capacity(self.data.mem_tbls.len() + self.data.l0_tbls.len());
             for mem_tbl in &self.data.mem_tbls {
                 sync_iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
             }
@@ -860,7 +864,11 @@ impl SnapAccessCore {
 
     /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
     /// get the accurate data sequence of ShardMeta from Shard.
-    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
+    pub fn to_change_set(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        ignore_locks: bool,
+    ) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
@@ -1261,7 +1269,7 @@ impl SnapAccessCore {
         let mut blocks_size = 0;
         let write_cf = &self.data.cfs[0];
         for lvl in &write_cf.levels {
-            blocks_size += lvl.range_blocks_size(ranges, inner_key_off);
+            blocks_size += lvl.range_blocks_size(ranges, inner_key_off).await;
         }
         blocks_size
     }
