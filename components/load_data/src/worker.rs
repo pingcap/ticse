@@ -843,20 +843,19 @@ impl KvPairsWorker {
         last_key: Vec<u8>,
         tx: Sender<Result<FileMeta>>,
     ) {
-        info!(
-            "{} worker-{} flush batches to local disk, file index: {}",
-            self.task_ctx.task_id, self.worker_id, self.l1_file_idx,
-        );
         let batches = mem::take(batches);
         let task_ctx = self.task_ctx.clone();
         let file_idx = self.l1_file_idx;
         let file_path = self.l1_file_path(file_idx);
+        let worker_id = self.worker_id;
 
         self.l1_file_idx += 1;
         std::thread::spawn(move || {
             let first_batch = &batches[0];
             let first_key_len = (&first_batch[0..]).get_u16_le();
             let first_key = first_batch[2..2 + first_key_len as usize].to_vec();
+            let task_id = task_ctx.task_id.clone();
+            let start = Instant::now();
             match flush_l1_file_to_local(batches, task_ctx, file_path.clone()) {
                 Ok(()) => {
                     tx.send(Ok(FileMeta {
@@ -872,6 +871,10 @@ impl KvPairsWorker {
                     tx.send(Err(err)).unwrap();
                 }
             }
+            info!(
+                "{} worker-{} flush batches to local disk, file index: {}, takes {:?}",
+                task_id, worker_id, file_idx, start.saturating_elapsed(),
+            );
         });
     }
 
