@@ -351,7 +351,7 @@ impl Shard {
                 cs.add_file_async(
                     id,
                     Arc::new(f),
-                    &fm,
+                    fm,
                     block_cache.clone(),
                     encryption_key.clone(),
                 )

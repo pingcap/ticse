@@ -1908,7 +1908,7 @@ async fn get_snap_async(shard: &Shard, en: &Engine) -> SnapAccess {
     let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
     for level in &old_data.cfs[WRITE_CF].levels {
         for old_tbl in level.tables.as_ref() {
-            let data = en.fs.read_file(old_tbl.id(), opts.clone()).await.unwrap();
+            let data = en.fs.read_file(old_tbl.id(), opts).await.unwrap();
             let file = InMemFile::new_async(old_tbl.id(), data).await;
             let new_tbl = SsTable::new_async(Arc::new(file), en.cache.clone(), None)
                 .await

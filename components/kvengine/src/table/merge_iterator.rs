@@ -397,6 +397,7 @@ impl Iterator for AsyncMergeIterator<'_> {
     #[maybe_async]
     async fn rewind(&mut self) {
         for n in self.heap.iter_mut() {
+            #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
                 n.iter.rewind();
             } else {
@@ -410,6 +411,7 @@ impl Iterator for AsyncMergeIterator<'_> {
     #[maybe_async]
     async fn seek(&mut self, key: InnerKey<'_>) {
         for n in self.heap.iter_mut() {
+            #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
                 n.iter.seek(key);
             } else {
