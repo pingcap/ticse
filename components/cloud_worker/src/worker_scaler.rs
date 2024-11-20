@@ -8,7 +8,9 @@ use http::Uri;
 use k8s_openapi::{
     api::{
         apps::v1::StatefulSet,
-        core::v1::{EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec},
+        core::v1::{
+            EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec, VolumeMount,
+        },
     },
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
     serde_json,
@@ -47,6 +49,7 @@ const NETWORK_PROTOCOL: &str = "TCP";
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV: &str = "TIKV_LOAD_DATA_WORKER_MAX_IN_MEM_SIZE";
+pub const LOAD_DATA_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_NUM_ENV";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -377,11 +380,22 @@ impl WorkerScaler {
 
         if create_worker {
             let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
-            let storage_size_gb = max(data_size_gb * 3, WORKER_MIN_STORAGE_GB);
+            let num_workers = calculate_num_workers(data_size_gb);
+            let storage_size_gb = if num_workers == 1 {
+                max(data_size_gb * 2, WORKER_MIN_STORAGE_GB)
+            } else {
+                max(data_size_gb / num_workers * 3, WORKER_MIN_STORAGE_GB)
+            };
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
-            self.create_sts(sts_name.clone(), num_cores, storage_size_gb)
-                .await?;
+            self.create_sts(
+                task_id,
+                sts_name.clone(),
+                num_cores,
+                num_workers,
+                storage_size_gb,
+            )
+            .await?;
             self.create_svc(
                 svc_name.clone(),
                 sts_name.clone(),
@@ -404,8 +418,10 @@ impl WorkerScaler {
 
     async fn create_sts(
         &self,
+        task_id: &str,
         sts_name: String,
         num_cores: f64,
+        num_workers: usize,
         storage_size_gb: usize,
     ) -> kube::Result<()> {
         let mut sts = self.sts_template.clone();
@@ -468,27 +484,84 @@ impl WorkerScaler {
             value: Some(max_in_mem_size.to_string()),
             value_from: None,
         });
-        let pvc_template = spec
-            .volume_claim_templates
-            .as_mut()
-            .unwrap()
-            .first_mut()
-            .unwrap();
-        pvc_template.metadata.labels = Some(
-            serde_json::from_value(json!({
-                K8S_LABEL_NAME: self.config.name.clone()
-            }))
-            .unwrap(),
-        );
-        let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
-        pvc_template_spec.resources = Some(
-            serde_json::from_value(json!({
-                "requests": {
-                    "storage": format!("{}Gi", storage_size_gb)
-                }
-            }))
-            .unwrap(),
-        );
+        env.push(EnvVar {
+            name: LOAD_DATA_WORKER_NUM_ENV.to_string(),
+            value: Some(num_workers.to_string()),
+            value_from: None,
+        });
+
+        if num_workers == 1 {
+            let pvc_template = spec
+                .volume_claim_templates
+                .as_mut()
+                .unwrap()
+                .first_mut()
+                .unwrap();
+            pvc_template.metadata.labels = Some(
+                serde_json::from_value(json!({
+                    K8S_LABEL_NAME: self.config.name.clone()
+                }))
+                .unwrap(),
+            );
+            let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
+            pvc_template_spec.resources = Some(
+                serde_json::from_value(json!({
+                    "requests": {
+                        "storage": format!("{}Gi", storage_size_gb)
+                    }
+                }))
+                .unwrap(),
+            );
+        } else {
+            let pvc_template = spec
+                .volume_claim_templates
+                .as_mut()
+                .unwrap()
+                .first_mut()
+                .unwrap();
+            pvc_template.metadata.labels = Some(
+                serde_json::from_value(json!({
+                    K8S_LABEL_NAME: self.config.name.clone()
+                }))
+                .unwrap(),
+            );
+            let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
+            pvc_template_spec.resources = Some(
+                serde_json::from_value(json!({
+                    "requests": {
+                        "storage": "64Gi",
+                    }
+                }))
+                .unwrap(),
+            );
+
+            let mut pvc_template = pvc_template.clone();
+            let volume_mounts = pod_container.volume_mounts.as_mut().unwrap();
+
+            let pvcs = spec.volume_claim_templates.as_mut().unwrap();
+            for worker_id in 0..num_workers {
+                let name = format!("data-worker-{}", worker_id);
+                pvc_template.metadata.name = Some(name.clone());
+                let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
+                pvc_template_spec.resources = Some(
+                    serde_json::from_value(json!({
+                        "requests": {
+                            "storage": format!("{}Gi", storage_size_gb)
+                        }
+                    }))
+                    .unwrap(),
+                );
+                pvcs.push(pvc_template.clone());
+                volume_mounts.push(VolumeMount {
+                    mount_path: format!("/data0/{}/worker-{}", task_id, worker_id),
+                    mount_propagation: None,
+                    name,
+                    read_only: None,
+                    sub_path: None,
+                    sub_path_expr: None,
+                })
+            }
+        }
         info!("create sts {:?}", sts_name);
         self.sts_api.create(&PostParams::default(), &sts).await?;
         Ok(())
@@ -762,6 +835,11 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
         .join("");
     attached.join().await.unwrap();
     out
+}
+
+fn calculate_num_workers(data_size_gb: usize) -> usize {
+    let workers: usize = if data_size_gb > 100 { 8 } else { 1 };
+    workers
 }
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {

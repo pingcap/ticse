@@ -797,10 +797,6 @@ impl KvPairsWorker {
     }
 
     fn flush_mem_buf(&mut self) {
-        info!(
-            "{} worker-{} flush to local file on in_mem_size {}, file index {}",
-            self.task_ctx.task_id, self.worker_id, self.in_mem_size, self.l0_file_idx,
-        );
         let kv_pairs = mem::take(&mut self.kv_pairs);
         let kv_count = kv_pairs.len();
         let tx = self.file_tx.clone();
@@ -812,6 +808,8 @@ impl KvPairsWorker {
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
         std::thread::spawn(move || {
+            let task_id = task_ctx.task_id.clone();
+            let start = Instant::now();
             match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
                 Ok((first_key, last_key, key_comm_prefix, kv_size)) => {
                     tx.send(Ok(UnhandledFlushFile {
@@ -832,6 +830,10 @@ impl KvPairsWorker {
                     tx.send(Err(err)).unwrap();
                 }
             }
+            info!(
+                "{} worker-{} flush to local file on in_mem_size {}, file index: {}, takes {:?}",
+                self.task_ctx.task_id, self.worker_id, self.in_mem_size, self.l0_file_idx, start.saturating_elapsed(),
+            );
         });
     }
 
@@ -873,7 +875,10 @@ impl KvPairsWorker {
             }
             info!(
                 "{} worker-{} flush batches to local disk, file index: {}, takes {:?}",
-                task_id, worker_id, file_idx, start.saturating_elapsed(),
+                task_id,
+                worker_id,
+                file_idx,
+                start.saturating_elapsed(),
             );
         });
     }
