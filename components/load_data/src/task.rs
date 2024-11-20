@@ -64,7 +64,7 @@ const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECK_POINT: bool = false;
-const DEFAULT_WORKER_COUNT: usize = 8;
+const DEFAULT_WORKER_COUNT: usize = 16;
 
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 pub const FLUSH_FILE_CONCURRENCY: usize = 16;
