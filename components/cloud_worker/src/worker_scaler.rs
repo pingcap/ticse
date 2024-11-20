@@ -766,7 +766,7 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
     let cores: f64 = if data_size_gb > 100 {
-        14.0
+        45.0
     } else if data_size_gb > 50 {
         8.0
     } else if data_size_gb > 10 {
@@ -781,13 +781,16 @@ fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
     cores.min(max_cores)
 }
 
-fn calculate_max_in_mem_size(pod_mem: f64) -> usize {
+fn calculate_max_in_mem_size(_pod_mem: f64) -> usize {
+    /*
     if pod_mem >= 28.0 {
         // align with calculate_num_cores
         DEFAULT_MAX_IN_MEM_SIZE * 2
     } else {
         DEFAULT_MAX_IN_MEM_SIZE
     }
+    */
+    DEFAULT_MAX_IN_MEM_SIZE
 }
 
 #[cfg(test)]
