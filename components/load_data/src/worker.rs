@@ -805,6 +805,8 @@ impl KvPairsWorker {
         let batch_size = self.config.flush_batch_size;
         let handled_chunk_ids = self.handled_chunk_ids.clone();
         let file_idx = self.l0_file_idx;
+        let worker_id = self.worker_id;
+        let in_mem_size = self.in_mem_size;
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
         std::thread::spawn(move || {
@@ -832,7 +834,11 @@ impl KvPairsWorker {
             }
             info!(
                 "{} worker-{} flush to local file on in_mem_size {}, file index: {}, takes {:?}",
-                self.task_ctx.task_id, self.worker_id, self.in_mem_size, self.l0_file_idx, start.saturating_elapsed(),
+                task_id,
+                worker_id,
+                in_mem_size,
+                file_idx,
+                start.saturating_elapsed(),
             );
         });
     }

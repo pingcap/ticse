@@ -31,7 +31,7 @@ pub struct Dispatcher {
     config: LoadDataConfig,
     ctx: LoadDataContext,
     task_ctx: TaskContext,
-    worker_count: u64,
+    worker_nums: u64,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
     kvpairs_worker_senders: HashMap<u64, Sender<KvPairsWorkerMsg>>,
@@ -50,14 +50,14 @@ impl Dispatcher {
         ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
                                                                    * Option<keyspace_id>) */
     ) -> Self {
-        let worker_count = config.worker_count as u64;
+        let worker_nums = config.worker_nums as u64;
 
         let mut writer2worker = HashMap::default();
         let mut flushed_files = 0;
         let mut created_files = 0;
         let mut duplicated_entries = vec![];
         let finished = checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
-        for worker_id in 0..worker_count {
+        for worker_id in 0..worker_nums {
             let worker_ctx = checkpoint_ctx.get_kvpairs_worker_ctx(worker_id);
             for writer_id in worker_ctx.flushed_chunk_ids.keys() {
                 writer2worker.insert(*writer_id, worker_id);
@@ -108,7 +108,7 @@ impl Dispatcher {
             config,
             ctx,
             task_ctx,
-            worker_count,
+            worker_nums,
             scheduler,
             writer2worker,
             next_worker: 0,
@@ -245,7 +245,7 @@ impl Dispatcher {
     fn pick_worker(&mut self, writer_id: u64) -> u64 {
         let worker = self.writer2worker.entry(writer_id).or_insert_with(|| {
             let worker = self.next_worker;
-            self.next_worker = (worker + 1) % self.worker_count;
+            self.next_worker = (worker + 1) % self.worker_nums;
             worker
         });
         *worker
@@ -422,7 +422,7 @@ impl Dispatcher {
         key_comm_prefix: Vec<u8>,
         compression_type: u8,
     ) -> Vec<DuplicateEntry> {
-        for worker_id in 0..self.worker_count {
+        for worker_id in 0..self.worker_nums {
             let (sender, receiver) = tikv_util::mpsc::unbounded();
             self.building_worker_senders.insert(worker_id, sender);
             let mut worker = BuildingWorker::new(
@@ -444,11 +444,11 @@ impl Dispatcher {
         for file_meta in &file_metas {
             total_kv_size += file_meta.kv_size;
         }
-        let ranges_group_size = total_kv_size / self.worker_count as usize;
+        let ranges_group_size = total_kv_size / self.worker_nums as usize;
 
         let mut ranges_splitter = RangesSplitter::new(file_metas, ranges_group_size);
-        let mut futs = Vec::with_capacity(self.worker_count as usize);
-        for worker_id in 0..self.worker_count {
+        let mut futs = Vec::with_capacity(self.worker_nums as usize);
+        for worker_id in 0..self.worker_nums {
             let (first_key, last_key, file_metas) = ranges_splitter.split_one_ranges_group();
             info!(
                 "{} dispatcher splits one group for worker-{}, first_key: {:?}, last_key: {:?}, file metas: {}",
