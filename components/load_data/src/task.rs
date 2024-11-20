@@ -1542,7 +1542,7 @@ impl LoadTaskWorker {
                 {
                     self.scheduler.cancel(format!("{:?}", err))
                 }
-                self.recover_readers(&checkpoint_ctx);
+                self.recover_readers(checkpoint_ctx);
             }
         }
     }
