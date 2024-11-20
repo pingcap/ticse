@@ -83,7 +83,9 @@ impl LoadDataWorkerState {
                 }
             }
             LoadDataWorkerState::BuildingSst => {
-                if new_state == LoadDataWorkerState::IngestingSst {
+                if new_state == LoadDataWorkerState::IngestingSst
+                    || new_state == LoadDataWorkerState::IngestedSst
+                {
                     return true;
                 }
             }
