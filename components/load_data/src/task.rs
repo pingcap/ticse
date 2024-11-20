@@ -67,7 +67,7 @@ const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 const DEFAULT_WORKER_COUNT: usize = 8;
 
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-pub const FLUSH_FILE_CONCURRENCY: usize = 8;
+pub const FLUSH_FILE_CONCURRENCY: usize = 16;
 pub const CREATE_FILE_CONCURRENCY: usize = 32;
 pub const INGEST_CONCURRENCY: usize = 4;
 
