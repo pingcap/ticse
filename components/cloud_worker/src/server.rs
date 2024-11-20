@@ -225,6 +225,7 @@ async fn handle_remote_coprocessor(
         ctx.block_cache.clone(),
         ctx.schema_files.clone(),
         ctx.txn_chunk_manager.clone(),
+        None,
     )
     .await;
     if let Err(err) = snap_access_res.as_ref() {

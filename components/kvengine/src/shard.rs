@@ -22,6 +22,7 @@ use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
+    ia::manager::IaManager,
     limiter::RegionLimiter,
     table::{
         self,
@@ -281,6 +282,7 @@ impl Shard {
         block_cache: BlockCache,
         schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
         txn_chunk_manager: TxnChunkManager,
+        ia_mgr: Option<IaManager>,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -319,6 +321,17 @@ impl Shard {
         } else {
             None
         };
+
+        if let Some(ia_mgr) = &ia_mgr {
+            let ia_files = ids
+                .iter()
+                .filter_map(|(file_id, fm)| fm.can_use_ia().then_some((*file_id, fm.file_type)))
+                .collect::<Vec<_>>();
+            if !ia_files.is_empty() {
+                ia_mgr.prepare_footers(&ia_files, 16).await?;
+            }
+        }
+
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
@@ -329,6 +342,21 @@ impl Shard {
                     cs.set_schema_file(Some(schema_file.clone()));
                     continue;
                 }
+            }
+
+            if ia_mgr.is_some() && fm.can_use_ia() {
+                // Read local files only. No need to spawn.
+                let ia_mgr = ia_mgr.as_ref().unwrap();
+                let f = ia_mgr.open_file(id, fm.file_type).await?;
+                cs.add_file_async(
+                    id,
+                    Arc::new(f),
+                    &fm,
+                    block_cache.clone(),
+                    encryption_key.clone(),
+                )
+                .await?;
+                continue;
             }
 
             let fs = dfs.clone();
@@ -1138,7 +1166,7 @@ impl Shard {
     }
 
     pub fn data_all_persisted(&self) -> bool {
-        self.data.read().unwrap().all_presisted()
+        self.data.read().unwrap().all_persisted()
     }
 
     pub fn tag(&self) -> ShardTag {
@@ -1636,7 +1664,7 @@ impl ShardDataCore {
         is_bound && !self.data_bound().contains_bound(tbl.data_bound())
     }
 
-    pub fn all_presisted(&self) -> bool {
+    pub fn all_persisted(&self) -> bool {
         self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
     }
 
@@ -1834,6 +1862,7 @@ pub struct LevelHandler {
     pub(crate) tables: Arc<Vec<SsTable>>,
     pub(crate) level: usize,
     pub(crate) max_ts: u64,
+    is_sync: bool,
 }
 
 impl LevelHandler {
@@ -1844,36 +1873,48 @@ impl LevelHandler {
                 max_ts = tbl.max_ts;
             }
         }
+        let is_sync = tables.iter().all(|t| t.is_sync());
         Self {
             tables: Arc::new(tables),
             level,
             max_ts,
+            is_sync,
         }
     }
 
-    pub fn get(
+    pub fn is_sync(&self) -> bool {
+        self.is_sync
+    }
+
+    #[maybe_async::both]
+    pub async fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        self.get_in_table(key, version, key_hash, self.get_table(key), out_val_owner)
+        match self.get_table(key) {
+            Some(t) if t.is_sync() => self.get_in_table(key, version, key_hash, t, out_val_owner),
+            Some(t) => {
+                self.get_in_table(key, version, key_hash, t, out_val_owner)
+                    .await
+            }
+            None => table::Value::new(),
+        }
     }
 
-    fn get_in_table(
+    #[maybe_async::both]
+    async fn get_in_table(
         &self,
         key: InnerKey<'_>,
         version: u64,
         key_hash: u64,
-        tbl: Option<&SsTable>,
+        tbl: &SsTable,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        if tbl.is_none() {
-            return table::Value::new();
-        }
-        tbl.unwrap()
-            .get(key, version, key_hash, out_val_owner, self.level)
+        tbl.get(key, version, key_hash, out_val_owner, self.level)
+            .await
     }
 
     // Note: the `key` may be on the left outside the returned sstable.
@@ -1922,7 +1963,8 @@ impl LevelHandler {
         }
     }
 
-    pub(crate) fn get_newer(
+    #[maybe_async::both]
+    pub(crate) async fn get_newer(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -1933,7 +1975,9 @@ impl LevelHandler {
             return table::Value::new();
         }
         if let Some(tbl) = self.get_table(key) {
-            return tbl.get_newer(key, version, key_hash, out_val_owner, self.level);
+            return tbl
+                .get_newer(key, version, key_hash, out_val_owner, self.level)
+                .await;
         }
         table::Value::new()
     }
@@ -1947,7 +1991,9 @@ impl LevelHandler {
         Some(DataBound::new(first.smallest(), last.biggest(), true))
     }
 
-    pub(crate) fn range_blocks_size(
+    // TODO: remove async when index is always sync.
+    #[maybe_async::both]
+    pub(crate) async fn range_blocks_size(
         &self,
         ranges: &[(Bytes, Bytes)],
         inner_key_off: usize,
@@ -1965,7 +2011,7 @@ impl LevelHandler {
             }
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
-            let first_idx = first_table.load_index();
+            let first_idx = first_table.load_index().await;
             let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
             let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
@@ -1990,7 +2036,7 @@ impl LevelHandler {
                 }
             }
             let last_table = overlap_tables.last().unwrap();
-            let last_idx = last_table.load_index();
+            let last_idx = last_table.load_index().await;
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
             let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
             blocks_size += last_block_right * last_avg_block_size;

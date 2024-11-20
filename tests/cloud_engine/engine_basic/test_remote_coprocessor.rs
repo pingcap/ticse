@@ -2488,6 +2488,7 @@ impl<'a> DagTest<'a> {
                 BlockCache::None,
                 None,
                 self.txn_chunk_manager.clone(),
+                None,
             )
             .await
             .unwrap();

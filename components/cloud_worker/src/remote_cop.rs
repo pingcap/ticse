@@ -132,6 +132,7 @@ impl Tikv for CopService {
                 m_ctx.block_cache.clone(),
                 m_ctx.schema_files.clone(),
                 m_ctx.txn_chunk_manager.clone(),
+                None,
             )
             .await
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;

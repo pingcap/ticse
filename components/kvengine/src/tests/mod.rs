@@ -1,5 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod test_async;
 mod test_columnar;
 mod test_txn_file;
 
@@ -177,7 +178,7 @@ fn test_engine() {
         None,
         engine.opts.blob_table_build_options.min_blob_size,
     );
-    check_iterater(begin, end, &engine);
+    check_iterator(begin, end, &engine);
 }
 
 #[test]
@@ -249,7 +250,7 @@ fn test_destroy_range() {
         None,
         engine.opts.blob_table_build_options.min_blob_size,
     );
-    check_iterater(30, 50, &engine);
+    check_iterator(30, 50, &engine);
 
     // Trigger L0 compaction.
     for i in 1..=10 {
@@ -1850,7 +1851,8 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* wr
     result_rx.recv().unwrap().unwrap()
 }
 
-fn check_get(
+#[maybe_async::both]
+async fn check_get(
     begin: usize,
     end: usize,
     version: u64,
@@ -1866,7 +1868,7 @@ fn check_get(
         let snap = SnapAccess::new(&shard);
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
-            let item = snap.get(cf, key.as_bytes(), version);
+            let item = snap.get(cf, key.as_bytes(), version).await;
             if item.is_valid() {
                 if !exist {
                     if item.is_deleted() {
@@ -1895,8 +1897,8 @@ fn check_get(
     }
 }
 
-fn check_iterater(begin: usize, end: usize, en: &Engine) {
-    thread::sleep(Duration::from_secs(1));
+#[maybe_async::both]
+async fn check_iterator(begin: usize, end: usize, en: &Engine) {
     for cf in 0..3 {
         let mut i = begin;
         // let ids = vec![2, 3, 4, 5, 1];
