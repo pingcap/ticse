@@ -4079,7 +4079,7 @@ async fn columnar_compact(
 async fn convert_row_file_to_columnar_file(
     ctx: &CompactionCtx,
     columnar_compaction: &ColumnarCompaction,
-    id_allcator: &mut LocalIdAllocator,
+    id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(columnar_compaction.snap_version);
@@ -4120,7 +4120,7 @@ async fn convert_row_file_to_columnar_file(
     }
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&ctx.req.outer_start).unwrap_or_default();
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allcator.alloc_id().await,
+        id_allocator.alloc_id().await,
         keyspace_id,
         ctx.req.inner_key_off,
         Some(columnar_compaction.snap_version),
@@ -4162,7 +4162,7 @@ async fn convert_row_file_to_columnar_file(
             &mut cnt,
             tx.clone(),
             &columnar_compaction.columnar_config,
-            id_allcator,
+            id_allocator,
         )
         .await?;
     }
