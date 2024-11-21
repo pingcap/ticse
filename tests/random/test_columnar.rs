@@ -1,6 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::atomic::Ordering::Relaxed, time::Duration};
+use std::{
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
@@ -13,11 +16,11 @@ use sqlx::{
     Column, MySql, Pool, Row, TypeInfo,
 };
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
-use tikv_util::{error, info, time::Instant};
+use tikv_util::{debug, error, info, time::Instant};
 
 use crate::{
     sql_util::{is_db_error_retryable, DEADLOCK_ERR_MSG},
-    COLUMNAR_INSERT_COUNTER, COLUMNAR_RETRY_COUNTER,
+    COLUMNAR_RETRY_COUNTER, COLUMNAR_WRITE_COUNTER,
 };
 
 const COLUMNAR_DB_NAME: &str = "columnar_db";
@@ -44,9 +47,8 @@ pub(crate) async fn prepare_columnar(
 
     info!("{} prepare columnar table", tag);
 
-    // TODO
-    let decimal_precision: u8 = 8; //rand::random::<u8>() % 50 + 10;
-    let decimal_points: u8 = 1; //rand::random::<u8>() % decimal_precision.min(10);
+    let decimal_precision: u8 = rand::random::<u8>() % 50 + 10;
+    let decimal_points: u8 = rand::random::<u8>() % decimal_precision.min(10);
 
     let sqls = vec![
         format!("drop database if exists `{COLUMNAR_DB_NAME}`"),
@@ -124,18 +126,23 @@ pub(crate) async fn run_columnar_workload(
         let handle = tokio::spawn(async move {
             let tag = format!("columnar-{}-{}", keyspace_id, tid);
             let start_time = Instant::now();
+            let max_id = AtomicU64::new(0);
             while start_time.saturating_elapsed() < timeout {
-                let sqls = generate_insert_sqls(10);
-                let ok = insert_random_records(&tag, &pool, &sqls)
+                let mut sqls = generate_insert_sqls(10);
+                let del_sqls = generate_delete_sqls(10, max_id.load(Relaxed));
+                sqls.extend(del_sqls);
+                max_id.store(max_id.load(Relaxed) + 10, Relaxed);
+                let ok = insert_delete_random_records(&tag, &pool, &sqls)
                     .await
                     .unwrap_or_else(|err| {
-                        panic!("{} columnar insert error: {:?}", tag, err);
+                        panic!("{} columnar insert/delete error: {:?}", tag, err);
                     });
                 if ok {
-                    COLUMNAR_INSERT_COUNTER.fetch_add(1, Relaxed);
+                    COLUMNAR_WRITE_COUNTER.fetch_add(1, Relaxed);
                 } else {
                     COLUMNAR_RETRY_COUNTER.fetch_add(1, Relaxed);
                 }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
         handles.push(handle);
@@ -151,7 +158,7 @@ pub(crate) async fn run_columnar_workload(
                     info!("verify_data randomly success");
                 }
                 Err(err) => {
-                    error!("verify_data randomly error: {}", err);
+                    panic!("verify_data randomly error: {}", err);
                 }
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -165,7 +172,7 @@ pub(crate) async fn run_columnar_workload(
             info!("verify_data columnar success");
         }
         Err(err) => {
-            error!("verify_data columnar error: {}", err);
+            panic!("verify_data columnar error: {}", err);
         }
     }
 }
@@ -187,7 +194,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let bigint_col: i64 = rng.gen();
     let float_col: f32 = rng.gen();
     let double_col: f64 = rng.gen();
-    let decimal_col: f64 = 0.0; // rng.gen();
+    let decimal_col: f32 = rng.gen();
     let naive_date: NaiveDate = NaiveDate::from_ymd_opt(
         rng.gen_range(2000..2100),
         rng.gen_range(1..=12),
@@ -253,7 +260,24 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     sqls
 }
 
-async fn insert_random_records(tag: &str, pool: &Pool<MySql>, sqls: &[String]) -> Result<bool> {
+fn generate_delete_sqls(count: usize, max_id: u64) -> Vec<String> {
+    // Generate random count ids with max value max_id.
+    let mut rng = rand::thread_rng();
+    let ids: Vec<u64> = (1..=max_id).choose_multiple(&mut rng, count);
+    let mut sqls = vec![];
+    for id in ids {
+        let sql =
+            format!("delete from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where id = {id};");
+        sqls.push(sql);
+    }
+    sqls
+}
+
+async fn insert_delete_random_records(
+    tag: &str,
+    pool: &Pool<MySql>,
+    sqls: &[String],
+) -> Result<bool> {
     let mut conn = pool.acquire().await.context("acquire")?;
     for sql in sqls {
         info!("{} columnar_workload: executing sql", tag; "sql" => sql);
@@ -385,7 +409,7 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
 
 fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> Result<()> {
     assert_eq!(row1.len(), row2.len(), "Row length mismatch");
-    info!("verify_data compare_rows, cols: {}", row1.len());
+    debug!("verify_data compare_rows, cols: {}", row1.len());
 
     for (col1, col2) in row1.columns().iter().zip(row2.columns().iter()) {
         assert_eq!(col1.name(), col2.name(), "Column name mismatch");
