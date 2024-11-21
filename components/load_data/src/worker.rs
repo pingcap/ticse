@@ -410,16 +410,16 @@ impl KvPairsWorker {
 
         if self.in_mem_size > self.config.max_in_mem_size {
             self.flush_mem_buf();
-            if self.l0_file_idx
-                > self.l0_file_metas.len()
-                    + self.flush_file_errs.len()
-                    + self.unhandled_flush_files.len()
-                    + FLUSH_FILE_CONCURRENCY
-            {
-                self.recv_flush_file(1)?;
-            }
         }
-        self.try_recv_flush_file()
+        if self.l0_file_idx
+            > self.l0_file_metas.len()
+                + self.flush_file_errs.len()
+                + self.unhandled_flush_files.len()
+                + FLUSH_FILE_CONCURRENCY
+        {
+            self.try_recv_flush_file()?;
+        }
+        Ok(())
     }
 
     fn l0_file_path(&self, file_idx: usize) -> PathBuf {
