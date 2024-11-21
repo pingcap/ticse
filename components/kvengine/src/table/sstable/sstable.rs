@@ -229,18 +229,17 @@ impl SsTableCore {
             if size < FOOTER_SIZE as u64 {
                 return Err(table::Error::InvalidFileSize);
             }
-            file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE).await?
+            // It's a L0 sst, and must be sync.
+            file.read(end_off - FOOTER_SIZE as u64, FOOTER_SIZE)?
         };
         footer.unmarshal(footer_data.chunk());
         if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
             return Err(table::Error::InvalidMagicNumber);
         }
-        let props_data = file
-            .read(
-                start_off + footer.properties_offset as u64,
-                footer.properties_len(size as usize),
-            )
-            .await?;
+        let props_data = file.read_table_meta(
+            start_off + footer.properties_offset as u64,
+            footer.properties_len(size as usize),
+        )?;
         let mut prop_slice = props_data.chunk();
         validate_checksum_with_fix(prop_slice, &footer, file.as_ref(), encryption_key.as_ref())?;
         prop_slice = &prop_slice[4..];
@@ -295,8 +294,8 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
-            idx: TtlCache::new(is_sync),
-            old_idx: TtlCache::new(is_sync),
+            idx: TtlCache::new(true),
+            old_idx: TtlCache::new(true),
             encryption_ver,
             encryption_key,
             l0_version,
@@ -304,12 +303,10 @@ impl SsTableCore {
         Ok(core)
     }
 
-    #[maybe_async::both]
-    pub async fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
+    pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
         let idx_data = self
             .file
-            .read(self.start_off + offset as u64, length)
-            .await?;
+            .read_table_meta(self.start_off + offset as u64, length)?;
         self.validate_checksum_with_fix(idx_data.chunk())?;
         Index::new(idx_data)
     }
@@ -320,27 +317,9 @@ impl SsTableCore {
             .expect("load index")
     }
 
-    // TODO: handle error properly.
-    pub async fn load_index_async(&self) -> Arc<Index> {
-        self.idx
-            .get_async(self.init_index_async(self.footer.index_offset, self.footer.index_len()))
-            .await
-            .expect("load index")
-    }
-
     pub fn load_old_index(&self) -> Arc<Index> {
         self.old_idx
             .get(|| self.init_index(self.footer.old_index_offset, self.footer.old_index_len()))
-            .expect("load old index")
-    }
-
-    // TODO: handle error properly.
-    pub async fn load_old_index_async(&self) -> Arc<Index> {
-        self.old_idx
-            .get_async(
-                self.init_index_async(self.footer.old_index_offset, self.footer.old_index_len()),
-            )
-            .await
             .expect("load old index")
     }
 
@@ -570,6 +549,12 @@ impl SsTableCore {
             0
         };
         (idx_in_mem + old_idx_in_mem) as u64
+    }
+
+    /// The offset of first table meta (index).
+    #[inline]
+    pub fn meta_offset(&self) -> u32 {
+        self.index_offset()
     }
 
     pub fn index_offset(&self) -> u32 {

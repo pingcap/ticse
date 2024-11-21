@@ -15,10 +15,7 @@ use std::{
 use bytes::Bytes;
 use memmap2::Mmap;
 
-use crate::{
-    error::IoContext,
-    table::{table, Error},
-};
+use crate::{error::IoContext, table::table};
 
 // 30 minutes idle file would be closed.
 const FILE_TTL: u64 = 30 * 60;
@@ -48,16 +45,21 @@ pub trait File: Sync + Send {
     /// `read_at` reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
 
-    /// `read_footer` reads last `footer_length` bytes of the file by default.
+    /// `read_table_meta` read meta (e.g, index, filter) of tables.
     ///
-    /// Some implementation can have better performance (e.g. `IaFile`).
+    /// `read_table_meta` has the same result of `read`. But some implementation
+    /// can have better performance (e.g. `IaFile`).
+    fn read_table_meta(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        self.read(off, length)
+    }
+
     fn read_footer(&self, footer_length: usize) -> table::Result<Bytes> {
         let size = self.size();
         if size < footer_length as u64 {
             error!("invalid file size"; "file_id" => self.id(), "size" => size, "footer_length" => footer_length);
             return Err(table::Error::InvalidFileSize);
         }
-        self.read(size - footer_length as u64, footer_length)
+        self.read_table_meta(size - footer_length as u64, footer_length)
     }
 
     /// `read_async` is async version of `read`.
@@ -255,12 +257,9 @@ impl File for InMemFile {
         self.read_at_inner(buf, offset)
     }
 
-    fn read_footer(&self, footer_length: usize) -> table::Result<Bytes> {
-        let Some(off) = self.size().checked_sub(footer_length as u64) else {
-            error!("read footer: invalid size"; "file" => ?self, "footer_length" => footer_length);
-            return Err(Error::InvalidFileSize);
-        };
-        self.read_inner(off, footer_length)
+    fn read_table_meta(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        // Just skip the check of is_sync.
+        self.read_inner(off, length)
     }
 
     #[cfg(test)]

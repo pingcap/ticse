@@ -7,7 +7,10 @@ use bytes::{Bytes, BytesMut};
 
 use crate::{
     dfs::FileType,
-    ia::manager::{IaManager, ReadAt},
+    ia::{
+        manager::{IaManager, ReadAt},
+        types::IaFileMetaHeader,
+    },
     table::{
         file::{File, MmapData},
         Error, Result,
@@ -18,7 +21,7 @@ pub struct IaFile {
     pub(crate) id: u64,
     pub(crate) size: u64,
     pub(crate) ftype: FileType,
-    pub(crate) footer: Bytes,
+    pub(crate) table_meta_off: u64,
     pub(crate) mgr: IaManager,
 }
 
@@ -28,14 +31,38 @@ impl fmt::Debug for IaFile {
             .field("id", &self.id)
             .field("size", &self.size)
             .field("ftype", &self.ftype)
-            .field("footer_len", &self.footer.len())
+            .field("table_meta_off", &self.table_meta_off)
             .finish()
     }
 }
 
 impl IaFile {
-    pub async fn open(id: u64, ftype: FileType, mgr: &IaManager) -> Result<Self> {
-        mgr.open_file(id, ftype).await
+    pub fn open(id: u64, mgr: IaManager) -> Result<Self> {
+        let (header, table_meta) = mgr.read_meta(id)?;
+        // TODO: support columnar.
+        match header.ftype {
+            FileType::Sst => Self::open_sst(id, mgr, header, table_meta),
+            _ => Err(Error::IaMgr(format!(
+                "file type not supported: {:?}, id {}",
+                header.ftype, id
+            ))),
+        }
+    }
+
+    fn open_sst(
+        id: u64,
+        mgr: IaManager,
+        header: IaFileMetaHeader,
+        table_meta: Bytes,
+    ) -> Result<Self> {
+        // TODO: generate segments
+        Ok(Self {
+            id,
+            size: header.file_size,
+            ftype: header.ftype,
+            table_meta_off: header.table_meta_off,
+            mgr,
+        })
     }
 }
 
@@ -61,22 +88,20 @@ impl File for IaFile {
         unimplemented!()
     }
 
-    fn read_footer(&self, length: usize) -> Result<Bytes> {
-        if self.footer.len() < length {
+    fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
+        if off < self.table_meta_off as u64 || off + length as u64 > self.size {
             return Err(Error::IaMgr(format!(
-                "invalid footer length, expect {}, got {}, file_id {}",
-                length,
-                self.footer.len(),
-                self.id,
+                "invalid offset or length, off {}, length {}, file_id {}, table_meta_off {}, file_size {}",
+                off, length, self.id, self.table_meta_off, self.size,
             )));
         }
-        Ok(self.footer.slice(self.footer.len() - length..))
+        self.mgr
+            .read_meta_range(self.id, self.table_meta_off, off, length)
     }
 
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
-        let end_off = off + length as u64;
-        if end_off == self.size && length <= self.footer.len() {
-            return self.read_footer(length);
+        if off >= self.table_meta_off {
+            return self.read_table_meta(off, length);
         }
 
         let mut buf = BytesMut::new();
@@ -90,9 +115,8 @@ impl File for IaFile {
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         let buf_len = buf.len();
-        let end_off = offset + buf_len as u64;
-        if end_off == self.size && buf_len <= self.footer.len() {
-            buf.copy_from_slice(&self.read_footer(buf_len)?);
+        if offset >= self.table_meta_off {
+            buf.copy_from_slice(&self.read_table_meta(offset, buf_len)?);
             return Ok(());
         }
 

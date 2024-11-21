@@ -23,8 +23,8 @@ use crate::{
         ia_file::IaFile,
         queue::S3FifoHandle,
         types::{
-            FileSegmentData, FileSegmentIdent, FooterInfo, GuardMap, LocalSegmentMap,
-            FILE_SEGMENT_DATA_IN_MEMORY,
+            FileSegmentData, FileSegmentIdent, GuardMap, IaFileMeta, IaFileMetaHeader,
+            LocalSegmentMap, FILE_SEGMENT_DATA_IN_MEMORY,
         },
         util::{new_local_store, split_to_segments, LocalStore},
     },
@@ -33,7 +33,7 @@ use crate::{
 };
 
 pub const SEGMENTS_SUB_DIR: &str = "segment";
-pub const FOOTERS_SUB_DIR: &str = "footer";
+pub const METAS_SUB_DIR: &str = "meta";
 
 pub(crate) struct ReadAt<'a> {
     buf: &'a mut [u8],
@@ -128,12 +128,8 @@ impl IaManager {
             main_store: main_store.clone(),
         };
 
-        let footer_store = new_local_store(
-            opts.main_queue
-                .path
-                .as_ref()
-                .map(|x| x.join(FOOTERS_SUB_DIR)),
-        );
+        let meta_store =
+            new_local_store(opts.main_queue.path.as_ref().map(|x| x.join(METAS_SUB_DIR)));
 
         let fifo = S3FifoHandle::new(
             opts.small_queue.cap,
@@ -149,7 +145,7 @@ impl IaManager {
             s3fs,
             runtime,
             main_store,
-            footer_store,
+            meta_store,
             loading_segments: Default::default(),
             segments,
             fifo,
@@ -162,15 +158,8 @@ impl IaManager {
         Ok(mgr)
     }
 
-    pub async fn open_file(&self, file_id: u64, ftype: FileType) -> Result<IaFile> {
-        let (footer, total_size) = self.read_footer(file_id, ftype).await?;
-        Ok(IaFile {
-            id: file_id,
-            size: total_size,
-            ftype,
-            footer,
-            mgr: self.clone(),
-        })
+    pub fn open_file(&self, file_id: u64) -> Result<IaFile> {
+        IaFile::open(file_id, self.clone())
     }
 
     pub(crate) async fn read_range(
@@ -243,18 +232,22 @@ impl IaManager {
         Ok(())
     }
 
-    pub async fn prepare_footers(
+    pub async fn prepare_metas(
         &self,
-        files: &[(u64 /* file_id */, FileType)],
+        files: &[(
+            u64, // file_id
+            FileType,
+            u64, // table_meta_off
+        )],
         concurrency: usize,
     ) -> Result<()> {
         let (tx, mut rx) = mpsc::channel(cmp::min(concurrency, files.len()));
         let mut errs: Vec<Error> = vec![];
         let mut msg_count: usize = 0;
-        for &(file_id, ftype) in files {
+        for &(file_id, ftype, table_meta_off) in files {
             if self
-                .footer_store
-                .exists(file_id, &FooterInfo::local_filename(file_id))
+                .meta_store
+                .exists_async(file_id, &IaFileMeta::local_filename(file_id))
                 .await
             {
                 continue;
@@ -262,14 +255,15 @@ impl IaManager {
 
             let mgr = self.clone();
             let task = async move {
-                let (footer, total_size) = mgr.read_footer_from_remote(file_id, ftype).await?;
-                let footer_info = FooterInfo {
-                    file_id,
+                let (table_meta, file_size) = mgr
+                    .read_table_meta_from_remote(file_id, ftype, table_meta_off)
+                    .await?;
+                let header = IaFileMetaHeader {
                     ftype,
-                    file_total_size: total_size,
+                    table_meta_off,
+                    file_size,
                 };
-                footer_info
-                    .save_to_local(mgr.footer_store.as_ref(), &footer)
+                IaFileMeta::save_to_local(mgr.meta_store.as_ref(), file_id, &header, &table_meta)
                     .await?;
                 Ok(())
             };
@@ -277,7 +271,7 @@ impl IaManager {
             self.runtime.spawn(async move {
                 let res = task.await;
                 if let Err(err) = tx.send(res).await {
-                    warn!("prepare footers: send error"; "file_id" => file_id, "err" => ?err);
+                    warn!("prepare metas: send error"; "file_id" => file_id, "err" => ?err);
                 }
             });
             msg_count += 1;
@@ -301,7 +295,7 @@ impl IaManager {
         if errs.is_empty() {
             Ok(())
         } else {
-            Err(Error::IaMgr(format!("prepare footers failed: {:?}", errs)))
+            Err(Error::IaMgr(format!("prepare metas failed: {:?}", errs)))
         }
     }
 }
@@ -311,7 +305,7 @@ pub struct IaManagerCore {
     s3fs: S3Fs,
     runtime: tokio::runtime::Handle,
     main_store: Arc<dyn LocalStore>,
-    footer_store: Arc<dyn LocalStore>,
+    meta_store: Arc<dyn LocalStore>,
 
     loading_segments: GuardMap<FileSegmentIdent, ()>,
     segments: Arc<LocalSegmentMap>,
@@ -323,7 +317,7 @@ pub struct IaManagerCore {
 
 impl IaManagerCore {
     async fn init(&self) -> Result<()> {
-        self.footer_store.init().await?;
+        self.meta_store.init().await?;
 
         self.main_store.init().await?;
         let mut entries = self.main_store.scan().await?;
@@ -453,7 +447,7 @@ impl IaManagerCore {
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
         self.main_store
-            .read_at(
+            .read_at_async(
                 ident.file_id,
                 &ident.local_filename(),
                 read_at.buf,
@@ -462,32 +456,44 @@ impl IaManagerCore {
             .await
     }
 
-    async fn read_footer(
-        &self,
-        file_id: u64,
-        ftype: FileType,
-    ) -> Result<(Bytes, u64 /* total_size */)> {
-        match FooterInfo::read_from_local(self.footer_store.as_ref(), file_id).await {
-            Ok((footer_info, footer)) => Ok((footer, footer_info.file_total_size)),
+    pub(crate) fn read_meta(&self, file_id: u64) -> Result<(IaFileMetaHeader, Bytes)> {
+        match IaFileMeta::read_from_local(self.meta_store.as_ref(), file_id) {
+            Ok(res) => Ok(res),
             Err(err) => {
-                error!("read footer: failed"; "file_id" => file_id, "ftype" => ?ftype, "err" => ?err);
-                let _ = self.drop_footer_from_local(file_id).await;
+                error!("read meta: failed"; "file_id" => file_id, "err" => ?err);
+                let _ = self.drop_meta_from_local(file_id);
                 Err(err)
             }
         }
     }
 
-    /// Use when meet error on opening/reading local footer.
-    async fn drop_footer_from_local(&self, file_id: u64) -> Result<()> {
-        match FooterInfo::drop_from_local(file_id, self.footer_store.as_ref()).await {
+    /// `off` is the offset of file.
+    pub(crate) fn read_meta_range(
+        &self,
+        file_id: u64,
+        table_meta_off: u64,
+        off: u64,
+        length: usize,
+    ) -> Result<Bytes> {
+        IaFileMeta::read_table_meta_from_local(
+            self.meta_store.as_ref(),
+            file_id,
+            off - table_meta_off,
+            length,
+        )
+    }
+
+    /// Use when meet error on opening/reading local meta.
+    fn drop_meta_from_local(&self, file_id: u64) -> Result<()> {
+        match IaFileMeta::drop_from_local(file_id, self.meta_store.as_ref()) {
             Ok(Some(())) => Ok(()),
             Ok(None) => {
-                warn!("drop footer: failed, not existed";
+                warn!("drop meta: failed, not existed";
                     "file_id" => file_id);
                 Ok(())
             }
             Err(err) => {
-                warn!("drop footer: failed";
+                warn!("drop meta: failed";
                     "file_id" => file_id,
                     "err" => ?err);
                 Err(err)
@@ -495,35 +501,23 @@ impl IaManagerCore {
         }
     }
 
-    async fn read_footer_from_remote(
+    async fn read_table_meta_from_remote(
         &self,
         file_id: u64,
         ftype: FileType,
-    ) -> Result<(Bytes, u64 /* total_size */)> {
+        table_meta_off: u64,
+    ) -> Result<(Bytes, u64 /* file_size */)> {
         let opts = GetObjectOptions {
-            start_off: None,
-            end_off: Some(ftype.footer_size() as u64),
+            start_off: Some(table_meta_off),
+            end_off: None,
         };
         let file_key = self.s3fs.file_key(file_id, ftype);
-        let filename = format!("{}.{}.footer", file_id, ftype.suffix());
-        let (footer, total_size) = self
+        let filename = format!("{}.{}.meta", file_id, ftype.suffix());
+        let (table_meta, file_size) = self
             .s3fs
             .get_object_ext(file_key, filename, opts, true)
             .await?;
-
-        let total_size = total_size.unwrap();
-        if footer.len() != ftype.footer_size() {
-            return Err(Error::IaMgr(format!(
-                "invalid footer size, expect {}, got {}, file_id {}, footer {:?}, total_size {}",
-                ftype.footer_size(),
-                footer.len(),
-                file_id,
-                footer,
-                total_size,
-            )));
-        }
-
-        Ok((footer, total_size))
+        Ok((table_meta, file_size.unwrap()))
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
@@ -641,7 +635,7 @@ impl SegmentDataContext {
         ident: &FileSegmentIdent,
     ) -> Result<Option<()>> {
         self.main_store
-            .remove(ident.file_id, &ident.local_filename())
+            .remove_async(ident.file_id, &ident.local_filename())
             .await
     }
 

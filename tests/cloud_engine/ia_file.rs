@@ -6,8 +6,8 @@ use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
-        manager::{IaManager, FOOTERS_SUB_DIR, SEGMENTS_SUB_DIR},
-        types::{FileSegmentData, FileSegmentIdent, FooterInfo},
+        manager::{IaManager, METAS_SUB_DIR, SEGMENTS_SUB_DIR},
+        types::{FileSegmentData, FileSegmentIdent, IaFileMeta},
         util::{
             test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
             LocalStore,
@@ -83,6 +83,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
             )
         };
         assert_eq!(file_data.len(), FILE_SIZE as usize);
+        let table_meta_off = file_data.len() as u64 - file_type.footer_size() as u64;
 
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
@@ -93,10 +94,10 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .unwrap();
 
         let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
-        mgr.prepare_footers(&[(file_id, file_type)], PREPARE_CONCURRENCY)
+        mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
             .await
             .unwrap();
-        let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
+        let ia_file = mgr.open_file(file_id).unwrap();
 
         let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
         assert_eq!(seg, file_data);
@@ -158,6 +159,10 @@ fn test_init() {
             .freq_update_interval(FREQ_UPDATE_INTERVAL)
             .build()
             .unwrap();
+
+        let file_data = Bytes::from((0u8..100).collect::<Vec<_>>());
+        let table_meta_off = (file_data.len() - FileType::Sst.footer_size()) as u64;
+
         {
             let mgr = IaManager::new(options.clone(), s3fs.clone(), rt.clone())
                 .await
@@ -166,7 +171,6 @@ fn test_init() {
             for i in 1..10 {
                 let file_id = i as u64;
                 let file_type = FileType::Sst;
-                let file_data = Bytes::from((0u8..100).collect::<Vec<_>>());
                 s3fs.put_object(
                     s3fs.file_key(file_id, file_type),
                     file_data.clone(),
@@ -176,16 +180,18 @@ fn test_init() {
                 .unwrap();
             }
 
-            let files = (1..10).map(|i| (i, FileType::Sst)).collect::<Vec<_>>();
-            mgr.prepare_footers(&files, PREPARE_CONCURRENCY)
+            let files = (1..10)
+                .map(|i| (i, FileType::Sst, table_meta_off))
+                .collect::<Vec<_>>();
+            mgr.prepare_metas(&files, PREPARE_CONCURRENCY)
                 .await
                 .unwrap();
 
-            let ia1 = mgr.open_file(1, FileType::Sst).await.unwrap();
+            let ia1 = mgr.open_file(1).unwrap();
             let _ = ia1.read_async(5, 10).await.unwrap();
             let _ = ia1.read_async(5, 10).await.unwrap();
 
-            let ia2 = mgr.open_file(2, FileType::Sst).await.unwrap();
+            let ia2 = mgr.open_file(2).unwrap();
             let _ = ia2.read_async(20, 20).await.unwrap();
             let _ = ia2.read_async(20, 20).await.unwrap();
 
@@ -223,7 +229,7 @@ fn test_init() {
 
             // Open file to verify footers exist.
             for file_id in 1..10 {
-                let _ = mgr.open_file(file_id, FileType::Sst).await.unwrap();
+                let _ = mgr.open_file(file_id).unwrap();
             }
         }
     });
@@ -253,6 +259,7 @@ fn test_abnormal_local_file() {
             rng.fill_bytes(buf.as_mut_slice());
             Bytes::from(buf)
         };
+        let table_meta_off = (file_data.len() - file_type.footer_size()) as u64;
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
             file_data.clone(),
@@ -271,25 +278,25 @@ fn test_abnormal_local_file() {
         let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
 
         {
-            mgr.prepare_footers(&[(file_id, file_type)], PREPARE_CONCURRENCY)
+            mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
                 .await
                 .unwrap();
-            let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
+            let ia_file = mgr.open_file(file_id).unwrap();
             let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
             assert_eq!(seg, file_data);
         }
 
         // Remove the local footer & segment.
         {
-            let footer_store = LocalFileStore::new(local_path.join(FOOTERS_SUB_DIR));
+            let footer_store = LocalFileStore::new(local_path.join(METAS_SUB_DIR));
             footer_store
-                .remove(file_id, &FooterInfo::local_filename(file_id))
+                .remove_async(file_id, &IaFileMeta::local_filename(file_id))
                 .await
                 .unwrap();
 
             let main_store = LocalFileStore::new(local_path.join(SEGMENTS_SUB_DIR));
             main_store
-                .remove(
+                .remove_async(
                     file_id,
                     &FileSegmentIdent {
                         file_id,
@@ -304,12 +311,12 @@ fn test_abnormal_local_file() {
 
         {
             // First open file failed due to local footer not found.
-            mgr.open_file(file_id, file_type).await.unwrap_err();
+            mgr.open_file(file_id).unwrap_err();
             // Check another prepare can restore the lost footer.
-            mgr.prepare_footers(&[(file_id, file_type)], PREPARE_CONCURRENCY)
+            mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
                 .await
                 .unwrap();
-            let ia_file = mgr.open_file(file_id, file_type).await.unwrap();
+            let ia_file = mgr.open_file(file_id).unwrap();
 
             // Read can handle local segment not found by retry to get from remote.
             let seg = ia_file.read_async(0, file_data.len()).await.unwrap();

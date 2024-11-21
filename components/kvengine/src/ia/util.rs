@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -44,7 +45,7 @@ pub trait LocalStore: Send + Sync {
     async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
 
     /// Read exactly `buf.len()` bytes into `buf` starting at `offset`.
-    async fn read_at(
+    async fn read_at_async(
         &self,
         file_id: u64,
         key: &str,
@@ -52,19 +53,27 @@ pub trait LocalStore: Send + Sync {
         offset: u64,
     ) -> Result<Option<()>>;
 
-    async fn read(
+    async fn read_async(
         &self,
         file_id: u64,
         key: &str,
         start_off: u64,
         end_off: u64,
-    ) -> Result<Option<Bytes>>;
+    ) -> Result<Option<Bytes>> {
+        self.read(file_id, key, start_off, end_off)
+    }
 
-    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>>;
+    fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Option<Bytes>>;
 
-    async fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
+    fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>>;
 
-    async fn exists(&self, file_id: u64, key: &str) -> bool;
+    async fn remove_async(&self, file_id: u64, key: &str) -> Result<Option<()>> {
+        self.remove(file_id, key)
+    }
+
+    fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
+
+    async fn exists_async(&self, file_id: u64, key: &str) -> bool;
 }
 
 pub fn new_local_store(path: Option<PathBuf>) -> Arc<dyn LocalStore> {
@@ -75,7 +84,7 @@ pub fn new_local_store(path: Option<PathBuf>) -> Arc<dyn LocalStore> {
     }
 }
 
-macro_rules! try_open {
+macro_rules! try_open_async {
     ($path:expr) => {{
         match tokio::fs::File::open($path).await {
             Ok(f) => Ok(f),
@@ -87,9 +96,33 @@ macro_rules! try_open {
     }};
 }
 
-macro_rules! try_remove {
+macro_rules! try_open {
+    ($path:expr) => {{
+        match std::fs::File::open($path) {
+            Ok(f) => Ok(f),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => Err(err),
+        }
+    }};
+}
+
+macro_rules! try_remove_async {
     ($path:expr) => {{
         match tokio::fs::remove_file($path).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => Err(err),
+        }
+    }};
+}
+
+macro_rules! try_remove {
+    ($path:expr) => {{
+        match std::fs::remove_file($path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(None);
@@ -171,7 +204,7 @@ impl LocalStore for LocalFileStore {
         Ok(())
     }
 
-    async fn read_at(
+    async fn read_at_async(
         &self,
         file_id: u64,
         key: &str,
@@ -180,7 +213,7 @@ impl LocalStore for LocalFileStore {
     ) -> Result<Option<()>> {
         let path = self.dir.join(key);
         debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
-        let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
+        let mut f = try_open_async!(&path).table_ctx(file_id, format!("open.{key}"))?;
         if offset > 0 {
             f.seek(SeekFrom::Start(offset))
                 .await
@@ -192,7 +225,7 @@ impl LocalStore for LocalFileStore {
         Ok(Some(()))
     }
 
-    async fn read(
+    async fn read_async(
         &self,
         file_id: u64,
         key: &str,
@@ -200,26 +233,47 @@ impl LocalStore for LocalFileStore {
         end_off: u64,
     ) -> Result<Option<Bytes>> {
         let mut buf = vec![0; (end_off - start_off) as usize];
-        try_some!(self.read_at(file_id, key, &mut buf, start_off).await?);
+        try_some!(
+            self.read_at_async(file_id, key, &mut buf, start_off)
+                .await?
+        );
         Ok(Some(Bytes::from(buf)))
     }
 
-    async fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
+    fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Option<Bytes>> {
+        let path = self.dir.join(key);
+        let mut f = try_open!(&path).table_ctx(file_id, format!("open_sync.{key}"))?;
+        if start_off > 0 {
+            f.seek(SeekFrom::Start(start_off))
+                .table_ctx(file_id, format!("seek_sync.{key}"))?;
+        }
+        let mut buf = vec![0; (end_off - start_off) as usize];
+        f.read_exact(&mut buf)
+            .table_ctx(file_id, format!("read_exact_sync.{key}"))?;
+        Ok(Some(Bytes::from(buf)))
+    }
+
+    fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
         let path = self.dir.join(key);
         let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
         f.read_to_end(buf)
-            .await
             .table_ctx(file_id, format!("read_to_end.{key}"))?;
         Ok(Some(()))
     }
 
-    async fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
+    async fn remove_async(&self, file_id: u64, key: &str) -> Result<Option<()>> {
+        let path = self.dir.join(key);
+        try_remove_async!(&path).table_ctx(file_id, format!("remove.{key}"))?;
+        Ok(Some(()))
+    }
+
+    fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
         let path = self.dir.join(key);
         try_remove!(&path).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
     }
 
-    async fn exists(&self, _file_id: u64, key: &str) -> bool {
+    async fn exists_async(&self, _file_id: u64, key: &str) -> bool {
         let path = self.dir.join(key);
         tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file())
     }
@@ -268,7 +322,7 @@ impl LocalStore for LocalMemoryStore {
         Ok(())
     }
 
-    async fn read_at(
+    async fn read_at_async(
         &self,
         _file_id: u64,
         key: &str,
@@ -281,7 +335,7 @@ impl LocalStore for LocalMemoryStore {
         Ok(Some(()))
     }
 
-    async fn read(
+    fn read(
         &self,
         _file_id: u64,
         key: &str,
@@ -294,17 +348,17 @@ impl LocalStore for LocalMemoryStore {
         )))
     }
 
-    async fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
+    fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
         let data = try_some!(self.get(key));
         buf.extend_from_slice(&data);
         Ok(Some(()))
     }
 
-    async fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
+    fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
         Ok(self.m.remove(key).map(|_| ()))
     }
 
-    async fn exists(&self, _file_id: u64, key: &str) -> bool {
+    async fn exists_async(&self, _file_id: u64, key: &str) -> bool {
         self.m.contains_key(key)
     }
 }

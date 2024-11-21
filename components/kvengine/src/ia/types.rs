@@ -164,85 +164,100 @@ where
     }
 }
 
-/// Version tag used to marshall footer info. Reserved for future use.
-const FOOTER_INFO_VER: u8 = 0;
-/// It's a hint for the footer length which should be enough for most cases.
-const FOOTER_LEN_HINT: u64 = 64;
+/// Version tag used to marshall IA file metas. Reserved for future use.
+const IA_FILE_META_VER: u8 = 0;
 
+/// IaFileMeta is the *meta* of *table meta*, which helps to read meta of
+/// tables.
 #[derive(PartialEq, Debug, Clone)]
-pub struct FooterInfo {
-    pub(crate) file_id: u64,
+pub struct IaFileMetaHeader {
     pub(crate) ftype: FileType,
-    pub(crate) file_total_size: u64,
+    pub(crate) table_meta_off: u64,
+    pub(crate) file_size: u64,
 }
 
-impl FooterInfo {
-    pub(crate) async fn read_from_local(
+// ver + ftype + table_meta_off + file_size
+const IA_FILE_META_HEADER_LENGTH: usize = U8_SIZE + U8_SIZE + U64_SIZE + U64_SIZE;
+
+pub struct IaFileMeta {}
+
+impl IaFileMeta {
+    pub(crate) fn read_from_local(
         store: &dyn LocalStore,
         file_id: u64,
-    ) -> Result<(Self, Bytes)> {
-        let mut data = Vec::with_capacity(FOOTER_LEN_HINT as usize);
-        let res = store
-            .read_all(file_id, &Self::local_filename(file_id), &mut data)
-            .await?;
+    ) -> Result<(IaFileMetaHeader, Bytes /* table_meta_bytes */)> {
+        let mut data = vec![];
+        let res = store.read_all(file_id, &Self::local_filename(file_id), &mut data)?;
         if res.is_none() {
-            return Err(Error::IaMgr(format!("footer not found: {file_id}")));
+            return Err(Error::IaMgr(format!("meta not found: {file_id}")));
         }
         let data = Bytes::from(data);
 
-        // ver + ftype + total_size
-        let footer = data.slice(U8_SIZE + U8_SIZE + U64_SIZE..);
+        let table_meta = data.slice(IA_FILE_META_HEADER_LENGTH..);
 
         let mut header = data.as_ref();
         let ver = header.get_u8();
-        if ver != FOOTER_INFO_VER {
+        if ver != IA_FILE_META_VER {
             return Err(Error::IaMgr(format!(
-                "invalid footer version, expect {}, got {}, file_id {}, data {:?}",
-                FOOTER_INFO_VER, ver, file_id, data
+                "invalid meta version, expect {}, got {}, file_id {}, data {:?}",
+                IA_FILE_META_VER, ver, file_id, data
             )));
         }
-        let Some(ftype) = FileType::from_u8(header.get_u8()) else {
+        let ftype = header.get_u8();
+        let Some(ftype) = FileType::from_u8(ftype) else {
             return Err(Error::IaMgr(format!(
                 "invalid file type, file_id {}, data {:?}",
                 file_id, data
             )));
         };
-        let file_total_size = header.get_u64_le();
-        let footer_info = Self {
-            file_id,
+        let table_meta_off = header.get_u64_le();
+        let file_size = header.get_u64_le();
+        let header = IaFileMetaHeader {
             ftype,
-            file_total_size,
+            table_meta_off,
+            file_size,
         };
 
-        Ok((footer_info, footer))
+        Ok((header, table_meta))
     }
 
-    pub(crate) async fn save_to_local(&self, store: &dyn LocalStore, footer: &[u8]) -> Result<()> {
-        // ver + ftype + total_size + footer
-        let mut data = Vec::with_capacity(U8_SIZE + U8_SIZE + U64_SIZE + footer.len());
-        data.put_u8(FOOTER_INFO_VER);
-        data.put_u8(self.ftype as u8);
-        data.put_u64_le(self.file_total_size);
-        data.put(footer);
+    pub(crate) fn read_table_meta_from_local(
+        store: &dyn LocalStore,
+        file_id: u64,
+        off: u64,
+        length: usize,
+    ) -> Result<Bytes> {
+        let start_off = off + IA_FILE_META_HEADER_LENGTH as u64;
+        let end_off = start_off + length as u64;
+        store
+            .read(file_id, &Self::local_filename(file_id), start_off, end_off)?
+            .ok_or_else(|| Error::IaMgr(format!("meta not found: {file_id}")))
+    }
+
+    pub(crate) async fn save_to_local(
+        store: &dyn LocalStore,
+        file_id: u64,
+        header: &IaFileMetaHeader,
+        table_meta_bytes: &[u8],
+    ) -> Result<()> {
+        let mut data = Vec::with_capacity(IA_FILE_META_HEADER_LENGTH + table_meta_bytes.len());
+        data.put_u8(IA_FILE_META_VER);
+        data.put_u8(header.ftype as u8);
+        data.put_u64_le(header.table_meta_off);
+        data.put_u64_le(header.file_size);
+        data.put(table_meta_bytes);
 
         store
-            .save(
-                self.file_id,
-                &Self::local_filename(self.file_id),
-                Bytes::from(data),
-            )
+            .save(file_id, &Self::local_filename(file_id), Bytes::from(data))
             .await
     }
 
-    pub(crate) async fn drop_from_local(
-        file_id: u64,
-        store: &dyn LocalStore,
-    ) -> Result<Option<()>> {
-        store.remove(file_id, &Self::local_filename(file_id)).await
+    pub(crate) fn drop_from_local(file_id: u64, store: &dyn LocalStore) -> Result<Option<()>> {
+        store.remove(file_id, &Self::local_filename(file_id))
     }
 
     pub fn local_filename(file_id: u64) -> String {
-        format!("{}.footer", file_id)
+        format!("{}.meta", file_id)
     }
 }
 
@@ -288,25 +303,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_footer_info() {
-        assert_eq!(FooterInfo::local_filename(1), "1.footer");
+    async fn test_ia_file_meta() {
+        let file_id = 1u64;
+        assert_eq!(
+            IaFileMeta::local_filename(file_id),
+            format!("{file_id}.meta")
+        );
 
         let store = Arc::new(LocalMemoryStore::default());
-        let footer_info = FooterInfo {
-            file_id: 1,
+        let header = IaFileMetaHeader {
             ftype: FileType::Sst,
-            file_total_size: 100,
+            table_meta_off: 80,
+            file_size: 100,
         };
-        let footer = b"footer";
-        footer_info
-            .save_to_local(store.as_ref(), footer)
+        let table_meta = (0..20u8).collect::<Vec<u8>>();
+        IaFileMeta::save_to_local(store.as_ref(), file_id, &header, &table_meta)
             .await
             .unwrap();
 
-        let (footer_info1, footer1) = FooterInfo::read_from_local(store.as_ref(), 1)
-            .await
-            .unwrap();
-        assert_eq!(footer_info, footer_info1);
-        assert_eq!(footer, footer1.as_ref());
+        let (header1, table_meta1) = IaFileMeta::read_from_local(store.as_ref(), 1).unwrap();
+        assert_eq!(header, header1);
+        assert_eq!(table_meta, table_meta1.as_ref());
+
+        let table_meta2 = IaFileMeta::read_table_meta_from_local(store.as_ref(), 1, 0, 20).unwrap();
+        assert_eq!(&table_meta, table_meta2.as_ref());
+
+        let table_meta3 = IaFileMeta::read_table_meta_from_local(store.as_ref(), 1, 10, 5).unwrap();
+        assert_eq!(&table_meta[10..15], table_meta3.as_ref());
     }
 }
