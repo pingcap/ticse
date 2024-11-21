@@ -382,6 +382,16 @@ impl Engine {
             &new_shard.base_version,
             max(source_mem_tbl_version, target_mem_tbl_version) - sequence,
         );
+        // Update snap_version after changed.
+        store_u64(
+            &new_shard.snap_version,
+            new_shard.get_base_version() + sequence,
+        );
+        // If the source has columnar, we need update col_snap_version equal to
+        // snap_version to avoid triggering columnar major compaction after merge.
+        if source_snap.get_columnar_snap_version() > 0 {
+            store_u64(&new_shard.col_snap_version, new_shard.get_snap_version());
+        }
 
         let data = if !clear_source {
             if clear_target {
