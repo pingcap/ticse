@@ -410,6 +410,7 @@ impl KvPairsWorker {
 
         if self.in_mem_size > self.config.max_in_mem_size {
             self.flush_mem_buf();
+            /*
             if self.l0_file_idx
                 > self.l0_file_metas.len()
                     + self.flush_file_errs.len()
@@ -418,6 +419,7 @@ impl KvPairsWorker {
             {
                 self.recv_flush_file(1)?;
             }
+            */
         }
 
         if self.l0_file_idx
