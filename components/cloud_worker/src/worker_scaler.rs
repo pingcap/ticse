@@ -824,7 +824,7 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 
 fn calculate_num_workers(data_size_gb: usize) -> usize {
     let workers: usize = if data_size_gb > 100 {
-        8
+        16
     } else if data_size_gb > 10 {
         4
     } else {
