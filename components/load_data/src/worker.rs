@@ -42,7 +42,7 @@ use crate::{
         LoadDataConfig, LoadDataContext, LoadTaskScheduler, PutChunkResult, TaskContext,
         ALLOCATE_ID_TIMEOUT, CREATE_FILE_CONCURRENCY, DEFAULT_AVG_BATCH_PROPORTION,
         FLUSH_FILE_CONCURRENCY, INGEST_CONCURRENCY, MAX_RETRY_TIMES, MAX_SLEEP_DURATION,
-        REPLICA_NUMS, RETRY_SLEEP_DURATION, ZSTD_COMPRESSION_LEVEL, TXN_FILE_RU_DISCOUNT_RATIO,
+        REPLICA_NUMS, RETRY_SLEEP_DURATION, TXN_FILE_RU_DISCOUNT_RATIO, ZSTD_COMPRESSION_LEVEL,
     },
 };
 
@@ -419,7 +419,16 @@ impl KvPairsWorker {
                 self.recv_flush_file(1)?;
             }
         }
-        self.try_recv_flush_file()
+
+        if self.l0_file_idx
+            > self.l0_file_metas.len()
+                + self.flush_file_errs.len()
+                + self.unhandled_flush_files.len()
+                + FLUSH_FILE_CONCURRENCY
+        {
+            self.try_recv_flush_file()?;
+        }
+        Ok(())
     }
 
     fn l0_file_path(&self, file_idx: usize) -> PathBuf {
@@ -1247,24 +1256,24 @@ impl BuildingWorker {
         let mut wru = 0.0;
         if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
             let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
-                // The calculation formula is a reference to the pd's ru consumption,
-                // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
-                //
-                // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion +
-                // write_cost_per_byte * data_size * replica_nums`
-                //
-                // In the formula, we use the default value of `avg_batch_proportion` and
-                // `replica_nums`, which are 0.5 (same as the default value of
-                // `avg_batch_proportion` in pd) and 3.0 respectively.
-                //
-                // Set import billing same as txn file, though the underlying mechanisms are not
-                // the same.
-                wru = ru_config.write_base_cost
-                    + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
-                    + ru_config.write_cost_per_byte
-                        * data_size as f64
-                        * TXN_FILE_RU_DISCOUNT_RATIO
-                        * REPLICA_NUMS;
+            // The calculation formula is a reference to the pd's ru consumption,
+            // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
+            //
+            // `write_base_cost + write_per_batch_base_cost * avg_batch_proportion +
+            // write_cost_per_byte * data_size * replica_nums`
+            //
+            // In the formula, we use the default value of `avg_batch_proportion` and
+            // `replica_nums`, which are 0.5 (same as the default value of
+            // `avg_batch_proportion` in pd) and 3.0 respectively.
+            //
+            // Set import billing same as txn file, though the underlying mechanisms are not
+            // the same.
+            wru = ru_config.write_base_cost
+                + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
+                + ru_config.write_cost_per_byte
+                    * data_size as f64
+                    * TXN_FILE_RU_DISCOUNT_RATIO
+                    * REPLICA_NUMS;
 
             LOAD_DATA_WRU_COST_COUNTER
                 .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
