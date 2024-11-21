@@ -184,6 +184,14 @@ impl Dispatcher {
                         }
                     }
 
+                    if self.receiver.len() > 5 {
+                        info!(
+                            "{} dispatcher pending message {}",
+                            self.task_ctx.task_id,
+                            self.receiver.len()
+                        );
+                    }
+
                     let worker_id = self.pick_worker(writer_id);
                     let sender = self.get_worker_sender(worker_id);
                     sender
