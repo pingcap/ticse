@@ -23,7 +23,7 @@ use crate::{
         ia_file::IaFile,
         queue::S3FifoHandle,
         types::{
-            FileSegmentData, FileSegmentIdent, GuardMap, IaFileMeta, IaFileMetaHeader,
+            FileSegmentData, FileSegmentIdent, GuardMap, IaFileMeta, IaFileMetaFooter,
             LocalSegmentMap, FILE_SEGMENT_DATA_IN_MEMORY,
         },
         util::{new_local_store, split_to_segments, LocalStore},
@@ -258,7 +258,7 @@ impl IaManager {
                 let (table_meta, file_size) = mgr
                     .read_table_meta_from_remote(file_id, ftype, table_meta_off)
                     .await?;
-                let header = IaFileMetaHeader {
+                let header = IaFileMetaFooter {
                     ftype,
                     table_meta_off,
                     file_size,
@@ -456,8 +456,11 @@ impl IaManagerCore {
             .await
     }
 
-    pub(crate) fn read_meta(&self, file_id: u64) -> Result<(IaFileMetaHeader, Bytes)> {
-        match IaFileMeta::read_from_local(self.meta_store.as_ref(), file_id) {
+    pub(crate) fn read_meta_footer(
+        &self,
+        file_id: u64,
+    ) -> Result<(IaFileMetaFooter, Bytes /* table_footer */)> {
+        match IaFileMeta::read_footer_from_local(self.meta_store.as_ref(), file_id) {
             Ok(res) => Ok(res),
             Err(err) => {
                 error!("read meta: failed"; "file_id" => file_id, "err" => ?err);

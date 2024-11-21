@@ -51,7 +51,11 @@ pub trait LocalStore: Send + Sync {
         key: &str,
         buf: &mut [u8],
         offset: u64,
-    ) -> Result<Option<()>>;
+    ) -> Result<Option<()>> {
+        self.read_at(file_id, key, buf, offset)
+    }
+
+    fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>>;
 
     async fn read_async(
         &self,
@@ -74,6 +78,8 @@ pub trait LocalStore: Send + Sync {
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
 
     async fn exists_async(&self, file_id: u64, key: &str) -> bool;
+
+    fn size(&self, file_id: u64, key: &str) -> Result<Option<u64>>;
 }
 
 pub fn new_local_store(path: Option<PathBuf>) -> Arc<dyn LocalStore> {
@@ -84,9 +90,9 @@ pub fn new_local_store(path: Option<PathBuf>) -> Arc<dyn LocalStore> {
     }
 }
 
-macro_rules! try_open_async {
-    ($path:expr) => {{
-        match tokio::fs::File::open($path).await {
+macro_rules! try_fs {
+    ($f:expr) => {{
+        match $f {
             Ok(f) => Ok(f),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(None);
@@ -94,42 +100,14 @@ macro_rules! try_open_async {
             Err(err) => Err(err),
         }
     }};
+}
+
+macro_rules! try_open_async {
+    ($path:expr) => {{ try_fs!(tokio::fs::File::open($path).await) }};
 }
 
 macro_rules! try_open {
-    ($path:expr) => {{
-        match std::fs::File::open($path) {
-            Ok(f) => Ok(f),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(err) => Err(err),
-        }
-    }};
-}
-
-macro_rules! try_remove_async {
-    ($path:expr) => {{
-        match tokio::fs::remove_file($path).await {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(err) => Err(err),
-        }
-    }};
-}
-
-macro_rules! try_remove {
-    ($path:expr) => {{
-        match std::fs::remove_file($path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(err) => Err(err),
-        }
-    }};
+    ($path:expr) => {{ try_fs!(std::fs::File::open($path)) }};
 }
 
 #[macro_export]
@@ -225,6 +203,19 @@ impl LocalStore for LocalFileStore {
         Ok(Some(()))
     }
 
+    fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>> {
+        let path = self.dir.join(key);
+        debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
+        let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset))
+                .table_ctx(file_id, format!("seek.{key}"))?;
+        }
+        f.read_exact(buf)
+            .table_ctx(file_id, format!("read_exact.{key}"))?;
+        Ok(Some(()))
+    }
+
     async fn read_async(
         &self,
         file_id: u64,
@@ -263,19 +254,27 @@ impl LocalStore for LocalFileStore {
 
     async fn remove_async(&self, file_id: u64, key: &str) -> Result<Option<()>> {
         let path = self.dir.join(key);
-        try_remove_async!(&path).table_ctx(file_id, format!("remove.{key}"))?;
+        try_fs!(tokio::fs::remove_file(&path).await)
+            .table_ctx(file_id, format!("remove_async.{key}"))?;
         Ok(Some(()))
     }
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
         let path = self.dir.join(key);
-        try_remove!(&path).table_ctx(file_id, format!("remove.{key}"))?;
+        try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
     }
 
     async fn exists_async(&self, _file_id: u64, key: &str) -> bool {
         let path = self.dir.join(key);
-        tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file())
+        tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file())
+    }
+
+    fn size(&self, file_id: u64, key: &str) -> Result<Option<u64>> {
+        let path = self.dir.join(key);
+        let metadata =
+            try_fs!(std::fs::metadata(path)).table_ctx(file_id, format!("metadata.{key}"))?;
+        Ok(Some(metadata.len()))
     }
 }
 
@@ -322,13 +321,7 @@ impl LocalStore for LocalMemoryStore {
         Ok(())
     }
 
-    async fn read_at_async(
-        &self,
-        _file_id: u64,
-        key: &str,
-        buf: &mut [u8],
-        offset: u64,
-    ) -> Result<Option<()>> {
+    fn read_at(&self, _file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>> {
         let end_off = offset + buf.len() as u64;
         let data = try_some!(self.get_with_check(key, end_off)?);
         buf.copy_from_slice(&data[offset as usize..end_off as usize]);
@@ -360,6 +353,12 @@ impl LocalStore for LocalMemoryStore {
 
     async fn exists_async(&self, _file_id: u64, key: &str) -> bool {
         self.m.contains_key(key)
+    }
+
+    fn size(&self, _file_id: u64, key: &str) -> Result<Option<u64>> {
+        Ok(Some(try_some!(
+            self.m.get(key).map(|r| r.value().len() as u64)
+        )))
     }
 }
 

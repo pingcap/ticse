@@ -9,7 +9,7 @@ use crate::{
     dfs::FileType,
     ia::{
         manager::{IaManager, ReadAt},
-        types::IaFileMetaHeader,
+        types::IaFileMetaFooter,
     },
     table::{
         file::{File, MmapData},
@@ -38,13 +38,13 @@ impl fmt::Debug for IaFile {
 
 impl IaFile {
     pub fn open(id: u64, mgr: IaManager) -> Result<Self> {
-        let (header, table_meta) = mgr.read_meta(id)?;
+        let (ia_footer, table_footer) = mgr.read_meta_footer(id)?;
         // TODO: support columnar.
-        match header.ftype {
-            FileType::Sst => Self::open_sst(id, mgr, header, table_meta),
+        match ia_footer.ftype {
+            FileType::Sst => Self::open_sst(id, mgr, ia_footer, table_footer),
             _ => Err(Error::IaMgr(format!(
                 "file type not supported: {:?}, id {}",
-                header.ftype, id
+                ia_footer.ftype, id
             ))),
         }
     }
@@ -52,15 +52,15 @@ impl IaFile {
     fn open_sst(
         id: u64,
         mgr: IaManager,
-        header: IaFileMetaHeader,
-        table_meta: Bytes,
+        ia_footer: IaFileMetaFooter,
+        _table_footer: Bytes,
     ) -> Result<Self> {
         // TODO: generate segments
         Ok(Self {
             id,
-            size: header.file_size,
-            ftype: header.ftype,
-            table_meta_off: header.table_meta_off,
+            size: ia_footer.file_size,
+            ftype: ia_footer.ftype,
+            table_meta_off: ia_footer.table_meta_off,
             mgr,
         })
     }
@@ -89,7 +89,7 @@ impl File for IaFile {
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
-        if off < self.table_meta_off as u64 || off + length as u64 > self.size {
+        if off < self.table_meta_off || off + length as u64 > self.size {
             return Err(Error::IaMgr(format!(
                 "invalid offset or length, off {}, length {}, file_id {}, table_meta_off {}, file_size {}",
                 off, length, self.id, self.table_meta_off, self.size,
