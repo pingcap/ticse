@@ -665,7 +665,7 @@ impl WorkerScaler {
             info!("clean up task {}", task_id);
             self.delete_sts(task_id).await;
             self.delete_svc(task_id).await;
-            self.delete_pvc(task_id).await;
+            // self.delete_pvc(task_id).await;
             self.pods_map.remove(task_id);
             return;
         }
