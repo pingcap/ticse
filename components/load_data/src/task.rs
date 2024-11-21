@@ -78,9 +78,9 @@ pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 pub const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
 
 // the following constants are used to calculate RU consumption
-const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
-const REPLICA_NUMS: f64 = 3.0;
-const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.125;
+pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
+pub const REPLICA_NUMS: f64 = 3.0;
+pub const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.125;
 
 pub struct LoadTaskWorker {
     config: LoadDataConfig,
