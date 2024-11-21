@@ -59,7 +59,7 @@ use crate::{
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
     worker_scaler::{
         WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV,
-        LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV,
+        LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
     },
 };
 
@@ -167,6 +167,10 @@ fn start_server(
     load_data_config.checksum_type = checksum_type;
     if is_load_data_worker {
         load_data_config.max_in_mem_size = std::env::var(LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV)
+            .unwrap()
+            .parse()
+            .unwrap();
+        load_data_config.worker_nums = std::env::var(LOAD_DATA_WORKER_WORKER_NUM_ENV)
             .unwrap()
             .parse()
             .unwrap();
