@@ -219,14 +219,19 @@ impl SchemaFile {
         }
         let start_table_id = decode_table_id(start_key).unwrap_or(0);
         let mut end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
-        for &table_id in self.core.tables.keys() {
-            if (start_table_id == end_table_id && table_id == start_table_id)
-                || (start_table_id < end_table_id
+        let end_lt_index = end_key.len() >= TABLE_PREFIX_KEY_LEN
+            && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
+        for schema in self.core.tables.values() {
+            let table_id = schema.table_id;
+            if schema.get_storage_class() > UNSPECIFIED_STORAGE_CLASS {
+                if start_table_id == end_table_id && table_id == start_table_id {
+                    return true;
+                }
+                if start_table_id < end_table_id
                     && start_table_id <= table_id
-                    && table_id < end_table_id)
-            {
-                let schema = self.get_table(table_id).unwrap();
-                if schema.get_storage_class() != UNSPECIFIED_STORAGE_CLASS {
+                    && (end_lt_index && table_id < end_table_id
+                        || !end_lt_index && table_id <= end_table_id)
+                {
                     return true;
                 }
             }
@@ -287,20 +292,25 @@ impl SchemaFile {
         end_key.advance(KEYSPACE_PREFIX_LEN);
         let start_table_id = decode_table_id(start_key).unwrap_or(0);
         let end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
+        let end_lt_index = end_key.len() >= TABLE_PREFIX_KEY_LEN
+            && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
         self.core
             .tables
             .values()
             .filter_map(|schema| {
-                if schema.get_storage_class() == storage_class
-                    && ((start_table_id == end_table_id && schema.table_id == start_table_id)
-                        || (start_table_id < end_table_id
-                            && start_table_id <= schema.table_id
-                            && schema.table_id < end_table_id))
-                {
-                    Some(schema.table_id)
-                } else {
-                    None
+                if schema.get_storage_class() == storage_class {
+                    if start_table_id == end_table_id && schema.table_id == start_table_id {
+                        return Some(schema.table_id);
+                    }
+                    if start_table_id < end_table_id
+                        && start_table_id <= schema.table_id
+                        && (end_lt_index && schema.table_id < end_table_id
+                            || !end_lt_index && schema.table_id <= end_table_id)
+                    {
+                        return Some(schema.table_id);
+                    }
                 }
+                None
             })
             .collect()
     }

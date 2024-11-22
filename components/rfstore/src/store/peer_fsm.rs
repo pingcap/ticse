@@ -1572,8 +1572,8 @@ impl<'a> PeerMsgHandler<'a> {
             &shard_meta.range.outer_end,
             IA_STORAGE_CLASS,
         );
-        ia_storage_class_tables.sort();
         if !ia_storage_class_tables.is_empty() {
+            ia_storage_class_tables.sort();
             let mut start_key: &[u8] = &shard_meta.range.outer_start;
             let mut end_key: &[u8] = &shard_meta.range.outer_end;
             start_key.advance(KEYSPACE_PREFIX_LEN);
