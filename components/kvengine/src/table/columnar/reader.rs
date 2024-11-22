@@ -1286,12 +1286,19 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
+        let mut prefix = if self.inner_key_off > 0 {
+            api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id)
+        } else {
+            vec![]
+        };
         let row_key = if self.is_int_handle && !handle.is_empty() {
             encode_row_key(self.schema.table_id, (&handle[..]).get_i64_le())
         } else {
             encode_common_handle_row_key(self.schema.table_id, handle)
         };
-        self.iter.seek(InnerKey::from_inner_buf(&row_key));
+        prefix.extend_from_slice(&row_key);
+        self.iter
+            .seek(InnerKey::from_outer_key(&prefix, self.inner_key_off));
         Ok(())
     }
 
