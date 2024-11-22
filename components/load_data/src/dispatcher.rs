@@ -13,6 +13,7 @@ use kvengine::{get_shard_property, ENCRYPTION_KEY};
 use tikv_util::{
     error, info,
     mpsc::{Receiver, Sender},
+    time::Instant,
 };
 
 use crate::{
@@ -20,9 +21,9 @@ use crate::{
     error::Result,
     kv::DuplicateEntry,
     task::{
-        get_common_prefix, get_shard_meta, LoadDataConfig, LoadDataContext, LoadTaskMsg,
-        LoadTaskScheduler, LoadTaskStates, PutChunkResult, TaskContext, WritersStates,
-        GET_SHARD_META_TIMEOUT,
+        get_common_prefix, get_shard_meta, FlushResult, FlushStates, LoadDataConfig,
+        LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, PutChunkResult,
+        TaskContext, WritersStates, GET_SHARD_META_TIMEOUT,
     },
     worker::{BuildingWorker, BuildingWorkerMsg, FileMeta, KvPairsWorker, KvPairsWorkerMsg},
 };
@@ -55,24 +56,22 @@ impl Dispatcher {
         let mut writer2worker = HashMap::default();
         let mut flushed_files = 0;
         let mut created_files = 0;
-        let mut duplicated_entries = vec![];
-        let finished = checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
+        let mut total_kvs = 0;
         for worker_id in 0..worker_nums {
             let worker_ctx = checkpoint_ctx.get_kvpairs_worker_ctx(worker_id);
             for writer_id in worker_ctx.flushed_chunk_ids.keys() {
                 writer2worker.insert(*writer_id, worker_id);
             }
             flushed_files += worker_ctx.l0_file_metas.len() + worker_ctx.l1_file_metas.len();
-            if finished {
-                duplicated_entries.extend_from_slice(&worker_ctx.duplicated_entries);
-            }
 
             let worker_ctx = checkpoint_ctx.get_building_worker_ctx(worker_id);
-            created_files += worker_ctx.sst_metas.len();
-            if finished {
-                duplicated_entries.extend_from_slice(&worker_ctx.duplicated_entries);
+            for sst_meta in &worker_ctx.sst_metas {
+                total_kvs += sst_meta.keys
             }
+            created_files += worker_ctx.sst_metas.len();
         }
+        let finished = checkpoint_ctx.get_state() == LoadDataWorkerState::IngestedSst;
+        let duplicated_entries = checkpoint_ctx.get_duplicated_entries();
 
         let states = LoadTaskStates {
             task_id: task_ctx.task_id.clone(),
@@ -81,14 +80,16 @@ impl Dispatcher {
             error: checkpoint_ctx.error.clone(),
             flushed_files,
             created_files,
-            total_kvs: 0,
+            total_kvs,
             ingested_regions: 0,
             duplicated_entries,
         };
 
         let mut checkpoint_store =
-            LocalFileCheckpointStorage::new(checkpoint_ctx.clone(), ctx.dir.clone()).unwrap();
-        if !checkpoint_ctx.get_is_recover() {
+            LocalFileCheckpointStorage::new(checkpoint_ctx, ctx.dir.clone()).unwrap();
+        if !checkpoint_store.get_is_recover() {
+            // TODO(zeminzhou): for a smooth transition
+            checkpoint_store.set_new_model();
             checkpoint_store.flush_checkpoint_ctx().unwrap();
         }
         let checkpoint_store = Arc::new(Mutex::new(checkpoint_store));
@@ -119,27 +120,7 @@ impl Dispatcher {
         }
     }
 
-    fn init(&mut self) {
-        let checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        let first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
-        drop(checkpoint_guard);
-
-        if !first_key.is_empty() {
-            if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key) {
-                error!(
-                    "{} dispatcher failed to set inner key off: {:?}",
-                    self.task_ctx.task_id, err
-                );
-                self.scheduler.cancel(format!(
-                    "{} dispatcher error {:?}",
-                    self.task_ctx.task_id, err
-                ))
-            }
-        }
-    }
-
     pub fn run(&mut self) {
-        self.init();
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 LoadTaskMsg::AddChunk {
@@ -149,19 +130,22 @@ impl Dispatcher {
                     cb,
                 } => {
                     if self.scheduler.is_canceled() || self.scheduler.is_finished() {
-                        cb(PutChunkResult {
+                        let result = PutChunkResult {
                             handled_chunk_id: 0,
                             flushed_chunk_id: 0,
                             canceled: self.scheduler.is_canceled(),
                             finished: self.scheduler.is_finished(),
                             error: self.scheduler.error_msg(),
-                        });
+                        };
+                        info!(
+                            "{} dispatcher skip chunk, canceled: {}, finished: {}, error message: {}",
+                            self.task_ctx.task_id, result.canceled, result.finished, result.error,
+                        );
+                        cb(result);
                         continue;
                     }
                     if self.task_ctx.inner_key_off.is_none() {
-                        let key_len = (&chunk_data[0..]).get_u16_le();
-                        let first_key = chunk_data.slice(2..2 + key_len as usize);
-                        if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key) {
+                        if let Err(err) = self.set_inner_key_off_and_encryption_key(&chunk_data) {
                             error!(
                                 "{} dispatcher failed to set inner key off, error: {:?}",
                                 self.task_ctx.task_id, err
@@ -170,26 +154,8 @@ impl Dispatcher {
                                 "{} dispatcher error: {:?}",
                                 self.task_ctx.task_id, err
                             ));
+                            continue;
                         }
-                        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-                        if let Err(err) = checkpoint_guard.update_first_key(first_key) {
-                            error!(
-                                "{} dispatcher failed to update first key, error: {:?}",
-                                self.task_ctx.task_id, err
-                            );
-                            self.scheduler.cancel(format!(
-                                "{} dispatcher error: {:?}",
-                                self.task_ctx.task_id, err
-                            ));
-                        }
-                    }
-
-                    if self.receiver.len() > 5 {
-                        info!(
-                            "{} dispatcher pending message {}",
-                            self.task_ctx.task_id,
-                            self.receiver.len()
-                        );
                     }
 
                     let worker_id = self.pick_worker(writer_id);
@@ -214,6 +180,24 @@ impl Dispatcher {
                     flush_file_count,
                     cb,
                 } => {
+                    if self.scheduler.is_canceled() || self.scheduler.is_finished() {
+                        let flush_result = FlushResult {
+                            flushed_chunk_ids: HashMap::default(),
+                            canceled: self.scheduler.is_canceled(),
+                            finished: self.scheduler.is_finished(),
+                            error: self.scheduler.error_msg(),
+                        };
+                        info!(
+                            "{} dispatcher skip flushing, canceled: {}, finished: {}, error message: {}",
+                            self.task_ctx.task_id,
+                            flush_result.canceled,
+                            flush_result.finished,
+                            flush_result.error,
+                        );
+                        cb(FlushStates::FlushResult { flush_result });
+                        continue;
+                    }
+
                     let worker_id = self.pick_worker(writer_id);
                     let sender = self.kvpairs_worker_senders.get(&worker_id).unwrap();
                     sender
@@ -225,6 +209,7 @@ impl Dispatcher {
                         .unwrap();
                 }
                 LoadTaskMsg::Cleanup => {
+                    info!("{} dispatcher cleanup", self.task_ctx.task_id);
                     for sender in self.kvpairs_worker_senders.values() {
                         sender.send(KvPairsWorkerMsg::Cleanup).unwrap();
                     }
@@ -238,6 +223,7 @@ impl Dispatcher {
                     return;
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
+                    // TODO
                     let mut res: HashMap<u64, u64> = HashMap::new();
                     for (writer_id, chunk_id) in chunk_ids.drain() {
                         if self.scheduler.get_flushed_chunk(&writer_id) < chunk_id {
@@ -286,8 +272,16 @@ impl Dispatcher {
         self.scheduler.clone()
     }
 
-    fn set_inner_key_off_and_encryption_key(&mut self, first_key: &Bytes) -> Result<()> {
+    fn set_inner_key_off_and_encryption_key(&mut self, chunk_data: &Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
+            let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+            let mut first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
+            if first_key.is_empty() {
+                let key_len = (&chunk_data[0..]).get_u16_le();
+                first_key = chunk_data.slice(2..2 + key_len as usize);
+                checkpoint_guard.update_first_key(first_key.clone())?;
+            }
+
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
                 first_key.chunk(),
@@ -318,6 +312,7 @@ impl Dispatcher {
             .into_iter()
             .collect();
 
+        // `worker_ids` is empty means no data
         if worker_ids.is_empty() {
             return (vec![], vec![], vec![]);
         }
@@ -360,6 +355,7 @@ impl Dispatcher {
     }
 
     fn build(&mut self, compression_type: u8) {
+        let start = Instant::now();
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         if checkpoint_guard.get_state() < LoadDataWorkerState::BuildingSst {
             if let Err(err) = checkpoint_guard.update_build_msg(compression_type) {
@@ -400,27 +396,32 @@ impl Dispatcher {
 
             dup_entries.append(&mut building_dup_entries);
             dup_entries.sort_by(|a, b| a.key.cmp(&b.key));
-            let mut tmp_dup_entries = Vec::with_capacity(dup_entries.len());
+            let mut tmp = Vec::with_capacity(dup_entries.len());
             while let Some(mut dup_entry) = dup_entries.pop() {
                 while !dup_entries.is_empty() && dup_entry.key == dup_entries.last().unwrap().key {
                     dup_entry
                         .values
                         .append(&mut dup_entries.pop().unwrap().values);
                 }
-                tmp_dup_entries.push(dup_entry);
+                tmp.push(dup_entry);
             }
-            dup_entries = tmp_dup_entries;
+            dup_entries = tmp;
         }
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        if let Err(err) =
-            checkpoint_guard.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst)
-        {
+        if let Err(err) = checkpoint_guard.set_ingested(dup_entries.clone()) {
             error!(
                 "{} failed to update load data worker state to IngestedSst, error: {:?}",
                 self.task_ctx.task_id, err
             );
         }
+
+        info!(
+            "{} dispatcher finish building with duplicated entries: {}, takes {:?}",
+            self.task_ctx.task_id,
+            dup_entries.len(),
+            start.saturating_elapsed(),
+        );
         self.scheduler.set_finished(dup_entries);
     }
 

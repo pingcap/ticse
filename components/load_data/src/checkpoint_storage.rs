@@ -161,6 +161,7 @@ pub struct LoadDataCheckpointCtx {
 
     pub canceled: bool,
     pub error: String,
+    pub new_model: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -195,6 +196,7 @@ impl LoadDataCheckpointCtx {
             building_workers_ctx: HashMap::default(),
             canceled: false,
             error: "".to_string(),
+            new_model: false,
         }
     }
 
@@ -464,6 +466,15 @@ impl LocalFileCheckpointStorage {
 }
 
 impl LocalFileCheckpointStorage {
+    // TODO(zeminzhou): for a smooth transition
+    pub fn set_new_model(&mut self) {
+        self.checkpoint_ctx.new_model = true
+    }
+
+    pub fn get_is_recover(&self) -> bool {
+        self.checkpoint_ctx.get_is_recover()
+    }
+
     pub fn update_first_key(&mut self, first_key: Bytes) -> Result<()> {
         self.checkpoint_ctx.first_key = first_key;
         self.flush_checkpoint_ctx()
@@ -522,7 +533,7 @@ impl LocalFileCheckpointStorage {
         self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
     }
 
-    pub fn set_ingested(&mut self, worker_id: u64) -> Result<()> {
+    pub fn set_worker_ingested(&mut self, worker_id: u64) -> Result<()> {
         let worker_ctx = self
             .checkpoint_ctx
             .building_workers_ctx
@@ -530,6 +541,13 @@ impl LocalFileCheckpointStorage {
             .unwrap();
         worker_ctx.ingested = true;
         self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+    }
+
+    pub fn set_ingested(&mut self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
+        self.checkpoint_ctx.duplicated_entries = duplicated_entries;
+        self.checkpoint_ctx.state = LoadDataWorkerState::IngestedSst;
+        self.flush_checkpoint_ctx()?;
+        Ok(())
     }
 }
 

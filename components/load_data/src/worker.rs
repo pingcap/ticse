@@ -307,38 +307,34 @@ impl KvPairsWorker {
         cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     ) -> Result<()> {
         info!(
-            "{} worker-{} handle add chunk {} with len {} for writer {}, current pending message {}",
+            "{} worker-{} handle add chunk {} with len {} for writer {}",
             self.task_ctx.task_id,
             self.worker_id,
             chunk_id,
             chunk_data.len(),
             writer_id,
-            self.receiver.len(),
         );
 
         let handled_chunk_id = self.get_handled_chunk_id(writer_id);
         let flushed_chunk_id = self.get_flushed_chunk_id(writer_id);
-        let mut put_chunk_res = PutChunkResult {
+        let mut result = PutChunkResult {
             handled_chunk_id,
             flushed_chunk_id,
             canceled: self.scheduler.is_canceled(),
             finished: self.scheduler.is_finished(),
             error: self.scheduler.error_msg(),
         };
-        if self.scheduler.is_canceled() {
+        if result.canceled || result.finished {
             warn!(
-                "{} is canceled, worker-{} skip chunk {}",
-                self.task_ctx.task_id, self.worker_id, chunk_id
+                "{} worker-{} skip chunk {}, canceled: {}, finished: {}, error message: {}",
+                self.task_ctx.task_id,
+                self.worker_id,
+                chunk_id,
+                result.canceled,
+                result.finished,
+                result.error,
             );
-            cb(put_chunk_res);
-            return Ok(());
-        }
-        if self.scheduler.is_finished() {
-            warn!(
-                "{} is finished, worker-{} skip chunk {}",
-                self.task_ctx.task_id, self.worker_id, chunk_id
-            );
-            cb(put_chunk_res);
+            cb(result);
             return Ok(());
         }
 
@@ -347,7 +343,7 @@ impl KvPairsWorker {
                 "{} worker-{} skip chunk, chunk {} is empty for writer {}",
                 self.task_ctx.task_id, self.worker_id, chunk_id, writer_id
             );
-            cb(put_chunk_res);
+            cb(result);
             return Ok(());
         }
         if handled_chunk_id != chunk_id - 1 {
@@ -359,19 +355,19 @@ impl KvPairsWorker {
                 writer_id,
                 handled_chunk_id + 1
             );
-            put_chunk_res.error = format!(
+            result.error = format!(
                 "skip chunk {} for writer {}, expect chunk {}",
                 chunk_id,
                 writer_id,
                 handled_chunk_id + 1
             );
-            cb(put_chunk_res);
+            cb(result);
             return Ok(());
         }
         self.handled_chunk_ids.insert(writer_id, chunk_id);
-        put_chunk_res.handled_chunk_id = chunk_id;
+        result.handled_chunk_id = chunk_id;
         // call `cb` early to avoid waiting for flush
-        cb(put_chunk_res);
+        cb(result);
 
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
@@ -410,16 +406,16 @@ impl KvPairsWorker {
 
         if self.in_mem_size > self.config.max_in_mem_size {
             self.flush_mem_buf();
+            if self.l0_file_idx
+                > self.l0_file_metas.len()
+                    + self.flush_file_errs.len()
+                    + self.unhandled_flush_files.len()
+                    + FLUSH_FILE_CONCURRENCY
+            {
+                self.recv_flush_file(1)?;
+            }
         }
-        if self.l0_file_idx
-            > self.l0_file_metas.len()
-                + self.flush_file_errs.len()
-                + self.unhandled_flush_files.len()
-                + FLUSH_FILE_CONCURRENCY
-        {
-            self.try_recv_flush_file()?;
-        }
-        Ok(())
+        self.try_recv_flush_file()
     }
 
     fn l0_file_path(&self, file_idx: usize) -> PathBuf {
@@ -507,32 +503,21 @@ impl KvPairsWorker {
         flush_file_count: Option<usize>,
         cb: Box<dyn FnOnce(FlushStates) + Send>,
     ) {
-        if self.scheduler.is_canceled() {
-            warn!(
-                "{} is canceled, worker-{} skip flushing",
-                self.task_ctx.task_id, self.worker_id
-            );
+        if self.scheduler.is_canceled() || self.scheduler.is_finished() {
             let flush_result = FlushResult {
-                flushed_chunk_ids: HashMap::new(),
-                canceled: true,
-                finished: false,
+                flushed_chunk_ids: HashMap::default(),
+                canceled: self.scheduler.is_canceled(),
+                finished: self.scheduler.is_finished(),
                 error: self.scheduler.error_msg(),
             };
-            cb(FlushStates::FlushResult { flush_result });
-            return;
-        }
-
-        if self.scheduler.is_finished() {
             warn!(
-                "{} is finished, worker-{} skip flushing",
-                self.task_ctx.task_id, self.worker_id
+                "{} worker-{} skip flushing, canceled: {}, finished: {}, error message: {}",
+                self.task_ctx.task_id,
+                self.worker_id,
+                flush_result.canceled,
+                flush_result.finished,
+                flush_result.error,
             );
-            let flush_result = FlushResult {
-                flushed_chunk_ids: self.flushed_chunk_ids.clone(),
-                canceled: false,
-                finished: true,
-                error: self.scheduler.error_msg(),
-            };
             cb(FlushStates::FlushResult { flush_result });
             return;
         }
@@ -636,17 +621,14 @@ impl KvPairsWorker {
         &mut self,
         skip_sort: bool,
     ) -> Result<(Vec<FileMeta>, Vec<DuplicateEntry>)> {
-        if self.scheduler.is_canceled() {
+        if self.scheduler.is_canceled() || self.scheduler.is_finished() {
             warn!(
-                "{} is canceled, worker-{} skip collecting file meats",
-                self.task_ctx.task_id, self.worker_id,
-            );
-            return Ok((vec![], vec![]));
-        }
-        if self.scheduler.is_finished() {
-            warn!(
-                "{} is finished, worker-{} skip collecting file meats",
-                self.task_ctx.task_id, self.worker_id,
+                "{} worker-{} skip collecting file meats, canceled: {}, finished: {}, error message: {}",
+                self.task_ctx.task_id,
+                self.worker_id,
+                self.scheduler.is_canceled(),
+                self.scheduler.is_finished(),
+                self.scheduler.error_msg(),
             );
             return Ok((vec![], vec![]));
         }
@@ -1161,8 +1143,8 @@ impl BuildingWorker {
                     }
                     Err(err) => {
                         error!(
-                            "{} failed to build sst files, error: {:?}",
-                            self.task_ctx.task_id, err
+                            "{} worker-{} failed to build sst files, error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
                         );
                         cb(vec![]);
                         self.scheduler.cancel(err.to_string());
@@ -1182,17 +1164,14 @@ impl BuildingWorker {
         last_key: Vec<u8>,
         compression_type: u8,
     ) -> Result<Vec<DuplicateEntry>> {
-        if self.scheduler.is_canceled() {
+        if self.scheduler.is_canceled() || self.scheduler.is_finished() {
             warn!(
-                "{} is canceled, worker-{} skip building sst files",
-                self.task_ctx.task_id, self.worker_id,
-            );
-            return Ok(vec![]);
-        }
-        if self.scheduler.is_finished() {
-            warn!(
-                "{} is finished, worker-{} skip building sst files",
-                self.task_ctx.task_id, self.worker_id,
+                "{} worker-{} skip building sst, canceled: {}, finished: {}, error message: {}",
+                self.task_ctx.task_id,
+                self.worker_id,
+                self.scheduler.is_canceled(),
+                self.scheduler.is_finished(),
+                self.scheduler.error_msg(),
             );
             return Ok(vec![]);
         }
@@ -1207,7 +1186,7 @@ impl BuildingWorker {
                 self.task_ctx.task_id, self.worker_id
             );
             let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-            checkpoint_guard.set_ingested(self.worker_id)?;
+            checkpoint_guard.set_worker_ingested(self.worker_id)?;
             return Ok(vec![]);
         }
 
@@ -1274,7 +1253,7 @@ impl BuildingWorker {
         }
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        checkpoint_guard.set_ingested(self.worker_id)?;
+        checkpoint_guard.set_worker_ingested(self.worker_id)?;
         info!(
             "{} worker-{} ingest successfully, data size: {}, kvs: {}, ru consumption: {}, keyspace id: {}",
             self.task_ctx.task_id, self.worker_id, data_size, total_kvs, wru, keyspace_id
