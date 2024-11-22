@@ -1514,7 +1514,6 @@ pub mod tests {
     pub fn new_schema(table_id: i64, common_handle: bool) -> Schema {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = table_id;
-        schema_buf.with_columnar = true;
         if common_handle {
             schema_buf.handle_column = new_common_handle_column_info();
         } else {

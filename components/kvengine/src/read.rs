@@ -1367,13 +1367,12 @@ impl SnapAccessCore {
         let table_schema = schema_file.get_table(table_id)?;
         let mut schema_buf = SchemaBuf {
             table_id,
-            with_columnar: true,
             handle_column: table_schema.handle_column.clone(),
             version_column: table_schema.version_column.clone(),
             columns: columns.to_vec(),
             pk_col_ids: table_schema.pk_col_ids.clone(),
             vector_indexes: table_schema.vector_indexes.clone(),
-            storage_class: table_schema.storage_class,
+            properties: table_schema.properties.clone(),
         };
         schema_buf
             .columns

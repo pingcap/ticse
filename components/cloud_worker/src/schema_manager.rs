@@ -28,7 +28,7 @@ use kvengine::{
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
     },
-    IdAllocator, ShardStatsLite,
+    IdAllocator, Properties, ShardStatsLite,
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
@@ -718,8 +718,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = ti.id;
-        schema_buf.with_columnar = false;
-        schema_buf.storage_class = storage_class;
+        schema_buf.set_storage_class(storage_class);
         return schema_buf.into();
     }
     let ti_cols = ti.cols.as_ref().unwrap();
@@ -750,17 +749,17 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
         new_int_handle_column_info()
     };
     let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
-    SchemaBuf {
+    let mut schema_buf = SchemaBuf {
         table_id: ti.id,
-        with_columnar: true,
         handle_column,
         version_column: new_version_column_info(),
         columns,
         pk_col_ids,
         vector_indexes,
-        storage_class,
-    }
-    .into()
+        properties: Properties::default(),
+    };
+    schema_buf.set_storage_class(storage_class);
+    schema_buf.into()
 }
 
 pub struct SchemaManagerCore {
@@ -1061,12 +1060,14 @@ mod tests {
     use std::fs;
 
     use bytes::Bytes;
-    use kvengine::table::{
-        columnar::{
-            build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
-            UNSPECIFIED_STORAGE_CLASS,
+    use kvengine::{
+        table::{
+            columnar::{
+                build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
+            },
+            file::LocalFile,
         },
-        file::LocalFile,
+        Properties,
     };
     use tikv_util::info;
 
@@ -1103,13 +1104,12 @@ mod tests {
         for i in 0..=10 {
             let schema = SchemaBuf {
                 table_id: i,
-                with_columnar: true,
                 handle_column: new_int_handle_column_info(),
                 version_column: new_version_column_info(),
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
                 vector_indexes: vec![],
-                storage_class: UNSPECIFIED_STORAGE_CLASS,
+                properties: Properties::default(),
             }
             .into();
             schemas.push(schema);
@@ -1119,13 +1119,12 @@ mod tests {
         schemas.push(
             SchemaBuf {
                 table_id: 11,
-                with_columnar: true,
                 handle_column: new_int_handle_column_info(),
                 version_column: new_version_column_info(),
                 columns: vec![new_int_handle_column_info()],
                 pk_col_ids: vec![],
                 vector_indexes: vec![],
-                storage_class: UNSPECIFIED_STORAGE_CLASS,
+                properties: Properties::default(),
             }
             .into(),
         );

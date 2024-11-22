@@ -2083,6 +2083,26 @@ impl Properties {
         self
     }
 
+    pub fn to_schema_pb(&self) -> kvenginepb::Schema {
+        let mut schema = kvenginepb::Schema::new();
+        self.m.iter().for_each(|r| {
+            schema.keys.push(r.key().clone());
+            schema.values.push(r.value().to_vec());
+        });
+        schema
+    }
+
+    pub fn apply_schema_pb(self, schema: &kvenginepb::Schema) -> Self {
+        let keys = schema.get_keys();
+        let vals = schema.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            self.set(key, val.as_slice());
+        }
+        self
+    }
+
     // Complement properties from `props` if it's currently not set in self.
     pub fn complement_merge(&mut self, props: Self) {
         for (k, v) in props.m.into_iter() {
@@ -2090,6 +2110,20 @@ impl Properties {
                 e.insert(v);
             }
         }
+    }
+}
+
+impl PartialEq for Properties {
+    fn eq(&self, other: &Self) -> bool {
+        if self.m.len() != other.m.len() {
+            return false;
+        }
+        self.m.iter().all(|kv| {
+            other
+                .m
+                .get(kv.key())
+                .map_or(false, |other_kv| kv.value() == other_kv.value())
+        })
     }
 }
 

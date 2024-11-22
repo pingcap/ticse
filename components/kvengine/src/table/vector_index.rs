@@ -958,7 +958,6 @@ mod tests {
             VectorIndexBuilder::new(3, "cosine", 1, 4, snap_version, 1, 1, 1, common_handle)
                 .unwrap();
         let mut schema_buf = SchemaBuf::default();
-        schema_buf.with_columnar = true;
         if common_handle {
             schema_buf.handle_column = new_common_handle_column_info();
         } else {

@@ -9,14 +9,17 @@ use tidb_query_datatype::codec::table::{
     decode_table_id, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
 };
 
-use crate::table::{
-    self,
-    columnar::{
-        builder::new_version_column_info, columnar::Schema, SchemaBuf, VectorIndexDef,
-        UNSPECIFIED_STORAGE_CLASS,
+use crate::{
+    table::{
+        self,
+        columnar::{
+            builder::new_version_column_info, columnar::Schema, SchemaBuf, VectorIndexDef,
+            UNSPECIFIED_STORAGE_CLASS,
+        },
+        file::File,
+        ChecksumType, InnerKey, NO_COMPRESSION,
     },
-    file::File,
-    ChecksumType, InnerKey, NO_COMPRESSION,
+    Properties,
 };
 
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
@@ -115,6 +118,7 @@ impl SchemaFile {
             let table_id = schema_pb.get_table_id();
             let mut schema_buf = SchemaBuf::default();
             schema_buf.table_id = table_id;
+            schema_buf.properties = Properties::new().apply_schema_pb(&schema_pb);
             let mut columns = Vec::with_capacity(schema_pb.columns.len());
             if !schema_pb.columns.is_empty() {
                 for col_data in &schema_pb.columns {
@@ -134,14 +138,12 @@ impl SchemaFile {
                         VectorIndexDef::from_pb(vec_col.get_column_len() as usize, vec_idx)
                     })
                     .collect();
-                schema_buf.with_columnar = true;
                 schema_buf.handle_column = handle_column;
                 schema_buf.version_column = new_version_column_info();
                 schema_buf.columns = columns;
                 schema_buf.pk_col_ids = schema_pb.pk_col_ids;
                 schema_buf.vector_indexes = vector_indexes;
             }
-            schema_buf.storage_class = data.get_u8();
             tables.insert(table_id, Schema::new(schema_buf));
         }
         let core = SchemaFileCore {
@@ -218,9 +220,13 @@ impl SchemaFile {
         let start_table_id = decode_table_id(start_key).unwrap_or(0);
         let mut end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
         for &table_id in self.core.tables.keys() {
-            if start_table_id <= table_id && table_id <= end_table_id {
+            if (start_table_id == end_table_id && table_id == start_table_id)
+                || (start_table_id < end_table_id
+                    && start_table_id <= table_id
+                    && table_id < end_table_id)
+            {
                 let schema = self.get_table(table_id).unwrap();
-                if schema.storage_class != UNSPECIFIED_STORAGE_CLASS {
+                if schema.get_storage_class() != UNSPECIFIED_STORAGE_CLASS {
                     return true;
                 }
             }
@@ -259,7 +265,7 @@ impl SchemaFile {
             .tables
             .values()
             .filter_map(|schema| {
-                if schema.with_columnar
+                if schema.with_columnar()
                     && start_table_id <= schema.table_id
                     && schema.table_id <= end_table_id
                 {
@@ -273,19 +279,23 @@ impl SchemaFile {
 
     pub fn overlap_storage_class_tables(
         &self,
-        smallest: InnerKey<'_>,
-        biggest: InnerKey<'_>,
+        mut start_key: &[u8],
+        mut end_key: &[u8],
         storage_class: u8,
     ) -> Vec<i64> {
-        let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
-        let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
+        start_key.advance(KEYSPACE_PREFIX_LEN);
+        end_key.advance(KEYSPACE_PREFIX_LEN);
+        let start_table_id = decode_table_id(start_key).unwrap_or(0);
+        let end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
         self.core
             .tables
             .values()
             .filter_map(|schema| {
-                if schema.storage_class == storage_class
-                    && start_table_id <= schema.table_id
-                    && schema.table_id <= end_table_id
+                if schema.get_storage_class() == storage_class
+                    && ((start_table_id == end_table_id && schema.table_id == start_table_id)
+                        || (start_table_id < end_table_id
+                            && start_table_id <= schema.table_id
+                            && schema.table_id < end_table_id))
                 {
                     Some(schema.table_id)
                 } else {
@@ -344,9 +354,9 @@ pub fn build_schema_file(
     data.put_i64_le(schema_version);
     data.put_u64_le(restore_version);
     for schema in &tables {
-        let mut schema_pb = kvenginepb::Schema::new();
+        let mut schema_pb = schema.properties.to_schema_pb();
         schema_pb.table_id = schema.table_id;
-        if schema.with_columnar || !schema.vector_indexes.is_empty() {
+        if schema.with_columnar() {
             let mut columns = Vec::with_capacity(schema.columns.len() + 1);
             columns.extend_from_slice(&schema.columns);
             columns.push(schema.handle_column.clone());
@@ -361,7 +371,6 @@ pub fn build_schema_file(
         let schema_pb_data = schema_pb.write_to_bytes().unwrap();
         data.put_u32_le(schema_pb_data.len() as u32);
         data.extend_from_slice(&schema_pb_data);
-        data.put_u8(schema.storage_class);
     }
     let mut footer = SchemaFileFooter::new();
     let checksum_type = ChecksumType::Crc32;
@@ -379,12 +388,15 @@ mod tests {
     use tikv_util::codec::number::NumberEncoder;
 
     use super::*;
-    use crate::table::{
-        columnar::{
-            builder::{new_common_handle_column_info, new_int_handle_column_info},
-            IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
+    use crate::{
+        table::{
+            columnar::{
+                builder::{new_common_handle_column_info, new_int_handle_column_info},
+                IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS,
+            },
+            file::InMemFile,
         },
-        file::InMemFile,
+        Properties,
     };
 
     fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
@@ -405,23 +417,21 @@ mod tests {
         let schema_version = 1234i64;
         let schema_1 = Schema::new(SchemaBuf {
             table_id: 10,
-            with_columnar: true,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
             vector_indexes: vec![],
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            properties: Properties::default(),
         });
         let schema_2 = Schema::new(SchemaBuf {
             table_id: 20,
-            with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
             vector_indexes: vec![],
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            properties: Properties::default(),
         });
         let schemas = vec![schema_1, schema_2];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
@@ -503,11 +513,11 @@ mod tests {
         let schema_version = 1234i64;
         let mut schema_buf_1 = SchemaBuf::default();
         schema_buf_1.table_id = 10;
-        schema_buf_1.storage_class = IA_STORAGE_CLASS;
+        schema_buf_1.set_storage_class(IA_STORAGE_CLASS);
         let schema_1 = Schema::new(schema_buf_1);
         let mut schema_buf_2 = SchemaBuf::default();
         schema_buf_2.table_id = 20;
-        schema_buf_2.storage_class = STANDARD_STORAGE_CLASS;
+        schema_buf_2.set_storage_class(STANDARD_STORAGE_CLASS);
         let schema_2 = Schema::new(schema_buf_2);
         let schemas = vec![schema_1, schema_2];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
@@ -594,27 +604,27 @@ mod tests {
         let schema_version = 1234i64;
         let schema_1 = Schema::new(SchemaBuf {
             table_id: 10,
-            with_columnar: true,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
             vector_indexes: vec![],
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            properties: Properties::default(),
         });
-        let schema_2 = Schema::new(SchemaBuf {
+        let mut schema_buf_2 = SchemaBuf {
             table_id: 20,
-            with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
             vector_indexes: vec![],
-            storage_class: STANDARD_STORAGE_CLASS,
-        });
+            properties: Properties::default(),
+        };
+        schema_buf_2.set_storage_class(STANDARD_STORAGE_CLASS);
+        let schema_2 = Schema::new(schema_buf_2);
         let mut schema_buf_3 = SchemaBuf::default();
         schema_buf_3.table_id = 30;
-        schema_buf_3.storage_class = IA_STORAGE_CLASS;
+        schema_buf_3.set_storage_class(IA_STORAGE_CLASS);
         let schema_3 = Schema::new(schema_buf_3);
         let schemas = vec![schema_1, schema_2, schema_3];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
@@ -712,33 +722,30 @@ mod tests {
         let schema_version = 1234i64;
         let schema_1 = Schema::new(SchemaBuf {
             table_id: 10,
-            with_columnar: true,
             handle_column: new_common_handle_column_info(),
             version_column: new_version_column_info(),
             columns: vec![new_column_info(3, true), new_column_info(4, false)],
             pk_col_ids: vec![],
             vector_indexes: vec![],
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            properties: Properties::default(),
         });
         let schema_2 = Schema::new(SchemaBuf {
             table_id: 20,
-            with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
             vector_indexes: vec![],
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            properties: Properties::default(),
         });
         let schema_3 = Schema::new(SchemaBuf {
             table_id: 30,
-            with_columnar: true,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
             columns: vec![new_column_info(3, false), new_column_info(4, true)],
             pk_col_ids: vec![],
             vector_indexes: vec![],
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            properties: Properties::default(),
         });
         let schemas = vec![schema_1.clone(), schema_2.clone()];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
