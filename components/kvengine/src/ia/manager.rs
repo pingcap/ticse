@@ -23,8 +23,8 @@ use crate::{
         ia_file::IaFile,
         queue::S3FifoHandle,
         types::{
-            FileSegmentData, FileSegmentIdent, GuardMap, IaFileMeta, IaFileMetaFooter,
-            LocalSegmentMap, FILE_SEGMENT_DATA_IN_MEMORY,
+            FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap, TableMeta,
+            FILE_SEGMENT_DATA_IN_MEMORY,
         },
         util::{new_local_store, LocalStore},
     },
@@ -158,8 +158,8 @@ impl IaManager {
         Ok(mgr)
     }
 
-    pub fn open_file(&self, file_id: u64) -> Result<IaFile> {
-        IaFile::open(file_id, self.clone())
+    pub fn open_file(&self, file_id: u64, ftype: FileType) -> Result<IaFile> {
+        IaFile::open(file_id, ftype, self.clone())
     }
 
     pub(crate) async fn read_from_multi_segments(
@@ -221,7 +221,7 @@ impl IaManager {
         for &(file_id, ftype, table_meta_off) in files {
             if self
                 .meta_store
-                .exists_async(file_id, &IaFileMeta::local_filename(file_id))
+                .exists_async(file_id, &TableMeta::local_filename(file_id))
                 .await
             {
                 continue;
@@ -232,13 +232,18 @@ impl IaManager {
                 let (table_meta, file_size) = mgr
                     .read_table_meta_from_remote(file_id, ftype, table_meta_off)
                     .await?;
-                let header = IaFileMetaFooter {
-                    ftype,
-                    table_meta_off,
-                    file_size,
-                };
-                IaFileMeta::save_to_local(mgr.meta_store.as_ref(), file_id, &header, &table_meta)
-                    .await?;
+
+                if table_meta_off + table_meta.len() as u64 != file_size {
+                    error!("prepare metas: invalid file size";
+                        "id" => file_id,
+                        "ftype" => ?ftype,
+                        "table_meta_off" => table_meta_off,
+                        "table_meta.len" => table_meta.len(),
+                        "file_size" => file_size);
+                    return Err(Error::IaMgr("prepare metas: invalid file size".to_string()));
+                }
+
+                TableMeta::save_to_local(mgr.meta_store.as_ref(), file_id, table_meta).await?;
                 Ok(())
             };
             let tx = tx.clone();
@@ -437,11 +442,12 @@ impl IaManagerCore {
     pub(crate) fn read_meta_footer(
         &self,
         file_id: u64,
-    ) -> Result<(IaFileMetaFooter, Bytes /* table_footer */)> {
-        match IaFileMeta::read_footer_from_local(self.meta_store.as_ref(), file_id) {
+        ftype: FileType,
+    ) -> Result<(Bytes /* table_footer_data */, u64 /* meta_size */)> {
+        match TableMeta::read_footer_from_local(self.meta_store.as_ref(), file_id, ftype) {
             Ok(res) => Ok(res),
             Err(err) => {
-                error!("read meta: failed"; "file_id" => file_id, "err" => ?err);
+                error!("read meta footer: failed"; "file_id" => file_id, "err" => ?err);
                 let _ = self.drop_meta_from_local(file_id);
                 Err(err)
             }
@@ -456,7 +462,7 @@ impl IaManagerCore {
         off: u64,
         length: usize,
     ) -> Result<Bytes> {
-        IaFileMeta::read_table_meta_from_local(
+        TableMeta::read_table_meta_from_local(
             self.meta_store.as_ref(),
             file_id,
             off - table_meta_off,
@@ -466,7 +472,7 @@ impl IaManagerCore {
 
     /// Use when meet error on opening/reading local meta.
     fn drop_meta_from_local(&self, file_id: u64) -> Result<()> {
-        match IaFileMeta::drop_from_local(file_id, self.meta_store.as_ref()) {
+        match TableMeta::drop_from_local(file_id, self.meta_store.as_ref()) {
             Ok(Some(())) => Ok(()),
             Ok(None) => {
                 warn!("drop meta: failed, not existed";

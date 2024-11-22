@@ -10,7 +10,7 @@ use crate::{
     dfs::FileType,
     ia::{
         manager::{IaManager, ReadAt},
-        types::{FileSegmentIdent, IaFileMetaFooter},
+        types::FileSegmentIdent,
     },
     table::{
         file::{File, MmapData},
@@ -36,56 +36,56 @@ impl fmt::Debug for IaFile {
             .field("size", &self.size)
             .field("ftype", &self.ftype)
             .field("table_meta_off", &self.table_meta_off)
+            .field("segment_offsets", &self.segment_offsets)
             .finish()
     }
 }
 
 impl IaFile {
-    pub fn open(id: u64, mgr: IaManager) -> Result<Self> {
-        let (ia_footer, table_footer) = mgr.read_meta_footer(id)?;
+    pub fn open(id: u64, ftype: FileType, mgr: IaManager) -> Result<Self> {
         // TODO: support columnar.
-        match ia_footer.ftype {
-            FileType::Sst => Self::open_for_sst(id, mgr, ia_footer, table_footer),
+        match ftype {
+            FileType::Sst => Self::open_for_sst(id, ftype, mgr),
             _ => Err(Error::IaMgr(format!(
-                "file type not supported: {:?}, id {}",
-                ia_footer.ftype, id
+                "file type not supported, file_id {}, ftype {:?}",
+                id, ftype,
             ))),
         }
     }
 
-    fn open_for_sst(
-        id: u64,
-        mgr: IaManager,
-        ia_footer: IaFileMetaFooter,
-        table_footer: Bytes,
-    ) -> Result<Self> {
-        let segment_size = mgr.segment_size();
+    fn open_for_sst(id: u64, ftype: FileType, mgr: IaManager) -> Result<Self> {
+        let (footer_data, meta_size) = mgr.read_meta_footer(id, ftype)?;
         let mut footer = sstable::Footer::default();
-        footer.unmarshal(&table_footer);
+        footer.unmarshal(&footer_data);
         if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
-            error!("open for sst: invalid magic number"; "id" => id, "footer" => LogValue::value(&table_footer));
+            error!("open for sst: invalid magic number"; "id" => id, "footer" => LogValue::value(&footer_data));
             return Err(Error::IaMgr(
                 "open for sst: invalid magic number".to_string(),
             ));
         }
 
+        let segment_size = mgr.segment_size();
+        let table_meta_off = footer.index_offset as u64;
         let mut f = Self {
             id,
-            size: ia_footer.file_size,
-            ftype: ia_footer.ftype,
-            table_meta_off: ia_footer.table_meta_off,
+            size: table_meta_off + meta_size,
+            ftype,
+            table_meta_off,
             segment_offsets: vec![],
             mgr,
         };
+        debug!("open for sst: {:?}", f);
 
         let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
 
         let idx_data = f.read_table_meta(footer.index_offset as u64, footer.index_len())?;
+        sstable::validate_checksum(&f, &idx_data, &footer)?;
         let idx = sstable::Index::new(idx_data)?;
         builder.add_from_sstable_idx(&idx, &footer);
 
         let old_idx_data =
-            f.read_table_meta(footer.old_data_offset as u64, footer.old_index_len())?;
+            f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+        sstable::validate_checksum(&f, &old_idx_data, &footer)?;
         let old_idx = sstable::Index::new(old_idx_data)?;
         builder.add_from_sstable_idx(&old_idx, &footer);
 
@@ -96,7 +96,7 @@ impl IaFile {
     async fn read_range(&self, read_at: ReadAt<'_>) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         let mut segments = self.split_to_segments(start_off, end_off)?;
-        debug!("read_range"; "start_off" => start_off, "end_off" => end_off, "segments" => ?segments);
+        debug!("read range"; "start_off" => start_off, "end_off" => end_off, "segments" => ?segments);
         if segments.len() == 1 {
             self.mgr
                 .read_segment(segments.pop().unwrap(), self.ftype, read_at)

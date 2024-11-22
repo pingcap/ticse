@@ -7,13 +7,13 @@ use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
         manager::{IaManager, METAS_SUB_DIR, SEGMENTS_SUB_DIR},
-        types::{FileSegmentData, FileSegmentIdent, IaFileMeta},
+        types::{FileSegmentData, FileSegmentIdent, TableMeta},
         util::{
             test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
             LocalStore,
         },
     },
-    table::file::File,
+    table::{file::File, sstable, ChecksumType, InnerKey, Value, NO_COMPRESSION},
 };
 use proptest::prelude::*;
 use rand::prelude::*;
@@ -22,7 +22,8 @@ use test_cloud_server::oss::prepare_dfs;
 use test_util::init_log_for_test;
 use tikv_util::{debug, info};
 
-const SEGMENT_SIZE: i64 = 10;
+const BLOCK_SIZE: usize = 32;
+const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const PREPARE_CONCURRENCY: usize = 2;
 
@@ -40,14 +41,12 @@ prop_compose! {
 }
 
 #[rstest]
-#[case(IaCapacity::MemoryAndDiskCap(80, PathBuf::from("ia"), 720))]
-#[case::memory(IaCapacity::MemoryCap(800))]
-#[case::big_cap(IaCapacity::MemoryAndDiskCap(200, PathBuf::from("ia"), 1800))]
-#[case::small_cap(IaCapacity::MemoryAndDiskCap(20, PathBuf::from("ia"), 180))]
+#[case(IaCapacity::MemoryAndDiskCap(300, PathBuf::from("ia"), 3000))]
+#[case::memory(IaCapacity::MemoryCap(3000))]
+#[case::big_cap(IaCapacity::MemoryAndDiskCap(1000, PathBuf::from("ia"), 10000))]
+#[case::small_cap(IaCapacity::MemoryAndDiskCap(128, PathBuf::from("ia"), 1024))]
 fn test_read(#[case] mut ia_cap: IaCapacity) {
     init_log_for_test();
-
-    const FILE_SIZE: u64 = 1024;
 
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
@@ -71,19 +70,12 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
     let (small_cap, main_cap) = (options.small_queue.cap, options.main_queue.cap);
 
     let rt = runtime.handle().clone();
-    let (mgr, file_data, ia_file) = runtime.block_on(async move {
+    let (mgr, user_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
-        let file_data = {
-            let mut rng = thread_rng();
-            Bytes::from(
-                (0..FILE_SIZE / 8)
-                    .flat_map(|_| rng.gen::<u64>().to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )
-        };
-        assert_eq!(file_data.len(), FILE_SIZE as usize);
-        let table_meta_off = file_data.len() as u64 - file_type.footer_size() as u64;
+        let (file_data, user_data, table_meta_off) = make_sstable(file_id, BLOCK_SIZE, 200, 4, 5);
+        // user_data: About 6 KiB.
+        info!("make sstable"; "file size" => file_data.len(), "user data size" => user_data.len());
 
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
@@ -97,23 +89,23 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
             .await
             .unwrap();
-        let ia_file = mgr.open_file(file_id).unwrap();
+        let ia_file = mgr.open_file(file_id, file_type).unwrap();
 
-        let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
-        assert_eq!(seg, file_data);
+        let seg = ia_file.read_async(0, user_data.len()).await.unwrap();
+        assert_eq!(seg, user_data);
 
-        let mut buf = vec![0; file_data.len()];
+        let mut buf = vec![0; user_data.len()];
         ia_file.read_at_async(&mut buf, 0).await.unwrap();
-        assert_eq!(buf, file_data.chunk());
+        assert_eq!(buf, user_data.chunk());
 
-        (mgr, file_data, ia_file)
+        (mgr, user_data, ia_file)
     });
 
     proptest!(|(
-        (start_off, end_off) in arb_range_args(0, file_data.len() as u64)
+        (start_off, end_off) in arb_range_args(0, user_data.len() as u64)
     )| {
         debug!("test_read: start_off: {}, end_off: {}", start_off, end_off);
-        let expected = file_data.slice(start_off as usize..end_off as usize);
+        let expected = user_data.slice(start_off as usize..end_off as usize);
 
         let seg = runtime.block_on(ia_file.read_async(start_off, (end_off-start_off) as usize)).unwrap();
         prop_assert_eq!(&seg, &expected);
@@ -127,7 +119,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
 
         let segments = mgr.get_local_segments().await;
-        verify_local_segments(&segments, small_cap, main_cap, Some(FILE_SIZE));
+        verify_local_segments(&segments, small_cap, main_cap, Some(user_data.len() as u64));
     });
 
     info!("cache hit rate: {}", mgr.cache_hit_rate());
@@ -160,40 +152,40 @@ fn test_init() {
             .build()
             .unwrap();
 
-        let file_data = Bytes::from((0u8..100).collect::<Vec<_>>());
-        let table_meta_off = (file_data.len() - FileType::Sst.footer_size()) as u64;
+        let file_type = FileType::Sst;
 
         {
             let mgr = IaManager::new(options.clone(), s3fs.clone(), rt.clone())
                 .await
                 .unwrap();
 
+            let mut files = Vec::with_capacity(10);
             for i in 1..10 {
                 let file_id = i as u64;
-                let file_type = FileType::Sst;
+                let (file_data, _, table_meta_off) = make_sstable(file_id, BLOCK_SIZE, 10, 4, 5);
+
                 s3fs.put_object(
                     s3fs.file_key(file_id, file_type),
-                    file_data.clone(),
+                    file_data,
                     format!("{}.{}", file_id, file_type.suffix()),
                 )
                 .await
                 .unwrap();
+
+                files.push((file_id, file_type, table_meta_off));
             }
 
-            let files = (1..10)
-                .map(|i| (i, FileType::Sst, table_meta_off))
-                .collect::<Vec<_>>();
             mgr.prepare_metas(&files, PREPARE_CONCURRENCY)
                 .await
                 .unwrap();
 
-            let ia1 = mgr.open_file(1).unwrap();
+            let ia1 = mgr.open_file(1, file_type).unwrap();
             let _ = ia1.read_async(5, 10).await.unwrap();
             let _ = ia1.read_async(5, 10).await.unwrap();
 
-            let ia2 = mgr.open_file(2).unwrap();
-            let _ = ia2.read_async(20, 20).await.unwrap();
-            let _ = ia2.read_async(20, 20).await.unwrap();
+            let ia2 = mgr.open_file(2, file_type).unwrap();
+            let _ = ia2.read_async(100, 64).await.unwrap();
+            let _ = ia2.read_async(100, 64).await.unwrap();
 
             // To make sure that segments are written to local store.
             mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
@@ -206,10 +198,9 @@ fn test_init() {
             segments_ident.sort_by(|(m_ident, ..), (n_ident, ..)| m_ident.cmp(n_ident));
             let expected_segments = [
                 // file_id, start_off, end_off
-                (1u64, 0u64, 10u64),
-                (1, 10, 20),
-                (2, 20, 30),
-                (2, 30, 40),
+                (1, 0, 66),
+                (2, 66, 132),
+                (2, 132, 198),
             ]
             .iter()
             .map(|&(file_id, start_off, end_off)| FileSegmentIdent {
@@ -218,7 +209,12 @@ fn test_init() {
                 end_off,
             })
             .collect::<Vec<_>>();
-            assert_eq!(segments_ident.len(), expected_segments.len());
+            assert_eq!(
+                segments_ident.len(),
+                expected_segments.len(),
+                "{:?}",
+                segments_ident
+            );
             for ((ident, segment, _), expected) in segments_ident
                 .into_iter()
                 .zip(expected_segments.into_iter())
@@ -229,7 +225,7 @@ fn test_init() {
 
             // Open file to verify footers exist.
             for file_id in 1..10 {
-                let _ = mgr.open_file(file_id).unwrap();
+                let _ = mgr.open_file(file_id, file_type).unwrap();
             }
         }
     });
@@ -253,16 +249,10 @@ fn test_abnormal_local_file() {
     runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
-        let file_data = {
-            let mut rng = thread_rng();
-            let mut buf = vec![0u8; 64];
-            rng.fill_bytes(buf.as_mut_slice());
-            Bytes::from(buf)
-        };
-        let table_meta_off = (file_data.len() - file_type.footer_size()) as u64;
+        let (file_data, user_data, table_meta_off) = make_sstable(file_id, BLOCK_SIZE, 10, 4, 5);
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
-            file_data.clone(),
+            file_data,
             format!("{}.{}", file_id, file_type.suffix()),
         )
         .await
@@ -281,16 +271,16 @@ fn test_abnormal_local_file() {
             mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
                 .await
                 .unwrap();
-            let ia_file = mgr.open_file(file_id).unwrap();
-            let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
-            assert_eq!(seg, file_data);
+            let ia_file = mgr.open_file(file_id, file_type).unwrap();
+            let seg = ia_file.read_async(0, user_data.len()).await.unwrap();
+            assert_eq!(seg, user_data);
         }
 
         // Remove the local footer & segment.
         {
             let footer_store = LocalFileStore::new(local_path.join(METAS_SUB_DIR));
             footer_store
-                .remove_async(file_id, &IaFileMeta::local_filename(file_id))
+                .remove_async(file_id, &TableMeta::local_filename(file_id))
                 .await
                 .unwrap();
 
@@ -311,18 +301,55 @@ fn test_abnormal_local_file() {
 
         {
             // First open file failed due to local footer not found.
-            mgr.open_file(file_id).unwrap_err();
+            mgr.open_file(file_id, file_type).unwrap_err();
             // Check another prepare can restore the lost footer.
             mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
                 .await
                 .unwrap();
-            let ia_file = mgr.open_file(file_id).unwrap();
+            let ia_file = mgr.open_file(file_id, file_type).unwrap();
 
             // Read can handle local segment not found by retry to get from remote.
-            let seg = ia_file.read_async(0, file_data.len()).await.unwrap();
-            assert_eq!(seg, file_data);
+            let seg = ia_file.read_async(0, user_data.len()).await.unwrap();
+            assert_eq!(seg, user_data);
         }
     });
 
     oss.shutdown();
+}
+
+fn make_sstable(
+    file_id: u64,
+    block_size: usize,
+    n: usize,
+    key_len: usize,
+    val_len: usize,
+) -> (
+    Bytes, // file_data
+    Bytes, // user_data
+    u64,   // meta_off
+) {
+    let mut rng = thread_rng();
+    let mut builder = sstable::Builder::new(
+        file_id,
+        block_size,
+        NO_COMPRESSION,
+        0,
+        ChecksumType::default(),
+        None,
+    );
+    let mut key = vec![0; key_len];
+    let mut val = vec![0; val_len];
+    for _ in 0..n {
+        rng.fill_bytes(key.as_mut_slice());
+        rng.fill_bytes(val.as_mut_slice());
+        let value_buf = Value::encode_buf(0u8, &[0], 0, &val);
+        let value = Value::decode(&value_buf);
+        builder.add(InnerKey::from_inner_buf(&key), &value, None);
+    }
+
+    let mut buf = Vec::with_capacity(builder.estimated_size());
+    let res = builder.finish(0, &mut buf);
+    let file_data = Bytes::from(buf);
+    let user_data = file_data.slice(0..res.meta_offset as usize);
+    (file_data, user_data, res.meta_offset as u64)
 }
