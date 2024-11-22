@@ -1286,7 +1286,7 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
-        let mut prefix = if self.inner_key_off > 0 {
+        let mut prefix = if self.inner_key_off == 0 {
             api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id)
         } else {
             vec![]
@@ -1297,8 +1297,7 @@ impl ColumnarReader for ColumnarRowTableReader {
             encode_common_handle_row_key(self.schema.table_id, handle)
         };
         prefix.extend_from_slice(&row_key);
-        self.iter
-            .seek(InnerKey::from_outer_key(&prefix, self.inner_key_off));
+        self.iter.seek(InnerKey::from_inner_buf(&prefix));
         Ok(())
     }
 
@@ -1558,7 +1557,7 @@ pub mod tests {
         end: i32,
         version: u64,
     ) -> (Arc<dyn File>, Vec<RefRow>) {
-        build_table_with_encryption(
+        let (tbl, mut refs) = build_table_with_encryption(
             file_id,
             enable_inner_key_off,
             &[schema.clone()],
@@ -1566,7 +1565,8 @@ pub mod tests {
             end,
             version,
             None,
-        )
+        );
+        (tbl, refs.pop().unwrap())
     }
 
     pub fn build_mixed_table(
@@ -1576,7 +1576,7 @@ pub mod tests {
         start: i32,
         end: i32,
         version: u64,
-    ) -> (Arc<dyn File>, Vec<RefRow>) {
+    ) -> (Arc<dyn File>, Vec<Vec<RefRow>>) {
         build_table_with_encryption(
             file_id,
             enable_inner_key_off,
@@ -1600,9 +1600,8 @@ pub mod tests {
         end: i32,
         version: u64,
         encryption_key: Option<EncryptionKey>,
-    ) -> (Arc<dyn File>, Vec<RefRow>) {
+    ) -> (Arc<dyn File>, Vec<Vec<RefRow>>) {
         let mut rng = rand::thread_rng();
-        let mut merged_ref_rows = vec![];
         let inner_key_off = if enable_inner_key_off { 4 } else { 0 };
         let keyspace_id = 1;
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -1611,7 +1610,7 @@ pub mod tests {
             keyspace_id,
             inner_key_off,
             Some(version), // use version as l0_version for test
-            None,
+            encryption_key.clone(),
         );
         let cf_tbl = CfTable::new();
         let mut tables_ref_rows = vec![];
@@ -1664,7 +1663,7 @@ pub mod tests {
                 iter,
                 None,
                 false,
-                None,
+                encryption_key.clone(),
             );
             let mut block = Block::new(schema);
             let mut opts = ColumnarTableBuildOptions::default();
@@ -1690,17 +1689,17 @@ pub mod tests {
                         break;
                     }
                 }
+                let block_off_before = block_off;
                 block_off = table_builder.append_block(&block, block_off);
-                append_rows += block.length() - block_off;
+                append_rows += block_off - block_off_before;
             }
             file_builder.add_table(table_builder);
-            merged_ref_rows.extend_from_slice(&tables_ref_rows[i]);
         }
 
         let (file_data, _) = file_builder.build();
         (
             Arc::new(InMemFile::new(file_id, file_data.into())),
-            merged_ref_rows,
+            tables_ref_rows,
         )
     }
 
@@ -1864,7 +1863,7 @@ pub mod tests {
         }
         for common_handle in options {
             let schema = new_schema(1, common_handle);
-            let (file_1, ref_1) = build_table_with_encryption(
+            let (file_1, mut ref_1) = build_table_with_encryption(
                 1,
                 true,
                 &[schema.clone()],
@@ -1873,7 +1872,7 @@ pub mod tests {
                 100,
                 encryption_key.clone(),
             );
-            let (file_2, ref_2) = build_table_with_encryption(
+            let (file_2, mut ref_2) = build_table_with_encryption(
                 2,
                 true,
                 &[schema.clone()],
@@ -1882,7 +1881,7 @@ pub mod tests {
                 110,
                 encryption_key.clone(),
             );
-            let (file_3, ref_3) = build_table_with_encryption(
+            let (file_3, mut ref_3) = build_table_with_encryption(
                 3,
                 true,
                 &[schema.clone()],
@@ -1892,7 +1891,11 @@ pub mod tests {
                 encryption_key.clone(),
             );
             let files = vec![file_1, file_2, file_3];
-            let ref_rows = vec![ref_1, ref_2, ref_3];
+            let ref_rows = vec![
+                ref_1.pop().unwrap(),
+                ref_2.pop().unwrap(),
+                ref_3.pop().unwrap(),
+            ];
             let mut block = Block::new(&schema);
             let mut rng = rand::thread_rng();
             for read_ts in [90, 100, 110, 120] {
@@ -2037,11 +2040,14 @@ pub mod tests {
         let schemas = vec![schema_1.clone(), schema_2.clone()];
         let (file_1, ref_rows) = build_mixed_table(1, enable_inner_key_off, &schemas, 0, 100, 100);
 
-        for schema in schemas {
-            let mut block = Block::new(&schema);
-            let mut mvcc_reader = new_mvcc_reader(&schema, &[file_1.clone()], 110, None);
+        for (i, schema) in schemas.iter().enumerate() {
+            let mut block = Block::new(schema);
+            let ref_row = ref_rows[i].clone();
+            let mut mvcc_reader = new_mvcc_reader(schema, &[file_1.clone()], 110, None);
+            block_on(mvcc_reader.set_unbounded_handle_range()).unwrap();
             block_on(mvcc_reader.read_block(&mut block, 500)).unwrap();
-            info!("block: {}, ref_rows: {}", block.length(), ref_rows.len());
+            let merged_refs = merge_refs(vec![ref_row], 0, Some(110), None, None);
+            verify_with_ref_rows(&block, &merged_refs);
         }
     }
 }
