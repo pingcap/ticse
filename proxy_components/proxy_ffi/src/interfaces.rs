@@ -240,7 +240,7 @@ pub mod root {
         #[derive(Debug)]
         pub struct ColumnarReaderPtr {
             pub inner: root::DB::RawVoidPtr,
-            pub error: root::DB::BaseBuffView,
+            pub error: root::DB::RustStrWithView,
             pub error_type: root::DB::ColumnarReaderErrorType,
         }
         #[repr(C)]

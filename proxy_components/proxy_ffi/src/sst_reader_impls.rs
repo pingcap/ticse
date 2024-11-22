@@ -94,38 +94,38 @@ impl From<crate::Error> for ColumnarReaderPtr {
         match error {
             crate::Error::RegionError(err) => Self {
                 inner: std::ptr::null_mut() as RawVoidPtr,
-                error: err.write_to_bytes().unwrap().as_slice().into(),
+                error: build_from_string(err.write_to_bytes().unwrap()),
                 error_type: ColumnarReaderErrorType::RegionError,
             },
             crate::Error::KeyIsLocked(lock_info) => Self {
                 inner: std::ptr::null_mut() as RawVoidPtr,
-                error: lock_info.write_to_bytes().unwrap().as_slice().into(),
+                error: build_from_string(lock_info.write_to_bytes().unwrap()),
                 error_type: ColumnarReaderErrorType::LockedError,
             },
             crate::Error::PdClientError(pd_error) => Self {
                 inner: std::ptr::null_mut() as RawVoidPtr,
-                error: pd_error.to_string().as_bytes().into(),
+                error: build_from_string(pd_error.to_string().as_bytes().to_vec()),
                 error_type: ColumnarReaderErrorType::PdClientError,
             },
             crate::Error::Other(err) => Self {
                 inner: std::ptr::null_mut() as RawVoidPtr,
-                error: err.as_bytes().into(),
+                error: build_from_string(err.as_bytes().to_vec()),
                 error_type: ColumnarReaderErrorType::Other,
             },
         }
     }
 }
 
-#[allow(clippy::clone_on_copy)]
-impl Clone for ColumnarReaderPtr {
-    fn clone(&self) -> ColumnarReaderPtr {
-        ColumnarReaderPtr {
-            inner: self.inner.clone(),
-            error: self.error.clone(),
-            error_type: self.error_type.clone(),
-        }
-    }
-}
+// #[allow(clippy::clone_on_copy)]
+// impl Clone for ColumnarReaderPtr {
+//     fn clone(&self) -> ColumnarReaderPtr {
+//         ColumnarReaderPtr {
+//             inner: self.inner.clone(),
+//             error: self.error.clone(),
+//             error_type: self.error_type.clone(),
+//         }
+//     }
+// }
 
 pub unsafe extern "C" fn ffi_make_columnar_reader(
     shard_id: u64,

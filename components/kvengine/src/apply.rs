@@ -185,8 +185,15 @@ pub(crate) fn create_snapshot_tables(
         }
     }
     for &l0_id in snap.get_unconverted_l0s() {
-        let unconverted_l0 = l0_tbls.iter().find(|l0| l0.id() == l0_id).unwrap().clone();
-        col_levels.unconverted_l0s.push(unconverted_l0);
+        if let Some(unconverted_l0) = l0_tbls.iter().find(|l0| l0.id() == l0_id) {
+            col_levels.unconverted_l0s.push(unconverted_l0.clone());
+        } else {
+            assert!(
+                not_all_tables_loaded,
+                "unconverted_l0: {:?}, tables: {:?}",
+                l0_id, tables
+            );
+        }
     }
     col_levels.sort();
     (

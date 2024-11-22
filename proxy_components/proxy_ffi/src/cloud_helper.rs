@@ -52,7 +52,6 @@ use txn_types::{Key, WriteType};
 
 use crate::{
     interfaces_ffi::{BaseBuffView, EngineIteratorSeekType},
-    Error::PdClientError,
     RaftStoreProxyEngineTrait,
 };
 
@@ -378,6 +377,10 @@ async fn request_snapshot_from_leader(
                     return Err(Error::RegionError(err));
                 }
                 Err(e) => {
+                    error!(
+                        "{} get leader store failed, other error {:?}, will retry",
+                        tag, e
+                    );
                     last_err = Some(e);
                     pd_client.evict_region_cache(shard_id);
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -395,6 +398,7 @@ async fn request_snapshot_from_leader(
                 let mut delegate_resp = DelegateResponse::default();
                 delegate_resp.merge_from_bytes(&resp).unwrap();
                 if delegate_resp.get_region_error().has_not_leader() {
+                    error!("{} request_snapshot_from_leader failed, not leader", tag);
                     pd_client.evict_region_cache(shard_id);
                     leader_changed = true;
                     last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
@@ -403,9 +407,15 @@ async fn request_snapshot_from_leader(
                 }
                 if delegate_resp.get_region_error().has_epoch_not_match() {
                     // Return epoch not match error to TiDB to retry.
+                    error!(
+                        "{} request_snapshot_from_leader failed, epoch not match, {:?}",
+                        tag,
+                        delegate_resp.get_region_error()
+                    );
                     return Err(Error::RegionError(delegate_resp.take_region_error()));
                 }
                 if delegate_resp.has_locked() {
+                    error!("{} request_snapshot_from_leader failed, has locked", tag);
                     let lock_info = delegate_resp.take_locked();
                     return Err(Error::KeyIsLocked(lock_info));
                 }
@@ -422,6 +432,10 @@ async fn request_snapshot_from_leader(
                 .await?);
             }
             Err(err) => {
+                error!(
+                    "{} request_snapshot_from_leader failed, other error: {:?}, will retry",
+                    tag, err
+                );
                 last_err = Some(err);
                 // region maybe merged and destroyed, set leader_changed and get region from pd.
                 leader_changed = true;
