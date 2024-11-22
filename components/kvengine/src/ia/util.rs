@@ -23,10 +23,7 @@ use tokio::{
 };
 
 use crate::{
-    ia::{
-        manager::{IaManagerOptions, QueueOptions},
-        types::FileSegmentIdent,
-    },
+    ia::manager::{IaManagerOptions, QueueOptions},
     table::{Error, Result},
     IoContext,
 };
@@ -362,42 +359,6 @@ impl LocalStore for LocalMemoryStore {
     }
 }
 
-/// Split the range [start_off, end_off) into segments with size `segment_size`.
-///
-/// Align to integer times of `segment_size`.
-///
-/// The last segment is rounded to the total_size as half segment size.
-///
-/// E.g.: With regard to segment size of 100, last segment of file with total
-/// size of 1024 [900, 1024], while for file with total size of 1050 it is
-/// [1000, 1050].
-pub(crate) fn split_to_segments(
-    file_id: u64,
-    start_off: u64,
-    end_off: u64,
-    total_size: u64,
-    segment_size: u64,
-) -> Vec<FileSegmentIdent> {
-    debug_assert!(start_off < end_off && end_off <= total_size);
-
-    let start_floor = start_off / segment_size * segment_size;
-    let end_ceil = (end_off + segment_size - 1) / segment_size * segment_size;
-    let mut segs = (start_floor..end_ceil)
-        .step_by(segment_size as usize)
-        .map(|start_off| FileSegmentIdent {
-            file_id,
-            start_off,
-            end_off: start_off + segment_size,
-        })
-        .collect::<Vec<_>>();
-
-    debug_assert!(!segs.is_empty());
-    if total_size < end_ceil {
-        segs.last_mut().unwrap().end_off = total_size;
-    }
-    segs
-}
-
 const FILE_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(60);
@@ -626,45 +587,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-
-    #[test]
-    fn test_split_to_segments() {
-        let segment_size = 10;
-        let cases = vec![
-            // start_off, end_off, total_size, expected
-            (0, 1, 5, vec![(0, 5)]),
-            (1, 5, 5, vec![(0, 5)]),
-            (0, 1, 100, vec![(0, 10)]),
-            (0, 1, 100, vec![(0, 10)]),
-            (0, 10, 100, vec![(0, 10)]),
-            (0, 5, 100, vec![(0, 10)]),
-            (0, 15, 100, vec![(0, 10), (10, 20)]),
-            (5, 15, 20, vec![(0, 10), (10, 20)]),
-            (5, 15, 30, vec![(0, 10), (10, 20)]),
-            (5, 25, 28, vec![(0, 10), (10, 20), (20, 28)]),
-            (5, 25, 30, vec![(0, 10), (10, 20), (20, 30)]),
-            (5, 25, 34, vec![(0, 10), (10, 20), (20, 30)]),
-            (5, 25, 35, vec![(0, 10), (10, 20), (20, 30)]),
-            (1020, 1021, 1024, vec![(1020, 1024)]),
-            (1010, 1021, 1021, vec![(1010, 1020), (1020, 1021)]),
-            (1010, 1024, 1024, vec![(1010, 1020), (1020, 1024)]),
-            (1010, 1025, 1025, vec![(1010, 1020), (1020, 1025)]),
-        ];
-        for (start, end, total_size, expected) in cases {
-            let expected = expected
-                .into_iter()
-                .map(|(start_off, end_off)| FileSegmentIdent {
-                    file_id: 1,
-                    start_off,
-                    end_off,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                split_to_segments(1, start, end, total_size, segment_size),
-                expected,
-            );
-        }
-    }
 
     #[test]
     fn test_ia_capacity() {

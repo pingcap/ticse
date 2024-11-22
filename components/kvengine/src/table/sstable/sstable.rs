@@ -617,7 +617,7 @@ pub struct Index {
 }
 
 impl Index {
-    fn new(mut data: Bytes) -> Result<Self> {
+    pub(crate) fn new(mut data: Bytes) -> Result<Self> {
         let _checksum = data.get_u32_le();
         assert_eq!(data.get_u32_le(), INDEX_FORMAT_V1);
         let num_blocks = data.get_u32_le() as usize;

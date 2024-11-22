@@ -26,7 +26,7 @@ use crate::{
             FileSegmentData, FileSegmentIdent, GuardMap, IaFileMeta, IaFileMetaFooter,
             LocalSegmentMap, FILE_SEGMENT_DATA_IN_MEMORY,
         },
-        util::{new_local_store, split_to_segments, LocalStore},
+        util::{new_local_store, LocalStore},
     },
     table::{Error, Result},
     try_some,
@@ -45,11 +45,11 @@ impl<'a> ReadAt<'a> {
         Self { buf, offset }
     }
 
-    fn start_off(&self) -> u64 {
+    pub(crate) fn start_off(&self) -> u64 {
         self.offset
     }
 
-    fn end_off(&self) -> u64 {
+    pub(crate) fn end_off(&self) -> u64 {
         self.offset + self.buf.len() as u64
     }
 
@@ -162,33 +162,7 @@ impl IaManager {
         IaFile::open(file_id, self.clone())
     }
 
-    pub(crate) async fn read_range(
-        &self,
-        file_id: u64,
-        ftype: FileType,
-        total_size: u64,
-        read_at: ReadAt<'_>,
-    ) -> Result<()> {
-        let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
-        let mut segments = split_to_segments(
-            file_id,
-            start_off,
-            end_off,
-            total_size,
-            self.segment_size as u64,
-        );
-        debug!("read_range"; "start_off" => start_off, "end_off" => end_off, "segments" => ?segments);
-        if segments.len() == 1 {
-            self.read_segment(segments.pop().unwrap(), ftype, read_at)
-                .await
-        } else {
-            self.read_from_multi_segments(ftype, start_off, end_off, segments, read_at)
-                .await?;
-            Ok(())
-        }
-    }
-
-    async fn read_from_multi_segments(
+    pub(crate) async fn read_from_multi_segments(
         &self,
         ftype: FileType,
         start_off: u64,
@@ -316,6 +290,10 @@ pub struct IaManagerCore {
 }
 
 impl IaManagerCore {
+    pub(crate) fn segment_size(&self) -> i64 {
+        self.segment_size
+    }
+
     async fn init(&self) -> Result<()> {
         self.meta_store.init().await?;
 
@@ -341,7 +319,7 @@ impl IaManagerCore {
     }
 
     /// Offset in `read_at` are absolute offsets of the file.
-    async fn read_segment(
+    pub(crate) async fn read_segment(
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
