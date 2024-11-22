@@ -3,7 +3,7 @@
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, HashSet},
-    mem,
+    fs, mem,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -220,7 +220,8 @@ impl Dispatcher {
                         .lock()
                         .unwrap()
                         .clean_checkpoint_data();
-                    return;
+                    let task_dir = self.ctx.dir.join(self.task_ctx.task_id.as_str());
+                    let _ = fs::remove_dir_all(&task_dir);
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
                     // TODO
@@ -316,15 +317,13 @@ impl Dispatcher {
         if worker_ids.is_empty() {
             return (vec![], vec![], vec![]);
         }
+        let skip_sort = self.worker_nums == 1;
         for worker_id in worker_ids {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             futs.push(fut);
             let sender = self.get_worker_sender(worker_id);
             sender
-                .send(KvPairsWorkerMsg::CollectFileMetas {
-                    skip_sort: false,
-                    cb,
-                })
+                .send(KvPairsWorkerMsg::CollectFileMetas { skip_sort, cb })
                 .unwrap();
         }
 

@@ -306,15 +306,6 @@ impl KvPairsWorker {
         chunk_data: Bytes,
         cb: Box<dyn FnOnce(PutChunkResult) + Send>,
     ) -> Result<()> {
-        info!(
-            "{} worker-{} handle add chunk {} with len {} for writer {}",
-            self.task_ctx.task_id,
-            self.worker_id,
-            chunk_id,
-            chunk_data.len(),
-            writer_id,
-        );
-
         let handled_chunk_id = self.get_handled_chunk_id(writer_id);
         let flushed_chunk_id = self.get_flushed_chunk_id(writer_id);
         let mut result = PutChunkResult {
@@ -324,6 +315,7 @@ impl KvPairsWorker {
             finished: self.scheduler.is_finished(),
             error: self.scheduler.error_msg(),
         };
+
         if result.canceled || result.finished {
             warn!(
                 "{} worker-{} skip chunk {}, canceled: {}, finished: {}, error message: {}",
@@ -346,6 +338,7 @@ impl KvPairsWorker {
             cb(result);
             return Ok(());
         }
+
         if handled_chunk_id != chunk_id - 1 {
             warn!(
                 "{} worker-{} skip chunk {} for writer {}, expect chunk {}",
@@ -364,6 +357,16 @@ impl KvPairsWorker {
             cb(result);
             return Ok(());
         }
+
+        info!(
+            "{} worker-{} handle add chunk {} with len {} for writer {}",
+            self.task_ctx.task_id,
+            self.worker_id,
+            chunk_id,
+            chunk_data.len(),
+            writer_id,
+        );
+
         self.handled_chunk_ids.insert(writer_id, chunk_id);
         result.handled_chunk_id = chunk_id;
         // call `cb` early to avoid waiting for flush
@@ -539,7 +542,7 @@ impl KvPairsWorker {
                         "{} worker-{} error: {:?}",
                         self.task_ctx.task_id,
                         self.worker_id,
-                        err.to_string()
+                        err
                     ));
                     let flush_result = FlushResult {
                         flushed_chunk_ids: HashMap::new(),
@@ -1147,7 +1150,10 @@ impl BuildingWorker {
                             self.task_ctx.task_id, self.worker_id, err
                         );
                         cb(vec![]);
-                        self.scheduler.cancel(err.to_string());
+                        self.scheduler.cancel(format!(
+                            "{} worker-{} error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        ));
                     }
                 },
                 BuildingWorkerMsg::Cleanup => {
