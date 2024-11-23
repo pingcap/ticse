@@ -60,14 +60,13 @@ impl fmt::Debug for SsTable {
 }
 
 impl SsTable {
-    #[maybe_async::both]
-    pub async fn new(
+    pub fn new(
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_key).await?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_key)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -87,9 +86,8 @@ impl SsTable {
         })
     }
 
-    #[maybe_async::both]
-    pub async fn new_iterator(&self, reversed: bool, fill_cache: bool) -> Box<TableIterator> {
-        let it = TableIterator::new(self.clone(), reversed, fill_cache).await;
+    pub fn new_iterator(&self, reversed: bool, fill_cache: bool) -> Box<TableIterator> {
+        let it = TableIterator::new(self.clone(), reversed, fill_cache);
         Box::new(it)
     }
 
@@ -111,12 +109,12 @@ impl SsTable {
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter().await;
+            let filter = self.get_filter();
             if !filter.contains(&key_hash) {
                 return table::Value::new();
             }
         }
-        let mut it = self.new_iterator(false, true).await;
+        let mut it = self.new_iterator(false, true);
         it.seek(key).await;
         if !it.valid() || key != it.key() {
             return table::Value::new();
@@ -138,7 +136,7 @@ impl SsTable {
         if !self.data_bound().overlap_bound(data_bound) {
             return false;
         }
-        let mut it = self.new_iterator(false, true).await;
+        let mut it = self.new_iterator(false, true);
         it.seek(data_bound.lower_bound).await;
         if !it.valid() {
             return it.error().is_some();
@@ -213,8 +211,7 @@ pub struct SsTableCore {
 }
 
 impl SsTableCore {
-    #[maybe_async::both]
-    pub async fn new(
+    pub fn new(
         file: Arc<dyn File>,
         start_off: u64,
         end_off: u64,
@@ -278,11 +275,10 @@ impl SsTableCore {
                 l0_version = LittleEndian::read_u64(val);
             }
         }
-        let is_sync = file.is_sync();
         let core = Self {
             file,
             cache,
-            filter: TtlCache::new(is_sync),
+            filter: TtlCache::default(),
             start_off,
             end_off,
             footer,
@@ -294,8 +290,8 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
-            idx: TtlCache::new(true),
-            old_idx: TtlCache::new(true),
+            idx: TtlCache::default(),
+            old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
             l0_version,
@@ -492,24 +488,10 @@ impl SsTableCore {
             .expect("load filter")
     }
 
-    // TODO: handle error properly.
-    async fn get_filter_async(&self) -> Arc<BinaryFuse8> {
-        self.filter
-            .get_async(async {
-                let filter_data = self.read_filter_data_from_file_async().await?;
-                let filter = self.decode_filter(&filter_data)?;
-                Ok(filter)
-            })
-            .await
-            .expect("load filter")
-    }
-
-    #[maybe_async::both]
-    async fn read_filter_data_from_file(&self) -> Result<Bytes> {
+    fn read_filter_data_from_file(&self) -> Result<Bytes> {
         let mut data = self
             .file
-            .read(self.filter_offset() as u64, self.filter_size() as usize)
-            .await?;
+            .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
         data.get_u32_le();
         assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
@@ -1016,9 +998,7 @@ pub(crate) mod test_util {
         sst_builder.finish(0, &mut buf);
         let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
 
-        SsTable::new(Arc::new(sst_file), new_test_cache(), None)
-            .await
-            .unwrap()
+        SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap()
     }
 
     pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
@@ -1091,9 +1071,7 @@ pub(crate) mod test_util {
         sst_builder.finish(0, &mut sst_buf);
         let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
         (
-            SsTable::new(sst_file, new_test_cache(), None)
-                .await
-                .unwrap(),
+            SsTable::new(sst_file, new_test_cache(), None).unwrap(),
             all_cnt,
         )
     }
@@ -1113,7 +1091,7 @@ mod tests {
     async fn test_table_iterator() {
         for n in 99..=101 {
             let (t, _) = create_sst_table("key", n).await;
-            let mut it = t.new_iterator(false, true).await;
+            let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind().await;
             while it.valid() {
@@ -1167,7 +1145,7 @@ mod tests {
         let nums = &[99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let (t, _) = create_sst_table("key", *n).await;
-            let mut it = t.new_iterator(false, true).await;
+            let mut it = t.new_iterator(false, true);
             it.rewind().await;
             assert!(it.valid());
             let v = it.value();
@@ -1196,7 +1174,7 @@ mod tests {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let (t, _) = create_sst_table("key", n).await;
-            let mut it = t.new_iterator(true, true).await;
+            let mut it = t.new_iterator(true, true);
             it.rewind().await;
             assert!(it.valid());
             let v = it.value();
@@ -1224,7 +1202,7 @@ mod tests {
             TestData::new("z", false, ""),
         ];
         let (t, _) = create_sst_table("k", 10000).await;
-        let mut it = t.new_iterator(false, true).await;
+        let mut it = t.new_iterator(false, true);
         for td in test_datas {
             it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
             if !td.valid {
@@ -1248,7 +1226,7 @@ mod tests {
             TestData::new("z", true, "k9999"),
         ];
         let (t, _) = create_sst_table("k", 10000).await;
-        let mut it = t.new_iterator(true, true).await;
+        let mut it = t.new_iterator(true, true);
         for td in test_datas {
             it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
             if !td.valid {
@@ -1265,7 +1243,7 @@ mod tests {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let (t, _) = create_sst_table("key", n).await;
-            let mut it = t.new_iterator(false, true).await;
+            let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind().await;
             assert!(it.valid());
@@ -1286,7 +1264,7 @@ mod tests {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
             let (t, _) = create_sst_table("key", n).await;
-            let mut it = t.new_iterator(true, true).await;
+            let mut it = t.new_iterator(true, true);
             it.seek(InnerKey::from_inner_buf("zzzzzz".as_bytes())).await; // Seek to end, an invalid element.
             assert!(it.valid());
             it.rewind().await;
@@ -1305,7 +1283,7 @@ mod tests {
     #[maybe_async::test]
     async fn test_table() {
         let (t, _) = create_sst_table("key", 10000).await;
-        let mut it = t.new_iterator(false, true).await;
+        let mut it = t.new_iterator(false, true);
         let mut kid = 1010_usize;
         let seek = get_test_key("key", kid);
         it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
@@ -1332,7 +1310,7 @@ mod tests {
     async fn test_iterate_back_and_forth() {
         let (t, _) = create_sst_table("key", 10000).await;
         let seek = get_test_key("key", 1010);
-        let mut it = t.new_iterator(false, true).await;
+        let mut it = t.new_iterator(false, true);
         it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
         assert!(it.valid());
         assert_eq!(it.key().deref(), seek.as_bytes());
@@ -1371,7 +1349,7 @@ mod tests {
         let num = 4000;
         let kvs = generate_key_values("key", num);
         let (t, all_cnt) = create_multi_version_sst(&kvs).await;
-        let mut it = t.new_iterator(false, true).await;
+        let mut it = t.new_iterator(false, true);
         let mut it_cnt = 0;
         let mut last_key = BytesMut::new();
         it.rewind().await;
@@ -1407,7 +1385,7 @@ mod tests {
                 assert!(val.version <= ver);
             }
         }
-        let mut rev_it = t.new_iterator(true, true).await;
+        let mut rev_it = t.new_iterator(true, true);
         last_key.truncate(0);
         rev_it.rewind().await;
         while rev_it.valid() {
@@ -1434,7 +1412,7 @@ mod tests {
     async fn test_uni_iterator() {
         let (t, _) = create_sst_table("key", 10000).await;
         {
-            let mut it = t.new_iterator(false, true).await;
+            let mut it = t.new_iterator(false, true);
             let mut cnt = 0;
             it.rewind().await;
             while it.valid() {
@@ -1447,7 +1425,7 @@ mod tests {
             assert_eq!(cnt, 10000);
         }
         {
-            let mut it = t.new_iterator(true, true).await;
+            let mut it = t.new_iterator(true, true);
             let mut cnt = 0;
             it.rewind().await;
             while it.valid() {
@@ -1465,7 +1443,7 @@ mod tests {
     async fn test_reset_old_block_iter() {
         let kvs = generate_key_values("key", 10);
         let (t, _) = create_multi_version_sst(&kvs).await;
-        let mut it = t.new_iterator(false, true).await;
+        let mut it = t.new_iterator(false, true);
 
         for (k, _) in kvs {
             it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
@@ -1486,7 +1464,7 @@ mod tests {
         // No old version.
         {
             let (t, _) = create_sst_table_async("key", 10).await;
-            let mut it = t.new_iterator_async(false, true).await;
+            let mut it = t.new_iterator(false, true);
             it.rewind_async().await;
             assert!(it.is_next_version_sync());
             assert!(!next_version_async!(it));
@@ -1496,7 +1474,7 @@ mod tests {
         {
             let kvs = generate_key_values("key", 10);
             let (t, _) = create_multi_version_sst_async(&kvs).await;
-            let mut it = t.new_iterator_async(false, true).await;
+            let mut it = t.new_iterator(false, true);
             it.rewind_async().await;
             while next_version_async!(it) {}
             assert!(it.is_next_version_sync());

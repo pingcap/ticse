@@ -173,22 +173,20 @@ impl TableMeta {
     ) -> Result<(Bytes /* footer_data */, u64 /* meta_size */)> {
         let file_key = Self::local_filename(file_id);
 
-        let Some(meta_size) = store.size(file_id, &file_key)? else {
-            return Err(Error::IaMgr(format!("meta not found: {file_id}")));
-        };
+        let meta_size = store
+            .size(file_id, &file_key)?
+            .ok_or_else(|| Error::IaMgr(format!("{file_id} meta not found")))?;
 
         let footer_size = ftype.footer_size() as u64;
-        if meta_size < footer_size {
-            error!("read footer: invalid meta size";
-                "file_id" => file_id, "ftype" => ?ftype, "meta_size" => meta_size, "footer_size" => footer_size);
-            return Err(Error::IaMgr("read footer: invalid meta size".to_string()));
-        }
+        let footer_off = meta_size.checked_sub(footer_size).ok_or_else(|| {
+            error!("{} read footer: invalid meta size", file_id;
+                "ftype" => ?ftype, "meta_size" => meta_size, "footer_size" => footer_size);
+            Error::IaMgr(format!("{file_id} read footer: invalid meta size"))
+        })?;
 
-        let Some(footer_data) =
-            store.read(file_id, &file_key, meta_size - footer_size, meta_size)?
-        else {
-            return Err(Error::IaMgr(format!("meta not found: {file_id}")));
-        };
+        let footer_data = store
+            .read(file_id, &file_key, footer_off, meta_size)?
+            .ok_or_else(|| Error::IaMgr(format!("{file_id} meta not found")))?;
         Ok((footer_data, meta_size))
     }
 
@@ -201,7 +199,7 @@ impl TableMeta {
         let end_off = off + length as u64;
         store
             .read(file_id, &Self::local_filename(file_id), off, end_off)?
-            .ok_or_else(|| Error::IaMgr(format!("meta not found: {file_id}")))
+            .ok_or_else(|| Error::IaMgr(format!("{file_id} meta not found")))
     }
 
     pub(crate) async fn save_to_local(

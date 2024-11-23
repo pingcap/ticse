@@ -221,8 +221,7 @@ impl IaManager {
         for &(file_id, ftype, table_meta_off) in files {
             if self
                 .meta_store
-                .exists_async(file_id, &TableMeta::local_filename(file_id))
-                .await
+                .exists(file_id, &TableMeta::local_filename(file_id))
             {
                 continue;
             }
@@ -234,13 +233,14 @@ impl IaManager {
                     .await?;
 
                 if table_meta_off + table_meta.len() as u64 != file_size {
-                    error!("prepare metas: invalid file size";
-                        "id" => file_id,
+                    error!("{} prepare metas: invalid file size", file_id;
                         "ftype" => ?ftype,
                         "table_meta_off" => table_meta_off,
                         "table_meta.len" => table_meta.len(),
                         "file_size" => file_size);
-                    return Err(Error::IaMgr("prepare metas: invalid file size".to_string()));
+                    return Err(Error::IaMgr(format!(
+                        "{file_id} prepare meta: invalid file size"
+                    )));
                 }
 
                 TableMeta::save_to_local(mgr.meta_store.as_ref(), file_id, table_meta).await?;
@@ -250,7 +250,7 @@ impl IaManager {
             self.runtime.spawn(async move {
                 let res = task.await;
                 if let Err(err) = tx.send(res).await {
-                    warn!("prepare metas: send error"; "file_id" => file_id, "err" => ?err);
+                    warn!("{} prepare meta: send error", file_id; "err" => ?err);
                 }
             });
             msg_count += 1;
@@ -274,7 +274,7 @@ impl IaManager {
         if errs.is_empty() {
             Ok(())
         } else {
-            Err(Error::IaMgr(format!("prepare metas failed: {:?}", errs)))
+            Err(Error::IaMgr(format!("prepare metas: failed: {:?}", errs)))
         }
     }
 }
@@ -345,7 +345,7 @@ impl IaManagerCore {
 
         let start_time = Instant::now_coarse();
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at).await? {
+        if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at)? {
             debug!("read segment finished (cache hit)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
@@ -356,7 +356,7 @@ impl IaManagerCore {
             let _loading_guard = self.loading_segments.get_locked(ident.clone()).await;
 
             // Check cache again. Another thread may have filled the cache.
-            if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at).await? {
+            if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at)? {
                 debug!("read segment finished (cache hit)";
                     "ident" => %ident,
                     "elapsed" => ?start_time.saturating_elapsed());
@@ -402,7 +402,7 @@ impl IaManagerCore {
         Ok(self.s3fs.get_object(file_key, filename, opts).await?)
     }
 
-    async fn read_segment_from_cache(
+    fn read_segment_from_cache(
         &self,
         ident: &FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
@@ -413,7 +413,7 @@ impl IaManagerCore {
                 read_at.read_from_segment_bytes(ident, data);
                 Some(())
             }
-            FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at).await?,
+            FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at)?,
         };
 
         if res.is_some() {
@@ -423,20 +423,18 @@ impl IaManagerCore {
         Ok(res)
     }
 
-    async fn read_segment_from_local_store(
+    fn read_segment_from_local_store(
         &self,
         ident: &FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
-        self.main_store
-            .read_at_async(
-                ident.file_id,
-                &ident.local_filename(),
-                read_at.buf,
-                read_at.offset - ident.start_off,
-            )
-            .await
+        self.main_store.read_at(
+            ident.file_id,
+            &ident.local_filename(),
+            read_at.buf,
+            read_at.offset - ident.start_off,
+        )
     }
 
     pub(crate) fn read_meta_footer(
@@ -447,7 +445,7 @@ impl IaManagerCore {
         match TableMeta::read_footer_from_local(self.meta_store.as_ref(), file_id, ftype) {
             Ok(res) => Ok(res),
             Err(err) => {
-                error!("read meta footer: failed"; "file_id" => file_id, "err" => ?err);
+                error!("{} read meta footer: failed", file_id; "err" => ?err);
                 let _ = self.drop_meta_from_local(file_id);
                 Err(err)
             }
@@ -475,14 +473,11 @@ impl IaManagerCore {
         match TableMeta::drop_from_local(file_id, self.meta_store.as_ref()) {
             Ok(Some(())) => Ok(()),
             Ok(None) => {
-                warn!("drop meta: failed, not existed";
-                    "file_id" => file_id);
+                warn!("{} drop meta: failed, not existed", file_id);
                 Ok(())
             }
             Err(err) => {
-                warn!("drop meta: failed";
-                    "file_id" => file_id,
-                    "err" => ?err);
+                warn!("{} drop meta: failed", file_id; "err" => ?err);
                 Err(err)
             }
         }
@@ -617,13 +612,9 @@ impl SegmentDataContext {
     }
 
     #[inline]
-    pub(crate) async fn remove_from_main_store(
-        &self,
-        ident: &FileSegmentIdent,
-    ) -> Result<Option<()>> {
+    pub(crate) fn remove_from_main_store(&self, ident: &FileSegmentIdent) -> Result<Option<()>> {
         self.main_store
-            .remove_async(ident.file_id, &ident.local_filename())
-            .await
+            .remove(ident.file_id, &ident.local_filename())
     }
 
     #[inline]

@@ -14,9 +14,7 @@ use crate::{
     },
     table::{
         file::{File, MmapData},
-        search, sstable,
-        sstable::{MAGIC_NUMBER, MAGIC_NUMBER_SPLIT_L0},
-        Error, Result,
+        search, sstable, Error, Result,
     },
 };
 
@@ -47,8 +45,7 @@ impl IaFile {
         match ftype {
             FileType::Sst => Self::open_for_sst(id, ftype, mgr),
             _ => Err(Error::IaMgr(format!(
-                "file type not supported, file_id {}, ftype {:?}",
-                id, ftype,
+                "{id} open: file type not supported: {ftype:?}"
             ))),
         }
     }
@@ -57,10 +54,10 @@ impl IaFile {
         let (footer_data, meta_size) = mgr.read_meta_footer(id, ftype)?;
         let mut footer = sstable::Footer::default();
         footer.unmarshal(&footer_data);
-        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
-            error!("open for sst: invalid magic number"; "id" => id, "footer" => LogValue::value(&footer_data));
+        if !footer.is_match() {
+            error!("{} open for sst: footer not match", id; "footer" => LogValue::value(&footer_data));
             return Err(Error::IaMgr(
-                "open for sst: invalid magic number".to_string(),
+                format!("{id} open for sst: footer not match",),
             ));
         }
 
@@ -74,29 +71,51 @@ impl IaFile {
             segment_offsets: vec![],
             mgr,
         };
-        debug!("open for sst: {:?}", f);
 
-        let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
+        // Generate segment offsets.
+        {
+            let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
 
-        let idx_data = f.read_table_meta(footer.index_offset as u64, footer.index_len())?;
-        sstable::validate_checksum(&f, &idx_data, &footer)?;
-        let idx = sstable::Index::new(idx_data)?;
-        builder.add_from_sstable_idx(&idx, &footer);
+            let idx_data = f.read_table_meta(footer.index_offset as u64, footer.index_len())?;
+            sstable::validate_checksum(&f, &idx_data, &footer)?;
+            let idx = sstable::Index::new(idx_data)?;
+            builder.push_from_sstable_idx(&idx);
+            builder.checked_push_boundary(footer.data_len() as u64);
 
-        let old_idx_data =
-            f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
-        sstable::validate_checksum(&f, &old_idx_data, &footer)?;
-        let old_idx = sstable::Index::new(old_idx_data)?;
-        builder.add_from_sstable_idx(&old_idx, &footer);
+            let old_idx_data =
+                f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+            sstable::validate_checksum(&f, &old_idx_data, &footer)?;
+            let old_idx = sstable::Index::new(old_idx_data)?;
+            builder.push_from_sstable_idx(&old_idx);
+            builder.checked_push_boundary((footer.data_len() + footer.old_data_len()) as u64);
 
-        f.segment_offsets = builder.finish();
+            // For safety. Read across meta should not happen.
+            builder.checked_push_boundary(f.size);
+
+            f.segment_offsets = builder.finish();
+        }
+
+        debug!("{} open for sst: {:?}", id, f);
         Ok(f)
     }
 
     async fn read_range(&self, read_at: ReadAt<'_>) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
+
+        // Read across meta should not happen.
+        // But following process can still handle the read correctly.
+        debug_assert!(
+            end_off <= self.table_meta_off,
+            "{} read across meta, end {}, file {:?}",
+            self.id,
+            end_off,
+            self
+        );
+
+        // In most condition there should be only one segment. But we still be able to
+        // handle more segments for corner case and test cases.
         let mut segments = self.split_to_segments(start_off, end_off)?;
-        debug!("read range"; "start_off" => start_off, "end_off" => end_off, "segments" => ?segments);
+        debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "segments" => ?segments);
         if segments.len() == 1 {
             self.mgr
                 .read_segment(segments.pop().unwrap(), self.ftype, read_at)
@@ -109,39 +128,7 @@ impl IaFile {
     }
 
     fn split_to_segments(&self, start_off: u64, end_off: u64) -> Result<Vec<FileSegmentIdent>> {
-        if self.segment_offsets.is_empty() {
-            return Err(Error::IaMgr("segment offsets is empty".to_string()));
-        }
-        let segment_len = self.segment_offsets.len();
-        if end_off <= start_off
-            || start_off < self.segment_offsets[0]
-            || self.segment_offsets[segment_len - 1] < end_off
-        {
-            return Err(Error::IaMgr(format!(
-                "read offset out of range: start {}, end {}",
-                start_off, end_off
-            )));
-        }
-
-        let mut pos = search(segment_len, |i| start_off < self.segment_offsets[i]) - 1;
-        let mut segments = vec![FileSegmentIdent {
-            file_id: self.id,
-            start_off: self.segment_offsets[pos],
-            end_off: self.segment_offsets[pos + 1],
-        }];
-
-        // In most condition there should be only one segment. But we still be able to
-        // handle more segment for corner case as well as test cases.
-        while self.segment_offsets[pos + 1] < end_off {
-            pos += 1;
-            segments.push(FileSegmentIdent {
-                file_id: self.id,
-                start_off: self.segment_offsets[pos],
-                end_off: self.segment_offsets[pos + 1],
-            })
-        }
-
-        Ok(segments)
+        split_to_segments(self.id, &self.segment_offsets, start_off, end_off)
     }
 }
 
@@ -169,9 +156,11 @@ impl File for IaFile {
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
         if off < self.table_meta_off || off + length as u64 > self.size {
+            error!("{} read table meta: out of range", self.id;
+                "off" => off, "length" => length, "file" => ?self);
             return Err(Error::IaMgr(format!(
-                "invalid offset or length, off {}, length {}, file_id {}, table_meta_off {}, file_size {}",
-                off, length, self.id, self.table_meta_off, self.size,
+                "{} read table meta: out of range",
+                self.id
             )));
         }
         self.mgr
@@ -207,43 +196,123 @@ impl File for IaFile {
 }
 
 struct SegmentOffsetsBuilder {
-    cur_off: Option<u64>,
-    offsets: Vec<u64>,
     segment_size: u64,
+    offsets: Vec<u64>,
+    last_off: u64,
 }
 
 impl SegmentOffsetsBuilder {
     fn new(segment_size: u64) -> Self {
+        debug_assert!(segment_size > 0);
         Self {
-            cur_off: None,
-            offsets: vec![],
             segment_size,
+            offsets: vec![0],
+            last_off: 0,
         }
     }
 
-    fn add_block_off(&mut self, off: u64) {
-        if self
-            .cur_off
-            .map_or(true, |cur_off| off >= cur_off + self.segment_size)
-        {
-            self.add_boundary(off);
+    fn push_block_off(&mut self, off: u64) {
+        if off >= self.last_off + self.segment_size {
+            self.push_boundary_inner(off);
         }
     }
 
-    fn add_boundary(&mut self, off: u64) {
+    fn checked_push_boundary(&mut self, off: u64) {
+        if off > self.last_off {
+            self.push_boundary_inner(off);
+        }
+    }
+
+    fn push_boundary_inner(&mut self, off: u64) {
         self.offsets.push(off);
-        self.cur_off = Some(off);
+        self.last_off = off;
     }
 
-    fn add_from_sstable_idx(&mut self, idx: &sstable::Index, footer: &sstable::Footer) {
+    fn push_from_sstable_idx(&mut self, idx: &sstable::Index) {
         for pos in 0..idx.num_blocks() {
             let addr = idx.get_block_addr(pos);
-            self.add_block_off(addr.curr_off as u64);
+            self.push_block_off(addr.curr_off as u64);
         }
-        self.add_boundary(footer.data_len() as u64);
     }
 
     fn finish(self) -> Vec<u64> {
         self.offsets
+    }
+}
+
+fn split_to_segments(
+    file_id: u64,
+    segment_offsets: &[u64],
+    start_off: u64,
+    end_off: u64,
+) -> Result<Vec<FileSegmentIdent>> {
+    debug_assert!(!segment_offsets.is_empty());
+
+    let segment_len = segment_offsets.len();
+    if end_off <= start_off
+        || start_off < segment_offsets[0]
+        || segment_offsets[segment_len - 1] < end_off
+    {
+        return Err(Error::IaMgr(format!(
+            "{} read out of range: start {}, end {}",
+            file_id, start_off, end_off
+        )));
+    }
+
+    let mut pos = search(segment_len, |i| start_off < segment_offsets[i]) - 1;
+    let mut segments = vec![FileSegmentIdent {
+        file_id,
+        start_off: segment_offsets[pos],
+        end_off: segment_offsets[pos + 1],
+    }];
+
+    while segment_offsets[pos + 1] < end_off {
+        pos += 1;
+        segments.push(FileSegmentIdent {
+            file_id,
+            start_off: segment_offsets[pos],
+            end_off: segment_offsets[pos + 1],
+        })
+    }
+
+    Ok(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_to_segments() {
+        let segment_offsets = vec![0, 100, 200, 300];
+        let cases = vec![
+            // start_off, end_off, expected
+            (0, 1, vec![(0, 100)]),
+            (0, 100, vec![(0, 100)]),
+            (0, 101, vec![(0, 100), (100, 200)]),
+            (99, 100, vec![(0, 100)]),
+            (100, 101, vec![(100, 200)]),
+            (101, 102, vec![(100, 200)]),
+            (200, 300, vec![(200, 300)]),
+            (299, 300, vec![(200, 300)]),
+            (0, 300, vec![(0, 100), (100, 200), (200, 300)]),
+        ];
+        for (start, end, expected) in cases {
+            let expected = expected
+                .into_iter()
+                .map(|(start_off, end_off)| FileSegmentIdent {
+                    file_id: 1,
+                    start_off,
+                    end_off,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                split_to_segments(1, &segment_offsets, start, end).unwrap(),
+                expected,
+            );
+        }
+
+        split_to_segments(1, &segment_offsets, 0, 1000).unwrap_err();
+        split_to_segments(1, &segment_offsets, 1, 0).unwrap_err();
     }
 }

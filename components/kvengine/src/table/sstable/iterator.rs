@@ -223,8 +223,7 @@ impl fmt::Debug for TableIterator {
 }
 
 impl TableIterator {
-    #[maybe_async::both]
-    pub async fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
+    pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
         let idx = t.load_index();
         Self {
             t,

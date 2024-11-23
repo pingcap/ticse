@@ -73,13 +73,14 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
     let (mgr, user_data, ia_file) = runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
-        let (file_data, user_data, table_meta_off) = make_sstable(file_id, BLOCK_SIZE, 200, 4, 5);
-        // user_data: About 6 KiB.
+        // user_data: About 6.8 KiB.
+        let (file_data, user_data, table_meta_off) =
+            make_sstable(file_id, BLOCK_SIZE, 200, 7, 5, thread_rng().gen_ratio(1, 2));
         info!("make sstable"; "file size" => file_data.len(), "user data size" => user_data.len());
 
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
-            file_data.clone(),
+            file_data,
             format!("{}.{}", file_id, file_type.suffix()),
         )
         .await
@@ -162,7 +163,8 @@ fn test_init() {
             let mut files = Vec::with_capacity(10);
             for i in 1..10 {
                 let file_id = i as u64;
-                let (file_data, _, table_meta_off) = make_sstable(file_id, BLOCK_SIZE, 10, 4, 5);
+                let (file_data, _, table_meta_off) =
+                    make_sstable(file_id, BLOCK_SIZE, 10, 7, 5, false);
 
                 s3fs.put_object(
                     s3fs.file_key(file_id, file_type),
@@ -249,7 +251,8 @@ fn test_abnormal_local_file() {
     runtime.block_on(async move {
         let file_id = 42;
         let file_type = FileType::Sst;
-        let (file_data, user_data, table_meta_off) = make_sstable(file_id, BLOCK_SIZE, 10, 4, 5);
+        let (file_data, user_data, table_meta_off) =
+            make_sstable(file_id, BLOCK_SIZE, 10, 7, 5, false);
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
             file_data,
@@ -280,13 +283,12 @@ fn test_abnormal_local_file() {
         {
             let footer_store = LocalFileStore::new(local_path.join(METAS_SUB_DIR));
             footer_store
-                .remove_async(file_id, &TableMeta::local_filename(file_id))
-                .await
+                .remove(file_id, &TableMeta::local_filename(file_id))
                 .unwrap();
 
             let main_store = LocalFileStore::new(local_path.join(SEGMENTS_SUB_DIR));
             main_store
-                .remove_async(
+                .remove(
                     file_id,
                     &FileSegmentIdent {
                         file_id,
@@ -295,7 +297,6 @@ fn test_abnormal_local_file() {
                     }
                     .local_filename(),
                 )
-                .await
                 .unwrap();
         }
 
@@ -323,12 +324,14 @@ fn make_sstable(
     n: usize,
     key_len: usize,
     val_len: usize,
+    multi_ver: bool,
 ) -> (
     Bytes, // file_data
     Bytes, // user_data
     u64,   // meta_off
 ) {
     let mut rng = thread_rng();
+
     let mut builder = sstable::Builder::new(
         file_id,
         block_size,
@@ -337,14 +340,22 @@ fn make_sstable(
         ChecksumType::default(),
         None,
     );
-    let mut key = vec![0; key_len];
     let mut val = vec![0; val_len];
+    let mut ver = n as u64;
+    let mut i = 0;
     for _ in 0..n {
-        rng.fill_bytes(key.as_mut_slice());
+        let key = format!("{:0key_len$}", i).into_bytes();
         rng.fill_bytes(val.as_mut_slice());
-        let value_buf = Value::encode_buf(0u8, &[0], 0, &val);
+        let value_buf = Value::encode_buf(0u8, &[0], ver, &val);
         let value = Value::decode(&value_buf);
         builder.add(InnerKey::from_inner_buf(&key), &value, None);
+
+        if multi_ver && rng.gen_ratio(1, 4) {
+            ver -= 1;
+        } else {
+            i += 1;
+            ver = n as u64;
+        }
     }
 
     let mut buf = Vec::with_capacity(builder.estimated_size());
