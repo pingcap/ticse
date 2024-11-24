@@ -11,7 +11,7 @@ use std::{
 use api_version::ApiV2;
 use bytes::Buf;
 use dashmap::DashMap;
-use futures::{future::ok, TryStreamExt};
+use futures::{executor::block_on, future::ok, TryStreamExt};
 use hyper::Body;
 use kvengine::{
     dfs,
@@ -19,8 +19,8 @@ use kvengine::{
     table::{
         columnar,
         columnar::{
-            build_schema_file, new_int_handle_column_info, new_txn_id_column_info,
-            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
+            build_schema_file, new_int_handle_column_info, new_version_column_info,
+            ColumnarFilterReader, Schema, SchemaBuf,
         },
         sstable::BlockCache,
     },
@@ -181,9 +181,7 @@ fn test_covert_row_to_columnar() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let table_id = table_ids[1];
     let schemas = build_schemas(vec![table_id]);
-    let mut schema_buf = schemas[0].to_schema_buf();
-    schema_buf.txn_id_column = None;
-    let schema = Schema::new(schema_buf);
+    let schema = schemas[0].clone();
     let schema_version = 10;
     let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let schema_file_id = 100;
@@ -265,9 +263,9 @@ fn test_covert_row_to_columnar() {
     let mut columnar_reader = snap_access
         .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
         .unwrap();
-    columnar_reader.set_int_handle_range(0, Some(190)).unwrap();
+    block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
-    let read_rows = columnar_reader.read_block(&mut block, 200).unwrap();
+    let read_rows = block_on(columnar_reader.read_block(&mut block, 200)).unwrap();
     assert_eq!(read_rows, 190);
     for i in 0..read_rows {
         let handle = block.get_handle_buf().get_int_handle_value(i);
@@ -303,8 +301,6 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let table_id = table_ids[1];
     let schemas = build_schemas(vec![table_id]);
-    let mut schema_buf = schemas[0].to_schema_buf();
-    schema_buf.txn_id_column = None;
     let schema_version = 10;
     let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let schema_file_id = 100;
@@ -486,9 +482,7 @@ fn test_region_merge_with_columnar() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let table_id = table_ids[1];
     let schemas = build_schemas(vec![table_id]);
-    let mut schema_buf = schemas[0].to_schema_buf();
-    schema_buf.txn_id_column = None;
-    let schema = Schema::new(schema_buf);
+    let schema = schemas[0].clone();
     let schema_version = 10;
     let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
     let schema_file_id = 100;
@@ -584,9 +578,9 @@ fn test_region_merge_with_columnar() {
     let mut columnar_reader = snap_access
         .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
         .unwrap();
-    columnar_reader.set_int_handle_range(0, Some(190)).unwrap();
+    block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
-    let read_rows = columnar_reader.read_block(&mut block, 200).unwrap();
+    let read_rows = block_on(columnar_reader.read_block(&mut block, 200)).unwrap();
     assert_eq!(read_rows, 190);
     for i in 0..read_rows {
         let handle = block.get_handle_buf().get_int_handle_value(i);
@@ -637,7 +631,6 @@ fn build_schemas(table_ids: Vec<i64>) -> Vec<Schema> {
             table_id: columnar_table_id,
             handle_column: new_int_handle_column_info(),
             version_column: new_version_column_info(),
-            txn_id_column: Some(new_txn_id_column_info()),
             columns: vec![c1, c2],
             pk_col_ids: vec![],
             vector_indexes: vec![],
