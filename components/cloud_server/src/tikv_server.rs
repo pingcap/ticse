@@ -378,12 +378,10 @@ impl TikvServer {
     fn run_prometheus_push(&mut self) {
         let interval = self.config.server.push_metrics_interval;
         let push_addr = self.config.server.push_metrics_addr.clone();
-        let pod_name = std::env::var("HOSTNAME").unwrap_or_default();
-
-        self.background_worker.remote().spawn(async move {
-            let mut interval = tokio::time::interval(interval.0);
-            loop {
-                interval.tick().await;
+        let pod_name = std::env::var("HOSTNAME").unwrap_or("unknown".to_owned());
+        info!("start to push metrics to prometheus");
+        self.background_worker
+            .spawn_interval_task(interval.0, move || {
                 let res = prometheus::push_collector(
                     "tikv-server",
                     labels! {"pod".to_owned() => pod_name.clone()},
@@ -395,8 +393,7 @@ impl TikvServer {
                 if let Err(e) = res {
                     error!("failed to push metrics to prometheus: {}", e);
                 }
-            }
-        })
+            });
     }
 
     /// Initialize and check the config

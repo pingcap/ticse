@@ -148,6 +148,7 @@ fn main() {
         .arg(
             Arg::with_name("push-metrics-addr")
                 .long("push-metrics-addr")
+                .value_name("ADDR")
                 .help("Sets Prometheus Pushgateway address")
                 .long_help(
                     "Sets push address to the Prometheus Pushgateway, \
