@@ -318,7 +318,7 @@ fn start_server(
                 tokio::time::sleep(interval).await;
                 let res = prometheus::push_collector(
                     "tikv-worker",
-                    labels! {"pod".to_owned() => pod_name.clone()},
+                    labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => "tikv".to_owned()},
                     &push_metrics_addr,
                     vec![Box::new(LOAD_DATA_WRU_COST_COUNTER.clone())
                         as Box<dyn prometheus::core::Collector>],

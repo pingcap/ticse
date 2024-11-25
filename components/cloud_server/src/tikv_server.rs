@@ -384,7 +384,7 @@ impl TikvServer {
             .spawn_interval_task(interval.0, move || {
                 let res = prometheus::push_collector(
                     "tikv-server",
-                    labels! {"pod".to_owned() => pod_name.clone()},
+                    labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => "tikv".to_owned()},
                     &push_addr,
                     vec![Box::new(STORE_SIZE_GAUGE_VEC.clone())
                         as Box<dyn prometheus::core::Collector>],
