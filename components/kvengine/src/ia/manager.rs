@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp, ops,
+    ops,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -13,17 +13,14 @@ use std::{
 use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use engine_traits::GetObjectOptions;
-use futures::future::try_join_all;
 use tikv_util::time::Instant;
-use tokio::sync::mpsc;
 
 use crate::{
     dfs::{Dfs, FileType, S3Fs},
     ia::{
-        ia_file::IaFile,
         queue::S3FifoHandle,
         types::{
-            FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap, TableMeta,
+            FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap,
             FILE_SEGMENT_DATA_IN_MEMORY,
         },
         util::{new_local_store, LocalStore},
@@ -33,7 +30,6 @@ use crate::{
 };
 
 pub const SEGMENTS_SUB_DIR: &str = "segment";
-pub const METAS_SUB_DIR: &str = "meta";
 
 pub(crate) struct ReadAt<'a> {
     buf: &'a mut [u8],
@@ -128,24 +124,19 @@ impl IaManager {
             main_store: main_store.clone(),
         };
 
-        let meta_store =
-            new_local_store(opts.main_queue.path.as_ref().map(|x| x.join(METAS_SUB_DIR)));
-
         let fifo = S3FifoHandle::new(
             opts.small_queue.cap,
             opts.main_queue.cap,
             opts.segment_size,
             opts.freq_update_interval,
-            runtime.clone(),
+            runtime,
             segment_data_ctx,
         );
 
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
             s3fs,
-            runtime,
             main_store,
-            meta_store,
             loading_segments: Default::default(),
             segments,
             fifo,
@@ -157,134 +148,12 @@ impl IaManager {
         mgr.init().await?;
         Ok(mgr)
     }
-
-    pub fn open_file(&self, file_id: u64, ftype: FileType) -> Result<IaFile> {
-        IaFile::open(file_id, ftype, self.clone())
-    }
-
-    pub(crate) async fn read_from_multi_segments(
-        &self,
-        ftype: FileType,
-        start_off: u64,
-        end_off: u64,
-        segments: Vec<FileSegmentIdent>,
-        read_at: ReadAt<'_>,
-    ) -> Result<()> {
-        let segments_len = segments.len();
-        let mut handles = Vec::with_capacity(segments_len);
-
-        debug!("read_from_multi_segments"; "start_off" => start_off, "end_off" => end_off, "segments" => ?segments);
-        for (idx, ident) in segments.into_iter().enumerate() {
-            let seg_start_off = if idx == 0 { start_off } else { ident.start_off };
-            let seg_end_off = if idx == segments_len - 1 {
-                end_off
-            } else {
-                ident.end_off
-            };
-
-            // We do not limit concurrency here as the segment size should be larger
-            // than block size of file, so there are at most 2 segments.
-            let mgr = self.clone();
-            handles.push(self.runtime.spawn(async move {
-                let mut buf = vec![0; (seg_end_off - seg_start_off) as usize];
-                let read_at = ReadAt::new(buf.as_mut_slice(), seg_start_off);
-                mgr.read_segment(ident, ftype, read_at).await.map(|()| buf)
-            }));
-        }
-
-        let mut buf = read_at.buf;
-        for seg_slice in try_join_all(handles)
-            .await
-            .map_err(|e| Error::IaMgr(format!("read from multi segments: failed: {e:?}")))?
-        {
-            let seg_slice = seg_slice?;
-            let (left, right) = buf.split_at_mut(seg_slice.len());
-            left.copy_from_slice(&seg_slice);
-            buf = right;
-        }
-        debug_assert!(buf.is_empty());
-        Ok(())
-    }
-
-    pub async fn prepare_metas(
-        &self,
-        files: &[(
-            u64, // file_id
-            FileType,
-            u64, // table_meta_off
-        )],
-        concurrency: usize,
-    ) -> Result<()> {
-        let (tx, mut rx) = mpsc::channel(cmp::min(concurrency, files.len()));
-        let mut errs: Vec<Error> = vec![];
-        let mut msg_count: usize = 0;
-        for &(file_id, ftype, table_meta_off) in files {
-            if self
-                .meta_store
-                .exists(file_id, &TableMeta::local_filename(file_id))
-            {
-                continue;
-            }
-
-            let mgr = self.clone();
-            let task = async move {
-                let (table_meta, file_size) = mgr
-                    .read_table_meta_from_remote(file_id, ftype, table_meta_off)
-                    .await?;
-
-                if table_meta_off + table_meta.len() as u64 != file_size {
-                    error!("{} prepare metas: invalid file size", file_id;
-                        "ftype" => ?ftype,
-                        "table_meta_off" => table_meta_off,
-                        "table_meta.len" => table_meta.len(),
-                        "file_size" => file_size);
-                    return Err(Error::IaMgr(format!(
-                        "{file_id} prepare meta: invalid file size"
-                    )));
-                }
-
-                TableMeta::save_to_local(mgr.meta_store.as_ref(), file_id, table_meta).await?;
-                Ok(())
-            };
-            let tx = tx.clone();
-            self.runtime.spawn(async move {
-                let res = task.await;
-                if let Err(err) = tx.send(res).await {
-                    warn!("{} prepare meta: send error", file_id; "err" => ?err);
-                }
-            });
-            msg_count += 1;
-
-            if msg_count >= concurrency {
-                let res = rx.recv().await.unwrap();
-                if let Err(err) = res {
-                    errs.push(err);
-                }
-                msg_count -= 1;
-            }
-        }
-
-        for _ in 0..msg_count {
-            let res = rx.recv().await.unwrap();
-            if let Err(err) = res {
-                errs.push(err);
-            }
-        }
-
-        if errs.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::IaMgr(format!("prepare metas: failed: {:?}", errs)))
-        }
-    }
 }
 
 pub struct IaManagerCore {
     segment_size: i64,
     s3fs: S3Fs,
-    runtime: tokio::runtime::Handle,
     main_store: Arc<dyn LocalStore>,
-    meta_store: Arc<dyn LocalStore>,
 
     loading_segments: GuardMap<FileSegmentIdent, ()>,
     segments: Arc<LocalSegmentMap>,
@@ -300,8 +169,6 @@ impl IaManagerCore {
     }
 
     async fn init(&self) -> Result<()> {
-        self.meta_store.init().await?;
-
         self.main_store.init().await?;
         let mut entries = self.main_store.scan().await?;
         if let Some(segments) = entries.remove("seg") {
@@ -435,71 +302,6 @@ impl IaManagerCore {
             read_at.buf,
             read_at.offset - ident.start_off,
         )
-    }
-
-    pub(crate) fn read_meta_footer(
-        &self,
-        file_id: u64,
-        ftype: FileType,
-    ) -> Result<(Bytes /* table_footer_data */, u64 /* meta_size */)> {
-        match TableMeta::read_footer_from_local(self.meta_store.as_ref(), file_id, ftype) {
-            Ok(res) => Ok(res),
-            Err(err) => {
-                error!("{} read meta footer: failed", file_id; "err" => ?err);
-                let _ = self.drop_meta_from_local(file_id);
-                Err(err)
-            }
-        }
-    }
-
-    /// `off` is the offset of file.
-    pub(crate) fn read_meta_range(
-        &self,
-        file_id: u64,
-        table_meta_off: u64,
-        off: u64,
-        length: usize,
-    ) -> Result<Bytes> {
-        TableMeta::read_table_meta_from_local(
-            self.meta_store.as_ref(),
-            file_id,
-            off - table_meta_off,
-            length,
-        )
-    }
-
-    /// Use when meet error on opening/reading local meta.
-    fn drop_meta_from_local(&self, file_id: u64) -> Result<()> {
-        match TableMeta::drop_from_local(file_id, self.meta_store.as_ref()) {
-            Ok(Some(())) => Ok(()),
-            Ok(None) => {
-                warn!("{} drop meta: failed, not existed", file_id);
-                Ok(())
-            }
-            Err(err) => {
-                warn!("{} drop meta: failed", file_id; "err" => ?err);
-                Err(err)
-            }
-        }
-    }
-
-    async fn read_table_meta_from_remote(
-        &self,
-        file_id: u64,
-        ftype: FileType,
-        table_meta_off: u64,
-    ) -> Result<(Bytes, u64 /* file_size */)> {
-        let opts = GetObjectOptions {
-            start_off: Some(table_meta_off),
-            end_off: None,
-        };
-        let file_key = self.s3fs.file_key(file_id, ftype);
-        let filename = format!("{}.{}.meta", file_id, ftype.suffix());
-        let (table_meta, file_size) = self
-            .s3fs
-            .get_object_ext(file_key, filename, opts, true)
-            .await?;
-        Ok((table_meta, file_size.unwrap()))
     }
 
     pub fn cache_hit_rate(&self) -> f64 {

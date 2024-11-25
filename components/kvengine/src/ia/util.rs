@@ -43,13 +43,7 @@ pub trait LocalStore: Send + Sync {
 
     fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Option<Bytes>>;
 
-    fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>>;
-
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
-
-    fn exists(&self, file_id: u64, key: &str) -> bool;
-
-    fn size(&self, file_id: u64, key: &str) -> Result<Option<u64>>;
 }
 
 pub fn new_local_store(path: Option<PathBuf>) -> Arc<dyn LocalStore> {
@@ -167,30 +161,10 @@ impl LocalStore for LocalFileStore {
         Ok(Some(Bytes::from(buf)))
     }
 
-    fn read_all(&self, file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
-        let path = self.dir.join(key);
-        let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
-        f.read_to_end(buf)
-            .table_ctx(file_id, format!("read_to_end.{key}"))?;
-        Ok(Some(()))
-    }
-
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
         let path = self.dir.join(key);
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
-    }
-
-    fn exists(&self, _file_id: u64, key: &str) -> bool {
-        let path = self.dir.join(key);
-        std::fs::metadata(path).is_ok_and(|m| m.is_file())
-    }
-
-    fn size(&self, file_id: u64, key: &str) -> Result<Option<u64>> {
-        let path = self.dir.join(key);
-        let metadata =
-            try_fs!(std::fs::metadata(path)).table_ctx(file_id, format!("metadata.{key}"))?;
-        Ok(Some(metadata.len()))
     }
 }
 
@@ -257,24 +231,8 @@ impl LocalStore for LocalMemoryStore {
         )))
     }
 
-    fn read_all(&self, _file_id: u64, key: &str, buf: &mut Vec<u8>) -> Result<Option<()>> {
-        let data = try_some!(self.get(key));
-        buf.extend_from_slice(&data);
-        Ok(Some(()))
-    }
-
     fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
         Ok(self.m.remove(key).map(|_| ()))
-    }
-
-    fn exists(&self, _file_id: u64, key: &str) -> bool {
-        self.m.contains_key(key)
-    }
-
-    fn size(&self, _file_id: u64, key: &str) -> Result<Option<u64>> {
-        Ok(Some(try_some!(
-            self.m.get(key).map(|r| r.value().len() as u64)
-        )))
     }
 }
 

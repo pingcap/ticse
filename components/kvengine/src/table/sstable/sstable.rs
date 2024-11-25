@@ -866,7 +866,7 @@ impl quick_cache::Weighter<BlockCacheKey, Bytes> for BlockWeighter {
     }
 }
 
-pub(crate) fn validate_checksum(file: &dyn File, data: &[u8], footer: &Footer) -> Result<()> {
+fn validate_checksum(file: &dyn File, data: &[u8], footer: &Footer) -> Result<()> {
     if data.len() < 4 {
         return Err(table::Error::InvalidChecksum(String::from(
             "data is too short",
@@ -892,7 +892,7 @@ pub(crate) fn validate_checksum(file: &dyn File, data: &[u8], footer: &Footer) -
 }
 
 #[inline]
-fn validate_checksum_with_fix(
+pub(crate) fn validate_checksum_with_fix(
     data: &[u8],
     footer: &Footer,
     file: &dyn File,

@@ -1,29 +1,41 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::fmt;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
 
 use crate::{
+    dfs,
     dfs::FileType,
     ia::{
         manager::{IaManager, ReadAt},
         types::FileSegmentIdent,
     },
+    new_columnar_filename, new_sst_filename,
     table::{
-        file::{File, MmapData},
-        search, sstable, Error, Result,
+        file::{File, LocalFile, MmapData},
+        search, sstable,
+        sstable::SsTable,
+        Error, Result,
     },
 };
 
+const TABLE_META_LOCAL_FILE_SUFFIX: &str = ".meta";
+
+#[derive(Clone)]
 pub struct IaFile {
     pub(crate) id: u64,
     pub(crate) size: u64,
     pub(crate) ftype: FileType,
     pub(crate) table_meta_off: u64,
     pub(crate) segment_offsets: Vec<u64>,
+    pub(crate) table_meta_file: Arc<dyn File>,
     pub(crate) mgr: IaManager,
 }
 
@@ -40,27 +52,52 @@ impl fmt::Debug for IaFile {
 }
 
 impl IaFile {
-    pub fn open(id: u64, ftype: FileType, mgr: IaManager) -> Result<Self> {
+    pub fn open(id: u64, ftype: FileType, data_dir: &Path, mgr: IaManager) -> Result<Self> {
+        // mtime is set during prepare.
+        let table_meta_file =
+            LocalFile::open(id, &table_meta_file_local_path(id, ftype, data_dir), false).map_err(
+                |err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)),
+            )?;
+        Self::open_with_table_meta(id, ftype, Arc::new(table_meta_file), mgr)
+    }
+
+    pub fn open_with_table_meta(
+        id: u64,
+        ftype: FileType,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+    ) -> Result<Self> {
         // TODO: support columnar.
         match ftype {
-            FileType::Sst => Self::open_for_sst(id, ftype, mgr),
+            FileType::Sst => Self::open_for_sst(id, ftype, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {ftype:?}"
             ))),
         }
     }
 
-    fn open_for_sst(id: u64, ftype: FileType, mgr: IaManager) -> Result<Self> {
-        let (footer_data, meta_size) = mgr.read_meta_footer(id, ftype)?;
+    fn open_for_sst(
+        id: u64,
+        ftype: FileType,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+    ) -> Result<Self> {
+        let footer_data = table_meta_file.read_footer(SsTable::footer_size())?;
         let mut footer = sstable::Footer::default();
         footer.unmarshal(&footer_data);
         if !footer.is_match() {
             error!("{} open for sst: footer not match", id; "footer" => LogValue::value(&footer_data));
+            if let Some(path) = table_meta_file.path() {
+                if let Err(err) = std::fs::remove_file(path) {
+                    warn!("{} open for sst: remove interrupted meta file: failed", id; "err" => ?err);
+                }
+            }
             return Err(Error::IaMgr(
                 format!("{id} open for sst: footer not match",),
             ));
         }
 
+        let meta_size = table_meta_file.size();
         let segment_size = mgr.segment_size();
         let table_meta_off = footer.index_offset as u64;
         let mut f = Self {
@@ -69,6 +106,7 @@ impl IaFile {
             ftype,
             table_meta_off,
             segment_offsets: vec![],
+            table_meta_file: table_meta_file.clone(),
             mgr,
         };
 
@@ -77,20 +115,30 @@ impl IaFile {
             let mut builder = SegmentOffsetsBuilder::new(segment_size as u64);
 
             let idx_data = f.read_table_meta(footer.index_offset as u64, footer.index_len())?;
-            sstable::validate_checksum(&f, &idx_data, &footer)?;
+            sstable::validate_checksum_with_fix(
+                &idx_data,
+                &footer,
+                table_meta_file.as_ref(),
+                None,
+            )?;
             let idx = sstable::Index::new(idx_data)?;
             builder.push_from_sstable_idx(&idx);
-            builder.checked_push_boundary(footer.data_len() as u64);
+            builder.push_boundary(footer.data_len() as u64);
 
-            let old_idx_data =
-                f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
-            sstable::validate_checksum(&f, &old_idx_data, &footer)?;
-            let old_idx = sstable::Index::new(old_idx_data)?;
-            builder.push_from_sstable_idx(&old_idx);
-            builder.checked_push_boundary((footer.data_len() + footer.old_data_len()) as u64);
-
-            // For safety. Read across meta should not happen.
-            builder.checked_push_boundary(f.size);
+            if footer.old_data_len() > 0 {
+                debug_assert!(footer.old_index_len() > 0);
+                let old_idx_data =
+                    f.read_table_meta(footer.old_index_offset as u64, footer.old_index_len())?;
+                sstable::validate_checksum_with_fix(
+                    &old_idx_data,
+                    &footer,
+                    table_meta_file.as_ref(),
+                    None,
+                )?;
+                let old_idx = sstable::Index::new(old_idx_data)?;
+                builder.push_from_sstable_idx(&old_idx);
+                builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
+            }
 
             f.segment_offsets = builder.finish();
         }
@@ -112,23 +160,51 @@ impl IaFile {
             self
         );
 
-        // In most condition there should be only one segment. But we still be able to
-        // handle more segments for corner case and test cases.
-        let mut segments = self.split_to_segments(start_off, end_off)?;
-        debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "segments" => ?segments);
-        if segments.len() == 1 {
-            self.mgr
-                .read_segment(segments.pop().unwrap(), self.ftype, read_at)
-                .await
-        } else {
-            self.mgr
-                .read_from_multi_segments(self.ftype, start_off, end_off, segments, read_at)
-                .await
-        }
+        let ident = self.align_to_segment(start_off, end_off)?;
+        debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
+        self.mgr.read_segment(ident, self.ftype, read_at).await
     }
 
-    fn split_to_segments(&self, start_off: u64, end_off: u64) -> Result<Vec<FileSegmentIdent>> {
-        split_to_segments(self.id, &self.segment_offsets, start_off, end_off)
+    fn align_to_segment(&self, start_off: u64, end_off: u64) -> Result<FileSegmentIdent> {
+        align_to_segment(self.id, &self.segment_offsets, start_off, end_off)
+    }
+
+    /// Used for remote-cop scene.
+    pub async fn prepare_table_meta(
+        file_id: u64,
+        ftype: FileType,
+        table_meta_off: u64,
+        data_dir: &Path,
+        dfs: &dyn dfs::Dfs,
+    ) -> Result<Bytes> {
+        let local_path = table_meta_file_local_path(file_id, ftype, data_dir);
+        let table_meta_data = match tokio::fs::read(&local_path).await {
+            Ok(bytes) => {
+                if let Err(err) = filetime::set_file_mtime(&local_path, filetime::FileTime::now()) {
+                    warn!("{} prepare meta: set file mtime failed", file_id; "err" => ?err);
+                }
+                Bytes::from(bytes)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let opts = dfs::Options::default()
+                    .with_type(ftype)
+                    .with_start_off(table_meta_off);
+                let bytes = dfs.read_file(file_id, opts).await.map_err(|err| {
+                    Error::IaMgr(format!("{} prepare meta: failed: {:?}", file_id, err))
+                })?;
+                if let Err(err) = tokio::fs::write(local_path, &bytes).await {
+                    warn!("{} prepare meta: write failed", file_id; "err" => ?err);
+                }
+                bytes
+            }
+            Err(err) => {
+                return Err(Error::IaMgr(format!(
+                    "{} prepare meta: read failed: {:?}",
+                    file_id, err
+                )));
+            }
+        };
+        Ok(table_meta_data)
     }
 }
 
@@ -163,8 +239,7 @@ impl File for IaFile {
                 self.id
             )));
         }
-        self.mgr
-            .read_meta_range(self.id, self.table_meta_off, off, length)
+        self.table_meta_file.read(off - self.table_meta_off, length)
     }
 
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
@@ -213,17 +288,12 @@ impl SegmentOffsetsBuilder {
 
     fn push_block_off(&mut self, off: u64) {
         if off >= self.last_off + self.segment_size {
-            self.push_boundary_inner(off);
+            self.push_boundary(off);
         }
     }
 
-    fn checked_push_boundary(&mut self, off: u64) {
-        if off > self.last_off {
-            self.push_boundary_inner(off);
-        }
-    }
-
-    fn push_boundary_inner(&mut self, off: u64) {
+    fn push_boundary(&mut self, off: u64) {
+        debug_assert!(off > self.last_off);
         self.offsets.push(off);
         self.last_off = off;
     }
@@ -240,12 +310,12 @@ impl SegmentOffsetsBuilder {
     }
 }
 
-fn split_to_segments(
+fn align_to_segment(
     file_id: u64,
     segment_offsets: &[u64],
     start_off: u64,
     end_off: u64,
-) -> Result<Vec<FileSegmentIdent>> {
+) -> Result<FileSegmentIdent> {
     debug_assert!(!segment_offsets.is_empty());
 
     let segment_len = segment_offsets.len();
@@ -259,23 +329,119 @@ fn split_to_segments(
         )));
     }
 
-    let mut pos = search(segment_len, |i| start_off < segment_offsets[i]) - 1;
-    let mut segments = vec![FileSegmentIdent {
+    let pos = search(segment_len, |i| start_off < segment_offsets[i]) - 1;
+    if segment_offsets[pos + 1] < end_off {
+        return Err(Error::IaMgr(format!(
+            "{} read more than one segment: start {}, end {}",
+            file_id, start_off, end_off
+        )));
+    }
+
+    Ok(FileSegmentIdent {
         file_id,
         start_off: segment_offsets[pos],
         end_off: segment_offsets[pos + 1],
-    }];
+    })
+}
 
-    while segment_offsets[pos + 1] < end_off {
-        pos += 1;
-        segments.push(FileSegmentIdent {
-            file_id,
-            start_off: segment_offsets[pos],
-            end_off: segment_offsets[pos + 1],
+pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &Path) -> PathBuf {
+    match file_type {
+        FileType::Sst => data_dir.join(format!(
+            "{}{}",
+            new_sst_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
+        FileType::Columnar => data_dir.join(format!(
+            "{}{}",
+            new_columnar_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
+        _ => unimplemented!("file type not supported: {:?}", file_type),
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+impl IaFile {
+    pub async fn multi_read_async(&self, off: u64, length: usize) -> Result<Bytes> {
+        let mut segments = vec![];
+        let end_off = off + length as u64;
+        let mut seg_off = off;
+        while seg_off < end_off {
+            let ident = self.align_to_segment(seg_off, seg_off + 1)?;
+            seg_off = ident.end_off;
+            segments.push(ident);
+        }
+
+        Ok(if segments.len() == 1 {
+            self.read_async(off, length).await?
+        } else {
+            let mut bytes = BytesMut::with_capacity(length);
+            let segments_len = segments.len();
+            let mut handles = Vec::with_capacity(segments_len);
+            for (idx, ident) in segments.into_iter().enumerate() {
+                let seg_start_off = if idx == 0 { off } else { ident.start_off };
+                let seg_end_off = if idx == segments_len - 1 {
+                    end_off
+                } else {
+                    ident.end_off
+                };
+                let seg_len = seg_end_off - seg_start_off;
+                let ia_file = self.clone();
+                let task = async move { ia_file.read_async(seg_start_off, seg_len as usize).await };
+                handles.push(tokio::spawn(task));
+            }
+
+            let res = futures::future::try_join_all(handles).await.unwrap();
+            for r in res {
+                let r = r?;
+                bytes.extend_from_slice(&r);
+            }
+            bytes.freeze()
         })
     }
 
-    Ok(segments)
+    pub async fn multi_read_at_async(&self, mut buf: &mut [u8], off: u64) -> Result<()> {
+        let mut segments = vec![];
+        let end_off = off + buf.len() as u64;
+        let mut seg_off = off;
+        while seg_off < end_off {
+            let ident = self.align_to_segment(seg_off, seg_off + 1)?;
+            seg_off = ident.end_off;
+            segments.push(ident);
+        }
+
+        if segments.len() == 1 {
+            self.read_at_async(buf, off).await?;
+        } else {
+            let segments_len = segments.len();
+            let mut handles = Vec::with_capacity(segments_len);
+            for (idx, ident) in segments.into_iter().enumerate() {
+                let seg_start_off = if idx == 0 { off } else { ident.start_off };
+                let seg_end_off = if idx == segments_len - 1 {
+                    end_off
+                } else {
+                    ident.end_off
+                };
+                let seg_len = seg_end_off - seg_start_off;
+                let mut seg_buf = vec![0; seg_len as usize];
+                let ia_file = self.clone();
+                let task = async move {
+                    ia_file
+                        .read_at_async(seg_buf.as_mut_slice(), seg_start_off)
+                        .await
+                        .map(|()| seg_buf)
+                };
+                handles.push(tokio::spawn(task));
+            }
+
+            let res = futures::future::try_join_all(handles).await.unwrap();
+            for r in res {
+                let r = r?;
+                buf.put_slice(&r);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -283,36 +449,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_split_to_segments() {
+    fn test_align_to_segment() {
         let segment_offsets = vec![0, 100, 200, 300];
-        let cases = vec![
+        let cases = [
             // start_off, end_off, expected
-            (0, 1, vec![(0, 100)]),
-            (0, 100, vec![(0, 100)]),
-            (0, 101, vec![(0, 100), (100, 200)]),
-            (99, 100, vec![(0, 100)]),
-            (100, 101, vec![(100, 200)]),
-            (101, 102, vec![(100, 200)]),
-            (200, 300, vec![(200, 300)]),
-            (299, 300, vec![(200, 300)]),
-            (0, 300, vec![(0, 100), (100, 200), (200, 300)]),
+            (0, 1, Some((0, 100))),
+            (0, 100, Some((0, 100))),
+            (0, 101, None),
+            (99, 100, Some((0, 100))),
+            (100, 101, Some((100, 200))),
+            (101, 102, Some((100, 200))),
+            (200, 300, Some((200, 300))),
+            (299, 300, Some((200, 300))),
+            (0, 300, None),
+            (0, 1000, None),
+            (1, 0, None),
         ];
         for (start, end, expected) in cases {
-            let expected = expected
-                .into_iter()
-                .map(|(start_off, end_off)| FileSegmentIdent {
-                    file_id: 1,
-                    start_off,
-                    end_off,
-                })
-                .collect::<Vec<_>>();
+            let expected = expected.map(|(start_off, end_off)| FileSegmentIdent {
+                file_id: 1,
+                start_off,
+                end_off,
+            });
             assert_eq!(
-                split_to_segments(1, &segment_offsets, start, end).unwrap(),
+                align_to_segment(1, &segment_offsets, start, end).ok(),
                 expected,
             );
         }
-
-        split_to_segments(1, &segment_offsets, 0, 1000).unwrap_err();
-        split_to_segments(1, &segment_offsets, 1, 0).unwrap_err();
     }
 }

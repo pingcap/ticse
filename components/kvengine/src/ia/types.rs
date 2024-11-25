@@ -6,12 +6,6 @@ use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::{
-    dfs::FileType,
-    ia::util::LocalStore,
-    table::{Error, Result},
-};
-
 /// The identifier of a file segment.
 #[repr(C)]
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -163,68 +157,9 @@ where
     }
 }
 
-pub struct TableMeta {}
-
-impl TableMeta {
-    pub(crate) fn read_footer_from_local(
-        store: &dyn LocalStore,
-        file_id: u64,
-        ftype: FileType,
-    ) -> Result<(Bytes /* footer_data */, u64 /* meta_size */)> {
-        let file_key = Self::local_filename(file_id);
-
-        let meta_size = store
-            .size(file_id, &file_key)?
-            .ok_or_else(|| Error::IaMgr(format!("{file_id} meta not found")))?;
-
-        let footer_size = ftype.footer_size() as u64;
-        let footer_off = meta_size.checked_sub(footer_size).ok_or_else(|| {
-            error!("{} read footer: invalid meta size", file_id;
-                "ftype" => ?ftype, "meta_size" => meta_size, "footer_size" => footer_size);
-            Error::IaMgr(format!("{file_id} read footer: invalid meta size"))
-        })?;
-
-        let footer_data = store
-            .read(file_id, &file_key, footer_off, meta_size)?
-            .ok_or_else(|| Error::IaMgr(format!("{file_id} meta not found")))?;
-        Ok((footer_data, meta_size))
-    }
-
-    pub(crate) fn read_table_meta_from_local(
-        store: &dyn LocalStore,
-        file_id: u64,
-        off: u64,
-        length: usize,
-    ) -> Result<Bytes> {
-        let end_off = off + length as u64;
-        store
-            .read(file_id, &Self::local_filename(file_id), off, end_off)?
-            .ok_or_else(|| Error::IaMgr(format!("{file_id} meta not found")))
-    }
-
-    pub(crate) async fn save_to_local(
-        store: &dyn LocalStore,
-        file_id: u64,
-        table_meta_bytes: Bytes,
-    ) -> Result<()> {
-        store
-            .save(file_id, &Self::local_filename(file_id), table_meta_bytes)
-            .await
-    }
-
-    pub(crate) fn drop_from_local(file_id: u64, store: &dyn LocalStore) -> Result<Option<()>> {
-        store.remove(file_id, &Self::local_filename(file_id))
-    }
-
-    pub fn local_filename(file_id: u64) -> String {
-        format!("{}.meta", file_id)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ia::util::LocalMemoryStore;
 
     #[test]
     fn test_file_segment_ident() {
@@ -260,36 +195,5 @@ mod tests {
             .fingerprint(),
             fingerprint
         );
-    }
-
-    #[tokio::test]
-    async fn test_ia_file_meta() {
-        let file_id = 1u64;
-        let ftype = FileType::Sst;
-        assert_eq!(
-            TableMeta::local_filename(file_id),
-            format!("{file_id}.meta")
-        );
-
-        let store = Arc::new(LocalMemoryStore::default());
-        let table_meta = Bytes::from((0..100u8).collect::<Vec<u8>>());
-        let meta_size = table_meta.len() as u64;
-        TableMeta::save_to_local(store.as_ref(), file_id, table_meta.clone())
-            .await
-            .unwrap();
-
-        let (footer1, meta_size1) =
-            TableMeta::read_footer_from_local(store.as_ref(), file_id, ftype).unwrap();
-        assert_eq!(
-            footer1,
-            (100 - ftype.footer_size() as u8..100u8).collect::<Vec<u8>>()
-        );
-        assert_eq!(meta_size1, meta_size);
-
-        let table_meta2 = TableMeta::read_table_meta_from_local(store.as_ref(), 1, 0, 100).unwrap();
-        assert_eq!(table_meta2.as_ref(), &table_meta);
-
-        let table_meta3 = TableMeta::read_table_meta_from_local(store.as_ref(), 1, 10, 5).unwrap();
-        assert_eq!(table_meta3.as_ref(), table_meta.slice(10..15));
     }
 }

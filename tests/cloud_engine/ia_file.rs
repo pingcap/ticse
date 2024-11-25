@@ -1,19 +1,20 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, path::PathBuf, time::Duration};
+use std::{assert_matches::assert_matches, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use kvengine::{
     dfs::{FileType, S3Fs},
     ia::{
-        manager::{IaManager, METAS_SUB_DIR, SEGMENTS_SUB_DIR},
-        types::{FileSegmentData, FileSegmentIdent, TableMeta},
+        ia_file::{table_meta_file_local_path, IaFile},
+        manager::{IaManager, SEGMENTS_SUB_DIR},
+        types::{FileSegmentData, FileSegmentIdent},
         util::{
             test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
             LocalStore,
         },
     },
-    table::{file::File, sstable, ChecksumType, InnerKey, Value, NO_COMPRESSION},
+    table::{file::InMemFile, sstable, ChecksumType, InnerKey, Value, NO_COMPRESSION},
 };
 use proptest::prelude::*;
 use rand::prelude::*;
@@ -25,7 +26,6 @@ use tikv_util::{debug, info};
 const BLOCK_SIZE: usize = 32;
 const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
-const PREPARE_CONCURRENCY: usize = 2;
 
 prop_compose! {
     fn arb_range_args(min: u64, max: u64)
@@ -87,16 +87,24 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .unwrap();
 
         let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
-        mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
-            .await
-            .unwrap();
-        let ia_file = mgr.open_file(file_id, file_type).unwrap();
+        let table_meta_data =
+            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, temp_dir, &s3fs)
+                .await
+                .unwrap();
+        let table_meta_file = InMemFile::new(file_id, table_meta_data);
+        let ia_file = IaFile::open_with_table_meta(
+            file_id,
+            file_type,
+            Arc::new(table_meta_file),
+            mgr.clone(),
+        )
+        .unwrap();
 
-        let seg = ia_file.read_async(0, user_data.len()).await.unwrap();
+        let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
         assert_eq!(seg, user_data);
 
         let mut buf = vec![0; user_data.len()];
-        ia_file.read_at_async(&mut buf, 0).await.unwrap();
+        ia_file.multi_read_at_async(&mut buf, 0).await.unwrap();
         assert_eq!(buf, user_data.chunk());
 
         (mgr, user_data, ia_file)
@@ -108,11 +116,11 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         debug!("test_read: start_off: {}, end_off: {}", start_off, end_off);
         let expected = user_data.slice(start_off as usize..end_off as usize);
 
-        let seg = runtime.block_on(ia_file.read_async(start_off, (end_off-start_off) as usize)).unwrap();
+        let seg = runtime.block_on(ia_file.multi_read_async(start_off, (end_off-start_off) as usize)).unwrap();
         prop_assert_eq!(&seg, &expected);
 
         let mut buf = vec![0; (end_off-start_off) as usize];
-        runtime.block_on(ia_file.read_at_async(&mut buf, start_off)).unwrap();
+        runtime.block_on(ia_file.multi_read_at_async(&mut buf, start_off)).unwrap();
         prop_assert_eq!(buf, expected.chunk());
     });
 
@@ -145,7 +153,7 @@ fn test_init() {
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0, local_path, 1000);
+        let ia_cap = IaCapacity::MemoryAndDiskCap(0, local_path.clone(), 1000);
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
@@ -177,17 +185,19 @@ fn test_init() {
                 files.push((file_id, file_type, table_meta_off));
             }
 
-            mgr.prepare_metas(&files, PREPARE_CONCURRENCY)
-                .await
-                .unwrap();
+            for (file_id, file_type, table_meta_off) in files {
+                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
+                    .await
+                    .unwrap();
+            }
 
-            let ia1 = mgr.open_file(1, file_type).unwrap();
-            let _ = ia1.read_async(5, 10).await.unwrap();
-            let _ = ia1.read_async(5, 10).await.unwrap();
+            let ia1 = IaFile::open(1, file_type, &local_path, mgr.clone()).unwrap();
+            let _ = ia1.multi_read_async(5, 10).await.unwrap();
+            let _ = ia1.multi_read_async(5, 10).await.unwrap();
 
-            let ia2 = mgr.open_file(2, file_type).unwrap();
-            let _ = ia2.read_async(100, 64).await.unwrap();
-            let _ = ia2.read_async(100, 64).await.unwrap();
+            let ia2 = IaFile::open(2, file_type, &local_path, mgr.clone()).unwrap();
+            let _ = ia2.multi_read_async(100, 64).await.unwrap();
+            let _ = ia2.multi_read_async(100, 64).await.unwrap();
 
             // To make sure that segments are written to local store.
             mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
@@ -225,9 +235,9 @@ fn test_init() {
                 assert_matches!(segment, FileSegmentData::InStore);
             }
 
-            // Open file to verify footers exist.
+            // Open file to verify meta exist.
             for file_id in 1..10 {
-                let _ = mgr.open_file(file_id, file_type).unwrap();
+                let _ = IaFile::open(file_id, file_type, &local_path, mgr.clone()).unwrap();
             }
         }
     });
@@ -271,19 +281,26 @@ fn test_abnormal_local_file() {
         let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
 
         {
-            mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
-                .await
-                .unwrap();
-            let ia_file = mgr.open_file(file_id, file_type).unwrap();
-            let seg = ia_file.read_async(0, user_data.len()).await.unwrap();
+            let table_meta_data =
+                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
+                    .await
+                    .unwrap();
+            let table_meta_file = InMemFile::new(file_id, table_meta_data);
+            let ia_file = IaFile::open_with_table_meta(
+                file_id,
+                file_type,
+                Arc::new(table_meta_file),
+                mgr.clone(),
+            )
+            .unwrap();
+            let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
             assert_eq!(seg, user_data);
         }
 
-        // Remove the local footer & segment.
+        // Remove the local meta & segment.
         {
-            let footer_store = LocalFileStore::new(local_path.join(METAS_SUB_DIR));
-            footer_store
-                .remove(file_id, &TableMeta::local_filename(file_id))
+            tokio::fs::remove_file(table_meta_file_local_path(file_id, file_type, &local_path))
+                .await
                 .unwrap();
 
             let main_store = LocalFileStore::new(local_path.join(SEGMENTS_SUB_DIR));
@@ -301,16 +318,16 @@ fn test_abnormal_local_file() {
         }
 
         {
-            // First open file failed due to local footer not found.
-            mgr.open_file(file_id, file_type).unwrap_err();
-            // Check another prepare can restore the lost footer.
-            mgr.prepare_metas(&[(file_id, file_type, table_meta_off)], PREPARE_CONCURRENCY)
+            // First open file failed due to local meta not found.
+            IaFile::open(file_id, file_type, &local_path, mgr.clone()).unwrap_err();
+            // Prepare again.
+            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
                 .await
                 .unwrap();
-            let ia_file = mgr.open_file(file_id, file_type).unwrap();
+            let ia_file = IaFile::open(file_id, file_type, &local_path, mgr.clone()).unwrap();
 
             // Read can handle local segment not found by retry to get from remote.
-            let seg = ia_file.read_async(0, user_data.len()).await.unwrap();
+            let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
             assert_eq!(seg, user_data);
         }
     });
