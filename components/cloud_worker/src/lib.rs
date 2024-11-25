@@ -203,6 +203,7 @@ fn start_server(
         None
     };
     load_data_config.rg_config = rg_config;
+    load_data_config.new_model = config.enable_load_data_new_model;
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -539,6 +540,7 @@ pub struct Config {
     pub cop_block_size: ReadableSize,
     pub worker_scaler: WorkerScalerConfig,
     pub report_wru: bool,
+    pub enable_load_data_new_model: bool,
     pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
     pub worker_limiter: WorkerLimiterConfig,
@@ -570,6 +572,7 @@ impl Default for Config {
             cop_block_size: ReadableSize::kb(32),
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
+            enable_load_data_new_model: false,
             enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
             worker_limiter: WorkerLimiterConfig::default(),

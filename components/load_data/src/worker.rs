@@ -32,7 +32,7 @@ use tikv_util::{
 };
 
 use crate::{
-    checkpoint_storage::LocalFileCheckpointStorage,
+    checkpoint::LocalFileCheckpointStorage,
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::LOAD_DATA_WRU_COST_COUNTER,
@@ -540,9 +540,7 @@ impl KvPairsWorker {
                     );
                     self.scheduler.cancel(format!(
                         "{} worker-{} error: {:?}",
-                        self.task_ctx.task_id,
-                        self.worker_id,
-                        err
+                        self.task_ctx.task_id, self.worker_id, err
                     ));
                     let flush_result = FlushResult {
                         flushed_chunk_ids: HashMap::new(),

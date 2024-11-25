@@ -4,7 +4,7 @@
 
 mod error;
 pub use error::*;
-pub mod checkpoint_storage;
+pub mod checkpoint;
 pub mod dispatcher;
 mod kv;
 pub mod metrics;

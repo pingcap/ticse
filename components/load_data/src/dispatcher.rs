@@ -17,7 +17,7 @@ use tikv_util::{
 };
 
 use crate::{
-    checkpoint_storage::{LoadDataCheckpointCtx, LoadDataWorkerState, LocalFileCheckpointStorage},
+    checkpoint::{LoadDataCheckpointCtx, LoadDataWorkerState, LocalFileCheckpointStorage},
     error::Result,
     kv::DuplicateEntry,
     task::{

@@ -5,10 +5,11 @@ use std::{collections::HashMap, mem, sync::Arc, time::Duration};
 use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::{
-    checkpoint_storage::LoadDataCheckpointCtx,
+    checkpoint::LoadDataCheckpointCtx,
     dispatcher::Dispatcher,
     task::{
-        FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, TaskContext,
+        FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
+        LoadTaskWorker, TaskContext,
     },
 };
 use tikv_util::{error, time::Instant};
@@ -32,17 +33,33 @@ pub fn init_task(
     };
     let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone());
 
-    let mut dispatcher = Dispatcher::new(
-        config,
-        ctx,
-        task_ctx,
-        checkpoint_ctx,
-        Arc::new(dashmap::DashMap::default()),
-    );
-    let scheduler = dispatcher.get_scheduler();
-    let worker_handle = std::thread::spawn(move || {
-        dispatcher.run();
-    });
+    let (scheduler, worker_handle) = if config.new_model {
+        let mut dispatcher = Dispatcher::new(
+            config.clone(),
+            ctx.clone(),
+            task_ctx,
+            checkpoint_ctx,
+            Arc::new(dashmap::DashMap::default()),
+        );
+        let scheduler = dispatcher.get_scheduler();
+        let worker_handle = std::thread::spawn(move || {
+            dispatcher.run();
+        });
+        (scheduler, worker_handle)
+    } else {
+        let mut worker = LoadTaskWorker::new(
+            config.clone(),
+            ctx.clone(),
+            task_ctx,
+            checkpoint_ctx,
+            Arc::new(dashmap::DashMap::default()),
+        );
+        let scheduler = worker.get_scheduler();
+        let worker_handle = std::thread::spawn(move || {
+            worker.run();
+        });
+        (scheduler, worker_handle)
+    };
 
     assert!(
         !scheduler.is_canceled(),
@@ -143,7 +160,7 @@ where
         );
     }
 
-    let mut file_count: Option<usize> = None;
+    let mut file_counts: HashMap<u64, Option<usize>> = HashMap::default();
     let ok = try_wait(
         || {
             assert!(
@@ -151,28 +168,36 @@ where
                 "task canceled: {}",
                 scheduler.error_msg()
             );
-            let (cb, fut) = tikv_util::future::paired_future_callback();
-            scheduler
-                .sender
-                .send(LoadTaskMsg::Flush {
-                    writer_id: 1,
-                    flush_file_count: file_count,
-                    cb,
-                })
-                .unwrap();
-            let flush_states = block_on(fut).unwrap();
-            match flush_states {
-                FlushStates::FlushFileCount { flush_file_count } => {
-                    file_count = Some(flush_file_count);
-                    false
-                }
-                FlushStates::FlushResult { flush_result } => {
-                    !flush_result.canceled
-                        && !flush_result.finished
-                        && flush_result.error.is_empty()
-                        && flush_result.flushed_chunk_ids.eq(&chunk_ids)
+            let mut flushed = true;
+            for writer_id in 0..writer_count as u64 {
+                let file_count = file_counts.entry(writer_id).or_default();
+                let (cb, fut) = tikv_util::future::paired_future_callback();
+                scheduler
+                    .sender
+                    .send(LoadTaskMsg::Flush {
+                        writer_id,
+                        flush_file_count: *file_count,
+                        cb,
+                    })
+                    .unwrap();
+                let flush_states = block_on(fut).unwrap();
+                match flush_states {
+                    FlushStates::FlushFileCount { flush_file_count } => {
+                        *file_count = Some(flush_file_count);
+                        flushed = false;
+                    }
+                    FlushStates::FlushResult { flush_result } => {
+                        if flush_result.canceled
+                            || flush_result.finished
+                            || *flush_result.flushed_chunk_ids.get(&writer_id).unwrap()
+                                != *chunk_ids.get(&writer_id).unwrap()
+                        {
+                            flushed = false;
+                        }
+                    }
                 }
             }
+            flushed
         },
         timeout.as_secs() as usize,
     );

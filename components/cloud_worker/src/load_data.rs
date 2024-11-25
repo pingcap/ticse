@@ -12,8 +12,8 @@ use kvengine::{
     table::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
 };
 use load_data::{
-    checkpoint_storage,
-    checkpoint_storage::{
+    checkpoint,
+    checkpoint::{
         spawn_clean_checkpoint_files_worker, LoadDataCheckpointCtx,
         LoadDataWorkerState::{BuildingSst, IngestedSst},
         LocalFileCheckpointStorage, CANCELLED_CHECKPOINT_FILE_EXPIRE_SEC,
@@ -22,7 +22,7 @@ use load_data::{
     dispatcher::Dispatcher,
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskStates, PutChunkResult, TaskContext,
+        LoadTaskStates, PutChunkResult, TaskContext, LoadTaskWorker,
     },
 };
 use pd_client::PdClient;
@@ -351,7 +351,7 @@ impl LoadDataManager {
             let file_name = file.file_name();
             let str_file_name = file_name.to_string_lossy();
 
-            if str_file_name.starts_with(checkpoint_storage::CHECKPOINT_WORKER_PREFIX) {
+            if str_file_name.starts_with(checkpoint::CHECKPOINT_WORKER_PREFIX) {
                 let path = file.path();
                 self.recover_task_by_checkpoint_file(path.clone());
             }
@@ -380,8 +380,9 @@ impl LoadDataManager {
     }
 
     pub(crate) fn exec_task_by_checkpoint(&self, checkpoint_ctx: LoadDataCheckpointCtx) {
+        let task_id = checkpoint_ctx.get_task_id();
         let task_ctx = TaskContext {
-            task_id: checkpoint_ctx.get_task_id(),
+            task_id: task_id.clone(),
             start_ts: checkpoint_ctx.get_start_ts(),
             commit_ts: checkpoint_ctx.get_commit_ts(),
             inner_key_off: None,
@@ -389,20 +390,38 @@ impl LoadDataManager {
             encryption_key: None,
         };
 
-        let mut dispatcher = Dispatcher::new(
-            self.config.clone(),
-            self.ctx.clone(),
-            task_ctx.clone(),
-            checkpoint_ctx,
-            self.ended_tasks.clone(),
-        );
-        let mut scheduler = dispatcher.get_scheduler();
-        let thread_handle = std::thread::spawn(move || {
-            dispatcher.run();
-        });
+        let scheduler = if checkpoint_ctx.new_model {
+            let mut dispatcher = Dispatcher::new(
+                self.config.clone(),
+                self.ctx.clone(),
+                task_ctx,
+                checkpoint_ctx,
+                self.ended_tasks.clone(),
+            );
+            let mut scheduler = dispatcher.get_scheduler();
+            let thread_handle = std::thread::spawn(move || {
+                dispatcher.run();
+            });
+            scheduler.set_thread_handle(thread_handle);
+            scheduler
+        } else {
+            let mut worker = LoadTaskWorker::new(
+                self.config.clone(),
+                self.ctx.clone(),
+                task_ctx,
+                checkpoint_ctx,
+                self.ended_tasks.clone(),
+            );
+            let mut scheduler = worker.get_scheduler();
+            let thread_handle = std::thread::spawn(move || {
+                worker.run();
+            });
 
-        scheduler.set_thread_handle(thread_handle);
-        self.running_tasks.insert(task_ctx.task_id, scheduler);
+            scheduler.set_thread_handle(thread_handle);
+            scheduler
+        };
+
+        self.running_tasks.insert(task_id, scheduler);
     }
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
@@ -413,20 +432,36 @@ impl LoadDataManager {
             }
             Entry::Vacant(entry) => {
                 let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone());
+                let scheduler = if self.config.new_model {
+                    let mut dispatcher = Dispatcher::new(
+                        self.config.clone(),
+                        self.ctx.clone(),
+                        task_ctx,
+                        checkpoint_ctx,
+                        self.ended_tasks.clone(),
+                    );
+                    let mut scheduler = dispatcher.get_scheduler();
+                    let thread_handle = std::thread::spawn(move || {
+                        dispatcher.run();
+                    });
+                    scheduler.set_thread_handle(thread_handle);
+                    scheduler
+                } else {
+                    let mut worker = LoadTaskWorker::new(
+                        self.config.clone(),
+                        self.ctx.clone(),
+                        task_ctx,
+                        checkpoint_ctx,
+                        self.ended_tasks.clone(),
+                    );
+                    let mut scheduler = worker.get_scheduler();
+                    let thread_handle = std::thread::spawn(move || {
+                        worker.run();
+                    });
 
-                let mut dispatcher = Dispatcher::new(
-                    self.config.clone(),
-                    self.ctx.clone(),
-                    task_ctx,
-                    checkpoint_ctx,
-                    self.ended_tasks.clone(),
-                );
-                let mut scheduler = dispatcher.get_scheduler();
-                let thread_handle = std::thread::spawn(move || {
-                    dispatcher.run();
-                });
-
-                scheduler.set_thread_handle(thread_handle);
+                    scheduler.set_thread_handle(thread_handle);
+                    scheduler
+                };
                 entry.insert(scheduler);
             }
         }

@@ -45,7 +45,7 @@ use tikv_util::{
 };
 
 use crate::{
-    checkpoint_storage::{
+    checkpoint::{
         LoadDataCheckpointCtx, LoadDataWorkerState, LocalFileCheckpointStorage, LocalFileInfo,
     },
     error::{Error, Result},
@@ -193,6 +193,7 @@ pub struct LoadDataConfig {
     pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
+    pub new_model: bool,
 }
 
 impl Default for LoadDataConfig {
@@ -208,6 +209,7 @@ impl Default for LoadDataConfig {
             enable_checkpoint: DEFAULT_ENABLE_CHECK_POINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
+            new_model: false,
         }
     }
 }
@@ -412,22 +414,58 @@ impl LoadTaskWorker {
         config: LoadDataConfig,
         context: LoadDataContext,
         task_ctx: TaskContext,
-        checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
-        receiver: Receiver<LoadTaskMsg>,
-        scheduler: LoadTaskScheduler,
+        check_point_ctx: LoadDataCheckpointCtx,
+        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>,
     ) -> Self {
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        let mut states = LoadTaskStates::default();
+        let mut writers = WritersStates::default();
         let mut file_idx = 0;
         let mut key_comm_prefix = vec![];
-        let checkpoint_store_mutex = checkpoint_store.clone();
-        let checkpoint_store_guard = checkpoint_store_mutex.lock().unwrap();
+        if check_point_ctx.get_is_recover() {
+            if check_point_ctx.get_state() > LoadDataWorkerState::InitTask {
+                writers.flushed_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
+                writers.handled_chunk_ids = check_point_ctx.get_flushed_chunk_ids();
+                file_idx = check_point_ctx.get_flushed_file_idx() + 1;
+                key_comm_prefix = check_point_ctx.get_key_comm_prefix();
+                info!(
+                    "{} [checkpoint] recover: writers.flushed_chunk_ids: {:?}, writers.handled_chunk_ids: {:?}, file_idx: {}",
+                    task_ctx.task_id,
+                    writers.flushed_chunk_ids,
+                    writers.handled_chunk_ids,
+                    file_idx
+                );
+            }
 
-        if checkpoint_store_guard.checkpoint_ctx.get_is_recover()
-            && checkpoint_store_guard.checkpoint_ctx.get_state() > LoadDataWorkerState::InitTask
-        {
-            file_idx = checkpoint_store_guard.checkpoint_ctx.get_flushed_file_idx() + 1;
-            key_comm_prefix = checkpoint_store_guard.checkpoint_ctx.get_key_comm_prefix();
+            // recover LoadTaskStates
+            states.canceled = check_point_ctx.canceled;
+            if check_point_ctx.get_state() == LoadDataWorkerState::IngestedSst {
+                states.finished = true;
+            }
+            states.error = check_point_ctx.error.clone();
+            states.flushed_files = check_point_ctx.get_flushed_file_idx();
+            states.created_files = check_point_ctx.get_sst_metas().len();
+            states.duplicated_entries = check_point_ctx.get_duplicated_entries();
         }
 
+        // Init checkpoint info.
+        let mut check_point_store =
+            LocalFileCheckpointStorage::new(check_point_ctx.clone(), context.dir.clone()).unwrap();
+        if !check_point_ctx.get_is_recover() {
+            check_point_store.flush_checkpoint_ctx().unwrap();
+        }
+        let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
+
+        states.task_id = task_ctx.task_id.clone();
+        let scheduler = LoadTaskScheduler {
+            sender,
+            states: Arc::new(RwLock::new(states)),
+            writers: Arc::new(RwLock::new(writers)),
+            thread_handle: None,
+            checkpoint_store: Arc::clone(&check_point_store_arc),
+            ended_tasks: Arc::clone(&ended_tasks),
+            keyspace_id: Arc::new(Mutex::new(None)),
+        };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
 
@@ -447,7 +485,7 @@ impl LoadTaskWorker {
             cached_file_ids: vec![],
             file_tx,
             file_rx,
-            checkpoint_store,
+            checkpoint_store: Arc::clone(&check_point_store_arc),
             key_comm_prefix,
         }
     }
