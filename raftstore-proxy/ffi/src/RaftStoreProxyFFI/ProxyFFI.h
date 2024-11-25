@@ -177,12 +177,6 @@ struct RaftStoreProxyPtr {
   ConstRawVoidPtr inner;
 };
 
-struct ColumnarReaderPtr {
-  RawVoidPtr inner;
-  BaseBuffView error;
-  ColumnarReaderErrorType error_type;
-};
-
 struct SSTReaderPtr {
   RawVoidPtr inner;
   SSTFormatKind kind;
@@ -194,6 +188,12 @@ struct RustStrWithView {
   // Should never be accessed on C++ side.
   // Call fn_gc_rust_ptr to this after `buffs` is no longer used.
   RawRustPtr inner;
+};
+
+struct ColumnarReaderPtr {
+  RawVoidPtr inner;
+  RustStrWithView error;
+  ColumnarReaderErrorType error_type;
 };
 
 struct RustStrWithViewVec {

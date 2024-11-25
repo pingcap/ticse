@@ -12,13 +12,13 @@ pub mod root {
         }
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
         pub use raftstore::coprocessor::ColumnFamilyType;
-        // #[repr(u8)]
-        // #[derive(Debug, Clone, Hash, PartialEq, Eq)]
-        // pub enum ColumnFamilyType {
-        //     Lock = 0,
-        //     Write = 1,
-        //     Default = 2,
-        // }
+        //#[repr(u8)]
+        //#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+        //pub enum ColumnFamilyType {
+        //    Lock = 0,
+        //    Write = 1,
+        //    Default = 2,
+        //}
         #[repr(u8)]
         #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
@@ -238,13 +238,6 @@ pub mod root {
         }
         #[repr(C)]
         #[derive(Debug)]
-        pub struct ColumnarReaderPtr {
-            pub inner: root::DB::RawVoidPtr,
-            pub error: root::DB::RustStrWithView,
-            pub error_type: root::DB::ColumnarReaderErrorType,
-        }
-        #[repr(C)]
-        #[derive(Debug)]
         pub struct SSTReaderPtr {
             pub inner: root::DB::RawVoidPtr,
             pub kind: root::DB::SSTFormatKind,
@@ -254,6 +247,13 @@ pub mod root {
         pub struct RustStrWithView {
             pub buff: root::DB::BaseBuffView,
             pub inner: root::DB::RawRustPtr,
+        }
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct ColumnarReaderPtr {
+            pub inner: root::DB::RawVoidPtr,
+            pub error: root::DB::RustStrWithView,
+            pub error_type: root::DB::ColumnarReaderErrorType,
         }
         #[repr(C)]
         #[derive(Debug)]
@@ -834,7 +834,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 10434105986543208194;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 16428598054581926263;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }

@@ -194,6 +194,13 @@ pub fn encode_common_handle_for_test(table_id: i64, handle: &[u8]) -> Vec<u8> {
     key
 }
 
+pub fn encode_common_handle_row_key(table_id: i64, handle: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(PREFIX_LEN + handle.len());
+    key.append_table_record_prefix(table_id).unwrap();
+    key.extend(handle);
+    key
+}
+
 /// `encode_column_key` encodes the table id, row handle and column id into a
 /// byte array.
 pub fn encode_column_key(table_id: i64, handle: i64, column_id: i64) -> Vec<u8> {

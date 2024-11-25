@@ -25,8 +25,8 @@ use tidb_query_datatype::{
         mysql::{Decimal, DecimalDecoder},
         row::v2::{decode_v2_i64, decode_v2_u64, RowSlice},
         table::{
-            decode_common_handle, decode_int_handle, encode_common_handle_for_test, encode_row_key,
-            PREFIX_LEN,
+            decode_common_handle, decode_int_handle, encode_common_handle_for_test,
+            encode_common_handle_row_key, encode_row_key, PREFIX_LEN,
         },
     },
     FieldTypeFlag, FieldTypeTp,
@@ -439,6 +439,14 @@ impl ColumnarFilter {
     fn do_filter(&mut self, read_row: usize, block: &mut Block) -> usize {
         if self.ranges.len() == 1 {
             let (start, end) = self.ranges[0];
+            let start_handle = block.handles.get_int_handle_value(start);
+            let end_handle = block.handles.get_int_handle_value(end - 1);
+            info!(
+                "mvcc_reader do_filter, start_handle: {}, end_handle: {}, total: {}",
+                start_handle,
+                end_handle,
+                end - start
+            );
             if start == 0 {
                 return if end == read_row {
                     // All rows are valid, no need to filter.
@@ -452,6 +460,14 @@ impl ColumnarFilter {
         self.filter_block.reset();
         let mut filtered_rows = 0;
         for &(start, end) in &self.ranges {
+            let start_handle = block.handles.get_int_handle_value(start);
+            let end_handle = block.handles.get_int_handle_value(end - 1);
+            info!(
+                "mvcc_reader do_filter, start_handle: {}, end_handle: {}, total: {}",
+                start_handle,
+                end_handle,
+                end - start
+            );
             self.filter_block.handles.append(&block.handles, start, end);
             self.filter_block
                 .versions
@@ -1289,12 +1305,18 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 
     fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
+        let mut prefix = if self.inner_key_off == 0 {
+            api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id)
+        } else {
+            vec![]
+        };
         let row_key = if self.is_int_handle && !handle.is_empty() {
             encode_row_key(self.schema.table_id, (&handle[..]).get_i64_le())
         } else {
-            encode_common_handle_for_test(self.schema.table_id, handle)
+            encode_common_handle_row_key(self.schema.table_id, handle)
         };
-        self.iter.seek(InnerKey::from_inner_buf(&row_key));
+        prefix.extend_from_slice(&row_key);
+        self.iter.seek(InnerKey::from_inner_buf(&prefix));
         Ok(())
     }
 
