@@ -112,12 +112,13 @@ pub(crate) struct WorkerScalerCore {
     pvc_api: Api<PersistentVolumeClaim>,
     pod_api: Api<Pod>,
     config: WorkerScalerConfig,
-    pvc_template_name: String,
     cluster_id: u64,
     in_k8s: bool,
     http_client: security::HttpClient,
     pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
     security_mgr: Arc<SecurityManager>,
+    // TODO(zeminzhou): for a smooth upgrade
+    new_model: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -244,6 +245,7 @@ impl WorkerScaler {
         cfg: &WorkerScalerConfig,
         cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
+        new_model: bool,
     ) -> kube::Result<Self> {
         let kube_client = KubeClient::try_default().await?;
         let pvc_api: Api<PersistentVolumeClaim> =
@@ -252,20 +254,6 @@ impl WorkerScaler {
         let svc_api: Api<Service> = Api::namespaced(kube_client.clone(), &cfg.namespace);
         let pod_api: Api<Pod> = Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_template = sts_api.get(&cfg.template_sts_name).await?;
-        let pvc_template_name = sts_template
-            .spec
-            .as_ref()
-            .unwrap()
-            .volume_claim_templates
-            .as_ref()
-            .unwrap()
-            .first()
-            .unwrap()
-            .metadata
-            .name
-            .as_ref()
-            .unwrap()
-            .clone();
 
         let in_k8s = fs::read(K8S_NAMESPACE_PATH).is_ok();
         let worker_scaler = Self {
@@ -277,11 +265,11 @@ impl WorkerScaler {
                 pod_api,
                 pods_map: dashmap::DashMap::default(),
                 config: cfg.clone(),
-                pvc_template_name,
                 cluster_id,
                 in_k8s,
                 http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
                 security_mgr,
+                new_model,
             }),
         };
         worker_scaler.init().await?;
@@ -341,19 +329,16 @@ impl WorkerScaler {
             return;
         }
         let mut pvcs = res.unwrap();
-        let mut orphan_pvc_tasks = vec![];
+        let mut orphan_pvcs = vec![];
         for pvc in pvcs.items.iter_mut() {
             let name = pvc.name_any();
-            let task_id = parse_task_id_by_pvc_name(&name, &self.pvc_template_name);
+            let task_id = parse_task_id_by_pvc_name(&name);
             assert!(!task_id.is_empty());
             if !self.pods_map.contains_key(&task_id) {
-                orphan_pvc_tasks.push(task_id);
+                orphan_pvcs.push(name);
             }
         }
-        for task_id in orphan_pvc_tasks {
-            info!("delete orphan pvc {}", task_id);
-            self.delete_pvc(&task_id).await;
-        }
+        self.delete_pvc_by_names(orphan_pvcs).await;
     }
 
     pub(crate) async fn create_worker(
@@ -382,9 +367,9 @@ impl WorkerScaler {
         }
 
         if create_worker {
+            let (num_workers, storage_size_gb) = self.calculate_num_workers_and_storage_size(data_size_gb);
+
             let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
-            let num_workers = calculate_num_workers(data_size_gb);
-            let storage_size_gb = max(data_size_gb / num_workers * 3, WORKER_MIN_STORAGE_GB);
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
             self.create_sts(
@@ -415,6 +400,18 @@ impl WorkerScaler {
         Ok(())
     }
 
+    fn calculate_num_workers_and_storage_size(&self, data_size_gb: usize) -> (usize, usize) {
+        if !self.new_model {
+            (1, max(data_size_gb * 2, WORKER_MIN_STORAGE_GB))
+        } else {
+            let num_workers = calculate_num_workers(data_size_gb);
+            (
+                num_workers,
+                max(data_size_gb / num_workers * 3, WORKER_MIN_STORAGE_GB),
+            )
+        }
+    }
+
     async fn create_sts(
         &self,
         task_id: &str,
@@ -440,13 +437,6 @@ impl WorkerScaler {
         }))
         .unwrap();
         spec.replicas = Some(1);
-        spec.persistent_volume_claim_retention_policy = Some(
-            serde_json::from_value(json!({
-                "when_deleted": "delete",
-                "when_scaled": "delete",
-            }))
-            .unwrap(),
-        );
 
         let pod_template = &mut spec.template;
         let pod_metadata = pod_template.metadata.as_mut().unwrap();
@@ -485,7 +475,7 @@ impl WorkerScaler {
             value: Some("true".to_string()),
             value_from: None,
         });
-        let max_in_mem_size = calculate_max_in_mem_size(num_cores * 2.0);
+        let max_in_mem_size = calculate_max_in_mem_size();
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV.to_string(),
             value: Some(max_in_mem_size.to_string()),
@@ -505,20 +495,12 @@ impl WorkerScaler {
             }))
             .unwrap(),
         );
-        let pvc_template_spec = first_pvc.spec.as_mut().unwrap();
-        pvc_template_spec.resources = Some(
-            serde_json::from_value(json!({
-                "requests": {
-                    "storage": "10Gi",
-                }
-            }))
-            .unwrap(),
-        );
 
         let mut pvc_template = first_pvc.clone();
         let volume_mounts = pod_container.volume_mounts.as_mut().unwrap();
+        let root_path = volume_mounts.first().unwrap().mount_path.clone();
         for worker_id in 0..num_workers {
-            let name = format!("data{}", worker_id + 1);
+            let name = format!("worker{}", worker_id);
             pvc_template.metadata.name = Some(name.clone());
             let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
             pvc_template_spec.resources = Some(
@@ -531,7 +513,7 @@ impl WorkerScaler {
             );
             pvcs.push(pvc_template.clone());
             volume_mounts.push(VolumeMount {
-                mount_path: format!("/data0/{}/worker-{}", task_id, worker_id),
+                mount_path: format!("{}/{}/worker-{}", root_path, task_id, worker_id),
                 mount_propagation: None,
                 name,
                 read_only: None,
@@ -582,10 +564,39 @@ impl WorkerScaler {
         }
     }
 
+    async fn list_pvcs_by_task_id(&self, task_id: String) -> kube::Result<Vec<String>> {
+        let list_params = ListParams::default()
+            .labels(&self.config.label_selector())
+            .timeout(15);
+        let pvcs = self.pvc_api.list(&list_params).await?;
+        let mut pvc_names = vec![];
+        for pvc in pvcs.items.iter() {
+            let name = pvc.name_any();
+            let cur_task_id = parse_task_id_by_pvc_name(&name);
+            assert!(!task_id.is_empty());
+            if cur_task_id == task_id {
+                pvc_names.push(name);
+            }
+        }
+        Ok(pvc_names)
+    }
+
     async fn delete_pvc(&self, task_id: &str) {
-        let pvc_name = new_worker_pvc_name(&self.pvc_template_name, task_id);
-        if let Err(err) = self.pvc_api.delete(&pvc_name, &Default::default()).await {
-            warn!("delete pvc {} err {:?}", pvc_name, err);
+        match self.list_pvcs_by_task_id(task_id.to_string()).await {
+            Ok(pvc_names) => {
+                self.delete_pvc_by_names(pvc_names).await;
+            }
+            Err(err) => {
+                warn!("list {} pvc err {:?}", task_id, err);
+            }
+        }
+    }
+
+    async fn delete_pvc_by_names(&self, pvc_names: Vec<String>) {
+        for pvc_name in &pvc_names {
+            if let Err(err) = self.pvc_api.delete(pvc_name, &Default::default()).await {
+                warn!("delete pvc {} err {:?}", pvc_name, err);
+            }
         }
     }
 
@@ -775,11 +786,11 @@ fn parse_task_id_by_pod_name(pod_name: &str) -> String {
     "".to_string()
 }
 
-fn parse_task_id_by_pvc_name(pvc_name: &str, pvc_template_name: &str) -> String {
+fn parse_task_id_by_pvc_name(pvc_name: &str) -> String {
     // pvc name format: {pvc-template-name}-load-data-worker-{task-id}-0
     // task-id:         {keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}
     //
-    let fields: Vec<&str> = pvc_name[pvc_template_name.len()..].split('-').collect();
+    let fields: Vec<&str> = pvc_name.split('-').collect();
     if fields.len() == 9 {
         return format!("{}-{}-{}-{}", fields[4], fields[5], fields[6], fields[7]);
     } else if fields.len() == 10 {
@@ -800,10 +811,6 @@ fn new_worker_pod_name(task_id: &str) -> String {
     format!("load-data-worker-{}-0", task_id)
 }
 
-fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
-    format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
-}
-
 async fn get_proc_output(mut attached: AttachedProcess) -> String {
     let stdout = tokio_util::io::ReaderStream::new(attached.stdout().unwrap());
     let out = stdout
@@ -818,8 +825,6 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 fn calculate_num_workers(data_size_gb: usize) -> usize {
     let workers: usize = if data_size_gb > 100 {
         8
-    } else if data_size_gb > 10 {
-        4
     } else {
         1
     };
@@ -843,13 +848,7 @@ fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
     cores.min(max_cores)
 }
 
-fn calculate_max_in_mem_size(_pod_mem: f64) -> usize {
-    // if pod_mem >= 28.0 {
-    // align with calculate_num_cores
-    // DEFAULT_MAX_IN_MEM_SIZE * 2
-    // } else {
-    // DEFAULT_MAX_IN_MEM_SIZE
-    // }
+fn calculate_max_in_mem_size() -> usize {
     DEFAULT_MAX_IN_MEM_SIZE
 }
 
@@ -859,9 +858,13 @@ mod tests {
     use load_data::task::LoadTaskStates;
 
     use crate::worker_scaler::{
-        new_worker_pod_name, new_worker_pvc_name, new_worker_svc_name, parse_task_id_by_pod_name,
+        new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
         parse_task_id_by_pvc_name, WorkerPod,
     };
+
+fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
+    format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
+}
 
     #[test]
     fn test_worker_pod_update() {
@@ -941,7 +944,7 @@ mod tests {
             assert_eq!(task_id, parse_task_id_by_pod_name(pod_name.as_str()));
             assert_eq!(
                 task_id,
-                parse_task_id_by_pvc_name(pvc_name.as_str(), pvc_template_name)
+                parse_task_id_by_pvc_name(pvc_name.as_str())
             );
         }
     }

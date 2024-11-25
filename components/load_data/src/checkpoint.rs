@@ -161,6 +161,7 @@ pub struct LoadDataCheckpointCtx {
 
     pub canceled: bool,
     pub error: String,
+    // TODO(zeminzhou): for a smooth upgrade
     pub new_model: bool,
 }
 
@@ -466,7 +467,6 @@ impl LocalFileCheckpointStorage {
 }
 
 impl LocalFileCheckpointStorage {
-    // TODO(zeminzhou): for a smooth transition
     pub fn set_new_model(&mut self) {
         self.checkpoint_ctx.new_model = true
     }

@@ -186,6 +186,7 @@ fn start_server(
                 &scaler_cfg,
                 cluster_id,
                 security_mgr.clone(),
+                config.enable_load_data_new_model,
             ))
             .unwrap();
         worker_scaler_opt = Some(worker_scaler.clone());

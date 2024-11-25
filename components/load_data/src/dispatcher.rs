@@ -88,7 +88,6 @@ impl Dispatcher {
         let mut checkpoint_store =
             LocalFileCheckpointStorage::new(checkpoint_ctx, ctx.dir.clone()).unwrap();
         if !checkpoint_store.get_is_recover() {
-            // TODO(zeminzhou): for a smooth transition
             checkpoint_store.set_new_model();
             checkpoint_store.flush_checkpoint_ctx().unwrap();
         }

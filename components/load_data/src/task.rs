@@ -189,6 +189,7 @@ pub struct LoadDataConfig {
     pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
+    // TODO(zeminzhou): for a smooth upgrade
     pub new_model: bool,
 }
 
