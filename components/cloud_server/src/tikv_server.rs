@@ -363,7 +363,9 @@ impl TikvServer {
         if self.config.gc.enable_safe_point_v2 {
             self.run_watch_ks_gc_safepoint();
         }
-        if !self.config.server.push_metrics_addr.is_empty() {
+        if !self.config.server.push_metrics_addr.is_empty()
+            && !self.config.server.push_metrics_interval.is_zero()
+        {
             self.run_prometheus_push();
         }
     }
@@ -378,7 +380,11 @@ impl TikvServer {
     fn run_prometheus_push(&mut self) {
         let interval = self.config.server.push_metrics_interval;
         let push_addr = self.config.server.push_metrics_addr.clone();
-        let pod_name = std::env::var("HOSTNAME").unwrap_or("unknown".to_owned());
+        let pod_name = std::env::var("HOSTNAME").unwrap_or("".to_owned());
+        if pod_name.is_empty() {
+            warn!("failed to get pod name, metrics push will be disabled");
+            return;
+        }
         info!("start to push metrics to prometheus");
         self.background_worker
             .spawn_interval_task(interval.0, move || {

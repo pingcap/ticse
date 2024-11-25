@@ -45,7 +45,7 @@ pub use schema_manager::broadcast_schema_update_to_all_stores;
 use schema_manager::{SchemaManager, SchemaManagerConfig};
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
-use slog_global::{error, info};
+use slog_global::{error, info, warn};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     quota_limiter::QuotaLimiter,
@@ -309,16 +309,35 @@ fn start_server(
     });
 
     if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
-        let pod_name = std::env::var("HOSTNAME").unwrap_or("unknown".to_owned());
-        let push_metrics_addr = config.push_metrics_addr;
-        let interval = config.push_metrics_interval.0;
-        info!("start to push metrics to prometheus");
-        thread_pool.spawn(async move {
+        run_prometheus_push(
+            thread_pool,
+            config.push_metrics_addr,
+            config.push_metrics_interval.0,
+        );
+    }
+
+    ServerFuture::new(server, cop_server_opt)
+}
+
+fn run_prometheus_push(
+    thread_pool: Arc<Runtime>,
+    push_metrics_addr: String,
+    push_metrics_interval: Duration,
+) {
+    let pod_name: String = std::env::var("HOSTNAME").unwrap_or_default();
+    if pod_name.is_empty() {
+        warn!("failed to get pod name, metrics push will be disabled");
+        return;
+    }
+    let container_name: String =
+        std::env::var("CONTAINER_NAME").unwrap_or("tikv-worker".to_owned());
+    info!("start to push metrics to prometheus");
+    thread_pool.spawn(async move {
             loop {
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(push_metrics_interval).await;
                 let res = prometheus::push_collector(
                     "tikv-worker",
-                    labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => "tikv".to_owned()},
+                    labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => container_name.clone()},
                     &push_metrics_addr,
                     vec![Box::new(LOAD_DATA_WRU_COST_COUNTER.clone())
                         as Box<dyn prometheus::core::Collector>],
@@ -329,9 +348,6 @@ fn start_server(
                 }
             }
         });
-    }
-
-    ServerFuture::new(server, cop_server_opt)
 }
 
 pub struct CloudWorker {
