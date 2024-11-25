@@ -3,7 +3,6 @@
 use std::{
     default::Default,
     fs,
-    io::{Read, Seek, SeekFrom},
     ops::Deref,
     path::PathBuf,
     sync::{
@@ -369,19 +368,12 @@ impl TxnChunkManagerCore {
         Ok(())
     }
 
-    pub fn read_local_chunk(&self, chunk_id: u64, start_off: u64) -> Result<Bytes> {
+    pub fn read_local_chunk(&self, chunk_id: u64) -> Result<Bytes> {
         if self.local_path.is_none() {
             return Err(Error::Other(box_err!("local_path is None")));
         }
         let local_file_path = self.local_file_path(chunk_id).unwrap();
-        let mut f = fs::File::open(local_file_path).table_ctx(chunk_id, "read_local_chunk.open")?;
-        if start_off > 0 {
-            f.seek(SeekFrom::Start(start_off))
-                .table_ctx(chunk_id, "read_local_chunk.seek")?;
-        }
-        let mut data = vec![];
-        f.read_to_end(&mut data)
-            .table_ctx(chunk_id, "read_local_chunk")?;
+        let data = fs::read(local_file_path).table_ctx(chunk_id, "read_local_chunk")?;
         Ok(data.into())
     }
 

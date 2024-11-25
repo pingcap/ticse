@@ -1233,9 +1233,10 @@ impl StatusServer {
         let (callback, future) = paired_future_callback();
         std::thread::spawn(move || {
             let res = match file_type {
-                FileType::TxnChunk => engine
-                    .get_txn_chunk_manager()
-                    .read_local_chunk(id, start_off),
+                FileType::TxnChunk => {
+                    debug_assert_eq!(start_off, 0);
+                    engine.get_txn_chunk_manager().read_local_chunk(id)
+                }
                 _ => engine.read_local_file(id, file_type, start_off),
             };
             callback(res);
