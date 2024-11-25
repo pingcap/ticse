@@ -126,10 +126,6 @@ pub enum LoadTaskMsg {
         cb: Box<dyn FnOnce(FlushStates) + Send>,
     },
     Cleanup,
-    QueryUnhandledChunks {
-        chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
-        cb: Box<dyn FnOnce(HashMap<u64, u64>) + Send>,
-    },
 }
 
 pub enum FlushStates {
@@ -399,14 +395,6 @@ impl LoadTaskScheduler {
     pub fn set_thread_handle(&mut self, thread_handle: std::thread::JoinHandle<()>) {
         self.thread_handle = Some(Arc::new(Mutex::new(thread_handle)))
     }
-
-    pub async fn query_unhandled_chunks(&self, chunk_ids: HashMap<u64, u64>) -> HashMap<u64, u64> {
-        let (cb, fut) = tikv_util::future::paired_future_callback();
-        self.sender
-            .send(LoadTaskMsg::QueryUnhandledChunks { chunk_ids, cb })
-            .unwrap();
-        fut.await.unwrap()
-    }
 }
 
 impl LoadTaskWorker {
@@ -552,15 +540,6 @@ impl LoadTaskWorker {
                 LoadTaskMsg::Cleanup => {
                     self.remove_local_files();
                     return;
-                }
-                LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
-                    let mut res: HashMap<u64, u64> = HashMap::new();
-                    for (writer_id, chunk_id) in chunk_ids.drain() {
-                        if self.scheduler.get_flushed_chunk(&writer_id) < chunk_id {
-                            res.insert(writer_id, chunk_id);
-                        }
-                    }
-                    cb(res);
                 }
             }
         }

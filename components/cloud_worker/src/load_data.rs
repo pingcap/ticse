@@ -22,7 +22,7 @@ use load_data::{
     dispatcher::Dispatcher,
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskStates, PutChunkResult, TaskContext, LoadTaskWorker,
+        LoadTaskStates, LoadTaskWorker, PutChunkResult, TaskContext,
     },
 };
 use pd_client::PdClient;

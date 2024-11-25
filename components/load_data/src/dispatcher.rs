@@ -223,16 +223,6 @@ impl Dispatcher {
                     let task_dir = self.ctx.dir.join(self.task_ctx.task_id.as_str());
                     let _ = fs::remove_dir_all(&task_dir);
                 }
-                LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
-                    // TODO
-                    let mut res: HashMap<u64, u64> = HashMap::new();
-                    for (writer_id, chunk_id) in chunk_ids.drain() {
-                        if self.scheduler.get_flushed_chunk(&writer_id) < chunk_id {
-                            res.insert(writer_id, chunk_id);
-                        }
-                    }
-                    cb(res);
-                }
             }
         }
     }
