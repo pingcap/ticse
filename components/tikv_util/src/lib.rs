@@ -32,6 +32,7 @@ use nix::{
     unistd::{fork, ForkResult},
 };
 use rand::rngs::ThreadRng;
+use tokio::task_local;
 
 use crate::sys::thread::StdThreadBuildWrapper;
 
@@ -150,12 +151,24 @@ thread_local! {
     static CURRENT_REGION: std::cell::Cell<u64> = std::cell::Cell::new(0);
 }
 
+task_local! {
+    static TASK_CURRENT_REGION: std::cell::Cell<u64>;
+}
+
 pub fn set_current_region(region_id: u64) {
-    CURRENT_REGION.with(|c| c.set(region_id))
+    if tokio::runtime::Handle::try_current().is_ok() {
+        TASK_CURRENT_REGION.with(|c| c.set(region_id))
+    } else {
+        CURRENT_REGION.with(|c| c.set(region_id))
+    }
 }
 
 pub fn get_current_region() -> u64 {
-    CURRENT_REGION.with(|c| c.get())
+    if tokio::runtime::Handle::try_current().is_ok() {
+        TASK_CURRENT_REGION.with(|c| c.get())
+    } else {
+        CURRENT_REGION.with(|c| c.get())
+    }
 }
 
 pub const PANIC_REGION_FILE_PREFIX: &str = "panic_region_";

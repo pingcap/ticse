@@ -69,7 +69,7 @@ use sysinfo::{DiskExt, System as Sys, SystemExt};
 use tikv::{
     config::{ConfigController, TikvConfig},
     coprocessor, coprocessor_v2,
-    read_pool::{build_yatp_read_pool, ReadPool},
+    read_pool::{build_tokio_pool, build_yatp_read_pool, ReadPool},
     server::{
         config::Config as ServerConfig, lock_manager::LockManager, raftkv::ReplicaReadLockChecker,
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX,
@@ -592,11 +592,19 @@ impl TikvServer {
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
 
         let unified_read_pool = if self.config.readpool.is_unified_pool_enabled() {
-            Some(build_yatp_read_pool(
-                &self.config.readpool.unified,
-                flow_reporter.clone(),
-                engines.engine.clone(),
-            ))
+            let unified_pool_cfg = &self.config.readpool.unified;
+            if unified_pool_cfg.use_tokio {
+                Some(build_tokio_pool(
+                    &self.config.readpool.unified,
+                    engines.engine.clone(),
+                ))
+            } else {
+                Some(build_yatp_read_pool(
+                    &self.config.readpool.unified,
+                    flow_reporter.clone(),
+                    engines.engine.clone(),
+                ))
+            }
         } else {
             None
         };
