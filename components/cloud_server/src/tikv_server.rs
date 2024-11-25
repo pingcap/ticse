@@ -17,6 +17,7 @@ use std::{
     fs::{self, File},
     net::SocketAddr,
     path::{Path, PathBuf},
+    result,
     str::FromStr,
     sync::{atomic::AtomicU64, Arc, Once},
     u64,
@@ -46,7 +47,8 @@ use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
     metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl, PdClient, RpcClient, INVALID_ID,
 };
-use prometheus::labels;
+use prometheus::{core::Collector, labels};
+use prometheus_push::prometheus_crate::PrometheusMetricsPusher;
 use protobuf::Message;
 use raftstore::{
     coprocessor::{
@@ -55,6 +57,7 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
+use reqwest::Client;
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
@@ -94,6 +97,7 @@ use tikv_util::{
     PANIC_REGION_FILE_PREFIX,
 };
 use tokio::runtime::Builder;
+use url::Url;
 
 use crate::{
     node::*,
@@ -387,19 +391,32 @@ impl TikvServer {
         }
         info!("start to push metrics to prometheus");
         self.background_worker
-            .spawn_interval_task(interval.0, move || {
-                let res = prometheus::push_collector(
-                    "tikv-server",
-                    labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => "tikv".to_owned()},
-                    &push_addr,
-                    vec![Box::new(STORE_SIZE_GAUGE_VEC.clone())
-                        as Box<dyn prometheus::core::Collector>],
-                    None,
-                );
-                if let Err(e) = res {
-                    error!("failed to push metrics to prometheus: {}", e);
+            .spawn_interval_async_task(interval.0, move || {
+                let push_addr = push_addr.clone();
+                let pod_name = pod_name.clone();
+                async move {
+                    if let Err(e) = Self::push_metrics_once(push_addr, pod_name).await {
+                        error!("failed to push metrics to prometheus: {:?}", e);
+                    }
                 }
             });
+    }
+
+    async fn push_metrics_once(
+        push_addr: String,
+        pod_name: String,
+    ) -> result::Result<(), Box<dyn std::error::Error>> {
+        let push_gateway: Url = Url::parse(&push_addr)?;
+        let client = Client::new();
+        let metrics_pusher = PrometheusMetricsPusher::from(client, &push_gateway)?;
+        metrics_pusher
+            .push_all(
+                "tikv-server",
+                &labels! {"pod" => pod_name.as_str(), "container" => "tikv"},
+                STORE_SIZE_GAUGE_VEC.collect(),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Initialize and check the config

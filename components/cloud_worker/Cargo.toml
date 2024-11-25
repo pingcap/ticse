@@ -37,8 +37,10 @@ moka = { workspace = true }
 native_br = { path = "../../components/native_br" }
 pd_client = { path = "../../components/pd_client", default-features = false }
 prometheus = { version = "0.13", features = ["nightly"] }
+prometheus_push = { version = "0.4.3", default-features = false, features = ["with_reqwest", "prometheus_crate"] }
 protobuf = "2.8"
 rand = "0.8"
+reqwest = "0.11.1"
 rfenginepb = { path = "../../components/rfenginepb" }
 rfstore = { path = "../../components/rfstore" }
 schema = { workspace = true }

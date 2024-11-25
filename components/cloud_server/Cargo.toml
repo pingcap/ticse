@@ -76,6 +76,7 @@ pin-project = "1.0"
 pnet_datalink = "0.23"
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
+prometheus_push = { version = "0.4.3", default-features = false, features = ["with_reqwest", "prometheus_crate"] }
 promptly = "0.3.0"
 protobuf = "2.8"
 raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
@@ -84,6 +85,7 @@ raftstore = { path = "../raftstore", default-features = false }
 rand = "0.8"
 recovery = { workspace = true }
 regex = "1.5"
+reqwest = "0.11.1"
 resolved_ts = { path = "../resolved_ts", default-features = false }
 resource_metering = { path = "../resource_metering" }
 rev_lines = "0.2.1"

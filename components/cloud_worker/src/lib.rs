@@ -40,7 +40,9 @@ use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use pd_client::PdClient;
-use prometheus::labels;
+use prometheus::{core::Collector, labels};
+use prometheus_push::prometheus_crate::PrometheusMetricsPusher;
+use reqwest::Client;
 pub use schema_manager::broadcast_schema_update_to_all_stores;
 use schema_manager::{SchemaManager, SchemaManagerConfig};
 use security::{SecurityConfig, SecurityManager};
@@ -54,6 +56,7 @@ use tikv_util::{
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
 pub use txn_chunk::CreateTxnChunkResp;
+use url::Url;
 
 use crate::{
     load_data::LoadDataManager,
@@ -333,21 +336,37 @@ fn run_prometheus_push(
         std::env::var("CONTAINER_NAME").unwrap_or("tikv-worker".to_owned());
     info!("start to push metrics to prometheus");
     thread_pool.spawn(async move {
-            loop {
-                tokio::time::sleep(push_metrics_interval).await;
-                let res = prometheus::push_collector(
-                    "tikv-worker",
-                    labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => container_name.clone()},
-                    &push_metrics_addr,
-                    vec![Box::new(LOAD_DATA_WRU_COST_COUNTER.clone())
-                        as Box<dyn prometheus::core::Collector>],
-                    None,
-                );
-                if let Err(e) = res {
-                    error!("failed to push metrics to prometheus: {}", e);
-                }
+        loop {
+            tokio::time::sleep(push_metrics_interval).await;
+            if let Err(e) = push_metrics_once(
+                push_metrics_addr.clone(),
+                pod_name.clone(),
+                container_name.clone(),
+            )
+            .await
+            {
+                error!("failed to push metrics to prometheus: {:?}", e);
             }
-        });
+        }
+    });
+}
+
+async fn push_metrics_once(
+    push_metrics_addr: String,
+    pod_name: String,
+    container_name: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let push_gateway: Url = Url::parse(&push_metrics_addr)?;
+    let client = Client::new();
+    let metrics_pusher = PrometheusMetricsPusher::from(client, &push_gateway)?;
+    metrics_pusher
+        .push_all(
+            "tikv-worker",
+            &labels! {"pod" => pod_name.as_str(), "container" => container_name.as_str()},
+            LOAD_DATA_WRU_COST_COUNTER.collect(),
+        )
+        .await?;
+    Ok(())
 }
 
 pub struct CloudWorker {
