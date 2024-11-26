@@ -220,7 +220,7 @@ impl S3Fifo {
                 FifoTask::Stop => {
                     break;
                 }
-                
+
                 #[cfg(any(test, feature = "testexport"))]
                 FifoTask::GetItem { ident, cb } => {
                     cb(self.get_item(&ident));
