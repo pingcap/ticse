@@ -52,16 +52,7 @@ impl fmt::Debug for IaFile {
 }
 
 impl IaFile {
-    pub fn open(id: u64, ftype: FileType, data_dir: &Path, mgr: IaManager) -> Result<Self> {
-        // mtime is set during prepare.
-        let table_meta_file =
-            LocalFile::open(id, &table_meta_file_local_path(id, ftype, data_dir), false).map_err(
-                |err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)),
-            )?;
-        Self::open_with_table_meta(id, ftype, Arc::new(table_meta_file), mgr)
-    }
-
-    pub fn open_with_table_meta(
+    pub fn open(
         id: u64,
         ftype: FileType,
         table_meta_file: Arc<dyn File>,
@@ -362,6 +353,15 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
 
 #[cfg(any(test, feature = "testexport"))]
 impl IaFile {
+    pub fn open_in_path(id: u64, ftype: FileType, data_dir: &Path, mgr: IaManager) -> Result<Self> {
+        // mtime is set during prepare.
+        let table_meta_file =
+            LocalFile::open(id, &table_meta_file_local_path(id, ftype, data_dir), false).map_err(
+                |err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)),
+            )?;
+        Self::open(id, ftype, Arc::new(table_meta_file), mgr)
+    }
+
     pub async fn multi_read_async(&self, off: u64, length: usize) -> Result<Bytes> {
         let mut segments = vec![];
         let end_off = off + length as u64;

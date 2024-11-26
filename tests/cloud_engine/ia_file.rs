@@ -92,13 +92,8 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
                 .await
                 .unwrap();
         let table_meta_file = InMemFile::new(file_id, table_meta_data);
-        let ia_file = IaFile::open_with_table_meta(
-            file_id,
-            file_type,
-            Arc::new(table_meta_file),
-            mgr.clone(),
-        )
-        .unwrap();
+        let ia_file =
+            IaFile::open(file_id, file_type, Arc::new(table_meta_file), mgr.clone()).unwrap();
 
         let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
         assert_eq!(seg, user_data);
@@ -191,11 +186,11 @@ fn test_init() {
                     .unwrap();
             }
 
-            let ia1 = IaFile::open(1, file_type, &local_path, mgr.clone()).unwrap();
+            let ia1 = IaFile::open_in_path(1, file_type, &local_path, mgr.clone()).unwrap();
             let _ = ia1.multi_read_async(5, 10).await.unwrap();
             let _ = ia1.multi_read_async(5, 10).await.unwrap();
 
-            let ia2 = IaFile::open(2, file_type, &local_path, mgr.clone()).unwrap();
+            let ia2 = IaFile::open_in_path(2, file_type, &local_path, mgr.clone()).unwrap();
             let _ = ia2.multi_read_async(100, 64).await.unwrap();
             let _ = ia2.multi_read_async(100, 64).await.unwrap();
 
@@ -237,7 +232,7 @@ fn test_init() {
 
             // Open file to verify meta exist.
             for file_id in 1..10 {
-                let _ = IaFile::open(file_id, file_type, &local_path, mgr.clone()).unwrap();
+                let _ = IaFile::open_in_path(file_id, file_type, &local_path, mgr.clone()).unwrap();
             }
         }
     });
@@ -286,13 +281,8 @@ fn test_abnormal_local_file() {
                     .await
                     .unwrap();
             let table_meta_file = InMemFile::new(file_id, table_meta_data);
-            let ia_file = IaFile::open_with_table_meta(
-                file_id,
-                file_type,
-                Arc::new(table_meta_file),
-                mgr.clone(),
-            )
-            .unwrap();
+            let ia_file =
+                IaFile::open(file_id, file_type, Arc::new(table_meta_file), mgr.clone()).unwrap();
             let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
             assert_eq!(seg, user_data);
         }
@@ -319,12 +309,13 @@ fn test_abnormal_local_file() {
 
         {
             // First open file failed due to local meta not found.
-            IaFile::open(file_id, file_type, &local_path, mgr.clone()).unwrap_err();
+            IaFile::open_in_path(file_id, file_type, &local_path, mgr.clone()).unwrap_err();
             // Prepare again.
             IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
                 .await
                 .unwrap();
-            let ia_file = IaFile::open(file_id, file_type, &local_path, mgr.clone()).unwrap();
+            let ia_file =
+                IaFile::open_in_path(file_id, file_type, &local_path, mgr.clone()).unwrap();
 
             // Read can handle local segment not found by retry to get from remote.
             let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
