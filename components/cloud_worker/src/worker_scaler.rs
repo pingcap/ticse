@@ -367,7 +367,8 @@ impl WorkerScaler {
         }
 
         if create_worker {
-            let (num_workers, storage_size_gb) = self.calculate_num_workers_and_storage_size(data_size_gb);
+            let (num_workers, storage_size_gb) =
+                self.calculate_num_workers_and_storage_size(data_size_gb);
 
             let num_cores = calculate_num_cores(data_size_gb, self.config.worker_max_cores);
             let sts_name = new_worker_sts_name(task_id);
@@ -823,11 +824,7 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 }
 
 fn calculate_num_workers(data_size_gb: usize) -> usize {
-    let workers: usize = if data_size_gb > 100 {
-        8
-    } else {
-        1
-    };
+    let workers: usize = if data_size_gb > 100 { 8 } else { 1 };
     workers
 }
 
@@ -862,9 +859,9 @@ mod tests {
         parse_task_id_by_pvc_name, WorkerPod,
     };
 
-fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
-    format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
-}
+    fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
+        format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
+    }
 
     #[test]
     fn test_worker_pod_update() {
@@ -942,10 +939,7 @@ fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
             let pod_name = new_worker_pod_name(task_id);
             let pvc_name = new_worker_pvc_name(pvc_template_name, task_id);
             assert_eq!(task_id, parse_task_id_by_pod_name(pod_name.as_str()));
-            assert_eq!(
-                task_id,
-                parse_task_id_by_pvc_name(pvc_name.as_str())
-            );
+            assert_eq!(task_id, parse_task_id_by_pvc_name(pvc_name.as_str()));
         }
     }
 }
