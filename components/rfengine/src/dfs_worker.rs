@@ -394,7 +394,7 @@ impl ObjectStorageWorker {
         // Get slice of the buffer but keep the memory.
         if self.need_compression() {
             let _ = compress_lz4(&self.buf, &mut chunk).map_err(|err| {
-                error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(), "err" => ?err);
+                error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
                 err
             })?;
         } else {
