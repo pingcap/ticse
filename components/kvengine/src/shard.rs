@@ -22,13 +22,13 @@ use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
+    context::{IaCtx, SnapCtx},
     ia::ia_file::IaFile,
     limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef},
-        context::{IaCtx, TableCtx},
         file::InMemFile,
         memtable::{self, CfTable},
         search,
@@ -274,7 +274,7 @@ impl Shard {
 
     pub async fn from_change_set(
         tag: String,
-        ctx: &TableCtx,
+        ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
         ignore_lock: bool,

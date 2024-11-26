@@ -22,14 +22,10 @@ use hyper::{
     Body,
 };
 use kvengine::{
+    context::{IaCtx, SnapCtx},
     dfs,
     dfs::{CacheFs, S3Fs},
-    table::{
-        columnar::SchemaFile,
-        context::{IaCtx, TableCtx},
-        sstable::BlockCache,
-        ChecksumType,
-    },
+    table::{columnar::SchemaFile, sstable::BlockCache, ChecksumType},
     txn_chunk_manager::TxnChunkManager,
     SnapAccess,
 };
@@ -84,14 +80,14 @@ pub(crate) struct Context {
 }
 
 impl Context {
-    pub(crate) fn get_table_ctx(&self, use_cache_fs: bool) -> TableCtx {
+    pub(crate) fn get_snap_ctx(&self, use_cache_fs: bool) -> SnapCtx {
         let dfs: Arc<dyn dfs::Dfs> = if use_cache_fs {
             self.cache_fs.clone() as _
         } else {
             self.s3fs.clone() as _
         };
 
-        TableCtx {
+        SnapCtx {
             dfs,
             master_key: self.master_key.clone(),
             block_cache: self.block_cache.clone(),
@@ -241,9 +237,9 @@ async fn handle_remote_coprocessor(
         REQ_TYPE_DAG if !ctx.ia_ctx.is_enabled() => true,
         _ => false,
     };
-    let table_ctx = ctx.get_table_ctx(use_cache_fs);
+    let snap_ctx = ctx.get_snap_ctx(use_cache_fs);
     let snap_access_res =
-        SnapAccess::construct_snapshot(tag.clone(), &table_ctx, mem_data, snap_data).await;
+        SnapAccess::construct_snapshot(tag.clone(), &snap_ctx, mem_data, snap_data).await;
     if let Err(err) = snap_access_res.as_ref() {
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());

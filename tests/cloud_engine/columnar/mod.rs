@@ -14,6 +14,7 @@ use dashmap::DashMap;
 use futures::{executor::block_on, future::ok, TryStreamExt};
 use hyper::Body;
 use kvengine::{
+    context::{IaCtx, SnapCtx},
     dfs,
     dfs::FileType,
     table::{
@@ -22,7 +23,6 @@ use kvengine::{
             build_schema_file, new_int_handle_column_info, new_version_column_info,
             ColumnarFilterReader, Schema, SchemaBuf,
         },
-        context::{IaCtx, TableCtx},
         sstable::BlockCache,
     },
     ColumnarStatusResp, SnapAccess, WRITE_CF,
@@ -396,7 +396,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .merge_from_bytes(&snapshot_from_remote)
         .unwrap();
     let schema_files = Arc::new(DashMap::new());
-    let table_ctx = TableCtx {
+    let snap_ctx = SnapCtx {
         dfs: dfs.clone(),
         master_key,
         block_cache: BlockCache::None,
@@ -408,7 +408,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
             "test".to_owned(),
-            &table_ctx,
+            &snap_ctx,
             delegate_resp.get_mem_table_data(),
             delegate_resp.get_snapshot(),
         ))

@@ -13,7 +13,7 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub struct TableCtx {
+pub struct SnapCtx {
     pub dfs: Arc<dyn dfs::Dfs>,
     pub master_key: MasterKey,
     pub block_cache: BlockCache,

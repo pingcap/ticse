@@ -5,11 +5,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    table::{
-        context::{IaCtx, TableCtx},
-        sstable::BlockCache,
-        table::Row,
-    },
+    context::{IaCtx, SnapCtx},
+    table::{sstable::BlockCache, table::Row},
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     SnapAccess,
 };
@@ -2249,7 +2246,7 @@ struct DagTest<'a> {
     cluster: ServerCluster,
     pub client: ClusterClient,
     ctx: DagTestContext,
-    table_ctx: TableCtx,
+    snap_ctx: SnapCtx,
 }
 
 #[cfg(test)]
@@ -2289,7 +2286,7 @@ impl<'a> DagTest<'a> {
             },
         );
 
-        let table_ctx = TableCtx {
+        let snap_ctx = SnapCtx {
             dfs: cluster.get_dfs().unwrap(),
             master_key,
             block_cache: BlockCache::None,
@@ -2303,7 +2300,7 @@ impl<'a> DagTest<'a> {
             cluster,
             client,
             ctx,
-            table_ctx,
+            snap_ctx,
         }
     }
 
@@ -2491,7 +2488,7 @@ impl<'a> DagTest<'a> {
         let f = async {
             let snap_access = SnapAccess::construct_snapshot(
                 tag,
-                &self.table_ctx,
+                &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
             )

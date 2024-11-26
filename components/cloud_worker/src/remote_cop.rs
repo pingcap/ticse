@@ -115,7 +115,7 @@ impl Tikv for CopService {
         delegate_req.set_ranges(key_ranges.into());
         delegate_req.set_start_ts(req.get_start_ts());
         let max_handle_duration = self.cfg.max_handle_duration;
-        let table_ctx = self.ctx.get_table_ctx(false);
+        let snap_ctx = self.ctx.get_snap_ctx(false);
         let quota_limiter = self.ctx.quota_limiter.clone();
         let peer = Some(ctx.peer());
         let future = async move {
@@ -126,7 +126,7 @@ impl Tikv for CopService {
                 .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snap_access = kvengine::SnapAccess::construct_snapshot(
                 tag,
-                &table_ctx,
+                &snap_ctx,
                 &resp.take_mem_table_data(),
                 &resp.take_snapshot(),
             )

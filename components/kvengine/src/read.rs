@@ -25,6 +25,7 @@ use tipb::ColumnInfo;
 use txn_types::Lock;
 
 use crate::{
+    context::SnapCtx,
     limiter::RegionLimiter,
     table::{
         blobtable::blobtable::BlobPrefetcher,
@@ -32,7 +33,6 @@ use crate::{
             ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
             ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, HANDLE_COL_ID,
         },
-        context::TableCtx,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         table,
         vector_index::VectorItemsReader,
@@ -108,7 +108,7 @@ impl SnapAccess {
 
     pub async fn from_change_set(
         tag: String,
-        ctx: &TableCtx,
+        ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         ignore_lock: bool,
     ) -> Result<Self> {
@@ -120,7 +120,7 @@ impl SnapAccess {
 
     async fn from_change_set_and_memtable_data(
         tag: String,
-        ctx: &TableCtx,
+        ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
     ) -> Result<Self> {
@@ -131,7 +131,7 @@ impl SnapAccess {
 
     pub async fn construct_snapshot<'a>(
         tag: String,
-        ctx: &TableCtx,
+        ctx: &SnapCtx,
         mem_table_data: &[u8],
         snapshot: &[u8],
     ) -> Result<Self> {
@@ -328,7 +328,7 @@ impl SnapAccessCore {
 
     pub async fn from_change_set(
         tag: String,
-        ctx: &TableCtx,
+        ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
@@ -1779,12 +1779,12 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
+        context::{IaCtx, SnapCtx},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V1,
         shard::ShardDataBuilder,
         table::{
             self,
-            context::{IaCtx, TableCtx},
             file::InMemFile,
             memtable::CfTable,
             sstable::{test_util::build_test_table_with_kvs, BlockCache},
@@ -1995,7 +1995,7 @@ mod tests {
             }
 
             // Deserialize
-            let ctx = TableCtx {
+            let snap_ctx = SnapCtx {
                 dfs,
                 master_key,
                 block_cache: BlockCache::None,
@@ -2015,7 +2015,7 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), &ctx, &mem_bin, &snap_bin)).unwrap();
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), &snap_ctx, &mem_bin, &snap_bin)).unwrap();
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);

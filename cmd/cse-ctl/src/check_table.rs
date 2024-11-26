@@ -16,11 +16,9 @@ use clap::Args;
 use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
+    context::{IaCtx, SnapCtx},
     dfs::{DFSConfig, Dfs, S3Fs},
-    table::{
-        context::{IaCtx, TableCtx},
-        sstable::BlockCache,
-    },
+    table::sstable::BlockCache,
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     Engine, Shard, ShardMeta, SnapAccess, UserMeta,
 };
@@ -546,7 +544,7 @@ struct IndexMeta {
 pub(crate) struct BackupReader {
     ts: u64,
     kv: Engine,
-    ctx: TableCtx,
+    snap_ctx: SnapCtx,
     metas: Arc<Vec<ShardMeta>>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
 }
@@ -560,7 +558,7 @@ impl BackupReader {
         master_key: MasterKey,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
-        let ctx = TableCtx {
+        let snap_ctx = SnapCtx {
             dfs: s3fs as _,
             master_key,
             block_cache: BlockCache::None,
@@ -571,7 +569,7 @@ impl BackupReader {
         Self {
             ts,
             kv,
-            ctx,
+            snap_ctx,
             metas: Arc::new(metas),
             snap_cache: Arc::new(Mutex::new(None)),
         }
@@ -635,12 +633,12 @@ impl BackupReader {
                 return snap;
             }
         }
-        let runtime = self.ctx.dfs.get_runtime();
+        let runtime = self.snap_ctx.dfs.get_runtime();
         let tag = format!("backup_reader_{}", meta.tag());
         let snap = runtime
             .block_on(SnapAccess::from_change_set(
                 tag,
-                &self.ctx,
+                &self.snap_ctx,
                 meta.to_change_set(),
                 true,
             ))
