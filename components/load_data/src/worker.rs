@@ -245,13 +245,13 @@ impl KvPairsWorker {
                 KvPairsWorkerMsg::Cleanup => {
                     if let Err(err) = fs::remove_dir_all(&self.l0_data_dir) {
                         error!(
-                            "{} worker-{} failed to data dir {:?}, error {:?}",
+                            "{} worker-{} failed to remove data dir {:?}, error {:?}",
                             self.task_ctx.task_id, self.worker_id, self.l0_data_dir, err
                         );
                     }
                     if let Err(err) = fs::remove_dir_all(&self.l1_data_dir) {
                         error!(
-                            "{} worker-{} failed to data dir {:?}, error {:?}",
+                            "{} worker-{} failed to remove data dir {:?}, error {:?}",
                             self.task_ctx.task_id, self.worker_id, self.l0_data_dir, err
                         );
                     }
