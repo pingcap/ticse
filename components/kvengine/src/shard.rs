@@ -22,20 +22,20 @@ use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
-    ia::manager::IaManager,
+    ia::ia_file::IaFile,
     limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,
         columnar::{ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef},
+        context::{IaCtx, TableCtx},
         file::InMemFile,
         memtable::{self, CfTable},
         search,
-        sstable::{BlockCache, L0Table, SsTable},
+        sstable::{L0Table, SsTable},
         vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, TxnFile,
     },
-    txn_chunk_manager::TxnChunkManager,
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
@@ -274,15 +274,10 @@ impl Shard {
 
     pub async fn from_change_set(
         tag: String,
-        dfs: Arc<dyn dfs::Dfs>,
+        ctx: &TableCtx,
         change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
-        master_key: &MasterKey,
-        block_cache: BlockCache,
-        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-        txn_chunk_manager: TxnChunkManager,
-        ia_mgr: Option<IaManager>,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -315,72 +310,76 @@ impl Shard {
             }
             box_try!(
                 get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                    .map(|v| master_key.decrypt_encryption_key(&v))
+                    .map(|v| ctx.master_key.decrypt_encryption_key(&v))
                     .transpose()
             )
         } else {
             None
         };
-
-        if let Some(ia_mgr) = &ia_mgr {
-            let ia_files = ids
-                .iter()
-                .filter_map(|(file_id, fm)| fm.can_use_ia().then_some((*file_id, fm.file_type)))
-                .collect::<Vec<_>>();
-            if !ia_files.is_empty() {
-                ia_mgr.prepare_footers(&ia_files, 16).await?;
-            }
-        }
-
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
-        let runtime = dfs.get_runtime();
+        let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in &ids {
-            if fm.is_schema_file() && schema_files.is_some() {
-                if let Some(schema_file) = schema_files.as_ref().unwrap().get(&id) {
+            if fm.is_schema_file() && ctx.schema_files.is_some() {
+                if let Some(schema_file) = ctx.schema_files.as_ref().unwrap().get(&id) {
                     cs.set_schema_file(Some(schema_file.clone()));
                     continue;
                 }
             }
 
-            if ia_mgr.is_some() && fm.can_use_ia() {
-                // Read local files only. No need to spawn.
-                let ia_mgr = ia_mgr.as_ref().unwrap();
-                let f = ia_mgr.open_file(id, fm.file_type).await?;
-                cs.add_file_async(
-                    id,
-                    Arc::new(f),
-                    fm,
-                    block_cache.clone(),
-                    encryption_key.clone(),
-                )
-                .await?;
-                continue;
-            }
-
-            let fs = dfs.clone();
+            let fs = ctx.dfs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
             let tag = tag.clone();
+            let ia_ctx = if fm.can_use_ia() {
+                ctx.ia_ctx.clone()
+            } else {
+                IaCtx::Disabled
+            };
             runtime.spawn(async move {
-                // TODO: prepare_table_meta for IA.
-                let res = fs.read_file(id, opts.with_type(fm.file_type)).await;
-                if tx.send(res.map(|data| (id, fm, data))).is_err() {
-                    error!("failed to send result"; "tag" => tag, "file_id" => id);
+                let res = match ia_ctx {
+                    IaCtx::Disabled => fs
+                        .read_file(id, opts.with_type(fm.file_type))
+                        .await
+                        .map(|data| (data, None))
+                        .map_err(|err| err.into()),
+                    IaCtx::Enabled(ia_mgr, data_dir) => IaFile::prepare_table_meta(
+                        id,
+                        fm.file_type,
+                        fm.table_meta_off as u64,
+                        data_dir.deref(),
+                        fs.as_ref(),
+                    )
+                    .await
+                    .map(|data| (data, Some(ia_mgr)))
+                    .map_err(|err| err.into()),
+                };
+                if let Err(err) = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr))) {
+                    error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
                 }
             });
             msg_count += 1;
         }
-        let mut errors = vec![];
+        let mut errors: Vec<Error> = vec![];
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
-                Ok((id, fm, data)) => {
-                    // TODO: create IaFile with table meta for IA.
-                    let file = Arc::new(InMemFile::new(id, data));
-                    cs.add_file(id, file, &fm, block_cache.clone(), encryption_key.clone())?;
+                Ok((id, fm, data, ia_mgr)) => {
+                    let file = if let Some(ia_mgr) = ia_mgr {
+                        let table_meta_file = Arc::new(InMemFile::new(id, data));
+                        Arc::new(IaFile::open(id, fm.file_type, table_meta_file, ia_mgr)?) as _
+                    } else {
+                        Arc::new(InMemFile::new(id, data)) as _
+                    };
+                    cs.add_file(
+                        id,
+                        file,
+                        &fm,
+                        ctx.block_cache.clone(),
+                        encryption_key.clone(),
+                    )?;
                     if fm.is_schema_file() {
-                        if let Some(schema_files) = schema_files.as_ref() {
+                        if let Some(schema_files) = ctx.schema_files.as_ref() {
                             schema_files.insert(id, cs.get_schema_file().unwrap());
                         }
                     }
@@ -397,9 +396,10 @@ impl Shard {
 
         // Load lock_txn_files:
         if !lock_txn_file_refs.is_empty() {
-            let worker_pool = txn_chunk_manager.worker_pool().clone();
+            let worker_pool = ctx.txn_chunk_manager.worker_pool().clone();
             let shard_id = cs.shard_id;
             let shard_ver = cs.shard_ver;
+            let txn_chunk_manager = ctx.txn_chunk_manager.clone();
             cs.lock_txn_files = box_try!(
                 worker_pool
                     .spawn_blocking(move || {
@@ -415,7 +415,8 @@ impl Shard {
             );
         }
 
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
+        let mut shard =
+            Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock);
@@ -1993,9 +1994,7 @@ impl LevelHandler {
         Some(DataBound::new(first.smallest(), last.biggest(), true))
     }
 
-    // TODO: remove async when index is always sync.
-    #[maybe_async::both]
-    pub(crate) async fn range_blocks_size(
+    pub(crate) fn range_blocks_size(
         &self,
         ranges: &[(Bytes, Bytes)],
         inner_key_off: usize,
@@ -2013,7 +2012,7 @@ impl LevelHandler {
             }
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
-            let first_idx = first_table.load_index().await;
+            let first_idx = first_table.load_index();
             let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
             let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
@@ -2038,7 +2037,7 @@ impl LevelHandler {
                 }
             }
             let last_table = overlap_tables.last().unwrap();
-            let last_idx = last_table.load_index().await;
+            let last_idx = last_table.load_index();
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
             let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
             blocks_size += last_block_right * last_avg_block_size;

@@ -688,7 +688,6 @@ async fn test_read_iterator_all_versions() {
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard);
-    // let snap = get_snap(&shard, &engine).await;
     let mut iter = snap.new_iterator(cf, false, true, None, false).await;
     iter.seek(shard.outer_start.chunk()).await;
 
@@ -1727,7 +1726,6 @@ async fn new_table(
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-    // let fs = engine.fs.clone();
 
     let mut builder = table::sstable::builder::Builder::new(
         id,
@@ -1758,9 +1756,7 @@ async fn new_table(
         .await
         .unwrap();
     let file = InMemFile::new(id, data).await;
-    SsTable::new(Arc::new(file), BlockCache::None, None)
-        .await
-        .unwrap()
+    SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
 }
 
 fn dfs_create_table(
@@ -1883,7 +1879,7 @@ fn wait_for_compact_to_level_1_plus(en: &Engine, i: usize, timeout: Duration) {
         },
         timeout.as_secs() as usize,
     );
-    assert!(ok);
+    assert!(ok, "wait for compact to level 1+ timeout");
 }
 
 fn switch_mem_table(engine: &TestEngine, tx: &mpsc::Sender<ApplyTask>) {
@@ -1916,9 +1912,7 @@ async fn get_snap_async(shard: &Shard, en: &Engine) -> SnapAccess {
         for old_tbl in level.tables.as_ref() {
             let data = en.fs.read_file(old_tbl.id(), opts).await.unwrap();
             let file = InMemFile::new_async(old_tbl.id(), data).await;
-            let new_tbl = SsTable::new_async(Arc::new(file), en.cache.clone(), None)
-                .await
-                .unwrap();
+            let new_tbl = SsTable::new(Arc::new(file), en.cache.clone(), None).unwrap();
             scf_builder.add_table(new_tbl, level.level);
         }
     }
@@ -1949,7 +1943,6 @@ async fn check_get(
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         let shard = get_shard_for_key(key.as_bytes(), en);
-        // let snap = SnapAccess::new(&shard);
         let snap = get_snap(&shard, en).await;
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
@@ -1990,7 +1983,6 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
         let ids = vec![1];
         for id in ids {
             let shard = en.get_shard(id).unwrap();
-            // let snap = SnapAccess::new(&shard);
             let snap = get_snap(&shard, en).await;
             let mut iter = snap.new_iterator(cf, false, false, None, true).await;
             iter.seek(shard.outer_start.chunk()).await;

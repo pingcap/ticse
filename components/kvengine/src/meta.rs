@@ -1279,7 +1279,7 @@ impl FileMeta {
     pub fn can_use_ia(&self) -> bool {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
-            FileType::TxnChunk => true,
+            FileType::Columnar => false, // TODO: support columnar.
             _ => false,
         }
     }

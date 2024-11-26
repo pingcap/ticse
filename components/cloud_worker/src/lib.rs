@@ -32,6 +32,7 @@ use dashmap::DashMap;
 use kvengine::{
     dfs::{DFSConfig, Dfs, S3Fs},
     table::{
+        context::IaCtx,
         sstable::{BlockCache, BlockCacheType},
         ChecksumType,
     },
@@ -252,6 +253,7 @@ fn start_server(
         schema_files: Some(Arc::new(DashMap::new())),
         worker_limiter,
         txn_chunk_manager,
+        ia_ctx: IaCtx::Disabled, // TODO: enable by config.
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);

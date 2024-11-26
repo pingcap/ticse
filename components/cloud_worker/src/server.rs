@@ -24,7 +24,12 @@ use hyper::{
 use kvengine::{
     dfs,
     dfs::{CacheFs, S3Fs},
-    table::{columnar::SchemaFile, sstable::BlockCache, ChecksumType},
+    table::{
+        columnar::SchemaFile,
+        context::{IaCtx, TableCtx},
+        sstable::BlockCache,
+        ChecksumType,
+    },
     txn_chunk_manager::TxnChunkManager,
     SnapAccess,
 };
@@ -75,6 +80,26 @@ pub(crate) struct Context {
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub worker_limiter: WorkerLimiter,
     pub txn_chunk_manager: TxnChunkManager,
+    pub ia_ctx: IaCtx,
+}
+
+impl Context {
+    pub(crate) fn get_table_ctx(&self, use_cache_fs: bool) -> TableCtx {
+        let dfs: Arc<dyn dfs::Dfs> = if use_cache_fs {
+            self.cache_fs.clone() as _
+        } else {
+            self.s3fs.clone() as _
+        };
+
+        TableCtx {
+            dfs,
+            master_key: self.master_key.clone(),
+            block_cache: self.block_cache.clone(),
+            schema_files: self.schema_files.clone(),
+            txn_chunk_manager: self.txn_chunk_manager.clone(),
+            ia_ctx: self.ia_ctx.clone(),
+        }
+    }
 }
 
 #[macro_export]
@@ -212,22 +237,13 @@ async fn handle_remote_coprocessor(
     let _permit = res.unwrap();
     let req_type = cop_req.get_tp();
     let snap_start = Instant::now();
-    let dfs: Arc<dyn dfs::Dfs> = match req_type {
-        REQ_TYPE_DAG => ctx.cache_fs.clone(),
-        _ => ctx.s3fs.clone(),
+    let use_cache_fs = match req_type {
+        REQ_TYPE_DAG if !ctx.ia_ctx.is_enabled() => true,
+        _ => false,
     };
-    let snap_access_res = SnapAccess::construct_snapshot(
-        tag.clone(),
-        dfs,
-        mem_data,
-        snap_data,
-        &ctx.master_key,
-        ctx.block_cache.clone(),
-        ctx.schema_files.clone(),
-        ctx.txn_chunk_manager.clone(),
-        None,
-    )
-    .await;
+    let table_ctx = ctx.get_table_ctx(use_cache_fs);
+    let snap_access_res =
+        SnapAccess::construct_snapshot(tag.clone(), &table_ctx, mem_data, snap_data).await;
     if let Err(err) = snap_access_res.as_ref() {
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());

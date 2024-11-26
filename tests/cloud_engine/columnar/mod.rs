@@ -22,6 +22,7 @@ use kvengine::{
             build_schema_file, new_int_handle_column_info, new_version_column_info,
             ColumnarFilterReader, Schema, SchemaBuf,
         },
+        context::{IaCtx, TableCtx},
         sstable::BlockCache,
     },
     ColumnarStatusResp, SnapAccess, WRITE_CF,
@@ -332,16 +333,16 @@ fn test_get_snapshot_from_leader_by_status_api() {
     );
     let master_key = kvengine.get_master_key();
     let mut client = cluster.new_client();
-    let ctx = Mutex::new(EvalContext::default());
+    let eval_ctx = Mutex::new(EvalContext::default());
     client.put_kv(
         0..100,
         |i: usize| gen_row_key(keyspace_id, table_id, i),
-        |i: usize| gen_row_val(&ctx, i),
+        |i: usize| gen_row_val(&eval_ctx, i),
     );
     client.put_kv(
         100..200,
         |i: usize| gen_row_key(keyspace_id, table_id, i),
-        |i: usize| gen_row_val(&ctx, i),
+        |i: usize| gen_row_val(&eval_ctx, i),
     );
     must_wait(
         || {
@@ -395,18 +396,21 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .merge_from_bytes(&snapshot_from_remote)
         .unwrap();
     let schema_files = Arc::new(DashMap::new());
+    let table_ctx = TableCtx {
+        dfs: dfs.clone(),
+        master_key,
+        block_cache: BlockCache::None,
+        schema_files: Some(schema_files.clone()),
+        txn_chunk_manager: kvengine.get_txn_chunk_manager(),
+        ia_ctx: IaCtx::Disabled,
+    };
     let snap_access = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
             "test".to_owned(),
-            dfs.clone(),
+            &table_ctx,
             delegate_resp.get_mem_table_data(),
             delegate_resp.get_snapshot(),
-            &master_key,
-            BlockCache::None,
-            Some(schema_files.clone()),
-            kvengine.get_txn_chunk_manager(),
-            None,
         ))
         .unwrap();
     assert!(snap_access.has_schema_file());
@@ -417,7 +421,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let mut i = 0;
     while iter.valid() {
         assert_eq!(iter.key(), &gen_row_key(keyspace_id, table_id, i));
-        assert_eq!(iter.val(), &gen_row_val(&ctx, i));
+        assert_eq!(iter.val(), &gen_row_val(&eval_ctx, i));
         iter.next();
         i += 1;
     }
@@ -430,7 +434,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .try_put_kv(
             0..100,
             |i: usize| gen_row_key(keyspace_id, table_id, i),
-            |i: usize| gen_row_val(&ctx, i),
+            |i: usize| gen_row_val(&eval_ctx, i),
             opts,
         )
         .unwrap();

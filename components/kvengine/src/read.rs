@@ -11,8 +11,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, MasterKey};
-use dashmap::DashMap;
+use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -26,17 +25,15 @@ use tipb::ColumnInfo;
 use txn_types::Lock;
 
 use crate::{
-    ia::manager::IaManager,
     limiter::RegionLimiter,
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
             ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
-            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, SchemaFile,
-            HANDLE_COL_ID,
+            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, HANDLE_COL_ID,
         },
+        context::TableCtx,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
-        sstable::BlockCache,
         table,
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
@@ -111,71 +108,32 @@ impl SnapAccess {
 
     pub async fn from_change_set(
         tag: String,
-        dfs: Arc<dyn dfs::Dfs>,
+        ctx: &TableCtx,
         change_set: pb::ChangeSet,
         ignore_lock: bool,
-        master_key: &MasterKey,
-        block_cache: BlockCache,
-        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-        txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
         let core = Arc::new(
-            SnapAccessCore::from_change_set(
-                tag,
-                dfs,
-                change_set,
-                vec![],
-                ignore_lock,
-                master_key,
-                block_cache,
-                schema_files,
-                txn_chunk_manager,
-                None,
-            )
-            .await?,
+            SnapAccessCore::from_change_set(tag, ctx, change_set, vec![], ignore_lock).await?,
         );
         Ok(Self { core })
     }
 
     async fn from_change_set_and_memtable_data(
         tag: String,
-        dfs: Arc<dyn dfs::Dfs>,
+        ctx: &TableCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
-        master_key: &MasterKey,
-        block_cache: BlockCache,
-        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-        txn_chunk_manager: TxnChunkManager,
-        ia_mgr: Option<IaManager>,
     ) -> Result<Self> {
-        let core = Arc::new(
-            SnapAccessCore::from_change_set(
-                tag,
-                dfs,
-                change_set,
-                mem_tbls,
-                true,
-                master_key,
-                block_cache,
-                schema_files,
-                txn_chunk_manager,
-                ia_mgr,
-            )
-            .await?,
-        );
+        let core =
+            Arc::new(SnapAccessCore::from_change_set(tag, ctx, change_set, mem_tbls, true).await?);
         Ok(Self { core })
     }
 
     pub async fn construct_snapshot<'a>(
         tag: String,
-        dfs: Arc<dyn dfs::Dfs>,
+        ctx: &TableCtx,
         mem_table_data: &[u8],
         snapshot: &[u8],
-        master_key: &MasterKey,
-        block_cache: BlockCache,
-        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>, // schema files cache
-        txn_chunk_manager: TxnChunkManager,
-        ia_mgr: Option<IaManager>,
     ) -> Result<Self> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
@@ -187,7 +145,7 @@ impl SnapAccess {
         let snap = change_set.get_snapshot();
         let inner_key_off = snap.get_inner_key_off() as usize;
         let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -196,22 +154,11 @@ impl SnapAccess {
             shard_ver,
             mem_table_data,
             inner_key_off,
-            txn_chunk_manager.clone(),
+            &ctx.txn_chunk_manager,
             encryption_key,
         )
         .await?;
-        Self::from_change_set_and_memtable_data(
-            tag,
-            dfs,
-            change_set,
-            mem_tbls,
-            master_key,
-            block_cache,
-            schema_files,
-            txn_chunk_manager,
-            ia_mgr,
-        )
-        .await
+        Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await
     }
 
     async fn construct_memtables(
@@ -219,7 +166,7 @@ impl SnapAccess {
         shard_ver: u64,
         mut mem_table_data: &[u8],
         inner_key_off: usize,
-        txn_chunk_manager: TxnChunkManager,
+        txn_chunk_manager: &TxnChunkManager,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<CfTable>> {
         if mem_table_data.is_empty() {
@@ -277,7 +224,7 @@ impl SnapAccess {
         shard_ver: u64,
         mut mem_data: &[u8],
         inner_key_off: usize,
-        txn_chunk_manager: TxnChunkManager,
+        txn_chunk_manager: &TxnChunkManager,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<CfTable>> {
         let mut mem_tbl = CfTable::new();
@@ -297,6 +244,7 @@ impl SnapAccess {
         box_try!(txn_file_refs.merge_from_bytes(msg_data));
 
         let worker_pool = txn_chunk_manager.worker_pool().clone();
+        let txn_chunk_manager = txn_chunk_manager.clone();
         let txn_files = worker_pool
             .spawn_blocking(move || {
                 txn_chunk_manager.load_txn_files_from_refs(
@@ -380,33 +328,17 @@ impl SnapAccessCore {
 
     pub async fn from_change_set(
         tag: String,
-        dfs: Arc<dyn dfs::Dfs>,
+        ctx: &TableCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
-        master_key: &MasterKey,
-        block_cache: BlockCache,
-        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-        txn_chunk_manager: TxnChunkManager,
-        ia_mgr: Option<IaManager>,
     ) -> Result<Self> {
-        let shard = Shard::from_change_set(
-            tag,
-            dfs,
-            change_set,
-            mem_tbls,
-            ignore_lock,
-            master_key,
-            block_cache,
-            schema_files,
-            txn_chunk_manager,
-            ia_mgr,
-        )
-        .await?;
+        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, ignore_lock).await?;
         Ok(Self::new(&shard))
     }
 
-    pub fn new_iterator_skip_blob(
+    #[maybe_async::both]
+    pub async fn new_iterator_skip_blob(
         &self,
         cf: usize,
         reversed: bool,
@@ -430,7 +362,9 @@ impl SnapAccessCore {
             read_ts,
             key,
             val: table::Value::new(),
-            inner: self.new_table_iterator(cf, reversed, fill_cache, None),
+            inner: self
+                .new_table_iterator(cf, reversed, fill_cache, None)
+                .await,
             blob_prefetcher: None,
             data,
             range: None,
@@ -693,6 +627,8 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
+    // This methods is actually sync but mark as async to corporate with
+    // #[maybe_async]
     async fn new_table_iterator_async(
         &self,
         cf: usize,
@@ -726,7 +662,7 @@ impl SnapAccessCore {
                 continue;
             }
             if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator_async(reversed, fill_cache).await);
+                iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
                 continue;
             }
             iters.push(Box::new(ConcatIterator::new(
@@ -864,11 +800,7 @@ impl SnapAccessCore {
 
     /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
     /// get the accurate data sequence of ShardMeta from Shard.
-    pub fn to_change_set(
-        &self,
-        outer_ranges: &[(Bytes, Bytes)],
-        ignore_locks: bool,
-    ) -> pb::ChangeSet {
+    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
@@ -1262,14 +1194,13 @@ impl SnapAccessCore {
         self.encryption_key.clone()
     }
 
-    #[maybe_async::both]
-    pub async fn estimated_range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
+    pub fn estimated_range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
         // ignore L0 tables, only estimate L1+ for simplicity and performance.
         let inner_key_off = self.data.inner_key_off;
         let mut blocks_size = 0;
         let write_cf = &self.data.cfs[0];
         for lvl in &write_cf.levels {
-            blocks_size += lvl.range_blocks_size(ranges, inner_key_off).await;
+            blocks_size += lvl.range_blocks_size(ranges, inner_key_off);
         }
         blocks_size
     }
@@ -1853,6 +1784,7 @@ mod tests {
         shard::ShardDataBuilder,
         table::{
             self,
+            context::{IaCtx, TableCtx},
             file::InMemFile,
             memtable::CfTable,
             sstable::{test_util::build_test_table_with_kvs, BlockCache},
@@ -2063,6 +1995,14 @@ mod tests {
             }
 
             // Deserialize
+            let ctx = TableCtx {
+                dfs,
+                master_key,
+                block_cache: BlockCache::None,
+                schema_files: None,
+                txn_chunk_manager,
+                ia_ctx: IaCtx::Disabled,
+            };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);
             let props = snap_pb.mut_properties();
@@ -2075,7 +2015,7 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), dfs, &mem_bin, &snap_bin, &master_key, BlockCache::None, None, txn_chunk_manager, None)).unwrap();
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), &ctx, &mem_bin, &snap_bin)).unwrap();
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
