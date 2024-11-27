@@ -627,8 +627,8 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
-    // This methods is actually sync but mark as async to corporate with
-    // #[maybe_async]
+    // This method is actually sync but mark as async to corporate with
+    // `maybe_async`.
     async fn new_table_iterator_async(
         &self,
         cf: usize,

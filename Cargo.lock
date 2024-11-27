@@ -8457,6 +8457,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "maybe-async",
  "prometheus",
  "prometheus-static-metric",
  "serde_json",

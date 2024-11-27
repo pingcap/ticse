@@ -1,14 +1,22 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
     context::{IaCtx, SnapCtx},
-    table::{sstable::BlockCache, table::Row},
+    dfs::S3Fs,
+    ia::{
+        manager::IaManager,
+        util::{IaCapacity, IaManagerOptionsBuilder},
+    },
+    table::{
+        sstable::{BlockCache, BlockCacheType},
+        table::Row,
+    },
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
-    SnapAccess,
+    ShardStats, SnapAccess, WRITE_CF,
 };
 use kvproto::{
     coprocessor::{self as coppb, Request},
@@ -37,12 +45,12 @@ use tidb_query_datatype::{
 use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    info,
+    debug, info,
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 
-use crate::alloc_node_id;
+use crate::{alloc_node_id, request_major_compaction, wait_for_keyspace_stats};
 
 #[cfg(test)]
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
@@ -136,14 +144,21 @@ fn test_basic() {
     snapshot.print_to_info();
 }
 
-#[test]
-fn test_analyze() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_analyze(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_rows(1001);
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
 
     let mut col_req = tipb::AnalyzeColumnsReq::default();
     col_req.set_columns_info(dag_test.table.columns_info().into());
@@ -169,16 +184,24 @@ fn test_analyze() {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
+    dag_test.check_ia();
 }
 
-#[test]
-fn test_checksum() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_checksum(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_rows(1000);
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
 
     let checksum = tipb::ChecksumRequest::default();
     let mut req = coppb::Request::default();
@@ -198,6 +221,7 @@ fn test_checksum() {
         Ok(_) => info!("Checksum Ok."),
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
+    dag_test.check_ia();
 }
 
 #[test]
@@ -244,9 +268,11 @@ fn test_stack_guard() {
 }
 
 #[rstest]
-#[case(false)]
-#[case::txn_file(true)]
-fn test_select_all_scan(#[case] use_txn_file: bool) {
+#[case(false, false)]
+#[case::ia(false, true)]
+#[case::txn_file(true, false)]
+#[case::txn_file_ia(true, true)]
+fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let make_row = |i| -> (i64, Option<String>, i64) {
@@ -268,11 +294,17 @@ fn test_select_all_scan(#[case] use_txn_file: bool) {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
     let _enter = dag_test.enter_runtime();
 
     let mut rows = write_rows(&mut dag_test, 1, 7, false);
     rows.append(&mut write_rows(&mut dag_test, 11, 17, use_txn_file));
     rows.append(&mut write_rows(&mut dag_test, 21, 27, false));
+    rows.append(&mut write_rows(&mut dag_test, 100, 400, false));
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
 
     let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
@@ -286,7 +318,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool) {
     };
 
     let quota_limiter = Arc::new(QuotaLimiter::default());
-    quota_limiter.set_read_bandwidth_limit(ReadableSize::kb(1), true);
+    quota_limiter.set_read_bandwidth_limit(ReadableSize::mb(1), true);
 
     let cop_resp = match dag_test.execute(snapshot, quota_limiter.clone(), req) {
         Ok(resp) => resp,
@@ -316,6 +348,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool) {
         quota_limiter.total_read_bytes_consumed(true),
         total_chunk_size
     ); // the consume_sample is called due to read bytes quota
+    dag_test.check_ia();
 }
 
 #[test]
@@ -689,8 +722,10 @@ fn test_aggr_sum() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_aggr_extra() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_aggr_extra(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -704,6 +739,7 @@ fn test_aggr_extra() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -729,6 +765,17 @@ fn test_aggr_extra() {
     txn.prewrite(dag_test.get_inserter(), row_cache);
     txn.commit();
 
+    for i in 1..4 {
+        let rows: Vec<_> = (i * 100..(i + 1) * 100)
+            .map(|i| (i, Some("name:zzz"), i))
+            .collect();
+        dag_test.insert_and_commit(&rows);
+    }
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
+
     let exp = vec![
         (Datum::Null, Datum::I64(4), Datum::I64(4)),
         (
@@ -747,6 +794,11 @@ fn test_aggr_extra() {
             Datum::I64(4),
         ),
         (Datum::Bytes(b"name:6".to_vec()), Datum::Null, Datum::Null),
+        (
+            Datum::Bytes(b"name:zzz".to_vec()),
+            Datum::I64(399),
+            Datum::I64(100),
+        ),
     ];
 
     // for dag
@@ -773,6 +825,7 @@ fn test_aggr_extra() {
         row_count += 1;
     }
     assert_eq!(row_count, exp_len);
+    dag_test.check_ia();
 }
 
 #[test]
@@ -1040,26 +1093,45 @@ fn test_limit_oom() {
     assert_eq!(row_count, 6);
 }
 
-#[test]
-fn test_order_by_pk_with_select_from_index() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let mut rows = vec![
-        (8, Some("name:0"), 2),
-        (7, Some("name:3"), 3),
-        (6, Some("name:0"), 1),
-        (5, Some("name:6"), 4),
-        (4, Some("name:5"), 4),
-        (3, Some("name:4"), 4),
-        (2, None, 4),
+        (1008, Some("name:100"), 2),
+        (1007, Some("name:103"), 3),
+        (1006, Some("name:100"), 1),
+        (1005, Some("name:106"), 4),
+        (1004, Some("name:105"), 4),
+        (1003, Some("name:104"), 4),
+        (1002, None, 4),
     ];
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
     let expect: Vec<_> = rows.drain(..5).collect();
+
+    if enable_ia {
+        // Insert more data to flush mem table.
+        for i in 0..3 {
+            let rows: Vec<_> = (i * 100..(i + 1) * 100)
+                .map(|i| (i, format!("name:{}", i % 100), i))
+                .collect();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(id, name, count)| (*id, Some(name.as_str()), *count))
+                .collect();
+            dag_test.insert_and_commit(&rows);
+        }
+
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
 
     // for dag
     let req = DagSelect::from_index(&product, &product["name"])
@@ -1082,6 +1154,7 @@ fn test_order_by_pk_with_select_from_index() {
         row_count += 1;
     }
     assert_eq!(row_count, 5);
+    dag_test.check_ia();
 }
 
 #[test]
@@ -1865,6 +1938,89 @@ fn test_output_counts() {
     assert_eq!(resp.get_output_counts(), &[rows.len() as i64]);
 }
 
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_point_get(#[case] enable_ia: bool) {
+    test_util::init_log_for_test();
+
+    let make_row = |i| -> (i64, Option<String>, i64) {
+        let id = i;
+        let name = format!("v:{i}");
+        let count = 1;
+        (id, Some(name), count)
+    };
+
+    let write_rows = |dag_test: &mut DagTest<'_>, i, j| -> Vec<Mutation> {
+        let rows: Vec<_> = (i..j).map(make_row).collect();
+        let rows_ref: Vec<_> = rows
+            .iter()
+            .map(|(id, name, count)| (*id, name.as_deref(), *count))
+            .collect();
+
+        let mut row_cache = dag_test.get_row_cache();
+        row_cache.add_rows(&rows_ref);
+
+        let mut txn = Txn::new();
+        txn.begin(dag_test.get_ts());
+
+        txn.prewrite(dag_test.get_inserter(), row_cache);
+        txn.commit();
+
+        txn.prewrites
+            .into_iter()
+            .flat_map(|(_, muts)| muts)
+            .collect()
+    };
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.set_enable_ia(enable_ia);
+    let _enter = dag_test.enter_runtime();
+
+    let muts = write_rows(&mut dag_test, 1000, 4000);
+
+    if enable_ia {
+        dag_test.perform_major_compaction(Duration::from_secs(10));
+    }
+
+    let select_key_range = dag_test.get_key_range_all();
+    let snap_access =
+        dag_test.get_snap_access(dag_test.get_ts().into_inner(), vec![select_key_range]);
+
+    let read_ts = dag_test.get_ts().into_inner();
+    let task = async move {
+        for m in muts {
+            let item = snap_access.get_async(WRITE_CF, m.get_key(), read_ts).await;
+            debug!(
+                "get_async key {:?}, item {:?}, expect {:?}",
+                m.get_key(),
+                item.get_value(),
+                m.get_value()
+            );
+            if m.get_value() == [0] {
+                assert!(
+                    item.is_value_empty() || item.get_value() == [0],
+                    "item {:?}, expect {:?}",
+                    item.get_value(),
+                    m.get_value()
+                );
+            } else {
+                assert_eq!(
+                    item.get_value(),
+                    m.get_value(),
+                    "item {:?}, expect {:?}",
+                    item.get_value(),
+                    m.get_value()
+                );
+            }
+        }
+    };
+    dag_test.ctx.rt.block_on(task);
+
+    dag_test.check_ia();
+}
+
 #[cfg(test)]
 struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
 
@@ -2223,22 +2379,32 @@ struct DagTestContext {
     _temp_dir: TempDir,
     _oss: ObjectStorageService,
     rt: tokio::runtime::Runtime,
+    s3fs: S3Fs,
 }
 
 impl DagTestContext {
     fn new() -> (Self, kvengine::dfs::DFSConfig) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (temp_dir, oss, dfs_cfg) = prepare_dfs("oss_");
+        let dfs_conf = dfs_cfg.clone();
+        let s3fs = S3Fs::new_from_config(dfs_conf);
         (
             Self {
                 _temp_dir: temp_dir,
                 _oss: oss,
                 rt,
+                s3fs,
             },
             dfs_cfg,
         )
     }
 }
+
+const KEYSPACE_ID: u32 = 1;
+
+const MEM_TABLE_SIZE: usize = 256;
+const BLOCK_SIZE: usize = 256;
+const IA_SEGMENT_SIZE: usize = 1024;
 
 #[cfg(test)]
 struct DagTest<'a> {
@@ -2264,6 +2430,8 @@ impl<'a> DagTest<'a> {
                 conf.dfs = dfs_cfg.clone();
                 conf.enable_inner_key_offset = node_id % 2 == 0;
                 conf.security = security_conf.clone();
+                conf.rocksdb.writecf.write_buffer_size = ReadableSize(MEM_TABLE_SIZE as u64);
+                conf.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE as u64);
             },
             pd,
         );
@@ -2273,12 +2441,14 @@ impl<'a> DagTest<'a> {
             txn_file_max_chunk_size: Some(1024),
             ..Default::default()
         });
-        client.split_keyspace(1);
+        client.split_keyspace(KEYSPACE_ID);
         let master_key = cluster.get_kvengine(node_id).get_master_key();
+        let block_cache =
+            BlockCache::new(BlockCacheType::Quick, 64 * BLOCK_SIZE as u64, BLOCK_SIZE);
         let txn_chunk_manager = TxnChunkManager::new(
             None,
             cluster.get_dfs().unwrap(),
-            BlockCache::None,
+            block_cache.clone(),
             with_pool_size(2),
             TxnChunkManagerConfig {
                 gc_interval: ReadableDuration::secs(1),
@@ -2289,7 +2459,7 @@ impl<'a> DagTest<'a> {
         let snap_ctx = SnapCtx {
             dfs: cluster.get_dfs().unwrap(),
             master_key,
-            block_cache: BlockCache::None,
+            block_cache,
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
@@ -2495,26 +2665,87 @@ impl<'a> DagTest<'a> {
             .await
             .unwrap();
             let snap = RegionSnapshot::from_snapshot(snap_access);
-            let (tx, rx) = tokio::sync::oneshot::channel();
 
-            std::thread::spawn(move || {
-                let f = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                    req,
-                    None,
-                    std::time::Duration::new(1, 0),
-                    quota_limiter,
-                    snap,
-                );
-                let result = futures::executor::block_on(f);
-                tx.send(result).unwrap();
-            });
-
-            match rx.await.unwrap() {
-                Ok(mut data) => Ok(data.consume()),
-                Err(e) => Err(e),
-            }
+            tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                req,
+                None,
+                std::time::Duration::new(1, 0),
+                quota_limiter,
+                snap,
+            )
+            .await
+            .map(|mut data| data.consume())
         };
-        futures::executor::block_on(f)
+        self.ctx.rt.block_on(f)
+    }
+
+    pub fn get_snap_access(
+        &mut self,
+        start_ts: u64,
+        key_ranges: Vec<coppb::KeyRange>,
+    ) -> SnapAccess {
+        let snapshot = self.fetch_snapshot(start_ts, key_ranges);
+        let f = async {
+            SnapAccess::construct_snapshot(
+                "snapshot".to_string(),
+                &self.snap_ctx,
+                &snapshot.memtable_rows,
+                &snapshot.cs,
+            )
+            .await
+            .unwrap()
+        };
+        self.ctx.rt.block_on(f)
+    }
+
+    pub fn set_enable_ia(&mut self, enable_ia: bool) {
+        self.snap_ctx.ia_ctx = if enable_ia {
+            let opts = IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryCap(64 * IA_SEGMENT_SIZE as i64))
+                .segment_size(IA_SEGMENT_SIZE as i64)
+                .freq_update_interval(Duration::from_secs(1))
+                .build()
+                .unwrap();
+            let ia_mgr = self
+                .ctx
+                .rt
+                .block_on(IaManager::new(
+                    opts,
+                    self.ctx.s3fs.clone(),
+                    self.ctx.rt.handle().clone(),
+                ))
+                .unwrap();
+            IaCtx::Enabled(ia_mgr, Arc::new(TempDir::new().unwrap().into_path()))
+        } else {
+            IaCtx::Disabled
+        };
+    }
+
+    pub fn check_ia(&self) {
+        if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
+            let segments = block_on(mgr.get_local_segments());
+            info!("segments: {:?}", segments);
+            assert!(!segments.is_empty());
+        }
+    }
+
+    pub fn perform_major_compaction(&self, timeout: Duration) {
+        let pd_client = self.cluster.get_pd_client();
+        request_major_compaction(&self.ctx.rt, pd_client.as_ref(), KEYSPACE_ID);
+
+        let expect = |stats: &ShardStats| {
+            stats.compaction_score < 1.0
+                && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
+        };
+        wait_for_keyspace_stats(
+            &self.ctx.rt,
+            &self.cluster,
+            pd_client.as_ref(),
+            KEYSPACE_ID,
+            expect,
+            true,
+            timeout,
+        );
     }
 }
 
