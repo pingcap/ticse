@@ -16,9 +16,6 @@ pub enum EvaluateError {
     #[error("Key is locked (will clean up) {0:?}")]
     KeyIsLocked(kvproto::kvrpcpb::LockInfo),
 
-    #[error("No columnar available")]
-    NoColumnar,
-
     /// This variant is only a compatible layer for existing CodecError.
     /// Ideally each error kind should occupy an enum variant.
     #[error("{msg}")]
@@ -37,7 +34,6 @@ impl EvaluateError {
             EvaluateError::Custom { code, .. } => *code,
             EvaluateError::Other(_) => 10000,
             EvaluateError::KeyIsLocked(_) => 11001, // TODO
-            EvaluateError::NoColumnar => 11002,
         }
     }
 }
@@ -89,7 +85,6 @@ impl ErrorCodeExt for EvaluateError {
                 error_code::coprocessor::INVALID_CHARACTER_STRING
             }
             EvaluateError::KeyIsLocked(_) => error_code::coprocessor::LOCKED,
-            EvaluateError::NoColumnar => error_code::coprocessor::NO_COLUMNAR,
             EvaluateError::Custom { .. } => error_code::coprocessor::EVAL,
             EvaluateError::Other(_) => error_code::UNKNOWN,
         }

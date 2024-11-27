@@ -291,14 +291,14 @@ pub fn build_columnar_scanner(
     key_ranges: &[KeyRange],
     table_scan: &TableScan,
     start_ts: u64,
-) -> Result<ColumnarScanner> {
-    let snap = snap.ok_or(ErrorInner::Evaluate(EvaluateError::NoColumnar))?;
+) -> Option<Result<ColumnarScanner>> {
+    let snap = snap?;
     if key_ranges.len() != 1 {
-        return Err(ErrorInner::Evaluate(EvaluateError::NoColumnar).into());
+        return None;
     }
     let key_range = &key_ranges[0];
     if ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
-        return Err(ErrorInner::Evaluate(EvaluateError::NoColumnar).into());
+        return None;
     }
 
     // Decimal encoding in columnar is for TiFlash only. It is not supported TiKV
@@ -309,21 +309,17 @@ pub fn build_columnar_scanner(
         .any(|col_info| col_info.get_tp() == FieldTypeTp::NewDecimal.to_u8().unwrap() as i32)
     {
         warn!("build_columnar_scanner, decimal is not supported yet");
-        return Err(ErrorInner::Evaluate(EvaluateError::NoColumnar).into());
+        return None;
     }
 
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
     let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
     let table_id = table_scan.get_table_id();
-    let schema = snap
-        .new_schema_from_columns(table_id, table_scan.get_columns())
-        .ok_or(ErrorInner::Evaluate(EvaluateError::NoColumnar))?;
+    let schema = snap.new_schema_from_columns(table_id, table_scan.get_columns())?;
     let (start_handle, end_handle) = if schema.is_common_handle() {
-        let start_handle = table::decode_common_handle(start_table_key)
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        let end_handle = table::decode_common_handle(end_table_key)
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
+        let start_handle = table::decode_common_handle(start_table_key).ok()?;
+        let end_handle = table::decode_common_handle(end_table_key).ok()?;
         (start_handle.to_vec(), Some(end_handle.to_vec()))
     } else {
         let start_handle = table::decode_int_handle(start_table_key).unwrap_or(i64::MIN);
@@ -346,14 +342,13 @@ pub fn build_columnar_scanner(
         Bytes::copy_from_slice(key_range.get_start()),
         Bytes::copy_from_slice(key_range.get_end()),
     );
-    check_locks(&mut lock_iter, start_ts)?;
+    if let Err(e) = check_locks(&mut lock_iter, start_ts) {
+        return Some(Err(e));
+    }
     let reader = if table_scan.has_ann_query() {
         let ann_query = table_scan.get_ann_query();
         let index_id = ann_query.get_index_id();
-        let target = ann_query
-            .get_ref_vec_f32()
-            .read_vector_float32()
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
+        let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
         snap.new_vector_index_reader(
             table_id,
             index_id,
@@ -368,15 +363,14 @@ pub fn build_columnar_scanner(
         .or_else(|| snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts))
     } else {
         snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)
-    }
-    .ok_or(ErrorInner::Evaluate(EvaluateError::NoColumnar))?;
-    Ok(ColumnarScanner::new(
+    }?;
+    Some(Ok(ColumnarScanner::new(
         reader,
         get_output_offsets(table_scan),
         keyspace_id,
         key_range.start.clone(),
         (start_handle, end_handle),
-    ))
+    )))
 }
 
 fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
