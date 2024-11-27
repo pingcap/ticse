@@ -59,7 +59,7 @@ impl WriteBatch {
         version: u64,
     ) {
         self.validate_version(cf, version);
-        let inner_key = InnerKey::from_outer_key(key, self.inner_key_off);
+        let inner_key = InnerKey::from_outer_key(key);
         self.get_cf_mut(cf)
             .put(inner_key, meta, user_meta, version, val);
     }
@@ -76,7 +76,7 @@ impl WriteBatch {
 
     pub fn delete(&mut self, cf: usize, key: &[u8], version: u64) {
         self.validate_version(cf, version);
-        let inner_key = InnerKey::from_outer_key(key, self.inner_key_off);
+        let inner_key = InnerKey::from_outer_key(key);
         self.get_cf_mut(cf)
             .put(inner_key, table::BIT_DELETE, &[], version, &[]);
     }
@@ -189,8 +189,7 @@ impl Engine {
                     // Use property value, other than merged del_prefixes, to make switch mem-table
                     // determined. As shard.get_del_prefixes() among peers may not be the same.
                     let prefix = v.chunk();
-                    let mut del_prefixes =
-                        DeletePrefixes::new_with_inner_key_off(shard.inner_key_off);
+                    let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
                     del_prefixes.merge_prefix_in_place(prefix);
                     if del_prefixes
                         .inner_delete_bounds()

@@ -12,8 +12,8 @@ use crate::{
     dfs,
     dfs::FileType,
     table::{
-        InnerKey, NoPrefixKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_CHECK_NOT_EXIST,
-        OP_INSERT, OP_PUT,
+        InnerKey, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId, OP_CHECK_NOT_EXIST, OP_INSERT,
+        OP_PUT,
     },
     tests::{
         generate_encryption_key, new_test_engine_opt, write_data, TestEngine, DEF_BLOCK_SIZE,
@@ -348,7 +348,7 @@ pub(crate) fn build_txn_chunk<OpF: Fn(usize) -> u8>(
         TxnChunkBuilder::new(id, 10, enc_key.cloned(), KEYSPACE_ID, enable_inner_key_off);
     for i in start..end {
         let key = kb.i_to_key(i);
-        chunk_builder.add_entry(NoPrefixKey(&key), op_fn(i), &key);
+        chunk_builder.add_entry(InnerKey::from_outer_key(&key), op_fn(i), &key);
     }
     let mut buf = vec![];
     chunk_builder.finish(&mut buf);

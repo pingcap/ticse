@@ -537,8 +537,7 @@ impl Applier {
             let lock_txn_file = lock_txn_file_opt.unwrap();
             let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
             let primary_key = lock.primary.as_slice();
-            let inner_primary_key =
-                InnerKey::from_outer_key(primary_key, snap.get_inner_key_offset());
+            let inner_primary_key = InnerKey::from_outer_key(primary_key);
             let is_primary = lock_txn_file.lower_bound() <= inner_primary_key
                 && inner_primary_key < lock_txn_file.upper_bound();
             if is_primary {

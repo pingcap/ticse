@@ -135,7 +135,8 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    let key_builder = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, key_prefix);
+    let keyspace_id = if enable_inner_key_off { 1 } else { 0 };
+    let key_builder = KeyBuilder::new(keyspace_id, enable_inner_key_off, key_prefix);
     (
         TestEngine {
             engine,
@@ -966,14 +967,10 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         Vec<(usize, usize)>,
         Vec<(usize, usize)>, // table ranges
         // expected suggest split key, inner key off (enable,disable)
-        (Option<usize>, Option<usize>),
+        Option<usize>,
     )> = vec![
-        (vec![], vec![(20, 50)], (None, None)),
-        (
-            vec![],
-            vec![(20, 50), (100, 150), (150, 180)],
-            (Some(150), Some(150)),
-        ),
+        (vec![], vec![(20, 50)], None),
+        (vec![], vec![(20, 50), (100, 150), (150, 180)], Some(150)),
         (
             vec![],
             vec![
@@ -983,7 +980,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 (180, 300), // in range
                 (300, 400),
             ],
-            (Some(180), Some(180)),
+            Some(180),
         ),
         (
             vec![],
@@ -991,22 +988,22 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 (20, 50),
                 (100, 150), // in range, key in block
             ],
-            (Some(100), Some(100)),
+            Some(100),
         ),
         (
             vec![(50, 400), (60, 460), (70, 670)], // L0 only
             vec![],
-            (Some(320), Some(270)),
+            Some(320),
         ),
         (
             vec![(70, 370)], // L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            (Some(100), Some(100)),
+            Some(100),
         ),
         (
             vec![(80, 380), (190, 570)], // more L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            (Some(330), Some(280)),
+            Some(330),
         ),
     ];
     let mut id_alloc = 1000;
@@ -1050,11 +1047,6 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         shard.set_data_opt(builder.build(), false);
 
         let key = shard.get_suggest_split_key();
-        let expect_split_key = if enable_inner_key_off {
-            expect_split_key.0
-        } else {
-            expect_split_key.1
-        };
         assert_eq!(
             key.map(|k| k.to_vec()),
             expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
@@ -1090,16 +1082,16 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         Vec<(usize, usize)>, // l0 ranges
         Vec<(usize, usize)>, // table ranges
         usize,               // split count
-        // expected evenly split keys, inner key off (enable,disable)
-        (Option<Vec<usize>>, Option<Vec<usize>>),
+        // expected evenly split keys
+        Option<Vec<usize>>,
     )> = vec![
-        (vec![], vec![(20, 50), (50, 100)], 1, (None, None)),
-        (vec![], vec![(20, 50), (50, 100)], 2, (None, None)),
+        (vec![], vec![(20, 50), (50, 100)], 1, None),
+        (vec![], vec![(20, 50), (50, 100)], 2, None),
         (
             vec![],
             vec![(0, 20), (20, 50), (100, 150), (150, 180)],
             2,
-            (Some(vec![150]), Some(vec![150])),
+            Some(vec![150]),
         ),
         (
             vec![],
@@ -1111,7 +1103,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             1,
-            (None, None),
+            None,
         ),
         (
             vec![],
@@ -1122,7 +1114,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             2,
-            (Some(vec![180]), Some(vec![180])),
+            Some(vec![180]),
         ),
         (
             vec![],
@@ -1133,7 +1125,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             3,
-            (Some(vec![150, 180]), Some(vec![150, 180])),
+            Some(vec![150, 180]),
         ),
         (
             vec![],
@@ -1145,7 +1137,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![],
@@ -1157,7 +1149,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![],
@@ -1169,25 +1161,25 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![(100, 400), (200, 500), (300, 600), (400, 700)], // L0 only
             vec![],
             4,
-            (Some(vec![450, 550]), Some(vec![401, 501])),
+            Some(vec![450, 550]),
         ),
         (
             vec![(100, 400), (150, 550), (300, 700), (200, 800)], // L0 only
             vec![],
             4,
-            (Some(vec![400, 450, 550]), Some(vec![350, 401, 501])),
+            Some(vec![400, 450, 550]),
         ),
         (
             vec![(100, 800), (200, 900)], // L0 + L1+
             vec![(30, 80), (80, 100), (100, 130)],
             4,
-            (Some(vec![100, 350, 450]), Some(vec![301, 401, 501])),
+            Some(vec![100, 350, 450]),
         ),
     ];
     let mut id_alloc = 1000;
@@ -1233,11 +1225,6 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         shard.set_data_opt(builder.build(), false);
 
         let split_keys = shard.get_evenly_split_keys(split_count);
-        let expect_split_keys = if enable_inner_key_off {
-            expect_split_keys.0
-        } else {
-            expect_split_keys.1
-        };
         assert_eq!(
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
@@ -1730,6 +1717,7 @@ fn new_table(
         comp_lvl,
         ChecksumType::Crc32,
         None,
+        None,
     );
     for i in begin..end {
         let key = engine.key_builder.i_to_inner_key(i);
@@ -1765,7 +1753,7 @@ fn new_l0table_file(
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
 
-    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32, None);
+    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32, None, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_inner_key(i);
