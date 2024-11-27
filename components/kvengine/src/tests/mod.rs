@@ -29,7 +29,7 @@ use tikv_util::{mpsc, time::Instant};
 use util::test_util::KeyBuilder;
 
 use crate::{
-    dfs::{FileType, InMemFs},
+    dfs::InMemFs,
     limiter::StoreLimiter,
     table::{
         file::{File, InMemFile},
