@@ -1921,7 +1921,13 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
 
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
-    KvPairsReader::new(local_file_info.kv_count, reader, vec![], vec![], table_prefix_offset)
+    KvPairsReader::new(
+        local_file_info.kv_count,
+        reader,
+        vec![],
+        vec![],
+        table_prefix_offset,
+    )
 }
 
 pub fn verify_regions_boundary(

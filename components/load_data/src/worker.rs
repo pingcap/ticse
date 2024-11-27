@@ -1017,7 +1017,7 @@ fn build_readers(
             decrypter_reader,
             lower_bound.clone(),
             upper_bound.clone(),
-            table_prefix_offset
+            table_prefix_offset,
         );
         readers.push(reader);
     }
