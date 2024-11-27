@@ -6334,6 +6334,7 @@ dependencies = [
  "rand 0.8.5",
  "regex",
  "rfenginepb",
+ "rstest",
  "serde",
  "serde_derive",
  "serde_json",

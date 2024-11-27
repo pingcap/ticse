@@ -51,7 +51,7 @@ pub(crate) struct Worker {
     async_wal_writer: Option<WalWriter>,
     dfs_worker_healthy: dfs_worker::Healthy,
 
-    // Used to cache small rlogs to reduce disk IO when performing snapshot.
+    // Used to cache small rlogs to reduce disk IO when taking snapshot.
     rlog_cache: Option<RlogCache>,
 }
 
@@ -415,6 +415,7 @@ impl Worker {
     }
 
     fn snapshot_backup(&mut self) -> Result<Vec<(String, Bytes)>> {
+        let timer = Instant::now_coarse();
         let engine_id = self.manifest.get_engine_id();
         info!("{}: start snapshot task", engine_id);
         let mut backup_meta = StoreBackupMeta::default();
@@ -431,11 +432,14 @@ impl Worker {
         // manifest epoch id already increased by 1.
         let epoch_id = manifest.get_epoch_id();
         backup_meta.set_manifest(manifest);
+        let duration = timer.saturating_elapsed();
         info!(
-            "snapshot backup write file size: {}, raft meta offset {}",
+            "snapshot backup write file size: {}, raft meta offset {}, takes {:?}",
             rlog_obj.1.len(),
             backup_meta.raft_meta_start_off,
+            duration,
         );
+        ENGINE_TAKE_SNAPSHOT_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
 
         // Also need snapshot backup_meta.
         let meta_key = snapshot_store_meta_key(engine_id, epoch_id);
@@ -937,9 +941,6 @@ impl RlogCache {
         }
 
         self.total_size += data_size;
-
-        let mut data = Vec::with_capacity(data_size);
-        data.copy_from_slice(rlog_data);
         let prev = self.rlogs.insert(
             RlogCacheKey {
                 peer_id,
@@ -947,7 +948,7 @@ impl RlogCache {
             },
             RlogCacheValue {
                 last_index: rlog.last_index,
-                data,
+                data: rlog_data.to_vec(),
             },
         );
         debug_assert!(prev.is_none());
@@ -959,7 +960,8 @@ impl RlogCache {
             peer_id,
             first_index: rlog.first_index,
         };
-        self.rlogs.get(&k).map(|v| v.data.len())
+        let v = self.rlogs.get(&k)?;
+        (v.last_index == rlog.last_index).then_some(v.data.len())
     }
 
     fn take_rlog_data(&mut self, peer_id: u64, rlog: &RaftLogFile) -> Option<Vec<u8>> {
@@ -999,6 +1001,7 @@ mod tests {
     use rfenginepb::{ChangeSet, PeerState, StoreBackupMeta, StoreRaftLogBackupMeta};
     use tikv_util::defer;
 
+    use super::*;
     use crate::{
         dfs_worker,
         log_batch::{RaftLogOp, RaftLogs},
@@ -1009,9 +1012,11 @@ mod tests {
         RfEngine, RfEngineConfig, WalWriter, Worker, WriterType,
     };
 
+    const RANDOM_STR_MAX_LEN: usize = 1024;
+
     fn generate_random_str() -> Vec<u8> {
         let mut rng = rand::thread_rng();
-        let len = rng.gen::<usize>() % 1024 + 1;
+        let len = rng.gen::<usize>() % RANDOM_STR_MAX_LEN + 1;
         iter::repeat(())
             .map(|()| rng.sample(Alphanumeric))
             .take(len)
@@ -1036,8 +1041,10 @@ mod tests {
         peer_meta.mut_states().push(state);
     }
 
-    #[test]
-    fn test_backup_raft_log_files() {
+    #[rstest::rstest]
+    #[case(false)]
+    #[case::with_cache(true)]
+    fn test_backup_raft_log_files(#[case] with_cache: bool) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
@@ -1055,11 +1062,15 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
         );
+        worker.rlog_cache =
+            with_cache.then(|| RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2));
+
         let epoch = 990;
         let mut cs = ChangeSet::new();
         cs.epoch_id = epoch;
         let mut peer_rlog_files = HashMap::new();
         let mut total_file_cnt = 0;
+        let mut cached_file_cnt = 0;
         for i in 100..203 {
             // peers
             let peer_id = i;
@@ -1077,20 +1088,30 @@ mod tests {
                 let last_index = (j + 1) * 100;
                 raft_log_file.set_first_index(first_index);
                 raft_log_file.set_last_index(last_index);
-                meta_pb.mut_files().push(raft_log_file);
                 let file_name = raft_log_file_name(tmp_path, peer_id, first_index, last_index);
                 let content = generate_random_str();
                 fs::write(file_name, &content).unwrap();
+                if let Some(cache) = worker.rlog_cache.as_mut() {
+                    let is_cached = cache.add_rlog(peer_id, &raft_log_file, &content);
+                    cached_file_cnt += is_cached as usize;
+                }
+                meta_pb.mut_files().push(raft_log_file);
                 files.push(content);
                 total_file_cnt += 1;
             }
             peer_rlog_files.insert(peer_id, files);
             cs.mut_peers().push(meta_pb);
         }
+        assert!(!with_cache || cached_file_cnt > 0);
+
         let mut store_meta = StoreBackupMeta::default();
         let (key, object) = worker
             .backup_raft_log_files(&cs, &mut store_meta, false)
             .unwrap();
+        if let Some(cache) = worker.rlog_cache.as_ref() {
+            assert!(cache.rlogs.is_empty());
+            assert_eq!(cache.total_size, 0);
+        }
         let raft_file_key = store_raft_log_file_key(engine_id, epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -1134,7 +1155,7 @@ mod tests {
         region_id: u64,
         first_index: u64,
         last_index: u64,
-    ) -> rfenginepb::RaftLogFile {
+    ) -> (rfenginepb::RaftLogFile, bool /* is_cached */) {
         let mut peer_batch = PeerBatch::new(peer_id, region_id);
         for index in first_index..=last_index {
             let op = RaftLogOp {
@@ -1147,11 +1168,13 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
             raft_logs.append(op);
         }
-        worker.write_raft_log_file(peer_batch).unwrap().0
+        worker.write_raft_log_file(peer_batch).unwrap()
     }
 
-    #[test]
-    fn test_backup_and_load_raft_log_files() {
+    #[rstest::rstest]
+    #[case(false)]
+    #[case::with_cache(true)]
+    fn test_backup_and_load_raft_log_files(#[case] with_cache: bool) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
@@ -1169,10 +1192,14 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
         );
+        worker.rlog_cache = with_cache
+            .then(|| RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2));
+
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
         let peers_range = 100..150;
         let mut total_file_cnt = 0;
+        let mut cached_file_cnt = 0;
         for i in peers_range.clone() {
             let peer_id = i;
             let region_id = peer_id * 2;
@@ -1186,7 +1213,7 @@ mod tests {
             for j in 0..10 {
                 let first_index = j * 100 + 1;
                 let last_index = (j + 1) * 100;
-                let raft_log_file = generate_rlog_files(
+                let (raft_log_file, is_cached) = generate_rlog_files(
                     &mut worker,
                     &mut peer_raft_log,
                     peer_id,
@@ -1196,11 +1223,14 @@ mod tests {
                 );
                 meta_pb.mut_files().push(raft_log_file);
                 total_file_cnt += 1;
+                cached_file_cnt += is_cached as usize;
             }
             cs.mut_peers().push(meta_pb);
             cs.epoch_id += 1;
             peer_data_map.insert(peer_id, peer_raft_log);
         }
+        assert!(!with_cache || cached_file_cnt > 0);
+
         // 1. backup
         let mut store_meta = StoreBackupMeta::default();
         let (key, object) = worker
@@ -1208,6 +1238,10 @@ mod tests {
             .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
         assert_eq!(raft_file_key, key);
+        if let Some(cache) = worker.rlog_cache.as_ref() {
+            assert!(cache.rlogs.is_empty());
+            assert_eq!(cache.total_size, 0);
+        }
 
         let mut raft_meta = StoreRaftLogBackupMeta::default();
         let size = object.len();
