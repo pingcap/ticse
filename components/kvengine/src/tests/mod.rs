@@ -145,6 +145,9 @@ fn new_test_engine_opt(
     )
 }
 
+// NOTE: In async test, access underlying file with async methods is not
+// checked, as `load_data` can only generate tables with `LocalFile`.
+// TODO: generate sstables with `IaFile`.
 #[maybe_async::test]
 async fn test_engine() {
     ::test_util::init_log_for_test();
@@ -1897,38 +1900,6 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* wr
     result_rx.recv().unwrap().unwrap()
 }
 
-fn get_snap(shard: &Shard, _: &Engine) -> SnapAccess {
-    SnapAccess::new(shard)
-}
-
-// Replace underlying files of sstables of WRITE_CF & level 1+ to async
-// InMemFile.
-async fn get_snap_async(shard: &Shard, en: &Engine) -> SnapAccess {
-    let old_data = shard.get_data();
-
-    let opts = dfs::Options::default().with_type(FileType::Sst);
-    let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
-    for level in &old_data.cfs[WRITE_CF].levels {
-        for old_tbl in level.tables.as_ref() {
-            let data = en.fs.read_file(old_tbl.id(), opts).await.unwrap();
-            let file = InMemFile::new_async(old_tbl.id(), data).await;
-            let new_tbl = SsTable::new(Arc::new(file), en.cache.clone(), None).unwrap();
-            scf_builder.add_table(new_tbl, level.level);
-        }
-    }
-    let new_cf = scf_builder.build();
-
-    let mut new_cfs = old_data.cfs.clone();
-    new_cfs[WRITE_CF] = new_cf;
-    let mut builder = ShardDataBuilder::new(old_data.clone());
-    builder.set_cfs(new_cfs);
-
-    let new_data = builder.build();
-    SnapAccess {
-        core: Arc::new(SnapAccessCore::new_from_shard_data(shard, new_data)),
-    }
-}
-
 #[maybe_async::both]
 async fn check_get(
     begin: usize,
@@ -1943,7 +1914,7 @@ async fn check_get(
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         let shard = get_shard_for_key(key.as_bytes(), en);
-        let snap = get_snap(&shard, en).await;
+        let snap = SnapAccess::new(&shard);
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
             let item = snap.get(cf, key.as_bytes(), version).await;
@@ -1983,7 +1954,7 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
         let ids = vec![1];
         for id in ids {
             let shard = en.get_shard(id).unwrap();
-            let snap = get_snap(&shard, en).await;
+            let snap = SnapAccess::new(&shard);
             let mut iter = snap.new_iterator(cf, false, false, None, true).await;
             iter.seek(shard.outer_start.chunk()).await;
             while iter.valid() {
