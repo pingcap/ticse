@@ -515,6 +515,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
             block.reset();
             let read_row = self.src.read(block, limit).await?;
             if read_row == 0 {
+                // Return 0 rows means the reader is drained.
                 return Ok(0);
             }
             if block.handles.fixed_size > 0 {
@@ -571,7 +572,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                 info!("mvcc_reader read_block: all rows are filtered, try to read next block");
                 continue;
             }
-            return Ok(self.filter.do_filter(read_row, block));
+            return Ok(filtered_rows);
         }
     }
 }
