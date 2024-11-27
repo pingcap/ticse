@@ -211,7 +211,9 @@ impl RfEngineCore {
                 None
             };
 
-            let lightweight_backup_config: Option<LightweightBackupConfig> = if cfg.lightweight_backup {
+            let lightweight_backup_config: Option<LightweightBackupConfig> = if cfg
+                .lightweight_backup
+            {
                 if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
                     // If panic_mark_dfs_worker_file exists, skip init dfs worker thread and mark
                     // dfs worker unhealthy.
@@ -226,8 +228,8 @@ impl RfEngineCore {
                         cfg.wal_chunk_target_file_size.0 as usize,
                         CompressionType::Lz4Compression,
                         dfs_conf.unwrap(),
-                        cfg.rlog_cache_size_threshold.0 as usize,
                         cfg.rlog_cache_capacity.0 as usize,
+                        cfg.rlog_cache_size_threshold.0 as usize,
                     ))
                 }
             } else {

@@ -28,8 +28,8 @@ pub(crate) struct LightweightBackupConfig {
     pub(crate) compression_type: CompressionType,
     pub(crate) dfs_config: DFSConfig,
 
-    pub(crate) rlog_cache_size_threshold: usize,
     pub(crate) rlog_cache_capacity: usize,
+    pub(crate) rlog_cache_size_threshold: usize,
 }
 
 impl LightweightBackupConfig {
@@ -38,16 +38,16 @@ impl LightweightBackupConfig {
         wal_chunk_target_file_size: usize,
         compression_type: CompressionType,
         dfs_config: DFSConfig,
-        rlog_cache_size_threshold: usize,
         rlog_cache_capacity: usize,
+        rlog_cache_size_threshold: usize,
     ) -> Self {
         Self {
             dir,
             wal_chunk_target_file_size,
             compression_type,
             dfs_config,
-            rlog_cache_size_threshold,
             rlog_cache_capacity,
+            rlog_cache_size_threshold,
         }
     }
 }
@@ -631,8 +631,8 @@ mod tests {
                 1024 * 1024,
                 CompressionType::Lz4Compression,
                 dfs_config,
-                4096,
                 1024 * 1024,
+                4096,
             ),
             1,
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
