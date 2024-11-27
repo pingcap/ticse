@@ -401,7 +401,6 @@ mod tests {
         reader.init(key_comm_prefix_len).unwrap();
         ids.sort();
         for id in ids.iter() {
-            reader.next().unwrap();
             key_buf.resize(key_comm_prefix_len, 0);
             key_buf.extend_from_slice(reader.key_suffix());
             let key = i_to_key(1, id);
@@ -409,8 +408,8 @@ mod tests {
             assert_eq!(key.as_slice(), key_buf.as_slice());
             assert_eq!(i_to_val(id).as_slice(), reader.value());
             assert_eq!(i_to_row_id(id).as_slice(), reader.row_id());
+            reader.next().unwrap();
         }
-        reader.next().unwrap();
         assert!(!reader.valid());
     }
 
