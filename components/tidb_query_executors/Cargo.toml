@@ -11,6 +11,7 @@ async-trait = "0.1"
 bytes = "1.2.1"
 codec = { workspace = true }
 collections = { workspace = true }
+error_code = { workspace = true }
 fail = "0.5"
 futures = { version = "0.3", features = ["compat"] }
 itertools = "0.10"
@@ -28,6 +29,7 @@ tidb_query_datatype = { workspace = true }
 tidb_query_expr = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
+txn_types = { workspace = true }
 yatp = { workspace = true }
 
 [dev-dependencies]
