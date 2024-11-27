@@ -793,7 +793,11 @@ impl SnapAccessCore {
 
     /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
     /// get the accurate data sequence of ShardMeta from Shard.
-    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
+    pub fn to_change_set(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        ignore_locks: bool,
+    ) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
@@ -1420,6 +1424,7 @@ impl SnapAccessCore {
 
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        info!("{} dump shard_data: {:?}", self.tag, self.data);
         for mem in &self.data.mem_tbls {
             let skl = mem.get_cf(WRITE_CF);
             if !skl.is_empty() {
@@ -1434,6 +1439,40 @@ impl SnapAccessCore {
                     self.encryption_key.clone(),
                 );
                 readers.push(Box::new(row_reader));
+                // debug
+                let mut iter = skl.new_iterator(false);
+                iter.rewind();
+                while iter.valid() {
+                    let key = iter.key();
+                    let val = iter.value();
+                    let version = val.version;
+                    info!(
+                        "{} WRITE_CF dump memtable keys collect mem columnar file key: {:?}, version: {}, is_delete: {}",
+                        self.tag,
+                        hex::encode_upper(key.deref()),
+                        version,
+                        val.value_len() == 0,
+                    );
+                    iter.next();
+                }
+            }
+            let skl = mem.get_cf(LOCK_CF);
+            if !skl.is_empty() {
+                let mut iter = skl.new_iterator(false);
+                iter.rewind();
+                while iter.valid() {
+                    let key = iter.key();
+                    let val = iter.value();
+                    let version = val.version;
+                    info!(
+                        "{} LOCK_CF dump memtable keys collect mem columnar file key: {:?}, version: {}, len: {}",
+                        self.tag,
+                        hex::encode_upper(key.deref()),
+                        version,
+                        val.value_len(),
+                    );
+                    iter.next();
+                }
             }
         }
         for l0 in &self.data.col_levels.unconverted_l0s {

@@ -5,6 +5,7 @@ use std::{collections::HashSet, sync::Arc};
 use api_version::KvFormat;
 use async_trait::async_trait;
 use collections::HashMap;
+use error_code::ErrorCodeExt;
 use kvengine::SnapAccess;
 use kvproto::coprocessor::KeyRange;
 use smallvec::SmallVec;
@@ -49,12 +50,18 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         is_scanned_range_aware: bool,
         snap: Option<SnapAccess>,
     ) -> Result<Self> {
-        let advanced_scanner = build_columnar_scanner(
+        let advanced_scanner = match build_columnar_scanner(
             snap.as_ref(),
             &key_ranges,
             &table_scan,
             storage.get_read_ts(),
-        );
+        ) {
+            Ok(scanner) => Some(scanner),
+            Err(e) if e.error_code() == error_code::coprocessor::LOCKED => {
+                return Err(e);
+            }
+            Err(_) => None,
+        };
         let columns_info = table_scan.take_columns();
         let primary_column_ids = table_scan.get_primary_column_ids().to_vec();
         let primary_prefix_column_ids = table_scan.get_primary_prefix_column_ids().to_vec();

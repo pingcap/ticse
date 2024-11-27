@@ -20,6 +20,12 @@ pub enum EvaluateError {
 
     #[error("{0}")]
     Other(String),
+
+    #[error("Key is locked (will clean up) {0:?}")]
+    KeyIsLocked(kvproto::kvrpcpb::LockInfo),
+
+    #[error("No columnar available")]
+    NoColumnar,
 }
 
 impl EvaluateError {
@@ -30,6 +36,8 @@ impl EvaluateError {
             EvaluateError::DeadlineExceeded => 9007,
             EvaluateError::Custom { code, .. } => *code,
             EvaluateError::Other(_) => 10000,
+            EvaluateError::KeyIsLocked(_) => 11001, // TODO
+            EvaluateError::NoColumnar => 11002,
         }
     }
 }
@@ -82,6 +90,8 @@ impl ErrorCodeExt for EvaluateError {
             }
             EvaluateError::Custom { .. } => error_code::coprocessor::EVAL,
             EvaluateError::Other(_) => error_code::UNKNOWN,
+            EvaluateError::KeyIsLocked(_) => error_code::coprocessor::LOCKED,
+            EvaluateError::NoColumnar => error_code::coprocessor::NO_COLUMNAR,
         }
     }
 }

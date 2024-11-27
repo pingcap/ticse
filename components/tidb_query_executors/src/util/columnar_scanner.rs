@@ -1,15 +1,25 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     convert::{TryFrom, TryInto},
     sync::Arc,
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
-use bytes::buf::Buf;
-use kvengine::table::columnar::{Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID};
-use kvproto::coprocessor::KeyRange;
-use tidb_query_common::{storage::IntervalRange, util::convert_to_prefix_next, Result};
+use bytes::{buf::Buf, Bytes};
+use kvengine::{
+    read::Iterator,
+    table::columnar::{Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID},
+    LOCK_CF,
+};
+use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
+use tidb_query_common::{
+    error::{ErrorInner, EvaluateError},
+    storage::IntervalRange,
+    util::convert_to_prefix_next,
+    Result,
+};
 use tidb_query_datatype::{
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
@@ -21,8 +31,9 @@ use tidb_query_datatype::{
     expr::EvalContext,
     EvalType, FieldTypeTp,
 };
-use tikv_util::buffer_vec::BufferVec;
+use tikv_util::{buffer_vec::BufferVec, info};
 use tipb::TableScan;
+use txn_types::{Key, Lock, TsSet};
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -98,6 +109,7 @@ impl ColumnarScanner {
         };
         convert_to_prefix_next(&mut upper);
         range.upper_exclusive = upper;
+        info!("columnar_scanner, scanned range: {:?}.", range);
         range
     }
 
@@ -105,7 +117,20 @@ impl ColumnarScanner {
         let mut column_vec =
             new_lazy_batch_columns(&self.output_offsets, &self.eval_types, scan_rows);
         let read_size = self.reader.read_block(&mut self.block, scan_rows).unwrap();
+        info!(
+            "columnar_scanner, scan size: {}, working_end_handle: {:?}",
+            read_size, self.working_end_handle
+        );
         if read_size > 0 {
+            let start_int_handle = self.block.get_handle_buf().get_int_handle_value(0);
+            let end_int_handle = self
+                .block
+                .get_handle_buf()
+                .get_int_handle_value(read_size - 1);
+            info!(
+                "columnar_scanner, read_size: {}, start: {:?}, end: {:?}",
+                read_size, start_int_handle, end_int_handle,
+            );
             let schema = self.reader.get_schema();
             let mut eval_ctx = EvalContext::default();
             let col_buf = self.block.get_handle_buf();
@@ -220,10 +245,7 @@ impl ColumnarScanner {
             }
         }
         // Update scanned keys end.
-        (
-            LazyBatchColumnVec::from(column_vec),
-            Ok(read_size < scan_rows),
-        )
+        (LazyBatchColumnVec::from(column_vec), Ok(read_size == 0))
     }
 }
 
@@ -259,14 +281,14 @@ pub fn build_columnar_scanner(
     key_ranges: &[KeyRange],
     table_scan: &TableScan,
     start_ts: u64,
-) -> Option<ColumnarScanner> {
-    let snap = snap?;
+) -> Result<ColumnarScanner> {
+    let snap = snap.ok_or(ErrorInner::Evaluate(EvaluateError::NoColumnar))?;
     if key_ranges.len() != 1 {
-        return None;
+        return Err(ErrorInner::Evaluate(EvaluateError::NoColumnar).into());
     }
     let key_range = &key_ranges[0];
     if ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
-        return None;
+        return Err(ErrorInner::Evaluate(EvaluateError::NoColumnar).into());
     }
 
     // Decimal encoding in columnar is for TiFlash only. It is not supported TiKV
@@ -277,17 +299,21 @@ pub fn build_columnar_scanner(
         .any(|col_info| col_info.get_tp() == FieldTypeTp::NewDecimal.to_u8().unwrap() as i32)
     {
         warn!("build_columnar_scanner, decimal is not supported yet");
-        return None;
+        return Err(ErrorInner::Evaluate(EvaluateError::NoColumnar).into());
     }
 
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
     let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
     let table_id = table_scan.get_table_id();
-    let schema = snap.new_schema_from_columns(table_id, table_scan.get_columns())?;
+    let schema = snap
+        .new_schema_from_columns(table_id, table_scan.get_columns())
+        .ok_or(ErrorInner::Evaluate(EvaluateError::NoColumnar))?;
     let (start_handle, end_handle) = if schema.is_common_handle() {
-        let start_handle = table::decode_common_handle(start_table_key).ok()?;
-        let end_handle = table::decode_common_handle(end_table_key).ok()?;
+        let start_handle = table::decode_common_handle(start_table_key)
+            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
+        let end_handle = table::decode_common_handle(end_table_key)
+            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         (start_handle.to_vec(), Some(end_handle.to_vec()))
     } else {
         let start_handle = table::decode_int_handle(start_table_key).unwrap_or(i64::MIN);
@@ -303,10 +329,27 @@ pub fn build_columnar_scanner(
         };
         (start_handle.to_le_bytes().to_vec(), end_handle)
     };
+    // Check locks before create columnar reader. Or the locks may be committed
+    // after the reader created. It will result to data loss.
+    let mut lock_iter = snap.new_iterator(LOCK_CF, false, false, None, true);
+    info!(
+        "build_columnar_scanner, lock iter set range, start: {:?}, end: {:?}.",
+        key_range.get_start().to_vec(),
+        key_range.get_end().to_vec()
+    );
+    lock_iter.set_range(
+        Bytes::copy_from_slice(key_range.get_start()),
+        Bytes::copy_from_slice(key_range.get_end()),
+    );
+    check_locks(&mut lock_iter, start_ts)?;
+
     let mut reader = if table_scan.has_ann_query() {
         let ann_query = table_scan.get_ann_query();
         let index_id = ann_query.get_index_id();
-        let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
+        let target = ann_query
+            .get_ref_vec_f32()
+            .read_vector_float32()
+            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         snap.new_vector_index_reader(
             table_id,
             index_id,
@@ -321,21 +364,61 @@ pub fn build_columnar_scanner(
         .or_else(|| snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts))
     } else {
         snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)
-    }?;
+    }
+    .ok_or(ErrorInner::Evaluate(EvaluateError::NoColumnar))?;
     if reader.get_schema().is_common_handle() {
         reader
             .set_handle_range(&start_handle, end_handle.as_ref().unwrap())
-            .ok()?;
+            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
     } else {
         let end_handle = end_handle.as_ref().map(|h| h.as_slice().get_i64_le());
         reader
             .set_int_handle_range(start_handle.as_slice().get_i64_le(), end_handle)
-            .ok()?;
+            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
+        info!(
+            "build_columnar_scanner, start_handle: {}, end_handle: {:?}, start_ts: {}, snapshot: {:?}",
+            start_handle.as_slice().get_i64_le(),
+            end_handle,
+            start_ts,
+            snap.to_change_set(
+                &[(
+                    Bytes::from(snap.get_start_key().to_vec()),
+                    Bytes::from(snap.get_end_key().to_vec())
+                )],
+                true
+            ),
+        );
     };
-    Some(ColumnarScanner::new(
+
+    Ok(ColumnarScanner::new(
         reader,
         get_output_offsets(table_scan),
         keyspace_id,
         key_range.start.clone(),
     ))
+}
+
+fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
+    while lock_iter.valid() {
+        let raw_key = lock_iter.key();
+        let key = Key::from_raw(raw_key);
+        let val = lock_iter.val();
+        let lock = Lock::parse(val)
+            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
+        Lock::check_ts_conflict(
+            Cow::Borrowed(&lock),
+            &key,
+            read_ts.into(),
+            &TsSet::default(),
+            IsolationLevel::Si,
+        )
+        .map_err(|e| match *e.0 {
+            txn_types::ErrorInner::KeyIsLocked(info) => {
+                ErrorInner::Evaluate(EvaluateError::KeyIsLocked(info))
+            }
+            _ => ErrorInner::Evaluate(EvaluateError::Other(e.to_string())),
+        })?;
+        lock_iter.next();
+    }
+    Ok(())
 }

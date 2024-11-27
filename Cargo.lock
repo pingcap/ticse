@@ -8490,6 +8490,7 @@ dependencies = [
  "bytes",
  "codec",
  "collections",
+ "error_code",
  "fail 0.5.0",
  "futures 0.3.28",
  "itertools",
@@ -8509,6 +8510,7 @@ dependencies = [
  "tikv_util",
  "tipb",
  "tipb_helper",
+ "txn_types",
  "yatp",
 ]
 

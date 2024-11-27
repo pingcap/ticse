@@ -360,7 +360,26 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
                 info!("verify_data: col_result id: {}", id);
             }
         }
-        panic!("row count {} != col count {}", row_count, col_count);
+
+        let row_result1 = sqlx::query(&query_engine(false))
+            .fetch_one(&mut tx)
+            .await
+            .context("select count(id) row engine")?;
+        let row_count1: i64 = row_result1.get("count");
+        let col_result1 = sqlx::query(&query_engine(true))
+            .fetch_one(&mut tx)
+            .await
+            .context("select count(id) col engine")?;
+        let col_count1: i64 = col_result1.get("count");
+        panic!(
+            "row count {} != col count {}, row_result: {}, col_result: {}, retry row_count: {}, retry col_count: {}",
+            row_count,
+            col_count,
+            row_result.len(),
+            col_result.len(),
+            row_count1,
+            col_count1
+        );
     }
     if row_count == 0 {
         info!("verify_data success, empty dataset");

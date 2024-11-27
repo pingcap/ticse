@@ -442,6 +442,14 @@ impl ColumnarFilter {
     fn do_filter(&mut self, read_row: usize, block: &mut Block) -> usize {
         if self.ranges.len() == 1 {
             let (start, end) = self.ranges[0];
+            let start_handle = block.handles.get_int_handle_value(start);
+            let end_handle = block.handles.get_int_handle_value(end - 1);
+            info!(
+                "mvcc_reader do_filter, start_handle: {}, end_handle: {}, total: {}",
+                start_handle,
+                end_handle,
+                end - start
+            );
             if start == 0 {
                 return if end == read_row {
                     // All rows are valid, no need to filter.
@@ -455,6 +463,14 @@ impl ColumnarFilter {
         self.filter_block.reset();
         let mut filtered_rows = 0;
         for &(start, end) in &self.ranges {
+            let start_handle = block.handles.get_int_handle_value(start);
+            let end_handle = block.handles.get_int_handle_value(end - 1);
+            info!(
+                "mvcc_reader do_filter, start_handle: {}, end_handle: {}, total: {}",
+                start_handle,
+                end_handle,
+                end - start
+            );
             self.filter_block.handles.append(&block.handles, start, end);
             self.filter_block
                 .versions
@@ -494,6 +510,10 @@ impl ColumnarMvccReader {
             prev_common_handle: vec![],
         }
     }
+
+    pub fn get_read_ts(&self) -> u64 {
+        self.read_ts
+    }
 }
 
 impl ColumnarFilterReader for ColumnarMvccReader {
@@ -523,61 +543,74 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         self.src.schema()
     }
 
+    // Return size may be less than limit, and it doesn't mean the reader is drained
+    // if the return size above 0.
     fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        self.filter.clear();
-        block.reset();
-        let read_row = self.src.read(block, limit)?;
-        if read_row == 0 {
-            return Ok(0);
-        }
-        if block.handles.fixed_size > 0 {
-            for i in 0..block.handles.length() {
-                let handle = block.handles.get_int_handle_value(i);
-                let version = block.versions.get_version(i);
-                if version > self.read_ts
-                    || (self.prev_int_handle.is_some() && handle == self.prev_int_handle.unwrap())
-                {
-                    self.filter.finish_range(i);
-                    continue;
-                }
-                if block.versions.is_null(i) {
+        loop {
+            self.filter.clear();
+            block.reset();
+            let read_row = self.src.read(block, limit)?;
+            info!("mvcc_reader read_block: read {} rows", read_row);
+            if read_row == 0 {
+                // Return 0 rows means the reader is drained.
+                return Ok(0);
+            }
+            if block.handles.fixed_size > 0 {
+                for i in 0..block.handles.length() {
+                    let handle = block.handles.get_int_handle_value(i);
+                    let version = block.versions.get_version(i);
+                    if version > self.read_ts
+                        || (self.prev_int_handle.is_some()
+                            && handle == self.prev_int_handle.unwrap())
+                    {
+                        self.filter.finish_range(i);
+                        continue;
+                    }
+                    if block.versions.is_null(i) {
+                        self.prev_int_handle = Some(handle);
+                        self.filter.finish_range(i);
+                        continue;
+                    }
+                    if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
+                        self.filter.finish_range(i);
+                        break;
+                    }
+                    self.filter.start_range(i);
                     self.prev_int_handle = Some(handle);
-                    self.filter.finish_range(i);
-                    continue;
                 }
-                if self.end_int_handle.is_some() && handle >= self.end_int_handle.unwrap() {
-                    self.filter.finish_range(i);
-                    break;
-                }
-                self.filter.start_range(i);
-                self.prev_int_handle = Some(handle);
-            }
-        } else {
-            let length = block.handles.length();
-            let last_handle = block.handles.get_not_null_value(length - 1);
-            let check_handle = last_handle >= self.end_handle.as_slice();
-            for i in 0..block.handles.length() {
-                let handle = block.handles.get_not_null_value(i);
-                let version = block.versions.get_version(i);
-                if version > self.read_ts || handle == self.prev_common_handle {
-                    self.filter.finish_range(i);
-                    continue;
-                }
-                if block.versions.is_null(i) {
+            } else {
+                let length = block.handles.length();
+                let last_handle = block.handles.get_not_null_value(length - 1);
+                let check_handle = last_handle >= self.end_handle.as_slice();
+                for i in 0..block.handles.length() {
+                    let handle = block.handles.get_not_null_value(i);
+                    let version = block.versions.get_version(i);
+                    if version > self.read_ts || handle == self.prev_common_handle {
+                        self.filter.finish_range(i);
+                        continue;
+                    }
+                    if block.versions.is_null(i) {
+                        self.prev_common_handle = handle.to_vec();
+                        self.filter.finish_range(i);
+                        continue;
+                    }
+                    if check_handle && handle >= self.end_handle.as_slice() {
+                        self.filter.finish_range(i);
+                        break;
+                    }
+                    self.filter.start_range(i);
                     self.prev_common_handle = handle.to_vec();
-                    self.filter.finish_range(i);
-                    continue;
                 }
-                if check_handle && handle >= self.end_handle.as_slice() {
-                    self.filter.finish_range(i);
-                    break;
-                }
-                self.filter.start_range(i);
-                self.prev_common_handle = handle.to_vec();
             }
+            self.filter.finish_range(read_row);
+            let filtered_rows = self.filter.do_filter(read_row, block);
+            // If all rows are filtered, we should try to read next block.
+            if filtered_rows == 0 {
+                info!("mvcc_reader read_block: all rows are filtered, try to read next block");
+                continue;
+            }
+            return Ok(filtered_rows);
         }
-        self.filter.finish_range(read_row);
-        Ok(self.filter.do_filter(read_row, block))
     }
 }
 
