@@ -33,7 +33,6 @@ use protobuf::Message;
 use rfengine::compress_lz4;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
-use tidb_query_datatype::codec::table;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -64,7 +63,7 @@ const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECK_POINT: bool = false;
-const DEFAULT_WORKER_NUMS: usize = 8;
+const DEFAULT_WORKER_NUMS: usize = 1;
 
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 pub const FLUSH_FILE_CONCURRENCY: usize = 8;
@@ -1256,7 +1255,7 @@ impl LoadTaskWorker {
 
     fn read_batch(&mut self, merge_iter: &mut MergeIterator) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(self.config.sst_file_size);
-        let mut pre_table_id = 0;
+        let mut pre_table_id = vec![];
         while merge_iter.valid() {
             let key = merge_iter.key();
             let key_len = key.len();
@@ -1265,15 +1264,11 @@ impl LoadTaskWorker {
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
                 return Ok(buf);
             }
-            let table_id = if key.starts_with(table::TABLE_PREFIX) {
-                table::decode_table_id(key).unwrap()
-            } else {
-                table::decode_table_id(&key[KEYSPACE_PREFIX_LEN..]).unwrap()
-            };
-            if pre_table_id != 0 && pre_table_id != table_id {
+            let table_id = merge_iter.table_id();
+            if !pre_table_id.is_empty() && pre_table_id.as_slice() != table_id {
                 return Ok(buf);
             }
-            pre_table_id = table_id;
+            pre_table_id = table_id.to_vec();
 
             buf.put_u16_le(key_len as u16);
             buf.extend_from_slice(key);
@@ -1899,8 +1894,9 @@ pub fn flush_to_local_file(
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
+    let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     Ok((
-        KvPairsReader::new(kv_pairs.len(), reader, vec![], vec![]),
+        KvPairsReader::new(kv_pairs.len(), reader, vec![], vec![], table_prefix_offset),
         key_comm_prefix,
     ))
 }
@@ -1924,7 +1920,8 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
     };
 
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    KvPairsReader::new(local_file_info.kv_count, reader, vec![], vec![])
+    let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
+    KvPairsReader::new(local_file_info.kv_count, reader, vec![], vec![], table_prefix_offset)
 }
 
 pub fn verify_regions_boundary(

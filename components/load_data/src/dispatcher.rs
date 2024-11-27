@@ -3,7 +3,7 @@
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, HashSet},
-    fs, mem,
+    mem,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -219,8 +219,6 @@ impl Dispatcher {
                         .lock()
                         .unwrap()
                         .clean_checkpoint_data();
-                    let task_dir = self.ctx.dir.join(self.task_ctx.task_id.as_str());
-                    let _ = fs::remove_dir_all(&task_dir);
                 }
             }
         }
@@ -405,7 +403,7 @@ impl Dispatcher {
         }
 
         info!(
-            "{} dispatcher finish building with duplicated entries: {}, takes {:?}",
+            "{} dispatcher finish building, duplicated entries: {}, takes {:?}",
             self.task_ctx.task_id,
             dup_entries.len(),
             start.saturating_elapsed(),
