@@ -428,7 +428,9 @@ impl Worker {
                 return Err(Error::Other(format!("backup raft log failed {:?}", e)));
             }
         };
-        self.rlog_cache.as_mut().map(|x| x.clear());
+        if let Some(x) = self.rlog_cache.as_mut() {
+            x.clear()
+        }
         // manifest epoch id already increased by 1.
         let epoch_id = manifest.get_epoch_id();
         backup_meta.set_manifest(manifest);
@@ -565,7 +567,7 @@ impl Worker {
             store_raft_log_file_key(store_id, manifest.get_epoch_id())
         };
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
-        let mut object = BytesMut::with_capacity(raft_log_size as usize + 10 * 1024 * 1024);
+        let mut object = BytesMut::with_capacity(raft_log_size + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
         rlog_meta.mut_header().version = 1;
         // Aggregate the raft log data with keyspace id.
