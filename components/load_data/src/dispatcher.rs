@@ -65,13 +65,16 @@ impl RangesSplitter {
     }
 
     fn split_one_ranges_group(&mut self) -> RangesGroup {
-        while let Some(heap_elem) = self.ranges_heap.peek() {
-            let file_meta = &heap_elem.0.file_meta;
+        while let Some(heap_elem) = self.ranges_heap.pop() {
+            let file_meta = heap_elem.0.file_meta;
+            let last_first_key = heap_elem.0.key;
+            self.cur_group_size += file_meta.kv_size;
+            self.active_ranges_heap.push(Reverse(HeapElem {
+                key: file_meta.last_key.clone(),
+                file_meta,
+            }));
 
-            if self.cur_group_size != 0
-                && self.cur_group_size + file_meta.kv_size > self.ranges_group_size
-            {
-                let last_first_key = file_meta.first_key.clone();
+            if self.cur_group_size > self.ranges_group_size {
                 let ranges: Vec<FileMeta> = self
                     .active_ranges_heap
                     .clone()
@@ -95,14 +98,6 @@ impl RangesSplitter {
                     last_key: last_first_key,
                 };
             }
-
-            let heap_elem = self.ranges_heap.pop().unwrap();
-            let file_meta = heap_elem.0.file_meta;
-            self.cur_group_size += file_meta.kv_size;
-            self.active_ranges_heap.push(Reverse(HeapElem {
-                key: file_meta.last_key.clone(),
-                file_meta,
-            }));
         }
         let ranges: Vec<FileMeta> = self
             .active_ranges_heap
@@ -123,278 +118,98 @@ impl RangesSplitter {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::HashSet, path::PathBuf};
+
+    use proptest::prelude::*;
+    use rand::prelude::*;
+    use tidb_query_datatype::codec::table;
 
     use super::*;
     use crate::check_point_storage::FileMeta;
 
-    #[test]
-    fn test_range_splitter() {
-        // case 1: no overlap
-        let file_metas = vec![
-            // a, b, c
-            FileMeta {
-                file_path: PathBuf::from("path1"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'a'],
-                last_key: vec![b'c'],
-            },
-            // d, e, f
-            FileMeta {
-                file_path: PathBuf::from("path2"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'd'],
-                last_key: vec![b'f'],
-            },
-            // g, h, i
-            FileMeta {
-                file_path: PathBuf::from("path3"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'g'],
-                last_key: vec![b'i'],
-            },
-            // j, k, l
-            FileMeta {
-                file_path: PathBuf::from("path4"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'j'],
-                last_key: vec![b'l'],
-            },
-        ];
-
-        let expected_groups = vec![
-            RangesGroup {
-                ranges: vec![
-                    FileMeta {
-                        file_path: PathBuf::from("path1"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'a'],
-                        last_key: vec![b'c'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path2"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'd'],
-                        last_key: vec![b'f'],
-                    },
-                ],
-                first_key: vec![],
-                last_key: vec![b'g'],
-            },
-            RangesGroup {
-                ranges: vec![
-                    FileMeta {
-                        file_path: PathBuf::from("path3"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'g'],
-                        last_key: vec![b'i'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path4"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'j'],
-                        last_key: vec![b'l'],
-                    },
-                ],
-                first_key: vec![b'g'],
-                last_key: vec![],
-            },
-        ];
-        verify(file_metas, 200, expected_groups);
-
-        // case 2: overlap between each file
-        let file_metas = vec![
-            // a, b, c, d
-            FileMeta {
-                file_path: PathBuf::from("path1"),
-                kv_count: 4,
-                kv_size: 100,
-                first_key: vec![b'a'],
-                last_key: vec![b'd'],
-            },
-            // c, d, e, f
-            FileMeta {
-                file_path: PathBuf::from("path2"),
-                kv_count: 4,
-                kv_size: 100,
-                first_key: vec![b'c'],
-                last_key: vec![b'f'],
-            },
-            // e, f, g, h,
-            FileMeta {
-                file_path: PathBuf::from("path3"),
-                kv_count: 4,
-                kv_size: 100,
-                first_key: vec![b'e'],
-                last_key: vec![b'h'],
-            },
-            // g, h, i, j
-            FileMeta {
-                file_path: PathBuf::from("path4"),
-                kv_count: 4,
-                kv_size: 100,
-                first_key: vec![b'g'],
-                last_key: vec![b'j'],
-            },
-        ];
-
-        let expected_groups = vec![
-            RangesGroup {
-                ranges: vec![
-                    FileMeta {
-                        file_path: PathBuf::from("path1"),
-                        kv_count: 4,
-                        kv_size: 100,
-                        first_key: vec![b'a'],
-                        last_key: vec![b'd'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path2"),
-                        kv_count: 4,
-                        kv_size: 100,
-                        first_key: vec![b'c'],
-                        last_key: vec![b'f'],
-                    },
-                ],
-                first_key: vec![],
-                last_key: vec![b'e'],
-            },
-            RangesGroup {
-                ranges: vec![
-                    FileMeta {
-                        file_path: PathBuf::from("path2"),
-                        kv_count: 4,
-                        kv_size: 100,
-                        first_key: vec![b'c'],
-                        last_key: vec![b'f'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path3"),
-                        kv_count: 4,
-                        kv_size: 100,
-                        first_key: vec![b'e'],
-                        last_key: vec![b'h'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path4"),
-                        kv_count: 4,
-                        kv_size: 100,
-                        first_key: vec![b'g'],
-                        last_key: vec![b'j'],
-                    },
-                ],
-                first_key: vec![b'e'],
-                last_key: vec![],
-            },
-        ];
-        verify(file_metas, 200, expected_groups);
-
-        // case 3: the first file overlaps with the second and third files
-        let file_metas = vec![
-            // a, d, h
-            FileMeta {
-                file_path: PathBuf::from("path1"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'a'],
-                last_key: vec![b'h'],
-            },
-            // d, e, f
-            FileMeta {
-                file_path: PathBuf::from("path2"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'd'],
-                last_key: vec![b'f'],
-            },
-            // g, h, i
-            FileMeta {
-                file_path: PathBuf::from("path3"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'g'],
-                last_key: vec![b'i'],
-            },
-            // j, k, l
-            FileMeta {
-                file_path: PathBuf::from("path4"),
-                kv_count: 3,
-                kv_size: 100,
-                first_key: vec![b'j'],
-                last_key: vec![b'l'],
-            },
-        ];
-
-        let expected_groups = vec![
-            RangesGroup {
-                ranges: vec![
-                    FileMeta {
-                        file_path: PathBuf::from("path2"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'd'],
-                        last_key: vec![b'f'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path1"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'a'],
-                        last_key: vec![b'h'],
-                    },
-                ],
-                first_key: vec![],
-                last_key: vec![b'g'],
-            },
-            RangesGroup {
-                ranges: vec![
-                    FileMeta {
-                        file_path: PathBuf::from("path1"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'a'],
-                        last_key: vec![b'h'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path3"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'g'],
-                        last_key: vec![b'i'],
-                    },
-                    FileMeta {
-                        file_path: PathBuf::from("path4"),
-                        kv_count: 3,
-                        kv_size: 100,
-                        first_key: vec![b'j'],
-                        last_key: vec![b'l'],
-                    },
-                ],
-                first_key: vec![b'g'],
-                last_key: vec![],
-            },
-        ];
-        verify(file_metas, 200, expected_groups);
+    prop_compose! {
+        fn arb_file_metas(min_file_meta_num: usize, max_file_meta_num: usize)
+            (file_meta_num in min_file_meta_num..=max_file_meta_num)
+            -> Vec<FileMeta> {
+                let mut file_metas = Vec::with_capacity(file_meta_num);
+                for i in 0..file_meta_num {
+                    let mut first_key = get_random_key();
+                    let mut last_key = get_random_key();
+                    if first_key > last_key {
+                        mem::swap(&mut first_key, &mut last_key);
+                    }
+                    file_metas.push(
+                        FileMeta {
+                            file_path: PathBuf::from(format!("path{}", i)),
+                            kv_count: 10,
+                            kv_size: 200,
+                            first_key,
+                            last_key,
+                        }
+                    );
+                }
+                file_metas
+        }
     }
 
-    fn verify(
-        file_metas: Vec<FileMeta>,
-        ranges_group_size: usize,
-        expected_groups: Vec<RangesGroup>,
-    ) {
-        let mut splitter = RangesSplitter::new(file_metas, ranges_group_size);
-        for expected_group in expected_groups {
-            let group = splitter.split_one_ranges_group();
-            assert_eq!(expected_group, group);
-        }
-        assert!(splitter.is_empty());
+    #[test]
+    fn test_range_splitter() {
+        proptest!(|(
+            file_metas in arb_file_metas(1, 1000)
+        )| {
+            let mut rng = thread_rng();
+            let group_num: usize = rng.gen_range(4..16);
+            let ranges_group_size = file_metas.len() * 200 / group_num;
+            let mut groups = Vec::with_capacity(group_num);
+            let mut splitter = RangesSplitter::new(file_metas.clone(), ranges_group_size);
+
+            while !splitter.is_empty() {
+                groups.push(splitter.split_one_ranges_group());
+            }
+
+            prop_assert!(groups.len() <= group_num, "groups: {:?}", groups);
+            let mut prev_last_key = vec![];
+            let mut all_file_metas = HashSet::new();
+            for group in &groups {
+                if !group.first_key.is_empty() && !group.last_key.is_empty() {
+                    prop_assert!(group.first_key <= group.last_key);
+                }
+
+                prop_assert_eq!(group.first_key.as_slice(), prev_last_key.as_slice());
+                prev_last_key = group.last_key.clone();
+
+                let mut group_file_metas = HashSet::new();
+                for file_meta in &group.ranges {
+                    if !group.first_key.is_empty() {
+                        prop_assert!(file_meta.last_key > group.first_key);
+                    }
+                    if !group.last_key.is_empty() {
+                        prop_assert!(file_meta.first_key <= group.last_key);
+                    }
+
+                    all_file_metas.insert(file_meta.file_path.to_str().unwrap().to_string());
+                    group_file_metas.insert(file_meta.file_path.to_str().unwrap().to_string());
+                }
+                prop_assert_eq!(group_file_metas.len(), group.ranges.len());
+
+                let mut should_in_group = HashSet::new();
+                for file_meta in &file_metas {
+                    if (!group.last_key.is_empty() && file_meta.first_key > group.last_key) ||
+                        (!group.first_key.is_empty() && file_meta.last_key <= group.first_key) {
+                            continue;
+                    }
+                    should_in_group.insert(file_meta.file_path.to_str().unwrap().to_string());
+                }
+                prop_assert_eq!(should_in_group.len(), group.ranges.len(), "group: {:?}", group);
+            }
+            prop_assert_eq!(all_file_metas.len(), file_metas.len());
+            prop_assert!(prev_last_key.is_empty());
+        });
+    }
+
+    fn get_random_key() -> Vec<u8> {
+        let mut rng = thread_rng();
+        let i: i64 = rng.gen();
+        table::encode_row_key(1, i)
     }
 }
