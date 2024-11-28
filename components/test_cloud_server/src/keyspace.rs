@@ -136,7 +136,6 @@ impl KeyspaceManagerCore {
         self.max_keyspace_id
             .fetch_add(delta, std::sync::atomic::Ordering::AcqRel)
             + delta
-            - 1 // to generate keyspace id starts from 0.
     }
 
     pub fn get_all_keyspaces(&self) -> Vec<u32> {
