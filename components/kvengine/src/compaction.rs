@@ -678,6 +678,15 @@ impl Engine {
             return Ok(None);
         }
         let data = shard.get_data();
+        if data.has_unconverted_l0s() {
+            info!(
+                "{} destroy_range skipped due to unconverted_l0s {:?}",
+                shard.tag(),
+                data.get_unconverted_l0s()
+            );
+            store_bool(&shard.compacting, false);
+            return Ok(None);
+        }
         // Tables that full covered by delete-prefixes.
         let mut deletes = vec![];
         // Tables that partially covered by delete-prefixes.
@@ -805,6 +814,15 @@ impl Engine {
         truncate_ts: TruncateTs,
     ) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
+        if data.has_unconverted_l0s() {
+            info!(
+                "{} truncate_with_ts skipped due to unconverted_l0s {:?}",
+                shard.tag(),
+                data.get_unconverted_l0s()
+            );
+            store_bool(&shard.compacting, false);
+            return Ok(None);
+        }
         // TODO: record min_ts to directly delete a SSTable.
 
         let mut overlaps = vec![];
@@ -879,6 +897,15 @@ impl Engine {
                 "{} shard.data.trim_over_bound is false, skip trim_over_bound",
                 shard.tag()
             );
+            return Ok(None);
+        }
+        if data.has_unconverted_l0s_over_bound_data() {
+            info!(
+                "{} trim_over_bound skipped due to unconverted_l0s {:?}",
+                shard.tag(),
+                data.get_unconverted_l0s()
+            );
+            store_bool(&shard.compacting, false);
             return Ok(None);
         }
 
@@ -1442,10 +1469,24 @@ impl Engine {
                 MAJOR_COMPACTION_MIN_REQUEST_VERSION
             ))));
         }
+        let data = shard.get_data();
+        // We checked the unconverted_l0s in `refresh_compaction_priority`, but new l0s
+        // may be added after the check. The comapct is running in the background, so we
+        // need to check it again.
+        // Note: we should also need to check unconverted_l0s again for inplace
+        // compaction.
+        if data.has_unconverted_l0s() {
+            info!(
+                "{} trigger_major_compaction skipped due to unconverted_l0s {:?}",
+                shard.tag(),
+                data.get_unconverted_l0s()
+            );
+            store_bool(&shard.compacting, false);
+            return None;
+        }
         let mut req = self.new_compact_request_with_shard(shard);
         let mut ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>> = HashMap::new();
         let mut total_size = 0;
-        let data = shard.get_data();
         let mut num_ln_files = 0;
         for (cf, shard_cf) in data.cfs.iter().enumerate() {
             let mut ssts_for_cf = vec![];
