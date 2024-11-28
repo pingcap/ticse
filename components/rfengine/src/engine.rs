@@ -1150,7 +1150,6 @@ mod tests {
     use kvengine::dfs;
     use kvproto::raft_serverpb::RegionLocalState;
     use protobuf::Message;
-    use rfenginepb::RaftLogFile;
     use tikv_util::config::ReadableSize;
 
     use super::*;
@@ -1742,9 +1741,9 @@ mod tests {
 
         // Take snapshot.
         engine.task_sender.send(Task::Snapshot).unwrap();
-        let cached_rlogs = dump_rlog_cache(&engine);
-        info!("cached rlogs: {:?}", cached_rlogs);
-        assert!(!cached_rlogs.is_empty());
+        let rlog_cache = dump_rlog_cache(&engine).unwrap();
+        info!("rlog cache: {:?}", rlog_cache);
+        assert!(!rlog_cache.rlogs().is_empty());
 
         // Truncate all index.
         let mut wb = WriteBatch::new();
@@ -1767,9 +1766,9 @@ mod tests {
         // Check no file of peer 1 left.
         wait_for_rlogs_truncated(&engine, 1, 10);
 
-        let cached_rlogs = dump_rlog_cache(&engine);
-        info!("cached rlogs: {:?}", cached_rlogs);
-        let found = cached_rlogs.iter().any(|(peer_id, ..)| *peer_id == 1);
+        let rlog_cache = dump_rlog_cache(&engine).unwrap();
+        info!("rlog cache: {:?}", rlog_cache);
+        let found = rlog_cache.rlogs().iter().any(|(k, ..)| k.peer_id == 1);
         assert!(!found);
     }
 
@@ -1797,12 +1796,9 @@ mod tests {
         assert!(ok);
     }
 
-    fn dump_rlog_cache(engine: &RfEngine) -> Vec<(u64, RaftLogFile, usize)> {
-        let (callback, fut) = tikv_util::future::paired_future_callback();
-        engine
-            .task_sender
-            .send(Task::DumpRlogCache { callback })
-            .unwrap();
+    fn dump_rlog_cache(en: &RfEngine) -> Option<RlogCache> {
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        en.task_sender.send(Task::DumpRlogCache { cb }).unwrap();
         futures::executor::block_on(fut).unwrap()
     }
 }

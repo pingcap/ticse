@@ -71,7 +71,7 @@ lazy_static! {
     )
     .unwrap();
     pub static ref ENGINE_TAKE_SNAPSHOT_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "raft_engine_snapshot_duration_seconds",
+        "raft_engine_take_snapshot_duration_seconds",
         "Bucketed histogram of Raft Engine take snapshot duration",
         exponential_buckets(0.0005, 1.8, 26).unwrap()
     )

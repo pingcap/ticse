@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     cmp::min,
     collections::HashMap,
+    fmt,
     fmt::{Display, Formatter},
     fs,
     io::{Read, Seek, SeekFrom, Write},
@@ -144,14 +145,9 @@ impl Worker {
                     info!("{}: init trigger snapshot", self.manifest.get_engine_id());
                     self.handle_snapshot()
                 }
-
                 #[cfg(test)]
-                Task::DumpRlogCache { callback } => {
-                    if let Some(cache) = self.rlog_cache.as_ref() {
-                        callback(cache.dump());
-                    } else {
-                        callback(vec![]);
-                    }
+                Task::DumpRlogCache { cb } => {
+                    cb(self.rlog_cache.as_ref().cloned());
                 }
             }
         }
@@ -864,18 +860,9 @@ pub(crate) enum Task {
         wb: WriteBatch,
     },
     Snapshot, // Used for dfs_worker callback to trigger snapshot.
-
     #[cfg(test)]
     DumpRlogCache {
-        callback: Box<
-            dyn FnOnce(
-                    Vec<(
-                        u64, // peer_id
-                        RaftLogFile,
-                        usize, // data_size
-                    )>,
-                ) + Send,
-        >,
+        cb: Box<dyn FnOnce(Option<RlogCache>) + Send>,
     },
 }
 
@@ -933,7 +920,8 @@ impl BackupTask {
     }
 }
 
-struct RlogCache {
+#[derive(Clone, Debug)]
+pub(crate) struct RlogCache {
     capacity: usize,
     size_threshold: usize,
 
@@ -941,15 +929,25 @@ struct RlogCache {
     total_size: usize,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct RlogCacheKey {
-    peer_id: u64,
-    first_index: u64,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RlogCacheKey {
+    pub(crate) peer_id: u64,
+    pub(crate) first_index: u64,
 }
 
-struct RlogCacheValue {
-    last_index: u64, // For verification.
-    data: Vec<u8>,
+#[derive(Clone)]
+pub(crate) struct RlogCacheValue {
+    pub(crate) last_index: u64, // For verification.
+    pub(crate) data: Bytes,
+}
+
+impl fmt::Debug for RlogCacheValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RlogCacheValue")
+            .field("last_index", &self.last_index)
+            .field("data_size", &self.data.len())
+            .finish()
+    }
 }
 
 impl RlogCache {
@@ -981,7 +979,7 @@ impl RlogCache {
             },
             RlogCacheValue {
                 last_index: rlog.last_index,
-                data: rlog_data.to_vec(),
+                data: Bytes::copy_from_slice(rlog_data),
             },
         );
         debug_assert!(prev.is_none());
@@ -1024,24 +1022,8 @@ impl RlogCache {
     }
 
     #[cfg(test)]
-    fn dump(
-        &self,
-    ) -> Vec<(
-        u64, // peer_id
-        RaftLogFile,
-        usize, // data_size
-    )> {
-        self.rlogs
-            .iter()
-            .map(|(k, v)| {
-                let rlog = RaftLogFile {
-                    first_index: k.first_index,
-                    last_index: v.last_index,
-                    ..Default::default()
-                };
-                (k.peer_id, rlog, v.data.len())
-            })
-            .collect()
+    pub(crate) fn rlogs(&self) -> &HashMap<RlogCacheKey, RlogCacheValue> {
+        &self.rlogs
     }
 }
 
