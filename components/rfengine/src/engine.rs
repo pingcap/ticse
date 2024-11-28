@@ -1139,15 +1139,25 @@ impl Display for PeerTag {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs::OpenOptions, io::BufReader, os::unix::prelude::FileExt};
+    use std::{
+        collections::HashMap, fs::OpenOptions, io::BufReader, os::unix::prelude::FileExt,
+        time::Duration,
+    };
 
     use bytes::{BufMut, BytesMut};
     use engine_traits::Error as TraitError;
     use eraftpb::{Entry, EntryType};
+    use kvengine::dfs;
+    use kvproto::raft_serverpb::RegionLocalState;
     use protobuf::Message;
+    use rfenginepb::RaftLogFile;
+    use tikv_util::config::ReadableSize;
 
     use super::*;
-    use crate::{log_batch::RaftLogOp, tests::init_logger};
+    use crate::{
+        log_batch::RaftLogOp,
+        tests::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
+    };
 
     #[test]
     fn test_rfengine() {
@@ -1257,6 +1267,17 @@ mod tests {
         key.put_u8(key_byte);
         let mut val = BytesMut::new();
         val.put_u64_le(idx);
+        (key, val)
+    }
+
+    fn make_region_state(region_epoch: u64, keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
+        let key = region_state_key(region_epoch).to_vec();
+
+        let mut local_stat = RegionLocalState::default();
+        local_stat.mut_region().start_key = get_txn_startkey_prefix(keyspace_id).to_vec();
+        local_stat.mut_region().end_key = get_txn_endkey_prefix(keyspace_id).to_vec();
+        let val = local_stat.write_to_bytes().unwrap();
+
         (key, val)
     }
 
@@ -1634,44 +1655,15 @@ mod tests {
         let mut wb = WriteBatch::new();
         wb.truncate_raft_log(1, 2, TRUNCATE_ALL_INDEX);
         engine.write(wb).unwrap();
-        // Trigger WAL rotation twice to compact older WALs.
-        let mut wb = WriteBatch::new();
-        wb.append_raft_log(2, 3, &make_log_data(1, wal_size));
-        wb.append_raft_log(2, 3, &make_log_data(2, wal_size));
-        engine.write(wb).unwrap();
-        // Waiting for compacting WAL.
-        for _ in 0..10 {
-            let wal_cnt = engine
-                .dir
-                .read_dir()
-                .unwrap()
-                .filter(|p| {
-                    p.as_ref()
-                        .unwrap()
-                        .path()
-                        .extension()
-                        .map_or(false, |e| e == "wal")
-                })
-                .count();
-            if wal_cnt <= 2 {
-                break;
-            }
-            thread::sleep(std::time::Duration::from_secs(1));
+        // Write more batch to trigger WAL compaction.
+        for i in 1..=10 {
+            let mut wb = WriteBatch::new();
+            wb.append_raft_log(2, 3, &make_log_data(i, wal_size));
+            engine.write(wb).unwrap();
         }
-        // Check no file of region 1 left.
-        assert_eq!(
-            engine
-                .dir
-                .read_dir()
-                .unwrap()
-                .filter(|p| {
-                    let path = p.as_ref().unwrap().path().to_str().unwrap().to_owned();
-                    let parts: Vec<_> = path.split('_').collect();
-                    parts.len() == 4 && parts[1] == format!("{:016x}", 1)
-                })
-                .count(),
-            0
-        );
+
+        // Check no file of peer 1 left.
+        wait_for_rlogs_truncated(&engine, 1, 10);
     }
 
     #[test]
@@ -1720,5 +1712,97 @@ mod tests {
         // init_wal_files again should recover from the interrupted upgrade.
         init_wal_files(tmp_dir.path(), Some(&wal_sync_dir)).unwrap();
         check_files();
+    }
+
+    #[test]
+    fn test_rlog_cache() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wal_size = 4096; // Note: less than `batch_compression_threshold`.
+        let wal_sync_dir = format!("{}", tmp_dir.path().join("wal-sync").display());
+        let cfg = Config {
+            target_file_size: ReadableSize(wal_size as u64),
+            lightweight_backup: true,
+            wal_sync_dir,
+            ..Default::default()
+        };
+        let dfs_cfg = dfs::DFSConfig::default();
+        let engine = RfEngine::open(tmp_dir.path(), &cfg, None, Some(dfs_cfg)).unwrap();
+        {
+            let mut wb = WriteBatch::new();
+            let (key, val) = make_region_state(10, 42);
+            wb.set_state(1, 2, &key, &val);
+            engine.write(wb).unwrap();
+        }
+        for i in 1..=50 {
+            let mut wb = WriteBatch::new();
+            wb.append_raft_log(1, 2, &make_log_data(i, 128));
+            engine.write(wb).unwrap();
+        }
+
+        // Take snapshot.
+        engine.task_sender.send(Task::Snapshot).unwrap();
+        let cached_rlogs = dump_rlog_cache(&engine);
+        info!("cached rlogs: {:?}", cached_rlogs);
+        assert!(!cached_rlogs.is_empty());
+
+        // Truncate all index.
+        let mut wb = WriteBatch::new();
+        wb.truncate_raft_log(1, 2, TRUNCATE_ALL_INDEX);
+        engine.write(wb).unwrap();
+
+        // Write more batches to trigger compaction.
+        {
+            let mut wb = WriteBatch::new();
+            let (key, val) = make_region_state(11, 43);
+            wb.set_state(2, 3, &key, &val);
+            engine.write(wb).unwrap();
+        }
+        for i in 1..=10 {
+            let mut wb = WriteBatch::new();
+            wb.append_raft_log(2, 3, &make_log_data(i, wal_size));
+            engine.write(wb).unwrap();
+        }
+
+        // Check no file of peer 1 left.
+        wait_for_rlogs_truncated(&engine, 1, 10);
+
+        let cached_rlogs = dump_rlog_cache(&engine);
+        info!("cached rlogs: {:?}", cached_rlogs);
+        let found = cached_rlogs.iter().any(|(peer_id, ..)| *peer_id == 1);
+        assert!(!found);
+    }
+
+    fn wait_for_rlogs_truncated(en: &RfEngine, peer_id: u64, seconds: usize) {
+        let mut ok = false;
+        let peer_id_str = format!("{:016x}", peer_id);
+
+        let start_time = Instant::now_coarse();
+        let timeout = Duration::from_secs(seconds as u64);
+        while start_time.saturating_elapsed() < timeout {
+            let read_dir = en.dir.read_dir().unwrap();
+            let found = read_dir.into_iter().any(|entry| {
+                let filename = entry.unwrap().file_name();
+                let filename = filename.to_string_lossy();
+                let parts: Vec<_> = filename.as_ref().split('_').collect();
+                parts.len() == 3 && parts[0] == &peer_id_str
+            });
+            if !found {
+                ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+
+        assert!(ok);
+    }
+
+    fn dump_rlog_cache(engine: &RfEngine) -> Vec<(u64, RaftLogFile, usize)> {
+        let (callback, fut) = tikv_util::future::paired_future_callback();
+        engine
+            .task_sender
+            .send(Task::DumpRlogCache { callback })
+            .unwrap();
+        futures::executor::block_on(fut).unwrap()
     }
 }

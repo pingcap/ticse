@@ -72,8 +72,9 @@ impl Default for Config {
     }
 }
 
+#[cfg(test)]
 impl Config {
-    pub fn new(target_file_size: usize) -> Self {
+    pub(crate) fn new(target_file_size: usize) -> Self {
         let mut cfg = Self::default();
         cfg.target_file_size = ReadableSize(target_file_size as u64);
         cfg

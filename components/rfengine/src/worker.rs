@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     cmp::min,
     collections::HashMap,
     fmt::{Display, Formatter},
@@ -142,6 +143,15 @@ impl Worker {
                 Task::Snapshot => {
                     info!("{}: init trigger snapshot", self.manifest.get_engine_id());
                     self.handle_snapshot()
+                }
+
+                #[cfg(test)]
+                Task::DumpRlogCache { callback } => {
+                    if let Some(cache) = self.rlog_cache.as_ref() {
+                        callback(cache.dump());
+                    } else {
+                        callback(vec![]);
+                    }
                 }
             }
         }
@@ -343,6 +353,17 @@ impl Worker {
             change_set.mut_peers().push(peer_meta_pb);
         }
         let _ = file_system::sync_dir(self.dir.as_path());
+
+        let remove_files = self.manifest.handle_compaction(change_set)?;
+        let cache_size = if let Some(cache) = self.rlog_cache.as_mut() {
+            for (peer_id, file) in remove_files {
+                cache.remove_rlog(peer_id, file.first_index, file.last_index);
+            }
+            cache.total_size
+        } else {
+            0
+        };
+
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
         let pending_tasks = self.task_rx.len();
@@ -351,10 +372,10 @@ impl Worker {
             "size" => it.offset,
             "generated_files" => generated_files,
             "cached_files" => cached_files,
+            "cache_size" => cache_size,
             "takes" => ?duration,
-            "pending_tasks"  => pending_tasks,
+            "pending_tasks" => pending_tasks,
         );
-        self.manifest.handle_compaction(change_set)?;
         ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
         Ok(())
@@ -428,9 +449,6 @@ impl Worker {
                 return Err(Error::Other(format!("backup raft log failed {:?}", e)));
             }
         };
-        if let Some(x) = self.rlog_cache.as_mut() {
-            x.clear()
-        }
         // manifest epoch id already increased by 1.
         let epoch_id = manifest.get_epoch_id();
         backup_meta.set_manifest(manifest);
@@ -578,18 +596,18 @@ impl Worker {
                 let data = if let Some(data) = self
                     .rlog_cache
                     .as_mut()
-                    .and_then(|x| x.take_rlog_data(peer_id, file))
+                    .and_then(|x| x.get_rlog_data(peer_id, file))
                 {
-                    data
+                    Cow::from(data)
                 } else {
                     let file_name =
                         raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
-                    fs::read(file_name)?
+                    Cow::from(fs::read(file_name)?)
                 };
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
                 backup_file.start_off = object.len() as u64;
-                object.put_slice(&data);
+                object.put_slice(data.as_ref());
                 backup_file.end_off = object.len() as u64;
                 backup_file.first_index = file.first_index;
                 backup_file.last_index = file.last_index;
@@ -846,6 +864,19 @@ pub(crate) enum Task {
         wb: WriteBatch,
     },
     Snapshot, // Used for dfs_worker callback to trigger snapshot.
+
+    #[cfg(test)]
+    DumpRlogCache {
+        callback: Box<
+            dyn FnOnce(
+                    Vec<(
+                        u64, // peer_id
+                        RaftLogFile,
+                        usize, // data_size
+                    )>,
+                ) + Send,
+        >,
+    },
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -957,34 +988,60 @@ impl RlogCache {
         true
     }
 
+    #[inline]
     fn get_rlog_size(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<usize> {
+        self.get_rlog_data(peer_id, rlog).map(|x| x.len())
+    }
+
+    fn get_rlog_data(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<&[u8]> {
         let k = RlogCacheKey {
             peer_id,
             first_index: rlog.first_index,
         };
         let v = self.rlogs.get(&k)?;
-        (v.last_index == rlog.last_index).then_some(v.data.len())
-    }
-
-    fn take_rlog_data(&mut self, peer_id: u64, rlog: &RaftLogFile) -> Option<Vec<u8>> {
-        let k = RlogCacheKey {
-            peer_id,
-            first_index: rlog.first_index,
-        };
-        let v = self.rlogs.remove(&k)?;
         if v.last_index == rlog.last_index {
-            self.total_size = self.total_size.saturating_sub(v.data.len());
-            Some(v.data)
+            Some(&v.data)
         } else {
-            warn!("rlog cache: last_index not match";
-                "peer_id" => peer_id, "rlog" => ?rlog, "cache.last_index" => v.last_index);
+            debug_assert!(
+                false,
+                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
+                peer_id, rlog, v.last_index
+            );
             None
         }
     }
 
-    fn clear(&mut self) {
-        self.rlogs.clear();
-        self.total_size = 0;
+    fn remove_rlog(&mut self, peer_id: u64, first_index: u64, last_index: u64) {
+        let k = RlogCacheKey {
+            peer_id,
+            first_index,
+        };
+        let v = self.rlogs.remove(&k);
+        if let Some(v) = v {
+            debug_assert_eq!(v.last_index, last_index);
+            self.total_size = self.total_size.saturating_sub(v.data.len());
+        }
+    }
+
+    #[cfg(test)]
+    fn dump(
+        &self,
+    ) -> Vec<(
+        u64, // peer_id
+        RaftLogFile,
+        usize, // data_size
+    )> {
+        self.rlogs
+            .iter()
+            .map(|(k, v)| {
+                let rlog = RaftLogFile {
+                    first_index: k.first_index,
+                    last_index: v.last_index,
+                    ..Default::default()
+                };
+                (k.peer_id, rlog, v.data.len())
+            })
+            .collect()
     }
 }
 
@@ -1110,10 +1167,6 @@ mod tests {
         let (key, object) = worker
             .backup_raft_log_files(&cs, &mut store_meta, false)
             .unwrap();
-        if let Some(cache) = worker.rlog_cache.as_ref() {
-            assert!(cache.rlogs.is_empty());
-            assert_eq!(cache.total_size, 0);
-        }
         let raft_file_key = store_raft_log_file_key(engine_id, epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -1240,10 +1293,6 @@ mod tests {
             .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
         assert_eq!(raft_file_key, key);
-        if let Some(cache) = worker.rlog_cache.as_ref() {
-            assert!(cache.rlogs.is_empty());
-            assert_eq!(cache.total_size, 0);
-        }
 
         let mut raft_meta = StoreRaftLogBackupMeta::default();
         let size = object.len();
