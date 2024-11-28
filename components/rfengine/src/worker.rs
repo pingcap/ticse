@@ -4,7 +4,6 @@ use std::{
     borrow::Cow,
     cmp::min,
     collections::HashMap,
-    fmt,
     fmt::{Display, Formatter},
     fs,
     io::{Read, Seek, SeekFrom, Write},
@@ -22,6 +21,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
+use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
     WalChunk,
@@ -144,10 +144,6 @@ impl Worker {
                 Task::Snapshot => {
                     info!("{}: init trigger snapshot", self.manifest.get_engine_id());
                     self.handle_snapshot()
-                }
-                #[cfg(test)]
-                Task::DumpRlogCache { cb } => {
-                    cb(self.rlog_cache.as_ref().cloned());
                 }
             }
         }
@@ -350,19 +346,16 @@ impl Worker {
         }
         let _ = file_system::sync_dir(self.dir.as_path());
 
-        let remove_files = self.manifest.handle_compaction(change_set)?;
-        let cache_size = if let Some(cache) = self.rlog_cache.as_mut() {
-            for (peer_id, file) in remove_files {
-                cache.remove_rlog(peer_id, file.first_index, file.last_index);
-            }
-            cache.total_size
-        } else {
-            0
-        };
+        self.manifest.handle_compaction(change_set)?;
 
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
         let pending_tasks = self.task_rx.len();
+        let cache_size = self
+            .rlog_cache
+            .as_ref()
+            .map(|x| x.cache_size())
+            .unwrap_or_default();
         info!(
             "{}: compact wal", engine_id;
             "size" => it.offset,
@@ -860,10 +853,6 @@ pub(crate) enum Task {
         wb: WriteBatch,
     },
     Snapshot, // Used for dfs_worker callback to trigger snapshot.
-    #[cfg(test)]
-    DumpRlogCache {
-        cb: Box<dyn FnOnce(Option<RlogCache>) + Send>,
-    },
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -920,69 +909,61 @@ impl BackupTask {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct RlogCache {
-    capacity: usize,
+struct RlogCache {
     size_threshold: usize,
-
-    rlogs: HashMap<RlogCacheKey, RlogCacheValue>,
-    total_size: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RlogCacheKey {
-    pub(crate) peer_id: u64,
-    pub(crate) first_index: u64,
+    inner: QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>,
 }
 
 #[derive(Clone)]
-pub(crate) struct RlogCacheValue {
-    pub(crate) last_index: u64, // For verification.
-    pub(crate) data: Bytes,
+struct RlogWeighter;
+
+impl quick_cache::Weighter<RlogCacheKey, RlogCacheValue> for RlogWeighter {
+    fn weight(&self, _: &RlogCacheKey, val: &RlogCacheValue) -> u64 {
+        val.data.len() as u64
+    }
 }
 
-impl fmt::Debug for RlogCacheValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RlogCacheValue")
-            .field("last_index", &self.last_index)
-            .field("data_size", &self.data.len())
-            .finish()
-    }
+#[derive(PartialEq, Eq, Hash)]
+struct RlogCacheKey {
+    peer_id: u64,
+    first_index: u64,
+}
+
+struct RlogCacheValue {
+    last_index: u64, // For verification.
+    data: Bytes,
 }
 
 impl RlogCache {
     fn new(capacity: usize, size_threshold: usize) -> Self {
+        // Consider `size_threshold / 2` as average rlog size.
+        let inner =
+            QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
         Self {
-            capacity,
             size_threshold,
-            rlogs: Default::default(),
-            total_size: 0,
+            inner,
         }
+    }
+
+    fn cache_size(&self) -> u64 {
+        self.inner.weight()
     }
 
     fn add_rlog(&mut self, peer_id: u64, rlog: &RaftLogFile, rlog_data: &[u8]) -> bool /* is_cached */
     {
-        let data_size = rlog_data.len();
-        if data_size > self.size_threshold {
+        if rlog_data.len() > self.size_threshold {
             return false;
         }
 
-        if self.total_size + data_size > self.capacity {
-            return false;
-        }
-
-        self.total_size += data_size;
-        let prev = self.rlogs.insert(
-            RlogCacheKey {
-                peer_id,
-                first_index: rlog.first_index,
-            },
-            RlogCacheValue {
-                last_index: rlog.last_index,
-                data: Bytes::copy_from_slice(rlog_data),
-            },
-        );
-        debug_assert!(prev.is_none());
+        let k = RlogCacheKey {
+            peer_id,
+            first_index: rlog.first_index,
+        };
+        let v = RlogCacheValue {
+            last_index: rlog.last_index,
+            data: Bytes::copy_from_slice(rlog_data),
+        };
+        self.inner.insert(k, v);
         true
     }
 
@@ -996,7 +977,7 @@ impl RlogCache {
             peer_id,
             first_index: rlog.first_index,
         };
-        let v = self.rlogs.get(&k)?;
+        let v = self.inner.get(&k)?;
         if v.last_index == rlog.last_index {
             Some(&v.data)
         } else {
@@ -1007,23 +988,6 @@ impl RlogCache {
             );
             None
         }
-    }
-
-    fn remove_rlog(&mut self, peer_id: u64, first_index: u64, last_index: u64) {
-        let k = RlogCacheKey {
-            peer_id,
-            first_index,
-        };
-        let v = self.rlogs.remove(&k);
-        if let Some(v) = v {
-            debug_assert_eq!(v.last_index, last_index);
-            self.total_size = self.total_size.saturating_sub(v.data.len());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rlogs(&self) -> &HashMap<RlogCacheKey, RlogCacheValue> {
-        &self.rlogs
     }
 }
 
@@ -1048,7 +1012,7 @@ mod tests {
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
         raft_log_file_name, region_state_key, store_raft_log_file_key,
-        tests::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
+        test_util::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
         write_batch::PeerBatch,
         RfEngine, RfEngineConfig, WalWriter, Worker, WriterType,
     };

@@ -131,10 +131,7 @@ impl Manifest {
         Ok(())
     }
 
-    pub(crate) fn handle_compaction(
-        &mut self,
-        cs: rfenginepb::ChangeSet,
-    ) -> crate::Result<Vec<(u64 /* peer_id */, PeerFile)>> {
+    pub(crate) fn handle_compaction(&mut self, cs: rfenginepb::ChangeSet) -> crate::Result<()> {
         self.apply_change_set(&cs)?;
         let engine_id = self.get_engine_id();
         if self.epoch_id - self.first_epoch > REWRITE_DIFF {
@@ -145,7 +142,8 @@ impl Manifest {
             info!("{}: append manifest epoch: {}", engine_id, self.epoch_id);
             self.persist_change_set(cs)?;
         }
-        Ok(self.truncate_files())
+        self.truncate_files();
+        Ok(())
     }
 
     fn persist_change_set(&mut self, cs: rfenginepb::ChangeSet) -> io::Result<()> {
@@ -227,8 +225,7 @@ impl Manifest {
         cs
     }
 
-    fn truncate_files(&mut self) -> Vec<(u64 /* peer_id */, PeerFile)> {
-        let mut remove_files = vec![];
+    fn truncate_files(&mut self) {
         let dir = self.file_path.parent().unwrap();
         let engine_id = self.engine_id.load(Ordering::SeqCst);
         for (&peer_id, peer_meta) in &mut self.peers {
@@ -236,7 +233,6 @@ impl Manifest {
             let mut last_index = 0;
             while peer_meta.need_truncate() {
                 let file = peer_meta.files.pop_front().unwrap();
-                remove_files.push((peer_id, file));
                 let filename = raft_log_file_name(dir, peer_id, file.first_index, file.last_index);
                 if filename.exists() {
                     let region_id = peer_meta.region_id;
@@ -265,7 +261,6 @@ impl Manifest {
                 );
             }
         }
-        remove_files
     }
 
     pub(crate) fn get_engine_id(&self) -> u64 {
