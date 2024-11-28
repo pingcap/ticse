@@ -1180,6 +1180,10 @@ impl Shard {
         self.data.read().unwrap().schema_file.clone()
     }
 
+    pub fn has_unconverted_l0s(&self) -> bool {
+        self.get_data().has_unconverted_l0s()
+    }
+
     pub fn has_vector_index(&self) -> bool {
         !self.get_data().vector_indexes.is_empty()
     }

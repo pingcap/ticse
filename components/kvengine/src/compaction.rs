@@ -1560,7 +1560,8 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
-    pub(crate) fn trigger_l0_to_columnar(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+    // Also called in restore_keyspace.
+    pub fn trigger_l0_to_columnar(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
         if data.col_levels.unconverted_l0s.is_empty() {

@@ -314,10 +314,14 @@ pub fn restore_keyspace(
     );
 
     // Trigger initial flush & flush mem-table to S3
-    // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
+    // NOTE: `cluster.shards` is NOT available before `convert_unconverted_l0s`
+    // finished.
     reporter.report_step(RestoreStep::FlushShards);
     let flush_cnt = cluster.flush_shards(config.timeout_wait_flush.0)?;
     step!("Keyspace {keyspace_tag} flush {flush_cnt} shards");
+
+    let converted_cnt = cluster.convert_unconverted_l0s(config.timeout_wait_convert_l0.0)?;
+    step!("Keyspace {keyspace_tag} convert {converted_cnt} shards unconverted l0s");
 
     reporter.report_step(RestoreStep::TruncateTs);
     let truncate_ts_cnt = cluster.truncate_ts()?;
@@ -640,6 +644,8 @@ pub struct BackupCluster {
     shards_need_flush: HashSet<u64>,
     // Set<shard_id>.
     shards_need_truncate: HashSet<u64>,
+    // Set<shard_id>.
+    shards_need_convert_l0: HashSet<u64>,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -708,6 +714,7 @@ impl BackupCluster {
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
+            shards_need_convert_l0: Default::default(),
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -1285,6 +1292,17 @@ impl BackupCluster {
                 })
                 .collect(),
         ));
+
+        self.shards_need_convert_l0.extend(
+            self.shards
+                .iter()
+                .filter(|(_, shard)| {
+                    !shard.meta.unconverted_l0s.is_empty()
+                        || (shard.need_flush && shard.meta.schema_file_id > 0)
+                })
+                .map(|(&shard_id, _)| shard_id),
+        );
+
         self.shards_need_flush.extend(
             self.shards
                 .iter()
@@ -1741,11 +1759,58 @@ impl BackupCluster {
             ));
         }
 
+        Ok(self.shards_need_flush.len())
+    }
+
+    pub fn convert_unconverted_l0s(&mut self, timeout: Duration) -> Result<usize> {
+        let kv_engine = self.kv_engine.as_ref().unwrap();
+        let mut converted_shard_count = 0;
+        for &shard_id in &self.shards_need_convert_l0 {
+            let shard = kv_engine
+                .get_shard(shard_id)
+                .unwrap_or_else(|| panic!("shard not found: {}", shard_id));
+            if !shard.has_unconverted_l0s() {
+                continue;
+            }
+            let res_cs = kv_engine.trigger_l0_to_columnar(&shard).unwrap().unwrap();
+            debug!(
+                "Keyspace {} shard {} trigger l0 to columnar, cs: {:?}",
+                self.tag, shard_id, res_cs
+            );
+            if let Some(sender) = self.meta_sender.as_ref() {
+                sender
+                    .send(StoreMsg::GenerateEngineChangeSet(res_cs))
+                    .unwrap();
+                converted_shard_count += 1;
+            }
+        }
+        // Wait for all unconverted_l0s converted.
+        self.check_l0_converted(timeout)?;
+
         // Take back from meta_applier.
         let mut shards = self.meta_applier.as_ref().unwrap().take_shards().unwrap();
         self.shards = mem::take(&mut shards);
+        Ok(converted_shard_count)
+    }
 
-        Ok(self.shards_need_flush.len())
+    fn check_l0_converted(&self, timeout: Duration) -> Result<()> {
+        let kv_engine = self.kv_engine.as_ref().unwrap();
+        let begin = Instant::now_coarse();
+        while begin.saturating_elapsed() < timeout {
+            let mut l0_converted_done = true;
+            for &shard_id in &self.shards_need_convert_l0 {
+                let shard = kv_engine.get_shard(shard_id).unwrap();
+                if shard.has_unconverted_l0s() {
+                    l0_converted_done = false;
+                    break;
+                }
+            }
+            if l0_converted_done {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        Err(box_err!("wait_for_l0_converted timeout"))
     }
 
     fn check_flushed(&self, timeout: Duration) -> Result<()> {
@@ -2104,6 +2169,7 @@ impl BackupCluster {
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
+        self.shards_need_convert_l0.clear();
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
         self.load_shards()?;
