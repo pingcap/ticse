@@ -412,8 +412,6 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
-
     use super::*;
 
     #[test]

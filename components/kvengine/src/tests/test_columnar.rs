@@ -490,7 +490,7 @@ fn test_columnar_destroy_range() {
     builder.set_schema_file(Some(schema_file));
     builder.set_columnar_levels(col_levels);
     shard.set_data(builder.build());
-    let mut del_prefixes = DeletePrefixes::new(shard.inner_key_off);
+    let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
     let mut table_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
     table_prefix.extend_from_slice(b"t");
     del_prefixes.merge_prefix_in_place(&table_prefix);
