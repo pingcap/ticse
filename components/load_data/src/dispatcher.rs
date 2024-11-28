@@ -192,15 +192,13 @@ mod tests {
                 }
                 prop_assert_eq!(group_file_metas.len(), group.ranges.len());
 
-                let mut should_in_group = HashSet::new();
                 for file_meta in &file_metas {
                     if (!group.last_key.is_empty() && file_meta.first_key > group.last_key) ||
                         (!group.first_key.is_empty() && file_meta.last_key <= group.first_key) {
                             continue;
                     }
-                    should_in_group.insert(file_meta.file_path.to_str().unwrap().to_string());
+                    prop_assert!(group_file_metas.contains(file_meta.file_path.to_str().unwrap()));
                 }
-                prop_assert_eq!(should_in_group.len(), group.ranges.len(), "group: {:?}", group);
             }
             prop_assert_eq!(all_file_metas.len(), file_metas.len());
             prop_assert!(prev_last_key.is_empty());
