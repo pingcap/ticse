@@ -1877,7 +1877,8 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
-    pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
+    // Also used by restore_keyspace.
+    pub fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
     }
 }

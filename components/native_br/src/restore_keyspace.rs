@@ -1777,12 +1777,8 @@ impl BackupCluster {
                 "Keyspace {} shard {} trigger l0 to columnar, cs: {:?}",
                 self.tag, shard_id, res_cs
             );
-            if let Some(sender) = self.meta_sender.as_ref() {
-                sender
-                    .send(StoreMsg::GenerateEngineChangeSet(res_cs))
-                    .unwrap();
-                converted_shard_count += 1;
-            }
+            kv_engine.handle_compact_response(res_cs);
+            converted_shard_count += 1;
         }
         // Wait for all unconverted_l0s converted.
         self.check_l0_converted(timeout)?;
