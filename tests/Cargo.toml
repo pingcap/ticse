@@ -122,6 +122,7 @@ kvproto = { workspace = true }
 libc = "0.2"
 load_data = { path = "../components/load_data" }
 log_wrappers = { workspace = true }
+maybe-async = { workspace = true, features = ["is_sync", "is_async"] }
 more-asserts = "0.2"
 native_br = { workspace = true }
 online_config = { workspace = true }

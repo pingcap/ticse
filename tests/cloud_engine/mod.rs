@@ -154,7 +154,7 @@ fn wait_for_keyspace_stats(
     expect: impl Fn(&ShardStats) -> bool,
     expect_all: bool,
     timeout: Duration,
-) {
+) -> std::result::Result<(), String> {
     let regions = runtime
         .block_on(pd_client.scan_regions(
             encode_bytes(&get_keyspace_prefix(keyspace_id)),
@@ -183,13 +183,17 @@ fn wait_for_keyspace_stats(
             },
             timeout.as_secs() as usize,
         );
-        assert!(
-            ok,
-            "wait_for_keyspace_stats timeout, region_id: {}, stats: {:?}",
-            region_id,
-            get_stats(region_id)
-        );
+
+        if !ok {
+            let err = format!(
+                "wait_for_keyspace_stats timeout, region_id: {}, stats: {:?}",
+                region_id,
+                get_stats(region_id),
+            );
+            return Err(err);
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn i_to_key_with_keyspace(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {

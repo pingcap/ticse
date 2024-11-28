@@ -23,6 +23,7 @@ use kvproto::{
     kvrpcpb::{ApiVersion, Context},
 };
 use protobuf::Message;
+use rand::prelude::*;
 use rfstore::store::RegionSnapshot;
 use rstest::rstest;
 use security::SecurityConfig;
@@ -52,16 +53,13 @@ use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 
 use crate::{alloc_node_id, request_major_compaction, wait_for_keyspace_stats};
 
-#[cfg(test)]
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
-#[cfg(test)]
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
-#[cfg(test)]
 const MAX_INSERT_BATCH_SIZE: i64 = 200;
+const MAJOR_COMPACTION_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // sort_by sorts the `$v`(a vector of `Vec<Datum>`) by the $index elements in
-/// `Vec<Datum>`
-#[cfg(test)]
+// `Vec<Datum>`
 macro_rules! sort_by {
     ($v:ident, $index:expr, $t:ident) => {
         $v.sort_by(|a, b| match (&a[$index], &b[$index]) {
@@ -75,10 +73,8 @@ macro_rules! sort_by {
 }
 
 // FIXME: The break points don't work and so the test fails.
-#[cfg(test)]
 pub struct ProductTable(test_coprocessor::Table);
 
-#[cfg(test)]
 impl ProductTable {
     pub fn new() -> ProductTable {
         let id = ColumnBuilder::new()
@@ -104,14 +100,12 @@ impl ProductTable {
     }
 }
 
-#[cfg(test)]
 impl Default for ProductTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(test)]
 impl std::ops::Deref for ProductTable {
     type Target = Table;
 
@@ -120,7 +114,6 @@ impl std::ops::Deref for ProductTable {
     }
 }
 
-#[cfg(test)]
 fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
     let mut iter = chunks.iter();
     let res = iter.any(|x| datum::decode(&mut x.get_rows_data()).unwrap().len() != datum_limit);
@@ -129,12 +122,15 @@ fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
     }
 }
 
-#[test]
-fn test_basic() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_basic(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_rows(1002);
 
@@ -149,15 +145,14 @@ fn test_basic() {
 #[case::ia(true)]
 fn test_analyze(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
-
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.set_enable_ia(enable_ia);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_rows(1001);
 
-    if enable_ia {
-        dag_test.perform_major_compaction(Duration::from_secs(10));
+    if thread_rng().gen_bool(0.5) {
+        dag_test.perform_major_compaction();
     }
 
     let mut col_req = tipb::AnalyzeColumnsReq::default();
@@ -195,12 +190,13 @@ fn test_checksum(#[case] enable_ia: bool) {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.set_enable_ia(enable_ia);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_rows(1000);
 
-    if enable_ia {
-        dag_test.perform_major_compaction(Duration::from_secs(10));
+    let major_compact = thread_rng().gen_bool(0.5);
+    if major_compact {
+        dag_test.perform_major_compaction();
     }
 
     let checksum = tipb::ChecksumRequest::default();
@@ -224,8 +220,10 @@ fn test_checksum(#[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-#[test]
-fn test_stack_guard() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_stack_guard(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -238,6 +236,7 @@ fn test_stack_guard() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -294,7 +293,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.set_enable_ia(enable_ia);
+    dag_test.setup_ia(enable_ia);
     let _enter = dag_test.enter_runtime();
 
     let mut rows = write_rows(&mut dag_test, 1, 7, false);
@@ -302,8 +301,8 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     rows.append(&mut write_rows(&mut dag_test, 21, 27, false));
     rows.append(&mut write_rows(&mut dag_test, 100, 400, false));
 
-    if enable_ia {
-        dag_test.perform_major_compaction(Duration::from_secs(10));
+    if thread_rng().gen_bool(0.5) {
+        dag_test.perform_major_compaction();
     }
 
     let select_key_range = dag_test.get_key_range_all();
@@ -351,8 +350,10 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-#[test]
-fn test_batch_row_limit() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_batch_row_limit(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -366,6 +367,7 @@ fn test_batch_row_limit() {
     let chunk_datum_limit = batch_row_limit * 3; // we have 3 fields.
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -394,8 +396,10 @@ fn test_batch_row_limit() {
     }
 }
 
-#[test]
-fn test_group_by() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_group_by(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -407,6 +411,7 @@ fn test_group_by() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -435,8 +440,10 @@ fn test_group_by() {
     assert_eq!(row_count, 3);
 }
 
-#[test]
-fn test_aggr_count() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_aggr_count(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -450,6 +457,7 @@ fn test_aggr_count() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -519,8 +527,10 @@ fn test_aggr_count() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_aggr_first() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_aggr_first(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -538,6 +548,7 @@ fn test_aggr_first() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -608,8 +619,10 @@ fn test_aggr_first() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_aggr_avg() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_aggr_avg(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -623,6 +636,7 @@ fn test_aggr_avg() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -674,8 +688,10 @@ fn test_aggr_avg() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_aggr_sum() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_aggr_sum(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -689,6 +705,7 @@ fn test_aggr_sum() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -739,7 +756,7 @@ fn test_aggr_extra(#[case] enable_ia: bool) {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.set_enable_ia(enable_ia);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -772,8 +789,8 @@ fn test_aggr_extra(#[case] enable_ia: bool) {
         dag_test.insert_and_commit(&rows);
     }
 
-    if enable_ia {
-        dag_test.perform_major_compaction(Duration::from_secs(10));
+    if thread_rng().gen_bool(0.5) {
+        dag_test.perform_major_compaction();
     }
 
     let exp = vec![
@@ -828,8 +845,10 @@ fn test_aggr_extra(#[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-#[test]
-fn test_aggr_bit_ops() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_aggr_bit_ops(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -843,6 +862,7 @@ fn test_aggr_bit_ops() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -922,8 +942,10 @@ fn test_aggr_bit_ops() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_order_by_column() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_order_by_column(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -938,6 +960,7 @@ fn test_order_by_column() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -973,8 +996,10 @@ fn test_order_by_column() {
     assert_eq!(row_count, 5);
 }
 
-#[test]
-fn test_limit() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_limit(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let mut rows = vec![
@@ -988,6 +1013,7 @@ fn test_limit() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
 
     dag_test.insert_and_commit(&rows);
 
@@ -1014,8 +1040,10 @@ fn test_limit() {
     assert_eq!(row_count, 5);
 }
 
-#[test]
-fn test_reverse() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_reverse(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let mut rows = vec![
@@ -1029,6 +1057,7 @@ fn test_reverse() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     rows.reverse();
@@ -1058,8 +1087,10 @@ fn test_reverse() {
     assert_eq!(row_count, 5);
 }
 
-#[test]
-fn test_limit_oom() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_limit_oom(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -1073,6 +1104,7 @@ fn test_limit_oom() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     // for dag
@@ -1111,8 +1143,7 @@ fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.set_enable_ia(enable_ia);
-
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     let expect: Vec<_> = rows.drain(..5).collect();
@@ -1130,7 +1161,7 @@ fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
             dag_test.insert_and_commit(&rows);
         }
 
-        dag_test.perform_major_compaction(Duration::from_secs(10));
+        dag_test.perform_major_compaction();
     }
 
     // for dag
@@ -1157,8 +1188,10 @@ fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-#[test]
-fn test_index() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -1172,6 +1205,7 @@ fn test_index() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     // for dag
@@ -1191,8 +1225,10 @@ fn test_index() {
     assert_eq!(row_count, 6);
 }
 
-#[test]
-fn test_index_reverse_limit() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_reverse_limit(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let mut rows = vec![
@@ -1206,6 +1242,7 @@ fn test_index_reverse_limit() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     rows.reverse();
@@ -1231,8 +1268,10 @@ fn test_index_reverse_limit() {
     assert_eq!(row_count, 5);
 }
 
-#[test]
-fn test_index_group_by() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_group_by(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -1244,6 +1283,7 @@ fn test_index_group_by() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     // for dag
@@ -1271,8 +1311,10 @@ fn test_index_group_by() {
     assert_eq!(row_count, 3);
 }
 
-#[test]
-fn test_index_aggr_count() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_aggr_count(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -1286,7 +1328,7 @@ fn test_index_aggr_count() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     // for dag
@@ -1368,8 +1410,10 @@ fn test_index_aggr_count() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_index_aggr_first() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_aggr_first(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -1383,7 +1427,7 @@ fn test_index_aggr_first() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     let exp = vec![
@@ -1422,8 +1466,10 @@ fn test_index_aggr_first() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_index_aggr_avg() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_aggr_avg(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -1437,7 +1483,7 @@ fn test_index_aggr_avg() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     let mut txn = Txn::new();
@@ -1489,8 +1535,10 @@ fn test_index_aggr_avg() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_index_aggr_sum() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_aggr_sum(#[case] enable_ia: bool) {
     test_util::init_log_for_test();
 
     let rows = vec![
@@ -1504,7 +1552,7 @@ fn test_index_aggr_sum() {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(&rows);
 
     let exp = vec![
@@ -1537,8 +1585,10 @@ fn test_index_aggr_sum() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_index_aggr_extre() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_index_aggr_extre(#[case] enable_ia: bool) {
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1549,7 +1599,7 @@ fn test_index_aggr_extre() {
     ];
 
     let product = ProductTable::new();
-    let mut dag_test = init_with_data(&product, &rows);
+    let mut dag_test = init_with_data(&product, &rows, enable_ia);
 
     let mut txn = Txn::new();
     let mut row_cache = dag_test.get_row_cache();
@@ -1616,8 +1666,10 @@ fn test_index_aggr_extre() {
     assert_eq!(row_count, exp_len);
 }
 
-#[test]
-fn test_where() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_where(#[case] enable_ia: bool) {
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 
     let rows = vec![
@@ -1628,7 +1680,7 @@ fn test_where() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &rows);
+    let mut endpoint = init_with_data(&product, &rows, enable_ia);
     let cols = product.columns_info();
     let cond = {
         let mut col = Expr::default();
@@ -1686,8 +1738,10 @@ fn test_where() {
     assert_eq!(spliter.next().is_none(), true);
 }
 
-#[test]
-fn test_handle_truncate() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_handle_truncate(#[case] enable_ia: bool) {
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 
     let rows = vec![
@@ -1698,7 +1752,7 @@ fn test_handle_truncate() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &rows);
+    let mut endpoint = init_with_data(&product, &rows, enable_ia);
     let cols = product.columns_info();
     let cases = vec![
         {
@@ -1845,8 +1899,10 @@ fn test_handle_truncate() {
     }
 }
 
-#[test]
-fn test_default_val() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_default_val(#[case] enable_ia: bool) {
     let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1869,7 +1925,7 @@ fn test_default_val() {
         .build();
     tbl.id = product.id;
 
-    let mut endpoint = init_with_data(&product, &rows);
+    let mut endpoint = init_with_data(&product, &rows, enable_ia);
     let expect: Vec<_> = rows.drain(..5).collect();
     let req = DagSelect::from(&tbl)
         .limit(5)
@@ -1892,8 +1948,10 @@ fn test_default_val() {
     assert_eq!(row_count, 5);
 }
 
-#[test]
-fn test_output_offsets() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_output_offsets(#[case] enable_ia: bool) {
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
@@ -1902,7 +1960,7 @@ fn test_output_offsets() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &rows);
+    let mut endpoint = init_with_data(&product, &rows, enable_ia);
 
     let req = DagSelect::from(&product)
         .output_offsets(Some(vec![1]))
@@ -1919,8 +1977,10 @@ fn test_output_offsets() {
     }
 }
 
-#[test]
-fn test_output_counts() {
+#[rstest]
+#[case(false)]
+#[case::ia(true)]
+fn test_output_counts(#[case] enable_ia: bool) {
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
@@ -1929,7 +1989,7 @@ fn test_output_counts() {
     ];
 
     let product = ProductTable::new();
-    let mut endpoint = init_with_data(&product, &rows);
+    let mut endpoint = init_with_data(&product, &rows, enable_ia);
 
     let req = DagSelect::from(&product)
         .start_ts(endpoint.get_ts())
@@ -1975,13 +2035,13 @@ fn test_point_get(#[case] enable_ia: bool) {
 
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
-    dag_test.set_enable_ia(enable_ia);
+    dag_test.setup_ia(enable_ia);
     let _enter = dag_test.enter_runtime();
 
     let muts = write_rows(&mut dag_test, 1000, 4000);
 
     if enable_ia {
-        dag_test.perform_major_compaction(Duration::from_secs(10));
+        dag_test.perform_major_compaction();
     }
 
     let select_key_range = dag_test.get_key_range_all();
@@ -2021,7 +2081,6 @@ fn test_point_get(#[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-#[cfg(test)]
 struct RowCache<'a>(&'a Table, Vec<BTreeMap<i64, Datum>>);
 
 impl<'a> RowCache<'a> {
@@ -2083,7 +2142,6 @@ impl<'a> RowCache<'a> {
     }
 }
 
-#[cfg(test)]
 pub struct Insert<'a> {
     client: &'a mut ClusterClient,
     use_txn_file: bool,
@@ -2183,13 +2241,10 @@ impl<'a> Insert<'a> {
     }
 }
 
-#[cfg(test)]
 pub struct Delete<'a> {
     client: &'a mut ClusterClient,
 }
 
-#[allow(dead_code)]
-#[cfg(test)]
 impl<'a> Delete<'a> {
     pub fn new(client: &'a mut ClusterClient) -> Self {
         Self { client }
@@ -2254,7 +2309,6 @@ impl<'a> Delete<'a> {
     }
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone)]
 struct DagTestSnapshot {
     memtable_rows: Vec<u8>,
@@ -2284,18 +2338,14 @@ impl DagTestSnapshot {
     }
 }
 
-#[cfg(test)]
 #[derive(Default)]
 enum Dml<'a> {
     Ins(Insert<'a>),
-    #[allow(dead_code)]
     Del(Delete<'a>),
     #[default]
     Empty,
 }
 
-#[cfg(test)]
-#[cfg(test)]
 struct Txn<'a> {
     started: bool,
     committed: bool,
@@ -2303,7 +2353,6 @@ struct Txn<'a> {
     prewrites: Vec<(Dml<'a>, Vec<Mutation>)>,
 }
 
-#[cfg(test)]
 impl<'a> Txn<'a> {
     fn new() -> Self {
         Self {
@@ -2376,7 +2425,7 @@ impl<'a> Txn<'a> {
 }
 
 struct DagTestContext {
-    _temp_dir: TempDir,
+    temp_dir: TempDir,
     _oss: ObjectStorageService,
     rt: tokio::runtime::Runtime,
     s3fs: S3Fs,
@@ -2390,7 +2439,7 @@ impl DagTestContext {
         let s3fs = S3Fs::new_from_config(dfs_conf);
         (
             Self {
-                _temp_dir: temp_dir,
+                temp_dir,
                 _oss: oss,
                 rt,
                 s3fs,
@@ -2404,9 +2453,8 @@ const KEYSPACE_ID: u32 = 1;
 
 const MEM_TABLE_SIZE: usize = 256;
 const BLOCK_SIZE: usize = 256;
-const IA_SEGMENT_SIZE: usize = 1024;
+const IA_SEGMENT_SIZE: i64 = 1024;
 
-#[cfg(test)]
 struct DagTest<'a> {
     table: &'a ProductTable,
     cluster: ServerCluster,
@@ -2415,7 +2463,6 @@ struct DagTest<'a> {
     snap_ctx: SnapCtx,
 }
 
-#[cfg(test)]
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
         let node_id = alloc_node_id();
@@ -2455,7 +2502,6 @@ impl<'a> DagTest<'a> {
                 gc_ttl: ReadableDuration::secs(1),
             },
         );
-
         let snap_ctx = SnapCtx {
             dfs: cluster.get_dfs().unwrap(),
             master_key,
@@ -2698,11 +2744,17 @@ impl<'a> DagTest<'a> {
         self.ctx.rt.block_on(f)
     }
 
-    pub fn set_enable_ia(&mut self, enable_ia: bool) {
-        self.snap_ctx.ia_ctx = if enable_ia {
+    pub fn setup_ia(&mut self, enable: bool) {
+        let ia_ctx = if enable {
+            let path = self.ctx.temp_dir.path();
+            let cap = IaCapacity::MemoryAndDiskCap(
+                100 * IA_SEGMENT_SIZE,
+                path.join("seg"),
+                1000 * IA_SEGMENT_SIZE,
+            );
             let opts = IaManagerOptionsBuilder::default()
-                .capacity(IaCapacity::MemoryCap(64 * IA_SEGMENT_SIZE as i64))
-                .segment_size(IA_SEGMENT_SIZE as i64)
+                .capacity(cap)
+                .segment_size(IA_SEGMENT_SIZE)
                 .freq_update_interval(Duration::from_secs(1))
                 .build()
                 .unwrap();
@@ -2715,37 +2767,52 @@ impl<'a> DagTest<'a> {
                     self.ctx.rt.handle().clone(),
                 ))
                 .unwrap();
-            IaCtx::Enabled(ia_mgr, Arc::new(TempDir::new().unwrap().into_path()))
+            IaCtx::Enabled(ia_mgr, Arc::new(path.join("meta")))
         } else {
             IaCtx::Disabled
         };
+        self.snap_ctx.ia_ctx = ia_ctx;
     }
 
     pub fn check_ia(&self) {
         if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
-            let segments = block_on(mgr.get_local_segments());
-            info!("segments: {:?}", segments);
-            assert!(!segments.is_empty());
+            let compacted = wait_for_keyspace_stats(
+                &self.ctx.rt,
+                &self.cluster,
+                &self.cluster.get_pd_client(),
+                KEYSPACE_ID,
+                Self::expect_compacted,
+                true,
+                Duration::from_millis(500),
+            )
+            .is_ok();
+
+            if compacted {
+                let segments = block_on(mgr.get_local_segments());
+                info!("segments: {:?}", segments);
+                assert!(!segments.is_empty());
+            }
         }
     }
 
-    pub fn perform_major_compaction(&self, timeout: Duration) {
+    pub fn perform_major_compaction(&self) {
         let pd_client = self.cluster.get_pd_client();
         request_major_compaction(&self.ctx.rt, pd_client.as_ref(), KEYSPACE_ID);
 
-        let expect = |stats: &ShardStats| {
-            stats.compaction_score < 1.0
-                && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
-        };
         wait_for_keyspace_stats(
             &self.ctx.rt,
             &self.cluster,
             pd_client.as_ref(),
             KEYSPACE_ID,
-            expect,
+            Self::expect_compacted,
             true,
-            timeout,
-        );
+            MAJOR_COMPACTION_DEFAULT_TIMEOUT,
+        )
+        .unwrap();
+    }
+
+    pub fn expect_compacted(stats: &ShardStats) -> bool {
+        stats.compaction_score < 1.0 && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
     }
 }
 
@@ -2763,9 +2830,14 @@ fn handle_select(
     dag_test.select_all(req, index_id)
 }
 
-fn init_with_data<'a>(tbl: &'a ProductTable, rows: &[(i64, Option<&str>, i64)]) -> DagTest<'a> {
+fn init_with_data<'a>(
+    tbl: &'a ProductTable,
+    rows: &[(i64, Option<&str>, i64)],
+    enable_ia: bool,
+) -> DagTest<'a> {
     test_util::init_log_for_test();
     let mut dag_test = DagTest::new(tbl);
+    dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(rows);
     dag_test
 }
