@@ -577,7 +577,9 @@ impl Worker {
         let mut object = BytesMut::with_capacity(raft_log_size + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
         rlog_meta.mut_header().version = 1;
+
         // Aggregate the raft log data with keyspace id.
+        let (mut total_file_cnt, mut cached_file_cnt, mut cached_file_size) = (0, 0, 0);
         for (keyspace_id, files) in keyspace_map {
             let mut keyspace_meta = KeySpaceBackupMeta::default();
             keyspace_meta.keyspace_id = keyspace_id;
@@ -587,6 +589,8 @@ impl Worker {
                     .as_mut()
                     .and_then(|x| x.get_rlog_data(peer_id, file))
                 {
+                    cached_file_cnt += 1;
+                    cached_file_size += data.len();
                     Cow::from(data)
                 } else {
                     let file_name =
@@ -601,9 +605,16 @@ impl Worker {
                 backup_file.first_index = file.first_index;
                 backup_file.last_index = file.last_index;
                 keyspace_meta.mut_files().push(backup_file);
+
+                total_file_cnt += 1;
             }
             rlog_meta.mut_raft_logs().insert(keyspace_id, keyspace_meta);
         }
+
+        info!("{}: backup raft log files", store_id;
+            "total_file" => total_file_cnt, "total_size" => object.len(),
+            "cached_file" => cached_file_cnt, "cached_size" => cached_file_size);
+
         store_meta.raft_meta_start_off = object.len() as u64;
         let meta = rlog_meta.write_to_bytes().unwrap();
         object.put_slice(&meta);
