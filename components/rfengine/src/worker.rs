@@ -54,7 +54,7 @@ pub(crate) struct Worker {
     dfs_worker_healthy: dfs_worker::Healthy,
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
-    rlog_cache: Option<RlogCache>,
+    rlog_cache: RlogCache,
 }
 
 impl Worker {
@@ -97,10 +97,10 @@ impl Worker {
                     task_sender: tx,
                     handle,
                 }),
-                Some(rlog_cache),
+                rlog_cache,
             )
         } else {
-            (None, None)
+            (None, RlogCache::none())
         };
         Self {
             dir,
@@ -351,11 +351,7 @@ impl Worker {
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
         let pending_tasks = self.task_rx.len();
-        let cache_size = self
-            .rlog_cache
-            .as_ref()
-            .map(|x| x.cache_size())
-            .unwrap_or_default();
+        let cache_size = self.rlog_cache.cache_size();
         info!(
             "{}: compact wal", engine_id;
             "size" => it.offset,
@@ -401,11 +397,9 @@ impl Worker {
         file.first_index = first;
         file.last_index = last;
 
-        let is_cached = if let Some(cache) = self.rlog_cache.as_mut() {
-            cache.add_rlog(peer_batch.peer_id, &file, &self.buf)
-        } else {
-            false
-        };
+        let is_cached = self
+            .rlog_cache
+            .add_rlog(peer_batch.peer_id, &file, &self.buf);
         Ok((file, is_cached))
     }
 
@@ -550,11 +544,7 @@ impl Worker {
             for f in peer_files {
                 files.push((peer_id, f));
 
-                let rlog_size = if let Some(rlog_size) = self
-                    .rlog_cache
-                    .as_ref()
-                    .and_then(|x| x.get_rlog_size(peer_id, f))
-                {
+                let rlog_size = if let Some(rlog_size) = self.rlog_cache.get_rlog_size(peer_id, f) {
                     rlog_size
                 } else {
                     let file_name =
@@ -584,18 +574,16 @@ impl Worker {
             let mut keyspace_meta = KeySpaceBackupMeta::default();
             keyspace_meta.keyspace_id = keyspace_id;
             for (peer_id, file) in files {
-                let data = if let Some(data) = self
-                    .rlog_cache
-                    .as_mut()
-                    .and_then(|x| x.get_rlog_data(peer_id, file))
-                {
+                let data = if let Some(data) = self.rlog_cache.get_rlog_data(peer_id, file) {
                     cached_file_cnt += 1;
                     cached_file_size += data.len();
                     Cow::from(data)
                 } else {
                     let file_name =
                         raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
-                    Cow::from(fs::read(file_name)?)
+                    let data = fs::read(file_name)?;
+                    self.rlog_cache.add_rlog(peer_id, file, &data);
+                    Cow::from(data)
                 };
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
@@ -922,7 +910,7 @@ impl BackupTask {
 
 struct RlogCache {
     size_threshold: usize,
-    inner: QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>,
+    inner: Option<QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>>,
 }
 
 #[derive(Clone)]
@@ -952,30 +940,41 @@ impl RlogCache {
             QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
         Self {
             size_threshold,
-            inner,
+            inner: Some(inner),
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            size_threshold: 0,
+            inner: None,
         }
     }
 
     fn cache_size(&self) -> u64 {
-        self.inner.weight()
+        self.inner.as_ref().map(|x| x.weight()).unwrap_or_default()
     }
 
     fn add_rlog(&mut self, peer_id: u64, rlog: &RaftLogFile, rlog_data: &[u8]) -> bool /* is_cached */
     {
-        if rlog_data.len() > self.size_threshold {
-            return false;
-        }
+        if let Some(inner) = self.inner.as_mut() {
+            if rlog_data.len() > self.size_threshold {
+                return false;
+            }
 
-        let k = RlogCacheKey {
-            peer_id,
-            first_index: rlog.first_index,
-        };
-        let v = RlogCacheValue {
-            last_index: rlog.last_index,
-            data: Bytes::copy_from_slice(rlog_data),
-        };
-        self.inner.insert(k, v);
-        true
+            let k = RlogCacheKey {
+                peer_id,
+                first_index: rlog.first_index,
+            };
+            let v = RlogCacheValue {
+                last_index: rlog.last_index,
+                data: Bytes::copy_from_slice(rlog_data),
+            };
+            inner.insert(k, v);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -984,11 +983,12 @@ impl RlogCache {
     }
 
     fn get_rlog_data(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<&[u8]> {
+        let inner = self.inner.as_ref()?;
         let k = RlogCacheKey {
             peer_id,
             first_index: rlog.first_index,
         };
-        let v = self.inner.get(&k)?;
+        let v = inner.get(&k)?;
         if v.last_index == rlog.last_index {
             Some(&v.data)
         } else {
@@ -1078,8 +1078,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
         );
-        worker.rlog_cache =
-            with_cache.then(|| RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2));
+        worker.rlog_cache = if with_cache {
+            RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
+        } else {
+            RlogCache::none()
+        };
 
         let epoch = 990;
         let mut cs = ChangeSet::new();
@@ -1107,10 +1110,10 @@ mod tests {
                 let file_name = raft_log_file_name(tmp_path, peer_id, first_index, last_index);
                 let content = generate_random_str();
                 fs::write(file_name, &content).unwrap();
-                if let Some(cache) = worker.rlog_cache.as_mut() {
-                    let is_cached = cache.add_rlog(peer_id, &raft_log_file, &content);
-                    cached_file_cnt += is_cached as usize;
-                }
+                let is_cached = worker
+                    .rlog_cache
+                    .add_rlog(peer_id, &raft_log_file, &content);
+                cached_file_cnt += is_cached as usize;
                 meta_pb.mut_files().push(raft_log_file);
                 files.push(content);
                 total_file_cnt += 1;
@@ -1204,8 +1207,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
         );
-        worker.rlog_cache = with_cache
-            .then(|| RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2));
+        worker.rlog_cache = if with_cache {
+            RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
+        } else {
+            RlogCache::none()
+        };
 
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
