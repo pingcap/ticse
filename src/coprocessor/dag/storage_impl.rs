@@ -142,4 +142,8 @@ impl<S: Store> Storage for TikvStorage<S> {
     fn get_read_ts(&self) -> u64 {
         self.store.get_read_ts()
     }
+
+    fn is_sync(&self) -> bool {
+        self.store.is_sync()
+    }
 }

@@ -42,6 +42,10 @@ pub trait Storage: Send {
     fn get_read_ts(&self) -> u64 {
         u64::MAX
     }
+
+    fn is_sync(&self) -> bool {
+        true
+    }
 }
 
 impl<T: Storage + ?Sized> Storage for Box<T> {

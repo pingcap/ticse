@@ -107,6 +107,10 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         Some(self.snapshot.clone())
     }
 
+    fn is_sync(&self) -> bool {
+        self.snapshot.is_sync()
+    }
+
     fn get_read_ts(&self) -> u64 {
         self.start_ts
     }
