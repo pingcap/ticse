@@ -602,15 +602,16 @@ impl TidbClusterCore {
         count: u16,
         dfs: &DFSConfig,
         timeout: Duration,
-        disaggregated_mode: bool,
+        tiflash_compute_mode: bool,
     ) {
         let pd_endpoints = self.pd.endpoints();
         for idx in 0..count {
             self.tiflash
-                .start(idx, dfs.clone(), &pd_endpoints, disaggregated_mode);
+                .start(idx, dfs.clone(), &pd_endpoints, tiflash_compute_mode);
         }
         block_on(self.tiflash.must_all_healthy(timeout));
-        if !disaggregated_mode {
+        // TiFlash compute node may not register self to pd.
+        if !tiflash_compute_mode {
             self.wait_tiflash_up(count, timeout);
         }
     }
