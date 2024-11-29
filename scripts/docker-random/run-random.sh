@@ -72,6 +72,9 @@ while [ $# -gt 0 ]; do
     --unique-workload)
         UNIQUE_WORKLOAD=1
         ;;
+    --columnar-workload)
+        COLUMNAR_WORKLOAD=1
+        ;;
     *)
         echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
         exit 1
