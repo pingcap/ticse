@@ -144,7 +144,7 @@ fn test_random_with_tidb() {
     let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
     check_tpc_binary(&tpc_bin);
 
-    let columnar_switch_on = env_switch(COLUMNAR_WORKLOAD_SWITCH_ENV_KEY);
+    let columnar_switch_on = env_switch_opt(COLUMNAR_WORKLOAD_SWITCH_ENV_KEY, 0);
     info!("columnar_switch_on: {}", columnar_switch_on);
 
     let start_tidb = {
