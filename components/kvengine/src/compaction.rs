@@ -678,15 +678,6 @@ impl Engine {
             return Ok(None);
         }
         let data = shard.get_data();
-        if data.has_unconverted_l0s() {
-            info!(
-                "{} destroy_range skipped due to unconverted_l0s {:?}",
-                shard.tag(),
-                data.get_unconverted_l0s()
-            );
-            store_bool(&shard.compacting, false);
-            return Ok(None);
-        }
         // Tables that full covered by delete-prefixes.
         let mut deletes = vec![];
         // Tables that partially covered by delete-prefixes.
@@ -814,15 +805,6 @@ impl Engine {
         truncate_ts: TruncateTs,
     ) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
-        if data.has_unconverted_l0s() {
-            info!(
-                "{} truncate_with_ts skipped due to unconverted_l0s {:?}",
-                shard.tag(),
-                data.get_unconverted_l0s()
-            );
-            store_bool(&shard.compacting, false);
-            return Ok(None);
-        }
         // TODO: record min_ts to directly delete a SSTable.
 
         let mut overlaps = vec![];
@@ -897,15 +879,6 @@ impl Engine {
                 "{} shard.data.trim_over_bound is false, skip trim_over_bound",
                 shard.tag()
             );
-            return Ok(None);
-        }
-        if data.has_unconverted_l0s_over_bound_data() {
-            info!(
-                "{} trim_over_bound skipped due to unconverted_l0s {:?}",
-                shard.tag(),
-                data.get_unconverted_l0s()
-            );
-            store_bool(&shard.compacting, false);
             return Ok(None);
         }
 
@@ -2507,6 +2480,7 @@ fn compact_destroy_range(
     .map(|file| (file.id(), file))
     .collect();
 
+    let mut destroy = pb::TableChange::new();
     let mut deletes = vec![];
     let mut creates = vec![];
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.inner_key_off);
@@ -2594,6 +2568,9 @@ fn compact_destroy_range(
         create.set_biggest(biggest);
         create.set_meta_offset(meta_offset);
         creates.push(create);
+
+        destroy.mut_file_ids_map().push(id);
+        destroy.mut_file_ids_map().push(new_id);
     }
     let mut errors = creates
         .iter()
@@ -2605,7 +2582,7 @@ fn compact_destroy_range(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
-    let mut destroy = pb::TableChange::new();
+
     destroy.set_table_deletes(deletes.into());
     destroy.set_table_creates(creates.into());
     Ok(destroy)
@@ -3018,6 +2995,7 @@ fn compact_trim_over_bound(
     .map(|file| (file.id(), file))
     .collect();
 
+    let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
     let mut creates = vec![];
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
@@ -3103,6 +3081,9 @@ fn compact_trim_over_bound(
         create.set_biggest(biggest);
         create.set_meta_offset(meta_offset);
         creates.push(create);
+
+        table_change.mut_file_ids_map().push(id);
+        table_change.mut_file_ids_map().push(new_id);
     }
 
     let mut errors = creates
@@ -3115,7 +3096,7 @@ fn compact_trim_over_bound(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
-    let mut table_change = pb::TableChange::new();
+
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
     Ok(table_change)

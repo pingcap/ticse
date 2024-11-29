@@ -459,7 +459,6 @@ async fn restore_pd_keyspace_meta(
 
 const DEFAULT_WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(512);
 pub const DEFAULT_TIMEOUT_WAIT_FLUSH: ReadableDuration = ReadableDuration::minutes(10);
-pub const DEFAULT_TIMEOUT_WAIT_CONVERT_L0: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_RESTORE_SNAPSHOT: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::minutes(10);
 pub const DEFAULT_TIMEOUT_SPLIT_REGIONS: ReadableDuration = ReadableDuration::secs(30);
@@ -479,8 +478,6 @@ pub struct RestoreConfig {
 
     /// The timeout for waiting the flush of mem-tables.
     pub timeout_wait_flush: ReadableDuration,
-    /// The timeout for waiting the unconverted_l0 convert L0 to columnar.
-    pub timeout_wait_convert_l0: ReadableDuration,
     /// The timeout for the requests of restoring snapshots to TiKV servers.
     pub timeout_restore_snapshot: ReadableDuration,
     /// The maximum number of retries for the process from split regions to
@@ -514,7 +511,6 @@ impl Default for RestoreConfig {
             wal_target_size: DEFAULT_WAL_TARGET_SIZE,
             new_store_id_delta: 0,
             timeout_wait_flush: DEFAULT_TIMEOUT_WAIT_FLUSH,
-            timeout_wait_convert_l0: DEFAULT_TIMEOUT_WAIT_CONVERT_L0,
             timeout_restore_snapshot: DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
             timeout_fetch_wal: DEFAULT_TIMEOUT_FETCH_WAL,
             timeout_split_regions: DEFAULT_TIMEOUT_SPLIT_REGIONS,
