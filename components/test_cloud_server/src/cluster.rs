@@ -735,7 +735,7 @@ impl ServerCluster {
 
     pub fn start_schema_manager(&mut self) {
         let tikv_config = self.confs.iter().next().unwrap().1;
-        let idx = TIKV_WORKER_IDX_ALLOCATOR.load(Ordering::Relaxed);
+        let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Ordering::Relaxed);
         let worker_config = cloud_worker::Config {
             addr: tikv_worker_addr(idx),
             cop_addr: "".to_string(),

@@ -1,7 +1,10 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -19,7 +22,10 @@ use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{debug, error, info, time::Instant};
 
 use crate::{
-    sql_util::{is_db_error_retryable, DEADLOCK_ERR_MSG},
+    sql_util::{
+        get_engine_hint, is_db_error_retryable, wait_tiflash_or_columnar_replicas_available,
+        DEADLOCK_ERR_MSG,
+    },
     COLUMNAR_RETRY_COUNTER, COLUMNAR_WRITE_COUNTER,
 };
 
@@ -94,7 +100,7 @@ pub(crate) async fn prepare_columnar(
         sqlx::query(&sql).execute(&pool).await.unwrap();
     }
 
-    wait_columnar_replicas_available(
+    wait_tiflash_or_columnar_replicas_available(
         &tag,
         &pool,
         COLUMNAR_DB_NAME,
@@ -121,17 +127,18 @@ pub(crate) async fn run_columnar_workload(
     let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
 
     let mut handles = Vec::with_capacity(WORKLOAD_CONCURRENCY);
+    let max_id = Arc::new(AtomicU64::new(0));
     for tid in 0..WORKLOAD_CONCURRENCY {
         let pool = pool.clone();
+        let max_id = max_id.clone();
         let handle = tokio::spawn(async move {
             let tag = format!("columnar-{}-{}", keyspace_id, tid);
             let start_time = Instant::now();
-            let max_id = AtomicU64::new(0);
             while start_time.saturating_elapsed() < timeout {
                 let mut sqls = generate_insert_sqls(10);
                 let del_sqls = generate_delete_sqls(10, max_id.load(Relaxed));
                 sqls.extend(del_sqls);
-                max_id.store(max_id.load(Relaxed) + 10, Relaxed);
+                max_id.fetch_add(10, Relaxed);
                 let ok = insert_delete_random_records(&tag, &pool, &sqls)
                     .await
                     .unwrap_or_else(|err| {
@@ -504,50 +511,4 @@ fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> R
         }
     }
     Ok(())
-}
-
-// Hint: /*+ READ_FROM_STORAGE(TIFLASH[t1], TIKV[t2]) */
-fn get_engine_hint(use_tiflash: bool, tb: &str) -> String {
-    let engine = if use_tiflash { "TIFLASH" } else { "TIKV" };
-    format!("/*+ READ_FROM_STORAGE({engine}[{tb}]) */")
-}
-
-async fn query_columnar_progress<'a, E>(
-    executor: E,
-    db: &str,
-    tb: &str,
-) -> Result<(bool /* available */, f64 /* progress */)>
-where
-    E: sqlx::Executor<'a, Database = MySql>,
-{
-    let sql = format!(
-        "select available, progress from information_schema.tiflash_replica where TABLE_SCHEMA='{db}' and TABLE_NAME='{tb}'"
-    );
-    let row = sqlx::query(&sql).fetch_one(executor).await.context(sql)?;
-    let available: i32 = row.get("available");
-    let progress: f64 = row.get("progress");
-    Ok((available != 0, progress))
-}
-
-async fn wait_columnar_replicas_available(
-    tag: &str,
-    pool: &sqlx::pool::Pool<MySql>,
-    db: &str,
-    tb: &str,
-    timeout: Duration,
-) {
-    let start = Instant::now_coarse();
-    while start.saturating_elapsed() < timeout {
-        let (available, progress) = query_columnar_progress(pool, db, tb).await.unwrap();
-        if available {
-            info!("{} Columnar replicas available", tag; "db" => db, "tb" => tb, "progress" => progress);
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let (available, progress) = query_columnar_progress(pool, db, tb).await.unwrap();
-    panic!(
-        "{} Columnar replicas not available, db {}, tb {}, available {}, progress {}",
-        tag, db, tb, available, progress,
-    );
 }

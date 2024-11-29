@@ -196,7 +196,7 @@ fn test_random_with_tidb() {
         runtime.block_on(async {
             for keyspace_id in keyspace_manager.get_all_keyspaces() {
                 let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
-                sqlx::query("SET GLOBAL tidb_enable_txn_file = 'OFF'")
+                sqlx::query("SET GLOBAL tidb_disable_txn_file = 'ON'")
                     .execute(&pool)
                     .await
                     .unwrap();

@@ -104,6 +104,7 @@ export JEPSEN_TXNS_THRESHOLD
 export LOAD_DATA_TASK_TIMEOUT_SEC
 
 export UNIQUE_WORKLOAD
+export COLUMNAR_WORKLOAD
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
