@@ -495,8 +495,7 @@ impl TableIterator {
         {
             return self.old_bi.err.clone();
         }
-        self.old_bi
-            .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
+        self.old_bi.seek(self.key());
         assert!(self.old_bi.err.is_none());
         assert!(self.bi.old_ver == self.old_bi.ver);
         self.iter_state = IterState::OldVersion;

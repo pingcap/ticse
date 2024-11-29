@@ -81,10 +81,6 @@ impl Drop for TestEngine {
 }
 
 impl TestEngine {
-    fn inner_key_off(&self) -> usize {
-        KEYSPACE_PREFIX_LEN * self.key_builder.get_enable_inner_key_off() as usize
-    }
-
     fn key_builder(&self) -> &KeyBuilder {
         &self.key_builder
     }
@@ -203,7 +199,7 @@ fn test_destroy_range() {
     );
     // Unsafe destroy keys [10, 30).
     for prefix in [10, 20] {
-        let mut wb = WriteBatch::new(1, 0);
+        let mut wb = WriteBatch::new(1);
         let key = i_to_key(prefix, engine.opts.blob_table_build_options.min_blob_size);
         wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
         write_data(wb, &applier_tx);
@@ -269,7 +265,7 @@ fn test_destroy_range() {
             applier_tx.clone(),
             engine.opts.blob_table_build_options.min_blob_size,
         );
-        let mut wb = WriteBatch::new(1, 0);
+        let mut wb = WriteBatch::new(1);
         wb.set_switch_mem_table();
         write_data(wb, &applier_tx);
     }
@@ -282,7 +278,7 @@ fn test_destroy_range() {
     }
     assert!(engine.get_shard_stat(1).l0_table_count < 10);
     // Unsafe destroy keys [100, 150).
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     let key = i_to_key(100, engine.opts.blob_table_build_options.min_blob_size);
     wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 2].as_bytes());
     write_data(wb, &applier_tx);
@@ -309,7 +305,7 @@ fn test_destroy_range() {
     );
 
     // Clean all data.
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
@@ -325,7 +321,7 @@ fn test_destroy_range() {
     );
 
     // No data exists and delete-prefixes can be cleaned too.
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
@@ -347,7 +343,7 @@ fn test_truncate_ts_request() {
     // In case auto truncate_ts compaction finishes too fast.
     engine.get_shard(1).unwrap().set_active(false);
     // truncate ts.
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     let truncate_ts = TruncateTs::from(version + 10);
     wb.set_property(TRUNCATE_TS_KEY, truncate_ts.marshal().as_slice());
     write_data(wb, &applier_tx);
@@ -399,7 +395,7 @@ fn test_truncate_ts() {
     // In this scene, truncate ts may have been done before we check
     // `ShardData.truncate_ts`.
     let set_truncate_ts = |ts: u64, tolerate_none: bool| {
-        let mut wb = WriteBatch::new(1, 0);
+        let mut wb = WriteBatch::new(1);
         let truncate_ts = TruncateTs::from(ts);
         wb.set_property(TRUNCATE_TS_KEY, truncate_ts.marshal().as_slice());
         write_data(wb, &applier_tx);
@@ -828,7 +824,7 @@ fn test_lock_cf_repeatable_read() {
             enable_inner_key_off,
         );
         let primary = kb.i_to_outer_key(150);
-        let mut wb = WriteBatch::new(1, engine.inner_key_off());
+        let mut wb = WriteBatch::new(1);
         let txn_file_refs = make_txn_file_refs(
             6000, // useless
             vec![chunk_id],
@@ -851,7 +847,7 @@ fn test_lock_cf_repeatable_read() {
 
     // Write more mem table data.
     {
-        switch_mem_table(&engine, &applier_tx);
+        switch_mem_table(&applier_tx);
         load_data_ext(
             &engine,
             [0, 160, 0],
@@ -1808,7 +1804,7 @@ fn load_data(
     tx: mpsc::Sender<ApplyTask>,
     min_blob_size: u32,
 ) {
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         for cf in 0..3 {
@@ -1819,7 +1815,7 @@ fn load_data(
         if i % 100 == 99 {
             info!("load data {}:{}", i - 99, i);
             write_data(wb, &tx);
-            wb = WriteBatch::new(1, 0);
+            wb = WriteBatch::new(1);
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1836,7 +1832,7 @@ fn load_data_ext(
     del: [bool; NUM_CFS],
     tx: &mpsc::Sender<ApplyTask>,
 ) -> u64 {
-    let mut wb = WriteBatch::new(1, engine.inner_key_off());
+    let mut wb = WriteBatch::new(1);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_outer_key(i);
@@ -1873,8 +1869,8 @@ fn wait_for_compact_to_level_1_plus(en: &Engine, i: usize, timeout: Duration) {
     assert!(ok, "wait for compact to level 1+ timeout");
 }
 
-fn switch_mem_table(engine: &TestEngine, tx: &mpsc::Sender<ApplyTask>) {
-    let mut wb = WriteBatch::new(1, engine.inner_key_off());
+fn switch_mem_table(tx: &mpsc::Sender<ApplyTask>) {
+    let mut wb = WriteBatch::new(1);
     wb.set_switch_mem_table();
     write_data(wb, tx);
 }

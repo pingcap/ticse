@@ -1151,7 +1151,7 @@ impl SnapAccessCore {
             }
             if prefix.len() < keyspace_prefix.len() {
                 // If prefix is less than keyspace_prefix_len, the data in shard always have
-                // `shard_prefix`, just update prefix to shard_prefix.
+                // `keyspace_prefix`, just update prefix to keyspace_prefix.
                 prefix = keyspace_prefix;
             }
         }

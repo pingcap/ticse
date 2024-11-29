@@ -377,12 +377,7 @@ pub mod test_util {
         }
 
         pub fn gen_row_inner_key(&self, table_id: i64, i: usize) -> OwnedInnerKey {
-            let v = if self.enable_inner_key_off {
-                self.gen_row_key(table_id, i)
-            } else {
-                self.gen_row_outer_key(table_id, i)
-            };
-            OwnedInnerKey::new(Bytes::from(v))
+            OwnedInnerKey::new(self.gen_row_key(table_id, i).into())
         }
 
         pub fn gen_row_outer_key(&self, table_id: i64, i: usize) -> Vec<u8> {
