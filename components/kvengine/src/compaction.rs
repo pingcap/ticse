@@ -1446,8 +1446,6 @@ impl Engine {
         // We checked the unconverted_l0s in `refresh_compaction_priority`, but new l0s
         // may be added after the check. The comapct is running in the background, so we
         // need to check it again.
-        // Note: we should also need to check unconverted_l0s again for inplace
-        // compaction.
         if data.has_unconverted_l0s() {
             info!(
                 "{} trigger_major_compaction skipped due to unconverted_l0s {:?}",
@@ -1533,8 +1531,7 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
-    // Also called in restore_keyspace.
-    pub fn trigger_l0_to_columnar(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) fn trigger_l0_to_columnar(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
         if data.col_levels.unconverted_l0s.is_empty() {
@@ -1850,8 +1847,7 @@ impl Engine {
         Some(self.comp_client.compact(req))
     }
 
-    // Also used by restore_keyspace.
-    pub fn handle_compact_response(&self, cs: pb::ChangeSet) {
+    pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
     }
 }
