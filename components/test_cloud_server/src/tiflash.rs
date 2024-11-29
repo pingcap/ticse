@@ -57,7 +57,7 @@ impl TiFlashServers {
         idx: u16,
         dfs: DFSConfig,
         pd_endpoints: &[String],
-        disaggregated_mode: bool,
+        tiflash_compute_mode: bool,
     ) {
         let data_dir = self.data_path.join(format!("tiflash-{idx}"));
         let log_file = self.data_path.join(format!("tiflash-{idx}.log"));
@@ -69,7 +69,7 @@ impl TiFlashServers {
         let proxy_config_file = self.data_path.join(format!("tiflash-proxy-{idx}.toml"));
 
         let service_addr = format!("127.0.0.1:{}", TIFLASH_SERVICE_PORT_BASE + idx);
-        let role = if disaggregated_mode {
+        let role = if tiflash_compute_mode {
             "tiflash_compute".to_string()
         } else {
             "".to_string()
