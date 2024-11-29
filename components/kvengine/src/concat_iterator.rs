@@ -36,7 +36,6 @@ impl fmt::Debug for ConcatIterator {
     }
 }
 
-#[allow(dead_code)]
 impl ConcatIterator {
     pub(crate) fn new(level: LevelHandler, reversed: bool, fill_cache: bool) -> Self {
         let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
@@ -82,8 +81,7 @@ impl ConcatIterator {
         } else {
             let mut iter = self
                 .get_table(idx as usize)
-                .new_iterator(self.reversed, self.fill_cache)
-                .await;
+                .new_iterator(self.reversed, self.fill_cache);
             iter.rewind().await;
             self.iter = Some(iter);
         }
@@ -461,7 +459,7 @@ mod tests {
             let v = it.value();
 
             prop_assert!(it.valid());
-            prop_assert_eq!(k.deref(), ref_key.as_bytes());
+            prop_assert_eq!(k, InnerKey::from_inner_buf(ref_key.as_bytes()));
             prop_assert_eq!(v.get_value(), ref_val.as_bytes());
 
             next!(it).await;
@@ -492,7 +490,7 @@ mod tests {
             let v = it.value();
 
             prop_assert!(it.valid());
-            prop_assert_eq!(k.deref(), ref_key.as_bytes());
+            prop_assert_eq!(k, InnerKey::from_inner_buf(ref_key.as_bytes()));
             prop_assert_eq!(v.get_value(), ref_val.as_bytes());
             total_vers += 1;
 
@@ -500,7 +498,7 @@ mod tests {
                 let k = it.key();
                 let v = it.value();
 
-                prop_assert_eq!(k.deref(), ref_key.as_bytes());
+                prop_assert_eq!(k, InnerKey::from_inner_buf(ref_key.as_bytes()));
                 let ver = v.version;
                 let expect_val = format!("{}_{}", ref_val, ver);
                 prop_assert_eq!(v.get_value(), expect_val.as_bytes());

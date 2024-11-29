@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
@@ -22,6 +22,8 @@ use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
+    context::{IaCtx, SnapCtx},
+    ia::ia_file::IaFile,
     limiter::RegionLimiter,
     table::{
         self,
@@ -32,11 +34,10 @@ use crate::{
         file::InMemFile,
         memtable::{self, CfTable},
         search,
-        sstable::{BlockCache, L0Table, SsTable},
+        sstable::{L0Table, SsTable},
         vector_index::VectorIndexes,
-        BoundedDataSet, DataBound, InnerKey, TxnFile,
+        BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
     },
-    txn_chunk_manager::TxnChunkManager,
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
@@ -51,9 +52,9 @@ pub(crate) struct ShardPendingOperations {
 }
 
 impl ShardPendingOperations {
-    fn new(inner_key_off: usize) -> Self {
+    fn new(keyspace_id: u32) -> Self {
         Self {
-            del_prefixes: Arc::new(DeletePrefixes::new_with_inner_key_off(inner_key_off)),
+            del_prefixes: Arc::new(DeletePrefixes::new_with_keyspace_id(keyspace_id)),
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: false,
@@ -193,7 +194,7 @@ impl Shard {
             ver,
             range: range.clone(),
             parent_id: 0,
-            pending_ops: RwLock::new(ShardPendingOperations::new(range.inner_key_off)),
+            pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
             data: RwLock::new(ShardData::new_empty(range, limiter)),
             opt,
             active: Default::default(),
@@ -219,7 +220,7 @@ impl Shard {
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
             if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
-                let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
+                let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.keyspace_id);
                 del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
                 pending_ops.del_prefixes = Arc::new(del_prefixes);
             }
@@ -285,14 +286,10 @@ impl Shard {
 
     pub async fn from_change_set(
         tag: String,
-        dfs: Arc<dyn dfs::Dfs>,
+        ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
-        master_key: &MasterKey,
-        block_cache: BlockCache,
-        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-        txn_chunk_manager: TxnChunkManager,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -325,44 +322,76 @@ impl Shard {
             }
             box_try!(
                 get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                    .map(|v| master_key.decrypt_encryption_key(&v))
+                    .map(|v| ctx.master_key.decrypt_encryption_key(&v))
                     .transpose()
             )
         } else {
             None
         };
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
-        let runtime = dfs.get_runtime();
+        let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in &ids {
-            if fm.is_schema_file() && schema_files.is_some() {
-                if let Some(schema_file) = schema_files.as_ref().unwrap().get(&id) {
+            if fm.is_schema_file() && ctx.schema_files.is_some() {
+                if let Some(schema_file) = ctx.schema_files.as_ref().unwrap().get(&id) {
                     cs.set_schema_file(Some(schema_file.clone()));
                     continue;
                 }
             }
 
-            let fs = dfs.clone();
+            let fs = ctx.dfs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
             let tag = tag.clone();
+            let ia_ctx = if fm.can_use_ia() {
+                ctx.ia_ctx.clone()
+            } else {
+                IaCtx::Disabled
+            };
             runtime.spawn(async move {
-                let res = fs.read_file(id, opts.with_type(fm.file_type)).await;
-                if tx.send(res.map(|data| (id, fm, data))).is_err() {
-                    error!("failed to send result"; "tag" => tag, "file_id" => id);
+                let res = match ia_ctx {
+                    IaCtx::Disabled => fs
+                        .read_file(id, opts.with_type(fm.file_type))
+                        .await
+                        .map(|data| (data, None))
+                        .map_err(|err| err.into()),
+                    IaCtx::Enabled(ia_mgr, data_dir) => IaFile::prepare_table_meta(
+                        id,
+                        fm.file_type,
+                        fm.table_meta_off as u64,
+                        data_dir.deref(),
+                        fs.as_ref(),
+                    )
+                    .await
+                    .map(|data| (data, Some(ia_mgr)))
+                    .map_err(|err| err.into()),
+                };
+                if let Err(err) = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr))) {
+                    error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
                 }
             });
             msg_count += 1;
         }
-        let mut errors = vec![];
+        let mut errors: Vec<Error> = vec![];
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
-                Ok((id, fm, data)) => {
-                    let file = Arc::new(InMemFile::new(id, data));
-                    cs.add_file(id, file, &fm, block_cache.clone(), encryption_key.clone())?;
+                Ok((id, fm, data, ia_mgr)) => {
+                    let file = if let Some(ia_mgr) = ia_mgr {
+                        let table_meta_file = Arc::new(InMemFile::new(id, data));
+                        Arc::new(IaFile::open(id, fm.file_type, table_meta_file, ia_mgr)?) as _
+                    } else {
+                        Arc::new(InMemFile::new(id, data)) as _
+                    };
+                    cs.add_file(
+                        id,
+                        file,
+                        &fm,
+                        ctx.block_cache.clone(),
+                        encryption_key.clone(),
+                    )?;
                     if fm.is_schema_file() {
-                        if let Some(schema_files) = schema_files.as_ref() {
+                        if let Some(schema_files) = ctx.schema_files.as_ref() {
                             schema_files.insert(id, cs.get_schema_file().unwrap());
                         }
                     }
@@ -379,9 +408,10 @@ impl Shard {
 
         // Load lock_txn_files:
         if !lock_txn_file_refs.is_empty() {
-            let worker_pool = txn_chunk_manager.worker_pool().clone();
+            let worker_pool = ctx.txn_chunk_manager.worker_pool().clone();
             let shard_id = cs.shard_id;
             let shard_ver = cs.shard_ver;
+            let txn_chunk_manager = ctx.txn_chunk_manager.clone();
             cs.lock_txn_files = box_try!(
                 worker_pool
                     .spawn_blocking(move || {
@@ -397,7 +427,8 @@ impl Shard {
             );
         }
 
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
+        let mut shard =
+            Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock);
@@ -490,10 +521,10 @@ impl Shard {
         let mut pending_ops = self.pending_ops.write().unwrap();
         if val.is_empty() {
             pending_ops.del_prefixes =
-                Arc::new(DeletePrefixes::new_with_inner_key_off(self.inner_key_off));
+                Arc::new(DeletePrefixes::new_with_keyspace_id(self.keyspace_id));
             return;
         }
-        let mut del_prefixes = DeletePrefixes::unmarshal(val, self.inner_key_off);
+        let mut del_prefixes = DeletePrefixes::unmarshal(val, self.keyspace_id);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
@@ -541,14 +572,14 @@ impl Shard {
             return None;
         }
         let split_idx = candidate_keys.len() * 2 / 3;
-        Some(self.to_outer_key(candidate_keys[split_idx].chunk()))
+        Some(self.to_outer_key(candidate_keys[split_idx].as_ref()))
     }
 
-    fn to_outer_key(&self, inner_key: &[u8]) -> Bytes {
-        [self.key_prefix(), inner_key].concat().into()
+    fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Bytes {
+        [self.keyspace_prefix(), inner_key.deref()].concat().into()
     }
 
-    fn get_candidate_inner_keys(&self) -> Vec<Bytes> {
+    fn get_candidate_inner_keys(&self) -> Vec<OwnedInnerKey> {
         let data = self.get_data();
         let mut ln_tables = 0;
         data.for_each_level(|_, lvl| {
@@ -563,7 +594,7 @@ impl Shard {
                 for tbl in lvl.tables.iter() {
                     if tbl.smallest() > data.inner_start() {
                         // table smallest must be less than inner_end or it will not be included.
-                        candidate_inner_keys.push(tbl.clone_smallest())
+                        candidate_inner_keys.push(OwnedInnerKey::new(tbl.clone_smallest()));
                     }
                 }
             }
@@ -583,9 +614,9 @@ impl Shard {
                         continue;
                     }
                     for i in (step..idx.num_blocks()).step_by(step) {
-                        let sample_key = idx.block_key(i);
-                        if sample_key.chunk() > data.inner_start().deref()
-                            && sample_key.chunk() < data.inner_end().deref()
+                        let sample_key = idx.clone_block_key(i);
+                        if sample_key.as_ref() > data.inner_start()
+                            && sample_key.as_ref() < data.inner_end()
                         {
                             candidate_inner_keys.push(sample_key);
                         }
@@ -593,7 +624,7 @@ impl Shard {
                 }
             }
         }
-        candidate_inner_keys.sort_unstable();
+        candidate_inner_keys.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
         candidate_inner_keys
     }
 
@@ -610,7 +641,7 @@ impl Shard {
         let mut split_keys = Vec::with_capacity(count - 1);
         let mut key_idx = steps[0];
         for step in steps.into_iter().skip(1) {
-            let split_key = self.to_outer_key(candidate_inner_keys[key_idx].chunk());
+            let split_key = self.to_outer_key(candidate_inner_keys[key_idx].as_ref());
             split_keys.push(split_key);
             key_idx += step;
         }
@@ -776,8 +807,6 @@ impl Shard {
                 .inner_delete_bounds()
                 .any(|bound| mem_tbl.has_data_in_bound(bound))
         })
-        // No unconverted_l0s in the shard.
-        && !shard_data.has_unconverted_l0s()
     }
 
     fn ready_to_truncate_ts(truncate_ts: &Option<TruncateTs>, shard_data: &ShardData) -> bool {
@@ -786,14 +815,10 @@ impl Shard {
         && !shard_data.mem_tbls.iter().any(|mem_tbl| {
             mem_tbl.data_max_ts() > truncate_ts.unwrap().inner()
         })
-        // No unconverted_l0s in the shard.
-        && !shard_data.has_unconverted_l0s()
     }
 
     fn ready_to_trim_over_bound(trim_over_bound: bool, shard_data: &ShardData) -> bool {
-        trim_over_bound
-            && !shard_data.has_mem_over_bound_data()
-            && !shard_data.has_unconverted_l0s_over_bound_data()
+        trim_over_bound && !shard_data.has_mem_over_bound_data()
     }
 
     fn refresh_compaction_priority(&self) {
@@ -1162,7 +1187,7 @@ impl Shard {
     }
 
     pub fn data_all_persisted(&self) -> bool {
-        self.data.read().unwrap().all_presisted()
+        self.data.read().unwrap().all_persisted()
     }
 
     pub fn tag(&self) -> ShardTag {
@@ -1171,6 +1196,10 @@ impl Shard {
 
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.data.read().unwrap().schema_file.clone()
+    }
+
+    pub fn has_unconverted_l0s(&self) -> bool {
+        self.get_data().has_unconverted_l0s()
     }
 
     pub fn has_vector_index(&self) -> bool {
@@ -1206,9 +1235,9 @@ impl Shard {
         self.set_data(builder.build());
     }
 
-    pub(crate) fn key_prefix(&self) -> &[u8] {
-        if self.inner_key_off > 0 {
-            return &self.outer_start[0..self.inner_key_off];
+    pub(crate) fn keyspace_prefix(&self) -> &[u8] {
+        if self.keyspace_id > 0 {
+            return &self.outer_start[0..KEYSPACE_PREFIX_LEN];
         }
         &[]
     }
@@ -1660,7 +1689,7 @@ impl ShardDataCore {
         is_bound && !self.data_bound().contains_bound(tbl.data_bound())
     }
 
-    pub fn all_presisted(&self) -> bool {
+    pub fn all_persisted(&self) -> bool {
         self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
     }
 
@@ -1671,16 +1700,6 @@ impl ShardDataCore {
                 if skl.has_over_bound_data(self.inner_start(), self.inner_end()) {
                     return true;
                 }
-            }
-        }
-        false
-    }
-
-    pub(crate) fn has_unconverted_l0s_over_bound_data(&self) -> bool {
-        let shard_bound = self.data_bound();
-        for l0 in &self.col_levels.unconverted_l0s {
-            if !shard_bound.contains_bound(l0.data_bound()) {
-                return true;
             }
         }
         false
@@ -1875,29 +1894,34 @@ impl LevelHandler {
         }
     }
 
-    pub fn get(
+    #[maybe_async::both]
+    pub async fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        self.get_in_table(key, version, key_hash, self.get_table(key), out_val_owner)
+        match self.get_table(key) {
+            Some(t) => {
+                self.get_in_table(key, version, key_hash, t, out_val_owner)
+                    .await
+            }
+            None => table::Value::new(),
+        }
     }
 
-    fn get_in_table(
+    #[maybe_async::both]
+    async fn get_in_table(
         &self,
         key: InnerKey<'_>,
         version: u64,
         key_hash: u64,
-        tbl: Option<&SsTable>,
+        tbl: &SsTable,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        if tbl.is_none() {
-            return table::Value::new();
-        }
-        tbl.unwrap()
-            .get(key, version, key_hash, out_val_owner, self.level)
+        tbl.get(key, version, key_hash, out_val_owner, self.level)
+            .await
     }
 
     // Note: the `key` may be on the left outside the returned sstable.
@@ -1946,7 +1970,8 @@ impl LevelHandler {
         }
     }
 
-    pub(crate) fn get_newer(
+    #[maybe_async::both]
+    pub(crate) async fn get_newer(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -1957,7 +1982,9 @@ impl LevelHandler {
             return table::Value::new();
         }
         if let Some(tbl) = self.get_table(key) {
-            return tbl.get_newer(key, version, key_hash, out_val_owner, self.level);
+            return tbl
+                .get_newer(key, version, key_hash, out_val_owner, self.level)
+                .await;
         }
         table::Value::new()
     }
@@ -1971,17 +1998,13 @@ impl LevelHandler {
         Some(DataBound::new(first.smallest(), last.biggest(), true))
     }
 
-    pub(crate) fn range_blocks_size(
-        &self,
-        ranges: &[(Bytes, Bytes)],
-        inner_key_off: usize,
-    ) -> usize {
+    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
         let mut blocks_size = 0;
         let mut prev_table_id = 0;
         let mut prev_block_right = 0;
         for ran in ranges {
-            let start_key = InnerKey::from_outer_key(&ran.0, inner_key_off);
-            let end_key = InnerKey::from_outer_end_key(&ran.1, inner_key_off);
+            let start_key = InnerKey::from_outer_key(&ran.0);
+            let end_key = InnerKey::from_outer_end_key(&ran.1);
             let bound = DataBound::new(start_key, end_key, false);
             let (left, right) = bound.get_overlap_data_sets(&self.tables);
             if left == right {
@@ -1991,9 +2014,9 @@ impl LevelHandler {
             let first_table = overlap_tables.first().unwrap();
             let first_idx = first_table.load_index();
             let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
-            let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
+            let first_block_left = first_idx.seek_block(start_key).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
-                first_idx.seek_block_bigger_or_equal(end_key.as_ref())
+                first_idx.seek_block_bigger_or_equal(end_key)
             } else {
                 first_idx.num_blocks()
             };
@@ -2015,7 +2038,7 @@ impl LevelHandler {
             }
             let last_table = overlap_tables.last().unwrap();
             let last_idx = last_table.load_index();
-            let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
+            let last_block_right = last_idx.seek_block_bigger_or_equal(end_key);
             let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
             blocks_size += last_block_right * last_avg_block_size;
             prev_table_id = last_table.id();
@@ -2170,7 +2193,7 @@ pub struct DeletePrefixes {
     // the range that should be destroyed.
     prefixes_nexts: Vec<Vec<u8>>,
     pub(crate) schedule_at: u64,
-    pub(crate) inner_key_off: usize,
+    pub(crate) keyspace_prefix_len: usize,
 }
 
 impl std::fmt::Debug for DeletePrefixes {
@@ -2193,20 +2216,29 @@ impl std::fmt::Debug for DeletePrefixes {
                     .collect::<Vec<_>>(),
             )
             .field("schedule_at", &self.schedule_at)
-            .field("inner_key_off", &self.inner_key_off)
+            .field("keyspace_prefix_len", &self.keyspace_prefix_len)
             .finish()
     }
 }
 
 impl DeletePrefixes {
-    pub fn new_with_inner_key_off(inner_key_off: usize) -> Self {
+    pub fn new_with_keyspace_id(keyspace_id: u32) -> Self {
         Self {
             prefixes: vec![],
             prefixes_nexts: vec![],
             schedule_at: 0,
-            inner_key_off,
+            keyspace_prefix_len: Self::keyspace_id_to_keyspace_prefix_len(keyspace_id),
         }
     }
+
+    fn keyspace_id_to_keyspace_prefix_len(keyspace_id: u32) -> usize {
+        if keyspace_id > 0 {
+            KEYSPACE_PREFIX_LEN
+        } else {
+            0
+        }
+    }
+
     fn gen_prefixes_nexts(prefixes: &[Vec<u8>]) -> Vec<Vec<u8>> {
         prefixes
             .iter()
@@ -2228,7 +2260,7 @@ impl DeletePrefixes {
 
     #[must_use]
     pub fn merge_prefix(&self, prefix: &[u8]) -> Self {
-        assert!(prefix.len() >= self.inner_key_off);
+        assert!(prefix.len() >= self.keyspace_prefix_len);
 
         let mut new_prefixes = vec![];
         for old_prefix in &self.prefixes {
@@ -2249,7 +2281,7 @@ impl DeletePrefixes {
             prefixes: new_prefixes,
             prefixes_nexts: new_prefixes_nexts,
             schedule_at: 0,
-            inner_key_off: self.inner_key_off,
+            keyspace_prefix_len: self.keyspace_prefix_len,
         }
     }
 
@@ -2312,7 +2344,7 @@ impl DeletePrefixes {
             prefixes: new_prefixes,
             prefixes_nexts: new_prefixes_nexts,
             schedule_at: self.schedule_at,
-            inner_key_off: self.inner_key_off,
+            keyspace_prefix_len: self.keyspace_prefix_len,
         }
     }
 
@@ -2341,7 +2373,7 @@ impl DeletePrefixes {
         buf
     }
 
-    pub fn unmarshal(mut data: &[u8], inner_key_off: usize) -> Self {
+    pub fn unmarshal(mut data: &[u8], keyspace_id: u32) -> Self {
         let mut prefixes = vec![];
         while !data.is_empty() {
             let len = data.get_u16_le() as usize;
@@ -2353,11 +2385,11 @@ impl DeletePrefixes {
             prefixes,
             prefixes_nexts,
             schedule_at: 0,
-            inner_key_off,
+            keyspace_prefix_len: Self::keyspace_id_to_keyspace_prefix_len(keyspace_id),
         }
     }
 
-    pub fn build_split(&self, start: &[u8], end: &[u8], inner_key_off: usize) -> Self {
+    pub fn build_split(&self, start: &[u8], end: &[u8]) -> Self {
         let prefixes: Vec<_> = self
             .prefixes
             .iter()
@@ -2372,14 +2404,14 @@ impl DeletePrefixes {
             prefixes,
             prefixes_nexts,
             schedule_at: scheduled_at,
-            inner_key_off,
+            keyspace_prefix_len: self.keyspace_prefix_len,
         }
     }
 
     pub(crate) fn cover_full_keyspace(&self, keyspace_prefix: &[u8]) -> bool {
-        let inner_key_off = self.inner_key_off;
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes.iter().any(|p| {
-            if inner_key_off >= p.len() {
+            if keyspace_prefix_len >= p.len() {
                 return true;
             }
             keyspace_prefix.starts_with(p.as_slice())
@@ -2387,34 +2419,34 @@ impl DeletePrefixes {
     }
 
     pub(crate) fn cover_prefix(&self, inner_prefix: InnerKey<'_>) -> bool {
-        let inner_key_off = self.inner_key_off;
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes.iter().any(|p| {
-            if inner_key_off >= p.len() {
+            if keyspace_prefix_len >= p.len() {
                 return true;
             }
-            let inner_p = InnerKey::from_outer_key(p, inner_key_off);
+            let inner_p = InnerKey::from_outer_key(p);
             inner_prefix.starts_with(inner_p.deref())
         })
     }
 
     pub(crate) fn cover_range(&self, inner_start: InnerKey<'_>, inner_end: InnerKey<'_>) -> bool {
-        let inner_key_off = self.inner_key_off;
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes.iter().any(|p| {
-            if inner_key_off >= p.len() {
+            if keyspace_prefix_len >= p.len() {
                 return true;
             }
-            let inner_p = InnerKey::from_outer_key(p, inner_key_off);
+            let inner_p = InnerKey::from_outer_key(p);
             inner_start.starts_with(inner_p.deref()) && inner_end.starts_with(inner_p.deref())
         })
     }
 
     pub(crate) fn inner_delete_bounds(&self) -> impl Iterator<Item = DataBound<'_>> {
-        let inner_key_off = self.inner_key_off;
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes
             .iter()
             .zip(self.prefixes_nexts.iter())
             .map(move |(p, p_n)| {
-                if inner_key_off >= p.len() {
+                if keyspace_prefix_len >= p.len() {
                     DataBound::new(
                         InnerKey::from_inner_buf(&[]),
                         InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
@@ -2422,8 +2454,8 @@ impl DeletePrefixes {
                     )
                 } else {
                     DataBound::new(
-                        InnerKey::from_outer_key(p, inner_key_off),
-                        InnerKey::from_outer_end_key(p_n, inner_key_off),
+                        InnerKey::from_outer_key(p),
+                        InnerKey::from_outer_end_key(p_n),
                         false,
                     )
                 }
@@ -2460,13 +2492,17 @@ impl DeletePrefixes {
     }
 
     pub fn rewrite_range_prefix(&mut self, prefix: &[u8]) {
-        assert_eq!(prefix.len(), self.inner_key_off, "unexpected prefix.len()");
+        assert_eq!(
+            prefix.len(),
+            self.keyspace_prefix_len,
+            "unexpected prefix.len()"
+        );
 
         // If the prefixes is empty or the prefixes no need to update, return.
         if self.prefixes.is_empty() || self.prefixes.first().unwrap().starts_with(prefix) {
             return;
         }
-        let offset = self.inner_key_off;
+        let offset = self.keyspace_prefix_len;
         self.prefixes.iter_mut().for_each(|p| {
             p[0..offset].copy_from_slice(prefix);
         });
@@ -2479,18 +2515,18 @@ impl DeletePrefixes {
 pub fn merge_del_prefixes_if_needed(
     first: Option<Bytes>,
     second: Option<Bytes>,
-    inner_key_off: usize,
+    keyspace_id: u32,
 ) -> Option<Vec<u8>> {
     if first.is_none() && second.is_none() {
         return None;
     }
 
     let mut first_prefixes = first
-        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
-        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), keyspace_id))
+        .unwrap_or_else(|| DeletePrefixes::new_with_keyspace_id(keyspace_id));
     let second_prefixes = second
-        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
-        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), keyspace_id))
+        .unwrap_or_else(|| DeletePrefixes::new_with_keyspace_id(keyspace_id));
     for prefix in &second_prefixes.prefixes {
         first_prefixes = first_prefixes.merge_prefix(prefix);
     }
@@ -2566,19 +2602,31 @@ impl ShardRange {
     }
 
     pub fn inner_start(&self) -> InnerKey<'_> {
-        InnerKey::from_outer_key(&self.outer_start, self.inner_key_off)
+        InnerKey::from_outer_key(&self.outer_start)
     }
 
     pub fn inner_end(&self) -> InnerKey<'_> {
-        InnerKey::from_outer_end_key(&self.outer_end, self.inner_key_off)
+        InnerKey::from_outer_end_key(&self.outer_end)
     }
 
-    pub(crate) fn prefix(&self) -> &[u8] {
-        &self.outer_start[..self.inner_key_off]
+    pub(crate) fn keyspace_prefix(&self) -> &[u8] {
+        &self.outer_start[..self.keyspace_prefix_len()]
+    }
+
+    pub(crate) fn keyspace_prefix_len(&self) -> usize {
+        if self.keyspace_id > 0 {
+            KEYSPACE_PREFIX_LEN
+        } else {
+            0
+        }
     }
 
     pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {
-        [self.prefix(), inner_key.deref()].concat()
+        [self.keyspace_prefix(), inner_key.deref()].concat()
+    }
+
+    pub(crate) fn prepend_keyspace_id(&self) -> Option<u32> {
+        (self.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.keyspace_id)
     }
 }
 
@@ -2605,7 +2653,7 @@ mod tests {
 
     #[test]
     fn test_del_prefixes() {
-        for inner_key_off in [0, 4] {
+        for keyspace_id in [0, 1] {
             let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
                 assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
                 assert_eq!(
@@ -2619,7 +2667,7 @@ mod tests {
                 }));
             };
 
-            let mut del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            let mut del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             assert_prefix_invariant(&del_prefix);
             assert!(del_prefix.is_empty());
             del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
@@ -2627,26 +2675,26 @@ mod tests {
             assert_eq!(del_prefix.prefixes.len(), 1);
             assert_prefix_invariant(&del_prefix);
             for prefix in ["00001010", "0000101"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(del_prefix.cover_prefix(inner_prefix));
             }
             for prefix in ["000010", "0000103"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
             del_prefix = del_prefix.merge_prefix("0000105".as_bytes());
             assert_prefix_invariant(&del_prefix);
             let bin = del_prefix.marshal();
-            del_prefix = DeletePrefixes::unmarshal(&bin, inner_key_off);
+            del_prefix = DeletePrefixes::unmarshal(&bin, keyspace_id);
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 2);
             for prefix in ["00001010", "0000101", "00001050", "0000105"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(del_prefix.cover_prefix(inner_prefix));
             }
             for prefix in ["000010", "0000103"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
@@ -2654,21 +2702,21 @@ mod tests {
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 1);
             for prefix in ["000010", "0000101", "0000103", "0000104"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(del_prefix.cover_prefix(inner_prefix));
             }
             for prefix in ["00001", "000011"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
-            del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
             del_prefix = del_prefix.merge_prefix("0000102".as_bytes());
             assert_prefix_invariant(&del_prefix);
             for (start, end) in [("0000101", "00001011"), ("0000102", "00001022")] {
-                let inner_start = InnerKey::from_outer_key(start.as_bytes(), inner_key_off);
-                let inner_end = InnerKey::from_outer_key(end.as_bytes(), inner_key_off);
+                let inner_start = InnerKey::from_outer_key(start.as_bytes());
+                let inner_end = InnerKey::from_outer_key(end.as_bytes());
                 assert!(del_prefix.cover_range(inner_start, inner_end));
             }
             for (start, end) in [
@@ -2676,12 +2724,12 @@ mod tests {
                 ("0000101", "0000102"),
                 ("0000102", "0000103"),
             ] {
-                let inner_start = InnerKey::from_outer_key(start.as_bytes(), inner_key_off);
-                let inner_end = InnerKey::from_outer_key(end.as_bytes(), inner_key_off);
+                let inner_start = InnerKey::from_outer_key(start.as_bytes());
+                let inner_end = InnerKey::from_outer_key(end.as_bytes());
                 assert!(!del_prefix.cover_range(inner_start, inner_end));
             }
 
-            del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
             del_prefix = del_prefix.merge_prefix("00001033".as_bytes());
             del_prefix = del_prefix.merge_prefix("00001055".as_bytes());
@@ -2689,81 +2737,60 @@ mod tests {
             assert_prefix_invariant(&del_prefix);
 
             let split_del_range =
-                del_prefix.build_split("00001033".as_bytes(), "00001055".as_bytes(), inner_key_off);
+                del_prefix.build_split("00001033".as_bytes(), "00001055".as_bytes());
             assert_prefix_invariant(&split_del_range);
             assert_eq!(split_del_range.prefixes.len(), 1);
             assert_eq!(&split_del_range.prefixes[0], "00001033".as_bytes());
 
             let split_del_range =
-                del_prefix.build_split("00001034".as_bytes(), "00001055".as_bytes(), inner_key_off);
+                del_prefix.build_split("00001034".as_bytes(), "00001055".as_bytes());
             assert_prefix_invariant(&split_del_range);
             assert_eq!(split_del_range.prefixes.len(), 0);
 
-            let split_del_range = del_prefix.build_split(
-                "000010334".as_bytes(),
-                "000010555".as_bytes(),
-                inner_key_off,
-            );
+            let split_del_range =
+                del_prefix.build_split("000010334".as_bytes(), "000010555".as_bytes());
             assert_prefix_invariant(&split_del_range);
             assert_eq!(split_del_range.prefixes.len(), 2);
             assert_eq!(&split_del_range.prefixes[0], "00001033".as_bytes());
             assert_eq!(&split_del_range.prefixes[1], "00001055".as_bytes());
 
-            del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off)
+            del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id)
                 .merge_prefix("0000100".as_bytes())
                 .merge_prefix("0000200".as_bytes())
                 .merge_prefix("0000300".as_bytes());
             assert_prefix_invariant(&del_prefix);
             del_prefix = del_prefix.split(
-                &DeletePrefixes::new_with_inner_key_off(inner_key_off)
+                &DeletePrefixes::new_with_keyspace_id(keyspace_id)
                     .merge_prefix("0000100".as_bytes()),
             );
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 2);
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000100".as_bytes(),
-                inner_key_off
-            )));
-            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000200".as_bytes(),
-                inner_key_off
-            )));
-            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000300".as_bytes(),
-                inner_key_off
-            )));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000100".as_bytes(),)));
+            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key("0000200".as_bytes(),)));
+            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key("0000300".as_bytes(),)));
             del_prefix = del_prefix.split(
-                &DeletePrefixes::new_with_inner_key_off(inner_key_off)
+                &DeletePrefixes::new_with_keyspace_id(keyspace_id)
                     .merge_prefix("0000200".as_bytes())
                     .merge_prefix("0000300".as_bytes()),
             );
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 0);
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000100".as_bytes(),
-                inner_key_off
-            )));
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000200".as_bytes(),
-                inner_key_off
-            )));
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000300".as_bytes(),
-                inner_key_off
-            )));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000100".as_bytes(),)));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000200".as_bytes(),)));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000300".as_bytes(),)));
         }
     }
 
     #[test]
     fn test_del_prefixes_merge_prefix() {
-        for inner_key_off in [0, 4] {
-            let mut first = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+        for keyspace_id in [0, 1] {
+            let mut first = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             first = first.merge_prefix("0000101".as_bytes());
             first = first.merge_prefix("00001033".as_bytes());
             first = first.merge_prefix("00001055".as_bytes());
             first = first.merge_prefix("0000107".as_bytes());
 
-            let mut second = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            let mut second = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             second = second.merge_prefix("0000101".as_bytes());
             second = second.merge_prefix("00001022".as_bytes());
             second = second.merge_prefix("00001044".as_bytes());
@@ -2773,10 +2800,10 @@ mod tests {
             let merged = merge_del_prefixes_if_needed(
                 Some(Bytes::from(first.marshal())),
                 Some(Bytes::from(second.marshal())),
-                inner_key_off,
+                keyspace_id,
             )
             .unwrap();
-            let merged_del_prefixes = DeletePrefixes::unmarshal(&merged, inner_key_off);
+            let merged_del_prefixes = DeletePrefixes::unmarshal(&merged, keyspace_id);
             assert_eq!(
                 merged_del_prefixes.prefixes,
                 vec![
@@ -2793,10 +2820,10 @@ mod tests {
             let rev_merged = merge_del_prefixes_if_needed(
                 Some(Bytes::from(second.marshal())),
                 Some(Bytes::from(first.marshal())),
-                inner_key_off,
+                keyspace_id,
             );
             let rev_merged_del_prefixes =
-                DeletePrefixes::unmarshal(&rev_merged.unwrap(), inner_key_off);
+                DeletePrefixes::unmarshal(&rev_merged.unwrap(), keyspace_id);
             assert_eq!(
                 merged_del_prefixes.prefixes,
                 rev_merged_del_prefixes.prefixes,
@@ -2825,7 +2852,7 @@ mod tests {
             (vec!["00001"], vec!["0000", "0001"]),
         ];
 
-        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        let mut del_prefix = DeletePrefixes::new_with_keyspace_id(1);
         for (idx, (sorted_prefixes, expected_prefixes)) in cases.into_iter().enumerate() {
             del_prefix.schedule_at = idx as u64;
             del_prefix = del_prefix.merge_prefixes(sorted_prefixes.iter().map(|p| p.as_bytes()));
@@ -2835,13 +2862,13 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(del_prefix.prefixes, expected_prefixes, "case {}", idx);
             assert_eq!(del_prefix.schedule_at, idx as u64);
-            assert_eq!(del_prefix.inner_key_off, 4);
+            assert_eq!(del_prefix.keyspace_prefix_len, 4);
         }
     }
 
     #[test]
     fn test_del_prefixes_complementary_ranges() {
-        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        let mut del_prefix = DeletePrefixes::new_with_keyspace_id(1);
         del_prefix = del_prefix.merge_prefix("0000-1".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-2".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-33".as_bytes());
@@ -2915,7 +2942,7 @@ mod tests {
 
     #[test]
     fn test_rewrite_range_prefix() {
-        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        let mut del_prefix = DeletePrefixes::new_with_keyspace_id(1);
         del_prefix = del_prefix.merge_prefix("0000-01".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-10".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-21".as_bytes());

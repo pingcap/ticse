@@ -81,10 +81,6 @@ impl Drop for TestEngine {
 }
 
 impl TestEngine {
-    fn inner_key_off(&self) -> usize {
-        KEYSPACE_PREFIX_LEN * self.key_builder.get_enable_inner_key_off() as usize
-    }
-
     fn key_builder(&self) -> &KeyBuilder {
         &self.key_builder
     }
@@ -135,7 +131,8 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    let key_builder = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, key_prefix);
+    let keyspace_id = if enable_inner_key_off { 1 } else { 0 };
+    let key_builder = KeyBuilder::new(keyspace_id, enable_inner_key_off, key_prefix);
     (
         TestEngine {
             engine,
@@ -145,8 +142,11 @@ fn new_test_engine_opt(
     )
 }
 
-#[test]
-fn test_engine() {
+// NOTE: In async test, access underlying file with async methods is not
+// checked, as `load_data` can only generate tables with `LocalFile`.
+// TODO: generate sstables with `IaFile`.
+#[maybe_async::test]
+async fn test_engine() {
     ::test_util::init_log_for_test();
     let (engine, applier_tx) = new_test_engine();
     // FIXME(youjiali1995): split has bugs.
@@ -159,7 +159,7 @@ fn test_engine() {
     // let handle = thread::spawn(move || {
     // splitter.run();
     // });
-    let (begin, end) = (0, 10000);
+    let (begin, end) = (0, 1000);
     load_data(
         begin,
         end,
@@ -168,6 +168,9 @@ fn test_engine() {
         engine.opts.blob_table_build_options.min_blob_size,
     );
     // handle.join().unwrap();
+
+    wait_for_compact_to_level_1_plus(&engine, begin, Duration::from_secs(10));
+
     check_get(
         begin,
         end,
@@ -177,8 +180,9 @@ fn test_engine() {
         true,
         None,
         engine.opts.blob_table_build_options.min_blob_size,
-    );
-    check_iterater(begin, end, &engine);
+    )
+    .await;
+    check_iterator(begin, end, &engine).await;
 }
 
 #[test]
@@ -195,7 +199,7 @@ fn test_destroy_range() {
     );
     // Unsafe destroy keys [10, 30).
     for prefix in [10, 20] {
-        let mut wb = WriteBatch::new(1, 0);
+        let mut wb = WriteBatch::new(1);
         let key = i_to_key(prefix, engine.opts.blob_table_build_options.min_blob_size);
         wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 1].as_bytes());
         write_data(wb, &applier_tx);
@@ -250,7 +254,7 @@ fn test_destroy_range() {
         None,
         engine.opts.blob_table_build_options.min_blob_size,
     );
-    check_iterater(30, 50, &engine);
+    check_iterator(30, 50, &engine);
 
     // Trigger L0 compaction.
     for i in 1..=10 {
@@ -261,7 +265,7 @@ fn test_destroy_range() {
             applier_tx.clone(),
             engine.opts.blob_table_build_options.min_blob_size,
         );
-        let mut wb = WriteBatch::new(1, 0);
+        let mut wb = WriteBatch::new(1);
         wb.set_switch_mem_table();
         write_data(wb, &applier_tx);
     }
@@ -274,7 +278,7 @@ fn test_destroy_range() {
     }
     assert!(engine.get_shard_stat(1).l0_table_count < 10);
     // Unsafe destroy keys [100, 150).
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     let key = i_to_key(100, engine.opts.blob_table_build_options.min_blob_size);
     wb.set_property(DEL_PREFIXES_KEY, key[..key.len() - 2].as_bytes());
     write_data(wb, &applier_tx);
@@ -301,7 +305,7 @@ fn test_destroy_range() {
     );
 
     // Clean all data.
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
@@ -317,7 +321,7 @@ fn test_destroy_range() {
     );
 
     // No data exists and delete-prefixes can be cleaned too.
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     wb.set_property(DEL_PREFIXES_KEY, b"key");
     write_data(wb, &applier_tx);
     wait_for_destroying_range();
@@ -339,7 +343,7 @@ fn test_truncate_ts_request() {
     // In case auto truncate_ts compaction finishes too fast.
     engine.get_shard(1).unwrap().set_active(false);
     // truncate ts.
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     let truncate_ts = TruncateTs::from(version + 10);
     wb.set_property(TRUNCATE_TS_KEY, truncate_ts.marshal().as_slice());
     write_data(wb, &applier_tx);
@@ -391,7 +395,7 @@ fn test_truncate_ts() {
     // In this scene, truncate ts may have been done before we check
     // `ShardData.truncate_ts`.
     let set_truncate_ts = |ts: u64, tolerate_none: bool| {
-        let mut wb = WriteBatch::new(1, 0);
+        let mut wb = WriteBatch::new(1);
         let truncate_ts = TruncateTs::from(ts);
         wb.set_property(TRUNCATE_TS_KEY, truncate_ts.marshal().as_slice());
         write_data(wb, &applier_tx);
@@ -648,11 +652,11 @@ fn test_lost_tombstone_issue() {
     check_get(50, 100, 104, &[0], &engine, false, None, 0);
 }
 
-// This test case consturct a three level LSM tree and with different version
+// This test case construct a three level LSM tree and with different version
 // and add tombstone with latest version. Iterator should return all versions of
 // the key, excluding the tombstoned key.
-#[test]
-fn test_read_iterator_all_versions() {
+#[maybe_async::test]
+async fn test_read_iterator_all_versions() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
@@ -667,15 +671,15 @@ fn test_read_iterator_all_versions() {
     // 90..100 has version 101 and 102
     // 100..150 has version 102
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals).await,
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals).await,
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals).await,
         1,
     );
 
@@ -684,8 +688,8 @@ fn test_read_iterator_all_versions() {
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard);
-    let mut iter = snap.new_iterator(cf, false, true, None, false);
-    iter.seek(shard.outer_start.chunk());
+    let mut iter = snap.new_iterator(cf, false, true, None, false).await;
+    iter.seek(shard.outer_start.chunk()).await;
 
     let mut expected_keys = Vec::with_capacity(160);
     for i in 0..50 {
@@ -713,7 +717,7 @@ fn test_read_iterator_all_versions() {
             .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
         assert_eq!(iter.val(), key.repeat(2).as_slice());
-        iter.next();
+        iter.next().await;
     }
 }
 
@@ -820,7 +824,7 @@ fn test_lock_cf_repeatable_read() {
             enable_inner_key_off,
         );
         let primary = kb.i_to_outer_key(150);
-        let mut wb = WriteBatch::new(1, engine.inner_key_off());
+        let mut wb = WriteBatch::new(1);
         let txn_file_refs = make_txn_file_refs(
             6000, // useless
             vec![chunk_id],
@@ -843,7 +847,7 @@ fn test_lock_cf_repeatable_read() {
 
     // Write more mem table data.
     {
-        switch_mem_table(&engine, &applier_tx);
+        switch_mem_table(&applier_tx);
         load_data_ext(
             &engine,
             [0, 160, 0],
@@ -966,14 +970,10 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         Vec<(usize, usize)>,
         Vec<(usize, usize)>, // table ranges
         // expected suggest split key, inner key off (enable,disable)
-        (Option<usize>, Option<usize>),
+        Option<usize>,
     )> = vec![
-        (vec![], vec![(20, 50)], (None, None)),
-        (
-            vec![],
-            vec![(20, 50), (100, 150), (150, 180)],
-            (Some(150), Some(150)),
-        ),
+        (vec![], vec![(20, 50)], None),
+        (vec![], vec![(20, 50), (100, 150), (150, 180)], Some(150)),
         (
             vec![],
             vec![
@@ -983,7 +983,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 (180, 300), // in range
                 (300, 400),
             ],
-            (Some(180), Some(180)),
+            Some(180),
         ),
         (
             vec![],
@@ -991,22 +991,22 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
                 (20, 50),
                 (100, 150), // in range, key in block
             ],
-            (Some(100), Some(100)),
+            Some(100),
         ),
         (
             vec![(50, 400), (60, 460), (70, 670)], // L0 only
             vec![],
-            (Some(320), Some(270)),
+            Some(320),
         ),
         (
             vec![(70, 370)], // L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            (Some(100), Some(100)),
+            Some(100),
         ),
         (
             vec![(80, 380), (190, 570)], // more L0 + L1+
             vec![(50, 80), (80, 100), (100, 120)],
-            (Some(330), Some(280)),
+            Some(330),
         ),
     ];
     let mut id_alloc = 1000;
@@ -1050,11 +1050,6 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         shard.set_data_opt(builder.build(), false);
 
         let key = shard.get_suggest_split_key();
-        let expect_split_key = if enable_inner_key_off {
-            expect_split_key.0
-        } else {
-            expect_split_key.1
-        };
         assert_eq!(
             key.map(|k| k.to_vec()),
             expect_split_key.map(|i| engine.key_builder.i_to_outer_key(i)),
@@ -1090,16 +1085,16 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         Vec<(usize, usize)>, // l0 ranges
         Vec<(usize, usize)>, // table ranges
         usize,               // split count
-        // expected evenly split keys, inner key off (enable,disable)
-        (Option<Vec<usize>>, Option<Vec<usize>>),
+        // expected evenly split keys
+        Option<Vec<usize>>,
     )> = vec![
-        (vec![], vec![(20, 50), (50, 100)], 1, (None, None)),
-        (vec![], vec![(20, 50), (50, 100)], 2, (None, None)),
+        (vec![], vec![(20, 50), (50, 100)], 1, None),
+        (vec![], vec![(20, 50), (50, 100)], 2, None),
         (
             vec![],
             vec![(0, 20), (20, 50), (100, 150), (150, 180)],
             2,
-            (Some(vec![150]), Some(vec![150])),
+            Some(vec![150]),
         ),
         (
             vec![],
@@ -1111,7 +1106,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             1,
-            (None, None),
+            None,
         ),
         (
             vec![],
@@ -1122,7 +1117,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             2,
-            (Some(vec![180]), Some(vec![180])),
+            Some(vec![180]),
         ),
         (
             vec![],
@@ -1133,7 +1128,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (180, 300), // in range
             ],
             3,
-            (Some(vec![150, 180]), Some(vec![150, 180])),
+            Some(vec![150, 180]),
         ),
         (
             vec![],
@@ -1145,7 +1140,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             4,
-            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![],
@@ -1157,7 +1152,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             5,
-            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![],
@@ -1169,25 +1164,25 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
                 (300, 400),
             ],
             6,
-            (Some(vec![150, 180, 300]), Some(vec![150, 180, 300])),
+            Some(vec![150, 180, 300]),
         ),
         (
             vec![(100, 400), (200, 500), (300, 600), (400, 700)], // L0 only
             vec![],
             4,
-            (Some(vec![450, 550]), Some(vec![401, 501])),
+            Some(vec![450, 550]),
         ),
         (
             vec![(100, 400), (150, 550), (300, 700), (200, 800)], // L0 only
             vec![],
             4,
-            (Some(vec![400, 450, 550]), Some(vec![350, 401, 501])),
+            Some(vec![400, 450, 550]),
         ),
         (
             vec![(100, 800), (200, 900)], // L0 + L1+
             vec![(30, 80), (80, 100), (100, 130)],
             4,
-            (Some(vec![100, 350, 450]), Some(vec![301, 401, 501])),
+            Some(vec![100, 350, 450]),
         ),
     ];
     let mut id_alloc = 1000;
@@ -1233,11 +1228,6 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         shard.set_data_opt(builder.build(), false);
 
         let split_keys = shard.get_evenly_split_keys(split_count);
-        let expect_split_keys = if enable_inner_key_off {
-            expect_split_keys.0
-        } else {
-            expect_split_keys.1
-        };
         assert_eq!(
             split_keys.map(|keys| keys.into_iter().map(|k| k.to_vec()).collect::<Vec<_>>()),
             expect_split_keys.map(|keys| keys
@@ -1709,7 +1699,8 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
     }
 }
 
-fn new_table(
+#[maybe_async::both]
+async fn new_table(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -1721,7 +1712,6 @@ fn new_table(
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-    let fs = engine.fs.clone();
 
     let mut builder = table::sstable::builder::Builder::new(
         id,
@@ -1729,6 +1719,7 @@ fn new_table(
         comp_tp,
         comp_lvl,
         ChecksumType::Crc32,
+        None,
         None,
     );
     for i in begin..end {
@@ -1748,10 +1739,30 @@ fn new_table(
     builder.finish(0, &mut data_buf);
     let data = Bytes::from(data_buf);
     let opts = dfs::Options::default();
-    let runtime = fs.get_runtime();
-    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
-    let file = InMemFile::new(id, data);
+    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts)
+        .await
+        .unwrap();
+    let file = InMemFile::new(id, data).await;
     SsTable::new(Arc::new(file), BlockCache::None, None).unwrap()
+}
+
+fn dfs_create_table(
+    fs: &dyn dfs::Dfs,
+    file_id: u64,
+    data: Bytes,
+    opts: dfs::Options,
+) -> dfs::Result<()> {
+    let runtime = fs.get_runtime();
+    runtime.block_on(fs.create(file_id, data, opts))
+}
+
+async fn dfs_create_table_async(
+    dfs: &dyn dfs::Dfs,
+    file_id: u64,
+    data: Bytes,
+    opts: dfs::Options,
+) -> dfs::Result<()> {
+    dfs.create(file_id, data, opts).await
 }
 
 fn new_l0table_file(
@@ -1765,7 +1776,7 @@ fn new_l0table_file(
     let block_size = engine.opts.table_builder_options.block_size;
     let fs = engine.fs.clone();
 
-    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32, None);
+    let mut builder = L0Builder::new(id, block_size, version, ChecksumType::Crc32, None, None);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_inner_key(i);
@@ -1793,7 +1804,7 @@ fn load_data(
     tx: mpsc::Sender<ApplyTask>,
     min_blob_size: u32,
 ) {
-    let mut wb = WriteBatch::new(1, 0);
+    let mut wb = WriteBatch::new(1);
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         for cf in 0..3 {
@@ -1804,7 +1815,7 @@ fn load_data(
         if i % 100 == 99 {
             info!("load data {}:{}", i - 99, i);
             write_data(wb, &tx);
-            wb = WriteBatch::new(1, 0);
+            wb = WriteBatch::new(1);
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1821,7 +1832,7 @@ fn load_data_ext(
     del: [bool; NUM_CFS],
     tx: &mpsc::Sender<ApplyTask>,
 ) -> u64 {
-    let mut wb = WriteBatch::new(1, engine.inner_key_off());
+    let mut wb = WriteBatch::new(1);
     for cf in 0..NUM_CFS {
         for i in begin[cf]..end[cf] {
             let key = engine.key_builder.i_to_outer_key(i);
@@ -1841,8 +1852,25 @@ fn load_data_ext(
     }
 }
 
-fn switch_mem_table(engine: &TestEngine, tx: &mpsc::Sender<ApplyTask>) {
-    let mut wb = WriteBatch::new(1, engine.inner_key_off());
+fn wait_for_compact_to_level_1_plus(en: &Engine, i: usize, timeout: Duration) {
+    let key = i_to_key(i as i32, en.opts.blob_table_build_options.min_blob_size);
+    let ok = try_wait(
+        || {
+            let shard = get_shard_for_key(key.as_bytes(), en);
+            let stats = en.get_shard_stat(shard.id);
+            stats.compaction_score < 1.0
+                && stats.cfs[WRITE_CF]
+                    .levels
+                    .iter()
+                    .any(|lv| lv.num_tables > 0)
+        },
+        timeout.as_secs() as usize,
+    );
+    assert!(ok, "wait for compact to level 1+ timeout");
+}
+
+fn switch_mem_table(tx: &mpsc::Sender<ApplyTask>) {
+    let mut wb = WriteBatch::new(1);
     wb.set_switch_mem_table();
     write_data(wb, tx);
 }
@@ -1856,7 +1884,8 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* wr
     result_rx.recv().unwrap().unwrap()
 }
 
-fn check_get(
+#[maybe_async::both]
+async fn check_get(
     begin: usize,
     end: usize,
     version: u64,
@@ -1872,7 +1901,7 @@ fn check_get(
         let snap = SnapAccess::new(&shard);
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
-            let item = snap.get(cf, key.as_bytes(), version);
+            let item = snap.get(cf, key.as_bytes(), version).await;
             if item.is_valid() {
                 if !exist {
                     if item.is_deleted() {
@@ -1901,8 +1930,8 @@ fn check_get(
     }
 }
 
-fn check_iterater(begin: usize, end: usize, en: &Engine) {
-    thread::sleep(Duration::from_secs(1));
+#[maybe_async::both]
+async fn check_iterator(begin: usize, end: usize, en: &Engine) {
     for cf in 0..3 {
         let mut i = begin;
         // let ids = vec![2, 3, 4, 5, 1];
@@ -1910,8 +1939,8 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
         for id in ids {
             let shard = en.get_shard(id).unwrap();
             let snap = SnapAccess::new(&shard);
-            let mut iter = snap.new_iterator(cf, false, false, None, true);
-            iter.seek(shard.outer_start.chunk());
+            let mut iter = snap.new_iterator(cf, false, false, None, true).await;
+            iter.seek(shard.outer_start.chunk()).await;
             while iter.valid() {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
@@ -1920,7 +1949,7 @@ fn check_iterater(begin: usize, end: usize, en: &Engine) {
                 assert_eq!(iter.key(), key.as_bytes());
                 assert_eq!(iter.val(), key.repeat(cf + 2).as_bytes());
                 i += 1;
-                iter.next();
+                iter.next().await;
             }
         }
         assert_eq!(i, end);

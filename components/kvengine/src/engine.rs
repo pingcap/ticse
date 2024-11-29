@@ -600,6 +600,7 @@ impl EngineCore {
             zstd_compression_lvl,
             checksum_type,
             shard.encryption_key.clone(),
+            shard.range.prepend_keyspace_id(),
         );
         let mut fids = vec![];
 
@@ -652,7 +653,7 @@ impl EngineCore {
                         tbl_create.set_level(level);
                         tbl_create.set_smallest(res.smallest);
                         tbl_create.set_biggest(res.biggest);
-                        tbl_create.set_index_offset(res.index_offset);
+                        tbl_create.set_meta_offset(res.meta_offset);
                         ingest_files.mut_table_creates().push(tbl_create);
                     }
                     tbl_cnt += 1;
