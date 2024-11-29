@@ -11,7 +11,7 @@ use std::{
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::BufMut;
+use bytes::{Buf, BufMut};
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -652,7 +652,7 @@ impl Debug for OwnedInnerKey {
 
 impl OwnedInnerKey {
     pub fn new(mut inner: bytes::Bytes) -> Self {
-        if ApiV2::get_keyspace_prefix(&inner).is_some() {
+        if ApiV2::is_txn_key(inner.chunk()) {
             inner = inner.slice(KEYSPACE_PREFIX_LEN..);
         }
         Self { inner }
