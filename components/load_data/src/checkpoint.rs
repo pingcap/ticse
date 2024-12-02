@@ -503,10 +503,6 @@ impl LocalFileCheckpointStorage {
 
 // The following methods are used by KvPairsWorker & BuildingWorker.
 impl LocalFileCheckpointStorage {
-    pub fn set_new_model(&mut self) {
-        self.checkpoint_ctx.new_model = true
-    }
-
     pub fn get_is_recover(&self) -> bool {
         self.checkpoint_ctx.get_is_recover()
     }
