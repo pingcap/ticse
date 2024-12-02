@@ -167,9 +167,6 @@ pub struct LoadDataCheckpointCtx {
     is_recover: bool,
     pub canceled: bool,
     pub error: String,
-
-    // TODO(zeminzhou): for smooth upgrade
-    pub new_model: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -204,7 +201,6 @@ impl LoadDataCheckpointCtx {
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
             building_workers_ctx: HashMap::default(),
-            new_model: false,
         }
     }
 
@@ -270,6 +266,10 @@ impl LoadDataCheckpointCtx {
 
     pub fn get_building_worker_ctx(&mut self, worker_id: u64) -> &BuildingWorkerCtx {
         self.building_workers_ctx.entry(worker_id).or_default()
+    }
+
+    pub fn recover_from_old_model(&self) -> bool {
+        self.is_recover && !self.key_comm_prefix.is_empty()
     }
 }
 
