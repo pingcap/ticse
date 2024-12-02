@@ -15,7 +15,6 @@ use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use kvproto::encryptionpb::EncryptionMethod;
 use rfengine::compress_lz4;
-use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     error, info,
     mpsc::{Receiver, Sender},
@@ -24,7 +23,7 @@ use tikv_util::{
 };
 
 use crate::{
-    checkpoint::LocalFileCheckpointStorage,
+    checkpoint::{FileMeta, LocalFileCheckpointStorage},
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator},
     task::{
@@ -33,6 +32,7 @@ use crate::{
     },
 };
 
+#[allow(dead_code)]
 pub enum KvPairsWorkerMsg {
     AddChunk {
         writer_id: u64,
@@ -52,6 +52,7 @@ pub enum KvPairsWorkerMsg {
     Cleanup,
 }
 
+#[allow(dead_code)]
 pub struct UnhandledFlushFile {
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     pub file_idx: usize,
@@ -59,16 +60,7 @@ pub struct UnhandledFlushFile {
     pub file_meta: FileMeta,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, Default, Eq, PartialEq)]
-#[serde(default)]
-pub struct FileMeta {
-    pub file_path: PathBuf,
-    pub kv_count: usize,
-    pub kv_size: usize,
-    pub first_key: Vec<u8>,
-    pub last_key: Vec<u8>,
-}
-
+#[allow(dead_code)]
 pub struct KvPairsWorker {
     worker_id: u64,
     config: LoadDataConfig,
@@ -86,7 +78,7 @@ pub struct KvPairsWorker {
     receiver: Receiver<KvPairsWorkerMsg>,
     file_tx: Sender<Result<UnhandledFlushFile>>,
     file_rx: Receiver<Result<UnhandledFlushFile>>,
-    checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
+    checkpoint: Arc<Mutex<LocalFileCheckpointStorage>>,
 
     // the following fields need to be persisted
     l0_file_idx: usize,
@@ -98,6 +90,7 @@ pub struct KvPairsWorker {
     flushed_chunk_ids: HashMap<u64, u64>,
 }
 
+#[allow(dead_code)]
 impl KvPairsWorker {
     pub fn new(
         worker_id: u64,
@@ -106,9 +99,9 @@ impl KvPairsWorker {
         task_ctx: TaskContext,
         receiver: Receiver<KvPairsWorkerMsg>,
         scheduler: LoadTaskScheduler,
-        checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
+        checkpoint: Arc<Mutex<LocalFileCheckpointStorage>>,
     ) -> Self {
-        let mut checkpoint_guard = checkpoint_store.lock().unwrap();
+        let mut checkpoint_guard = checkpoint.lock().unwrap();
         let worker_ctx = checkpoint_guard
             .checkpoint_ctx
             .get_kvpairs_worker_ctx(worker_id);
@@ -157,7 +150,7 @@ impl KvPairsWorker {
             unhandled_flush_files: vec![],
             file_tx,
             file_rx,
-            checkpoint_store,
+            checkpoint,
             key_comm_prefix,
             handled_chunk_ids,
             flushed_chunk_ids,
@@ -471,7 +464,7 @@ impl KvPairsWorker {
             file_metas.push(unhandled_flush_file.file_meta);
         }
 
-        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l0_flushed_info(
             self.worker_id,
             handled_chunk_ids.clone(),
@@ -669,7 +662,7 @@ impl KvPairsWorker {
 
         let task_ctx = self.task_ctx.clone();
         let file_metas = mem::take(&mut self.l0_file_metas);
-        let readers = build_readers(task_ctx, file_metas, vec![], vec![]);
+        let readers = build_readers(task_ctx, file_metas);
         let mut merge_iter = MergeIterator::new(
             readers,
             &self.task_ctx.outer_key_prefix,
@@ -750,7 +743,7 @@ impl KvPairsWorker {
             self.dup_entries = merge_iter.duplicated_entries;
         }
 
-        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l1_flushed_info(
             self.worker_id,
             self.l1_file_metas.clone(),
@@ -874,6 +867,7 @@ impl KvPairsWorker {
     }
 }
 
+#[allow(dead_code)]
 fn flush_l1_file_to_local(
     batches: Vec<Vec<u8>>,
     task_ctx: TaskContext,
@@ -910,6 +904,7 @@ fn flush_l1_file_to_local(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn flush_l0_file_to_local(
     mut kv_pairs: Vec<KvPair>,
     task_ctx: TaskContext,
@@ -978,12 +973,8 @@ fn flush_l0_file_to_local(
     Ok((first_key, last_key, key_comm_prefix, kv_size))
 }
 
-fn build_readers(
-    task_ctx: TaskContext,
-    file_metas: Vec<FileMeta>,
-    lower_bound: Vec<u8>,
-    upper_bound: Vec<u8>,
-) -> Vec<KvPairsReader> {
+#[allow(dead_code)]
+fn build_readers(task_ctx: TaskContext, file_metas: Vec<FileMeta>) -> Vec<KvPairsReader> {
     let mut readers = Vec::with_capacity(file_metas.len());
     for file_meta in file_metas {
         let file = fs::File::open(file_meta.file_path).unwrap();
@@ -1008,6 +999,7 @@ fn build_readers(
     readers
 }
 
+#[allow(dead_code)]
 fn read_batch(
     merge_iter: &mut MergeIterator,
     batch_size: usize,

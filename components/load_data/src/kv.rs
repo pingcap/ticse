@@ -114,6 +114,7 @@ impl KvPairsReader {
         &self.buf[offset..offset + self.row_id_buf_len]
     }
 
+    #[allow(dead_code)]
     fn table_id(&self) -> &[u8] {
         &self.buf[self.offset + 2 + self.table_prefix_offset + TABLE_PREFIX_LEN
             ..self.offset + 2 + self.table_prefix_offset + TABLE_PREFIX_KEY_LEN]
