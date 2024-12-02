@@ -122,7 +122,7 @@ impl Engine {
             TxnChunkManagerConfig::default(),
         );
         let (metas, files_in_blacklist) =
-            { tikv_util::init_task_local_sync(EngineCore::read_meta(meta_iter))? };
+            tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: DashMap::new(),
