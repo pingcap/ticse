@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use crate::check_point_storage::FileMeta;
+use crate::checkpoint::FileMeta;
 
 #[derive(Eq, PartialEq, Debug)]
 struct RangesGroup {
