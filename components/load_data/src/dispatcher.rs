@@ -15,8 +15,6 @@ struct RangesSplitter {
     file_metas: Vec<FileMeta>,
 }
 
-// RangesSplitter splits a set of file metas into multiple range groups by
-// `group_num`.
 #[allow(dead_code)]
 impl RangesSplitter {
     fn new(mut file_metas: Vec<FileMeta>, group_num: usize) -> RangesSplitter {
@@ -72,7 +70,7 @@ mod tests {
     use tidb_query_datatype::codec::table;
 
     use super::*;
-    use crate::check_point_storage::FileMeta;
+    use crate::checkpoint::FileMeta;
 
     prop_compose! {
         fn arb_file_metas(min_file_meta_num: usize, max_file_meta_num: usize)
@@ -120,14 +118,12 @@ mod tests {
                 prev_end_key = group.end_key.clone();
 
                 let mut group_file_metas = HashSet::new();
-
                 // The file meta in the group should overlap with `[group.start_key,
                 // group.end_key)`.
                 for file_meta in &group.ranges {
                     prop_assert!(file_meta.last_key >= group.start_key);
                     if !group.end_key.is_empty() {
-                        prop_assert!(file_meta.first_key < group.end_key, "file meta {:?}, range group start key: {:?}, range group end key: {:?}", file_meta, group.start_key, group.end_key);
-
+                        prop_assert!(file_meta.first_key < group.end_key);
                     }
 
                     all_file_metas.insert(file_meta.file_path.to_str().unwrap().to_string());
@@ -142,7 +138,7 @@ mod tests {
                         (file_meta.last_key < group.start_key) {
                             continue;
                     }
-                    prop_assert!(group_file_metas.contains(file_meta.file_path.to_str().unwrap()), "file meta {:?}, range group start key: {:?}, range group end key: {:?}", file_meta, group.start_key, group.end_key);
+                    prop_assert!(group_file_metas.contains(file_meta.file_path.to_str().unwrap()));
                 }
             }
             prop_assert_eq!(all_file_metas.len(), file_metas.len());
