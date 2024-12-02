@@ -583,9 +583,7 @@ pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
     let node_id = *nodes.choose(&mut rng).unwrap();
     let sleep_sec = rng.gen_range(0..3);
     let force_stop = rng.gen();
-    tikv_util::init_task_local_sync(|| {
-        cluster.restart_node(node_id, Duration::from_secs(sleep_sec), force_stop);
-    });
+    cluster.restart_node(node_id, Duration::from_secs(sleep_sec), force_stop);
     NODE_RESTART_COUNTER.fetch_add(1, Ordering::Relaxed);
 }
 

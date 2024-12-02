@@ -163,7 +163,7 @@ impl Engine {
         };
 
         info!("engine load {} shards", metas.len());
-        en.load_shards(metas, recoverer, None)?;
+        tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
         en.loaded.store(true, Ordering::Relaxed);
         let flush_en = en.clone();
         thread::Builder::new()
