@@ -158,9 +158,7 @@ task_local! {
 
 pub fn set_current_region(region_id: u64) {
     if tokio::runtime::Handle::try_current().is_ok() {
-        if TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_err() {
-            warn!("didn't init task-local region");
-        }
+        debug_assert!(TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok());
     } else {
         CURRENT_REGION.with(|c| c.set(region_id))
     }
