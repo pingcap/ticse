@@ -126,7 +126,6 @@ pub struct FileMeta {
 pub struct KvPairsWorkerCtx {
     pub key_comm_prefix: Vec<u8>,
     pub flushed_chunk_ids: HashMap<u64, u64>,
-
     pub l0_file_metas: Vec<FileMeta>,
     pub l1_file_metas: Vec<FileMeta>,
     pub duplicated_entries: Vec<DuplicateEntry>,
