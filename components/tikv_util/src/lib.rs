@@ -17,6 +17,7 @@ use std::{
     convert::AsRef,
     env, fs,
     fs::File,
+    future::Future,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
@@ -157,15 +158,32 @@ task_local! {
 
 pub fn set_current_region(region_id: u64) {
     if tokio::runtime::Handle::try_current().is_ok() {
-        TASK_CURRENT_REGION.with(|c| c.set(region_id))
+        if TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_err() {
+            warn!("didn't init task-local region");
+        }
     } else {
         CURRENT_REGION.with(|c| c.set(region_id))
     }
 }
 
+pub async fn init_task_local<F: Future>(f: F) -> F::Output {
+    TASK_CURRENT_REGION
+        .scope(std::cell::Cell::<u64>::new(0), f)
+        .await
+}
+
+pub fn init_task_local_sync<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    TASK_CURRENT_REGION.sync_scope(std::cell::Cell::<u64>::new(0), f)
+}
+
 pub fn get_current_region() -> u64 {
     if tokio::runtime::Handle::try_current().is_ok() {
-        TASK_CURRENT_REGION.with(|c| c.get())
+        TASK_CURRENT_REGION
+            .try_with(|c| c.get())
+            .unwrap_or_default()
     } else {
         CURRENT_REGION.with(|c| c.get())
     }

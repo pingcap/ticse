@@ -193,7 +193,7 @@ impl ReadPoolHandle {
                 }
                 running_tasks.inc();
                 let tracked = TrackedFuture::new(async move {
-                    f.await;
+                    tikv_util::init_task_local(f).await;
                     running_tasks.dec();
                 });
                 runtime.spawn(tracked);
