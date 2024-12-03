@@ -675,8 +675,6 @@ mod tests {
         let loaddata_checkpoint_msg = store.load_checkpoint_ctx();
         assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
         assert_eq!(entry, loaddata_checkpoint_msg.duplicated_entries[0]);
-
-        fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[test]
@@ -732,8 +730,6 @@ mod tests {
         // The file of task_id2 was not cleaned up because the wait time was not
         // reached.
         assert_eq!(true, store2.get_file_path().exists());
-
-        fs::remove_dir_all(checkpoint_dir).unwrap();
     }
 
     fn make_test_checkpoint_storage(
