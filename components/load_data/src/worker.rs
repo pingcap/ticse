@@ -21,7 +21,6 @@ use kvengine::{
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb};
 use rfengine::compress_lz4;
-use serde_derive::{Deserialize, Serialize};
 use tikv_util::{
     codec::bytes::decode_bytes,
     error, info,
@@ -32,7 +31,7 @@ use tikv_util::{
 };
 
 use crate::{
-    checkpoint::LocalFileCheckpointStorage,
+    checkpoint::{LocalFileCheckpointStorage, FileMeta},
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::LOAD_DATA_WRU_COST_COUNTER,
@@ -70,16 +69,6 @@ pub struct UnhandledFlushFile {
     pub file_idx: usize,
     pub key_comm_prefix: Vec<u8>,
     pub file_meta: FileMeta,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, Default, Eq, PartialEq)]
-#[serde(default)]
-pub struct FileMeta {
-    pub file_path: PathBuf,
-    pub kv_count: usize,
-    pub kv_size: usize,
-    pub first_key: Vec<u8>,
-    pub last_key: Vec<u8>,
 }
 
 pub struct KvPairsWorker {
@@ -1416,6 +1405,7 @@ impl BuildingWorker {
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
         let base_val_len = val_buf.len();
+        let prepend_keyspace_id = self.task_ctx.prepend_keyspace_id;
 
         self.ctx.runtime.spawn(async move {
             info!(
@@ -1429,6 +1419,7 @@ impl BuildingWorker {
                 ZSTD_COMPRESSION_LEVEL,
                 checksum_type,
                 encryption_key,
+                prepend_keyspace_id,
             );
             let mut entries = 0;
             let mut offset = 0;
@@ -1492,7 +1483,6 @@ impl BuildingWorker {
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let start = Instant::now();
         let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
-        let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let coarse_split_keys = gen_split_keys(
             &outer_key_prefix,
             &sst_metas,
@@ -1512,8 +1502,8 @@ impl BuildingWorker {
             let raw_start_key = decode_bytes(&mut encoded_start_key, false).unwrap();
             let mut encoded_end_key = coarse_split_keys[i + 1].as_slice();
             let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap();
-            let inner_start_key = InnerKey::from_outer_key(&raw_start_key, inner_key_off);
-            let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key, inner_key_off);
+            let inner_start_key = InnerKey::from_outer_key(&raw_start_key);
+            let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key);
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
             assert!(
                 !group_ssts.is_empty(),

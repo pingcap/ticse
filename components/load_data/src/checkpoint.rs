@@ -21,7 +21,6 @@ use crate::{
     kv::{DuplicateEntry, SstMeta},
     metrics::{remove_metrics, LOAD_DATA_TASK_STATE},
     task::TaskContext,
-    worker::FileMeta,
     Error,
 };
 
@@ -119,7 +118,6 @@ impl LoadDataWorkerState {
 pub struct KvPairsWorkerCtx {
     pub key_comm_prefix: Vec<u8>,
     pub flushed_chunk_ids: HashMap<u64, u64>,
-
     pub l0_file_metas: Vec<FileMeta>,
     pub l1_file_metas: Vec<FileMeta>,
     pub duplicated_entries: Vec<DuplicateEntry>,
@@ -169,6 +167,16 @@ pub struct LoadDataCheckpointCtx {
 pub struct LocalFileInfo {
     pub path: PathBuf,
     pub kv_count: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default, Eq, PartialEq)]
+#[serde(default)]
+pub struct FileMeta {
+    pub file_path: PathBuf,
+    pub kv_count: usize,
+    pub kv_size: usize,
+    pub first_key: Vec<u8>,
+    pub last_key: Vec<u8>,
 }
 
 impl LoadDataCheckpointCtx {
@@ -317,9 +325,9 @@ impl LocalFileCheckpointStorage {
     }
 
     pub fn clean_checkpoint_data(&self) {
-        let task_id = self.checkpoint_ctx.task_id.clone();
+        let task_id = &self.checkpoint_ctx.task_id;
         let file_path = self.get_file_path();
-        info!("{} remove checkpoint data {:?}", task_id, file_path);
+        info!("{} remove checkpoint data :{:?}", task_id, file_path);
         if let Err(err) = fs::remove_file(file_path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 error!("{} failed to delete checkpoint file: {}", task_id, err);
@@ -400,6 +408,11 @@ impl LocalFileCheckpointStorage {
         // Update local file infos.
         for local_file_info in local_file_infos {
             self.checkpoint_ctx.local_file_infos.push(local_file_info);
+            debug!(
+                "{} [checkpoint store] update local_file_infos {:?}",
+                self.checkpoint_ctx.task_id,
+                self.checkpoint_ctx.local_file_infos.clone()
+            );
         }
         self.checkpoint_ctx.key_comm_prefix = key_comm_prefix;
 
@@ -455,11 +468,23 @@ impl LocalFileCheckpointStorage {
         Ok(())
     }
 
+    pub fn print_log(&self) {
+        let cp = self.checkpoint_ctx.clone();
+        let duplicated_entries_size = cp.duplicated_entries.len();
+        debug!(
+            "{} [checkpoint store] checkpoint context: {:?}, duplicated_entries_size: {}, sst_metas.len(): {},",
+            self.checkpoint_ctx.task_id,
+            cp,
+            duplicated_entries_size,
+            cp.sst_metas.len()
+        );
+    }
+
     pub fn load_checkpoint_ctx(&self) -> LoadDataCheckpointCtx {
         let file_data = LocalFileCheckpointStorage::read_file(self.get_file_path());
         let checkpoint = LocalFileCheckpointStorage::binary_to_checkpoint(file_data.as_str());
         debug!(
-            "{} [checkpoint store] loaded checkpoint: {:?},",
+            "{} [checkpoint store] loaded checkpoint:{:?},",
             self.checkpoint_ctx.task_id, checkpoint
         );
         checkpoint
@@ -645,6 +670,7 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
+            prepend_keyspace_id: None,
         };
         let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
 
@@ -841,6 +867,7 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
+            prepend_keyspace_id: None,
         };
 
         let mut checkpoint = LoadDataCheckpointCtx::new(task_ctx);

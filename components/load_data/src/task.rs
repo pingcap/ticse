@@ -6,7 +6,6 @@ use std::{
     fs,
     io::Write,
     mem,
-    ops::Deref,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, RwLock},
     time::Duration,
@@ -62,8 +61,8 @@ const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
-const DEFAULT_ENABLE_CHECK_POINT: bool = false;
 const DEFAULT_WORKER_NUMS: usize = 1;
+const DEFAULT_ENABLE_CHECKPOINT: bool = false;
 
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 pub const FLUSH_FILE_CONCURRENCY: usize = 8;
@@ -202,7 +201,7 @@ impl Default for LoadDataConfig {
             sst_file_size: DEFAULT_SST_FILE_SIZE,
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
-            enable_checkpoint: DEFAULT_ENABLE_CHECK_POINT,
+            enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
             new_model: false,
@@ -243,6 +242,7 @@ pub struct TaskContext {
     pub inner_key_off: Option<usize>,
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
+    pub prepend_keyspace_id: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -403,7 +403,8 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_ctx: LoadDataCheckpointCtx,
-        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>,
+        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
+                                                                   * Option<keyspace_id>) */
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
@@ -441,6 +442,7 @@ impl LoadTaskWorker {
             LocalFileCheckpointStorage::new(check_point_ctx.clone(), context.dir.clone()).unwrap();
         if !check_point_ctx.get_is_recover() {
             check_point_store.flush_checkpoint_ctx().unwrap();
+            check_point_store.print_log();
         }
         let check_point_store_arc = Arc::new(Mutex::new(check_point_store));
 
@@ -557,6 +559,10 @@ impl LoadTaskWorker {
                 GET_SHARD_META_TIMEOUT,
             ))?;
             let snapshot = shard_meta.get_snapshot();
+            let mut prepend_keyspace_id = None;
+            if snapshot.inner_key_off == 0 {
+                prepend_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&snapshot.outer_start)
+            }
             self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
             self.task_ctx.outer_key_prefix =
                 first_key.slice(..snapshot.inner_key_off as usize).to_vec();
@@ -567,6 +573,7 @@ impl LoadTaskWorker {
                         .decrypt_encryption_key(&exported_key)
                         .unwrap()
                 });
+            self.task_ctx.prepend_keyspace_id = prepend_keyspace_id;
         }
         Ok(())
     }
@@ -1183,6 +1190,7 @@ impl LoadTaskWorker {
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
         let base_val_len = val_buf.len();
+        let prepend_keyspace_id = self.task_ctx.prepend_keyspace_id;
 
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", task_id, file_id);
@@ -1193,6 +1201,7 @@ impl LoadTaskWorker {
                 ZSTD_COMPRESSION_LEVEL,
                 checksum_type,
                 encryption_key,
+                prepend_keyspace_id,
             );
             let mut entries = 0;
             let mut offset = 0;
@@ -1346,7 +1355,6 @@ impl LoadTaskWorker {
         info!("{} start ingest", self.task_ctx.task_id);
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
-        let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let coarse_split_keys = gen_split_keys(
             &outer_key_prefix,
             &sst_metas,
@@ -1363,8 +1371,8 @@ impl LoadTaskWorker {
             let raw_start_key = decode_bytes(&mut encoded_start_key, false).unwrap();
             let mut encoded_end_key = coarse_split_keys[i + 1].as_slice();
             let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap();
-            let inner_start_key = InnerKey::from_outer_key(&raw_start_key, inner_key_off);
-            let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key, inner_key_off);
+            let inner_start_key = InnerKey::from_outer_key(&raw_start_key);
+            let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key);
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
             assert!(
                 !group_ssts.is_empty(),
@@ -1805,12 +1813,12 @@ pub fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
 
 pub fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -> Vec<SstMeta> {
     let position = ssts
-        .binary_search_by(|sst| sst.smallest.as_slice().cmp(start.deref()))
+        .binary_search_by(|sst| InnerKey::from_inner_buf(&sst.smallest).cmp(&start))
         .unwrap();
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
-        if !end.is_empty() && sst.smallest.as_slice() >= end.deref() {
+        if !end.is_empty() && InnerKey::from_inner_buf(&sst.smallest) >= end {
             break;
         }
         matched.push(sst.clone())

@@ -3,6 +3,7 @@
 use std::{
     default::Default,
     fs,
+    future::Future,
     ops::Deref,
     path::PathBuf,
     sync::{
@@ -18,7 +19,10 @@ use dashmap::DashMap;
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{box_err, config::ReadableDuration, time::Instant};
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
+use tokio::{
+    sync::{OwnedRwLockWriteGuard, RwLock},
+    task::JoinHandle,
+};
 
 use crate::{
     dfs,
@@ -106,10 +110,10 @@ pub enum WorkerPool {
 }
 
 impl WorkerPool {
-    pub fn handle(&self) -> &tokio::runtime::Handle {
+    pub fn handle(&self) -> WorkerPoolHandle {
         match self {
-            WorkerPool::Pool(pool) => pool.handle(),
-            WorkerPool::Handle(handle) => handle,
+            WorkerPool::Pool(pool) => WorkerPoolHandle::new(pool.handle().clone()),
+            WorkerPool::Handle(handle) => WorkerPoolHandle::new(handle.clone()),
         }
     }
 }
@@ -128,6 +132,34 @@ pub fn with_pool_size(pool_size: usize) -> WorkerPool {
 
 pub fn with_pool_handle(handle: tokio::runtime::Handle) -> WorkerPool {
     WorkerPool::Handle(handle)
+}
+
+#[derive(Clone)]
+pub struct WorkerPoolHandle {
+    handle: tokio::runtime::Handle,
+}
+
+impl WorkerPoolHandle {
+    fn new(handle: tokio::runtime::Handle) -> Self {
+        Self { handle }
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle.spawn(tikv_util::init_task_local(future))
+    }
+
+    pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.handle
+            .spawn_blocking(move || tikv_util::init_task_local_sync(func))
+    }
 }
 
 // Memory based if `local_path` is None.
@@ -212,7 +244,7 @@ impl TxnChunkManagerCore {
         Ok(())
     }
 
-    pub fn worker_pool(&self) -> &tokio::runtime::Handle {
+    pub fn worker_pool(&self) -> WorkerPoolHandle {
         self.worker_pool.handle()
     }
 
@@ -544,7 +576,7 @@ mod tests {
     use super::*;
     use crate::{
         dfs::InMemFs,
-        table::{sstable::BlockCacheType, NoPrefixKey, TxnChunkBuilder, OP_PUT},
+        table::{sstable::BlockCacheType, InnerKey, TxnChunkBuilder, OP_PUT},
     };
 
     #[rstest]
@@ -567,7 +599,11 @@ mod tests {
             let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, true);
             for i in 0..100 {
                 let key = format!("{:02}/{:02}", chunk_id, i);
-                chunk_builder.add_entry(NoPrefixKey(key.as_bytes()), OP_PUT, key.as_bytes());
+                chunk_builder.add_entry(
+                    InnerKey::from_outer_key(key.as_bytes()),
+                    OP_PUT,
+                    key.as_bytes(),
+                );
             }
             let mut buf = vec![];
             chunk_builder.finish(&mut buf);
