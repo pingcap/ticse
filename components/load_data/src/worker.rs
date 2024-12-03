@@ -1057,8 +1057,8 @@ fn read_batch(
 
 pub enum BuildingWorkerMsg {
     BuildAndIngest {
-        first_key: Vec<u8>,
-        last_key: Vec<u8>,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
         file_metas: Vec<FileMeta>,
         compression_type: u8,
         cb: Box<dyn FnOnce(Vec<DuplicateEntry>) + Send>,
@@ -1133,12 +1133,12 @@ impl BuildingWorker {
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 BuildingWorkerMsg::BuildAndIngest {
-                    first_key,
-                    last_key,
+                    start_key,
+                    end_key,
                     file_metas,
                     compression_type,
                     cb,
-                } => match self.build(file_metas, first_key, last_key, compression_type) {
+                } => match self.build(file_metas, start_key, end_key, compression_type) {
                     Ok(dup_entries) => {
                         cb(dup_entries);
                     }
@@ -1164,8 +1164,8 @@ impl BuildingWorker {
     fn build(
         &mut self,
         file_metas: Vec<FileMeta>,
-        first_key: Vec<u8>,
-        last_key: Vec<u8>,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
         compression_type: u8,
     ) -> Result<Vec<DuplicateEntry>> {
         if self.scheduler.is_canceled() || self.scheduler.is_finished() {
@@ -1195,7 +1195,7 @@ impl BuildingWorker {
         }
 
         if self.sst_metas.is_empty() {
-            self.build_sst(file_metas, first_key, last_key, compression_type)?;
+            self.build_sst(file_metas, start_key, end_key, compression_type)?;
         }
 
         if self.scheduler.is_canceled() {
@@ -1268,12 +1268,12 @@ impl BuildingWorker {
     fn build_sst(
         &mut self,
         file_metas: Vec<FileMeta>,
-        first_key: Vec<u8>,
-        last_key: Vec<u8>,
+        start_key: Vec<u8>,
+        end_key: Vec<u8>,
         compression_type: u8,
     ) -> Result<()> {
         let task_ctx = self.task_ctx.clone();
-        let readers = build_readers(task_ctx, file_metas, first_key, last_key);
+        let readers = build_readers(task_ctx, file_metas, start_key, end_key);
 
         info!(
             "{} worker-{} start to build sst with key common prefix {:?}",

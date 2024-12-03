@@ -1,9 +1,8 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashMap, HashSet},
-    mem,
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -443,40 +442,38 @@ impl Dispatcher {
             });
         }
 
-        let mut total_kv_size = 0;
-        for file_meta in &file_metas {
-            total_kv_size += file_meta.kv_size;
-        }
-        let ranges_group_size = total_kv_size / self.worker_nums as usize;
-
-        let mut ranges_splitter = RangesSplitter::new(file_metas, ranges_group_size);
+        let ranges_splitter = RangesSplitter::new(file_metas, self.worker_nums as usize);
         let mut futs = Vec::with_capacity(self.worker_nums as usize);
+        let mut ranges_groups = ranges_splitter.split_ranges_groups();
         for worker_id in 0..self.worker_nums {
-            let (first_key, last_key, file_metas) = ranges_splitter.split_one_ranges_group();
+            if ranges_groups.is_empty() {
+                break;
+            }
+
+            let group = ranges_groups.pop().unwrap();
+            let (start_key, end_key, file_metas) = (group.start_key, group.end_key, group.ranges);
             info!(
-                "{} dispatcher splits one group for worker-{}, first_key: {:?}, last_key: {:?}, file metas: {}",
+                "{} dispatcher splits one group for worker-{}, start_key: {:?}, end_key: {:?}, file metas: {}",
                 self.task_ctx.task_id,
                 worker_id,
-                first_key,
-                last_key,
+                start_key,
+                end_key,
                 file_metas.len()
             );
-
             let (cb, fut) = tikv_util::future::paired_future_callback();
             futs.push(fut);
             self.building_worker_senders
                 .get(&worker_id)
                 .unwrap()
                 .send(BuildingWorkerMsg::BuildAndIngest {
-                    first_key,
-                    last_key,
+                    start_key,
+                    end_key,
                     file_metas,
                     compression_type,
                     cb,
                 })
                 .unwrap();
         }
-        assert!(ranges_splitter.is_empty());
 
         let mut dup_entries = vec![];
         for fut in futs {
@@ -487,114 +484,20 @@ impl Dispatcher {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
-struct HeapElem {
-    key: Vec<u8>,
-    file_meta: FileMeta,
-}
-
-impl Ord for HeapElem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.key.cmp(&other.key)
-    }
-}
-
-impl PartialOrd for HeapElem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-struct RangesSplitter {
-    ranges_heap: BinaryHeap<Reverse<HeapElem>>,
-    active_ranges_heap: BinaryHeap<Reverse<HeapElem>>,
-    ranges_group_size: usize,
-    cur_group_size: usize,
-    last_first_key: Vec<u8>,
-}
-
-impl RangesSplitter {
-    fn new(file_metas: Vec<FileMeta>, ranges_group_size: usize) -> RangesSplitter {
-        Self {
-            ranges_heap: BinaryHeap::from(
-                file_metas
-                    .into_iter()
-                    .map(|file_meta| {
-                        Reverse(HeapElem {
-                            key: file_meta.first_key.clone(),
-                            file_meta,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-            active_ranges_heap: BinaryHeap::default(),
-            ranges_group_size,
-            cur_group_size: 0,
-            last_first_key: vec![],
-        }
-    }
-
-    fn split_one_ranges_group(&mut self) -> (Vec<u8>, Vec<u8>, Vec<FileMeta>) {
-        while let Some(heap_elem) = self.ranges_heap.pop() {
-            let last_first_key = heap_elem.0.key;
-            let file_meta = heap_elem.0.file_meta;
-
-            self.cur_group_size += file_meta.kv_size;
-            self.active_ranges_heap.push(Reverse(HeapElem {
-                key: file_meta.last_key.clone(),
-                file_meta,
-            }));
-
-            if self.cur_group_size > self.ranges_group_size {
-                let ranges_group: Vec<FileMeta> = self
-                    .active_ranges_heap
-                    .clone()
-                    .into_vec()
-                    .into_iter()
-                    .map(|heap_elem| heap_elem.0.file_meta)
-                    .collect();
-                while let Some(heap_elem) = self.active_ranges_heap.peek() {
-                    if heap_elem.0.key < last_first_key {
-                        self.active_ranges_heap.pop().unwrap();
-                        continue;
-                    }
-                    break;
-                }
-                let first_key = mem::take(&mut self.last_first_key);
-                self.last_first_key = last_first_key.clone();
-                self.cur_group_size = 0;
-                return (first_key, last_first_key, ranges_group);
-            }
-        }
-        let ranges_group: Vec<FileMeta> = self
-            .active_ranges_heap
-            .drain()
-            .map(|heap_elem| heap_elem.0.file_meta)
-            .collect();
-        (mem::take(&mut self.last_first_key), vec![], ranges_group)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.ranges_heap.is_empty() && self.active_ranges_heap.is_empty()
-    }
-}
-
-#[derive(Eq, PartialEq, Debug)]
+#[derive(Debug)]
 struct RangesGroup {
     ranges: Vec<FileMeta>,
     start_key: Vec<u8>,
     end_key: Vec<u8>,
 }
 
-#[allow(dead_code)]
-struct RangesSplitterV2 {
+struct RangesSplitter {
     group_num: usize,
     file_metas: Vec<FileMeta>,
 }
 
-#[allow(dead_code)]
-impl RangesSplitterV2 {
-    fn new(mut file_metas: Vec<FileMeta>, group_num: usize) -> RangesSplitterV2 {
+impl RangesSplitter {
+    fn new(mut file_metas: Vec<FileMeta>, group_num: usize) -> RangesSplitter {
         file_metas.sort_by(|a, b| a.first_key.cmp(&b.first_key));
         Self {
             group_num,
@@ -681,7 +584,7 @@ mod tests {
         )| {
             let mut rng = thread_rng();
             let group_num: usize = rng.gen_range(4..16);
-            let splitter = RangesSplitterV2::new(file_metas.clone(), group_num);
+            let splitter = RangesSplitter::new(file_metas.clone(), group_num);
             let groups = splitter.split_ranges_groups();
 
             prop_assert!(groups.len() <= group_num);

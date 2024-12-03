@@ -169,7 +169,7 @@ pub struct LocalFileInfo {
     pub kv_count: usize,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct FileMeta {
     pub file_path: PathBuf,
