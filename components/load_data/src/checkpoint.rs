@@ -317,7 +317,8 @@ impl LocalFileCheckpointStorage {
         file.write_all(content)?;
         file.flush()?;
 
-        fs::rename(tmp_file, self.get_file_path())
+        fs::rename(tmp_file, self.get_file_path())?;
+        Ok(())
     }
 
     pub fn clean_checkpoint_data(&self) {
