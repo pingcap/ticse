@@ -27,6 +27,7 @@ JEPSEN_TXNS_THRESHOLD=100
 LOAD_DATA_TASK_TIMEOUT_SEC=60
 
 UNIQUE_WORKLOAD=0
+COLUMNAR_WORKLOAD=0
 
 OPTIMISTIC_TXN_ONLY=0
 PREPARE_ONLY=0
@@ -80,6 +81,9 @@ while [ $# -gt 0 ]; do
     --unique-workload)
         UNIQUE_WORKLOAD=1
         ;;
+    --columnar-workload)
+        COLUMNAR_WORKLOAD=1
+        ;;
     --prepare-only)
         PREPARE_ONLY=1
         ;;
@@ -113,6 +117,7 @@ export JEPSEN_TXNS_THRESHOLD
 export LOAD_DATA_TASK_TIMEOUT_SEC
 
 export UNIQUE_WORKLOAD
+export COLUMNAR_WORKLOAD
 
 export PREPARE_ONLY
 

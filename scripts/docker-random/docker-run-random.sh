@@ -14,7 +14,7 @@ TMP_PATH=""
 LOG_PATH=""
 PATH_SUFFIX=""
 TESTNAME="all"
-TIDB_VERSION="v7.1.0"
+TIDB_VERSION="v7.5.0"
 REBUILD_IMAGE=1
 declare -a RUN_ARGS
 RUN_ARGS=()
@@ -105,6 +105,9 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--unique-workload)
 		RUN_ARGS+=("--unique-workload")
+		;;
+	--columnar-workload)
+		RUN_ARGS+=("--columnar-workload")
 		;;
 	--prepare-only)
 		RUN_ARGS+=("--prepare-only")
