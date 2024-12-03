@@ -562,8 +562,8 @@ mod tests {
         let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
 
         let data_dir = TempDir::new().unwrap();
-        let path = data_dir.into_path();
-        let mut store = LocalFileCheckpointStorage::new(checkpoint, path.clone()).unwrap();
+        let mut store =
+            LocalFileCheckpointStorage::new(checkpoint, data_dir.path().to_owned()).unwrap();
         store.flush_checkpoint_ctx_with_state(expect_state).unwrap();
         let loaddata_checkpoint_msg = store.load_checkpoint_ctx();
         let res_task_id = loaddata_checkpoint_msg.task_id;
@@ -675,8 +675,6 @@ mod tests {
         let loaddata_checkpoint_msg = store.load_checkpoint_ctx();
         assert_eq!(sst_meta, loaddata_checkpoint_msg.sst_metas[0]);
         assert_eq!(entry, loaddata_checkpoint_msg.duplicated_entries[0]);
-
-        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -709,11 +707,11 @@ mod tests {
     #[test]
     fn test_clean_file() {
         let checkpoint_dir = TempDir::new().unwrap();
-        let path = checkpoint_dir.into_path();
+        let path = checkpoint_dir.path();
         let cancelled_task_checkpoint_file_expire_sec = 1;
 
         let task_id1 = "task_id_001".to_string();
-        let store1 = make_test_checkpoint_storage(path.clone(), task_id1);
+        let store1 = make_test_checkpoint_storage(path.to_owned(), task_id1);
 
         // Sleep a while, wait file update time exceeds the expected wait time.
         std::thread::sleep(Duration::from_secs(
@@ -723,17 +721,15 @@ mod tests {
         // The file corresponding to path2 did not pass the wait time and was not
         // cleaned
         let task_id2 = "task_id_002".to_string();
-        let store2 = make_test_checkpoint_storage(path.clone(), task_id2);
+        let store2 = make_test_checkpoint_storage(path.to_owned(), task_id2);
 
-        try_clean_checkpoint_files(path.clone(), cancelled_task_checkpoint_file_expire_sec);
+        try_clean_checkpoint_files(path.to_owned(), cancelled_task_checkpoint_file_expire_sec);
 
         // The file of task_id1 should be deleted.
         assert_eq!(false, store1.get_file_path().exists());
         // The file of task_id2 was not cleaned up because the wait time was not
         // reached.
         assert_eq!(true, store2.get_file_path().exists());
-
-        fs::remove_dir_all(path).unwrap();
     }
 
     fn make_test_checkpoint_storage(
