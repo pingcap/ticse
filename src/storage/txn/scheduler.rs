@@ -566,54 +566,53 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         deadline: Deadline,
     ) {
         let sched = self.clone();
-        self.inner
-            .worker_pool
-            .spawn(
-                async move {
-                    match unsafe {
-                        with_tls_engine(|engine: &mut E| engine.precheck_write_with_ctx(&cmd_ctx))
-                    } {
-                        // Precheck failed, try to return err early.
-                        Err(e) => {
-                            let cb = sched.inner.try_own_and_take_cb(cid);
-                            // The task is not processing or finished currently. It's safe
-                            // to response early here. In the future, the task will be waked up
-                            // and it will finished with DeadlineExceeded error.
-                            // As the cb is taken here, it will not be executed anymore.
-                            if let Some(cb) = cb {
-                                let pr = ProcessResult::Failed {
-                                    err: StorageError::from(e),
-                                };
-                                Self::early_response(
-                                    cid,
-                                    cb,
-                                    pr,
-                                    tag,
-                                    CommandStageKind::precheck_write_err,
-                                );
-                            }
-                        }
-                        Ok(()) => {
-                            SCHED_STAGE_COUNTER_VEC.get(tag).precheck_write_ok.inc();
-                            // Check deadline in background.
-                            GLOBAL_TIMER_HANDLE
-                                .delay(deadline.to_std_instant())
-                                .compat()
-                                .await
-                                .unwrap();
-                            let cb = sched.inner.try_own_and_take_cb(cid);
-                            if let Some(cb) = cb {
-                                cb.execute(ProcessResult::Failed {
-                                    err: StorageErrorInner::DeadlineExceeded.into(),
-                                })
-                            }
+        let pool = self.get_sched_pool();
+        pool.spawn(
+            async move {
+                match unsafe {
+                    with_tls_engine(|engine: &mut E| engine.precheck_write_with_ctx(&cmd_ctx))
+                } {
+                    // Precheck failed, try to return err early.
+                    Err(e) => {
+                        let cb = sched.inner.try_own_and_take_cb(cid);
+                        // The task is not processing or finished currently. It's safe
+                        // to response early here. In the future, the task will be waked up
+                        // and it will finished with DeadlineExceeded error.
+                        // As the cb is taken here, it will not be executed anymore.
+                        if let Some(cb) = cb {
+                            let pr = ProcessResult::Failed {
+                                err: StorageError::from(e),
+                            };
+                            Self::early_response(
+                                cid,
+                                cb,
+                                pr,
+                                tag,
+                                CommandStageKind::precheck_write_err,
+                            );
                         }
                     }
-                },
-                CommandPri::High,
-                cid,
-            )
-            .unwrap();
+                    Ok(()) => {
+                        SCHED_STAGE_COUNTER_VEC.get(tag).precheck_write_ok.inc();
+                        // Check deadline in background.
+                        GLOBAL_TIMER_HANDLE
+                            .delay(deadline.to_std_instant())
+                            .compat()
+                            .await
+                            .unwrap();
+                        let cb = sched.inner.try_own_and_take_cb(cid);
+                        if let Some(cb) = cb {
+                            cb.execute(ProcessResult::Failed {
+                                err: StorageErrorInner::DeadlineExceeded.into(),
+                            })
+                        }
+                    }
+                }
+            },
+            CommandPri::High,
+            cid,
+        )
+        .unwrap();
     }
 
     /// Tries to acquire all the necessary latches. If all the necessary latches
@@ -678,85 +677,81 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched = self.clone();
         let pri = task.cmd.priority();
         let cid = task.cid;
-        self.inner
-            .worker_pool
-            .spawn(
-                async move {
-                    fail_point!("scheduler_start_execute");
-                    if sched.check_task_deadline_exceeded(&task) {
-                        return;
-                    }
+        let pool = self.get_sched_pool();
+        pool.spawn(
+            async move {
+                fail_point!("scheduler_start_execute");
+                if sched.check_task_deadline_exceeded(&task) {
+                    return;
+                }
 
-                    let tag = task.cmd.tag();
-                    SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
+                let tag = task.cmd.tag();
+                SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
 
-                    if !task.cmd.readonly() {
-                        // TiDB may incorrectly set `replica_read` to true when retrying even for
-                        // write commands. So we fix the flags here.
-                        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1211.
-                        let ctx = task.cmd.ctx_mut();
-                        ctx.set_replica_read(false);
-                        ctx.set_stale_read(false);
-                    }
+                if !task.cmd.readonly() {
+                    // TiDB may incorrectly set `replica_read` to true when retrying even for
+                    // write commands. So we fix the flags here.
+                    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1211.
+                    let ctx = task.cmd.ctx_mut();
+                    ctx.set_replica_read(false);
+                    ctx.set_stale_read(false);
+                }
 
-                    let mut snap_ctx = SnapContext {
-                        pb_ctx: task.cmd.ctx(),
-                        ..Default::default()
-                    };
-                    if matches!(
-                        task.cmd,
-                        Command::FlashbackToVersionReadPhase { .. }
-                            | Command::FlashbackToVersion { .. }
-                    ) {
-                        snap_ctx.for_flashback = true;
-                    }
-                    // The program is currently in scheduler worker threads.
-                    // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
-                    match unsafe {
-                        with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx))
-                    }
+                let mut snap_ctx = SnapContext {
+                    pb_ctx: task.cmd.ctx(),
+                    ..Default::default()
+                };
+                if matches!(
+                    task.cmd,
+                    Command::FlashbackToVersionReadPhase { .. }
+                        | Command::FlashbackToVersion { .. }
+                ) {
+                    snap_ctx.for_flashback = true;
+                }
+                // The program is currently in scheduler worker threads.
+                // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
+                match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
                     .await
-                    {
-                        Ok(snapshot) => {
-                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
-                            let term = snapshot.ext().get_term();
-                            let extra_op = snapshot.ext().get_txn_extra_op();
-                            if !sched
-                                .inner
-                                .get_task_slot(task.cid)
-                                .get(&task.cid)
-                                .unwrap()
-                                .try_own()
-                            {
-                                sched
-                                    .finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
-                                return;
-                            }
-
-                            if let Some(term) = term {
-                                task.cmd.ctx_mut().set_term(term.get());
-                            }
-                            task.extra_op = extra_op;
-
-                            debug!(
-                                "process cmd with snapshot";
-                                "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op,
-                                "trakcer" => ?task.tracker
-                            );
-                            sched.process(snapshot, task).await;
+                {
+                    Ok(snapshot) => {
+                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                        let term = snapshot.ext().get_term();
+                        let extra_op = snapshot.ext().get_txn_extra_op();
+                        if !sched
+                            .inner
+                            .get_task_slot(task.cid)
+                            .get(&task.cid)
+                            .unwrap()
+                            .try_own()
+                        {
+                            sched.finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
+                            return;
                         }
-                        Err(err) => {
-                            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                            debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
-                            sched.finish_with_err(task.cid, Error::from(err));
+                        if let Some(term) = term {
+                            task.cmd.ctx_mut().set_term(term.get());
                         }
+                        task.extra_op = extra_op;
+
+                        debug!(
+                            "process cmd with snapshot";
+                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op,
+                            "trakcer" => ?task.tracker
+                        );
+                        sched.process(snapshot, task).await;
                     }
-                },
-                pri,
-                cid,
-            )
-            .unwrap();
+                    Err(err) => {
+                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+
+                        debug!("get snapshot failed"; "cid" => task.cid, "err" => ?err);
+                        sched.finish_with_err(task.cid, Error::from(err));
+                    }
+                }
+            },
+            pri,
+            cid,
+        )
+        .unwrap();
     }
 
     /// Calls the callback with an error.
@@ -1001,51 +996,50 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         delayed_wake_up_futures: impl IntoIterator<Item = DelayedNotifyAllFuture> + Send + 'static,
     ) {
         let self1 = self.clone();
-        self.inner
-            .worker_pool
-            .spawn(
-                async move {
-                    for (lock_info, released_lock) in legacy_wake_up_list {
-                        let cb = lock_info.key_cb.unwrap().into_inner();
-                        let e = StorageError::from(Error::from(MvccError::from(
-                            MvccErrorInner::WriteConflict {
-                                start_ts: lock_info.parameters.start_ts,
-                                conflict_start_ts: released_lock.start_ts,
-                                conflict_commit_ts: released_lock.commit_ts,
-                                key: released_lock.key.into_raw().unwrap(),
-                                primary: lock_info.parameters.primary,
-                                reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
-                            },
-                        )));
-                        cb(Err(e.into()), false);
-                    }
+        let pool = self.get_sched_pool();
+        pool.spawn(
+            async move {
+                for (lock_info, released_lock) in legacy_wake_up_list {
+                    let cb = lock_info.key_cb.unwrap().into_inner();
+                    let e = StorageError::from(Error::from(MvccError::from(
+                        MvccErrorInner::WriteConflict {
+                            start_ts: lock_info.parameters.start_ts,
+                            conflict_start_ts: released_lock.start_ts,
+                            conflict_commit_ts: released_lock.commit_ts,
+                            key: released_lock.key.into_raw().unwrap(),
+                            primary: lock_info.parameters.primary,
+                            reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
+                        },
+                    )));
+                    cb(Err(e.into()), false);
+                }
 
-                    for f in delayed_wake_up_futures {
-                        let self2 = self1.clone();
-                        self1
-                            .inner
-                            .worker_pool
-                            .spawn(
-                                async move {
-                                    let res = f.await;
-                                    if let Some(resumable_lock_wait_entry) = res {
-                                        self2.schedule_awakened_pessimistic_locks(
-                                            None,
-                                            None,
-                                            smallvec![resumable_lock_wait_entry],
-                                        );
-                                    }
-                                },
-                                CommandPri::High,
-                                0,
-                            )
-                            .unwrap();
-                    }
-                },
-                CommandPri::High,
-                0,
-            )
-            .unwrap();
+                for f in delayed_wake_up_futures {
+                    let self2 = self1.clone();
+                    self1
+                        .inner
+                        .worker_pool
+                        .spawn(
+                            async move {
+                                let res = f.await;
+                                if let Some(resumable_lock_wait_entry) = res {
+                                    self2.schedule_awakened_pessimistic_locks(
+                                        None,
+                                        None,
+                                        smallvec![resumable_lock_wait_entry],
+                                    );
+                                }
+                            },
+                            CommandPri::High,
+                            0,
+                        )
+                        .unwrap();
+                }
+            },
+            CommandPri::High,
+            0,
+        )
+        .unwrap();
     }
 
     fn is_undetermined_error(_e: &tikv_kv::Error) -> bool {
