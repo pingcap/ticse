@@ -112,6 +112,8 @@ impl IaManager {
             "small queue must be in memory"
         );
 
+        info!("create IA manager"; "opts" => ?opts);
+
         let main_store = new_local_store(
             opts.main_queue
                 .path
