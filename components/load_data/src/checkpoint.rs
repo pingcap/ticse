@@ -317,8 +317,7 @@ impl LocalFileCheckpointStorage {
         file.write_all(content)?;
         file.flush()?;
 
-        fs::rename(tmp_file, self.get_file_path())?;
-        Ok(())
+        fs::rename(tmp_file, self.get_file_path())
     }
 
     pub fn clean_checkpoint_data(&self) {
@@ -335,8 +334,7 @@ impl LocalFileCheckpointStorage {
     pub fn update_cancel_and_errmsg(&mut self, canceled: bool, errmsg: String) -> Result<()> {
         self.checkpoint_ctx.canceled = canceled;
         self.checkpoint_ctx.error = errmsg;
-        self.flush_checkpoint_ctx()?;
-        Ok(())
+        self.flush_checkpoint_ctx()
     }
 
     fn get_file_path(&self) -> PathBuf {
@@ -568,8 +566,7 @@ impl LocalFileCheckpointStorage {
     pub fn set_ingested(&mut self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
         self.checkpoint_ctx.duplicated_entries = duplicated_entries;
         self.checkpoint_ctx.state = LoadDataWorkerState::IngestedSst;
-        self.flush_checkpoint_ctx()?;
-        Ok(())
+        self.flush_checkpoint_ctx()
     }
 }
 
