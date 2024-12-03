@@ -4,6 +4,7 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     fs,
+    fs::File,
     io::Write,
     mem,
     path::PathBuf,
@@ -868,11 +869,7 @@ impl KvPairsWorker {
 }
 
 #[allow(dead_code)]
-fn flush_l1_file_to_local(
-    batches: Vec<Vec<u8>>,
-    task_ctx: TaskContext,
-    path: PathBuf,
-) -> Result<()> {
+fn new_file_writer(task_ctx: TaskContext, path: PathBuf) -> Result<EncrypterWriter<File>> {
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -892,7 +889,16 @@ fn flush_l1_file_to_local(
     } else {
         (EncryptionMethod::Plaintext, "".as_bytes())
     };
-    let mut writer = EncrypterWriter::new(file, method, key, iv).unwrap();
+    Ok(EncrypterWriter::new(file, method, key, iv).unwrap())
+}
+
+#[allow(dead_code)]
+fn flush_l1_file_to_local(
+    batches: Vec<Vec<u8>>,
+    task_ctx: TaskContext,
+    path: PathBuf,
+) -> Result<()> {
+    let mut writer = new_file_writer(task_ctx, path)?;
     let mut compressed_buf = vec![];
     for batch in &batches {
         let compressed_size = compress_lz4(batch, &mut compressed_buf)? as u32;
@@ -923,29 +929,10 @@ fn flush_l0_file_to_local(
     let last_key = kv_pairs.last().unwrap().key.to_vec();
     let key_comm_prefix = get_common_prefix(&first_key, &last_key);
 
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .read(true)
-        .open(path.as_path())?;
+    let mut writer = new_file_writer(task_ctx, path)?;
+    let mut kv_size = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
     let mut compressed_buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
-    let iv = if task_ctx.encryption_key.is_some() {
-        let mut iv_buf = Vec::with_capacity(16);
-        iv_buf.put_u64(task_ctx.start_ts);
-        iv_buf.put_u64(task_ctx.commit_ts);
-        Iv::from_slice(&iv_buf).unwrap()
-    } else {
-        Iv::Empty
-    };
-    let (method, key) = if let Some(key) = &task_ctx.encryption_key {
-        (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
-    } else {
-        (EncryptionMethod::Plaintext, "".as_bytes())
-    };
-    let mut writer = EncrypterWriter::new(file, method, key, iv).unwrap();
-    let mut kv_size = 0;
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
         buf.extend_from_slice(pair.key.chunk());
@@ -977,7 +964,7 @@ fn flush_l0_file_to_local(
 fn build_readers(task_ctx: TaskContext, file_metas: Vec<FileMeta>) -> Vec<KvPairsReader> {
     let mut readers = Vec::with_capacity(file_metas.len());
     for file_meta in file_metas {
-        let file = fs::File::open(file_meta.file_path).unwrap();
+        let file = File::open(file_meta.file_path).unwrap();
         let (method, key) = if let Some(key) = &task_ctx.encryption_key {
             (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
         } else {
