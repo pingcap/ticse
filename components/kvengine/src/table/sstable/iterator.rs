@@ -4,6 +4,7 @@ use std::{fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
+use log_wrappers::Value as LogValue;
 
 use super::SsTable;
 use crate::table::{
@@ -38,7 +39,7 @@ impl fmt::Debug for BlockIterator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockIterator")
             .field("num_entries", &self.num_entries)
-            .field("b", &hex::encode_upper(&self.b))
+            .field("b", &LogValue::value(&self.b))
             .field("idx", &self.idx)
             .field("err", &self.err)
             .field("diff_key_addr", &self.diff_key_addr)
