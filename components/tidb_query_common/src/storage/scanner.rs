@@ -135,6 +135,19 @@ impl Debug for IndexedKvPair {
     }
 }
 
+/// These macros helps to use existed sync codes when IA is not enabled.
+///
+/// TODO: remove the macros and always use async methods.
+///
+/// `try_sync(storage, get, (key))` will generate:
+///
+/// ```text
+/// if storage.is_sync() {
+///     storage.get(key)
+/// } else {
+///     storage.get_async(key).await
+/// }
+/// ```
 macro_rules! try_sync {
     ($expr:expr, $fn:ident) => {{
         if $expr.is_sync() {

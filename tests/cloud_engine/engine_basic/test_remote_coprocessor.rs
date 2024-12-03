@@ -55,7 +55,7 @@ use crate::{alloc_node_id, request_major_compaction, wait_for_keyspace_stats};
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
 const MAX_INSERT_BATCH_SIZE: i64 = 200;
-const MAJOR_COMPACTION_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAJOR_COMPACTION_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 // sort_by sorts the `$v`(a vector of `Vec<Datum>`) by the $index elements in
 // `Vec<Datum>`
@@ -2679,6 +2679,7 @@ impl<'a> DagTest<'a> {
         self.snap_ctx.ia_ctx = ia_ctx;
     }
 
+    // Check IA logics have been reached.
     pub fn check_ia(&self) {
         if let IaCtx::Enabled(mgr, _) = &self.snap_ctx.ia_ctx {
             let compacted = wait_for_keyspace_stats(

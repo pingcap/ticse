@@ -8332,7 +8332,6 @@ dependencies = [
  "libc 0.2.161",
  "load_data",
  "log_wrappers",
- "maybe-async",
  "more-asserts",
  "native_br",
  "online_config",

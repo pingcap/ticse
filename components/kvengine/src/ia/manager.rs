@@ -111,7 +111,6 @@ impl IaManager {
         );
 
         info!("create IA manager"; "opts" => ?opts);
-
         let main_store = new_local_store(opts.main_queue.path);
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {

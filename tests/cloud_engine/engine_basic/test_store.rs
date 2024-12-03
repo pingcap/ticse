@@ -8,6 +8,8 @@ use tikv_util::debug;
 
 use crate::engine_basic::test_remote_coprocessor::{DagTest, ProductTable, Txn};
 
+// TODO: move storage relevant test cases from `mod.rs` to here.
+
 #[rstest]
 #[case(false)]
 #[case::ia(true)]

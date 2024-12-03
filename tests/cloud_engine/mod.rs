@@ -122,6 +122,64 @@ pub(crate) async fn request_major_compact_on_store(
     hyper::body::to_bytes(resp.into_body()).await.unwrap();
 }
 
+pub(crate) fn i_to_key_with_keyspace(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
+    move |i: usize| -> Vec<u8> {
+        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        key.extend(format!("tkey{:08}", i).into_bytes());
+        key
+    }
+}
+
+pub(crate) fn i_to_val_with_size(size: usize) -> impl Fn(usize) -> Vec<u8> {
+    move |i: usize| -> Vec<u8> { format!("{:0size$}", i, size = size).into_bytes() }
+}
+
+pub(crate) fn new_destroy_range_req(prefix: &[u8]) -> UnsafeDestroyRangeRequest {
+    let mut req = UnsafeDestroyRangeRequest::default();
+    let mut end_key = prefix.to_vec();
+    convert_to_prefix_next(&mut end_key);
+    req.set_start_key(prefix.to_vec());
+    req.set_end_key(end_key);
+    req
+}
+
+pub(crate) fn destroy_range(client: &mut ClusterClient, store_id: u64, prefix: &[u8]) {
+    let req = new_destroy_range_req(prefix);
+    let kv_client = client.get_kv_client(store_id);
+    let resp = kv_client.unsafe_destroy_range(&req).unwrap();
+    assert!(resp.get_error().is_empty(), "{:?}", resp.get_error());
+    assert!(!resp.has_region_error());
+}
+
+pub(crate) async fn request_dump_snapshot_on_store(
+    store: &Store,
+    shard_id: u64,
+    shard_ver: u64,
+    start_ts: u64,
+) -> Bytes {
+    let uri = Uri::from_str(&format!(
+        "http://{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}",
+        &store.status_address, shard_id, start_ts, shard_ver,
+    ))
+    .unwrap();
+    let req = Request::get(uri).body(Body::empty()).unwrap();
+    let client = hyper::Client::new();
+    let resp: http::Response<Body> = client.request(req).await.unwrap();
+    assert!(
+        resp.status().is_success(),
+        "{:?}",
+        hyper::body::to_bytes(resp.into_body()).await.unwrap()
+    );
+    hyper::body::to_bytes(resp.into_body()).await.unwrap()
+}
+
+pub(crate) fn new_security_config() -> SecurityConfig {
+    let mut conf = SecurityConfig::default();
+    conf.master_key.vendor = "test".to_string();
+    conf.master_key.key_id = "random".to_string();
+    conf
+}
+
 pub(crate) fn request_major_compaction(
     runtime: &Runtime,
     pd_client: &TestPdClient,
@@ -194,62 +252,4 @@ fn wait_for_keyspace_stats(
         }
     }
     Ok(())
-}
-
-pub(crate) fn i_to_key_with_keyspace(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
-    move |i: usize| -> Vec<u8> {
-        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        key.extend(format!("tkey{:08}", i).into_bytes());
-        key
-    }
-}
-
-pub(crate) fn i_to_val_with_size(size: usize) -> impl Fn(usize) -> Vec<u8> {
-    move |i: usize| -> Vec<u8> { format!("{:0size$}", i, size = size).into_bytes() }
-}
-
-pub(crate) fn new_destroy_range_req(prefix: &[u8]) -> UnsafeDestroyRangeRequest {
-    let mut req = UnsafeDestroyRangeRequest::default();
-    let mut end_key = prefix.to_vec();
-    convert_to_prefix_next(&mut end_key);
-    req.set_start_key(prefix.to_vec());
-    req.set_end_key(end_key);
-    req
-}
-
-pub(crate) fn destroy_range(client: &mut ClusterClient, store_id: u64, prefix: &[u8]) {
-    let req = new_destroy_range_req(prefix);
-    let kv_client = client.get_kv_client(store_id);
-    let resp = kv_client.unsafe_destroy_range(&req).unwrap();
-    assert!(resp.get_error().is_empty(), "{:?}", resp.get_error());
-    assert!(!resp.has_region_error());
-}
-
-pub(crate) async fn request_dump_snapshot_on_store(
-    store: &Store,
-    shard_id: u64,
-    shard_ver: u64,
-    start_ts: u64,
-) -> Bytes {
-    let uri = Uri::from_str(&format!(
-        "http://{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}",
-        &store.status_address, shard_id, start_ts, shard_ver,
-    ))
-    .unwrap();
-    let req = Request::get(uri).body(Body::empty()).unwrap();
-    let client = hyper::Client::new();
-    let resp: http::Response<Body> = client.request(req).await.unwrap();
-    assert!(
-        resp.status().is_success(),
-        "{:?}",
-        hyper::body::to_bytes(resp.into_body()).await.unwrap()
-    );
-    hyper::body::to_bytes(resp.into_body()).await.unwrap()
-}
-
-pub(crate) fn new_security_config() -> SecurityConfig {
-    let mut conf = SecurityConfig::default();
-    conf.master_key.vendor = "test".to_string();
-    conf.master_key.key_id = "random".to_string();
-    conf
 }
