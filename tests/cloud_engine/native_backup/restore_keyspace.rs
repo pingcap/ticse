@@ -41,10 +41,9 @@ use test_cloud_server::{
     oss::prepare_dfs,
     try_wait, ServerCluster, TikvWorkerOptions,
 };
-use test_pd_client::{PdWrapper, TestPdClient};
+use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
-    codec::bytes::encode_bytes,
     config::{ReadableDuration, ReadableSize},
     debug, info,
     store::new_learner_peer,
@@ -1013,7 +1012,8 @@ fn test_restore_keyspace_with_resolve_locks(async_commit: bool) {
         |stats| stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0),
         false,
         Duration::from_secs(10),
-    );
+    )
+    .unwrap();
 
     // Import data by txn file
     // Note that txn file does not support async commit.
@@ -1107,7 +1107,8 @@ fn test_restore_keyspace_with_resolve_locks(async_commit: bool) {
         |stats| stats.cfs[WRITE_CF].levels.iter().all(|l| l.num_tables == 0),
         false,
         Duration::from_secs(10),
-    );
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_secs(10));
 
     // Verify restored data.
