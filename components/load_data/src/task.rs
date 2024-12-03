@@ -1905,9 +1905,8 @@ pub fn flush_to_local_file(
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     Ok((
-        KvPairsReader::new(kv_pairs.len(), reader, table_prefix_offset),
+        KvPairsReader::new(kv_pairs.len(), reader),
         key_comm_prefix,
     ))
 }
@@ -1931,8 +1930,7 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
     };
 
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
-    KvPairsReader::new(local_file_info.kv_count, reader, table_prefix_offset)
+    KvPairsReader::new(local_file_info.kv_count, reader)
 }
 
 fn verify_regions_boundary(

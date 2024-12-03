@@ -11,7 +11,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use kvproto::encryptionpb::EncryptionMethod;
@@ -676,7 +675,7 @@ impl KvPairsWorker {
         let mut kv_size = 0;
         while merge_iter.valid() {
             let (batch, batch_kv_count) =
-                read_batch(&mut merge_iter, self.config.flush_batch_size, false, false)?;
+                self.read_batch(&mut merge_iter, self.config.flush_batch_size)?;
             if batch.is_empty() {
                 break;
             }
@@ -857,6 +856,34 @@ impl KvPairsWorker {
         });
     }
 
+    fn read_batch(
+        &mut self,
+        merge_iter: &mut MergeIterator,
+        batch_size: usize,
+    ) -> Result<(Vec<u8>, usize)> {
+        let mut buf = Vec::with_capacity(batch_size);
+        let mut kv_count = 0;
+        while merge_iter.valid() {
+            let key = merge_iter.key();
+            let key_len = key.len();
+            let val = merge_iter.value();
+            let val_len = val.len();
+            let row_id = merge_iter.row_id();
+            let row_id_len = row_id.len();
+            if buf.len() + 2 + key_len + 4 + val_len + 2 + row_id_len > buf.capacity() {
+                return Ok((buf, kv_count));
+            }
+
+            buf.put_u16_le(key_len as u16);
+            buf.extend_from_slice(key);
+            buf.put_u32_le(val_len as u32);
+            buf.extend_from_slice(val);
+            kv_count += 1;
+            merge_iter.next()?;
+        }
+        Ok((buf, kv_count))
+    }
+
     fn get_handled_chunk_id(&mut self, writer_id: u64) -> u64 {
         let chunk_id = self.handled_chunk_ids.entry(writer_id).or_default();
         *chunk_id
@@ -979,52 +1006,8 @@ fn build_readers(task_ctx: TaskContext, file_metas: Vec<FileMeta>) -> Vec<KvPair
             Iv::Empty
         };
         let decrypter_reader = DecrypterReader::new(file, method, key, iv).unwrap();
-        let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
-        let reader = KvPairsReader::new(file_meta.kv_count, decrypter_reader, table_prefix_offset);
+        let reader = KvPairsReader::new(file_meta.kv_count, decrypter_reader);
         readers.push(reader);
     }
     readers
-}
-
-#[allow(dead_code)]
-fn read_batch(
-    merge_iter: &mut MergeIterator,
-    batch_size: usize,
-    skip_row_id: bool,
-    split_by_table_id: bool,
-) -> Result<(Vec<u8>, usize)> {
-    let mut buf = Vec::with_capacity(batch_size);
-    let mut kv_count = 0;
-    let mut prev_table_id = vec![];
-    while merge_iter.valid() {
-        let key = merge_iter.key();
-        let key_len = key.len();
-        let val = merge_iter.value();
-        let val_len = val.len();
-        let row_id = merge_iter.row_id();
-        let row_id_len = row_id.len();
-
-        if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
-            return Ok((buf, kv_count));
-        }
-        if split_by_table_id {
-            let table_id = merge_iter.table_id();
-            if !prev_table_id.is_empty() && prev_table_id.as_slice() != table_id {
-                return Ok((buf, kv_count));
-            }
-            prev_table_id = table_id.to_vec();
-        }
-
-        buf.put_u16_le(key_len as u16);
-        buf.extend_from_slice(key);
-        buf.put_u32_le(val_len as u32);
-        buf.extend_from_slice(val);
-        if !skip_row_id {
-            buf.put_u16_le(row_id_len as u16);
-            buf.extend_from_slice(row_id);
-        }
-        kv_count += 1;
-        merge_iter.next()?;
-    }
-    Ok((buf, kv_count))
 }

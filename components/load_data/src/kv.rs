@@ -10,7 +10,6 @@ use bytes::Bytes;
 use encryption::DecrypterReader;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
-use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
 use tikv_util::mpsc::{bounded, Receiver};
 
 use crate::error::{Error, Result};
@@ -41,15 +40,10 @@ pub struct KvPairsReader {
     next_offset: usize,
     buf_rx: Receiver<Result<Vec<u8>>>,
     key_comm_prefix_len: usize,
-    table_prefix_offset: usize,
 }
 
 impl KvPairsReader {
-    pub fn new(
-        count: usize,
-        mut reader: DecrypterReader<File>,
-        table_prefix_offset: usize,
-    ) -> Self {
+    pub fn new(count: usize, mut reader: DecrypterReader<File>) -> Self {
         let (buf_tx, buf_rx) = bounded(1);
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
@@ -88,7 +82,6 @@ impl KvPairsReader {
             next_offset: 0,
             buf_rx,
             key_comm_prefix_len: 0,
-            table_prefix_offset,
         }
     }
 
@@ -112,12 +105,6 @@ impl KvPairsReader {
     fn row_id(&self) -> &[u8] {
         let offset = self.offset + 2 + self.key_buf_len + 4 + self.val_buf_len + 2;
         &self.buf[offset..offset + self.row_id_buf_len]
-    }
-
-    #[allow(dead_code)]
-    fn table_id(&self) -> &[u8] {
-        &self.buf[self.offset + 2 + self.table_prefix_offset + TABLE_PREFIX_LEN
-            ..self.offset + 2 + self.table_prefix_offset + TABLE_PREFIX_KEY_LEN]
     }
 
     fn valid(&self) -> bool {
@@ -270,10 +257,6 @@ impl MergeIterator {
 
     pub fn row_id(&self) -> &[u8] {
         self.heap[0].row_id()
-    }
-
-    pub fn table_id(&self) -> &[u8] {
-        self.heap[0].table_id()
     }
 
     pub fn prev_key(&self) -> &[u8] {
