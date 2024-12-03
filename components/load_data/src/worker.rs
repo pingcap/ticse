@@ -31,7 +31,7 @@ use tikv_util::{
 };
 
 use crate::{
-    checkpoint::{LocalFileCheckpointStorage, FileMeta},
+    checkpoint::{FileMeta, LocalFileCheckpointStorage},
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::LOAD_DATA_WRU_COST_COUNTER,
