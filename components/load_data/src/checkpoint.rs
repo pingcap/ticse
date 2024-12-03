@@ -725,10 +725,7 @@ mod tests {
         let task_id2 = "task_id_002".to_string();
         let store2 = make_test_checkpoint_storage(path.to_owned(), task_id2);
 
-        try_clean_checkpoint_files(
-            PathBuf::from(path.to_owned()),
-            cancelled_task_checkpoint_file_expire_sec,
-        );
+        try_clean_checkpoint_files(path.to_owned(), cancelled_task_checkpoint_file_expire_sec);
 
         // The file of task_id1 should be deleted.
         assert_eq!(false, store1.get_file_path().exists());
