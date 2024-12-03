@@ -562,7 +562,7 @@ mod tests {
         let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
 
         let data_dir = TempDir::new().unwrap();
-        let path = data_dir.into_path();
+        let path = data_dir.path();
         let mut store = LocalFileCheckpointStorage::new(checkpoint, path.clone()).unwrap();
         store.flush_checkpoint_ctx_with_state(expect_state).unwrap();
         let loaddata_checkpoint_msg = store.load_checkpoint_ctx();
