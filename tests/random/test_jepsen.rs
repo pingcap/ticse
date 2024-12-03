@@ -2,12 +2,12 @@
 
 use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
 
-use anyhow::Context;
+use anyhow::{bail, Context};
 use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{Connection, MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
-use tikv_util::{info, time::Instant, warn};
+use tikv_util::{error, info, time::Instant, warn};
 
 use crate::{
     sql_util::{
@@ -248,11 +248,20 @@ async fn verify_bank_accounts(conn_string: &str, use_tiflash: bool) -> Result<()
     let sum: i32 = row.get("sum");
     let tso: i64 = row.get("tso");
     if sum != 0 {
-        let (accounts, tso_accounts) = list_bank_accounts(&mut conn, use_tiflash).await?;
-        panic!(
-            "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {})",
-            sum, tso, accounts, tso_accounts, use_tiflash
-        );
+        match list_bank_accounts(&mut conn, use_tiflash).await {
+            Ok((accounts, tso_accounts)) => {
+                panic!(
+                    "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {})",
+                    sum, tso, accounts, tso_accounts, use_tiflash
+                );
+            }
+            Err(err) => {
+                panic!(
+                    "sum is not zero: {} (tso:{}), list accounts err {:?}, use_tiflash {})",
+                    sum, tso, err, use_tiflash
+                );
+            }
+        }
     }
     let _ = sqlx::query("commit")
         .execute(&mut conn)
@@ -296,7 +305,7 @@ where
         .fetch_all(executor)
         .await
         .context("select all")?;
-    assert_eq!(rows.len(), BANK_ACCOUNTS);
+    let rows_len = rows.len();
     let accounts = rows
         .into_iter()
         .map(|row| {
@@ -312,5 +321,17 @@ where
             }
         })
         .collect::<Vec<_>>();
+
+    if rows_len != BANK_ACCOUNTS {
+        error!("list bank accounts: rows len not match";
+            "rows_len" => rows_len, "accounts" => ?accounts, "use_tiflash" => use_tiflash);
+        bail!(
+            "rows len not match: {}, detail {:?}, use_tiflash {}",
+            rows_len,
+            accounts,
+            use_tiflash
+        );
+    }
+
     Ok((accounts, tso.unwrap()))
 }
