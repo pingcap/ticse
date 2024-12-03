@@ -35,6 +35,7 @@ use kvengine::{
     ia::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
+        IA_FREQ_UPDATE_INTERVAL_DEF, IA_SEGMENT_SIZE_DEF,
     },
     table::{
         sstable::{BlockCache, BlockCacheType},
@@ -358,20 +359,12 @@ fn create_ia_ctx(
     s3fs: &S3Fs,
     runtime: &tokio::runtime::Handle,
 ) -> Result<IaCtx, String> {
-    if (!config.addr.is_empty() || config.cop_addr.is_empty())
-        && !config.data_dir.is_empty()
-        && (config.ia_mem_cap_ratio > 0.0 && config.ia_disk_cap_ratio > 0.0
-            || config.ia_mem_cap.0 > 0 && config.ia_disk_cap.0 > 0)
-    {
+    if config.is_ia_enabled() {
         let ia_path = PathBuf::from(&config.data_dir).join("ia");
+
         let segment_path = ia_path.join("segment");
         fs::create_dir_all(&segment_path)
             .map_err(|err| format!("create segment path failed: {err:?}"))?;
-
-        let meta_path = ia_path.join("segment");
-        fs::create_dir_all(&meta_path)
-            .map_err(|err| format!("create meta path failed: {err:?}"))?;
-
         let cap = if config.ia_mem_cap.0 > 0 && config.ia_disk_cap.0 > 0 {
             IaCapacity::MemoryAndDiskCap(
                 config.ia_mem_cap.0 as i64,
@@ -396,6 +389,10 @@ fn create_ia_ctx(
         let ia_mgr = runtime
             .block_on(IaManager::new(opts, s3fs.clone(), rt))
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
+
+        let meta_path = ia_path.join("meta");
+        fs::create_dir_all(&meta_path)
+            .map_err(|err| format!("create meta path failed: {err:?}"))?;
         Ok(IaCtx::Enabled(ia_mgr, Arc::new(meta_path)))
     } else {
         Ok(IaCtx::Disabled)
@@ -685,8 +682,8 @@ impl Default for Config {
             txn_chunk_target_block_entries: txn_chunk::TARGET_BLOCK_ENTRIES_DEF,
             ia_mem_cap_ratio: 0.0,
             ia_disk_cap_ratio: 0.0,
-            ia_segment_size: kvengine::ia::IA_SEGMENT_SIZE_DEF,
-            ia_freq_update_interval: ReadableDuration::minutes(1),
+            ia_segment_size: IA_SEGMENT_SIZE_DEF,
+            ia_freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             ia_mem_cap: ReadableSize::default(),
             ia_disk_cap: ReadableSize::default(),
             push_metrics_addr: String::default(),
@@ -726,5 +723,16 @@ impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.worker_limiter.validate()?;
         Ok(())
+    }
+
+    pub fn is_remote_cop_enabled(&self) -> bool {
+        !self.addr.is_empty() || !self.cop_addr.is_empty()
+    }
+
+    pub fn is_ia_enabled(&self) -> bool {
+        self.is_remote_cop_enabled()
+            && !self.data_dir.is_empty()
+            && (self.ia_mem_cap_ratio > 0.0 && self.ia_disk_cap_ratio > 0.0
+                || self.ia_mem_cap.0 > 0 && self.ia_disk_cap.0 > 0)
     }
 }

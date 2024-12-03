@@ -2606,7 +2606,7 @@ impl<'a> DagTest<'a> {
     ) -> Result<coppb::Response, tikv::coprocessor::Error> {
         req.mut_context().set_api_version(ApiVersion::V2);
         let tag = cloud_worker::get_cop_req_tag(&req);
-        let f = async {
+        let f = tikv_util::init_task_local(async {
             let snap_access = SnapAccess::construct_snapshot(
                 tag,
                 &self.snap_ctx,
@@ -2626,7 +2626,7 @@ impl<'a> DagTest<'a> {
             )
             .await
             .map(|mut data| data.consume())
-        };
+        });
         self.ctx.rt.block_on(f)
     }
 
