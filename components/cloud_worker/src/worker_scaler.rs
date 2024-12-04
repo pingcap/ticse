@@ -224,7 +224,7 @@ impl WorkerPod {
                     "pod {} no progress for {} seconds",
                     &self.name, updated_duration
                 );
-                if updated_duration > expire_seconds * 10 {
+                if updated_duration > expire_seconds * 30 {
                     warn!(
                         "pod {} canceled for no progress for {} seconds",
                         &self.name, updated_duration

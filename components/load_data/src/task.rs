@@ -15,7 +15,6 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use chrono::Utc;
 use cloud_encryption::{EncryptionKey, MasterKey};
-use dashmap::DashMap;
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use http::Request;
 use hyper::Body;
@@ -50,7 +49,7 @@ use crate::{
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
-        LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
+        remove_metrics, LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
         LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS,
         LOAD_DATA_TASK_STATE, LOAD_DATA_WRU_COST_COUNTER,
     },
@@ -267,12 +266,14 @@ impl LoadTaskScheduler {
         states.error = err;
 
         let ts = Utc::now().timestamp();
-        let task_id = check_point_store_guard.checkpoint_ctx.task_id.clone();
+        let task_id = &check_point_store_guard.checkpoint_ctx.task_id;
         LOAD_DATA_TASK_STATE
-            .with_label_values(&[&task_id, "cancel"])
+            .with_label_values(&[task_id, "cancel"])
             .set(ts as f64);
 
         let keyspace_id = self.keyspace_id.lock().unwrap().clone();
+
+        remove_metrics(task_id, keyspace_id);
     }
 
     pub fn set_keyspace_id(&self, keyspace_id: String) {

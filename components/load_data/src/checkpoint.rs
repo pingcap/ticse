@@ -1,38 +1,23 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashMap,
-    fs,
-    fs::OpenOptions,
-    io::Write,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex};
 
 use bytes::Bytes;
 use chrono::Utc;
-use dashmap::DashMap;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
 use tikv_util::{debug, error, info};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
-    metrics::{remove_metrics, LOAD_DATA_TASK_STATE},
-    task::{LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, TaskContext},
+    metrics::LOAD_DATA_TASK_STATE,
+    task::TaskContext,
     Error,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 
-// The expiration time of the canceled task file.
-pub const CANCELLED_CHECKPOINT_FILE_EXPIRE_SEC: u64 = 30 * 60;
-
-pub const CANCELLED_TASK_METRIC_EXPIRE_SEC: i64 = 2 * 60;
-
-pub const CLEAN_UP_INTERVAL_SEC: u64 = 5 * 60;
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
 }
@@ -460,108 +445,6 @@ impl LocalFileCheckpointStorage {
     }
 }
 
-#[derive(Default)]
-struct TracingStates {
-    updated_at: i64,
-    canceled_at: i64,
-    canceled: bool,
-    flushed_files: usize,
-    created_files: usize,
-    ingested_regions: usize,
-}
-
-pub struct LoadDataCleanupWorker {
-    running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
-    tracing_states: HashMap<String, TracingStates>,
-}
-
-impl LoadDataCleanupWorker {
-    pub fn new(running_tasks: Arc<DashMap<String, LoadTaskScheduler>>) -> Self {
-        Self {
-            running_tasks,
-            tracing_states: HashMap::default(),
-        }
-    }
-
-    pub fn run(&mut self) {
-        let interval = Duration::from_secs(CLEAN_UP_INTERVAL_SEC);
-        loop {
-            let states: Vec<LoadTaskStates> = self
-                .running_tasks
-                .iter()
-                .map(|x| {
-                    x.check_task_thread_finished();
-                    x.states.lock().unwrap().clone()
-                })
-                .collect();
-
-            for state in states {
-                let task_id = state.task_id;
-                let tracing_state = self.tracing_states.entry(task_id.clone()).or_default();
-                if tracing_state.flushed_files != state.flushed_files
-                    || tracing_state.created_files != state.created_files
-                    || tracing_state.ingested_regions != state.ingested_regions
-                {
-                    tracing_state.flushed_files = state.flushed_files;
-                    tracing_state.created_files = state.created_files;
-                    tracing_state.ingested_regions = state.ingested_regions;
-                    tracing_state.updated_at = chrono::Utc::now().timestamp();
-                }
-
-                if tracing_state.canceled != state.canceled {
-                    tracing_state.canceled = state.canceled;
-                    tracing_state.canceled_at = chrono::Utc::now().timestamp();
-                }
-
-                let now_timestamp = chrono::Utc::now().timestamp();
-                if tracing_state.canceled_at > 0 {
-                    if now_timestamp - tracing_state.canceled_at > 1 {
-                        if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
-                            scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
-                        }
-                    }
-                }
-
-                if !tracing_state.canceled
-                    && tracing_state.updated_at != 0
-                    && now_timestamp - tracing_state.updated_at > 1
-                {
-                    if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
-                        scheduler.cancel("gc by cleanup worker".to_string());
-                        scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
-                    }
-                }
-            }
-
-            let task_ids: Vec<String> = self.tracing_states.iter().map(|x| x.0.clone()).collect();
-            for task_id in &task_ids {
-                if !self.running_tasks.contains_key(task_id) {
-                    self.tracing_states.remove(task_id);
-                }
-            }
-            std::thread::sleep(interval);
-        }
-    }
-}
-
-pub fn remove_load_data_metrics(ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>) {
-    let now = Utc::now().timestamp();
-    let metric_safe_ts = now - CANCELLED_TASK_METRIC_EXPIRE_SEC;
-    let mut to_remove_task_ids = vec![];
-    for ended_task in ended_tasks.iter() {
-        let task_id = ended_task.key();
-        let (ts, keyspace_id) = ended_task.value();
-        if *ts < metric_safe_ts {
-            remove_metrics(task_id, keyspace_id.clone());
-            to_remove_task_ids.push(task_id.clone());
-        }
-    }
-
-    for remove_task_id in to_remove_task_ids {
-        ended_tasks.remove(&remove_task_id);
-    }
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -723,57 +606,6 @@ mod tests {
 
         let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
         assert_eq!(false, is_succ);
-    }
-
-    // Test whether the file can be cleaned properly after the expire time is
-    // exceeded.
-    #[test]
-    fn test_clean_file() {
-        let checkpoint_dir = TempDir::new().unwrap();
-        let path = checkpoint_dir.path();
-        let cancelled_task_checkpoint_file_expire_sec = 1;
-
-        let task_id1 = "task_id_001".to_string();
-        let store1 = make_test_checkpoint_storage(path.to_owned(), task_id1);
-
-        // Sleep a while, wait file update time exceeds the expected wait time.
-        std::thread::sleep(Duration::from_secs(
-            cancelled_task_checkpoint_file_expire_sec + 2,
-        ));
-
-        // The file corresponding to path2 did not pass the wait time and was not
-        // cleaned
-        let task_id2 = "task_id_002".to_string();
-        let store2 = make_test_checkpoint_storage(path.to_owned(), task_id2);
-
-        try_clean_checkpoint_files(path.to_owned(), cancelled_task_checkpoint_file_expire_sec);
-
-        // The file of task_id1 should be deleted.
-        assert_eq!(false, store1.get_file_path().exists());
-        // The file of task_id2 was not cleaned up because the wait time was not
-        // reached.
-        assert_eq!(true, store2.get_file_path().exists());
-    }
-
-    fn make_test_checkpoint_storage(
-        checkpoint_dir: PathBuf,
-        task_id: String,
-    ) -> LocalFileCheckpointStorage {
-        let task_ctx = TaskContext {
-            task_id,
-            start_ts: 1_u64,
-            commit_ts: 1_u64,
-            inner_key_off: None,
-            outer_key_prefix: vec![],
-            encryption_key: None,
-            prepend_keyspace_id: None,
-        };
-
-        let mut checkpoint = LoadDataCheckpointCtx::new(task_ctx);
-        checkpoint.canceled = true;
-        let mut store = LocalFileCheckpointStorage::new(checkpoint, checkpoint_dir).unwrap();
-        store.flush_checkpoint_ctx().unwrap();
-        store
     }
 
     #[test]
