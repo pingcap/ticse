@@ -48,7 +48,9 @@ pub enum BuildingWorkerMsg {
         compression_type: u8,
         cb: Box<dyn FnOnce(Vec<DuplicateEntry>) + Send>,
     },
-    Ingest,
+    Ingest {
+        cb: Box<dyn FnOnce() + Send>,
+    },
     Cleanup,
 }
 
@@ -142,7 +144,7 @@ impl BuildingWorker {
                         ));
                     }
                 },
-                BuildingWorkerMsg::Ingest => {
+                BuildingWorkerMsg::Ingest { cb } => {
                     if let Err(err) = self.ingest() {
                         error!(
                             "{} worker-{} failed to ingest sst files, error: {:?}",
@@ -153,6 +155,7 @@ impl BuildingWorker {
                             self.task_ctx.task_id, self.worker_id, err
                         ));
                     }
+                    cb();
                 }
                 BuildingWorkerMsg::Cleanup => {
                     return;
