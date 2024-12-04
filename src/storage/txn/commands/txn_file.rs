@@ -98,16 +98,6 @@ impl TxnFileCommand {
         txn_file_ref
     }
 
-    fn prepend_keyspace(key: InnerKey<'_>, snap: &SnapAccess) -> Vec<u8> {
-        if let Some(keyspace_id) = snap.prepend_keyspace_id() {
-            let mut buf = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-            buf.extend_from_slice(key.deref());
-            buf
-        } else {
-            key.to_vec()
-        }
-    }
-
     // Note: modify native_br::lock::LockResolver accordingly if here is changed.
     fn build_commit_txn_file_ref(req: &Commit, snap: &SnapAccess) -> TxnFileRef {
         let mut txn_file_ref = TxnFileRef::new();
@@ -222,11 +212,24 @@ impl TxnFileCommand {
     ) {
         if let Some(txn_file) = snap.get_lock_txn_file(start_ts) {
             txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
-            txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
-            txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+            txn_file_ref
+                .set_inner_lower_bound(Self::prepend_keyspace(txn_file.lower_bound(), snap));
+            txn_file_ref
+                .set_inner_upper_bound(Self::prepend_keyspace(txn_file.upper_bound(), snap));
         } else {
-            txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
-            txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
+            txn_file_ref
+                .set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
+            txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
+        }
+    }
+
+    fn prepend_keyspace(key: InnerKey<'_>, snap: &SnapAccess) -> Vec<u8> {
+        if let Some(keyspace_id) = snap.prepend_keyspace_id() {
+            let mut buf = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            buf.extend_from_slice(key.deref());
+            buf
+        } else {
+            key.to_vec()
         }
     }
 
