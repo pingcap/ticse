@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     path::{Path, PathBuf},
     sync::{
         atomic::{
@@ -710,7 +711,10 @@ impl ServerCluster {
         let tikv_config = self.confs.iter().next().unwrap().1;
         for _ in 0..workers_cnt {
             let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
+
             let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
+            fs::create_dir_all(&data_dir).expect(&format!("create_dir_all {:?}", data_dir));
+
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
