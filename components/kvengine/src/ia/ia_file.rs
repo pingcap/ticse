@@ -178,7 +178,7 @@ impl IaFile {
             f.segment_offsets = builder.finish();
         }
 
-        info!("{} ia open for columnar: {:?}", id, f);
+        debug!("{} ia open for columnar: {:?}", id, f);
         Ok(f)
     }
 

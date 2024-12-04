@@ -448,7 +448,7 @@ impl ColumnarFile {
             file.read_table_meta(property_offset, footer.properties_size as usize)?;
         let mut prop_remain = property_buf.as_ref();
         while !prop_remain.is_empty() {
-            let (key, mut val, remain) = parse_prop_data(&prop_remain);
+            let (key, mut val, remain) = parse_prop_data(prop_remain);
             if key == PROP_KEY_SMALLEST.as_bytes() {
                 smallest_key = val.to_vec();
             } else if key == PROP_KEY_BIGGEST.as_bytes() {
