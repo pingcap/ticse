@@ -505,8 +505,7 @@ fn try_clean_checkpoint_files(
     checkpoint_dir: PathBuf,
     cancelled_task_checkpoint_file_expire_sec: u64,
 ) {
-    let files = fs::read_dir(&checkpoint_dir)
-        .unwrap_or_else(|err| panic!("read dir {:?} failed: {:?}", checkpoint_dir, err));
+    let files = fs::read_dir(checkpoint_dir).unwrap();
     let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
     for file in &dir_entries {
         let file_name = file.file_name();
