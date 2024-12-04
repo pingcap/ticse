@@ -341,23 +341,19 @@ impl SegmentOffsetsBuilder {
     }
 
     fn push_from_columnar_table_meta(&mut self, meta: &TableMeta) {
+        // Since the workload likely to read the whole column, we split the segment by
+        // the column boundary.
         // handle column
-        for pack_idx in 0..meta.handle_column.pack_offsets.num_packs() {
-            let (pack_start, _) = meta.handle_column.pack_offsets.get(pack_idx);
-            self.push_block_off(pack_start as u64);
-        }
+        let (pack_start, _) = meta.handle_column.pack_offsets.get(0);
+        self.push_block_off(pack_start as u64);
         // version column
-        for pack_idx in 0..meta.version_column.pack_offsets.num_packs() {
-            let (pack_start, _) = meta.version_column.pack_offsets.get(pack_idx);
-            self.push_block_off(pack_start as u64);
-        }
+        let (pack_start, _) = meta.version_column.pack_offsets.get(0);
+        self.push_block_off(pack_start as u64);
         // columns
         let mut unordered_offsets = vec![];
         for col in meta.columns.values() {
-            for pack_idx in 0..col.pack_offsets.num_packs() {
-                let (pack_start, _) = col.pack_offsets.get(pack_idx);
-                unordered_offsets.push(pack_start as u64);
-            }
+            let (pack_start, _) = col.pack_offsets.get(0);
+            unordered_offsets.push(pack_start as u64);
         }
         unordered_offsets.sort();
         for off in unordered_offsets {
