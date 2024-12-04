@@ -107,11 +107,8 @@ impl ReadPool {
     }
 
     pub fn shutdown(self) {
-        match self {
-            ReadPool::Tokio { runtime, .. } => {
-                runtime.shutdown_background();
-            }
-            _ => {}
+        if let ReadPool::Tokio { runtime, .. } = self {
+            runtime.shutdown_background();
         }
     }
 }
