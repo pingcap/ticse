@@ -92,9 +92,20 @@ impl TxnFileCommand {
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.start_ts.into_inner());
         txn_file_ref.set_chunk_ids(req.txn_file_chunks.clone());
-        txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
-        txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
+        // Prepend keyspace to generate TxnFileRef the same as txn chunk files.
+        txn_file_ref.set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
+        txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
         txn_file_ref
+    }
+
+    fn prepend_keyspace(key: InnerKey<'_>, snap: &SnapAccess) -> Vec<u8> {
+        if let Some(keyspace_id) = snap.prepend_keyspace_id() {
+            let mut buf = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            buf.extend_from_slice(key.deref());
+            buf
+        } else {
+            key.to_vec()
+        }
     }
 
     // Note: modify native_br::lock::LockResolver accordingly if here is changed.
