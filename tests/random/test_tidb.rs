@@ -529,6 +529,8 @@ fn prepare_cluster(
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
             conf.kvengine.remote_coprocessor_min_blocks_size = remote_cop_min_size;
         }
+
+        conf.readpool.unified.max_tasks_per_worker = i32::MAX as usize;
     };
 
     let pd_wrapper = match tc {
