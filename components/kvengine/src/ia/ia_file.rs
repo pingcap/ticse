@@ -343,13 +343,13 @@ impl SegmentOffsetsBuilder {
     fn push_from_columnar_table_meta(&mut self, meta: &TableMeta) {
         // handle column
         for pack_idx in 0..meta.handle_column.pack_offsets.num_packs() {
-            let (pack_end, _) = meta.handle_column.pack_offsets.get(pack_idx + 1);
-            self.push_block_off(pack_end as u64);
+            let (pack_start, _) = meta.handle_column.pack_offsets.get(pack_idx);
+            self.push_block_off(pack_start as u64);
         }
         // version column
         for pack_idx in 0..meta.version_column.pack_offsets.num_packs() {
-            let (pack_end, _) = meta.version_column.pack_offsets.get(pack_idx + 1);
-            self.push_block_off(pack_end as u64);
+            let (pack_start, _) = meta.version_column.pack_offsets.get(pack_idx);
+            self.push_block_off(pack_start as u64);
         }
         // columns
         let mut unordered_offsets = vec![];
