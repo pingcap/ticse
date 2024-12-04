@@ -14,10 +14,9 @@ use kvengine::{
 use load_data::{
     checkpoint,
     checkpoint::{
-        spawn_clean_checkpoint_files_worker, LoadDataCheckpointCtx,
+        LoadDataCheckpointCtx,
         LoadDataWorkerState::{BuildingSst, IngestedSst},
-        LocalFileCheckpointStorage, CANCELLED_CHECKPOINT_FILE_EXPIRE_SEC,
-        CLEAN_CHECKPOINT_FILE_INTERVAL_SEC,
+        LocalFileCheckpointStorage, LoadDataCleanupWorker,
     },
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
@@ -266,8 +265,6 @@ pub(crate) struct LoadDataManager {
     ctx: LoadDataContext,
     worker_scaler: Option<WorkerScaler>,
     worker_scaler_conf: WorkerScalerConfig,
-    ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (timestamp,
-                                                               * Option<keyspace_id>) */
 }
 
 impl LoadDataManager {
@@ -294,7 +291,6 @@ impl LoadDataManager {
             ctx: context,
             worker_scaler,
             worker_scaler_conf,
-            ended_tasks: Arc::new(DashMap::default()),
         }
     }
 
@@ -330,13 +326,11 @@ impl LoadDataManager {
         if checkpoint_dir.as_os_str().is_empty() {
             checkpoint_dir = PathBuf::from(".");
         }
-        // spawn a worker to clean checkpoint files
-        spawn_clean_checkpoint_files_worker(
-            checkpoint_dir.clone(),
-            CANCELLED_CHECKPOINT_FILE_EXPIRE_SEC,
-            CLEAN_CHECKPOINT_FILE_INTERVAL_SEC,
-            self.ended_tasks.clone(),
-        );
+
+        let mut cleanup_worker = LoadDataCleanupWorker::new(self.running_tasks.clone());
+        std::thread::spawn(move || {
+            cleanup_worker.run();
+        });
 
         // recover tasks from checkpoint files
         let files = fs::read_dir(checkpoint_dir).unwrap();
@@ -388,7 +382,6 @@ impl LoadDataManager {
             self.ctx.clone(),
             task_context.clone(),
             checkpoint_ctx,
-            self.ended_tasks.clone(),
         );
         let mut scheduler = worker.get_scheduler();
         let thread_handle = std::thread::spawn(move || {
@@ -412,7 +405,6 @@ impl LoadDataManager {
                     self.ctx.clone(),
                     task_ctx,
                     checkpint_ctx,
-                    self.ended_tasks.clone(),
                 );
                 let mut scheduler = worker.get_scheduler();
                 let thread_handle = std::thread::spawn(move || {

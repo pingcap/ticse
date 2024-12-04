@@ -250,8 +250,6 @@ pub struct LoadTaskScheduler {
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckpointStorage>>,
-    pub ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
-                                                                   * Option<keyspace_id>) */
     pub keyspace_id: Arc<Mutex<Option<String>>>,
 }
 
@@ -275,7 +273,6 @@ impl LoadTaskScheduler {
             .set(ts as f64);
 
         let keyspace_id = self.keyspace_id.lock().unwrap().clone();
-        self.ended_tasks.insert(task_id, (ts, keyspace_id));
     }
 
     pub fn set_keyspace_id(&self, keyspace_id: String) {
@@ -400,8 +397,6 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_ctx: LoadDataCheckpointCtx,
-        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
-                                                                   * Option<keyspace_id>) */
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
@@ -450,7 +445,6 @@ impl LoadTaskWorker {
             writers: Arc::new(Mutex::new(writers)),
             thread_handle: None,
             check_point_store: Arc::clone(&check_point_store_arc),
-            ended_tasks: Arc::clone(&ended_tasks),
             keyspace_id: Arc::new(Mutex::new(None)),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
