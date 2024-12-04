@@ -59,6 +59,7 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
+    common::{Running, WorkerRunning},
     load_data::LoadDataManager,
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
@@ -99,6 +100,7 @@ impl Future for ServerFuture {
 }
 
 pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
+    let running = WorkerRunning::default();
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -108,7 +110,13 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .unwrap(),
     );
 
-    let server = start_server(config, config_file_path, thread_pool.clone(), pd);
+    let server = start_server(
+        config,
+        config_file_path,
+        thread_pool.clone(),
+        pd,
+        running.get_ref(),
+    );
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
@@ -124,6 +132,7 @@ fn start_server(
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
+    running: Running,
 ) -> ServerFuture {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
@@ -223,7 +232,7 @@ fn start_server(
         Some(config.data_dir.clone()),
         config.clone(),
     ));
-    spawn_br_background_worker(br_manager.clone(), config_file_path);
+    spawn_br_background_worker(br_manager.clone(), config_file_path, running.clone());
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_entries));
 
     let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
@@ -270,7 +279,7 @@ fn start_server(
     }
 
     // try recover task from checkpoint
-    load_manager.try_recover_or_clean_tasks_by_checkpoint();
+    load_manager.try_recover_or_clean_tasks_by_checkpoint(running.clone());
 
     if config.register {
         let remote_compact_url = security_mgr
@@ -278,8 +287,9 @@ fn start_server(
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
+        let running = running.clone();
         std::thread::spawn(move || {
-            loop {
+            while running.get() {
                 register_compactor_to_all_stores(
                     pd.clone(),
                     s3fs.clone(),
@@ -305,21 +315,32 @@ fn start_server(
         info!("remote cop server started");
     }
 
-    thread_pool.spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            record_global_memory_usage();
-        }
-    });
+    {
+        let running = running.clone();
+        thread_pool.spawn(async move {
+            while running.get() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                record_global_memory_usage();
+            }
+        });
+    }
 
     if !config.push_metrics_addr.is_empty() && !config.push_metrics_interval.is_zero() {
-        run_prometheus_push(config.push_metrics_addr, config.push_metrics_interval.0);
+        run_prometheus_push(
+            config.push_metrics_addr,
+            config.push_metrics_interval.0,
+            running,
+        );
     }
 
     ServerFuture::new(server, cop_server_opt)
 }
 
-fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duration) {
+fn run_prometheus_push(
+    push_metrics_addr: String,
+    push_metrics_interval: Duration,
+    running: Running,
+) {
     let pod_name: String = std::env::var("HOSTNAME").unwrap_or_default();
     if pod_name.is_empty() {
         warn!("failed to get pod name, metrics push will be disabled");
@@ -329,7 +350,7 @@ fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duratio
         std::env::var("CONTAINER_NAME").unwrap_or("tikv-worker".to_owned());
     thread::spawn(move || {
         info!("start to push metrics to prometheus");
-        loop {
+        while running.get() {
             thread::sleep(push_metrics_interval);
             let res = prometheus::push_collector(
                 "tikv-worker",
@@ -354,6 +375,8 @@ pub struct CloudWorker {
 
     svc_handle: Option<JoinHandle<()>>,
     notify: Arc<tokio::sync::Notify>,
+
+    running: WorkerRunning,
 }
 
 impl CloudWorker {
@@ -378,6 +401,7 @@ impl CloudWorker {
             pd,
             svc_handle: None,
             notify: Arc::new(tokio::sync::Notify::new()),
+            running: Default::default(),
         }
     }
 
@@ -391,6 +415,7 @@ impl CloudWorker {
             self.config_file_path.clone(),
             self.thread_pool.clone(),
             self.pd.clone(),
+            self.running.get_ref(),
         );
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
@@ -421,10 +446,14 @@ impl CloudWorker {
     }
 }
 
-fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<PathBuf>) {
+fn spawn_br_background_worker(
+    br_manager: Arc<NativeBrManager>,
+    path: Option<PathBuf>,
+    running: Running,
+) {
     std::thread::spawn(move || {
         info!("start br background worker");
-        loop {
+        while running.get() {
             if let Some(path) = path.as_ref() {
                 update_native_br_config(br_manager.clone(), path.as_path());
             }

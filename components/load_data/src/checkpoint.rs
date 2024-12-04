@@ -6,7 +6,10 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -15,7 +18,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
-use tikv_util::{debug, error, info};
+use tikv_util::{debug, error, info, warn};
 
 use crate::{
     kv::{DuplicateEntry, SstMeta},
@@ -470,9 +473,10 @@ pub fn spawn_clean_checkpoint_files_worker(
     clean_checkpoint_file_interval_sec: u64,
     ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (timestamp,
                                                                * Option<keyspace_id>) */
+    running: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        loop {
+        while running.load(Ordering::Acquire) {
             remove_load_data_metrics(ended_tasks.clone());
             try_clean_checkpoint_files(
                 checkpoint_dir.clone(),
@@ -505,7 +509,16 @@ fn try_clean_checkpoint_files(
     checkpoint_dir: PathBuf,
     cancelled_task_checkpoint_file_expire_sec: u64,
 ) {
-    let files = fs::read_dir(checkpoint_dir).unwrap();
+    let files = match fs::read_dir(&checkpoint_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            warn!(
+                "read checkpoint dir failed, path {:?}, err {:?}",
+                checkpoint_dir, err
+            );
+            return;
+        }
+    };
     let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
     for file in &dir_entries {
         let file_name = file.file_name();

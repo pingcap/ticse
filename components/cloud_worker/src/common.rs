@@ -1,10 +1,19 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::HashMap, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 use futures::{future::ok, TryStreamExt};
 use http::{header, Response, StatusCode};
 use hyper::Body;
+use tikv_util::info;
 
 pub(crate) fn get_param<T: FromStr>(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
@@ -49,4 +58,44 @@ where
         .header(header::CONTENT_TYPE, "application/json")
         .body(json.into())
         .unwrap()
+}
+
+#[derive(Clone)]
+pub(crate) struct Running(Arc<AtomicBool>);
+
+impl Running {
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn into_inner(self) -> Arc<AtomicBool> {
+        self.0
+    }
+}
+
+pub(crate) struct WorkerRunning {
+    running: Running,
+}
+
+impl Default for WorkerRunning {
+    fn default() -> Self {
+        info!("tikv worker start");
+        Self {
+            running: Running(Arc::new(AtomicBool::new(true))),
+        }
+    }
+}
+
+impl Drop for WorkerRunning {
+    fn drop(&mut self) {
+        self.running.0.store(false, Ordering::Release);
+        info!("tikv worker stop");
+    }
+}
+
+impl WorkerRunning {
+    /// Get the ref to check running for working threads.
+    pub fn get_ref(&self) -> Running {
+        self.running.clone()
+    }
 }

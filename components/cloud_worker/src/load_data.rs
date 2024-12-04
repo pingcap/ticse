@@ -28,7 +28,7 @@ use pd_client::PdClient;
 use tikv_util::{debug, info};
 
 use crate::{
-    common::{get_body, get_param, make_response},
+    common::{get_body, get_param, make_response, Running},
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
 
@@ -321,7 +321,11 @@ impl LoadDataManager {
         }
     }
 
-    pub fn try_recover_or_clean_tasks_by_checkpoint(&self) {
+    pub fn try_recover_or_clean_tasks_by_checkpoint(&self, running: Running) {
+        if !self.config.enable_checkpoint {
+            return;
+        }
+
         let mut checkpoint_dir = self.ctx.dir.clone();
         if checkpoint_dir.as_os_str().is_empty() {
             checkpoint_dir = PathBuf::from(".");
@@ -332,11 +336,9 @@ impl LoadDataManager {
             CANCELLED_CHECKPOINT_FILE_EXPIRE_SEC,
             CLEAN_CHECKPOINT_FILE_INTERVAL_SEC,
             self.ended_tasks.clone(),
+            running.into_inner(),
         );
 
-        if !self.config.enable_checkpoint {
-            return;
-        }
         // recover tasks from checkpoint files
         let files = fs::read_dir(checkpoint_dir).unwrap();
         let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
