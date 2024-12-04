@@ -321,7 +321,7 @@ impl LoadDataManager {
         }
     }
 
-    pub fn try_recover_or_clean_tasks_by_checkpoint(&self, running: Running) {
+    pub fn try_recover_or_clean_tasks_by_checkpoint(&self) {
         if !self.config.enable_checkpoint {
             return;
         }
