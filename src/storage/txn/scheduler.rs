@@ -1764,7 +1764,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
         let pri = cmd.priority();
-        sched.clone().try_spawn(
+        // Force spawn as we just re-enqueue the tasks. Besides, as the task has not
+        // been inserted to task slot, `finish_with_err` will fail.
+        sched.clone().force_spawn(
             async move {
                 let region_id = cmd.ctx().get_region_id();
                 tikv_util::set_current_region(region_id);
@@ -1843,9 +1845,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
             },
-            pri,
             cid,
-            tag,
         );
     }
 }
