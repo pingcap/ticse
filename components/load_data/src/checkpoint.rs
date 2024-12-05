@@ -133,30 +133,41 @@ pub struct BuildingWorkerCtx {
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
+pub struct FileMeta {
+    pub file_path: PathBuf,
+    pub kv_count: usize,
+    pub kv_size: usize,
+    pub first_key: Vec<u8>,
+    pub last_key: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct LoadDataCheckpointCtx {
     // TaskContext
     pub task_id: String,
     start_ts: u64,
     commit_ts: u64,
+    first_key: Bytes,
 
     // LoadDataWorker
     local_file_infos: Vec<LocalFileInfo>,
-    flushed_file_idx: usize,
+    sst_metas: Vec<SstMeta>,
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    flushed_file_idx: usize,
     key_comm_prefix: Vec<u8>,
     sst_metas: Vec<SstMeta>,
-    duplicated_entries: Vec<DuplicateEntry>,
 
     // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
     building_workers_ctx: HashMap<u64 /* worker_id */, BuildingWorkerCtx>,
 
     // common
-    first_key: Bytes,
     compression: u8,
     state: LoadDataWorkerState,
+    duplicated_entries: Vec<DuplicateEntry>,
     is_recover: bool,
-
+  
     pub canceled: bool,
     pub error: String,
     // TODO(zeminzhou): for a smooth upgrade
@@ -167,16 +178,6 @@ pub struct LoadDataCheckpointCtx {
 pub struct LocalFileInfo {
     pub path: PathBuf,
     pub kv_count: usize,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, Default)]
-#[serde(default)]
-pub struct FileMeta {
-    pub file_path: PathBuf,
-    pub kv_count: usize,
-    pub kv_size: usize,
-    pub first_key: Vec<u8>,
-    pub last_key: Vec<u8>,
 }
 
 impl LoadDataCheckpointCtx {
@@ -205,7 +206,8 @@ impl LoadDataCheckpointCtx {
             building_workers_ctx: HashMap::default(),
             canceled: false,
             error: "".to_string(),
-            new_model: false,
+            kvpairs_workers_ctx: HashMap::default(),
+            building_workers_ctx: HashMap::default(),
         }
     }
 
@@ -271,6 +273,10 @@ impl LoadDataCheckpointCtx {
 
     pub fn get_building_worker_ctx(&mut self, worker_id: u64) -> &BuildingWorkerCtx {
         self.building_workers_ctx.entry(worker_id).or_default()
+    }
+
+    pub fn recover_from_old_model(&self) -> bool {
+        self.is_recover && !self.key_comm_prefix.is_empty()
     }
 }
 
@@ -338,8 +344,7 @@ impl LocalFileCheckpointStorage {
     pub fn update_cancel_and_errmsg(&mut self, canceled: bool, errmsg: String) -> Result<()> {
         self.checkpoint_ctx.canceled = canceled;
         self.checkpoint_ctx.error = errmsg;
-        self.flush_checkpoint_ctx()?;
-        Ok(())
+        self.flush_checkpoint_ctx()
     }
 
     fn get_file_path(&self) -> PathBuf {
@@ -491,11 +496,8 @@ impl LocalFileCheckpointStorage {
     }
 }
 
+// The following methods are used by KvPairsWorker & BuildingWorker.
 impl LocalFileCheckpointStorage {
-    pub fn set_new_model(&mut self) {
-        self.checkpoint_ctx.new_model = true
-    }
-
     pub fn get_is_recover(&self) -> bool {
         self.checkpoint_ctx.get_is_recover()
     }
@@ -571,8 +573,7 @@ impl LocalFileCheckpointStorage {
     pub fn set_ingested(&mut self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
         self.checkpoint_ctx.duplicated_entries = duplicated_entries;
         self.checkpoint_ctx.state = LoadDataWorkerState::IngestedSst;
-        self.flush_checkpoint_ctx()?;
-        Ok(())
+        self.flush_checkpoint_ctx()
     }
 }
 
