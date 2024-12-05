@@ -60,7 +60,7 @@ pub enum ReadPool {
         pool_size: usize,
     },
     Tokio {
-        runtime: Arc<tokio::runtime::Runtime>,
+        runtime: tokio::runtime::Runtime,
         running_tasks: IntGauge,
         max_tasks: usize,
         pool_size: usize,
@@ -98,11 +98,17 @@ impl ReadPool {
                 max_tasks,
                 pool_size,
             } => ReadPoolHandle::Tokio {
-                runtime: runtime.clone(),
+                runtime: runtime.handle().clone(),
                 running_tasks: running_tasks.clone(),
                 max_tasks: *max_tasks,
                 pool_size: *pool_size,
             },
+        }
+    }
+
+    pub fn shutdown(self) {
+        if let ReadPool::Tokio { runtime, .. } = self {
+            runtime.shutdown_background();
         }
     }
 }
@@ -122,7 +128,7 @@ pub enum ReadPoolHandle {
         pool_size: usize,
     },
     Tokio {
-        runtime: Arc<tokio::runtime::Runtime>,
+        runtime: tokio::runtime::Handle,
         running_tasks: IntGauge,
         max_tasks: usize,
         pool_size: usize,
@@ -364,6 +370,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
+    let props = tikv_util::thread_group::current_properties();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name_fn(|| {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -375,10 +382,15 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_reporter_ticker(ticker.clone());
+            tikv_alloc::add_thread_memory_accessor();
+            tikv_util::thread_group::set_properties(props.clone());
         })
-        .before_stop_wrapper(|| unsafe {
-            destroy_tls_engine::<E>();
-            destroy_reporter_ticker::<R>();
+        .before_stop_wrapper(|| {
+            unsafe {
+                destroy_tls_engine::<E>();
+                destroy_reporter_ticker::<R>();
+            }
+            tikv_alloc::remove_thread_memory_accessor();
         })
         .on_thread_park(move || unsafe {
             try_tick_reporter_ticker::<R>();
@@ -387,7 +399,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         .build()
         .unwrap();
     ReadPool::Tokio {
-        runtime: Arc::new(runtime),
+        runtime,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
         max_tasks: config
