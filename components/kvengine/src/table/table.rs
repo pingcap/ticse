@@ -12,6 +12,7 @@ use std::{
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
+use log_wrappers::Value as LogValue;
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -589,7 +590,7 @@ pub struct InnerKey<'a> {
 
 impl Debug for InnerKey<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", log_wrappers::hex_encode_upper(self.key))
+        write!(f, "{}", LogValue::key(self.key))
     }
 }
 
@@ -646,7 +647,7 @@ pub struct OwnedInnerKey {
 
 impl Debug for OwnedInnerKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", &self.inner)
+        write!(f, "{}", &LogValue::key(&self.inner))
     }
 }
 
