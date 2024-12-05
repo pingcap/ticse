@@ -2160,13 +2160,16 @@ macro_rules! readpool_config {
 }
 
 const DEFAULT_STORAGE_READPOOL_MIN_CONCURRENCY: usize = 4;
-const DEFAULT_STORAGE_READPOOL_MAX_CONCURRENCY: usize = 8;
+const DEFAULT_STORAGE_READPOOL_MAX_CONCURRENCY: usize = 64;
 
 // Assume a request can be finished in 1ms, a request at position x will wait
 // about 0.001 * x secs to be actual started. A server-is-busy error will
 // trigger 2 seconds backoff. So when it needs to wait for more than 2 seconds,
 // return error won't causse larger latency.
-const DEFAULT_READPOOL_MAX_TASKS_PER_WORKER: usize = 2 * 1000;
+// const DEFAULT_READPOOL_MAX_TASKS_PER_WORKER: usize = 2 * 1000;
+
+// Use larger pool size as it's used for both read & write.
+const DEFAULT_READPOOL_MAX_TASKS_PER_WORKER: usize = 100_000;
 
 const MIN_READPOOL_STACK_SIZE_MB: u64 = 2;
 const DEFAULT_READPOOL_STACK_SIZE_MB: u64 = 10;
@@ -2176,7 +2179,7 @@ readpool_config!(StorageReadPoolConfig, storage_read_pool_test, "storage");
 impl Default for StorageReadPoolConfig {
     fn default() -> Self {
         let cpu_num = SysQuota::cpu_cores_quota();
-        let mut concurrency = (cpu_num * 0.5) as usize;
+        let mut concurrency = (cpu_num * 0.75) as usize;
         concurrency = cmp::max(DEFAULT_STORAGE_READPOOL_MIN_CONCURRENCY, concurrency);
         concurrency = cmp::min(DEFAULT_STORAGE_READPOOL_MAX_CONCURRENCY, concurrency);
         Self {
