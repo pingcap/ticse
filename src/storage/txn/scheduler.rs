@@ -1764,7 +1764,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
         let pri = cmd.priority();
-        sched.try_spawn(
+        sched.clone().try_spawn(
             async move {
                 let region_id = cmd.ctx().get_region_id();
                 tikv_util::set_current_region(region_id);
