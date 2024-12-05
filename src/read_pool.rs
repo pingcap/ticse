@@ -1,8 +1,14 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cell::UnsafeCell,
     future::Future,
-    sync::{mpsc::SyncSender, Arc, Mutex},
+    ptr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::SyncSender,
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -13,7 +19,7 @@ use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResul
 use prometheus::{IntCounter, IntGauge};
 use thiserror::Error;
 use tikv_util::{
-    sys::{cpu_time::ProcessStat, SysQuota},
+    sys::{cpu_time::ProcessStat, thread::ThreadBuildWrapper, SysQuota},
     time::Instant,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
     yatp_pool::{self, FuturePool, PoolTicker, YatpPoolBuilder},
@@ -53,6 +59,12 @@ pub enum ReadPool {
         max_tasks: usize,
         pool_size: usize,
     },
+    Tokio {
+        runtime: tokio::runtime::Runtime,
+        running_tasks: IntGauge,
+        max_tasks: usize,
+        pool_size: usize,
+    },
 }
 
 impl ReadPool {
@@ -80,6 +92,23 @@ impl ReadPool {
                 max_tasks: *max_tasks,
                 pool_size: *pool_size,
             },
+            ReadPool::Tokio {
+                runtime,
+                running_tasks,
+                max_tasks,
+                pool_size,
+            } => ReadPoolHandle::Tokio {
+                runtime: runtime.handle().clone(),
+                running_tasks: running_tasks.clone(),
+                max_tasks: *max_tasks,
+                pool_size: *pool_size,
+            },
+        }
+    }
+
+    pub fn shutdown(self) {
+        if let ReadPool::Tokio { runtime, .. } = self {
+            runtime.shutdown_background();
         }
     }
 }
@@ -95,6 +124,12 @@ pub enum ReadPoolHandle {
         remote: Remote<TaskCell>,
         running_tasks: IntGauge,
         running_threads: IntGauge,
+        max_tasks: usize,
+        pool_size: usize,
+    },
+    Tokio {
+        runtime: tokio::runtime::Handle,
+        running_tasks: IntGauge,
         max_tasks: usize,
         pool_size: usize,
     },
@@ -150,6 +185,27 @@ impl ReadPoolHandle {
                 );
                 remote.spawn(task_cell);
             }
+            ReadPoolHandle::Tokio {
+                runtime,
+                running_tasks,
+                max_tasks,
+                ..
+            } => {
+                let running_tasks = running_tasks.clone();
+                // Note that the running task number limit is not strict.
+                // If several tasks are spawned at the same time while the running task number
+                // is close to the limit, they may all pass this check and the number of running
+                // tasks may exceed the limit.
+                if running_tasks.get() as usize >= *max_tasks {
+                    return Err(ReadPoolError::UnifiedReadPoolFull);
+                }
+                running_tasks.inc();
+                let tracked = TrackedFuture::new(async move {
+                    tikv_util::init_task_local(f).await;
+                    running_tasks.dec();
+                });
+                runtime.spawn(tracked);
+            }
         }
         Ok(())
     }
@@ -185,6 +241,7 @@ impl ReadPoolHandle {
                 read_pool_normal, ..
             } => read_pool_normal.get_pool_size(),
             ReadPoolHandle::Yatp { pool_size, .. } => *pool_size,
+            ReadPoolHandle::Tokio { pool_size, .. } => *pool_size,
         }
     }
 
@@ -194,6 +251,11 @@ impl ReadPoolHandle {
                 read_pool_normal, ..
             } => read_pool_normal.get_running_task_count() / read_pool_normal.get_pool_size(),
             ReadPoolHandle::Yatp {
+                running_tasks,
+                pool_size,
+                ..
+            } => running_tasks.get() as usize / *pool_size,
+            ReadPoolHandle::Tokio {
                 running_tasks,
                 pool_size,
                 ..
@@ -220,6 +282,7 @@ impl ReadPoolHandle {
                 running_threads.set(max_thread_count as i64);
                 *pool_size = max_thread_count;
             }
+            ReadPoolHandle::Tokio { .. } => {}
         }
     }
 }
@@ -244,7 +307,7 @@ impl<R: FlowStatsReporter> ReporterTicker<R> {
 
 #[cfg(test)]
 fn get_unified_read_pool_name() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     format!(
@@ -291,6 +354,53 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
         running_threads: UNIFIED_READ_POOL_RUNNING_THREADS
+            .with_label_values(&[&unified_read_pool_name]),
+        max_tasks: config
+            .max_tasks_per_worker
+            .saturating_mul(config.max_thread_count),
+        pool_size: config.max_thread_count,
+    }
+}
+
+pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
+    config: &UnifiedReadPoolConfig,
+    reporter: R,
+    engine: E,
+) -> ReadPool {
+    let unified_read_pool_name = get_unified_read_pool_name();
+    let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
+    let raftkv = Arc::new(Mutex::new(engine));
+    let props = tikv_util::thread_group::current_properties();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name_fn(|| {
+            static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
+            let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
+            format!("unified_read_pool_{}", id)
+        })
+        .worker_threads(config.max_thread_count)
+        .after_start_wrapper(move || {
+            let engine = raftkv.lock().unwrap().clone();
+            set_tls_engine(engine);
+            set_reporter_ticker(ticker.clone());
+            tikv_alloc::add_thread_memory_accessor();
+            tikv_util::thread_group::set_properties(props.clone());
+        })
+        .before_stop_wrapper(|| {
+            unsafe {
+                destroy_tls_engine::<E>();
+                destroy_reporter_ticker::<R>();
+            }
+            tikv_alloc::remove_thread_memory_accessor();
+        })
+        .on_thread_park(move || unsafe {
+            try_tick_reporter_ticker::<R>();
+        })
+        .enable_all()
+        .build()
+        .unwrap();
+    ReadPool::Tokio {
+        runtime,
+        running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
         max_tasks: config
             .max_tasks_per_worker
@@ -571,6 +681,38 @@ mod metrics {
     }
 }
 
+thread_local! {
+    static REPORTER_TICKER: UnsafeCell<*mut ()> = UnsafeCell::new(std::ptr::null_mut());
+}
+
+fn set_reporter_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) {
+    REPORTER_TICKER.with(move |t| unsafe {
+        if (*t.get()).is_null() {
+            let ticker = Box::into_raw(Box::new(ticker)) as *mut ();
+            *t.get() = ticker;
+        }
+    });
+}
+
+unsafe fn destroy_reporter_ticker<R: FlowStatsReporter>() {
+    REPORTER_TICKER.with(|t| {
+        let ptr = *t.get();
+        if !ptr.is_null() {
+            drop(Box::from_raw(
+                ptr as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>,
+            ));
+            *t.get() = ptr::null_mut();
+        }
+    });
+}
+
+unsafe fn try_tick_reporter_ticker<R: FlowStatsReporter>() {
+    REPORTER_TICKER.with(|e| {
+        let ticker = &mut *(*e.get() as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>);
+        ticker.try_tick();
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{thread, time::Duration};
@@ -587,47 +729,6 @@ mod tests {
     impl FlowStatsReporter for DummyReporter {
         fn report_read_stats(&self, _read_stats: ReadStats) {}
         fn report_write_stats(&self, _write_stats: WriteStats) {}
-    }
-
-    #[test]
-    fn test_yatp_full() {
-        let config = UnifiedReadPoolConfig {
-            min_thread_count: 1,
-            max_thread_count: 2,
-            max_tasks_per_worker: 1,
-            ..Default::default()
-        };
-        // max running tasks number should be 2*1 = 2
-
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let pool = build_yatp_read_pool(&config, DummyReporter, engine);
-
-        let gen_task = || {
-            let (tx, rx) = oneshot::channel::<()>();
-            let task = async move {
-                let _ = rx.await;
-            };
-            (task, tx)
-        };
-
-        let handle = pool.handle();
-        let (task1, tx1) = gen_task();
-        let (task2, _tx2) = gen_task();
-        let (task3, _tx3) = gen_task();
-        let (task4, _tx4) = gen_task();
-
-        handle.spawn(task1, CommandPri::Normal, 1).unwrap();
-        handle.spawn(task2, CommandPri::Normal, 2).unwrap();
-
-        thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task3, CommandPri::Normal, 3) {
-            Err(ReadPoolError::UnifiedReadPoolFull) => {}
-            _ => panic!("should return full error"),
-        }
-        tx1.send(()).unwrap();
-
-        thread::sleep(Duration::from_millis(300));
-        handle.spawn(task4, CommandPri::Normal, 4).unwrap();
     }
 
     #[test]

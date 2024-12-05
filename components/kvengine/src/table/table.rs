@@ -519,7 +519,7 @@ pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
     (key, val, remained)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct LocalAddr {
     pub start: usize,
     pub end: usize,
@@ -668,6 +668,14 @@ impl OwnedInnerKey {
 
     pub fn to_vec(&self) -> Vec<u8> {
         self.inner.to_vec()
+    }
+}
+
+impl From<InnerKey<'_>> for OwnedInnerKey {
+    fn from(key: InnerKey<'_>) -> Self {
+        OwnedInnerKey {
+            inner: bytes::Bytes::copy_from_slice(key.deref()),
+        }
     }
 }
 

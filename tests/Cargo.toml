@@ -59,6 +59,11 @@ name = "deadlock_detector"
 harness = false
 path = "benches/deadlock_detector/mod.rs"
 
+[[bench]]
+name = "storage_class"
+harness = false
+path = "cloud_engine_benches/storage_class/mod.rs"
+
 [features]
 default = ["failpoints", "testexport", "test-engine-kv-rocksdb", "test-engine-raft-raft-engine", "cloud-aws", "cloud-gcp", "cloud-azure"]
 failpoints = ["fail/failpoints", "tikv/failpoints", "pd_client/failpoints"]
@@ -132,7 +137,7 @@ rfenginepb = { workspace = true }
 rfstore = { workspace = true }
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
-sqlx = { version = "0.5", features = ["runtime-tokio-rustls", "mysql"] }
+sqlx = { version = "0.5", features = ["runtime-tokio-rustls", "mysql", "chrono", "bigdecimal"] }
 tempfile = "3.0"
 tidb_query_aggr = { workspace = true }
 tidb_query_common = { workspace = true }
