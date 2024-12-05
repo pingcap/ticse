@@ -156,7 +156,6 @@ pub struct LoadDataCheckpointCtx {
     flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
     flushed_file_idx: usize,
     key_comm_prefix: Vec<u8>,
-    sst_metas: Vec<SstMeta>,
 
     // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
@@ -167,11 +166,9 @@ pub struct LoadDataCheckpointCtx {
     state: LoadDataWorkerState,
     duplicated_entries: Vec<DuplicateEntry>,
     is_recover: bool,
-  
+
     pub canceled: bool,
     pub error: String,
-    // TODO(zeminzhou): for a smooth upgrade
-    pub new_model: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -202,8 +199,6 @@ impl LoadDataCheckpointCtx {
             flushed_chunk_ids: Default::default(),
             flushed_file_idx: 0,
             key_comm_prefix: vec![],
-            kvpairs_workers_ctx: HashMap::default(),
-            building_workers_ctx: HashMap::default(),
             canceled: false,
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),

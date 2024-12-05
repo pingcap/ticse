@@ -90,7 +90,6 @@ impl Dispatcher {
         let mut checkpoint_store =
             LocalFileCheckpointStorage::new(checkpoint_ctx, ctx.dir.clone()).unwrap();
         if !checkpoint_store.get_is_recover() {
-            checkpoint_store.set_new_model();
             checkpoint_store.flush_checkpoint_ctx().unwrap();
         }
         let checkpoint_store = Arc::new(Mutex::new(checkpoint_store));
@@ -155,6 +154,13 @@ impl Dispatcher {
                                 "{} dispatcher error: {:?}",
                                 self.task_ctx.task_id, err
                             ));
+                            cb(PutChunkResult {
+                                handled_chunk_id: 0,
+                                flushed_chunk_id: 0,
+                                canceled: self.scheduler.is_canceled(),
+                                finished: self.scheduler.is_finished(),
+                                error: self.scheduler.error_msg(),
+                            });
                             continue;
                         }
                     }

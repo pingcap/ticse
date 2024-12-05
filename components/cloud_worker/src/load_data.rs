@@ -393,7 +393,7 @@ impl LoadDataManager {
             prepend_keyspace_id: None,
         };
 
-        let scheduler = if checkpoint_ctx.new_model {
+        let scheduler = if !checkpoint_ctx.recover_from_old_model() {
             let mut dispatcher = Dispatcher::new(
                 self.config.clone(),
                 self.ctx.clone(),
