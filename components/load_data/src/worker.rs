@@ -262,7 +262,7 @@ impl KvPairsWorker {
         // If worker restarts during the building l1 files phase, should clean
         // up the previously created files after restarting.
         if self.l1_data_dir.is_dir() && self.l1_file_metas.is_empty() {
-            let Err(err) = fs::remove_dir_all(&self.l1_data_dir) {
+            if let Err(err) = fs::remove_dir_all(&self.l1_data_dir) {
                 error!(
                     "{} worker-{} failed to remove l1 data dir, {:?}",
                     self.task_ctx.task_id, self.worker_id, err,
