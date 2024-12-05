@@ -28,7 +28,9 @@ use crate::{
     table::{
         self,
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef},
+        columnar::{
+            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, UNSPECIFIED_STORAGE_CLASS,
+        },
         file::InMemFile,
         memtable::{self, CfTable},
         search,
@@ -46,6 +48,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
+    pub(crate) storage_class: u8,
 }
 
 impl ShardPendingOperations {
@@ -55,6 +58,7 @@ impl ShardPendingOperations {
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: false,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         }
     }
 }
@@ -109,6 +113,8 @@ pub struct Shard {
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
     pub(crate) outdated_schema_ver: AtomicI64,
+
+    is_sync: bool,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -131,6 +137,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const ENCRYPTION_KEY: &str = "_encryption";
+pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
 // `ShardMeta.data_sequence` consistent with `TERM_KEY`.
@@ -211,6 +218,7 @@ impl Shard {
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
+            is_sync: true,
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -233,6 +241,13 @@ impl Shard {
             if let Some(val) = get_shard_property(MANUAL_MAJOR_COMPACTION, props) {
                 if !val.is_empty() {
                     pending_ops.manual_major_compaction = true;
+                }
+            }
+            if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
+                if !val.is_empty() {
+                    pending_ops.storage_class = val[0];
+                } else {
+                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS
                 }
             }
         }
@@ -282,6 +297,7 @@ impl Shard {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
+        let mut is_sync = true;
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
@@ -366,6 +382,7 @@ impl Shard {
             match result_rx.recv().await.unwrap() {
                 Ok((id, fm, data, ia_mgr)) => {
                     let file = if let Some(ia_mgr) = ia_mgr {
+                        is_sync = false;
                         let table_meta_file = Arc::new(InMemFile::new(id, data));
                         Arc::new(IaFile::open(id, fm.file_type, table_meta_file, ia_mgr)?) as _
                     } else {
@@ -422,6 +439,7 @@ impl Shard {
         create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock);
         builder.set_schema_file(cs.schema_file.clone());
         shard.id = cs.shard_id;
+        shard.is_sync = is_sync;
         shard.set_data(builder.build());
         Ok(shard)
     }
@@ -663,6 +681,14 @@ impl Shard {
             MANUAL_MAJOR_COMPACTION => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.manual_major_compaction = !val.is_empty();
+            }
+            STORAGE_CLASS_KEY => {
+                let mut pending_ops = self.pending_ops.write().unwrap();
+                if !val.is_empty() {
+                    pending_ops.storage_class = val[0];
+                } else {
+                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS;
+                }
             }
             _ => {}
         }
@@ -1162,6 +1188,10 @@ impl Shard {
         self.pending_ops.read().unwrap().manual_major_compaction
     }
 
+    pub fn get_storage_class(&self) -> u8 {
+        self.pending_ops.read().unwrap().storage_class
+    }
+
     pub fn data_all_persisted(&self) -> bool {
         self.data.read().unwrap().all_persisted()
     }
@@ -1246,6 +1276,10 @@ impl Shard {
 
     pub(crate) fn set_outdated_schema_ver(&self, ver: i64) {
         self.outdated_schema_ver.store(ver, Ordering::Release);
+    }
+
+    pub(crate) fn is_sync(&self) -> bool {
+        self.is_sync
     }
 }
 
@@ -2082,6 +2116,26 @@ impl Properties {
         self
     }
 
+    pub fn to_schema_pb(&self) -> kvenginepb::Schema {
+        let mut schema = kvenginepb::Schema::new();
+        self.m.iter().for_each(|r| {
+            schema.keys.push(r.key().clone());
+            schema.values.push(r.value().to_vec());
+        });
+        schema
+    }
+
+    pub fn apply_schema_pb(self, schema: &kvenginepb::Schema) -> Self {
+        let keys = schema.get_keys();
+        let vals = schema.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            self.set(key, val.as_slice());
+        }
+        self
+    }
+
     // Complement properties from `props` if it's currently not set in self.
     pub fn complement_merge(&mut self, props: Self) {
         for (k, v) in props.m.into_iter() {
@@ -2089,6 +2143,20 @@ impl Properties {
                 e.insert(v);
             }
         }
+    }
+}
+
+impl PartialEq for Properties {
+    fn eq(&self, other: &Self) -> bool {
+        if self.m.len() != other.m.len() {
+            return false;
+        }
+        self.m.iter().all(|kv| {
+            other
+                .m
+                .get(kv.key())
+                .map_or(false, |other_kv| kv.value() == other_kv.value())
+        })
     }
 }
 

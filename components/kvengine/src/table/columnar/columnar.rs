@@ -8,19 +8,26 @@ use protobuf::Message;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use crate::table::{
-    columnar::builder::{
-        TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-        PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+use crate::{
+    table::{
+        columnar::builder::{
+            TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
+            PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+        },
+        file::File,
+        parse_prop_data, search,
+        sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
+        BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
     },
-    file::File,
-    parse_prop_data, search,
-    sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
-    BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
+    Properties, STORAGE_CLASS_KEY,
 };
 
 pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
+
+pub const UNSPECIFIED_STORAGE_CLASS: u8 = 0;
+pub const STANDARD_STORAGE_CLASS: u8 = 1;
+pub const IA_STORAGE_CLASS: u8 = 2;
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
@@ -32,6 +39,7 @@ pub struct SchemaBuf {
     pub columns: Vec<ColumnInfo>,
     pub pk_col_ids: Vec<i64>,
     pub vector_indexes: Vec<VectorIndexDef>,
+    pub properties: Properties,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -78,6 +86,14 @@ impl SchemaBuf {
         let handle_col_id = self.handle_column.get_column_id();
         self.columns.retain(|c| c.get_column_id() != handle_col_id);
     }
+
+    pub fn set_storage_class(&mut self, storage_class: u8) {
+        if storage_class > UNSPECIFIED_STORAGE_CLASS {
+            self.properties.set(STORAGE_CLASS_KEY, &[storage_class]);
+        } else {
+            self.properties.remove(STORAGE_CLASS_KEY)
+        }
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -108,6 +124,20 @@ impl Schema {
 
     pub fn is_common_handle(&self) -> bool {
         get_fixed_size(&self.handle_column) == 0
+    }
+
+    pub fn with_columnar(&self) -> bool {
+        self.handle_column.has_column_id()
+            || !self.columns.is_empty()
+            || !self.pk_col_ids.is_empty()
+            || !self.vector_indexes.is_empty()
+    }
+
+    pub fn get_storage_class(&self) -> u8 {
+        self.properties
+            .get(STORAGE_CLASS_KEY)
+            .map(|v| v.first().copied().unwrap())
+            .unwrap_or_default()
     }
 
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
@@ -436,8 +466,7 @@ impl ColumnarFile {
 
         let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize) as u64;
         let table_offsets_offset = footer_offset - table_offsets_size;
-        let mut buf = vec![0; table_offsets_size as usize];
-        file.read_at(&mut buf, table_offsets_offset)?;
+        let buf = file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
         let table_offsets = TableOffsets::parse(&buf, footer.number_tables);
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
@@ -445,9 +474,9 @@ impl ColumnarFile {
         let mut l0_version = None;
         let mut encryption_ver = 0;
         let property_offset = table_offsets_offset - footer.properties_size as u64;
-        let mut property_buf = vec![0; footer.properties_size as usize];
-        file.read_at(&mut property_buf, property_offset)?;
-        let mut prop_remain = property_buf.as_slice();
+        let property_buf =
+            file.read_table_meta(property_offset, footer.properties_size as usize)?;
+        let mut prop_remain = property_buf.as_ref();
         while !prop_remain.is_empty() {
             let (key, mut val, remain) = parse_prop_data(prop_remain);
             if key == PROP_KEY_SMALLEST.as_bytes() {
@@ -467,8 +496,10 @@ impl ColumnarFile {
         let index_offset = table_offsets.index_offset();
         for i in 0..footer.number_tables as usize {
             let (idx_start, idx_end) = table_offsets.get_index_range(i);
-            let mut table_index_buf = vec![0; (idx_end - idx_start) as usize];
-            file.read_at(&mut table_index_buf, (index_offset + idx_start) as u64)?;
+            let table_index_buf = file.read_table_meta(
+                (index_offset + idx_start) as u64,
+                (idx_end - idx_start) as usize,
+            )?;
             let table_meta = TableMeta::parse(table_offsets.table_ids[i], &table_index_buf);
             tables.insert(table_offsets.table_ids[i], Arc::new(table_meta));
         }
