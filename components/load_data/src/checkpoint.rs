@@ -335,8 +335,7 @@ impl LocalFileCheckpointStorage {
     pub fn update_cancel_and_errmsg(&mut self, canceled: bool, errmsg: String) -> Result<()> {
         self.checkpoint_ctx.canceled = canceled;
         self.checkpoint_ctx.error = errmsg;
-        self.flush_checkpoint_ctx()?;
-        Ok(())
+        self.flush_checkpoint_ctx()
     }
 
     fn get_file_path(&self) -> PathBuf {

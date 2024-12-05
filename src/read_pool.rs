@@ -1,7 +1,9 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cell::UnsafeCell,
     future::Future,
+    ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::SyncSender,
@@ -58,7 +60,7 @@ pub enum ReadPool {
         pool_size: usize,
     },
     Tokio {
-        runtime: Arc<tokio::runtime::Runtime>,
+        runtime: tokio::runtime::Runtime,
         running_tasks: IntGauge,
         max_tasks: usize,
         pool_size: usize,
@@ -96,11 +98,17 @@ impl ReadPool {
                 max_tasks,
                 pool_size,
             } => ReadPoolHandle::Tokio {
-                runtime: runtime.clone(),
+                runtime: runtime.handle().clone(),
                 running_tasks: running_tasks.clone(),
                 max_tasks: *max_tasks,
                 pool_size: *pool_size,
             },
+        }
+    }
+
+    pub fn shutdown(self) {
+        if let ReadPool::Tokio { runtime, .. } = self {
+            runtime.shutdown_background();
         }
     }
 }
@@ -120,7 +128,7 @@ pub enum ReadPoolHandle {
         pool_size: usize,
     },
     Tokio {
-        runtime: Arc<tokio::runtime::Runtime>,
+        runtime: tokio::runtime::Handle,
         running_tasks: IntGauge,
         max_tasks: usize,
         pool_size: usize,
@@ -354,9 +362,15 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     }
 }
 
-pub fn build_tokio_pool<E: Engine>(config: &UnifiedReadPoolConfig, engine: E) -> ReadPool {
+pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
+    config: &UnifiedReadPoolConfig,
+    reporter: R,
+    engine: E,
+) -> ReadPool {
     let unified_read_pool_name = get_unified_read_pool_name();
+    let ticker = yatp_pool::TickerWrapper::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
+    let props = tikv_util::thread_group::current_properties();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name_fn(|| {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -367,15 +381,25 @@ pub fn build_tokio_pool<E: Engine>(config: &UnifiedReadPoolConfig, engine: E) ->
         .after_start_wrapper(move || {
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
+            set_reporter_ticker(ticker.clone());
+            tikv_alloc::add_thread_memory_accessor();
+            tikv_util::thread_group::set_properties(props.clone());
         })
-        .before_stop_wrapper(|| unsafe {
-            destroy_tls_engine::<E>();
+        .before_stop_wrapper(|| {
+            unsafe {
+                destroy_tls_engine::<E>();
+                destroy_reporter_ticker::<R>();
+            }
+            tikv_alloc::remove_thread_memory_accessor();
+        })
+        .on_thread_park(move || unsafe {
+            try_tick_reporter_ticker::<R>();
         })
         .enable_all()
         .build()
         .unwrap();
     ReadPool::Tokio {
-        runtime: Arc::new(runtime),
+        runtime,
         running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
             .with_label_values(&[&unified_read_pool_name]),
         max_tasks: config
@@ -655,6 +679,38 @@ mod metrics {
         )
         .unwrap();
     }
+}
+
+thread_local! {
+    static REPORTER_TICKER: UnsafeCell<*mut ()> = UnsafeCell::new(std::ptr::null_mut());
+}
+
+fn set_reporter_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<ReporterTicker<R>>) {
+    REPORTER_TICKER.with(move |t| unsafe {
+        if (*t.get()).is_null() {
+            let ticker = Box::into_raw(Box::new(ticker)) as *mut ();
+            *t.get() = ticker;
+        }
+    });
+}
+
+unsafe fn destroy_reporter_ticker<R: FlowStatsReporter>() {
+    REPORTER_TICKER.with(|t| {
+        let ptr = *t.get();
+        if !ptr.is_null() {
+            drop(Box::from_raw(
+                ptr as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>,
+            ));
+            *t.get() = ptr::null_mut();
+        }
+    });
+}
+
+unsafe fn try_tick_reporter_ticker<R: FlowStatsReporter>() {
+    REPORTER_TICKER.with(|e| {
+        let ticker = &mut *(*e.get() as *mut yatp_pool::TickerWrapper<ReporterTicker<R>>);
+        ticker.try_tick();
+    })
 }
 
 #[cfg(test)]
