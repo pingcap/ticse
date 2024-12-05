@@ -27,12 +27,9 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 
-// const CANCELLED_TASK_EXPIRE_SEC: i64 = 6 * 30 * 60; // 6h
-pub const CANCELLED_TASK_EXPIRE_SEC: i64 = 2 * 60; // 6h
-// const IDLE_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
-pub const IDLE_TASK_EXPIRE_SEC: i64 = 2 * 60; // 6h
-// const CLEANUP_INTERVAL_SEC: u64 = 10 * 60; // 10m
-pub const CLEANUP_INTERVAL_SEC: u64 = 60; // 10m
+const CANCELLED_TASK_EXPIRE_SEC: i64 = 6 * 30 * 60; // 6h
+const IDLE_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
+const CLEANUP_INTERVAL_SEC: u64 = 10 * 60; // 10m
 
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
