@@ -245,19 +245,30 @@ async fn verify_bank_accounts(conn_string: &str, use_tiflash: bool) -> Result<()
         .fetch_one(&mut conn)
         .await
         .context("select sum")?;
-    let sum: i32 = row.get("sum");
+    let sum: i32 = row.try_get("sum").unwrap_or_else(|err| {
+        #[cfg(feature = "debug-trace-shard-data")]
+        kvengine::debug::print_snap_history();
+
+        panic!("try get sum failed: {:?}, use_tiflash {}", err, use_tiflash)
+    });
     let tso: i64 = row.get("tso");
     if sum != 0 {
         match list_bank_accounts(&mut conn, use_tiflash).await {
             Ok((accounts, tso_accounts)) => {
+                #[cfg(feature = "debug-trace-shard-data")]
+                kvengine::debug::print_snap_history();
+
                 panic!(
-                    "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {})",
+                    "sum is not zero: {} (tso:{}), accounts {:?} (tso:{}), use_tiflash {}",
                     sum, tso, accounts, tso_accounts, use_tiflash
                 );
             }
             Err(err) => {
+                #[cfg(feature = "debug-trace-shard-data")]
+                kvengine::debug::print_snap_history();
+
                 panic!(
-                    "sum is not zero: {} (tso:{}), list accounts err {:?}, use_tiflash {})",
+                    "sum is not zero: {} (tso:{}), list accounts err {:?}, use_tiflash {}",
                     sum, tso, err, use_tiflash
                 );
             }

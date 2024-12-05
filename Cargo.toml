@@ -42,6 +42,8 @@ env-logger = ["tikv_util/env-logger"]
 # https://stackoverflow.com/questions/41700543/can-we-share-test-utilites-between-crates
 testing = []
 
+debug-trace-shard-data = ["kvengine/debug-trace-shard-data"]
+
 [lib]
 name = "tikv"
 

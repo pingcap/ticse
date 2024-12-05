@@ -12,7 +12,9 @@ protobuf-codec = ["protobuf/bytes"]
 testexport = []
 is_sync = ["maybe-async/is_sync"]
 is_async = ["maybe-async/is_async"]
+
 debug-trace-mem-table = []
+debug-trace-shard-data = []
 
 [dependencies]
 api_version = { path = "../api_version" }

@@ -639,7 +639,7 @@ impl Deref for InnerKey<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnedInnerKey {
     inner: bytes::Bytes,
 }
@@ -668,6 +668,10 @@ impl OwnedInnerKey {
 
     pub fn to_vec(&self) -> Vec<u8> {
         self.inner.to_vec()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
     }
 }
 
