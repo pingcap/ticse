@@ -17,7 +17,7 @@ use kvengine::{
     table::columnar::{
         build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
     },
-    Properties, ShardStats, WRITE_CF,
+    Properties, WRITE_CF,
 };
 use kvproto::metapb;
 use native_br::{
