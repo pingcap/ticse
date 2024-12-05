@@ -454,6 +454,7 @@ fn prepare_cluster(
         conf.kvengine.block_cache_type = block_cache_type;
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
+        conf.readpool.unified.max_tasks_per_worker = 2000; // Use small size to reduce memory usage & cover error handling.
 
         if use_remote_cop {
             let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
