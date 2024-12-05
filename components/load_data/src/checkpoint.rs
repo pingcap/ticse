@@ -133,6 +133,14 @@ pub struct KvPairsWorkerCtx {
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
+pub struct BuildingWorkerCtx {
+    pub sst_metas: Vec<SstMeta>,
+    pub duplicated_entries: Vec<DuplicateEntry>,
+    pub ingested: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct LoadDataCheckpointCtx {
     // TaskContext
     pub task_id: String,
@@ -149,6 +157,7 @@ pub struct LoadDataCheckpointCtx {
 
     // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
+    building_workers_ctx: HashMap<u64 /* worker_id */, BuildingWorkerCtx>,
 
     // common
     compression: u8,
@@ -190,6 +199,7 @@ impl LoadDataCheckpointCtx {
             canceled: false,
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
+            building_workers_ctx: HashMap::default(),
         }
     }
 
@@ -251,6 +261,14 @@ impl LoadDataCheckpointCtx {
 
     pub fn get_kvpairs_worker_ctx(&mut self, worker_id: u64) -> &KvPairsWorkerCtx {
         self.kvpairs_workers_ctx.entry(worker_id).or_default()
+    }
+
+    pub fn get_building_worker_ctx(&mut self, worker_id: u64) -> &BuildingWorkerCtx {
+        self.building_workers_ctx.entry(worker_id).or_default()
+    }
+
+    pub fn recover_from_old_model(&self) -> bool {
+        self.is_recover && !self.key_comm_prefix.is_empty()
     }
 }
 
@@ -317,8 +335,7 @@ impl LocalFileCheckpointStorage {
     pub fn update_cancel_and_errmsg(&mut self, canceled: bool, errmsg: String) -> Result<()> {
         self.checkpoint_ctx.canceled = canceled;
         self.checkpoint_ctx.error = errmsg;
-        self.flush_checkpoint_ctx()?;
-        Ok(())
+        self.flush_checkpoint_ctx()
     }
 
     fn get_file_path(&self) -> PathBuf {
@@ -518,6 +535,39 @@ impl LocalFileCheckpointStorage {
         worker_ctx.duplicated_entries = duplicated_entries;
 
         self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+    }
+
+    pub fn update_sst_metas(
+        &mut self,
+        worker_id: u64,
+        sst_metas: Vec<SstMeta>,
+        duplicated_entries: Vec<DuplicateEntry>,
+    ) -> Result<()> {
+        let worker_ctx = self
+            .checkpoint_ctx
+            .building_workers_ctx
+            .get_mut(&worker_id)
+            .unwrap();
+
+        worker_ctx.sst_metas = sst_metas;
+        worker_ctx.duplicated_entries = duplicated_entries;
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+    }
+
+    pub fn set_worker_ingested(&mut self, worker_id: u64) -> Result<()> {
+        let worker_ctx = self
+            .checkpoint_ctx
+            .building_workers_ctx
+            .get_mut(&worker_id)
+            .unwrap();
+        worker_ctx.ingested = true;
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+    }
+
+    pub fn set_ingested(&mut self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
+        self.checkpoint_ctx.duplicated_entries = duplicated_entries;
+        self.checkpoint_ctx.state = LoadDataWorkerState::IngestedSst;
+        self.flush_checkpoint_ctx()
     }
 }
 
