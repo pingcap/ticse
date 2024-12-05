@@ -124,7 +124,6 @@ where
     let server = builder.serve(make_service_fn(move |_| {
         let ctx = ctx.clone();
         async move {
-            // Create a status service.
             Ok::<_, hyper::Error>(service_fn(move |req: hyper::Request<hyper::Body>| {
                 let ctx = ctx.clone();
                 tikv_util::init_task_local(async move {
