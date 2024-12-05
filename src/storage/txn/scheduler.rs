@@ -671,7 +671,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(_) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+            debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
@@ -1763,7 +1764,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let manager = self.inner.engine.as_ref().unwrap().get_txn_chunk_manager();
         let worker_pool = manager.worker_pool().clone();
         let mut start = Instant::now();
-        let pri = cmd.priority();
         // Force spawn as we just re-enqueue the tasks. Besides, as the task has not
         // been inserted to task slot, `finish_with_err` will fail.
         sched.clone().force_spawn(
