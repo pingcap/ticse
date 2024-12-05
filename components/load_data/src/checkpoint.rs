@@ -27,9 +27,9 @@ use crate::{
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
 
-const CANCELLED_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
-const IDLE_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
-const CLEANUP_INTERVAL_SEC: u64 = 10 * 60; // 10m
+pub const CANCELLED_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
+pub const IDLE_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
+pub const CLEANUP_INTERVAL_SEC: u64 = 10 * 60; // 10m
 
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -568,7 +568,7 @@ impl LocalFileCheckpointStorage {
     }
 }
 
-struct TracingStates {
+struct TracingTaskState {
     updated_at: i64,
     canceled_at: i64,
     canceled: bool,
@@ -579,7 +579,7 @@ struct TracingStates {
 
 pub struct LoadDataCleanupWorker {
     running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
-    tracing_states: HashMap<String, TracingStates>,
+    tracing_task_states: HashMap<String, TracingTaskState>,
     cleanup_interval_secs: u64,
     cancelled_task_expire_secs: i64,
     idle_task_expire_secs: i64,
@@ -594,7 +594,7 @@ impl LoadDataCleanupWorker {
     ) -> Self {
         Self {
             running_tasks,
-            tracing_states: HashMap::default(),
+            tracing_task_states: HashMap::default(),
             cleanup_interval_secs,
             cancelled_task_expire_secs,
             idle_task_expire_secs,
@@ -604,7 +604,7 @@ impl LoadDataCleanupWorker {
     pub fn run(&mut self) {
         let interval = Duration::from_secs(self.cleanup_interval_secs);
         loop {
-            let states: Vec<LoadTaskStates> = self
+            let task_states: Vec<LoadTaskStates> = self
                 .running_tasks
                 .iter()
                 .map(|x| {
@@ -614,12 +614,12 @@ impl LoadDataCleanupWorker {
                 .collect();
 
             println!("start to check");
-            for state in states {
-                let task_id = state.task_id;
-                let tracing_state =
-                    self.tracing_states
+            for task_state in task_states {
+                let task_id = task_state.task_id;
+                let tracing_task_state =
+                    self.tracing_task_states
                         .entry(task_id.clone())
-                        .or_insert(TracingStates {
+                        .or_insert(TracingTaskState {
                             updated_at: chrono::Utc::now().timestamp(),
                             canceled_at: 0,
                             canceled: false,
@@ -628,41 +628,41 @@ impl LoadDataCleanupWorker {
                             ingested_regions: 0,
                         });
 
-                println!("current state");
-                if tracing_state.flushed_files != state.flushed_files
-                    || tracing_state.created_files != state.created_files
-                    || tracing_state.ingested_regions != state.ingested_regions
+                if tracing_task_state.flushed_files != task_state.flushed_files
+                    || tracing_task_state.created_files != task_state.created_files
+                    || tracing_task_state.ingested_regions != task_state.ingested_regions
                 {
-                    tracing_state.flushed_files = state.flushed_files;
-                    tracing_state.created_files = state.created_files;
-                    tracing_state.ingested_regions = state.ingested_regions;
-                    tracing_state.updated_at = chrono::Utc::now().timestamp();
+                    tracing_task_state.flushed_files = task_state.flushed_files;
+                    tracing_task_state.created_files = task_state.created_files;
+                    tracing_task_state.ingested_regions = task_state.ingested_regions;
+                    tracing_task_state.updated_at = chrono::Utc::now().timestamp();
                 }
 
-                if tracing_state.canceled != state.canceled {
-                    tracing_state.canceled = state.canceled;
-                    tracing_state.canceled_at = chrono::Utc::now().timestamp();
+                if tracing_task_state.canceled != task_state.canceled {
+                    tracing_task_state.canceled = task_state.canceled;
+                    tracing_task_state.canceled_at = chrono::Utc::now().timestamp();
                 }
 
                 let now_timestamp = chrono::Utc::now().timestamp();
-                if tracing_state.canceled_at > 0
-                    && now_timestamp - tracing_state.canceled_at > self.cancelled_task_expire_secs
+                if tracing_task_state.canceled_at > 0
+                    && now_timestamp - tracing_task_state.canceled_at
+                        > self.cancelled_task_expire_secs
                 {
                     info!(
                         "clean up canceled task {}, duration {}",
                         task_id,
-                        now_timestamp - tracing_state.canceled_at
+                        now_timestamp - tracing_task_state.canceled_at
                     );
                     if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
                         scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
                     }
-                } else if tracing_state.updated_at > 0
-                    && now_timestamp - tracing_state.updated_at > self.idle_task_expire_secs
+                } else if tracing_task_state.updated_at > 0
+                    && now_timestamp - tracing_task_state.updated_at > self.idle_task_expire_secs
                 {
                     info!(
                         "clean up idle task {}, duration {}",
                         task_id,
-                        now_timestamp - tracing_state.updated_at
+                        now_timestamp - tracing_task_state.updated_at
                     );
                     if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
                         scheduler.cancel("gc by cleanup worker".to_string());
@@ -671,10 +671,14 @@ impl LoadDataCleanupWorker {
                 }
             }
 
-            let task_ids: Vec<String> = self.tracing_states.iter().map(|x| x.0.clone()).collect();
+            let task_ids: Vec<String> = self
+                .tracing_task_states
+                .iter()
+                .map(|x| x.0.clone())
+                .collect();
             for task_id in &task_ids {
                 if !self.running_tasks.contains_key(task_id) {
-                    self.tracing_states.remove(task_id);
+                    self.tracing_task_states.remove(task_id);
                 }
             }
             std::thread::sleep(interval);
