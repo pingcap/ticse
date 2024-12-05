@@ -930,12 +930,10 @@ mod tests {
             std::thread::sleep(Duration::from_secs(2)); // 20s
         }
 
-        let msg = receiver1.try_recv();
-        assert!(msg.is_ok());
-        let msg = receiver2.try_recv();
-        assert!(msg.is_ok());
+        receiver1.try_recv().unwrap();
+        receiver2.try_recv().unwrap();
         let msg = receiver3.try_recv();
-        assert!(!msg.is_ok());
+        assert!(msg.is_err());
 
         assert!(scheduler2.states.lock().unwrap().canceled);
         assert!(!scheduler3.states.lock().unwrap().canceled);
