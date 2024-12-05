@@ -253,7 +253,7 @@ impl Engine {
         }
         store_u64(&shard.write_sequence, wb.sequence);
 
-        #[cfg(feature = "debug-trace")]
+        #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
             trace_write_mem_table(&shard, &mem_tbl, wb.sequence, _cl);
         }
@@ -374,7 +374,7 @@ impl Engine {
     }
 }
 
-#[cfg(feature = "debug-trace")]
+#[cfg(feature = "debug-trace-mem-table")]
 fn trace_write_mem_table(
     shard: &Shard,
     mem_tbl: &memtable::CfTable,

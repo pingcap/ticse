@@ -12,15 +12,16 @@ fi
 show_help() {
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
-	echo "  --help        Display this message"
-	echo "  --debug       Make test binary as debug target"
-	echo "  --env-logger  Enable env-logger"
-	echo "  --debug-trace Enable debug trace"
+	echo "  --help            Display this message"
+	echo "  --debug           Make test binary as debug target"
+	echo "  --env-logger      Enable env-logger"
+	echo "  --debug-trace-xxx Enable debug trace"
 }
 
 RELEASE=1
 ENV_LOGGER=0
-DEBUG_TRACE=0
+
+DEBUG_TRACE_MEM_TABLE=0
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -32,8 +33,8 @@ while [[ $# -gt 0 ]]; do
 		ENV_LOGGER=1
 		shift
 		;;
-	--debug-trace)
-		DEBUG_TRACE=1
+	--debug-trace-mem-table)
+		DEBUG_TRACE_MEM_TABLE=1
 		shift
 		;;
 	--help)
@@ -51,8 +52,8 @@ if [ "$ENV_LOGGER" -eq 1 ]; then
 	TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES env-logger"
 fi
 
-if [ "$DEBUG_TRACE" -eq 1 ]; then
-	TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES debug-trace"
+if [ "$DEBUG_TRACE_MEM_TABLE" -eq 1 ]; then
+	TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES debug-trace-mem-table"
 fi
 
 declare -a BUILD_FLAG

@@ -323,7 +323,7 @@ impl EngineCore {
             let last = new_mem_tbls.pop().unwrap();
             let last_version = last.get_version();
             if last_version != l0_version {
-                #[cfg(feature = "debug-trace")]
+                #[cfg(feature = "debug-trace-mem-table")]
                 log_mem_table_actions(shard.id);
 
                 panic!(
@@ -970,7 +970,7 @@ impl EngineCore {
     }
 }
 
-#[cfg(feature = "debug-trace")]
+#[cfg(feature = "debug-trace-mem-table")]
 fn log_mem_table_actions(region_id: u64) {
     use tikv_util::tracer::TRACER;
     let actions = TRACER.get_mem_table_actions(region_id);
