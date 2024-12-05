@@ -1,6 +1,6 @@
 #!/bin/bash
 
-set -euo pipefail
+set -xeuo pipefail
 
 # Run from the Makefile environment
 SELF=$(realpath -s "$0")
@@ -15,10 +15,12 @@ show_help() {
 	echo "  --help        Display this message"
 	echo "  --debug       Make test binary as debug target"
 	echo "  --env-logger  Enable env-logger"
+	echo "  --debug-trace Enable debug trace"
 }
 
 RELEASE=1
 ENV_LOGGER=0
+DEBUG_TRACE=0
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -28,6 +30,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--env-logger)
 		ENV_LOGGER=1
+		shift
+		;;
+	--debug-trace)
+		DEBUG_TRACE=1
 		shift
 		;;
 	--help)
@@ -43,6 +49,10 @@ done
 
 if [ "$ENV_LOGGER" -eq 1 ]; then
 	TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES env-logger"
+fi
+
+if [ "$DEBUG_TRACE" -eq 1 ]; then
+	TIKV_ENABLE_FEATURES="$TIKV_ENABLE_FEATURES debug-trace"
 fi
 
 declare -a BUILD_FLAG

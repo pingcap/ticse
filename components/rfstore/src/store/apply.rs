@@ -713,8 +713,13 @@ impl Applier {
             }
             _ => panic!("unknown custom log type"),
         }
+<<<<<<< HEAD
         let mem_table_size = ctx.engine.write(wb);
         drop(wb_ref);
+=======
+        let mem_table_size = ctx.engine.write(wb, cl.get_raw());
+        wb.reset();
+>>>>>>> origin/pingyu/test-1
         let mem_states = self.mut_mem_table_state(engine);
         if mem_states.mem_table_size > 0 && mem_table_size == 0 {
             mem_states.set_switch_time(timer);

@@ -323,6 +323,9 @@ impl EngineCore {
             let last = new_mem_tbls.pop().unwrap();
             let last_version = last.get_version();
             if last_version != l0_version {
+                #[cfg(feature = "debug-trace")]
+                log_mem_table_actions(shard.id);
+
                 panic!(
                     "{} mem table last version {}, size {} not match L0 version {}, shard meta seq {}, flush seq {}",
                     shard.tag(),
@@ -965,4 +968,11 @@ impl EngineCore {
         builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
     }
+}
+
+#[cfg(feature = "debug-trace")]
+fn log_mem_table_actions(region_id: u64) {
+    use tikv_util::tracer::TRACER;
+    let actions = TRACER.get_mem_table_actions(region_id);
+    info!("mem table actions: region {}: {:?}", region_id, actions);
 }
