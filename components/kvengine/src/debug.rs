@@ -106,14 +106,14 @@ pub fn trace_snap_access(
     SNAP_HISTORY.force_push(record);
 }
 
-pub fn print_snap_history() {
-    info!("print snap history");
+pub fn dump_snap_history() {
+    info!("dump snap history");
 
     let mut i = 0;
     while let Some(record) = SNAP_HISTORY.pop() {
         info!("snap history[{}]: {:?}", i, record);
-        record.snap.print_write_cf(record.read_ts);
-        record.snap.print_lock_cf(
+        record.snap.dump_write_cf(record.read_ts);
+        record.snap.dump_lock_cf(
             record.outer_lower_bound.clone(),
             record.outer_upper_bound.clone(),
             &record.bypass_locks,
@@ -124,7 +124,7 @@ pub fn print_snap_history() {
 }
 
 impl ShardDataCore {
-    pub fn print_lock_cf(
+    pub fn dump_lock_cf(
         &self,
         shard_tag: &ShardTag,
         lower_bound: InnerKey<'_>,
@@ -219,7 +219,7 @@ impl ShardDataCore {
         let has_lock = locks_map
             .iter()
             .any(|(_key, &(_version, is_deleted))| !is_deleted);
-        info!("{} print_lock_cf", shard_tag;
+        info!("{} dump_lock_cf", shard_tag;
             "has_lock" => has_lock,
             "locks" => ?locks,
             "locks_map" => ?locks_map,
@@ -232,7 +232,7 @@ impl ShardDataCore {
     }
 
     #[allow(dead_code)]
-    pub fn print_mem_tbls(
+    pub fn dump_mem_tbls(
         &self,
         tag: &ShardTag,
         ranges: &[(InnerKey<'_>, InnerKey<'_>)],
@@ -310,7 +310,7 @@ impl ShardDataCore {
             }
         }
         let checksum = crc32.finalize();
-        info!("{} print_mem_tbls", tag;
+        info!("{} dump_mem_tbls", tag;
             "kv" => kv,
             "kv_size" => kv_size,
             "checksum" => checksum,
@@ -320,7 +320,7 @@ impl ShardDataCore {
             "txn_files" => ?txn_files);
     }
 
-    pub fn print_write_cf(&self, shard_tag: &ShardTag, read_ts: u64) {
+    pub fn dump_write_cf(&self, shard_tag: &ShardTag, read_ts: u64) {
         let mut kvs: Vec<WriteCfItem> = vec![];
         let mut txn_files = vec![];
 
@@ -379,7 +379,7 @@ impl ShardDataCore {
             }
         }
 
-        info!("{} print_write_cf", shard_tag;
+        info!("{} dump_write_cf", shard_tag;
             "kvs" => ?kvs,
             "txn_files" => ?txn_files,
             "read_ts" => read_ts,

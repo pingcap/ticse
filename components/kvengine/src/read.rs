@@ -1749,7 +1749,7 @@ impl Iterator {
 
 #[cfg(feature = "debug-trace-shard-data")]
 impl SnapAccess {
-    pub fn print_lock_cf(
+    pub fn dump_lock_cf(
         &self,
         outer_lower_bound: Bytes,
         outer_upper_bound: Bytes,
@@ -1758,11 +1758,11 @@ impl SnapAccess {
         let lower_bound = InnerKey::from_outer_key(&outer_lower_bound);
         let upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound);
         self.data
-            .print_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks)
+            .dump_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks)
     }
 
-    pub fn print_write_cf(&self, read_ts: u64) {
-        self.data.print_write_cf(&self.tag, read_ts);
+    pub fn dump_write_cf(&self, read_ts: u64) {
+        self.data.dump_write_cf(&self.tag, read_ts);
     }
 }
 

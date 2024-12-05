@@ -179,18 +179,17 @@ impl LockManager {
     }
 
     fn stop_deadlock_detector(&mut self) {
-        let _ = self.detector_worker.take().and_then(|mut w| w.stop());
-        // if let Some(Err(e)) = self
-        //     .detector_worker
-        //     .take()
-        //     .and_then(|mut w| w.stop())
-        //     .map(JoinHandle::join)
-        // {
-        //     info!(
-        //         "ignore failure when stopping deadlock detector worker";
-        //         "err" => ?e
-        //     );
-        // }
+        if let Some(Err(e)) = self
+            .detector_worker
+            .take()
+            .and_then(|mut w| w.stop())
+            .map(JoinHandle::join)
+        {
+            info!(
+                "ignore failure when stopping deadlock detector worker";
+                "err" => ?e
+            );
+        }
     }
 
     /// Creates a `RoleChangeNotifier` of the deadlock detector worker and
