@@ -1,9 +1,18 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, path::PathBuf, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fs,
+    fs::OpenOptions,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use chrono::Utc;
+use dashmap::DashMap;
 use serde_derive::{Deserialize, Serialize};
 use tikv_client::Value;
 use tikv_util::{debug, error, info};
@@ -11,12 +20,19 @@ use tikv_util::{debug, error, info};
 use crate::{
     kv::{DuplicateEntry, SstMeta},
     metrics::LOAD_DATA_TASK_STATE,
-    task::TaskContext,
+    task::{LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, TaskContext},
     Error,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub const CHECKPOINT_WORKER_PREFIX: &str = "LOAD_DATA_CHECK_POINT_";
+
+// const CANCELLED_TASK_EXPIRE_SEC: i64 = 6 * 30 * 60; // 6h
+pub const CANCELLED_TASK_EXPIRE_SEC: i64 = 2 * 60; // 6h
+// const IDLE_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
+pub const IDLE_TASK_EXPIRE_SEC: i64 = 2 * 60; // 6h
+// const CLEANUP_INTERVAL_SEC: u64 = 10 * 60; // 10m
+pub const CLEANUP_INTERVAL_SEC: u64 = 60; // 10m
 
 lazy_static::lazy_static! {
     static ref FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -474,7 +490,6 @@ impl LocalFileCheckpointStorage {
     }
 }
 
-
 // The following methods are used by KvPairsWorker & BuildingWorker.
 impl LocalFileCheckpointStorage {
     pub fn get_is_recover(&self) -> bool {
@@ -556,12 +571,127 @@ impl LocalFileCheckpointStorage {
     }
 }
 
+struct TracingStates {
+    updated_at: i64,
+    canceled_at: i64,
+    canceled: bool,
+    flushed_files: usize,
+    created_files: usize,
+    ingested_regions: usize,
+}
+
+pub struct LoadDataCleanupWorker {
+    running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
+    tracing_states: HashMap<String, TracingStates>,
+    cleanup_interval_secs: u64,
+    cancelled_task_expire_secs: i64,
+    idle_task_expire_secs: i64,
+}
+
+impl LoadDataCleanupWorker {
+    pub fn new(
+        running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
+        cleanup_interval_secs: u64,
+        cancelled_task_expire_secs: i64,
+        idle_task_expire_secs: i64,
+    ) -> Self {
+        Self {
+            running_tasks,
+            tracing_states: HashMap::default(),
+            cleanup_interval_secs,
+            cancelled_task_expire_secs,
+            idle_task_expire_secs,
+        }
+    }
+
+    pub fn run(&mut self) {
+        let interval = Duration::from_secs(self.cleanup_interval_secs);
+        loop {
+            let states: Vec<LoadTaskStates> = self
+                .running_tasks
+                .iter()
+                .map(|x| {
+                    x.check_task_thread_finished();
+                    x.states.lock().unwrap().clone()
+                })
+                .collect();
+
+            println!("start to check");
+            for state in states {
+                let task_id = state.task_id;
+                let tracing_state =
+                    self.tracing_states
+                        .entry(task_id.clone())
+                        .or_insert(TracingStates {
+                            updated_at: chrono::Utc::now().timestamp(),
+                            canceled_at: 0,
+                            canceled: false,
+                            flushed_files: 0,
+                            created_files: 0,
+                            ingested_regions: 0,
+                        });
+
+                println!("current state");
+                if tracing_state.flushed_files != state.flushed_files
+                    || tracing_state.created_files != state.created_files
+                    || tracing_state.ingested_regions != state.ingested_regions
+                {
+                    tracing_state.flushed_files = state.flushed_files;
+                    tracing_state.created_files = state.created_files;
+                    tracing_state.ingested_regions = state.ingested_regions;
+                    tracing_state.updated_at = chrono::Utc::now().timestamp();
+                }
+
+                if tracing_state.canceled != state.canceled {
+                    tracing_state.canceled = state.canceled;
+                    tracing_state.canceled_at = chrono::Utc::now().timestamp();
+                }
+
+                let now_timestamp = chrono::Utc::now().timestamp();
+                if tracing_state.canceled_at > 0
+                    && now_timestamp - tracing_state.canceled_at > self.cancelled_task_expire_secs
+                {
+                    info!(
+                        "clean up canceled task {}, duration {}",
+                        task_id,
+                        now_timestamp - tracing_state.canceled_at
+                    );
+                    if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
+                        scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
+                    }
+                } else if tracing_state.updated_at > 0
+                    && now_timestamp - tracing_state.updated_at > self.idle_task_expire_secs
+                {
+                    info!(
+                        "clean up idle task {}, duration {}",
+                        task_id,
+                        now_timestamp - tracing_state.updated_at
+                    );
+                    if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
+                        scheduler.cancel("gc by cleanup worker".to_string());
+                        scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
+                    }
+                }
+            }
+
+            let task_ids: Vec<String> = self.tracing_states.iter().map(|x| x.0.clone()).collect();
+            for task_id in &task_ids {
+                if !self.running_tasks.contains_key(task_id) {
+                    self.tracing_states.remove(task_id);
+                }
+            }
+            std::thread::sleep(interval);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::task::WritersStates;
 
     #[test]
     fn test_local_file_store() {
@@ -722,5 +852,113 @@ mod tests {
     #[test]
     fn test_checkpoint_default() {
         let _ = LocalFileCheckpointStorage::binary_to_checkpoint("{}");
+    }
+
+    #[test]
+    fn test_cleanup_worker() {
+        let running_tasks: Arc<DashMap<String, LoadTaskScheduler>> = Arc::new(DashMap::new());
+        let checkpoint_dir = TempDir::new().unwrap();
+        let path = checkpoint_dir.path();
+
+        // canceled task
+        let task_id = "task_id1";
+        let checkpoint_store = make_test_checkpoint_storage(path.to_owned(), task_id.to_string());
+        let (sender, receiver1) = tikv_util::mpsc::unbounded();
+        let thread_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let scheduler = LoadTaskScheduler {
+            sender,
+            states: Arc::new(Mutex::new(LoadTaskStates::default())),
+            writers: Arc::new(Mutex::new(WritersStates::default())),
+            thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
+            check_point_store: Arc::new(Mutex::new(checkpoint_store)),
+        };
+        let mut states = scheduler.states.lock().unwrap();
+        states.task_id = task_id.to_string();
+        drop(states);
+        scheduler.cancel("cancel for test".to_string());
+        running_tasks.insert(task_id.to_owned(), scheduler);
+
+        // idle task
+        let task_id = "task_id2";
+        let checkpoint_store = make_test_checkpoint_storage(path.to_owned(), task_id.to_string());
+        let (sender, receiver2) = tikv_util::mpsc::unbounded();
+        let thread_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let scheduler2 = LoadTaskScheduler {
+            sender,
+            states: Arc::new(Mutex::new(LoadTaskStates::default())),
+            writers: Arc::new(Mutex::new(WritersStates::default())),
+            thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
+            check_point_store: Arc::new(Mutex::new(checkpoint_store)),
+        };
+        let mut states = scheduler2.states.lock().unwrap();
+        states.task_id = task_id.to_string();
+        drop(states);
+        running_tasks.insert(task_id.to_owned(), scheduler2.clone());
+
+        // normal task
+        let task_id = "task_id3";
+        let checkpoint_store = make_test_checkpoint_storage(path.to_owned(), task_id.to_string());
+        let (sender, receiver3) = tikv_util::mpsc::unbounded();
+        let thread_handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let scheduler3 = LoadTaskScheduler {
+            sender,
+            states: Arc::new(Mutex::new(LoadTaskStates::default())),
+            writers: Arc::new(Mutex::new(WritersStates::default())),
+            thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
+            check_point_store: Arc::new(Mutex::new(checkpoint_store)),
+        };
+        let mut states = scheduler3.states.lock().unwrap();
+        states.task_id = task_id.to_string();
+        drop(states);
+        running_tasks.insert(task_id.to_owned(), scheduler3.clone());
+
+        let mut cleanup_worker = LoadDataCleanupWorker::new(running_tasks.clone(), 5, 10, 10);
+        std::thread::spawn(move || {
+            cleanup_worker.run();
+        });
+
+        for i in 0..10 {
+            let mut states = scheduler3.states.lock().unwrap();
+            states.flushed_files += i;
+            drop(states);
+            std::thread::sleep(Duration::from_secs(2)); // 20s
+        }
+
+        let msg = receiver1.try_recv();
+        assert!(msg.is_ok());
+        let msg = receiver2.try_recv();
+        assert!(msg.is_ok());
+        let msg = receiver3.try_recv();
+        assert!(!msg.is_ok());
+
+        assert!(scheduler2.states.lock().unwrap().canceled);
+        assert!(!scheduler3.states.lock().unwrap().canceled);
+        assert!(running_tasks.len() == 1);
+    }
+
+    fn make_test_checkpoint_storage(
+        checkpoint_dir: PathBuf,
+        task_id: String,
+    ) -> LocalFileCheckpointStorage {
+        let task_ctx = TaskContext {
+            task_id,
+            start_ts: 1_u64,
+            commit_ts: 1_u64,
+            inner_key_off: None,
+            outer_key_prefix: vec![],
+            encryption_key: None,
+            prepend_keyspace_id: None,
+        };
+
+        let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
+        let mut store = LocalFileCheckpointStorage::new(checkpoint, checkpoint_dir).unwrap();
+        store.flush_checkpoint_ctx().unwrap();
+        store
     }
 }

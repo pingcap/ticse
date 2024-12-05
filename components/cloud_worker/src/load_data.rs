@@ -14,9 +14,10 @@ use kvengine::{
 use load_data::{
     checkpoint,
     checkpoint::{
-        LoadDataCheckpointCtx,
+        LoadDataCheckpointCtx, LoadDataCleanupWorker,
         LoadDataWorkerState::{BuildingSst, IngestedSst},
-        LocalFileCheckpointStorage,
+        LocalFileCheckpointStorage, CANCELLED_TASK_EXPIRE_SEC, CLEANUP_INTERVAL_SEC,
+        IDLE_TASK_EXPIRE_SEC,
     },
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
@@ -30,10 +31,6 @@ use crate::{
     common::{get_body, get_param, make_response},
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
-
-const CANCELLED_TASK_EXPIRE_SEC: i64 = 6 * 30 * 60; // 6h
-const IDLE_TASK_EXPIRE_SEC: i64 = 6 * 60 * 60; // 6h
-const CLEAN_UP_INTERVAL_SEC: u64 = 5 * 60; // 5m
 
 /// Remote load data worker API:
 ///
@@ -331,7 +328,12 @@ impl LoadDataManager {
             checkpoint_dir = PathBuf::from(".");
         }
 
-        let mut cleanup_worker = LoadDataCleanupWorker::new(self.running_tasks.clone());
+        let mut cleanup_worker = LoadDataCleanupWorker::new(
+            self.running_tasks.clone(),
+            CLEANUP_INTERVAL_SEC,
+            CANCELLED_TASK_EXPIRE_SEC,
+            IDLE_TASK_EXPIRE_SEC,
+        );
         std::thread::spawn(move || {
             cleanup_worker.run();
         });
@@ -495,87 +497,6 @@ impl LoadDataManager {
         if let Some((_, scheduler)) = self.running_tasks.remove(task_id) {
             scheduler.cancel("deleted".to_string());
             scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
-        }
-    }
-}
-
-#[derive(Default)]
-struct TracingStates {
-    updated_at: i64,
-    canceled_at: i64,
-    canceled: bool,
-    flushed_files: usize,
-    created_files: usize,
-    ingested_regions: usize,
-}
-
-pub struct LoadDataCleanupWorker {
-    running_tasks: Arc<DashMap<String, LoadTaskScheduler>>,
-    tracing_states: HashMap<String, TracingStates>,
-}
-
-impl LoadDataCleanupWorker {
-    pub fn new(running_tasks: Arc<DashMap<String, LoadTaskScheduler>>) -> Self {
-        Self {
-            running_tasks,
-            tracing_states: HashMap::default(),
-        }
-    }
-
-    pub fn run(&mut self) {
-        let interval = Duration::from_secs(CLEAN_UP_INTERVAL_SEC);
-        loop {
-            let states: Vec<LoadTaskStates> = self
-                .running_tasks
-                .iter()
-                .map(|x| {
-                    x.check_task_thread_finished();
-                    x.states.lock().unwrap().clone()
-                })
-                .collect();
-
-            for state in states {
-                let task_id = state.task_id;
-                let tracing_state = self.tracing_states.entry(task_id.clone()).or_default();
-                if tracing_state.flushed_files != state.flushed_files
-                    || tracing_state.created_files != state.created_files
-                    || tracing_state.ingested_regions != state.ingested_regions
-                {
-                    tracing_state.flushed_files = state.flushed_files;
-                    tracing_state.created_files = state.created_files;
-                    tracing_state.ingested_regions = state.ingested_regions;
-                    tracing_state.updated_at = chrono::Utc::now().timestamp();
-                }
-
-                if tracing_state.canceled != state.canceled {
-                    tracing_state.canceled = state.canceled;
-                    tracing_state.canceled_at = chrono::Utc::now().timestamp();
-                }
-
-                let now_timestamp = chrono::Utc::now().timestamp();
-                if tracing_state.canceled_at > 0
-                    && now_timestamp - tracing_state.canceled_at > CANCELLED_TASK_EXPIRE_SEC
-                {
-                    if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
-                        scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
-                    }
-                } else if tracing_state.updated_at > 0
-                    && now_timestamp - tracing_state.updated_at > IDLE_TASK_EXPIRE_SEC
-                {
-                    if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
-                        scheduler.cancel("gc by cleanup worker".to_string());
-                        scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
-                    }
-                }
-            }
-
-            let task_ids: Vec<String> = self.tracing_states.iter().map(|x| x.0.clone()).collect();
-            for task_id in &task_ids {
-                if !self.running_tasks.contains_key(task_id) {
-                    self.tracing_states.remove(task_id);
-                }
-            }
-            std::thread::sleep(interval);
         }
     }
 }

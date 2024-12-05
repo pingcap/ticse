@@ -73,6 +73,7 @@ const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
 const MAX_RETRY_TIMES: usize = 10;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_METRICS_GATHER_INTERVAL: Duration = Duration::from_secs(30);
 
 // the following constants are used to calculate RU consumption
 const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
@@ -188,6 +189,7 @@ pub struct LoadDataConfig {
     pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
+    pub metrics_gather_intercal: Duration,
 }
 
 impl Default for LoadDataConfig {
@@ -202,6 +204,7 @@ impl Default for LoadDataConfig {
             enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
+            metrics_gather_intercal: DEFAULT_METRICS_GATHER_INTERVAL,
         }
     }
 }
@@ -249,7 +252,6 @@ pub struct LoadTaskScheduler {
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckpointStorage>>,
-    pub keyspace_id: Arc<Mutex<Option<String>>>,
 }
 
 impl LoadTaskScheduler {
@@ -270,15 +272,6 @@ impl LoadTaskScheduler {
         LOAD_DATA_TASK_STATE
             .with_label_values(&[task_id, "cancel"])
             .set(ts as f64);
-
-        let keyspace_id = self.keyspace_id.lock().unwrap().clone();
-
-        remove_metrics(task_id, keyspace_id);
-    }
-
-    pub fn set_keyspace_id(&self, keyspace_id: String) {
-        let mut keyspace_id_guard = self.keyspace_id.lock().unwrap();
-        *keyspace_id_guard = Some(keyspace_id);
     }
 
     pub fn check_task_thread_finished(&self) {
@@ -446,7 +439,6 @@ impl LoadTaskWorker {
             writers: Arc::new(Mutex::new(writers)),
             thread_handle: None,
             check_point_store: Arc::clone(&check_point_store_arc),
-            keyspace_id: Arc::new(Mutex::new(None)),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
@@ -532,6 +524,20 @@ impl LoadTaskWorker {
                 }
                 LoadTaskMsg::Cleanup => {
                     self.remove_local_files();
+
+                    let keyspace_id = if self.task_ctx.inner_key_off.is_some() {
+                        let keyspace_id =
+                            if let Some(prepend_keyspace_id) = self.task_ctx.prepend_keyspace_id {
+                                prepend_keyspace_id.to_string()
+                            } else {
+                                ApiV2::get_keyspace_id_str(&self.task_ctx.outer_key_prefix)
+                            };
+                        Some(keyspace_id)
+                    } else {
+                        None
+                    };
+                    std::thread::sleep(self.config.metrics_gather_intercal);
+                    remove_metrics(&self.task_ctx.task_id, keyspace_id);
                     return;
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
@@ -1008,8 +1014,6 @@ impl LoadTaskWorker {
                 LOAD_DATA_WRU_COST_COUNTER
                     .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
                     .inc_by(wru as u64);
-
-                self.scheduler.set_keyspace_id(keyspace_id.clone());
             }
             info!(
                 "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
