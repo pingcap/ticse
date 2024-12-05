@@ -63,7 +63,7 @@ impl fmt::Debug for LockCfItem {
     }
 }
 
-const SNAP_HISTORY_CAP: usize = 64;
+const SNAP_HISTORY_CAP: usize = 256;
 
 lazy_static::lazy_static! {
     static ref SNAP_HISTORY: ArrayQueue<SnapHistoryRecord> = ArrayQueue::new(SNAP_HISTORY_CAP);
