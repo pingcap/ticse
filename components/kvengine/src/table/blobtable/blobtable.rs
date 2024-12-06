@@ -9,8 +9,8 @@ use super::{builder::*, BlobRef};
 use crate::{
     error::IoContext,
     table::{
-        file::File, sstable::PROP_KEY_ENCRYPTION_VER, ChecksumType, Error, InnerKey, Result,
-        LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
+        file::File, sstable::PROP_KEY_ENCRYPTION_VER, BoundedDataSet, ChecksumType, DataBound,
+        Error, InnerKey, Result, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
     },
 };
 
@@ -28,11 +28,7 @@ impl BlobTable {
     pub fn new(file: Arc<dyn File>) -> Result<Self> {
         let mut footer = BlobFooter::default();
         let size = file.size();
-        if size < BLOB_TABLE_FOOTER_SIZE as u64 {
-            return Err(Error::InvalidFileSize);
-        }
-        let footer_data =
-            file.read(size - BLOB_TABLE_FOOTER_SIZE as u64, BLOB_TABLE_FOOTER_SIZE)?;
+        let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
         let props_data = file.read(
             footer.properties_offset as u64,
@@ -269,6 +265,16 @@ impl BlobTable {
 
     pub fn min_blob_size(&self) -> u32 {
         self.footer.min_blob_size
+    }
+
+    pub const fn footer_size() -> usize {
+        BLOB_TABLE_FOOTER_SIZE
+    }
+}
+
+impl BoundedDataSet for BlobTable {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.smallest_key(), self.biggest_key(), true)
     }
 }
 

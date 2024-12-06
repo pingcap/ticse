@@ -16,29 +16,29 @@ use std::{
     time::Duration,
 };
 
-use bytes::{BufMut, Bytes};
+use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
 use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
-use moka::sync::SegmentedCache;
 use security::SecurityManager;
 use slog_global::info;
-use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper};
+use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, HandyRwLock};
+use txn_chunk_manager::with_pool_size;
 
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
-    limiter::{RegionLimiter, StoreLimiter},
+    limiter::StoreLimiter,
     meta::ShardMeta,
     table::{
         columnar::SchemaFile,
         memtable::CfTable,
-        sstable::{BlockCacheKey, MAGIC_NUMBER},
-        InnerKey, ZSTD_COMPRESSION,
+        sstable::{BlockCache, MAGIC_NUMBER},
+        BoundedDataSet, DataBound, InnerKey, ZSTD_COMPRESSION,
     },
-    txn_chunk_manager::TxnChunkManager,
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
     *,
 };
 
@@ -66,7 +66,6 @@ impl Debug for Engine {
 }
 
 const FILE_LOCK_SLOTS: usize = 1024;
-pub const BLOCK_CACHE_KEY_SIZE: usize = std::mem::size_of::<BlockCacheKey>();
 
 /// LoadTableFilterFn is used to filter tables which are not necessary to load
 /// from DFS to local disks during restoration.
@@ -102,10 +101,11 @@ impl Engine {
         if max_capacity < 512 * opts.table_builder_options.block_size {
             max_capacity = 512 * opts.table_builder_options.block_size;
         }
-        let cache: SegmentedCache<BlockCacheKey, Bytes> = SegmentedCache::builder(256)
-            .weigher(|_k: &BlockCacheKey, v: &Bytes| (BLOCK_CACHE_KEY_SIZE + v.len()) as u32)
-            .max_capacity(max_capacity as u64)
-            .build();
+        let cache = BlockCache::new(
+            config.block_cache_type,
+            max_capacity as u64,
+            opts.table_builder_options.block_size,
+        );
         let (flush_tx, flush_rx) = mpsc::unbounded();
         let (compact_tx, compact_rx) = mpsc::unbounded();
         let (free_tx, free_rx) = mpsc::unbounded();
@@ -117,10 +117,12 @@ impl Engine {
         let txn_chunk_mgr = TxnChunkManager::new(
             Some(opts.local_dir.join("txn")),
             fs.clone(),
-            Some(cache.clone()),
-            opts.txn_file_worker_pool_size,
+            cache.clone(),
+            with_pool_size(opts.txn_file_worker_pool_size),
+            TxnChunkManagerConfig::default(),
         );
-        let (metas, files_in_blacklist) = EngineCore::read_meta(meta_iter)?;
+        let (metas, files_in_blacklist) =
+            tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: DashMap::new(),
@@ -162,7 +164,7 @@ impl Engine {
         };
 
         info!("engine load {} shards", metas.len());
-        en.load_shards(metas, recoverer, None)?;
+        tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
         en.loaded.store(true, Ordering::Relaxed);
         let flush_en = en.clone();
         thread::Builder::new()
@@ -293,7 +295,7 @@ pub struct EngineCore {
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
     pub(crate) fs: Arc<dyn dfs::Dfs>,
-    pub(crate) cache: SegmentedCache<BlockCacheKey, Bytes>,
+    pub(crate) cache: BlockCache,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) managed_safe_ts: AtomicU64,
@@ -391,29 +393,21 @@ impl EngineCore {
             shard.load_mem_table_version(),
             &cs,
         );
-        let (l0s, blob_tbls, scfs, lock_txn_files, col_lvls) =
-            create_snapshot_tables(cs.get_snapshot(), &cs, self.opts.for_restore);
-        let schema_file = cs.get_snapshot().has_schema_meta().then(|| {
-            let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
-            let runtime = self.fs.get_runtime();
-            runtime
-                .block_on(self.load_schema_file(schema_file_id))
-                .unwrap()
-        });
-        let data = ShardData::new(
-            shard.range.clone(),
-            vec![CfTable::new()],
-            l0s,
-            Arc::new(blob_tbls),
-            scfs,
-            cs.unloaded_tables,
-            lock_txn_files,
-            RegionLimiter::new((&shard.opt.flow_control).into()),
-            NEW_DATA_UPDATE_COUNTER,
-            schema_file,
-            col_lvls,
-        );
-        shard.set_data(data);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, self.opts.for_restore);
+        // schema_file_id may be 0 after the columnar removed.
+        let schema_file = (cs.get_snapshot().has_schema_meta()
+            && cs.get_snapshot().get_schema_meta().get_file_id() != 0)
+            .then(|| {
+                let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
+                let runtime = self.fs.get_runtime();
+                runtime
+                    .block_on(self.load_schema_file(schema_file_id))
+                    .unwrap()
+            });
+        builder.set_schema_file(schema_file);
+        builder.set_unloaded_tbls(cs.unloaded_tables);
+        shard.set_data(builder.build());
         shard
     }
 
@@ -555,7 +549,7 @@ impl EngineCore {
                         "data_seq" => data_sequence,
                         "base_ver" => base_version);
                 }
-                if mem_tbl.has_data_in_range(shard.inner_start(), shard.inner_end()) {
+                if mem_tbl.has_data_in_bound(shard.data_bound()) {
                     max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
                     mem_tbls.push(mem_tbl.clone());
                 }
@@ -568,6 +562,7 @@ impl EngineCore {
                 base_version,
                 data_sequence,
                 shard_data: data,
+                columnar_snap_version: shard.get_columnar_snap_version(),
                 max_ts,
                 properties,
             },
@@ -606,6 +601,7 @@ impl EngineCore {
             zstd_compression_lvl,
             checksum_type,
             shard.encryption_key.clone(),
+            shard.range.prepend_keyspace_id(),
         );
         let mut fids = vec![];
 
@@ -632,11 +628,11 @@ impl EngineCore {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf);
-                    let level = meta.get_ingest_level(
+                    let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),
-                    );
-                    assert!(!is_blob_file(level));
+                        true,
+                    ));
                     if level == 0 {
                         let mut offsets = vec![buf.len() as u32; NUM_CFS];
                         offsets[0] = 0;
@@ -658,6 +654,7 @@ impl EngineCore {
                         tbl_create.set_level(level);
                         tbl_create.set_smallest(res.smallest);
                         tbl_create.set_biggest(res.biggest);
+                        tbl_create.set_meta_offset(res.meta_offset);
                         ingest_files.mut_table_creates().push(tbl_create);
                     }
                     tbl_cnt += 1;
@@ -711,6 +708,26 @@ impl EngineCore {
             .collect()
     }
 
+    // get shards has compaction priority, return Vec<(shard_id, keyspace_id)>.
+    pub fn get_pending_compaction_shards(&self) -> Vec<(u64, u32)> {
+        let id_vers = self.get_all_shard_id_vers();
+        id_vers
+            .iter()
+            .filter_map(|id_ver| {
+                let shard = self.get_shard(id_ver.id)?;
+                let priority = shard.compaction_priority.rl();
+                if priority.is_none() {
+                    return None;
+                }
+                Some((id_ver.id, shard.keyspace_id))
+            })
+            .collect()
+    }
+
+    pub fn unblock_keyspace_compaction(&self) {
+        self.send_compact_msg(CompactMsg::UnblockKeyspace);
+    }
+
     // meta_committed should be called when a change set is committed in the raft
     // group.
     pub fn meta_committed(&self, cs: &kvenginepb::ChangeSet, rejected: bool) {
@@ -733,7 +750,8 @@ impl EngineCore {
                 || cs.has_destroy_range()
                 || cs.has_truncate_ts()
                 || cs.has_trim_over_bound()
-                || cs.has_major_compaction())
+                || cs.has_major_compaction()
+                || cs.has_columnar_compaction())
         {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.

@@ -44,16 +44,6 @@ impl CompactExt for Engine {
 
     fn compact_range(
         &self,
-        _start_key: Option<&[u8]>,
-        _end_key: Option<&[u8]>,
-        _exclusive_manual: bool,
-        _max_subcompactions: u32,
-    ) -> TraitsResult<()> {
-        panic!()
-    }
-
-    fn compact_range_cf(
-        &self,
         _cf: &str,
         _start_key: Option<&[u8]>,
         _end_key: Option<&[u8]>,
@@ -400,9 +390,9 @@ impl MiscExt for Engine {
 
     fn get_sst_key_ranges(
         &self,
-        _cf: &str,
-        _level: usize,
-    ) -> TraitsResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        cf: &str,
+        level: usize,
+    ) -> engine_traits::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         panic!()
     }
 
@@ -505,7 +495,7 @@ impl PerfContextExt for Engine {
     type PerfContext = EnginePerfContext;
 
     fn get_perf_context(_level: PerfLevel, _kind: PerfContextKind) -> Self::PerfContext {
-        panic!()
+        EnginePerfContext
     }
 }
 
@@ -578,12 +568,6 @@ impl RangePropertiesExt for Engine {
 pub struct EngineSnapshot {}
 
 impl Snapshot for EngineSnapshot {}
-
-impl CfNamesExt for EngineSnapshot {
-    fn cf_names(&self) -> Vec<&str> {
-        panic!()
-    }
-}
 
 impl Peekable for EngineSnapshot {
     type DbVector = EngineDbVector;

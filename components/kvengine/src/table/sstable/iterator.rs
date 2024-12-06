@@ -1,20 +1,22 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{mem, ops::Deref, sync::Arc};
+use std::{fmt, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
+use log_wrappers::Value as LogValue;
 
 use super::SsTable;
 use crate::table::{
     search,
     sstable::{Index, BLOCK_FORMAT_V1},
     table::{self, is_old_version, Value, VALUE_VERSION_LEN},
-    InnerKey, LocalAddr,
+    InnerKey, Iterator, LocalAddr,
 };
 
 #[derive(Default)]
 pub struct BlockIterator {
+    num_entries: usize,
     b: Bytes,
     idx: i32,
     err: Option<table::Error>,
@@ -31,6 +33,24 @@ pub struct BlockIterator {
     entry_offs: Bytes,
     common_prefix_addr: LocalAddr,
     entries_data_addr: LocalAddr,
+}
+
+impl fmt::Debug for BlockIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockIterator")
+            .field("num_entries", &self.num_entries)
+            .field("b", &LogValue::value(&self.b))
+            .field("idx", &self.idx)
+            .field("err", &self.err)
+            .field("diff_key_addr", &self.diff_key_addr)
+            .field("ver", &self.ver)
+            .field("old_ver", &self.old_ver)
+            .field("val_addr", &self.val_addr)
+            .field("entry_offs", &self.entry_offs)
+            .field("common_prefix_addr", &self.common_prefix_addr)
+            .field("entries_data_addr", &self.entries_data_addr)
+            .finish()
+    }
 }
 
 impl BlockIterator {
@@ -54,8 +74,8 @@ impl BlockIterator {
     fn load_entries(&mut self) {
         let mut data = self.b.clone();
         assert_eq!(data.get_u32_le(), BLOCK_FORMAT_V1);
-        let num_entries = data.get_u32_le() as usize;
-        self.entry_offs = data.slice(..num_entries * mem::size_of::<u32>());
+        self.num_entries = data.get_u32_le() as usize;
+        self.entry_offs = data.slice(..self.num_entries * mem::size_of::<u32>());
         data.advance(self.entry_offs.len());
         let common_prefix_len = data.get_u16_le() as usize;
         let common_prefix_off = self.b.len() - data.len();
@@ -65,22 +85,22 @@ impl BlockIterator {
     }
 
     fn num_entries(&self) -> usize {
-        self.entry_offs.len() / mem::size_of::<u32>()
+        self.num_entries
     }
 
     fn get_entry_off(&self, i: usize) -> usize {
         (&self.entry_offs[i * mem::size_of::<u32>()..]).get_u32_le() as usize
     }
 
-    fn get_common_prefix(&self) -> &[u8] {
-        self.common_prefix_addr.get(self.b.chunk())
+    fn get_common_prefix(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(self.common_prefix_addr.get(self.b.chunk()))
     }
 
     fn get_diff_key(&self) -> &[u8] {
         self.diff_key_addr.get(self.b.chunk())
     }
 
-    fn seek(&mut self, key: &[u8]) {
+    fn seek(&mut self, key: InnerKey<'_>) {
         let common_prefix = self.get_common_prefix();
         if key.len() <= common_prefix.len() {
             if key <= common_prefix {
@@ -91,7 +111,7 @@ impl BlockIterator {
             return;
         }
         use std::cmp::Ordering::*;
-        match &key[..common_prefix.len()].cmp(common_prefix.chunk()) {
+        match key.slice(0, common_prefix.len()).cmp(&common_prefix) {
             Less => {
                 self.set_idx(0);
                 return;
@@ -172,7 +192,7 @@ impl BlockIterator {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Debug)]
 enum IterState {
     NewVersion,
     OldVersion,
@@ -194,6 +214,22 @@ pub struct TableIterator {
     iter_state: IterState,
     block_buf: Vec<u8>,
     decryption_buf: Vec<u8>,
+}
+
+impl fmt::Debug for TableIterator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableIterator")
+            .field("b_pos", &self.b_pos)
+            .field("bi", &self.bi)
+            .field("old_b_pos", &self.old_b_pos)
+            .field("old_bi", &self.old_bi)
+            .field("reversed", &self.reversed)
+            .field("err", &self.err)
+            .field("key_buf", &self.key_buf)
+            .field("iter_state", &self.iter_state)
+            .field("is_sync", &self.t.is_sync())
+            .finish()
+    }
 }
 
 impl TableIterator {
@@ -221,13 +257,15 @@ impl TableIterator {
         self.b_pos = 0;
         self.err = None;
         self.iter_state = IterState::NewVersion;
+        self.old_bi.reset_current_entry();
     }
 
     pub fn error(&self) -> &Option<table::Error> {
         &self.err
     }
 
-    fn set_block(&mut self, b_pos: i32) -> bool {
+    #[maybe_async::both]
+    async fn set_block(&mut self, b_pos: i32) -> bool {
         self.b_pos = b_pos;
         let block = self
             .t
@@ -238,21 +276,27 @@ impl TableIterator {
                 &mut self.decryption_buf,
                 self.fill_cache,
             )
+            .await
             .unwrap();
         self.bi.set_block(block);
         true
     }
 
-    fn set_old_block(&mut self, b_pos: i32) -> bool {
+    #[maybe_async::both]
+    async fn set_old_block(&mut self, b_pos: i32) -> bool {
         self.old_b_pos = b_pos;
         let old_block = self.get_old_idx();
-        let block = match self.t.load_old_block(
-            &old_block,
-            self.old_b_pos as usize,
-            &mut self.block_buf,
-            &mut self.decryption_buf,
-            self.fill_cache,
-        ) {
+        let block = match self
+            .t
+            .load_old_block(
+                &old_block,
+                self.old_b_pos as usize,
+                &mut self.block_buf,
+                &mut self.decryption_buf,
+                self.fill_cache,
+            )
+            .await
+        {
             Ok(b) => b,
             Err(e) => {
                 self.err = Some(e);
@@ -263,62 +307,67 @@ impl TableIterator {
         true
     }
 
-    fn seek_to_first(&mut self) {
+    #[maybe_async::both]
+    async fn seek_to_first(&mut self) {
         self.reset();
         let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
             self.err = Some(table::Error::Eof);
             return;
         }
-        if !self.set_block(0) {
+        if !self.set_block(0).await {
             return;
         }
         self.bi.seek_to_first();
         self.sync_block_iterator();
     }
 
-    fn seek_to_last(&mut self) {
+    #[maybe_async::both]
+    async fn seek_to_last(&mut self) {
         self.reset();
         let num_blocks = self.idx.num_blocks();
         if num_blocks == 0 {
             self.err = Some(table::Error::Eof);
             return;
         }
-        if !self.set_block(num_blocks as i32 - 1) {
+        if !self.set_block(num_blocks as i32 - 1).await {
             return;
         }
         self.bi.seek_to_last();
         self.sync_block_iterator();
     }
 
-    fn seek_in_block(&mut self, b_pos: usize, key: &[u8]) {
-        if !self.set_block(b_pos as i32) {
+    #[maybe_async::both]
+    async fn seek_in_block(&mut self, b_pos: usize, key: InnerKey<'_>) {
+        if !self.set_block(b_pos as i32).await {
             return;
         }
         self.bi.seek(key);
         self.sync_block_iterator();
     }
 
-    fn seek_from_offset(&mut self, b_pos: usize, offset: usize, key: &[u8]) {
-        if !self.set_block(b_pos as i32) {
+    #[maybe_async::both]
+    async fn seek_from_offset(&mut self, b_pos: usize, offset: usize, key: InnerKey<'_>) {
+        if !self.set_block(b_pos as i32).await {
             return;
         }
         self.bi.set_idx(offset as i32);
         self.sync_block_iterator();
-        if self.key_buf.chunk() >= key {
+        if self.key() >= key {
             return;
         }
         self.bi.seek(key);
         self.sync_block_iterator();
     }
 
-    fn seek_inner(&mut self, key: &[u8]) {
+    #[maybe_async::both]
+    async fn seek_inner(&mut self, key: InnerKey<'_>) {
         self.reset();
         let idx = self.idx.seek_block(key);
         if idx == 0 {
             // The smallest key in our table is already strictly > key. We can return that.
             // This is like a SeekToFirst.
-            self.seek_from_offset(0, 0, key);
+            self.seek_from_offset(0, 0, key).await;
             return;
         }
 
@@ -328,7 +377,7 @@ impl TableIterator {
         // 1) Everything in block[idx-1] is strictly < key. In this case, we should go
         // to the first    element of block[idx].
         // 2) Some element in block[idx-1] is >= key. We should go to that element.
-        self.seek_in_block(idx - 1, key);
+        self.seek_in_block(idx - 1, key).await;
         if self.err.is_some() {
             // Case 1. Need to visit block[idx].
             if idx == self.idx.num_blocks() {
@@ -340,21 +389,23 @@ impl TableIterator {
             self.err = None;
             // Since block[idx].smallest is > key. This is essentially a
             // block[idx].SeekToFirst.
-            self.seek_from_offset(idx, 0, key);
+            self.seek_from_offset(idx, 0, key).await;
         }
         // Case 2: No need to do anything. We already did the seek in
         // block[idx-1].
     }
 
-    fn seek_for_prev(&mut self, key: &[u8]) {
+    #[maybe_async::both]
+    async fn seek_for_prev(&mut self, key: InnerKey<'_>) {
         // TODO: Optimize this. We shouldn't have to take a Prev step.
-        self.seek_inner(key);
-        if self.key_buf.chunk() != key {
-            self.prev_inner();
+        self.seek_inner(key).await;
+        if self.key() != key {
+            self.prev_inner().await;
         }
     }
 
-    fn next_inner(&mut self) {
+    #[maybe_async::both(Recursion)]
+    async fn next_inner(&mut self) {
         self.err = None;
         self.iter_state = IterState::NewVersion;
         if self.b_pos >= self.idx.num_blocks() as i32 {
@@ -362,7 +413,7 @@ impl TableIterator {
             return;
         }
         if self.bi.b.is_empty() {
-            if !self.set_block(self.b_pos) {
+            if !self.set_block(self.b_pos).await {
                 return;
             }
             self.bi.seek_to_first();
@@ -374,11 +425,16 @@ impl TableIterator {
         if self.err.is_some() {
             self.b_pos += 1;
             self.bi.b.clear();
-            self.next_inner();
+            self.next_inner().await;
         }
     }
 
-    fn prev_inner(&mut self) {
+    fn is_next_sync_inner(&self) -> bool {
+        !self.bi.b.is_empty() && self.bi.idx + 1 < self.bi.num_entries() as i32
+    }
+
+    #[maybe_async::both(Recursion)]
+    async fn prev_inner(&mut self) {
         self.err = None;
         self.iter_state = IterState::NewVersion;
         if self.b_pos < 0 {
@@ -386,7 +442,7 @@ impl TableIterator {
             return;
         }
         if self.bi.b.is_empty() {
-            if !self.set_block(self.b_pos) {
+            if !self.set_block(self.b_pos).await {
                 return;
             }
             self.bi.seek_to_last();
@@ -399,14 +455,19 @@ impl TableIterator {
         if self.err.is_some() {
             self.b_pos -= 1;
             self.bi.b.clear();
-            self.prev_inner();
+            self.prev_inner().await;
         }
+    }
+
+    fn is_prev_sync_inner(&self) -> bool {
+        !self.bi.b.is_empty() && self.bi.idx > 0
     }
 
     fn sync_block_iterator(&mut self) {
         if self.bi.err.is_none() {
             self.key_buf.truncate(0);
-            self.key_buf.extend_from_slice(self.bi.get_common_prefix());
+            self.key_buf
+                .extend_from_slice(self.bi.get_common_prefix().deref());
             self.key_buf.extend_from_slice(self.bi.get_diff_key());
         } else {
             self.err = self.bi.err.clone();
@@ -414,13 +475,22 @@ impl TableIterator {
     }
 
     fn same_old_key(&self) -> bool {
-        let prefix_len = self.old_bi.common_prefix_addr.len();
-        let key = self.key_buf.chunk();
-        if prefix_len + self.old_bi.diff_key_addr.len() != key.len() {
+        if self.old_bi.ver == 0 {
+            // Return false when old block is not initialized.
+            // When there is only one entry in old block, the common prefix will be equal to
+            // the key of the entry. Without this check, the function will return true
+            // before other fields are corectly set.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/2062.
             return false;
         }
-        &key[..prefix_len] == self.old_bi.get_common_prefix()
-            && &key[prefix_len..] == self.old_bi.get_diff_key()
+
+        let key = self.key();
+        let old_common_prefix = self.old_bi.get_common_prefix();
+        if old_common_prefix.len() + self.old_bi.diff_key_addr.len() != key.len() {
+            return false;
+        }
+        key.slice(0, old_common_prefix.len()) == old_common_prefix
+            && &key[old_common_prefix.len()..] == self.old_bi.get_diff_key()
     }
 
     fn get_old_idx(&mut self) -> Arc<Index> {
@@ -431,19 +501,21 @@ impl TableIterator {
         self.old_idx.as_ref().unwrap().clone()
     }
 
-    fn seek_old_block(&mut self) -> Option<table::Error> {
+    #[maybe_async::both]
+    async fn seek_old_block(&mut self) -> Option<table::Error> {
         assert!(self.iter_state == IterState::NewVersion);
         let old_idx = self.get_old_idx();
-        let mut old_b_pos = old_idx.seek_block(self.key_buf.chunk()) as i32 - 1;
+        let mut old_b_pos = old_idx.seek_block(self.key()) as i32 - 1;
         if old_b_pos == -1 {
             old_b_pos = 0;
         }
         if (self.old_bi.b.is_empty() || old_b_pos != self.old_b_pos)
-            && !self.set_old_block(old_b_pos)
+            && !self.set_old_block(old_b_pos).await
         {
             return self.old_bi.err.clone();
         }
-        self.old_bi.seek(self.key_buf.chunk());
+        self.old_bi
+            .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
         assert!(self.old_bi.err.is_none());
         assert!(self.bi.old_ver == self.old_bi.ver);
         self.iter_state = IterState::OldVersion;
@@ -455,16 +527,33 @@ impl TableIterator {
     }
 }
 
+#[maybe_async::async_trait]
 impl table::Iterator for TableIterator {
-    fn next(&mut self) {
+    #[maybe_async]
+    async fn next(&mut self) {
         if !self.reversed {
-            self.next_inner();
+            self.next_inner().await;
         } else {
-            self.prev_inner();
+            self.prev_inner().await;
         }
     }
 
-    fn next_version(&mut self) -> bool {
+    // Note: when `is_next_sync` is true, the next `next()` must be valid (i.e.,
+    // `valid()` returns true). Correctness of `ConcatIterator.is_next_sync`
+    // depends on this.
+    fn is_next_sync(&self) -> bool {
+        if self.t.is_sync() {
+            return true;
+        }
+        if !self.reversed {
+            self.is_next_sync_inner()
+        } else {
+            self.is_prev_sync_inner()
+        }
+    }
+
+    #[maybe_async]
+    async fn next_version(&mut self) -> bool {
         if self.bi.old_ver == 0 {
             return false;
         }
@@ -476,7 +565,7 @@ impl table::Iterator for TableIterator {
                 // If it's the first time call, and the key is the same,
                 // the old version key must be iterated by a previous key, we should not call
                 // next.
-                assert!(self.bi.old_ver == self.old_bi.ver);
+                assert_eq!(self.bi.old_ver, self.old_bi.ver, "{:?}", self);
             } else {
                 // It's the successive call of next_version, we need to move to the next
                 // version.
@@ -493,24 +582,33 @@ impl table::Iterator for TableIterator {
             self.iter_state = IterState::OldVersion;
             return true;
         }
-        self.err = self.seek_old_block();
+        self.err = self.seek_old_block().await;
         assert!(self.err.is_none());
         true
     }
 
-    fn rewind(&mut self) {
+    fn is_next_version_sync(&self) -> bool {
+        if self.t.is_sync() {
+            return true;
+        }
+        self.bi.old_ver == 0 || self.iter_state == IterState::OldVersioDone || self.same_old_key()
+    }
+
+    #[maybe_async]
+    async fn rewind(&mut self) {
         if !self.reversed {
-            self.seek_to_first();
+            self.seek_to_first().await;
         } else {
-            self.seek_to_last();
+            self.seek_to_last().await;
         }
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    #[maybe_async]
+    async fn seek(&mut self, key: InnerKey<'_>) {
         if !self.reversed {
-            self.seek_inner(key.deref());
+            self.seek_inner(key).await;
         } else {
-            self.seek_for_prev(key.deref());
+            self.seek_for_prev(key).await;
         }
     }
 

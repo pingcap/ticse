@@ -7,7 +7,6 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
-use moka::sync::SegmentedCache;
 use tikv_util::codec::number::NumberEncoder;
 
 use crate::{
@@ -16,14 +15,16 @@ use crate::{
         encode_val_to_outer_val_owner,
         file::{File, TtlCache},
         search,
-        sstable::{key_diff_idx, BlockCacheKey, EntrySlice},
-        ChecksumType, Error, InnerKey, Iterator, NoPrefixKey, Result, Value,
+        sstable::{key_diff_idx, BlockCache, BlockCacheKey, EntrySlice},
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
+        Value,
     },
     UserMeta, USER_META_SIZE,
 };
 
 const TXN_FILE_PROP_CHECK_NON_EXIST_COUNT: &str = "check_ne";
 const TXN_FILE_PROP_INSERT_COUNT: &str = "insert";
+const TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS: &str = "check_blks";
 const TXN_FILE_PROP_ENCRYPTION_VER: &str = "encryption_ver";
 
 const TXN_FILE_FORMAT: u16 = 1;
@@ -60,8 +61,8 @@ pub struct TxnCtx {
     lock_val_prefix: Bytes,
     // The version of data, i.e. data_sequence for lock CF, commit_ts for write CF.
     version: u64,
-    lower_bound_buf: Bytes,
-    upper_bound_buf: Bytes,
+    lower_bound: OwnedInnerKey,
+    upper_bound: OwnedInnerKey,
 }
 
 impl fmt::Debug for TxnCtx {
@@ -80,6 +81,7 @@ impl fmt::Debug for TxnCtx {
 }
 
 impl TxnCtx {
+    #[cfg(any(test, feature = "testexport"))]
     pub fn new(
         user_meta: Bytes,
         lock_val_prefix: Bytes,
@@ -91,8 +93,8 @@ impl TxnCtx {
             user_meta,
             lock_val_prefix,
             version,
-            lower_bound_buf: Bytes::copy_from_slice(lower_bound.deref()),
-            upper_bound_buf: Bytes::copy_from_slice(upper_bound.deref()),
+            lower_bound: lower_bound.into(),
+            upper_bound: upper_bound.into(),
         }
     }
 
@@ -107,17 +109,19 @@ impl TxnCtx {
             user_meta: txn_file_ref.user_meta.clone().into(),
             lock_val_prefix: txn_file_ref.lock_val_prefix.clone().into(),
             version,
-            lower_bound_buf: txn_file_ref.inner_lower_bound.clone().into(),
-            upper_bound_buf: txn_file_ref.inner_upper_bound.clone().into(),
+            lower_bound: OwnedInnerKey::new(Bytes::from(txn_file_ref.inner_lower_bound.clone())),
+            upper_bound: OwnedInnerKey::new(Bytes::from(txn_file_ref.inner_upper_bound.clone())),
         }
     }
 
+    // Keyspace ID is not prepend here, as the generated `TxnFileRef` is only used
+    // by remote coprocessor, which can handle the inner key correctly.
     pub fn to_txn_file_ref(&self, txn_file_ref: &mut kvenginepb::TxnFileRef) {
         txn_file_ref.set_user_meta(self.user_meta.to_vec());
         txn_file_ref.set_lock_val_prefix(self.lock_val_prefix.to_vec());
         txn_file_ref.set_version(self.version);
-        txn_file_ref.set_inner_lower_bound(self.lower_bound_buf.to_vec());
-        txn_file_ref.set_inner_upper_bound(self.upper_bound_buf.to_vec());
+        txn_file_ref.set_inner_lower_bound(self.lower_bound.to_vec());
+        txn_file_ref.set_inner_upper_bound(self.upper_bound.to_vec());
     }
 
     pub fn is_lock(&self) -> bool {
@@ -125,11 +129,11 @@ impl TxnCtx {
     }
 
     pub fn lower_bound(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.lower_bound_buf)
+        self.lower_bound.as_ref()
     }
 
     pub fn upper_bound(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.upper_bound_buf)
+        self.upper_bound.as_ref()
     }
 
     pub fn set_lock_val_prefix(&mut self, lock_val_prefix: Bytes) {
@@ -168,10 +172,10 @@ impl TxnFile {
         let first_chunk = chunks.first().unwrap();
         let first_block_idx = first_chunk
             .index
-            .seek_block(txn_ctx.lower_bound().deref())
+            .seek_block(txn_ctx.lower_bound())
             .saturating_sub(1);
         let last_chunk = chunks.last().unwrap();
-        let last_block_idx = last_chunk.index.seek_block(txn_ctx.upper_bound().deref());
+        let last_block_idx = last_chunk.index.seek_block(txn_ctx.upper_bound());
         let overlapped_num_blocks =
             total_blocks - first_block_idx - (last_chunk.index.num_blocks - last_block_idx);
         let size = avg_block_size * overlapped_num_blocks;
@@ -239,7 +243,9 @@ impl TxnFile {
         self.chunks.last().unwrap().index.biggest()
     }
 
+    // The chunks are expected to belong to the same transaction.
     pub fn merge_chunks(lhs: &Self, rhs: &Self) -> Vec<TxnChunk> {
+        debug_assert!(lhs.start_ts() == rhs.start_ts());
         let merge_iter =
             lhs.chunks
                 .clone()
@@ -273,10 +279,10 @@ impl TxnFile {
 
     pub fn to_txn_file_ref(
         &self,
-        ranges: Option<&[(InnerKey<'_>, InnerKey<'_>)]>,
+        bounds: Option<&[DataBound<'_>]>,
     ) -> Option<kvenginepb::TxnFileRef> {
-        let chunk_ids = if let Some(ranges) = ranges {
-            self.chunk_ids_in_ranges(ranges)
+        let chunk_ids = if let Some(bounds) = bounds {
+            self.chunk_ids_in_bounds(bounds)
         } else {
             self.chunk_ids()
         };
@@ -292,14 +298,36 @@ impl TxnFile {
         Some(txn_file_ref)
     }
 
-    pub fn has_data_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         let mut iter = TxnFileIterator::new(self.clone(), false);
-        iter.seek(start);
-        iter.valid() && iter.key() < end
+        iter.seek(bound.lower_bound);
+        iter.valid() && !bound.less_than_key(iter.key())
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         self.lower_bound() < start || self.upper_bound() > end
+    }
+
+    /// `f`: Return false to stop iteration.
+    pub fn iter_check_constraint_keys<F>(&self, bound: DataBound<'_>, mut f: F)
+    where
+        F: FnMut(InnerKey<'_>) -> bool,
+    {
+        if self.is_empty() {
+            return;
+        }
+        let mut seek_key = Some(bound.lower_bound);
+        for chunk in &self.chunks {
+            if bound.less_than_key(chunk.index.smallest()) {
+                break;
+            }
+            if !chunk.has_constraint() || chunk.data_bound().less_than_key(bound.lower_bound) {
+                continue;
+            }
+            if !chunk.iter_check_constraint_keys(seek_key.take(), bound, &mut f) {
+                return;
+            }
+        }
     }
 }
 
@@ -363,10 +391,13 @@ impl TxnFileInner {
         self.chunks.iter().map(|chunk| chunk.id()).collect()
     }
 
-    pub fn chunk_ids_in_ranges(&self, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) -> Vec<u64> {
+    pub fn chunk_ids_in_bounds(&self, bounds: &[DataBound<'_>]) -> Vec<u64> {
         self.chunks
             .iter()
-            .filter(|chunk| ranges.iter().any(|range| chunk.in_range(*range)))
+            .filter(|chunk| {
+                let chunk_bound = chunk.data_bound();
+                bounds.iter().any(|bound| bound.overlap_bound(chunk_bound))
+            })
             .map(|chunk| chunk.id())
             .collect()
     }
@@ -411,7 +442,7 @@ impl fmt::Debug for TxnChunk {
 impl TxnChunk {
     pub fn new(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let inner = TxnChunkInner::new(file, cache, encryption_key)?;
@@ -421,24 +452,22 @@ impl TxnChunk {
     }
 
     fn get_value(&self, key: InnerKey<'_>) -> Option<TxnChunkIterator> {
-        let no_prefix_key = NoPrefixKey::from_inner_key(&key)?;
-        let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
+        let key_hash = farmhash::fingerprint64(key.deref());
         let hash_index = self.load_hash_index().unwrap();
         if let Some(key_addr) = hash_index.get_entry(key_hash) {
             let mut iter = TxnChunkIterator::new(self.clone(), false);
             iter.locate_key(key_addr);
             debug_assert!(
                 iter.valid(),
-                "txn chunk: {:?}, iter: {:?}, key: {:?}, no_prefix_key: {:?}, addr: {:?}",
+                "txn chunk: {:?}, iter: {:?}, key: {:?}, addr: {:?}",
                 self,
                 iter,
                 key,
-                no_prefix_key,
                 key_addr,
             );
             if iter.key() != key {
                 // There may be hash conflict.
-                warn!("hash conflict"; "iter.key" => ?iter.key(), "key" => ?key, "no_prefix_key" => ?no_prefix_key, "file" => self.file.id());
+                warn!("hash conflict"; "iter.key" => ?iter.key(), "key" => ?key, "file" => self.file.id());
                 iter.seek(key);
             }
             if iter.valid() && iter.key() == key {
@@ -451,6 +480,57 @@ impl TxnChunk {
     pub fn in_range(&self, range: (InnerKey<'_>, InnerKey<'_>)) -> bool {
         self.index.smallest() < range.1 && range.0 <= self.index.biggest()
     }
+
+    /// Return false to stop outer iteration.
+    ///
+    /// `f`: Return false to stop iteration.
+    pub fn iter_check_constraint_keys<F>(
+        &self,
+        mut seek_key: Option<InnerKey<'_>>,
+        bound: DataBound<'_>,
+        mut f: F,
+    ) -> bool
+    where
+        F: FnMut(InnerKey<'_>) -> bool,
+    {
+        let mut iter = TxnChunkIterator::new(self.clone(), false);
+        let start_block = if let Some(key) = seek_key {
+            self.index.seek_block(key).saturating_sub(1)
+        } else {
+            0
+        };
+        for block_pos in start_block..self.index.num_blocks {
+            if !self.check_constraint_blocks.get(block_pos) {
+                continue;
+            }
+
+            iter.block_pos = block_pos;
+            iter.load_block();
+            if let Some(key) = seek_key.take() {
+                iter.block_iter.seek(key);
+            } else {
+                iter.block_iter.set_idx(0);
+            }
+            while iter.block_iter.valid() {
+                if bound.less_than_key(iter.key()) {
+                    return false;
+                }
+
+                if (iter.block_iter.op == OP_INSERT || iter.block_iter.op == OP_CHECK_NOT_EXIST)
+                    && !f(iter.key())
+                {
+                    return false;
+                }
+
+                iter.block_iter.next();
+            }
+        }
+        true
+    }
+
+    pub const fn footer_size() -> usize {
+        TXN_FILE_CHUNK_FOOTER_SIZE
+    }
 }
 
 impl Deref for TxnChunk {
@@ -461,9 +541,15 @@ impl Deref for TxnChunk {
     }
 }
 
+impl BoundedDataSet for TxnChunk {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.index.smallest(), self.index.biggest(), true)
+    }
+}
+
 pub struct TxnChunkInner {
     file: Arc<dyn File>,
-    cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+    cache: BlockCache,
     footer: TxnChunkFooter,
     index: TxnChunkIndex,
     hash_index: TtlCache<TxnChunkHashIndex>,
@@ -471,6 +557,15 @@ pub struct TxnChunkInner {
     check_non_exists: u32,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
+
+    /// Bitmap of block_pos indicate that the block have entries of constraint
+    /// op.
+    ///
+    /// Used to filter blocks for check constraint.
+    ///
+    /// When it's empty, the chunk was of old format built without bitmap
+    /// property, then all blocks should be read.
+    check_constraint_blocks: BlockBitmap,
 }
 
 #[derive(Clone)]
@@ -500,14 +595,20 @@ impl TxnChunkIndex {
         (&self.key_offs[i * U32_SIZE..]).get_u32_le() as usize
     }
 
+    fn inner_block_key(&self, i: usize) -> InnerKey<'_> {
+        let start_off = self.get_block_key_off(i);
+        let end_off = self.get_block_key_off(i + 1);
+        InnerKey::from_inner_buf(&self.keys[start_off..end_off])
+    }
+
     fn block_key(&self, i: usize) -> &[u8] {
         let start_off = self.get_block_key_off(i);
         let end_off = self.get_block_key_off(i + 1);
         &self.keys[start_off..end_off]
     }
 
-    fn seek_block(&self, key: &[u8]) -> usize {
-        search(self.num_blocks, |i| self.block_key(i) > key)
+    fn seek_block(&self, inner_key: InnerKey<'_>) -> usize {
+        search(self.num_blocks, |i| self.inner_block_key(i) > inner_key)
     }
 
     fn get_block_off(&self, i: usize) -> usize {
@@ -515,7 +616,7 @@ impl TxnChunkIndex {
     }
 
     pub fn smallest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.block_key(0))
+        self.inner_block_key(0)
     }
 
     pub fn biggest(&self) -> InnerKey<'_> {
@@ -531,7 +632,7 @@ impl TxnChunkIndex {
 impl TxnChunkInner {
     pub fn new(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Self> {
         let footer = Self::load_footer(&file)?;
@@ -546,6 +647,7 @@ impl TxnChunkInner {
             Self::validate_and_trim_checksum(file.as_ref(), raw_properties, footer.checksum_type)?;
         let mut inserts = 0;
         let mut check_non_exists = 0;
+        let mut check_constraint_blocks = BlockBitmap::default();
         let mut encryption_ver = 0;
         let mut prop_slice = properties.chunk();
         while !prop_slice.is_empty() {
@@ -562,6 +664,8 @@ impl TxnChunkInner {
                         encryption_ver,
                     });
                 }
+            } else if key == TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS.as_bytes() {
+                check_constraint_blocks = BlockBitmap::unmarshall(val.to_vec());
             }
             prop_slice = remained;
         }
@@ -576,6 +680,7 @@ impl TxnChunkInner {
             inserts,
             encryption_key,
             encryption_ver,
+            check_constraint_blocks,
         };
         chunk.load_hash_index()?;
         Ok(chunk)
@@ -593,8 +698,7 @@ impl TxnChunkInner {
 
     fn load_footer(file: &Arc<dyn File>) -> Result<TxnChunkFooter> {
         let mut footer = TxnChunkFooter::default();
-        let footer_off = file.size() - TXN_FILE_CHUNK_FOOTER_SIZE as u64;
-        let footer_buf = file.read(footer_off, TXN_FILE_CHUNK_FOOTER_SIZE)?;
+        let footer_buf = file.read_footer(TxnChunk::footer_size())?;
         footer.unmarshal(&footer_buf);
         assert_eq!(footer.magic, TXN_FILE_MAGIC);
         assert_eq!(footer.format_version, TXN_FILE_FORMAT);
@@ -617,6 +721,14 @@ impl TxnChunkInner {
         self.inserts
     }
 
+    pub fn get_check_constraint_blocks(&self) -> &BlockBitmap {
+        &self.check_constraint_blocks
+    }
+
+    fn has_constraint(&self) -> bool {
+        self.inserts + self.check_non_exists > 0
+    }
+
     pub fn get_index(&self) -> &TxnChunkIndex {
         &self.index
     }
@@ -625,18 +737,11 @@ impl TxnChunkInner {
         let block_off = self.index.get_block_off(pos);
         let next_block_off = self.index.get_block_off(pos + 1);
         let length = next_block_off - block_off;
-        match &self.cache {
-            Some(cache) => {
-                let cache_key = BlockCacheKey::new(self.file.id(), block_off as u32);
-                cache
-                    .try_get_with(cache_key, || {
-                        crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                        self.read_block_from_file(block_off as u64, length, decryption_buf)
-                    })
-                    .map_err(|err| err.as_ref().clone())
-            }
-            None => self.read_block_from_file(block_off as u64, length, decryption_buf),
-        }
+
+        let cache_key = BlockCacheKey::new(self.file.id(), block_off as u32);
+        self.cache.try_get_with(cache_key, || {
+            self.read_block_from_file(block_off as u64, length, decryption_buf)
+        })
     }
 
     fn read_block_from_file(
@@ -1020,7 +1125,7 @@ impl TxnChunkIterator {
         }
     }
 
-    fn seek_inner(&mut self, key: &[u8]) {
+    fn seek_inner(&mut self, key: InnerKey<'_>) {
         self.block_pos = self.chunk.index.seek_block(key).saturating_sub(1);
         self.load_block();
         self.block_iter.seek(key);
@@ -1116,7 +1221,7 @@ impl TxnChunkIterator {
                 return;
             }
         }
-        self.seek_inner(key.deref());
+        self.seek_inner(key);
         if self.reverse {
             if self.block_iter.valid() && self.key() > key {
                 self.prev_inner();
@@ -1181,8 +1286,12 @@ impl TxnChunkBlockIterator {
         self.block_data = block;
     }
 
-    fn seek(&mut self, key: &[u8]) {
-        let common_prefix = &self.key_buf[..self.common_prefix_len];
+    fn get_common_prefix(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(&self.key_buf[..self.common_prefix_len])
+    }
+
+    fn seek(&mut self, key: InnerKey<'_>) {
+        let common_prefix = self.get_common_prefix();
         if key.len() <= common_prefix.len() {
             if key <= common_prefix {
                 self.set_idx(0);
@@ -1192,7 +1301,7 @@ impl TxnChunkBlockIterator {
             return;
         }
         use std::cmp::Ordering::*;
-        match &key[..common_prefix.len()].cmp(common_prefix) {
+        match key.slice(0, common_prefix.len()).cmp(&common_prefix) {
             Less => {
                 self.set_idx(0);
                 return;
@@ -1270,6 +1379,7 @@ pub struct TxnChunkBuilder {
     hash_idx_builder: HashIndexBuilder,
     insert_count: u32,
     check_not_exist_count: u32,
+    check_constraint_blocks: BlockBitmap, // Bitmap of block_pos which has constraint op.
     checksum_type: ChecksumType,
     encryption_key: Option<EncryptionKey>,
 
@@ -1298,15 +1408,15 @@ impl TxnChunkBuilder {
         }
     }
 
-    pub fn add_entry(&mut self, no_prefix_key: NoPrefixKey<'_>, op: u8, val: &[u8]) {
-        let key_hash = farmhash::fingerprint64(no_prefix_key.deref());
+    pub fn add_entry(&mut self, inner_key: InnerKey<'_>, op: u8, val: &[u8]) {
+        let key_hash = farmhash::fingerprint64(inner_key.deref());
 
         let key = if let Some(entry_key_buf) = self.entry_key_buf.as_mut() {
             entry_key_buf.truncate(KEYSPACE_PREFIX_LEN);
-            entry_key_buf.extend_from_slice(no_prefix_key.deref());
+            entry_key_buf.extend_from_slice(inner_key.deref());
             entry_key_buf.as_slice()
         } else {
-            no_prefix_key.deref()
+            inner_key.deref()
         };
 
         let block_idx = self.block_offsets.len() as u16;
@@ -1336,6 +1446,11 @@ impl TxnChunkBuilder {
                 &self.insert_count.to_le_bytes(),
             );
         }
+        Self::add_property(
+            buf,
+            TXN_FILE_PROP_CHECK_CONSTRAINT_BLOCKS.as_bytes(),
+            &self.check_constraint_blocks.marshall(),
+        );
         if let Some(encryption_key) = &self.encryption_key {
             Self::add_property(
                 buf,
@@ -1363,6 +1478,7 @@ impl TxnChunkBuilder {
         self.data_buf.put_u32_le(num_entries as u32);
         self.data_buf.put_u16_le(common_prefix_len as u16);
         let mut entry_offset = 0u32;
+        let mut has_constraint = false;
         for i in 0..num_entries {
             self.data_buf.put_u32_le(entry_offset);
             let key = self.block.tmp_keys.get_entry(i);
@@ -1377,8 +1493,14 @@ impl TxnChunkBuilder {
             self.data_buf.extend_from_slice(&key[common_prefix_len..]);
             let op = self.block.tmp_ops[i];
             match op {
-                OP_INSERT => self.insert_count += 1,
-                OP_CHECK_NOT_EXIST => self.check_not_exist_count += 1,
+                OP_INSERT => {
+                    self.insert_count += 1;
+                    has_constraint = true;
+                }
+                OP_CHECK_NOT_EXIST => {
+                    self.check_not_exist_count += 1;
+                    has_constraint = true;
+                }
                 _ => {}
             }
             self.data_buf.push(op);
@@ -1390,6 +1512,7 @@ impl TxnChunkBuilder {
         self.biggest_key.truncate(0);
         self.biggest_key
             .extend_from_slice(self.block.tmp_keys.get_last());
+        self.check_constraint_blocks.push(has_constraint);
         self.block.reset();
     }
 
@@ -1437,6 +1560,9 @@ impl TxnChunkBuilder {
         if self.block.length() > 0 {
             self.finish_block();
         }
+
+        debug_assert_eq!(self.check_constraint_blocks.len(), self.block_keys.length());
+
         self.build_index();
         let (bucket_buf, entry_buf) = self.hash_idx_builder.build();
         let mut hash_index_checksum = self.checksum_type.checksum(&bucket_buf);
@@ -1629,6 +1755,76 @@ impl HashIndexBuilder {
     }
 }
 
+/// Block Bitmap
+///
+/// The index of vector is the block_pos of blocks in TxnChunk.
+///
+/// The bits are represented by u8 and not compressed, as the number of blocks
+/// in a chunk is small.
+#[derive(Debug, PartialEq, Clone, Default)]
+pub struct BlockBitmap {
+    data: Vec<u8>,
+}
+
+impl fmt::Display for BlockBitmap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s: String = self
+            .data
+            .iter()
+            .map(|&x| if x == 0 { '0' } else { '1' })
+            .collect();
+        write!(f, "{}", s)
+    }
+}
+
+impl BlockBitmap {
+    pub fn push(&mut self, value: bool) {
+        self.data.push(value as u8);
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Return when the idx-th bit is set.
+    ///
+    /// NOTE: When empty, ALWAYS return true to be backward compatible to
+    /// old txn chunks without the bitmap property.
+    ///
+    /// ```
+    /// use kvengine::table::BlockBitmap;
+    ///
+    /// let mut bm = BlockBitmap::default();
+    /// assert!(bm.get(256));
+    ///
+    /// (0..20).for_each(|_| bm.push(false));
+    /// (20..40).for_each(|_| bm.push(true));
+    ///
+    /// assert!(!bm.get(0) && !bm.get(19));
+    /// assert!(bm.get(20) && bm.get(39));
+    /// ```
+    #[inline]
+    pub fn get(&self, idx: usize) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        self.data[idx] != 0
+    }
+
+    pub fn marshall(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+
+    pub fn unmarshall(data: Vec<u8>) -> Self {
+        Self { data }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::HashSet, iter::Iterator as StdIterator, sync::Arc};
@@ -1636,18 +1832,19 @@ mod tests {
     use bstr::ByteSlice;
     use cloud_encryption::EncryptionKey;
     use proptest::prelude::*;
+    use rand::prelude::*;
     use rstest::rstest;
     use txn_types::LockType;
 
     use crate::{
         table::{
             file::InMemFile,
-            sstable::get_test_value,
+            sstable::{test_util::get_test_value, BlockCache},
             txn_file::{
                 TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
             },
-            InnerKey, Iterator, NoPrefixKey, OwnedInnerKey, SkipOpTxnFileIterator, TxnCtx, TxnFile,
-            TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
+            BlockBitmap, DataBound, InnerKey, Iterator, OwnedInnerKey, SkipOpTxnFileIterator,
+            TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
         util::test_util::KeyBuilder,
@@ -1675,23 +1872,17 @@ mod tests {
             let kb = new_key_builder_prefix(enable_inner_key_off, prefix);
             kb.i_to_inner_key(i)
         };
+        let get_op = |i| {
+            if i < 50 {
+                OP_INSERT
+            } else if i < 60 {
+                OP_CHECK_NOT_EXIST
+            } else {
+                OP_PUT
+            }
+        };
 
-        let chunk = build_txn_chunk(
-            0,
-            100,
-            1,
-            |i| {
-                if i < 50 {
-                    OP_INSERT
-                } else if i < 60 {
-                    OP_CHECK_NOT_EXIST
-                } else {
-                    OP_PUT
-                }
-            },
-            enc_key.as_ref(),
-            enable_inner_key_off,
-        );
+        let chunk = build_txn_chunk(0, 100, 1, get_op, enc_key.as_ref(), enable_inner_key_off);
         assert_eq!(chunk.id(), 1);
         assert_eq!(chunk.get_inserts(), 25);
         assert_eq!(chunk.get_check_non_exists(), 5);
@@ -1704,6 +1895,8 @@ mod tests {
 
         assert_eq!(chunk.index.smallest(), kb.i_to_inner_key(0).as_ref());
         assert_eq!(chunk.index.biggest(), kb.i_to_inner_key(98).as_ref());
+
+        // Test get.
         for i in 0..100 {
             let key = kb.i_to_inner_key(i);
             let iter_opt = chunk.get_value(key.as_ref());
@@ -1722,6 +1915,8 @@ mod tests {
                 assert!(iter_opt.is_none());
             }
         }
+
+        // Test iterator: reverse=false.
         let mut iter = TxnChunkIterator::new(chunk.clone(), false);
         iter.rewind();
         let mut i = 0;
@@ -1749,6 +1944,7 @@ mod tests {
         iter.seek(get_inner_key("c", 0).as_ref());
         assert!(!iter.valid());
 
+        // Test iterator: reverse=true.
         iter = TxnChunkIterator::new(chunk, true);
         iter.rewind();
         i = 98;
@@ -1775,6 +1971,50 @@ mod tests {
         assert!(iter.valid());
         assert_eq!(kb.i_to_inner_key(98).as_ref(), iter.key());
         assert_eq!(get_test_value(98).as_bytes(), iter.get_value());
+    }
+
+    #[test]
+    fn test_txn_chunk_merge_chunks() {
+        let chunks = (0..5)
+            .map(|i| build_txn_chunk(i * 10, (i + 1) * 10, i as u64, |_| OP_PUT, None, true))
+            .collect::<Vec<_>>();
+
+        let id = TxnFileId::new(10, 1, 3);
+        let lower_bound = InnerKey::from_inner_buf(b"");
+        let upper_bound = InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY);
+        let txn_ctx = TxnCtx::new(
+            UserMeta::new(3, 5).to_array().to_vec().into(),
+            Default::default(),
+            3,
+            lower_bound,
+            upper_bound,
+        );
+
+        let tf = TxnFile::new(id, chunks[1..=2].to_vec(), txn_ctx.clone()).unwrap();
+
+        let cases: &[(&[usize], &[u64])] = &[
+            (&[0], &[0, 1, 2]),
+            (&[0, 1], &[0, 1, 2]),
+            (&[0, 1, 2], &[0, 1, 2]),
+            (&[0, 1, 3], &[0, 1, 2, 3]),
+            (&[1, 3], &[1, 2, 3]),
+            (&[2, 3], &[1, 2, 3]),
+            (&[4], &[1, 2, 4]),
+            (&[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4]),
+        ];
+        for (other, expected) in cases {
+            let tf_other = TxnFile::new(
+                id,
+                other.iter().map(|&i| chunks[i].clone()).collect(),
+                txn_ctx.clone(),
+            )
+            .unwrap();
+            let merge_chunks = TxnFile::merge_chunks(&tf, &tf_other);
+            assert_eq!(
+                expected,
+                &merge_chunks.iter().map(|c| c.id()).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[rstest]
@@ -1829,12 +2069,12 @@ mod tests {
             let key = kb.i_to_key(i);
             let val = get_test_value(i);
             let op = op_fn(i);
-            chunk_builder.add_entry(NoPrefixKey(&key), op, val.as_bytes());
+            chunk_builder.add_entry(InnerKey::from_outer_key(&key), op, val.as_bytes());
         }
         let mut chunk_data = vec![];
         chunk_builder.finish(&mut chunk_data);
         let chunk_file = Arc::new(InMemFile::new(id, chunk_data.into()));
-        TxnChunk::new(chunk_file, None, enc_key.cloned()).unwrap()
+        TxnChunk::new(chunk_file, BlockCache::None, enc_key.cloned()).unwrap()
     }
 
     #[rstest]
@@ -2104,11 +2344,11 @@ mod tests {
                 .into_iter()
                 .map(|(start, end)| (kb.i_to_inner_key(start), kb.i_to_inner_key(end)))
                 .collect::<Vec<_>>();
-            let ranges = owned_ranges
+            let bounds = owned_ranges
                 .iter()
-                .map(|(start, end)| (start.as_ref(), end.as_ref()))
+                .map(|(start, end)| DataBound::new(start.as_ref(), end.as_ref(), false))
                 .collect::<Vec<_>>();
-            assert_eq!(txn_file.chunk_ids_in_ranges(&ranges), expect_ids);
+            assert_eq!(txn_file.chunk_ids_in_bounds(&bounds), expect_ids);
         }
     }
 
@@ -2125,14 +2365,14 @@ mod tests {
             (usize /* start */, usize /* end */), // range
             (usize, usize),                       // txn file size inner_key_off on/off.
         )> = vec![
-            ((50, 301), (2394, 2448)),
-            ((75, 301), (2128, 2176)),
-            ((75, 281), (1862, 1904)),
-            ((100, 281), (1345, 1375)),
-            ((100, 170), (807, 825)),
-            ((100, 149), (807, 825)),
-            ((119, 121), (538, 550)),
-            ((120, 121), (269, 275)),
+            ((50, 301), (2457, 2502)),
+            ((75, 301), (2184, 2224)),
+            ((75, 281), (1911, 1946)),
+            ((100, 281), (1380, 1405)),
+            ((100, 170), (828, 843)),
+            ((100, 149), (828, 843)),
+            ((119, 121), (552, 562)),
+            ((120, 121), (276, 281)),
             ((160, 170), (0, 0)),
         ];
         let chunks = vec![chunk_1, chunk_2, chunk_5];
@@ -2179,10 +2419,19 @@ mod tests {
             let mut chunks = Vec::with_capacity(chunks_size.len());
             let mut chunk_ref = TxnFileRefStore::new(enable_inner_key_off);
             let enc_key = enable_enc.then(generate_encryption_key);
+            let mut rng = thread_rng();
             for chunk_size in chunks_size {
-                let chunk = build_txn_chunk(next_chunk, next_chunk + chunk_size, next_chunk as u64, |_| OP_PUT, enc_key.as_ref(), enable_inner_key_off);
+                // It's not easy to generate strategy for vector of vector. So use manual random here.
+                let ops = match rng.gen_range(0..=2) {
+                    0 => vec![OP_PUT; chunk_size],
+                    1 => vec![OP_INSERT; chunk_size],
+                    _ => (0..chunk_size).map(|_| *[OP_PUT, OP_INSERT, OP_CHECK_NOT_EXIST].choose(&mut rng).unwrap()).collect(),
+                };
+                let get_op = |i| ops[i - next_chunk];
+
+                let chunk = build_txn_chunk(next_chunk, next_chunk + chunk_size, next_chunk as u64, get_op, enc_key.as_ref(), enable_inner_key_off);
                 chunks.push(chunk);
-                chunk_ref.put_batch(next_chunk, next_chunk + chunk_size, |_| OP_PUT);
+                chunk_ref.put_batch(next_chunk, next_chunk + chunk_size, get_op);
                 next_chunk += chunk_size;
             }
             ArbitraryChunks {
@@ -2223,12 +2472,15 @@ mod tests {
     proptest! {
         #[test]
         fn test_txn_file_bounded( ArbitraryChunks { chunks_start, chunks_end, chunks, chunk_ref, enable_inner_key_off } in arb_chunks(50, 5)) {
+            let chunk_ref_check_constraint = chunk_ref.filter_check_constraint();
+
             proptest!(|(
                 (lower_bound, upper_bound, reverse, keys) in arb_bounded_args(chunks_start, chunks_end)
             )| {
                 let kb = new_key_builder(enable_inner_key_off);
                 let lower_bound_key = kb.i_to_inner_key(lower_bound);
                 let upper_bound_key = kb.i_to_inner_key(upper_bound);
+                let bound = DataBound::new(lower_bound_key.as_ref(), upper_bound_key.as_ref(), false);
 
                 let id = TxnFileId::new(10, 1, 3);
                 let txn_ctx = TxnCtx::new(
@@ -2284,6 +2536,21 @@ mod tests {
                         prop_assert!(!iter.valid(), "case {}, key {:?}, iter {:?}", i, key, iter);
                     }
                 }
+
+                // Test check_constraint
+                {
+                    let mut entries = vec![];
+                    let cb = |key: InnerKey<'_>| -> bool {
+                        entries.push(key.to_vec());
+                        true
+                    };
+
+                    txn_file.iter_check_constraint_keys(bound, cb);
+
+                    let chunk_ref = chunk_ref_check_constraint.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
+                    let expected: Vec<_> = chunk_ref.iter(false).map(|r| r.key.to_vec()).collect();
+                    prop_assert_eq!(entries, expected);
+                }
             });
         }
 
@@ -2295,6 +2562,7 @@ mod tests {
                 let kb = new_key_builder(enable_inner_key_off);
                 let lower_bound_key = kb.i_to_inner_key(lower_bound);
                 let upper_bound_key = kb.i_to_inner_key(upper_bound);
+                let data_bound = DataBound::new(lower_bound_key.as_ref(), upper_bound_key.as_ref(), false);
 
                 let id = TxnFileId::new(10, 1, 3);
                 let txn_ctx = TxnCtx::new(
@@ -2307,7 +2575,7 @@ mod tests {
                 let txn_file = TxnFile::new(id, chunks.clone(), txn_ctx).unwrap();
 
                 let chunk_ref = chunk_ref.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
-                prop_assert_eq!(txn_file.has_data_in_range(lower_bound_key.as_ref(), upper_bound_key.as_ref()), !chunk_ref.is_empty());
+                prop_assert_eq!(txn_file.has_data_in_bound(data_bound), !chunk_ref.is_empty());
             });
         }
     }
@@ -2350,7 +2618,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     struct TxnFileRefStoreItem {
         key: OwnedInnerKey,
         op: u8,
@@ -2400,6 +2668,18 @@ mod tests {
                 .unwrap_or_else(|x| x);
             TxnFileRefStoreSlice {
                 slice: &self.vec[lower_bound..upper_bound],
+            }
+        }
+
+        pub fn filter_check_constraint(&self) -> TxnFileRefStore {
+            TxnFileRefStore {
+                vec: self
+                    .vec
+                    .iter()
+                    .filter(|x| x.op == OP_INSERT || x.op == OP_CHECK_NOT_EXIST)
+                    .cloned()
+                    .collect(),
+                key_builder: self.key_builder.clone(),
             }
         }
     }
@@ -2453,5 +2733,31 @@ mod tests {
         pub fn is_empty(&self) -> bool {
             self.slice.is_empty()
         }
+    }
+
+    #[test]
+    fn test_block_bitmap() {
+        let mut x = BlockBitmap::default();
+        assert_eq!(x.get(255), true);
+
+        x.push(false);
+        x.push(true);
+        assert_eq!(x.get(0), false);
+        assert_eq!(x.get(1), true);
+
+        (2..20).for_each(|_| x.push(false));
+        (20..40).for_each(|_| x.push(true));
+        (40..60).for_each(|_| x.push(false));
+
+        let buf = x.marshall();
+        let x1 = BlockBitmap::unmarshall(buf);
+        assert_eq!(x, x1);
+
+        assert_eq!(x1.get(0), false);
+        assert_eq!(x1.get(1), true);
+        assert_eq!(x1.get(2), false);
+        assert_eq!(x1.get(20), true);
+        assert_eq!(x1.get(40), false);
+        assert_eq!(x1.get(59), false);
     }
 }

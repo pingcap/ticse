@@ -1,17 +1,17 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    fmt::{self, Debug, Formatter},
+    cmp::Ordering,
+    fmt::{Debug, Formatter},
     iter::Iterator as StdIterator,
     mem::size_of,
     ops::Deref,
     ptr, result, slice,
 };
 
-use api_version::{api_v2, ApiV2, KeyMode, KvFormat};
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::BufMut;
-use log_wrappers::Value as LogValue;
+use bytes::{Buf, BufMut};
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -24,20 +24,78 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
+// Do nothing extra but just to make `maybe_async` works.
+#[macro_export]
+macro_rules! next {
+    ($expr:expr) => {{ $expr.next() }};
+}
+
+#[macro_export]
+macro_rules! next_async {
+    ($expr:expr) => {{
+        if $expr.is_next_sync() {
+            $expr.next()
+        } else {
+            $expr.next_async().await
+        }
+    }};
+}
+
+// Do nothing extra but just to make `maybe_async` works.
+#[macro_export]
+macro_rules! next_version {
+    ($expr:expr) => {{ $expr.next_version() }};
+}
+
+#[macro_export]
+macro_rules! next_version_async {
+    ($expr:expr) => {{
+        if $expr.is_next_version_sync() {
+            $expr.next_version()
+        } else {
+            $expr.next_version_async().await
+        }
+    }};
+}
+
+#[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
+    // TODO: add `async`. The method without `async` is a special case that generate
+    // stub default implementation as `unimplemented!()`.
+    #[maybe_async]
     fn next(&mut self);
+
+    /// `is_next_sync` indicates that sync version of `next` can be used.
+    fn is_next_sync(&self) -> bool {
+        // TODO: remove default implementation.
+        true
+    }
 
     // next_version set the current entry to an older version.
     // The iterator must be valid to call this method.
     // It returns true if there is an older version, returns false if there is no
     // older version. The iterator is still valid and on the same key.
+    #[maybe_async]
     fn next_version(&mut self) -> bool;
 
+    /// `is_next_version_sync` indicates that sync version of `next_version` can
+    /// be used.
+    fn is_next_version_sync(&self) -> bool {
+        // TODO: remove default implementation.
+        true
+    }
+
     fn rewind(&mut self);
+    async fn rewind_async(&mut self) {
+        self.rewind();
+    }
 
     fn seek(&mut self, key: InnerKey<'_>);
+    async fn seek_async(&mut self, key: InnerKey<'_>) {
+        self.seek(key);
+    }
 
     fn key(&self) -> InnerKey<'_>;
 
@@ -45,11 +103,12 @@ pub trait Iterator: Send {
 
     fn valid(&self) -> bool;
 
-    fn seek_to_version(&mut self, version: u64) -> bool {
+    #[maybe_async]
+    async fn seek_to_version(&mut self, version: u64) -> bool {
         if version >= self.value().version {
             return true;
         }
-        while self.next_version() {
+        while next_version!(self).await {
             if version >= self.value().version {
                 return true;
             }
@@ -57,9 +116,10 @@ pub trait Iterator: Send {
         false
     }
 
-    fn next_all_version(&mut self) {
-        if !self.next_version() {
-            self.next()
+    #[maybe_async]
+    async fn next_all_version(&mut self) {
+        if !next_version!(self).await {
+            next!(self).await
         }
     }
 }
@@ -116,6 +176,7 @@ impl From<u8> for ChecksumType {
             2 => ChecksumType::Crc32,
             _ => {
                 error!("unknown checksum type {}", v);
+                debug_assert!(false, "unknown checksum type {}", v);
                 ChecksumType::None
             }
         }
@@ -412,6 +473,8 @@ pub enum Error {
     SchemaOutOfDate(String),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]
     NeedEncryptionKey { chunk_id: u64, encryption_ver: u32 },
+    #[error("IA manager error: {0}")]
+    IaMgr(String),
     #[error("{0}")]
     Other(String),
 }
@@ -456,7 +519,7 @@ pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
     (key, val, remained)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct LocalAddr {
     pub start: usize,
     pub end: usize,
@@ -510,6 +573,15 @@ pub fn new_merge_iterator<'a>(
     }
 }
 
+#[cfg(test)]
+pub async fn new_merge_iterator_async<'a>(
+    iters: Vec<Box<dyn Iterator + 'a>>,
+    reverse: bool,
+) -> Box<dyn Iterator + 'a> {
+    use crate::table::AsyncMergeIterator;
+    Box::new(AsyncMergeIterator::new(iters, reverse, false))
+}
+
 #[derive(Clone, Copy, PartialOrd, PartialEq, Ord, Eq)]
 pub struct InnerKey<'a> {
     key: &'a [u8],
@@ -523,24 +595,38 @@ impl Debug for InnerKey<'_> {
 
 impl<'a> InnerKey<'a> {
     pub fn from_inner_buf(key: &'a [u8]) -> Self {
-        Self { key }
+        Self { key }.trim_keyspace()
     }
 
-    pub fn from_outer_key<'b: 'a>(outer_key: &'b [u8], inner_offset: usize) -> Self {
-        debug_assert!(inner_offset <= outer_key.len());
-        let key = &outer_key[inner_offset..];
-        Self { key }
+    pub fn from_outer_key<'b: 'a>(outer_key: &'b [u8]) -> Self {
+        Self { key: outer_key }.trim_keyspace()
     }
 
-    pub fn from_outer_end_key<'b: 'a>(outer_end_key: &'b [u8], inner_offset: usize) -> Self {
-        debug_assert!(inner_offset <= outer_end_key.len());
-        if outer_end_key.len() == inner_offset {
+    pub fn from_outer_end_key<'b: 'a>(outer_end_key: &'b [u8]) -> Self {
+        let is_keyspace_end_key =
+            ApiV2::is_txn_key(outer_end_key) && outer_end_key.len() == KEYSPACE_PREFIX_LEN;
+        if outer_end_key.is_empty() || is_keyspace_end_key {
             Self {
                 key: GLOBAL_SHARD_END_KEY,
             }
         } else {
-            let key = &outer_end_key[inner_offset..];
-            Self { key }
+            Self::from_outer_key(outer_end_key)
+        }
+    }
+
+    fn trim_keyspace(&self) -> Self {
+        if ApiV2::is_txn_key(self.key) {
+            Self {
+                key: &self.key[KEYSPACE_PREFIX_LEN..],
+            }
+        } else {
+            *self
+        }
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> Self {
+        Self {
+            key: &self.key[start..end],
         }
     }
 }
@@ -553,6 +639,7 @@ impl Deref for InnerKey<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct OwnedInnerKey {
     inner: bytes::Bytes,
 }
@@ -564,7 +651,10 @@ impl Debug for OwnedInnerKey {
 }
 
 impl OwnedInnerKey {
-    pub fn new(inner: bytes::Bytes) -> Self {
+    pub fn new(mut inner: bytes::Bytes) -> Self {
+        if ApiV2::is_txn_key(inner.chunk()) {
+            inner = inner.slice(KEYSPACE_PREFIX_LEN..);
+        }
         Self { inner }
     }
 
@@ -575,100 +665,144 @@ impl OwnedInnerKey {
     pub fn into_inner(self) -> bytes::Bytes {
         self.inner
     }
-}
 
-/// The user key without keyspace prefix.
-///
-/// A simple wrapper to make sure that the key and interface is properly used.
-///
-/// Currently used for building txn chunks as the hash index is always using
-/// keys without keyspace prefix, no matter whether inner key offset is enabled
-/// or not.
-///
-/// No prefix key is required to be a valid TiDB key (starts with "t" or "m") to
-/// make conversion from `InnerKey` work.
-#[derive(PartialEq)]
-pub struct NoPrefixKey<'a>(pub &'a [u8]);
-
-impl fmt::Debug for NoPrefixKey<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", LogValue::key(self.0))
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.inner.to_vec()
     }
 }
 
-impl Deref for NoPrefixKey<'_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
-impl<'a> NoPrefixKey<'a> {
-    pub fn from_inner_key(inner_key: &'a InnerKey<'a>) -> Option<Self> {
-        match ApiV2::parse_key_mode(inner_key.deref()) {
-            KeyMode::Txn => Some(Self(&inner_key.deref()[api_v2::KEYSPACE_PREFIX_LEN..])),
-            KeyMode::Tidb => Some(Self(inner_key.deref())),
-            _ => None,
+impl From<InnerKey<'_>> for OwnedInnerKey {
+    fn from(key: InnerKey<'_>) -> Self {
+        OwnedInnerKey {
+            inner: bytes::Bytes::copy_from_slice(key.deref()),
         }
     }
 }
 
-/// `TableExt` is used to make "table like" types (e.g. `TableCreate`,
-/// `FileMeta`, `SsTable`) comparable, and being able to check overlap with
-/// different types.
-pub trait TableExt: Sized {
-    fn smallest(&self) -> InnerKey<'_>;
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DataBound<'a> {
+    pub lower_bound: InnerKey<'a>,
+    pub upper_bound: InnerKey<'a>,
+    pub upper_inclusive: bool,
+}
 
-    fn biggest(&self) -> InnerKey<'_>;
-
-    /// Check whether the table overlaps with another one.
-    fn is_overlap_with<T: TableExt>(&self, other: &T) -> bool {
-        self.smallest() <= other.biggest() && other.smallest() <= self.biggest()
+impl<'a> DataBound<'a> {
+    pub fn new(
+        lower_bound: InnerKey<'a>,
+        upper_bound: InnerKey<'a>,
+        upper_inclusive: bool,
+    ) -> Self {
+        Self {
+            lower_bound,
+            upper_bound,
+            upper_inclusive,
+        }
     }
 
-    /// Find for the first one of `tables` that overlaps with the given table.
+    pub fn overlap_key(&self, key: InnerKey<'_>) -> bool {
+        self.lower_bound <= key && !self.less_than_key(key)
+    }
+
+    pub fn overlap_bound(&self, bound: DataBound<'_>) -> bool {
+        !self.less_than_key(bound.lower_bound) && !bound.less_than_key(self.lower_bound)
+    }
+
+    pub fn contains_bound(&self, other: DataBound<'_>) -> bool {
+        self.lower_bound <= other.lower_bound
+            && match other.upper_bound.cmp(&self.upper_bound) {
+                Ordering::Less => true,
+                Ordering::Equal => !other.upper_inclusive || self.upper_inclusive,
+                Ordering::Greater => false,
+            }
+    }
+
+    pub fn less_than_key(&self, key: InnerKey<'_>) -> bool {
+        match self.upper_bound.cmp(&key) {
+            Ordering::Less => true,
+            Ordering::Equal => !self.upper_inclusive,
+            Ordering::Greater => false,
+        }
+    }
+
+    /// Find for the first one of `data_sets` that overlaps with self.
     ///
     /// Pass `is_sorted` to `None` if it's not sure whether `tables` is sorted
     /// or not.
     ///
-    /// Caller should ensure that `tables` should have no overlapped tables.
-    fn find_overlap<T: TableExt>(&self, tables: &[T], is_sorted: bool) -> Option<usize> {
+    /// Caller should ensure that `data_sets` should have no overlapped bounds.
+    pub fn find_overlap<T: BoundedDataSet>(
+        &self,
+        data_sets: &[T],
+        is_sorted: bool,
+    ) -> Option<usize> {
         if is_sorted {
-            let (left, right) = get_tables_in_range(tables, self.smallest(), self.biggest());
+            let (left, right) = self.get_overlap_data_sets(data_sets);
             (left < right).then_some(left)
         } else {
-            linear_search_overlap(self, tables)
+            for (i, table) in data_sets.iter().enumerate() {
+                if self.overlap_bound(table.data_bound()) {
+                    return Some(i);
+                }
+            }
+            None
         }
     }
-}
 
-fn linear_search_overlap<T1: TableExt, T2: TableExt>(t: &T1, tables: &[T2]) -> Option<usize> {
-    for (i, table) in tables.iter().enumerate() {
-        if table.is_overlap_with(t) {
-            return Some(i);
-        }
+    pub fn get_overlap_data_sets<T: BoundedDataSet>(&self, data_sets: &[T]) -> (usize, usize) {
+        let left = search(data_sets.len(), |i| {
+            !data_sets[i].data_bound().less_than_key(self.lower_bound)
+        });
+        let right = search(data_sets.len(), |i| {
+            self.less_than_key(data_sets[i].lower_bound())
+        });
+        (left, right)
     }
-    None
 }
 
-pub fn get_tables_in_range<T: TableExt>(
-    tables: &[T],
-    start: InnerKey<'_>,
-    end: InnerKey<'_>,
-) -> (usize, usize) {
-    let left = search(tables.len(), |i| start <= tables[i].biggest());
-    let right = search(tables.len(), |i| end < tables[i].smallest());
-    (left, right)
-}
+/// `RangedDataSet` is used to get the bound of the data set.
+pub trait BoundedDataSet: Sized {
+    fn data_bound(&self) -> DataBound<'_>;
 
-impl TableExt for kvenginepb::TableCreate {
-    fn smallest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.get_smallest())
+    fn lower_bound(&self) -> InnerKey<'_> {
+        self.data_bound().lower_bound
     }
 
-    fn biggest(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.get_biggest())
+    fn overlap_bound(&self, bound: DataBound<'_>) -> bool {
+        self.data_bound().overlap_bound(bound)
+    }
+
+    fn contains_bound(&self, bound: DataBound<'_>) -> bool {
+        self.data_bound().contains_bound(bound)
+    }
+}
+
+impl BoundedDataSet for kvenginepb::TableCreate {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.get_smallest()),
+            InnerKey::from_inner_buf(self.get_biggest()),
+            true,
+        )
+    }
+}
+
+impl BoundedDataSet for kvenginepb::BlobCreate {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.get_smallest()),
+            InnerKey::from_inner_buf(self.get_biggest()),
+            true,
+        )
+    }
+}
+
+impl BoundedDataSet for kvenginepb::VectorIndexFile {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(
+            InnerKey::from_inner_buf(self.get_smallest()),
+            InnerKey::from_inner_buf(self.get_biggest()),
+            true,
+        )
     }
 }
 
@@ -690,7 +824,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_table_ext_is_overlap_with() {
+    fn test_data_bound_overlap() {
         let cases = vec![
             (
                 (1, 2), // t1,
@@ -713,13 +847,23 @@ mod tests {
         for (idx, (t1, t2, expected)) in cases.into_iter().enumerate() {
             let t1 = make_table(t1);
             let t2 = make_table(t2);
-            assert_eq!(t1.is_overlap_with(&t2), expected, "case {}", idx);
-            assert_eq!(t2.is_overlap_with(&t1), expected, "case {}", idx);
+            assert_eq!(
+                t1.data_bound().overlap_bound(t2.data_bound()),
+                expected,
+                "case {}",
+                idx
+            );
+            assert_eq!(
+                t2.data_bound().overlap_bound(t1.data_bound()),
+                expected,
+                "case {}",
+                idx
+            );
         }
     }
 
     #[test]
-    fn test_table_ext_search_overlap() {
+    fn test_data_bound_search_overlap() {
         let sorted_tables = vec![(1, 1), (2, 5), (10, 10), (20, 30)]
             .into_iter()
             .map(make_table)
@@ -757,13 +901,13 @@ mod tests {
         for (idx, (t, expect_sorted, expect_unsorted)) in cases.into_iter().enumerate() {
             let t = make_table(t);
             assert_eq!(
-                t.find_overlap(&sorted_tables, true),
+                t.data_bound().find_overlap(&sorted_tables, true),
                 expect_sorted,
                 "case {}",
                 idx
             );
             assert_eq!(
-                t.find_overlap(&unsorted_tables, false),
+                t.data_bound().find_overlap(&unsorted_tables, false),
                 expect_unsorted,
                 "case {}",
                 idx
@@ -783,24 +927,5 @@ mod tests {
         let buf = vec![128, 0, 255];
         let inner_key = InnerKey::from_inner_buf(&buf);
         assert_eq!(format!("{:?}", inner_key), "8000FF".to_string());
-    }
-
-    #[test]
-    fn test_no_prefix_key() {
-        let cases: Vec<(&[u8], Option<&[u8]>)> = vec![
-            (b"tkey1", Some(b"tkey1")),
-            (b"m0n0n", Some(b"m0n0n")),
-            (b"x123tkey1", Some(b"tkey1")),
-            (b"", None),
-            (b"a", None),
-            (b"r123", None),
-        ];
-
-        for (inner_key, expected) in cases {
-            let inner_key = InnerKey::from_inner_buf(inner_key);
-            let no_prefix = NoPrefixKey::from_inner_key(&inner_key);
-            let expected = expected.map(|x| NoPrefixKey(x));
-            assert_eq!(no_prefix, expected);
-        }
     }
 }

@@ -12,30 +12,32 @@ use std::{
     },
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
-use moka::sync::SegmentedCache;
 use rand::Rng;
 use slog_global::*;
-use tikv_util::codec::number::U64_SIZE;
+use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
+    context::{IaCtx, SnapCtx},
+    ia::ia_file::IaFile,
     limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFile, SchemaFile},
+        columnar::{
+            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, UNSPECIFIED_STORAGE_CLASS,
+        },
         file::InMemFile,
-        get_tables_in_range,
         memtable::{self, CfTable},
         search,
-        sstable::{BlockCacheKey, L0Table, SsTable},
-        InnerKey, TableExt, TxnFile,
+        sstable::{L0Table, SsTable},
+        vector_index::VectorIndexes,
+        BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
     },
-    txn_chunk_manager::TxnChunkManager,
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
@@ -46,15 +48,17 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
+    pub(crate) storage_class: u8,
 }
 
 impl ShardPendingOperations {
-    fn new(inner_key_off: usize) -> Self {
+    fn new(keyspace_id: u32) -> Self {
         Self {
-            del_prefixes: Arc::new(DeletePrefixes::new_with_inner_key_off(inner_key_off)),
+            del_prefixes: Arc::new(DeletePrefixes::new_with_keyspace_id(keyspace_id)),
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: false,
+            storage_class: UNSPECIFIED_STORAGE_CLASS,
         }
     }
 }
@@ -109,6 +113,8 @@ pub struct Shard {
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
     pub(crate) outdated_schema_ver: AtomicI64,
+
+    is_sync: bool,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -131,6 +137,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const ENCRYPTION_KEY: &str = "_encryption";
+pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
 // `ShardMeta.data_sequence` consistent with `TERM_KEY`.
@@ -158,7 +165,6 @@ pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
 pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
-pub(crate) const NEW_DATA_UPDATE_COUNTER: u64 = 1;
 
 const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
@@ -190,7 +196,7 @@ impl Shard {
             ver,
             range: range.clone(),
             parent_id: 0,
-            pending_ops: RwLock::new(ShardPendingOperations::new(range.inner_key_off)),
+            pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
             data: RwLock::new(ShardData::new_empty(range, limiter)),
             opt,
             active: Default::default(),
@@ -212,11 +218,12 @@ impl Shard {
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
+            is_sync: true,
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
             if let Some(val) = get_shard_property(DEL_PREFIXES_KEY, props) {
-                let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.inner_key_off);
+                let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.keyspace_id);
                 del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
                 pending_ops.del_prefixes = Arc::new(del_prefixes);
             }
@@ -234,6 +241,13 @@ impl Shard {
             if let Some(val) = get_shard_property(MANUAL_MAJOR_COMPACTION, props) {
                 if !val.is_empty() {
                     pending_ops.manual_major_compaction = true;
+                }
+            }
+            if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
+                if !val.is_empty() {
+                    pending_ops.storage_class = val[0];
+                } else {
+                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS
                 }
             }
         }
@@ -275,18 +289,15 @@ impl Shard {
 
     pub async fn from_change_set(
         tag: String,
-        dfs: Arc<dyn dfs::Dfs>,
+        ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
         ignore_lock: bool,
-        master_key: &MasterKey,
-        block_cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
-        schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-        txn_chunk_manager: TxnChunkManager,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
-        let mut txn_file_refs: Vec<TxnFileRef> = vec![];
+        let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
+        let mut is_sync = true;
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
@@ -302,7 +313,7 @@ impl Shard {
                 ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
             for columnar in snap.get_columnar_creates() {
-                ids.insert(columnar.id, FileMeta::from_table(columnar));
+                ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
             }
             if snap.has_schema_meta() {
                 ids.insert(
@@ -311,82 +322,83 @@ impl Shard {
                 );
             }
             if !ignore_lock {
-                txn_file_refs = collect_snap_lock_txn_file_refs(snap);
+                lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
+            box_try!(
+                get_shard_property(ENCRYPTION_KEY, snap.get_properties())
+                    .map(|v| ctx.master_key.decrypt_encryption_key(&v))
+                    .transpose()
+            )
         } else {
             None
         };
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
-        let runtime = dfs.get_runtime();
+        let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in &ids {
-            if fm.is_schema_file() && schema_files.is_some() {
-                if let Some(schema_file) = schema_files.as_ref().unwrap().get(&id) {
+            if fm.is_schema_file() && ctx.schema_files.is_some() {
+                if let Some(schema_file) = ctx.schema_files.as_ref().unwrap().get(&id) {
                     cs.set_schema_file(Some(schema_file.clone()));
                     continue;
                 }
             }
+
+            let fs = ctx.dfs.clone();
             let tx = result_tx.clone();
-            if id == 0 {
-                tx.send(Ok((0, FileMeta::default(), None))).unwrap();
+            let fm = fm.clone();
+            let tag = tag.clone();
+            let ia_ctx = if fm.can_use_ia() {
+                ctx.ia_ctx.clone()
             } else {
-                let fs = dfs.clone();
-                let tx = result_tx.clone();
-                let fm = fm.clone();
-                let tag = tag.clone();
-                runtime.spawn(async move {
-                    let res = fs.read_file(id, opts.with_type(fm.file_type)).await;
-                    if tx.send(res.map(|data| (id, fm, Some(data)))).is_err() {
-                        error!("failed to send result"; "tag" => tag, "file_id" => id);
-                    }
-                });
-            }
+                IaCtx::Disabled
+            };
+            runtime.spawn(async move {
+                let res = match ia_ctx {
+                    IaCtx::Disabled => fs
+                        .read_file(id, opts.with_type(fm.file_type))
+                        .await
+                        .map(|data| (data, None))
+                        .map_err(|err| err.into()),
+                    IaCtx::Enabled(ia_mgr, data_dir) => IaFile::prepare_table_meta(
+                        id,
+                        fm.file_type,
+                        fm.table_meta_off as u64,
+                        data_dir.deref(),
+                        fs.as_ref(),
+                    )
+                    .await
+                    .map(|data| (data, Some(ia_mgr)))
+                    .map_err(|err| err.into()),
+                };
+                if let Err(err) = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr))) {
+                    error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
+                }
+            });
             msg_count += 1;
         }
-        let mut errors = vec![];
+        let mut errors: Vec<Error> = vec![];
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
-                Ok((id, _, None)) => {
-                    assert_eq!(id, 0);
-                }
-                Ok((id, fm, Some(data))) => {
-                    assert!(id != 0);
-                    let file = InMemFile::new(id, data);
-                    if fm.is_columnar_file() {
-                        let columnar_file = ColumnarFile::open(Arc::new(file)).unwrap();
-                        cs.col_files.insert(id, columnar_file);
-                    } else if fm.is_schema_file() {
-                        let schema_file = SchemaFile::open(Arc::new(file)).unwrap();
-                        cs.schema_file = Some(schema_file.clone());
-                        if let Some(schema_files) = schema_files.as_ref() {
-                            schema_files.insert(id, schema_file);
-                        }
-                    } else if fm.is_blob_file() {
-                        let blob_table = BlobTable::new(Arc::new(file)).unwrap();
-                        cs.blob_tables.insert(id, blob_table);
-                    } else if fm.get_level() == 0 {
-                        let l0_table = L0Table::new(
-                            Arc::new(file),
-                            block_cache.clone(),
-                            ignore_lock,
-                            encryption_key.clone(),
-                        )
-                        .unwrap();
-                        if let Some(l0_table) = l0_table {
-                            cs.l0_tables.insert(id, l0_table);
-                        }
+                Ok((id, fm, data, ia_mgr)) => {
+                    let file = if let Some(ia_mgr) = ia_mgr {
+                        is_sync = false;
+                        let table_meta_file = Arc::new(InMemFile::new(id, data));
+                        Arc::new(IaFile::open(id, fm.file_type, table_meta_file, ia_mgr)?) as _
                     } else {
-                        let ln_table = SsTable::new(
-                            Arc::new(file),
-                            block_cache.clone(),
-                            fm.get_level() == 1,
-                            encryption_key.clone(),
-                        )
-                        .unwrap();
-                        cs.ln_tables.insert(id, ln_table);
+                        Arc::new(InMemFile::new(id, data)) as _
+                    };
+                    cs.add_file(
+                        id,
+                        file,
+                        &fm,
+                        ctx.block_cache.clone(),
+                        encryption_key.clone(),
+                    )?;
+                    if fm.is_schema_file() {
+                        if let Some(schema_files) = ctx.schema_files.as_ref() {
+                            schema_files.insert(id, cs.get_schema_file().unwrap());
+                        }
                     }
                 }
                 Err(err) => {
@@ -396,41 +408,40 @@ impl Shard {
             }
         }
         if !errors.is_empty() {
-            panic!("errors is not empty: {:?}", errors);
+            return Err(box_err!("errors is not empty: {:?}", errors));
         }
 
-        if !txn_file_refs.is_empty() {
-            let lock_txn_files = txn_chunk_manager
-                .load_txn_files_from_refs_async(
-                    cs.shard_id,
-                    cs.shard_ver,
-                    &txn_file_refs,
-                    encryption_key,
-                )
-                .await
-                .unwrap();
-            cs.lock_txn_files = lock_txn_files;
+        // Load lock_txn_files:
+        if !lock_txn_file_refs.is_empty() {
+            let worker_pool = ctx.txn_chunk_manager.worker_pool().clone();
+            let shard_id = cs.shard_id;
+            let shard_ver = cs.shard_ver;
+            let txn_chunk_manager = ctx.txn_chunk_manager.clone();
+            cs.lock_txn_files = box_try!(
+                worker_pool
+                    .spawn_blocking(move || {
+                        txn_chunk_manager.load_txn_files_from_refs(
+                            shard_id,
+                            shard_ver,
+                            &lock_txn_file_refs,
+                            encryption_key,
+                        )
+                    })
+                    .await
+                    .unwrap()
+            );
         }
 
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), master_key);
-        let (l0s, blob_tbls, scfs, lock_txn_files, col_levels) =
-            create_snapshot_tables(cs.get_snapshot(), &cs, ignore_lock);
-        let data = ShardData::new(
-            shard.range.clone(),
-            mem_tbls,
-            l0s,
-            Arc::new(blob_tbls),
-            scfs,
-            HashMap::new(),
-            lock_txn_files,
-            RegionLimiter::new((&shard.opt.flow_control).into()), // Note: limiter is disabled here
-            NEW_DATA_UPDATE_COUNTER,
-            cs.schema_file.clone(),
-            col_levels,
-        );
+        let mut shard =
+            Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), &ctx.master_key);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock);
+        builder.set_schema_file(cs.schema_file.clone());
         shard.id = cs.shard_id;
-        shard.set_data(data);
-        shard
+        shard.is_sync = is_sync;
+        shard.set_data(builder.build());
+        Ok(shard)
     }
 
     pub fn get_cf_total_size(&self, cf: usize) -> u64 {
@@ -516,10 +527,10 @@ impl Shard {
         let mut pending_ops = self.pending_ops.write().unwrap();
         if val.is_empty() {
             pending_ops.del_prefixes =
-                Arc::new(DeletePrefixes::new_with_inner_key_off(self.inner_key_off));
+                Arc::new(DeletePrefixes::new_with_keyspace_id(self.keyspace_id));
             return;
         }
-        let mut del_prefixes = DeletePrefixes::unmarshal(val, self.inner_key_off);
+        let mut del_prefixes = DeletePrefixes::unmarshal(val, self.keyspace_id);
         del_prefixes.schedule_at = self.gen_rand_schedule_del_range_time();
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
@@ -567,14 +578,14 @@ impl Shard {
             return None;
         }
         let split_idx = candidate_keys.len() * 2 / 3;
-        Some(self.to_outer_key(candidate_keys[split_idx].chunk()))
+        Some(self.to_outer_key(candidate_keys[split_idx].as_ref()))
     }
 
-    fn to_outer_key(&self, inner_key: &[u8]) -> Bytes {
-        [self.key_prefix(), inner_key].concat().into()
+    fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Bytes {
+        [self.keyspace_prefix(), inner_key.deref()].concat().into()
     }
 
-    fn get_candidate_inner_keys(&self) -> Vec<Bytes> {
+    fn get_candidate_inner_keys(&self) -> Vec<OwnedInnerKey> {
         let data = self.get_data();
         let mut ln_tables = 0;
         data.for_each_level(|_, lvl| {
@@ -589,7 +600,7 @@ impl Shard {
                 for tbl in lvl.tables.iter() {
                     if tbl.smallest() > data.inner_start() {
                         // table smallest must be less than inner_end or it will not be included.
-                        candidate_inner_keys.push(tbl.clone_smallest())
+                        candidate_inner_keys.push(OwnedInnerKey::new(tbl.clone_smallest()));
                     }
                 }
             }
@@ -609,9 +620,9 @@ impl Shard {
                         continue;
                     }
                     for i in (step..idx.num_blocks()).step_by(step) {
-                        let sample_key = idx.block_key(i);
-                        if sample_key.chunk() > data.inner_start().deref()
-                            && sample_key.chunk() < data.inner_end().deref()
+                        let sample_key = idx.clone_block_key(i);
+                        if sample_key.as_ref() > data.inner_start()
+                            && sample_key.as_ref() < data.inner_end()
                         {
                             candidate_inner_keys.push(sample_key);
                         }
@@ -619,7 +630,7 @@ impl Shard {
                 }
             }
         }
-        candidate_inner_keys.sort_unstable();
+        candidate_inner_keys.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
         candidate_inner_keys
     }
 
@@ -636,25 +647,12 @@ impl Shard {
         let mut split_keys = Vec::with_capacity(count - 1);
         let mut key_idx = steps[0];
         for step in steps.into_iter().skip(1) {
-            let split_key = self.to_outer_key(candidate_inner_keys[key_idx].chunk());
+            let split_key = self.to_outer_key(candidate_inner_keys[key_idx].as_ref());
             split_keys.push(split_key);
             key_idx += step;
         }
         split_keys.dedup();
         Some(split_keys)
-    }
-
-    pub(crate) fn overlap_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
-        self.inner_start() <= biggest && smallest < self.inner_end()
-    }
-
-    pub(crate) fn cover_full_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
-        self.inner_start() <= smallest && biggest < self.inner_end()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn overlap_key(&self, inner_key: InnerKey<'_>) -> bool {
-        self.inner_start() <= inner_key && inner_key < self.inner_end()
     }
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
@@ -684,6 +682,14 @@ impl Shard {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.manual_major_compaction = !val.is_empty();
             }
+            STORAGE_CLASS_KEY => {
+                let mut pending_ops = self.pending_ops.write().unwrap();
+                if !val.is_empty() {
+                    pending_ops.storage_class = val[0];
+                } else {
+                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS;
+                }
+            }
             _ => {}
         }
     }
@@ -698,7 +704,17 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        data.get_all_files()
+        let mut files = data.get_all_sst_files();
+        files.extend(data.get_txn_chunks());
+        files.extend(data.get_all_col_files());
+        files.extend(data.get_all_vec_idx_files());
+        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
+        files
+    }
+
+    pub fn get_all_sst_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_sst_files()
     }
 
     pub fn get_txn_chunks(&self) -> Vec<u64> {
@@ -708,14 +724,12 @@ impl Shard {
 
     pub fn get_all_col_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut col_ids = vec![];
-        data.for_each_columnar_level(|cl| {
-            for tbl in cl.files.iter() {
-                col_ids.push(tbl.id());
-            }
-            false
-        });
-        col_ids
+        data.get_all_col_files()
+    }
+
+    pub fn get_all_vec_idx_files(&self) -> Vec<u64> {
+        let data = self.get_data();
+        data.get_all_vec_idx_files()
     }
 
     #[inline]
@@ -726,9 +740,7 @@ impl Shard {
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
-            if old_mem_tbl.is_force_switch()
-                || old_mem_tbl.has_data_in_range(self.inner_start(), self.inner_end())
-            {
+            if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
                 new_mem_tbls.push(old_mem_tbl.new_split());
             }
         }
@@ -798,8 +810,8 @@ impl Shard {
         // No memtable contains data covered by deleted prefixes.
         && !shard_data.mem_tbls.iter().any(|mem_tbl| {
             del_prefixes
-                .inner_delete_ranges()
-                .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
+                .inner_delete_bounds()
+                .any(|bound| mem_tbl.has_data_in_bound(bound))
         })
     }
 
@@ -828,7 +840,7 @@ impl Shard {
         } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
-        } else if pending_ops.manual_major_compaction {
+        } else if pending_ops.manual_major_compaction && !data.has_unconverted_l0s() {
             // Set major compaction priority to 2.0 to make it less likely to be picked up
             // when there are other shards waiting to be compacted.
             *self.compaction_priority.write().unwrap() =
@@ -859,7 +871,8 @@ impl Shard {
                     in_use_blob_size as f64 / total_blob_size as f64
                 }
             };
-            if blob_table_utilization < self.opt.blob_table_gc_ratio {
+            if blob_table_utilization < self.opt.blob_table_gc_ratio && !data.has_unconverted_l0s()
+            {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::Major { score: f64::MAX });
                 return;
@@ -906,8 +919,9 @@ impl Shard {
             let num_tbl_score = data.l0_tbls.len() as f64 / 4.0;
             score = size_score * 0.6 + num_tbl_score * 0.4;
         }
+        let shard_bound = data.data_bound();
         for l0 in &data.l0_tbls {
-            if !data.cover_full_table(l0.smallest(), l0.biggest()) {
+            if !shard_bound.contains_bound(l0.data_bound()) {
                 // set highest priority for newly split L0.
                 score += 2.0;
                 let mut lock = self.compaction_priority.write().unwrap();
@@ -928,7 +942,7 @@ impl Shard {
                 }
             }
         }
-        let priority = if score > 1.0 {
+        let mut priority = if score > 1.0 {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 { score }
             } else {
@@ -945,18 +959,24 @@ impl Shard {
                 data.get_columnar_level_stats(0).columnar_size as f64 / self.opt.base_size as f64;
             let col_l1_score = data.get_columnar_level_stats(1).columnar_size as f64
                 / (10 * self.opt.base_size) as f64;
-            if data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
-                || (col_l0_score >= col_l1_score && col_l0_score > 1.0)
+            if data.schema_file.is_some()
+                && (data.get_col_table_counts(0) > MAX_COL_L0_FILE_COUNTS
+                    || (col_l0_score >= col_l1_score && col_l0_score > 1.0))
             {
                 Some(CompactionPriority::ColumnarL0 {
                     score: col_l0_score,
                 })
-            } else if data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
-                || (col_l0_score < col_l1_score && col_l1_score > 1.0)
+            } else if data.schema_file.is_some()
+                && (data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
+                    || (col_l0_score < col_l1_score && col_l1_score > 1.0))
             {
-                Some(CompactionPriority::ColumnarL1 {
-                    score: col_l1_score,
-                })
+                if let Some(priority) = Self::maybe_override_by_vector_index(&data) {
+                    Some(priority)
+                } else {
+                    Some(CompactionPriority::ColumnarL1 {
+                        score: col_l1_score,
+                    })
+                }
             } else {
                 let handle_priority_none = || -> Option<CompactionPriority> {
                     if !data.l0_tbls.is_empty() {
@@ -970,8 +990,102 @@ impl Shard {
                 handle_priority_none()
             }
         };
+        if priority.is_none() {
+            // Only build vector index when there is no other compaction task.
+            priority = self.get_vector_index_priority(&data);
+        }
         let mut lock = self.compaction_priority.write().unwrap();
         *lock = priority;
+    }
+
+    // To prevent L1 columnar compaction invalidate existing vector index, we
+    // replace the L1 columnar compaction with update vector index.
+    fn maybe_override_by_vector_index(data: &ShardData) -> Option<CompactionPriority> {
+        if !data.vector_indexes.is_empty() {
+            let first_l1_columnar = data.col_levels.levels[1].files.first().unwrap();
+            let l2_snap_after_compaction = first_l1_columnar.get_l0_version().unwrap();
+            for vec_idx in data.vector_indexes.get_all() {
+                if vec_idx.snap_version() < l2_snap_after_compaction {
+                    return Some(CompactionPriority::UpdateVectorIndex {
+                        score: 2.0,
+                        table_id: vec_idx.table_id,
+                        index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
+                        rebuild: false,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn get_vector_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+        if self.get_columnar_snap_version() == 0 {
+            return None;
+        }
+        let schema_file = data.schema_file.as_ref()?;
+        let schemas = schema_file.get_vector_index_schemas();
+        let mut priority = None;
+        let mut max_score = 1.0;
+        for schema in &schemas {
+            for vec_idx in &schema.vector_indexes {
+                let (score, rebuild) = self.vector_index_score(data, schema.table_id, vec_idx);
+                if score > max_score {
+                    max_score = score;
+                    priority = Some(CompactionPriority::UpdateVectorIndex {
+                        score,
+                        table_id: schema.table_id,
+                        index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
+                        rebuild,
+                    });
+                }
+            }
+        }
+        priority
+    }
+
+    fn vector_index_score(
+        &self,
+        data: &ShardData,
+        table_id: i64,
+        vec_idx: &VectorIndexDef,
+    ) -> (f64, bool) {
+        let snap_version = if let Some(vec_idx) =
+            data.vector_indexes
+                .get(table_id, vec_idx.index_id, vec_idx.col_id)
+        {
+            if vec_idx.files.len() >= self.opt.vector_index_build_options.rebuild_file_count {
+                return (1.1, true);
+            }
+            vec_idx.files.first().unwrap().snap_version()
+        } else {
+            0
+        };
+        let mut total_row_count = 0usize;
+        for col_level in &data.col_levels.levels {
+            if col_level.level == 2 && snap_version > 0 {
+                // The level 2 columnar files are already included in vector index.
+                continue;
+            }
+            for file in &col_level.files {
+                if !file.has_table(table_id) {
+                    continue;
+                }
+                if snap_version > 0 && file.get_l0_version().unwrap_or_default() <= snap_version {
+                    continue;
+                }
+                let tbl_meta = file.get_table(table_id);
+                let (_, row_count) = tbl_meta.handle_column.pack_offsets.end_offset();
+                total_row_count += row_count as usize;
+            }
+        }
+        let total_size = total_row_count * vec_idx.dimension * 4;
+        if total_size < self.opt.vector_index_build_options.delta_size {
+            // We don't need to build vector index for small number of vectors.
+            return (0.0, false);
+        }
+        (1.1, snap_version == 0)
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -1006,7 +1120,8 @@ impl Shard {
 
         let write_entries = self.entries_write_cf.load(Ordering::Relaxed);
         let tombs_ratio = tombs as f64 / write_entries as f64;
-        if tombs_ratio >= self.opt.compaction_tombs_ratio {
+        if tombs_ratio >= self.opt.compaction_tombs_ratio && !self.get_data().has_unconverted_l0s()
+        {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
                 return false;
@@ -1048,10 +1163,6 @@ impl Shard {
         SnapAccess::new(self)
     }
 
-    pub fn get_schema_file(&self) -> Option<SchemaFile> {
-        self.data.read().unwrap().schema_file.clone()
-    }
-
     pub fn get_writable_mem_table_size(&self) -> u64 {
         let guard = self.data.read().unwrap();
         guard.mem_tbls[0].size()
@@ -1077,12 +1188,28 @@ impl Shard {
         self.pending_ops.read().unwrap().manual_major_compaction
     }
 
+    pub fn get_storage_class(&self) -> u8 {
+        self.pending_ops.read().unwrap().storage_class
+    }
+
     pub fn data_all_persisted(&self) -> bool {
-        self.data.read().unwrap().all_presisted()
+        self.data.read().unwrap().all_persisted()
     }
 
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
+    }
+
+    pub fn get_schema_file(&self) -> Option<SchemaFile> {
+        self.data.read().unwrap().schema_file.clone()
+    }
+
+    pub fn has_unconverted_l0s(&self) -> bool {
+        self.get_data().has_unconverted_l0s()
+    }
+
+    pub fn has_vector_index(&self) -> bool {
+        !self.get_data().vector_indexes.is_empty()
     }
 
     pub(crate) fn ready_to_compact(&self) -> bool {
@@ -1108,33 +1235,15 @@ impl Shard {
             "mem-tables" => ?mem_tbl_vers,
             "lock_txn_files" => ?lock_txn_files.iter().map(|x| x.start_ts()).collect::<Vec<_>>(),
             "properties" => ?self.properties.multi_get(PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY));
-        let new_data = ShardData::new(
-            shard_data.range.clone(),
-            mem_tbls,
-            shard_data.l0_tbls.clone(),
-            shard_data.blob_tbl_map.clone(),
-            shard_data.cfs.clone(),
-            shard_data.unloaded_tbls.clone(),
-            lock_txn_files,
-            shard_data.limiter.clone(),
-            shard_data.update_counter + 1,
-            shard_data.schema_file.clone(),
-            shard_data.col_levels.clone(),
-        );
-        self.set_data(new_data);
+        let mut builder = ShardDataBuilder::new(shard_data);
+        builder.set_mem_tbls(mem_tbls);
+        builder.set_lock_txn_files(lock_txn_files);
+        self.set_data(builder.build());
     }
 
-    pub(crate) fn inner_start(&self) -> InnerKey<'_> {
-        InnerKey::from_outer_key(&self.outer_start, self.inner_key_off)
-    }
-
-    pub(crate) fn inner_end(&self) -> InnerKey<'_> {
-        InnerKey::from_outer_end_key(&self.outer_end, self.inner_key_off)
-    }
-
-    pub(crate) fn key_prefix(&self) -> &[u8] {
-        if self.inner_key_off > 0 {
-            return &self.outer_start[0..self.inner_key_off];
+    pub(crate) fn keyspace_prefix(&self) -> &[u8] {
+        if self.keyspace_id > 0 {
+            return &self.outer_start[0..KEYSPACE_PREFIX_LEN];
         }
         &[]
     }
@@ -1157,7 +1266,7 @@ impl Shard {
             let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
             prop.clear_finished(version);
             self.set_property(TXN_FILE_REF, &prop.marshall());
-            info!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
+            debug!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
         }
     }
 
@@ -1167,6 +1276,121 @@ impl Shard {
 
     pub(crate) fn set_outdated_schema_ver(&self, ver: i64) {
         self.outdated_schema_ver.store(ver, Ordering::Release);
+    }
+
+    pub(crate) fn is_sync(&self) -> bool {
+        self.is_sync
+    }
+}
+
+impl BoundedDataSet for Shard {
+    fn data_bound(&self) -> DataBound<'_> {
+        self.range.data_bound()
+    }
+}
+
+pub(crate) struct ShardDataBuilder {
+    old: ShardData,
+    range: Option<ShardRange>,
+    mem_tbls: Option<Vec<CfTable>>,
+    l0_tbls: Option<Vec<L0Table>>,
+    cfs: Option<[ShardCf; 3]>,
+    unloaded_tbls: Option<HashMap<u64, FileMeta>>,
+    blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
+    lock_txn_files: Option<Vec<TxnFile>>,
+    schema_file: Option<Option<SchemaFile>>,
+    columnar_levels: Option<ColumnarLevels>,
+    vector_indexes: Option<VectorIndexes>,
+}
+
+impl ShardDataBuilder {
+    pub(crate) fn new(old: ShardData) -> Self {
+        Self {
+            old,
+            range: None,
+            mem_tbls: None,
+            l0_tbls: None,
+            cfs: None,
+            unloaded_tbls: None,
+            blob_tbls: None,
+            lock_txn_files: None,
+            schema_file: None,
+            columnar_levels: None,
+            vector_indexes: None,
+        }
+    }
+
+    pub(crate) fn set_range(&mut self, range: ShardRange) {
+        self.range = Some(range);
+    }
+
+    pub(crate) fn set_mem_tbls(&mut self, mem_tbls: Vec<CfTable>) {
+        self.mem_tbls = Some(mem_tbls);
+    }
+
+    pub(crate) fn set_l0_tbls(&mut self, l0_tbls: Vec<L0Table>) {
+        self.l0_tbls = Some(l0_tbls);
+    }
+
+    pub(crate) fn set_cfs(&mut self, cfs: [ShardCf; 3]) {
+        self.cfs = Some(cfs);
+    }
+
+    pub(crate) fn set_unloaded_tbls(&mut self, unloaded_tbls: HashMap<u64, FileMeta>) {
+        self.unloaded_tbls = Some(unloaded_tbls);
+    }
+
+    pub(crate) fn set_blob_tbls(&mut self, blob_tbls: HashMap<u64, BlobTable>) {
+        self.blob_tbls = Some(Arc::new(blob_tbls));
+    }
+
+    pub(crate) fn set_lock_txn_files(&mut self, lock_txn_files: Vec<TxnFile>) {
+        self.lock_txn_files = Some(lock_txn_files);
+    }
+
+    pub(crate) fn set_schema_file(&mut self, schema_file: Option<SchemaFile>) {
+        self.schema_file = Some(schema_file);
+    }
+
+    pub(crate) fn set_columnar_levels(&mut self, columnar_levels: ColumnarLevels) {
+        self.columnar_levels = Some(columnar_levels);
+    }
+
+    pub(crate) fn set_vector_indexes(&mut self, vector_indexes: VectorIndexes) {
+        self.vector_indexes = Some(vector_indexes);
+    }
+
+    pub(crate) fn build(mut self) -> ShardData {
+        ShardData::new(
+            self.range.take().unwrap_or_else(|| self.old.range.clone()),
+            self.mem_tbls
+                .take()
+                .unwrap_or_else(|| self.old.mem_tbls.clone()),
+            self.l0_tbls
+                .take()
+                .unwrap_or_else(|| self.old.l0_tbls.clone()),
+            self.blob_tbls
+                .take()
+                .unwrap_or_else(|| self.old.blob_tbl_map.clone()),
+            self.cfs.take().unwrap_or_else(|| self.old.cfs.clone()),
+            self.unloaded_tbls
+                .take()
+                .unwrap_or_else(|| self.old.unloaded_tbls.clone()),
+            self.lock_txn_files
+                .take()
+                .unwrap_or_else(|| self.old.lock_txn_files.clone()),
+            self.old.limiter.clone(),
+            self.old.update_counter + 1,
+            self.schema_file
+                .take()
+                .unwrap_or_else(|| self.old.schema_file.clone()),
+            self.columnar_levels
+                .take()
+                .unwrap_or_else(|| self.old.col_levels.clone()),
+            self.vector_indexes
+                .take()
+                .unwrap_or_else(|| self.old.vector_indexes.clone()),
+        )
     }
 }
 
@@ -1179,8 +1403,9 @@ impl fmt::Debug for ShardData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardData")
             .field("range", &self.range)
-            .field("files", &self.get_all_files())
+            .field("sst_files", &self.get_all_sst_files())
             .field("txn_chunks", &self.get_txn_chunks())
+            .field("columnar_files", &self.get_all_columnar_files())
             .field("mem_table_max_ts", &self.get_mem_table_max_ts())
             .field("mem_table_size", &self.get_mem_table_size())
             .field("l0_total_size", &self.get_l0_total_size())
@@ -1198,6 +1423,12 @@ impl Deref for ShardData {
     }
 }
 
+impl BoundedDataSet for ShardData {
+    fn data_bound(&self) -> DataBound<'_> {
+        self.range.data_bound()
+    }
+}
+
 impl ShardData {
     pub(crate) fn new_empty(shard_range: ShardRange, limiter: RegionLimiter) -> Self {
         Self::new(
@@ -1212,6 +1443,7 @@ impl ShardData {
             INITIAL_UPDATE_COUNTER,
             None,
             ColumnarLevels::new(),
+            VectorIndexes::default(),
         )
     }
 
@@ -1227,6 +1459,7 @@ impl ShardData {
         update_counter: u64,
         schema_file: Option<SchemaFile>,
         col_levels: ColumnarLevels,
+        vector_indexes: VectorIndexes,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -1243,6 +1476,7 @@ impl ShardData {
                 update_counter,
                 schema_file,
                 col_levels,
+                vector_indexes,
             }),
         }
     }
@@ -1259,8 +1493,9 @@ pub(crate) struct ShardDataCore {
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
     pub limiter: RegionLimiter,
     pub update_counter: u64,
-    pub schema_file: Option<SchemaFile>,
+    pub(crate) schema_file: Option<SchemaFile>,
     pub(crate) col_levels: ColumnarLevels,
+    pub(crate) vector_indexes: VectorIndexes,
 }
 
 impl Deref for ShardDataCore {
@@ -1280,7 +1515,7 @@ impl ShardDataCore {
         &self.cfs[cf]
     }
 
-    pub(crate) fn get_all_files(&self) -> Vec<u64> {
+    pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let mut files = Vec::new();
         for l0 in &self.l0_tbls {
             files.push(l0.id());
@@ -1311,6 +1546,27 @@ impl ShardDataCore {
         }
         files.sort_unstable();
         files
+    }
+
+    pub(crate) fn get_all_col_files(&self) -> Vec<u64> {
+        let mut col_ids = vec![];
+        self.for_each_columnar_level(|cl| {
+            for tbl in cl.files.iter() {
+                col_ids.push(tbl.id());
+            }
+            false
+        });
+        col_ids
+    }
+
+    pub(crate) fn get_all_vec_idx_files(&self) -> Vec<u64> {
+        let mut vec_idx_file_ids = vec![];
+        for vec_idx in self.vector_indexes.get_all() {
+            for file in &vec_idx.files {
+                vec_idx_file_ids.push(file.file_id())
+            }
+        }
+        vec_idx_file_ids
     }
 
     #[inline]
@@ -1353,6 +1609,17 @@ impl ShardDataCore {
         self.col_levels.levels[level].files.len()
     }
 
+    pub(crate) fn get_all_columnar_files(&self) -> Vec<u64> {
+        let mut files = Vec::new();
+        for cl in self.col_levels.levels.iter() {
+            for f in cl.files.iter() {
+                files.push(f.id());
+            }
+        }
+        files.sort_unstable();
+        files
+    }
+
     // Return (max_ts).
     pub(crate) fn get_mem_table_max_ts(&self) -> u64 {
         let mut max_ts = 0;
@@ -1373,7 +1640,7 @@ impl ShardDataCore {
     pub(crate) fn get_l0_stats(&self) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
         self.l0_tbls.iter().for_each(|l0| {
-            if self.cover_full_table(l0.smallest(), l0.biggest()) {
+            if self.data_bound().contains_bound(l0.data_bound()) {
                 stats.data_size += l0.size();
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
@@ -1429,14 +1696,10 @@ impl ShardDataCore {
 
     fn is_over_bound_table(&self, level: &LevelHandler, i: usize, tbl: &SsTable) -> bool {
         let is_bound = i == 0 || i == level.tables.len() - 1;
-        is_bound && !self.cover_full_table(tbl.smallest(), tbl.biggest())
+        is_bound && !self.data_bound().contains_bound(tbl.data_bound())
     }
 
-    pub(crate) fn cover_full_table(&self, smallest: InnerKey<'_>, biggest: InnerKey<'_>) -> bool {
-        self.inner_start() <= smallest && biggest < self.inner_end()
-    }
-
-    pub fn all_presisted(&self) -> bool {
+    pub fn all_persisted(&self) -> bool {
         self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
     }
 
@@ -1453,15 +1716,25 @@ impl ShardDataCore {
     }
 
     pub(crate) fn has_file_over_bound_data(&self) -> bool {
+        let shard_bound = self.data_bound();
         for l0 in &self.l0_tbls {
-            if l0.smallest() < self.inner_start() || l0.biggest() >= self.inner_end() {
+            if !shard_bound.contains_bound(l0.data_bound()) {
                 return true;
             }
         }
         for cf in 0..NUM_CFS {
             let scf = &self.cfs[cf];
             for level in &scf.levels {
-                if level.has_over_bound_data(self.inner_start(), self.inner_end()) {
+                if let Some(level_bound) = level.get_data_bound() {
+                    if !shard_bound.contains_bound(level_bound) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for cl in &self.col_levels.levels {
+            for col_file in &cl.files {
+                if !shard_bound.contains_bound(col_file.data_bound()) {
                     return true;
                 }
             }
@@ -1498,86 +1771,17 @@ impl ShardDataCore {
                 .iter()
                 .any(|l| !l.tables.is_empty())
     }
-}
 
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct ShardDataBuilder {
-    range: ShardRange,
-    mem_tbls: Vec<memtable::CfTable>,
-    l0_tbls: Vec<L0Table>,
-    blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
-    cfs: Option<[ShardCf; 3]>,
-    unloaded_tbls: HashMap<u64, FileMeta>,
-    lock_txn_files: Vec<TxnFile>,
-    limiter: Option<RegionLimiter>,
-    update_counter: Option<u64>,
-    schema_file: Option<SchemaFile>,
-    col_levels: Option<ColumnarLevels>,
-}
-
-#[cfg(test)]
-impl ShardDataBuilder {
-    pub fn new(range: ShardRange) -> Self {
-        Self {
-            range,
-            ..Default::default()
-        }
+    pub fn get_unconverted_l0s(&self) -> Vec<u64> {
+        self.col_levels
+            .unconverted_l0s
+            .iter()
+            .map(|l0| l0.id())
+            .collect()
     }
 
-    pub fn from_data(data: ShardData) -> Self {
-        Self {
-            range: data.range.clone(),
-            mem_tbls: data.mem_tbls.clone(),
-            l0_tbls: data.l0_tbls.clone(),
-            blob_tbl_map: data.blob_tbl_map.clone(),
-            cfs: Some(data.cfs.clone()),
-            unloaded_tbls: data.unloaded_tbls.clone(),
-            lock_txn_files: data.lock_txn_files.clone(),
-            limiter: Some(data.limiter.clone()),
-            update_counter: Some(data.update_counter + 1),
-            schema_file: data.schema_file.clone(),
-            col_levels: Some(data.col_levels.clone()),
-        }
-    }
-
-    pub fn build(mut self) -> ShardData {
-        if self.mem_tbls.is_empty() {
-            self.mem_tbls = vec![CfTable::new()];
-        }
-
-        ShardData::new(
-            self.range,
-            self.mem_tbls,
-            self.l0_tbls,
-            self.blob_tbl_map,
-            self.cfs
-                .unwrap_or_else(|| [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]),
-            self.unloaded_tbls,
-            self.lock_txn_files,
-            self.limiter.unwrap_or_else(|| RegionLimiter::dummy()),
-            self.update_counter.unwrap_or(1),
-            self.schema_file,
-            self.col_levels.unwrap_or_else(|| ColumnarLevels::new()),
-        )
-    }
-
-    pub fn mem_tables(mut self, mem_tbls: Vec<CfTable>) -> Self {
-        self.mem_tbls = mem_tbls;
-        self
-    }
-
-    pub fn l0_tables(mut self, l0_tbls: Vec<L0Table>) -> Self {
-        self.l0_tbls = l0_tbls;
-        self
-    }
-
-    pub(crate) fn lv_tables(mut self, cf: usize, shard_cf: ShardCf) -> Self {
-        let cfs = self
-            .cfs
-            .get_or_insert_with(|| [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]);
-        cfs[cf] = shard_cf;
-        self
+    pub fn has_unconverted_l0s(&self) -> bool {
+        !self.col_levels.unconverted_l0s.is_empty()
     }
 }
 
@@ -1669,6 +1873,13 @@ impl ShardCf {
         let level_idx = level_handler.level - 1;
         self.levels[level_idx] = level_handler
     }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.levels
+            .iter()
+            .map(|lh| lh.tables.iter().map(|tbl| tbl.size()).sum::<u64>())
+            .sum()
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1693,45 +1904,34 @@ impl LevelHandler {
         }
     }
 
-    pub(crate) fn overlapping_tables(&self, key_range: &KeyRange) -> (usize, usize) {
-        get_tables_in_range(&self.tables, key_range.left_key(), key_range.right_key())
-    }
-
-    pub(crate) fn overlapping_tables_exclusive_end(
-        &self,
-        start: InnerKey<'_>,
-        exclusive_end: InnerKey<'_>,
-    ) -> (usize, usize) {
-        let left = search(self.tables.len(), |i| start <= self.tables[i].biggest());
-        let right = search(self.tables.len(), |i| {
-            exclusive_end <= self.tables[i].smallest()
-        });
-        (left, right)
-    }
-
-    pub fn get(
+    #[maybe_async::both]
+    pub async fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        self.get_in_table(key, version, key_hash, self.get_table(key), out_val_owner)
-    }
-
-    fn get_in_table(
-        &self,
-        key: InnerKey<'_>,
-        version: u64,
-        key_hash: u64,
-        tbl: Option<&SsTable>,
-        out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
-        if tbl.is_none() {
-            return table::Value::new();
+        match self.get_table(key) {
+            Some(t) => {
+                self.get_in_table(key, version, key_hash, t, out_val_owner)
+                    .await
+            }
+            None => table::Value::new(),
         }
-        tbl.unwrap()
-            .get(key, version, key_hash, out_val_owner, self.level)
+    }
+
+    #[maybe_async::both]
+    async fn get_in_table(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        key_hash: u64,
+        tbl: &SsTable,
+        out_val_owner: &mut Vec<u8>,
+    ) -> table::Value {
+        tbl.get(key, version, key_hash, out_val_owner, self.level)
+            .await
     }
 
     // Note: the `key` may be on the left outside the returned sstable.
@@ -1780,7 +1980,8 @@ impl LevelHandler {
         }
     }
 
-    pub(crate) fn get_newer(
+    #[maybe_async::both]
+    pub(crate) async fn get_newer(
         &self,
         key: InnerKey<'_>,
         version: u64,
@@ -1791,32 +1992,31 @@ impl LevelHandler {
             return table::Value::new();
         }
         if let Some(tbl) = self.get_table(key) {
-            return tbl.get_newer(key, version, key_hash, out_val_owner, self.level);
+            return tbl
+                .get_newer(key, version, key_hash, out_val_owner, self.level)
+                .await;
         }
         table::Value::new()
     }
 
-    pub(crate) fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+    pub(crate) fn get_data_bound(&self) -> Option<DataBound<'_>> {
         if self.tables.is_empty() {
-            return false;
+            return None;
         }
         let first = self.tables.first().unwrap();
         let last = self.tables.last().unwrap();
-        first.smallest() < start || last.biggest() >= end
+        Some(DataBound::new(first.smallest(), last.biggest(), true))
     }
 
-    pub(crate) fn range_blocks_size(
-        &self,
-        ranges: &[(Bytes, Bytes)],
-        inner_key_off: usize,
-    ) -> usize {
+    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
         let mut blocks_size = 0;
         let mut prev_table_id = 0;
         let mut prev_block_right = 0;
         for ran in ranges {
-            let start_key = InnerKey::from_outer_key(&ran.0, inner_key_off);
-            let end_key = InnerKey::from_outer_end_key(&ran.1, inner_key_off);
-            let (left, right) = self.overlapping_tables_exclusive_end(start_key, end_key);
+            let start_key = InnerKey::from_outer_key(&ran.0);
+            let end_key = InnerKey::from_outer_end_key(&ran.1);
+            let bound = DataBound::new(start_key, end_key, false);
+            let (left, right) = bound.get_overlap_data_sets(&self.tables);
             if left == right {
                 continue;
             }
@@ -1824,9 +2024,9 @@ impl LevelHandler {
             let first_table = overlap_tables.first().unwrap();
             let first_idx = first_table.load_index();
             let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
-            let first_block_left = first_idx.seek_block(start_key.as_ref()).saturating_sub(1);
+            let first_block_left = first_idx.seek_block(start_key).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
-                first_idx.seek_block_bigger_or_equal(end_key.as_ref())
+                first_idx.seek_block_bigger_or_equal(end_key)
             } else {
                 first_idx.num_blocks()
             };
@@ -1848,7 +2048,7 @@ impl LevelHandler {
             }
             let last_table = overlap_tables.last().unwrap();
             let last_idx = last_table.load_index();
-            let last_block_right = last_idx.seek_block_bigger_or_equal(end_key.as_ref());
+            let last_block_right = last_idx.seek_block_bigger_or_equal(end_key);
             let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
             blocks_size += last_block_right * last_avg_block_size;
             prev_table_id = last_table.id();
@@ -1916,6 +2116,26 @@ impl Properties {
         self
     }
 
+    pub fn to_schema_pb(&self) -> kvenginepb::Schema {
+        let mut schema = kvenginepb::Schema::new();
+        self.m.iter().for_each(|r| {
+            schema.keys.push(r.key().clone());
+            schema.values.push(r.value().to_vec());
+        });
+        schema
+    }
+
+    pub fn apply_schema_pb(self, schema: &kvenginepb::Schema) -> Self {
+        let keys = schema.get_keys();
+        let vals = schema.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            self.set(key, val.as_slice());
+        }
+        self
+    }
+
     // Complement properties from `props` if it's currently not set in self.
     pub fn complement_merge(&mut self, props: Self) {
         for (k, v) in props.m.into_iter() {
@@ -1923,6 +2143,20 @@ impl Properties {
                 e.insert(v);
             }
         }
+    }
+}
+
+impl PartialEq for Properties {
+    fn eq(&self, other: &Self) -> bool {
+        if self.m.len() != other.m.len() {
+            return false;
+        }
+        self.m.iter().all(|kv| {
+            other
+                .m
+                .get(kv.key())
+                .map_or(false, |other_kv| kv.value() == other_kv.value())
+        })
     }
 }
 
@@ -1969,7 +2203,7 @@ pub struct DeletePrefixes {
     // the range that should be destroyed.
     prefixes_nexts: Vec<Vec<u8>>,
     pub(crate) schedule_at: u64,
-    pub(crate) inner_key_off: usize,
+    pub(crate) keyspace_prefix_len: usize,
 }
 
 impl std::fmt::Debug for DeletePrefixes {
@@ -1992,20 +2226,29 @@ impl std::fmt::Debug for DeletePrefixes {
                     .collect::<Vec<_>>(),
             )
             .field("schedule_at", &self.schedule_at)
-            .field("inner_key_off", &self.inner_key_off)
+            .field("keyspace_prefix_len", &self.keyspace_prefix_len)
             .finish()
     }
 }
 
 impl DeletePrefixes {
-    pub fn new_with_inner_key_off(inner_key_off: usize) -> Self {
+    pub fn new_with_keyspace_id(keyspace_id: u32) -> Self {
         Self {
             prefixes: vec![],
             prefixes_nexts: vec![],
             schedule_at: 0,
-            inner_key_off,
+            keyspace_prefix_len: Self::keyspace_id_to_keyspace_prefix_len(keyspace_id),
         }
     }
+
+    fn keyspace_id_to_keyspace_prefix_len(keyspace_id: u32) -> usize {
+        if keyspace_id > 0 {
+            KEYSPACE_PREFIX_LEN
+        } else {
+            0
+        }
+    }
+
     fn gen_prefixes_nexts(prefixes: &[Vec<u8>]) -> Vec<Vec<u8>> {
         prefixes
             .iter()
@@ -2027,7 +2270,7 @@ impl DeletePrefixes {
 
     #[must_use]
     pub fn merge_prefix(&self, prefix: &[u8]) -> Self {
-        assert!(prefix.len() >= self.inner_key_off);
+        assert!(prefix.len() >= self.keyspace_prefix_len);
 
         let mut new_prefixes = vec![];
         for old_prefix in &self.prefixes {
@@ -2048,7 +2291,7 @@ impl DeletePrefixes {
             prefixes: new_prefixes,
             prefixes_nexts: new_prefixes_nexts,
             schedule_at: 0,
-            inner_key_off: self.inner_key_off,
+            keyspace_prefix_len: self.keyspace_prefix_len,
         }
     }
 
@@ -2111,7 +2354,7 @@ impl DeletePrefixes {
             prefixes: new_prefixes,
             prefixes_nexts: new_prefixes_nexts,
             schedule_at: self.schedule_at,
-            inner_key_off: self.inner_key_off,
+            keyspace_prefix_len: self.keyspace_prefix_len,
         }
     }
 
@@ -2140,7 +2383,7 @@ impl DeletePrefixes {
         buf
     }
 
-    pub fn unmarshal(mut data: &[u8], inner_key_off: usize) -> Self {
+    pub fn unmarshal(mut data: &[u8], keyspace_id: u32) -> Self {
         let mut prefixes = vec![];
         while !data.is_empty() {
             let len = data.get_u16_le() as usize;
@@ -2152,11 +2395,11 @@ impl DeletePrefixes {
             prefixes,
             prefixes_nexts,
             schedule_at: 0,
-            inner_key_off,
+            keyspace_prefix_len: Self::keyspace_id_to_keyspace_prefix_len(keyspace_id),
         }
     }
 
-    pub fn build_split(&self, start: &[u8], end: &[u8], inner_key_off: usize) -> Self {
+    pub fn build_split(&self, start: &[u8], end: &[u8]) -> Self {
         let prefixes: Vec<_> = self
             .prefixes
             .iter()
@@ -2171,14 +2414,14 @@ impl DeletePrefixes {
             prefixes,
             prefixes_nexts,
             schedule_at: scheduled_at,
-            inner_key_off,
+            keyspace_prefix_len: self.keyspace_prefix_len,
         }
     }
 
     pub(crate) fn cover_full_keyspace(&self, keyspace_prefix: &[u8]) -> bool {
-        let inner_key_off = self.inner_key_off;
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes.iter().any(|p| {
-            if inner_key_off >= p.len() {
+            if keyspace_prefix_len >= p.len() {
                 return true;
             }
             keyspace_prefix.starts_with(p.as_slice())
@@ -2186,45 +2429,47 @@ impl DeletePrefixes {
     }
 
     pub(crate) fn cover_prefix(&self, inner_prefix: InnerKey<'_>) -> bool {
-        let inner_key_off = self.inner_key_off;
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes.iter().any(|p| {
-            if inner_key_off >= p.len() {
+            if keyspace_prefix_len >= p.len() {
                 return true;
             }
-            let inner_p = InnerKey::from_outer_key(p, inner_key_off);
+            let inner_p = InnerKey::from_outer_key(p);
             inner_prefix.starts_with(inner_p.deref())
         })
     }
 
     pub(crate) fn cover_range(&self, inner_start: InnerKey<'_>, inner_end: InnerKey<'_>) -> bool {
-        let inner_key_off = self.inner_key_off;
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes.iter().any(|p| {
-            if inner_key_off >= p.len() {
+            if keyspace_prefix_len >= p.len() {
                 return true;
             }
-            let inner_p = InnerKey::from_outer_key(p, inner_key_off);
+            let inner_p = InnerKey::from_outer_key(p);
             inner_start.starts_with(inner_p.deref()) && inner_end.starts_with(inner_p.deref())
         })
     }
 
-    pub(crate) fn inner_delete_ranges(&self) -> impl Iterator<Item = (InnerKey<'_>, InnerKey<'_>)> {
-        let inner_key_off = self.inner_key_off;
+    pub(crate) fn inner_delete_bounds(&self) -> impl Iterator<Item = DataBound<'_>> {
+        let keyspace_prefix_len = self.keyspace_prefix_len;
         self.prefixes
             .iter()
-            .map(move |p| {
-                if inner_key_off >= p.len() {
-                    InnerKey::from_inner_buf(&[])
+            .zip(self.prefixes_nexts.iter())
+            .map(move |(p, p_n)| {
+                if keyspace_prefix_len >= p.len() {
+                    DataBound::new(
+                        InnerKey::from_inner_buf(&[]),
+                        InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+                        false,
+                    )
                 } else {
-                    InnerKey::from_outer_key(p, inner_key_off)
+                    DataBound::new(
+                        InnerKey::from_outer_key(p),
+                        InnerKey::from_outer_end_key(p_n),
+                        false,
+                    )
                 }
             })
-            .zip(self.prefixes_nexts.iter().map(move |p| {
-                if inner_key_off >= p.len() {
-                    InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY)
-                } else {
-                    InnerKey::from_outer_end_key(p, inner_key_off)
-                }
-            }))
     }
 
     /// Get ranges that are not covered by the delete prefixes.
@@ -2257,13 +2502,17 @@ impl DeletePrefixes {
     }
 
     pub fn rewrite_range_prefix(&mut self, prefix: &[u8]) {
-        assert_eq!(prefix.len(), self.inner_key_off, "unexpected prefix.len()");
+        assert_eq!(
+            prefix.len(),
+            self.keyspace_prefix_len,
+            "unexpected prefix.len()"
+        );
 
         // If the prefixes is empty or the prefixes no need to update, return.
         if self.prefixes.is_empty() || self.prefixes.first().unwrap().starts_with(prefix) {
             return;
         }
-        let offset = self.inner_key_off;
+        let offset = self.keyspace_prefix_len;
         self.prefixes.iter_mut().for_each(|p| {
             p[0..offset].copy_from_slice(prefix);
         });
@@ -2276,18 +2525,18 @@ impl DeletePrefixes {
 pub fn merge_del_prefixes_if_needed(
     first: Option<Bytes>,
     second: Option<Bytes>,
-    inner_key_off: usize,
+    keyspace_id: u32,
 ) -> Option<Vec<u8>> {
     if first.is_none() && second.is_none() {
         return None;
     }
 
     let mut first_prefixes = first
-        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
-        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), keyspace_id))
+        .unwrap_or_else(|| DeletePrefixes::new_with_keyspace_id(keyspace_id));
     let second_prefixes = second
-        .map(|b| DeletePrefixes::unmarshal(b.chunk(), inner_key_off))
-        .unwrap_or_else(|| DeletePrefixes::new_with_inner_key_off(inner_key_off));
+        .map(|b| DeletePrefixes::unmarshal(b.chunk(), keyspace_id))
+        .unwrap_or_else(|| DeletePrefixes::new_with_keyspace_id(keyspace_id));
     for prefix in &second_prefixes.prefixes {
         first_prefixes = first_prefixes.merge_prefix(prefix);
     }
@@ -2335,6 +2584,12 @@ pub struct ShardRange {
     pub keyspace_id: u32,
 }
 
+impl BoundedDataSet for ShardRange {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.inner_start(), self.inner_end(), false)
+    }
+}
+
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8], inner_key_off: usize) -> Self {
         let keyspace_id = ApiV2::get_keyspace_prefix(outer_start)
@@ -2357,15 +2612,31 @@ impl ShardRange {
     }
 
     pub fn inner_start(&self) -> InnerKey<'_> {
-        InnerKey::from_outer_key(&self.outer_start, self.inner_key_off)
+        InnerKey::from_outer_key(&self.outer_start)
     }
 
     pub fn inner_end(&self) -> InnerKey<'_> {
-        InnerKey::from_outer_end_key(&self.outer_end, self.inner_key_off)
+        InnerKey::from_outer_end_key(&self.outer_end)
     }
 
-    pub(crate) fn prefix(&self) -> &[u8] {
-        &self.outer_start[..self.inner_key_off]
+    pub(crate) fn keyspace_prefix(&self) -> &[u8] {
+        &self.outer_start[..self.keyspace_prefix_len()]
+    }
+
+    pub(crate) fn keyspace_prefix_len(&self) -> usize {
+        if self.keyspace_id > 0 {
+            KEYSPACE_PREFIX_LEN
+        } else {
+            0
+        }
+    }
+
+    pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {
+        [self.keyspace_prefix(), inner_key.deref()].concat()
+    }
+
+    pub(crate) fn prepend_keyspace_id(&self) -> Option<u32> {
+        (self.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.keyspace_id)
     }
 }
 
@@ -2386,92 +2657,27 @@ impl fmt::Debug for ShardRange {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct ColumnarLevel {
-    pub(crate) level: usize,
-    pub(crate) files: Vec<ColumnarFile>,
-}
-
-impl ColumnarLevel {
-    pub(crate) fn new(level: usize) -> Self {
-        Self {
-            level,
-            files: vec![],
-        }
-    }
-
-    pub(crate) fn sort(&mut self) {
-        if self.level < 2 {
-            self.files.sort_by(|a, b| {
-                if a.get_l0_version().is_none() {
-                    info!("columnar file {} has no l0 version", a.id());
-                }
-                if b.get_l0_version().is_none() {
-                    info!("columnar file {} has no l0 version", b.id());
-                }
-                let a_l0_version = a.get_l0_version().unwrap();
-                let b_l0_version = b.get_l0_version().unwrap();
-                b_l0_version.cmp(&a_l0_version)
-            })
-        } else {
-            self.files
-                .sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()))
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ColumnarLevels {
-    pub(crate) unconverted_l0s: Vec<L0Table>,
-    pub(crate) levels: Vec<ColumnarLevel>,
-}
-
-impl ColumnarLevels {
-    pub(crate) fn new() -> Self {
-        Self {
-            unconverted_l0s: vec![],
-            levels: vec![
-                ColumnarLevel::new(0),
-                ColumnarLevel::new(1),
-                ColumnarLevel::new(2),
-            ],
-        }
-    }
-
-    pub(crate) fn sort(&mut self) {
-        self.levels.iter_mut().for_each(|l| l.sort());
-    }
-
-    pub(crate) fn add_file(&mut self, level: usize, file: ColumnarFile) {
-        self.levels[level].files.push(file);
-    }
-
-    pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
-        self.levels.iter_mut().for_each(|l| l.files.retain(&f));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_del_prefixes() {
-        for inner_key_off in [0, 4] {
+        for keyspace_id in [0, 1] {
             let assert_prefix_invariant = |del_prefix: &DeletePrefixes| {
                 assert_eq!(del_prefix.prefixes.len(), del_prefix.prefixes_nexts.len());
                 assert_eq!(
                     del_prefix.prefixes.len(),
-                    del_prefix.inner_delete_ranges().count()
+                    del_prefix.inner_delete_bounds().count()
                 );
-                assert!(del_prefix.inner_delete_ranges().all(|(p, p_n)| {
-                    let mut p_c = p.to_vec();
+                assert!(del_prefix.inner_delete_bounds().all(|bound| {
+                    let mut p_c = bound.lower_bound.to_vec();
                     tidb_query_common::util::convert_to_prefix_next(&mut p_c);
-                    p_c == p_n.deref()
+                    p_c == bound.upper_bound.deref()
                 }));
             };
 
-            let mut del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            let mut del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             assert_prefix_invariant(&del_prefix);
             assert!(del_prefix.is_empty());
             del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
@@ -2479,26 +2685,26 @@ mod tests {
             assert_eq!(del_prefix.prefixes.len(), 1);
             assert_prefix_invariant(&del_prefix);
             for prefix in ["00001010", "0000101"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(del_prefix.cover_prefix(inner_prefix));
             }
             for prefix in ["000010", "0000103"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
             del_prefix = del_prefix.merge_prefix("0000105".as_bytes());
             assert_prefix_invariant(&del_prefix);
             let bin = del_prefix.marshal();
-            del_prefix = DeletePrefixes::unmarshal(&bin, inner_key_off);
+            del_prefix = DeletePrefixes::unmarshal(&bin, keyspace_id);
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 2);
             for prefix in ["00001010", "0000101", "00001050", "0000105"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(del_prefix.cover_prefix(inner_prefix));
             }
             for prefix in ["000010", "0000103"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
@@ -2506,21 +2712,21 @@ mod tests {
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 1);
             for prefix in ["000010", "0000101", "0000103", "0000104"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(del_prefix.cover_prefix(inner_prefix));
             }
             for prefix in ["00001", "000011"] {
-                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes(), inner_key_off);
+                let inner_prefix = InnerKey::from_outer_key(prefix.as_bytes());
                 assert!(!del_prefix.cover_prefix(inner_prefix));
             }
 
-            del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
             del_prefix = del_prefix.merge_prefix("0000102".as_bytes());
             assert_prefix_invariant(&del_prefix);
             for (start, end) in [("0000101", "00001011"), ("0000102", "00001022")] {
-                let inner_start = InnerKey::from_outer_key(start.as_bytes(), inner_key_off);
-                let inner_end = InnerKey::from_outer_key(end.as_bytes(), inner_key_off);
+                let inner_start = InnerKey::from_outer_key(start.as_bytes());
+                let inner_end = InnerKey::from_outer_key(end.as_bytes());
                 assert!(del_prefix.cover_range(inner_start, inner_end));
             }
             for (start, end) in [
@@ -2528,12 +2734,12 @@ mod tests {
                 ("0000101", "0000102"),
                 ("0000102", "0000103"),
             ] {
-                let inner_start = InnerKey::from_outer_key(start.as_bytes(), inner_key_off);
-                let inner_end = InnerKey::from_outer_key(end.as_bytes(), inner_key_off);
+                let inner_start = InnerKey::from_outer_key(start.as_bytes());
+                let inner_end = InnerKey::from_outer_key(end.as_bytes());
                 assert!(!del_prefix.cover_range(inner_start, inner_end));
             }
 
-            del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             del_prefix = del_prefix.merge_prefix("0000101".as_bytes());
             del_prefix = del_prefix.merge_prefix("00001033".as_bytes());
             del_prefix = del_prefix.merge_prefix("00001055".as_bytes());
@@ -2541,81 +2747,60 @@ mod tests {
             assert_prefix_invariant(&del_prefix);
 
             let split_del_range =
-                del_prefix.build_split("00001033".as_bytes(), "00001055".as_bytes(), inner_key_off);
+                del_prefix.build_split("00001033".as_bytes(), "00001055".as_bytes());
             assert_prefix_invariant(&split_del_range);
             assert_eq!(split_del_range.prefixes.len(), 1);
             assert_eq!(&split_del_range.prefixes[0], "00001033".as_bytes());
 
             let split_del_range =
-                del_prefix.build_split("00001034".as_bytes(), "00001055".as_bytes(), inner_key_off);
+                del_prefix.build_split("00001034".as_bytes(), "00001055".as_bytes());
             assert_prefix_invariant(&split_del_range);
             assert_eq!(split_del_range.prefixes.len(), 0);
 
-            let split_del_range = del_prefix.build_split(
-                "000010334".as_bytes(),
-                "000010555".as_bytes(),
-                inner_key_off,
-            );
+            let split_del_range =
+                del_prefix.build_split("000010334".as_bytes(), "000010555".as_bytes());
             assert_prefix_invariant(&split_del_range);
             assert_eq!(split_del_range.prefixes.len(), 2);
             assert_eq!(&split_del_range.prefixes[0], "00001033".as_bytes());
             assert_eq!(&split_del_range.prefixes[1], "00001055".as_bytes());
 
-            del_prefix = DeletePrefixes::new_with_inner_key_off(inner_key_off)
+            del_prefix = DeletePrefixes::new_with_keyspace_id(keyspace_id)
                 .merge_prefix("0000100".as_bytes())
                 .merge_prefix("0000200".as_bytes())
                 .merge_prefix("0000300".as_bytes());
             assert_prefix_invariant(&del_prefix);
             del_prefix = del_prefix.split(
-                &DeletePrefixes::new_with_inner_key_off(inner_key_off)
+                &DeletePrefixes::new_with_keyspace_id(keyspace_id)
                     .merge_prefix("0000100".as_bytes()),
             );
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 2);
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000100".as_bytes(),
-                inner_key_off
-            )));
-            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000200".as_bytes(),
-                inner_key_off
-            )));
-            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000300".as_bytes(),
-                inner_key_off
-            )));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000100".as_bytes(),)));
+            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key("0000200".as_bytes(),)));
+            assert!(del_prefix.cover_prefix(InnerKey::from_outer_key("0000300".as_bytes(),)));
             del_prefix = del_prefix.split(
-                &DeletePrefixes::new_with_inner_key_off(inner_key_off)
+                &DeletePrefixes::new_with_keyspace_id(keyspace_id)
                     .merge_prefix("0000200".as_bytes())
                     .merge_prefix("0000300".as_bytes()),
             );
             assert_prefix_invariant(&del_prefix);
             assert_eq!(del_prefix.prefixes.len(), 0);
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000100".as_bytes(),
-                inner_key_off
-            )));
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000200".as_bytes(),
-                inner_key_off
-            )));
-            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key(
-                "0000300".as_bytes(),
-                inner_key_off
-            )));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000100".as_bytes(),)));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000200".as_bytes(),)));
+            assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000300".as_bytes(),)));
         }
     }
 
     #[test]
     fn test_del_prefixes_merge_prefix() {
-        for inner_key_off in [0, 4] {
-            let mut first = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+        for keyspace_id in [0, 1] {
+            let mut first = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             first = first.merge_prefix("0000101".as_bytes());
             first = first.merge_prefix("00001033".as_bytes());
             first = first.merge_prefix("00001055".as_bytes());
             first = first.merge_prefix("0000107".as_bytes());
 
-            let mut second = DeletePrefixes::new_with_inner_key_off(inner_key_off);
+            let mut second = DeletePrefixes::new_with_keyspace_id(keyspace_id);
             second = second.merge_prefix("0000101".as_bytes());
             second = second.merge_prefix("00001022".as_bytes());
             second = second.merge_prefix("00001044".as_bytes());
@@ -2625,10 +2810,10 @@ mod tests {
             let merged = merge_del_prefixes_if_needed(
                 Some(Bytes::from(first.marshal())),
                 Some(Bytes::from(second.marshal())),
-                inner_key_off,
+                keyspace_id,
             )
             .unwrap();
-            let merged_del_prefixes = DeletePrefixes::unmarshal(&merged, inner_key_off);
+            let merged_del_prefixes = DeletePrefixes::unmarshal(&merged, keyspace_id);
             assert_eq!(
                 merged_del_prefixes.prefixes,
                 vec![
@@ -2645,10 +2830,10 @@ mod tests {
             let rev_merged = merge_del_prefixes_if_needed(
                 Some(Bytes::from(second.marshal())),
                 Some(Bytes::from(first.marshal())),
-                inner_key_off,
+                keyspace_id,
             );
             let rev_merged_del_prefixes =
-                DeletePrefixes::unmarshal(&rev_merged.unwrap(), inner_key_off);
+                DeletePrefixes::unmarshal(&rev_merged.unwrap(), keyspace_id);
             assert_eq!(
                 merged_del_prefixes.prefixes,
                 rev_merged_del_prefixes.prefixes,
@@ -2677,7 +2862,7 @@ mod tests {
             (vec!["00001"], vec!["0000", "0001"]),
         ];
 
-        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        let mut del_prefix = DeletePrefixes::new_with_keyspace_id(1);
         for (idx, (sorted_prefixes, expected_prefixes)) in cases.into_iter().enumerate() {
             del_prefix.schedule_at = idx as u64;
             del_prefix = del_prefix.merge_prefixes(sorted_prefixes.iter().map(|p| p.as_bytes()));
@@ -2687,13 +2872,13 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(del_prefix.prefixes, expected_prefixes, "case {}", idx);
             assert_eq!(del_prefix.schedule_at, idx as u64);
-            assert_eq!(del_prefix.inner_key_off, 4);
+            assert_eq!(del_prefix.keyspace_prefix_len, 4);
         }
     }
 
     #[test]
     fn test_del_prefixes_complementary_ranges() {
-        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        let mut del_prefix = DeletePrefixes::new_with_keyspace_id(1);
         del_prefix = del_prefix.merge_prefix("0000-1".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-2".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-33".as_bytes());
@@ -2767,7 +2952,7 @@ mod tests {
 
     #[test]
     fn test_rewrite_range_prefix() {
-        let mut del_prefix = DeletePrefixes::new_with_inner_key_off(4);
+        let mut del_prefix = DeletePrefixes::new_with_keyspace_id(1);
         del_prefix = del_prefix.merge_prefix("0000-01".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-10".as_bytes());
         del_prefix = del_prefix.merge_prefix("0000-21".as_bytes());

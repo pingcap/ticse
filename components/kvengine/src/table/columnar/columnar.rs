@@ -8,20 +8,26 @@ use protobuf::Message;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use crate::table::{
-    columnar::builder::{
-        TableOffset, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-        PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+use crate::{
+    table::{
+        columnar::builder::{
+            TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
+            PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+        },
+        file::File,
+        parse_prop_data, search,
+        sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
+        BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
     },
-    file::File,
-    parse_prop_data, search,
-    sstable::PROP_KEY_ENCRYPTION_VER,
-    InnerKey, LZ4_COMPRESSION,
+    Properties, STORAGE_CLASS_KEY,
 };
 
 pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
-pub(crate) const TXN_ID_COL_ID: i32 = -1034;
+
+pub const UNSPECIFIED_STORAGE_CLASS: u8 = 0;
+pub const STANDARD_STORAGE_CLASS: u8 = 1;
+pub const IA_STORAGE_CLASS: u8 = 2;
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
@@ -30,15 +36,63 @@ pub struct SchemaBuf {
     pub table_id: i64,
     pub handle_column: ColumnInfo,
     pub version_column: ColumnInfo,
-    pub txn_id_column: Option<ColumnInfo>,
     pub columns: Vec<ColumnInfo>,
     pub pk_col_ids: Vec<i64>,
+    pub vector_indexes: Vec<VectorIndexDef>,
+    pub properties: Properties,
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct VectorIndexDef {
+    pub index_id: i64,
+    pub col_id: i64,
+    pub dimension: usize,
+    pub index_kind: String,
+    pub specs: HashMap<String, Vec<u8>>,
+}
+
+impl VectorIndexDef {
+    pub fn to_pb(&self) -> kvenginepb::VectorIndexDef {
+        let mut vec_idx_pb = kvenginepb::VectorIndexDef::new();
+        vec_idx_pb.set_index_id(self.index_id);
+        vec_idx_pb.set_col_id(self.col_id);
+        vec_idx_pb.set_index_kind(self.index_kind.clone());
+        for (k, v) in &self.specs {
+            vec_idx_pb.mut_spec_keys().push(k.clone());
+            vec_idx_pb.mut_spec_values().push(v.clone());
+        }
+        vec_idx_pb
+    }
+
+    pub fn from_pb(dimension: usize, vec_idx_pb: &kvenginepb::VectorIndexDef) -> Self {
+        let mut specs = HashMap::default();
+        for i in 0..vec_idx_pb.spec_keys.len() {
+            let key = vec_idx_pb.spec_keys[i].clone();
+            let val = vec_idx_pb.spec_values[i].clone();
+            specs.insert(key, val);
+        }
+        Self {
+            index_id: vec_idx_pb.index_id,
+            col_id: vec_idx_pb.col_id,
+            dimension,
+            index_kind: vec_idx_pb.index_kind.clone(),
+            specs,
+        }
+    }
 }
 
 impl SchemaBuf {
     pub fn remove_pk_col_from_columns(&mut self) {
         let handle_col_id = self.handle_column.get_column_id();
         self.columns.retain(|c| c.get_column_id() != handle_col_id);
+    }
+
+    pub fn set_storage_class(&mut self, storage_class: u8) {
+        if storage_class > UNSPECIFIED_STORAGE_CLASS {
+            self.properties.set(STORAGE_CLASS_KEY, &[storage_class]);
+        } else {
+            self.properties.remove(STORAGE_CLASS_KEY)
+        }
     }
 }
 
@@ -70,6 +124,20 @@ impl Schema {
 
     pub fn is_common_handle(&self) -> bool {
         get_fixed_size(&self.handle_column) == 0
+    }
+
+    pub fn with_columnar(&self) -> bool {
+        self.handle_column.has_column_id()
+            || !self.columns.is_empty()
+            || !self.pk_col_ids.is_empty()
+            || !self.vector_indexes.is_empty()
+    }
+
+    pub fn get_storage_class(&self) -> u8 {
+        self.properties
+            .get(STORAGE_CLASS_KEY)
+            .map(|v| v.first().copied().unwrap())
+            .unwrap_or_default()
     }
 
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
@@ -124,7 +192,7 @@ impl ColumnarFileFooter {
         buf.put_u32_le(self.magic);
     }
 
-    pub fn compute_size() -> usize {
+    pub const fn compute_size() -> usize {
         4 + 4 + 1 + 1 + 2 + 4
     }
 }
@@ -160,7 +228,6 @@ pub(crate) struct TableMeta {
     pub(crate) handle_index: HandleIndex,
     pub(crate) handle_column: Arc<ColumnMeta>,
     pub(crate) version_column: Arc<ColumnMeta>,
-    pub(crate) txn_id_column: Arc<ColumnMeta>,
     pub(crate) columns: HashMap<i32, Arc<ColumnMeta>>,
 }
 
@@ -170,8 +237,6 @@ impl TableMeta {
         let (handle_column, remained) = ColumnMeta::parse(buf);
         buf = remained;
         let (version_column, remained) = ColumnMeta::parse(buf);
-        buf = remained;
-        let (txn_id_column, remained) = ColumnMeta::parse(buf);
         buf = remained;
         let mut columns = HashMap::default();
         let mut pk_col_ids = vec![];
@@ -203,7 +268,6 @@ impl TableMeta {
             handle_index,
             handle_column: Arc::new(handle_column),
             version_column: Arc::new(version_column),
-            txn_id_column: Arc::new(txn_id_column),
             columns,
         }
     }
@@ -396,29 +460,23 @@ impl ColumnarFile {
     pub fn open(file: Arc<dyn File>) -> crate::table::Result<Self> {
         let file_len = file.size();
         let footer_len = ColumnarFileFooter::compute_size();
-        let mut buf = vec![0; footer_len];
         let footer_offset = file_len - footer_len as u64;
-        file.read_at(&mut buf, footer_offset)?;
-        let footer = ColumnarFileFooter::parse(&buf);
-        let table_offsets_size = footer.number_tables as u64 * TableOffset::compute_size() as u64;
+        let footer_data = file.read_footer(footer_len)?;
+        let footer = ColumnarFileFooter::parse(&footer_data);
+
+        let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize) as u64;
         let table_offsets_offset = footer_offset - table_offsets_size;
-        buf.resize(table_offsets_size as usize, 0);
-        file.read_at(&mut buf, table_offsets_offset)?;
-        let mut table_offsets = vec![];
-        for i in 0..footer.number_tables {
-            let offset = i as usize * TableOffset::compute_size();
-            let table_offset = TableOffset::parse(&buf[offset..]);
-            table_offsets.push(table_offset);
-        }
+        let buf = file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
+        let table_offsets = TableOffsets::parse(&buf, footer.number_tables);
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
         let mut max_version = 0;
         let mut l0_version = None;
         let mut encryption_ver = 0;
         let property_offset = table_offsets_offset - footer.properties_size as u64;
-        let mut property_buf = vec![0; footer.properties_size as usize];
-        file.read_at(&mut property_buf, property_offset)?;
-        let mut prop_remain = property_buf.as_slice();
+        let property_buf =
+            file.read_table_meta(property_offset, footer.properties_size as usize)?;
+        let mut prop_remain = property_buf.as_ref();
         while !prop_remain.is_empty() {
             let (key, mut val, remain) = parse_prop_data(prop_remain);
             if key == PROP_KEY_SMALLEST.as_bytes() {
@@ -435,12 +493,15 @@ impl ColumnarFile {
             prop_remain = remain;
         }
         let mut tables = HashMap::default();
-        for table_offset in table_offsets {
-            let index_size = table_offset.end_offset - table_offset.index_offset;
-            let mut table_index_buf = vec![0; index_size as usize];
-            file.read_at(&mut table_index_buf, table_offset.index_offset as u64)?;
-            let table_meta = TableMeta::parse(table_offset.table_id, &table_index_buf);
-            tables.insert(table_offset.table_id, Arc::new(table_meta));
+        let index_offset = table_offsets.index_offset();
+        for i in 0..footer.number_tables as usize {
+            let (idx_start, idx_end) = table_offsets.get_index_range(i);
+            let table_index_buf = file.read_table_meta(
+                (index_offset + idx_start) as u64,
+                (idx_end - idx_start) as usize,
+            )?;
+            let table_meta = TableMeta::parse(table_offsets.table_ids[i], &table_index_buf);
+            tables.insert(table_offsets.table_ids[i], Arc::new(table_meta));
         }
         Ok(Self {
             core: Arc::new(ColumnarFileCore {
@@ -451,6 +512,7 @@ impl ColumnarFile {
                 l0_version,
                 tables,
                 encryption_ver,
+                index_offset,
             }),
         })
     }
@@ -479,6 +541,16 @@ impl ColumnarFile {
         InnerKey::from_inner_buf(&self.core.biggest_key)
     }
 
+    /// The offset of first table meta (index).
+    #[inline]
+    pub fn get_meta_offset(&self) -> u32 {
+        self.get_index_offset()
+    }
+
+    pub fn get_index_offset(&self) -> u32 {
+        self.core.index_offset
+    }
+
     pub fn has_data_in_range(&self, start_key: InnerKey<'_>, end_key: InnerKey<'_>) -> bool {
         self.get_smallest() < end_key && self.get_biggest() >= start_key
     }
@@ -504,6 +576,12 @@ impl ColumnarFile {
     }
 }
 
+impl BoundedDataSet for ColumnarFile {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.get_smallest(), self.get_biggest(), true)
+    }
+}
+
 struct ColumnarFileCore {
     file: Arc<dyn File>,
     smallest_key: Vec<u8>,
@@ -512,7 +590,9 @@ struct ColumnarFileCore {
     l0_version: Option<u64>,
     tables: HashMap<i64, Arc<TableMeta>>,
     encryption_ver: u32,
+    index_offset: u32,
 }
+
 pub struct ColumnBuffer {
     pub(crate) col_id: i32,
     pub(crate) nullable: bool,
@@ -550,12 +630,12 @@ impl ColumnBuffer {
         }
     }
 
-    pub fn data_size(&self) -> usize {
-        self.data_buf.len()
-    }
-
     pub fn col_id(&self) -> i32 {
         self.col_id
+    }
+
+    pub fn data_size(&self) -> usize {
+        self.data_buf.len()
     }
 
     pub fn get_end_idx_in_size_limit(&self, from_idx: usize, size_limit: usize) -> usize {
@@ -653,7 +733,7 @@ impl ColumnBuffer {
     }
 
     pub fn get_version(&self, idx: usize) -> u64 {
-        debug_assert!(self.col_id == VERSION_COL_ID || self.col_id == TXN_ID_COL_ID);
+        debug_assert!(self.col_id == VERSION_COL_ID);
         (&self.data_buf[idx * 8..]).get_u64_le()
     }
 
@@ -1004,7 +1084,6 @@ impl ColumnBuffer {
 pub struct Block {
     pub(crate) handles: ColumnBuffer,
     pub(crate) versions: ColumnBuffer,
-    pub(crate) txn_ids: Option<ColumnBuffer>,
     pub(crate) columns: Vec<ColumnBuffer>,
 }
 
@@ -1012,10 +1091,6 @@ impl Block {
     pub fn new(schema: &Schema) -> Self {
         let handles = ColumnBuffer::new_from_col_info(&schema.handle_column);
         let versions = ColumnBuffer::new_from_col_info(&schema.version_column);
-        let txn_ids = schema
-            .txn_id_column
-            .as_ref()
-            .map(|x| ColumnBuffer::new_from_col_info(x));
         let mut columns = vec![];
         for col_info in &schema.columns {
             if col_info.get_column_id() == schema.handle_column.get_column_id() {
@@ -1026,26 +1101,20 @@ impl Block {
         Self {
             handles,
             versions,
-            txn_ids,
             columns,
         }
     }
 
+    // Also used in proxy kvengine.
     pub fn reset(&mut self) {
         self.handles.reset();
         self.versions.reset();
-        if let Some(txn_ids) = self.txn_ids.as_mut() {
-            txn_ids.reset();
-        }
         self.columns.iter_mut().for_each(|col| col.reset());
     }
 
     pub(crate) fn truncate(&mut self, length: usize) {
         self.handles.truncate(length);
         self.versions.truncate(length);
-        if let Some(txn_ids) = self.txn_ids.as_mut() {
-            txn_ids.truncate(length);
-        }
         for col in &mut self.columns {
             col.truncate(length);
         }
@@ -1056,9 +1125,6 @@ impl Block {
             .append(&other.handles, row_offset, row_end_offset);
         self.versions
             .append(&other.versions, row_offset, row_end_offset);
-        if let Some(txn_ids) = self.txn_ids.as_mut() {
-            txn_ids.append(other.txn_ids.as_ref().unwrap(), row_offset, row_end_offset);
-        }
         for (col, other_col) in self.columns.iter_mut().zip(&other.columns) {
             col.append(other_col, row_offset, row_end_offset);
         }
@@ -1091,7 +1157,7 @@ impl Block {
 }
 
 pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {
-    let tp = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
+    let tp = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
     match tp {
         FieldTypeTp::Float
         | FieldTypeTp::Tiny
@@ -1115,7 +1181,7 @@ pub(crate) fn get_fixed_size(col_info: &ColumnInfo) -> usize {
 }
 
 pub(crate) fn can_build_min_max(col_info: &ColumnInfo) -> bool {
-    let tp = FieldTypeTp::from_u8(col_info.get_tp() as u8).unwrap();
+    let tp = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
     matches!(
         tp,
         FieldTypeTp::Tiny
@@ -1180,4 +1246,65 @@ pub(crate) fn compress_pack(uncompressed_buf: &[u8], compressed_buf: &mut Vec<u8
     let checksum = crc32fast::hash(&compressed_pack);
     compressed_pack.put_u32_le(checksum);
     compressed_pack
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ColumnarLevel {
+    pub(crate) level: usize,
+    pub(crate) files: Vec<ColumnarFile>,
+}
+
+impl ColumnarLevel {
+    pub(crate) fn new(level: usize) -> Self {
+        Self {
+            level,
+            files: vec![],
+        }
+    }
+
+    pub(crate) fn sort(&mut self) {
+        if self.level < 2 {
+            self.files.sort_by(|a, b| {
+                let a_l0_version = a.get_l0_version().unwrap();
+                let b_l0_version = b.get_l0_version().unwrap();
+                b_l0_version.cmp(&a_l0_version)
+            })
+        } else {
+            self.files
+                .sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ColumnarLevels {
+    pub(crate) unconverted_l0s: Vec<L0Table>,
+    pub(crate) levels: Vec<ColumnarLevel>,
+    pub(crate) l2_snap_version: u64,
+}
+
+impl ColumnarLevels {
+    pub(crate) fn new() -> Self {
+        Self {
+            unconverted_l0s: vec![],
+            levels: vec![
+                ColumnarLevel::new(0),
+                ColumnarLevel::new(1),
+                ColumnarLevel::new(2),
+            ],
+            l2_snap_version: 0,
+        }
+    }
+
+    pub(crate) fn sort(&mut self) {
+        self.levels.iter_mut().for_each(|l| l.sort());
+    }
+
+    pub(crate) fn add_file(&mut self, level: usize, file: ColumnarFile) {
+        self.levels[level].files.push(file);
+    }
+
+    pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
+        self.levels.iter_mut().for_each(|l| l.files.retain(&f));
+    }
 }
