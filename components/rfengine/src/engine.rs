@@ -230,6 +230,7 @@ impl RfEngineCore {
                         dfs_conf.unwrap(),
                         cfg.rlog_cache_capacity.0 as usize,
                         cfg.rlog_cache_size_threshold.0 as usize,
+                        wal_size * EPOCH_ROTATE_LEN as usize,
                     ))
                 }
             } else {

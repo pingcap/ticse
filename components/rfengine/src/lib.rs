@@ -61,6 +61,8 @@ pub enum Error {
     },
     #[error("WAL Epoch {epoch_id} is overwritten")]
     WalEpochOverwritten { epoch_id: u32 },
+    #[error("Memory limit exceed, request {request}, available {available}")]
+    MemoryLimitExceed { request: usize, available: i64 },
     #[error("Other error: {0}")]
     Other(String),
 }
