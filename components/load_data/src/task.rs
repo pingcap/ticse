@@ -243,7 +243,6 @@ pub struct TaskContext {
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     pub prepend_keyspace_id: Option<u32>,
-    pub keyspace_id: Option<u32>,
 }
 
 #[derive(Clone)]
