@@ -14,7 +14,7 @@ pub mod root {
         pub use raftstore::coprocessor::ColumnFamilyType;
         //#[repr(u8)]
         //#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-        //pub enum ColumnFamilyType {
+        // pub enum ColumnFamilyType {
         //    Lock = 0,
         //    Write = 1,
         //    Default = 2,
@@ -406,6 +406,10 @@ pub mod root {
             pub status: root::DB::FastAddPeerStatus,
             pub apply_state: root::DB::CppStrWithView,
             pub region: root::DB::CppStrWithView,
+            pub shard_ver: u64,
+            pub inner_key: root::DB::CppStrWithView,
+            pub enc_key: root::DB::CppStrWithView,
+            pub txn_file_ref: root::DB::CppStrWithView,
         }
         #[repr(u32)]
         #[derive(Debug, Clone, Hash, PartialEq, Eq)]

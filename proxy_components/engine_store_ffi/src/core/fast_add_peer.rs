@@ -1,6 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use crate::{
-    core::{common::*, ProxyForwarder},
+    core::{common::*, serverless_extra::*, ProxyForwarder},
     ffi::interfaces_ffi::FastAddPeerStatus,
 };
 
@@ -436,7 +436,15 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             "new_region" => ?new_region,
             "apply_state" => ?apply_state,
         );
-        match self.build_and_send_snapshot(region_id, new_peer_id, msg, apply_state, new_region) {
+        let serverless_extra = ServerlessExtra::new(&res);
+        match self.build_and_send_snapshot(
+            region_id,
+            new_peer_id,
+            msg,
+            apply_state,
+            new_region,
+            serverless_extra,
+        ) {
             Ok(s) => {
                 match s {
                     FastAddPeerStatus::Ok => {
@@ -516,6 +524,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         msg: &RaftMessage,
         apply_state: RaftApplyState,
         new_region: kvproto::metapb::Region,
+        serverless_extra: ServerlessExtra,
     ) -> RaftStoreResult<FastAddPeerStatus> {
         let cached_manager = self.get_cached_manager();
         let inner_msg = msg.get_message();
@@ -543,14 +552,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
         }
 
-        // Find term of entry at applied_index.
-        let applied_index = apply_state.get_applied_index();
-        let applied_term =
-            match self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")
-            {
-                Ok(x) => x,
-                Err(e) => return Err(e),
-            };
         // Will otherwise cause "got message with lower index than committed" loop.
         // Maybe this can be removed, since fb0917bfa44ec1fc55967 can pass if we remove
         // this constraint.
@@ -560,6 +561,22 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             new_peer_id,
             "commit_index",
         )?;
+
+        // Find term of entry at applied_index.
+        let applied_index = apply_state.get_applied_index();
+        let applied_term =
+            match self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")
+            {
+                Ok(x) => x,
+                Err(e) => {
+                    // Then the entry at applied_index can be truncated. We can still try to recover it from truncated state.
+                    if apply_state.get_truncated_state().get_index() == applied_index {
+                        apply_state.get_truncated_state().get_term()
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
 
         // Build snapshot by do_snapshot
         let mut pb_snapshot: eraftpb::Snapshot = Default::default();
@@ -589,22 +606,11 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             l0_create.set_biggest(INVALID_CREATES_NAME.to_vec());
             snap.mut_l0_creates().push(l0_create);
         }
+        {
+            serverless_extra.mutate_snap(region_id, &mut change_set);
+        }
         let snap_data = encode_snap_data(&new_region, &change_set);
         pb_snapshot.set_data(snap_data);
-
-        let applied_index = apply_state.get_applied_index();
-        let applied_term =
-            self.check_entry_at_index(region_id, applied_index, new_peer_id, "applied_index")?;
-
-        // Will otherwise cause "got message with lower index than committed" loop.
-        // Maybe this can be removed, since fb0917bfa44ec1fc55967 can pass if we remove
-        // this constraint.
-        self.check_entry_at_index(
-            region_id,
-            apply_state.get_commit_index(),
-            new_peer_id,
-            "commit_index",
-        )?;
 
         let pb_snapshot_metadata: &mut eraftpb::SnapshotMetadata = pb_snapshot.mut_metadata();
         {
@@ -614,10 +620,12 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             pb_snapshot_metadata.set_term(applied_term);
         }
 
-        debug!(
-            "pb_snapshot_metadata {:?} change_set {:?}",
+        info!(
+            "fast path: pb_snapshot_metadata {:?} change_set {:?}",
             pb_snapshot_metadata, change_set;
             "region_id" => region_id,
+            "applied_term" => applied_term,
+            "msg_term" => inner_msg.get_term(),
         );
 
         // Send reponse

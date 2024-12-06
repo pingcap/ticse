@@ -791,6 +791,7 @@ where
             "state" => ?self.apply_state(),
             "keyspace_id" => keyspace_id,
             "inner_key_off" => inner_key_off,
+            "shard_ver" => shard_ver,
         );
 
         Ok((region, change_set))
