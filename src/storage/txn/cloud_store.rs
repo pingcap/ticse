@@ -320,16 +320,6 @@ impl CloudStoreScanner {
             .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
             .await;
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
-
-        #[cfg(feature = "debug-trace-shard-data")]
-        kvengine::debug::trace_snap_access(
-            start_ts,
-            lower_bound.clone(),
-            upper_bound.clone(),
-            bypass_locks.clone(),
-            snap.clone(),
-        );
-
         Ok(Self {
             snap,
             lock_iter,
@@ -376,14 +366,14 @@ impl CloudStoreScanner {
             self.init().await?;
             self.is_started = true;
 
-            // #[cfg(feature = "debug-trace-shard-data")]
-            // kvengine::debug::trace_snap_access(
-            //     self.start_ts,
-            //     self.lower_bound.clone(),
-            //     self.upper_bound.clone(),
-            //     self.bypass_locks.clone(),
-            //     self.snap.clone(),
-            // );
+            #[cfg(feature = "debug-trace-shard-data")]
+            kvengine::debug::trace_snap_access(
+                self.start_ts,
+                self.lower_bound.clone(),
+                self.upper_bound.clone(),
+                self.bypass_locks.clone(),
+                self.snap.clone(),
+            );
         }
         loop {
             if !self.iter.valid() {
