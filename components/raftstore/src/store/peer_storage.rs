@@ -46,7 +46,12 @@ use tikv_util::{
 };
 use txn_types::Key;
 
-use super::{metrics::*, worker::RegionTask, SnapEntry, SnapKey, SnapManager};
+use super::{
+    metrics::*,
+    util::{marshal_txn_file_locks, unmarshal_txn_file_locks},
+    worker::RegionTask,
+    SnapEntry, SnapKey, SnapManager,
+};
 use crate::{
     store::{
         async_io::{read::ReadTask, write::WriteTask},
@@ -1280,7 +1285,7 @@ pub fn write_peer_txn_file_locks<T: Mutable>(
     kv_wb.put_cf(
         CF_RAFT,
         &keys::region_txn_file_locks_key(region_id),
-        locks.marshall().chunk(),
+        marshal_txn_file_locks(locks).chunk(),
     )?;
     Ok(())
 }
@@ -1291,7 +1296,7 @@ where
 {
     kv_engine
         .get_value_cf(CF_RAFT, &keys::region_txn_file_locks_key(region_id))
-        .map(|db_v| db_v.map(|v| TxnFileLocks::unmarshall(Bytes::from(v.to_vec()))))
+        .map(|db_v| db_v.map(|v| unmarshal_txn_file_locks(Bytes::from(v.to_vec()))))
         .unwrap()
         .unwrap_or_default()
 }

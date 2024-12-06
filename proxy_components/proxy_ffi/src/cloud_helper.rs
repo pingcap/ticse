@@ -14,6 +14,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
+    context::{IaCtx, SnapCtx},
     dfs::{self, Dfs},
     table::{
         columnar::{
@@ -21,6 +22,7 @@ use kvengine::{
             GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         is_deleted,
+        sstable::BlockCache,
     },
     txn_chunk_manager::TxnChunkManager,
     IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY,
@@ -208,17 +210,23 @@ impl CloudHelper {
         let runtime = self.dfs.get_runtime();
 
         let entry = self.shard_map.entry((id_ver, meta_seq)).or_insert_with(|| {
-            let shard = runtime.block_on(Shard::from_change_set(
-                format!("{:?}", id_ver),
-                self.dfs.clone(),
-                cs_pb,
-                vec![],
-                false,
-                &master_key.unwrap(),
-                None,
-                Some(self.schema_files.clone()),
-                self.txn_chunk_mgr.clone(),
-            ));
+            let snap_ctx = SnapCtx {
+                dfs: self.dfs.clone(),
+                master_key: master_key.clone().unwrap(),
+                block_cache: BlockCache::None,
+                schema_files: None,
+                txn_chunk_manager: self.txn_chunk_mgr.clone(),
+                ia_ctx: IaCtx::Disabled,
+            };
+            let shard = runtime
+                .block_on(Shard::from_change_set(
+                    format!("{:?}", id_ver),
+                    &snap_ctx,
+                    cs_pb,
+                    vec![],
+                    false,
+                ))
+                .unwrap();
             let arc_shard = Arc::new(shard);
             arc_shard
         });
@@ -336,7 +344,7 @@ impl CloudHelper {
             Duration::from_secs(10),
             &master_key.unwrap(),
         ))?;
-        match CloudColumnarReader::new(snap, table_id, columns, start_ts) {
+        match CloudColumnarReader::new(snap, self.dfs.clone(), table_id, columns, start_ts) {
             Ok(reader) => {
                 info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id);
                 Ok(reader)
@@ -419,15 +427,19 @@ async fn request_snapshot_from_leader(
                     let lock_info = delegate_resp.take_locked();
                     return Err(Error::KeyIsLocked(lock_info));
                 }
+                let snap_ctx = SnapCtx {
+                    dfs: dfs.clone(),
+                    master_key: master_key.clone(),
+                    block_cache: BlockCache::None,
+                    schema_files: Some(schema_files),
+                    txn_chunk_manager,
+                    ia_ctx: IaCtx::Disabled, // TODO: enable ia
+                };
                 return Ok(SnapAccess::construct_snapshot(
                     tag,
-                    dfs.clone(),
+                    &snap_ctx,
                     delegate_resp.get_mem_table_data(),
                     delegate_resp.get_snapshot(),
-                    master_key,
-                    None,
-                    Some(schema_files.clone()),
-                    txn_chunk_manager,
                 )
                 .await?);
             }
@@ -631,11 +643,13 @@ pub struct CloudColumnarReader {
     reader: Box<ColumnarMvccReader>,
     block: Block,
     schema: Schema,
+    dfs: Arc<dyn Dfs>,
 }
 
 impl CloudColumnarReader {
     pub fn new(
         snap_access: SnapAccess,
+        dfs: Arc<dyn Dfs>,
         table_id: i64,
         columns: &[ColumnInfo],
         start_ts: u64,
@@ -652,9 +666,10 @@ impl CloudColumnarReader {
             table_id,
             handle_column: table_schema.handle_column.clone(),
             version_column: table_schema.version_column.clone(),
-            txn_id_column: None,
             columns: columns.to_vec(),
             pk_col_ids: table_schema.pk_col_ids.clone(),
+            vector_indexes: table_schema.vector_indexes.clone(),
+            properties: table_schema.properties.clone(),
         };
         schema_buf
             .columns
@@ -664,6 +679,7 @@ impl CloudColumnarReader {
 
         let mut reader = Self {
             reader: mvcc_reader,
+            dfs,
             block,
             schema: schema.clone(),
         };
@@ -687,6 +703,8 @@ impl CloudColumnarReader {
             end_key
         };
 
+        let runtime = reader.dfs.get_runtime();
+
         info!("new cloud columnar reader with schema: {:?}", schema);
         if is_common_handle {
             let start_handle = if &*bound_start > row_key_prefix.as_slice() {
@@ -699,9 +717,8 @@ impl CloudColumnarReader {
             } else {
                 GLOBAL_COMMON_HANDLE_END
             };
-            reader
-                .reader
-                .set_handle_range(start_handle, end_handle)
+            runtime
+                .block_on(reader.reader.set_handle_range(start_handle, end_handle))
                 .unwrap();
         } else {
             let start_handle = if &*bound_start > row_key_prefix.as_slice() {
@@ -716,9 +733,8 @@ impl CloudColumnarReader {
             } else {
                 None
             };
-            reader
-                .reader
-                .set_int_handle_range(start_handle, end_handle)
+            runtime
+                .block_on(reader.reader.set_int_handle_range(start_handle, end_handle))
                 .unwrap();
         }
         Ok(reader)
@@ -726,7 +742,9 @@ impl CloudColumnarReader {
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
         self.block.reset();
-        self.reader.read_block(&mut self.block, read_limit)
+        self.dfs
+            .get_runtime()
+            .block_on(self.reader.read_block(&mut self.block, read_limit))
     }
 
     pub fn ffi_read_handle(&mut self) -> Vec<u8> {

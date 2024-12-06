@@ -533,7 +533,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         );
         let txn_file = self
             .txn_chunk_mgr
-            .load_txn_file_from_ref(region_id, shard_ver, &txn_file_ref, encryption_key)
+            .load_txn_file_from_ref(region_id, shard_ver, &txn_file_ref, false, encryption_key)
             .unwrap();
         if !txn_file_ref.user_meta.is_empty() {
             let um = UserMeta::from_slice(&txn_file_ref.user_meta);
@@ -578,8 +578,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
-            InnerKey::from_outer_key(&outer_start, inner_key_off),
-            InnerKey::from_outer_end_key(&outer_end, inner_key_off),
+            InnerKey::from_outer_key(&outer_start),
+            InnerKey::from_outer_end_key(&outer_end),
         );
         let txn_file_iter = TxnFileIterator::new(txn_file, false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
@@ -622,8 +622,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
-            InnerKey::from_outer_key(&outer_start, inner_key_off),
-            InnerKey::from_outer_end_key(&outer_end, inner_key_off),
+            InnerKey::from_outer_key(&outer_start),
+            InnerKey::from_outer_end_key(&outer_end),
         );
         iter.seek(inner_start);
         while iter.valid() {
@@ -664,8 +664,8 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
-            InnerKey::from_outer_key(&outer_start, inner_key_off),
-            InnerKey::from_outer_end_key(&outer_end, inner_key_off),
+            InnerKey::from_outer_key(&outer_start),
+            InnerKey::from_outer_end_key(&outer_end),
         );
         iter.seek(inner_start);
         while iter.valid() {

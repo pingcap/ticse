@@ -54,7 +54,11 @@ use file_system::{
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
-use kvengine::{dfs::Dfs, txn_chunk_manager::TxnChunkManager};
+use kvengine::{
+    dfs::Dfs,
+    table::sstable::BlockCache,
+    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
+};
 use kvproto::{
     debugpb::create_debug, diagnosticspb::create_diagnostics, import_sstpb::create_import_sst,
 };
@@ -154,8 +158,9 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     let txn_chunk_mgr = TxnChunkManager::new(
         None,
         tikv.dfs.clone(),
-        None,
-        tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
+        BlockCache::None,
+        with_pool_size(tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8)),
+        TxnChunkManagerConfig::default(),
     );
 
     let proxy_config_str = serde_json::to_string(&tikv.proxy_config).unwrap_or_default();
@@ -289,8 +294,9 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
     let txn_chunk_mgr = TxnChunkManager::new(
         None,
         tikv.dfs.clone(),
-        None,
-        tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
+        BlockCache::None,
+        with_pool_size(tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8)),
+        TxnChunkManagerConfig::default(),
     );
 
     let master_key = runtime.block_on(security_config.new_master_key());

@@ -24,7 +24,7 @@ impl CompactExt for RocksEngine {
         Ok(false)
     }
 
-    fn compact_range_cf(
+    fn compact_range(
         &self,
         cf: &str,
         start_key: Option<&[u8]>,
@@ -41,6 +41,15 @@ impl CompactExt for RocksEngine {
         compact_opts.set_max_subcompactions(max_subcompactions as i32);
         db.compact_range_cf_opt(handle, &compact_opts, start_key, end_key);
         Ok(())
+    }
+
+    fn compact_files_in_range(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        output_level: Option<i32>,
+    ) -> Result<()> {
+        unimplemented!()
     }
 
     fn compact_files_in_range_cf(
