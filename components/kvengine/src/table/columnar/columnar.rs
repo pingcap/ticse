@@ -850,6 +850,7 @@ impl ColumnBuffer {
         }
     }
 
+    // Used by proxy.
     pub fn serialize_for_tiflash(
         &self,
         buf: &mut Vec<u8>,
@@ -859,7 +860,6 @@ impl ColumnBuffer {
     ) {
         buf.clear();
         let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
-        info!("serialize_for_tiflash tp: {} length: {}", tp, self.length());
         if self.is_nullable() {
             for _ in 0..self.length() {
                 buf.put_u8(0);
@@ -1073,7 +1073,7 @@ impl ColumnBuffer {
             FieldTypeTp::Unspecified => {}
             _ => unreachable!(),
         }
-        info!(
+        debug!(
             "serialize_for_tiflash tp: {} length: {} data size: {}",
             tp,
             self.length(),
