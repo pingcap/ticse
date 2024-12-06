@@ -357,7 +357,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                     break ret;
                 }
                 retry += 1;
-                error!("analyze other failed, {} error {}", tag, ret.err().unwrap());
+                error!("analyze failed, {} error {}", tag, ret.err().unwrap());
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             // Do not fallback to local if remote analyze failed. Or else it may
