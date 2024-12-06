@@ -149,7 +149,7 @@ fn test_random_with_tidb() {
         INITIAL_KEYSPACE_COUNT,
         enable_inner_key_off,
         remote_cop_min_size,
-        true, // columnar_switch_on,
+        columnar_switch_on,
         block_cache_type,
         Some(&tc),
     );
