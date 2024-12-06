@@ -711,11 +711,9 @@ impl ServerCluster {
         for _ in 0..workers_cnt {
             let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
 
-            // let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
-            // std::fs::create_dir_all(&data_dir)
-            //     .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
-            // let data_dir = data_dir.to_string_lossy().into_owned();
-            let data_dir = "".to_string();
+            let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
+            std::fs::create_dir_all(&data_dir)
+                .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
@@ -733,7 +731,7 @@ impl ServerCluster {
                 cop_block_cache_size: opts.cop_block_cache_size,
                 cop_block_cache_type: opts.cop_block_cache_type,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
-                data_dir,
+                data_dir: data_dir.to_string_lossy().into_owned(),
                 ia_segment_size: opts.ia_segment_size,
                 ia_freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                 ia_mem_cap: ReadableSize(opts.ia_mem_cap as u64),

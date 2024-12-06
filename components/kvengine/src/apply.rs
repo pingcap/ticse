@@ -324,7 +324,7 @@ impl EngineCore {
             let last_version = last.get_version();
             if last_version != l0_version {
                 #[cfg(feature = "debug-trace-mem-table")]
-                log_mem_table_actions(shard.id);
+                dump_mem_table_actions(shard.id);
 
                 panic!(
                     "{} mem table last version {}, size {} not match L0 version {}, shard meta seq {}, flush seq {}",
@@ -975,7 +975,7 @@ impl EngineCore {
 }
 
 #[cfg(feature = "debug-trace-mem-table")]
-fn log_mem_table_actions(region_id: u64) {
+fn dump_mem_table_actions(region_id: u64) {
     use tikv_util::tracer::TRACER;
     let actions = TRACER.get_mem_table_actions(region_id);
     info!("mem table actions: region {}: {:?}", region_id, actions);
