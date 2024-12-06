@@ -603,6 +603,7 @@ impl LoadDataCleanupWorker {
 
     pub fn run(&mut self) {
         let interval = Duration::from_secs(self.cleanup_interval_secs);
+        info!("start to run cleanup worker");
         loop {
             let task_states: Vec<LoadTaskStates> = self
                 .running_tasks
@@ -613,14 +614,14 @@ impl LoadDataCleanupWorker {
                 })
                 .collect();
 
-            println!("start to check");
             for task_state in task_states {
+                let now_timestamp = chrono::Utc::now().timestamp();
                 let task_id = task_state.task_id;
                 let tracing_task_state =
                     self.tracing_task_states
                         .entry(task_id.clone())
                         .or_insert(TracingTaskState {
-                            updated_at: chrono::Utc::now().timestamp(),
+                            updated_at: now_timestamp,
                             canceled_at: 0,
                             canceled: false,
                             flushed_files: 0,
@@ -635,15 +636,14 @@ impl LoadDataCleanupWorker {
                     tracing_task_state.flushed_files = task_state.flushed_files;
                     tracing_task_state.created_files = task_state.created_files;
                     tracing_task_state.ingested_regions = task_state.ingested_regions;
-                    tracing_task_state.updated_at = chrono::Utc::now().timestamp();
+                    tracing_task_state.updated_at = now_timestamp;
                 }
 
                 if tracing_task_state.canceled != task_state.canceled {
                     tracing_task_state.canceled = task_state.canceled;
-                    tracing_task_state.canceled_at = chrono::Utc::now().timestamp();
+                    tracing_task_state.canceled_at = now_timestamp;
                 }
 
-                let now_timestamp = chrono::Utc::now().timestamp();
                 if tracing_task_state.canceled_at > 0
                     && now_timestamp - tracing_task_state.canceled_at
                         > self.cancelled_task_expire_secs
@@ -927,7 +927,7 @@ mod tests {
             let mut states = scheduler3.states.lock().unwrap();
             states.flushed_files += i;
             drop(states);
-            std::thread::sleep(Duration::from_secs(2)); // 20s
+            std::thread::sleep(Duration::from_secs(2)); // 20s = 10 * 2s
         }
 
         receiver1.try_recv().unwrap();

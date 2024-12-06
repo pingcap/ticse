@@ -198,7 +198,7 @@ fn start_server(
         });
     }
     if !config.push_metrics_interval.is_zero() {
-        load_data_config.metrics_gather_intercal = config.push_metrics_interval.0;
+        load_data_config.metrics_gather_interval = config.push_metrics_interval.0;
     }
 
     if !config.data_dir.is_empty() {

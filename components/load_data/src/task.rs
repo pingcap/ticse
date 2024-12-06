@@ -189,7 +189,7 @@ pub struct LoadDataConfig {
     pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
-    pub metrics_gather_intercal: Duration,
+    pub metrics_gather_interval: Duration,
 }
 
 impl Default for LoadDataConfig {
@@ -204,7 +204,7 @@ impl Default for LoadDataConfig {
             enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
-            metrics_gather_intercal: DEFAULT_METRICS_GATHER_INTERVAL,
+            metrics_gather_interval: DEFAULT_METRICS_GATHER_INTERVAL,
         }
     }
 }
@@ -243,6 +243,7 @@ pub struct TaskContext {
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     pub prepend_keyspace_id: Option<u32>,
+    pub keyspace_id: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -536,7 +537,7 @@ impl LoadTaskWorker {
                     } else {
                         None
                     };
-                    std::thread::sleep(self.config.metrics_gather_intercal);
+                    std::thread::sleep(self.config.metrics_gather_interval);
                     remove_metrics(&self.task_ctx.task_id, keyspace_id);
                     return;
                 }
