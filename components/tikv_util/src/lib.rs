@@ -168,6 +168,22 @@ pub fn set_current_region_thread_local(region_id: u64) {
     CURRENT_REGION.with(|c| c.set(region_id))
 }
 
+/// ***********  ✨ Codeium Command ⭐  ************
+/// Initializes the task-local storage for the current asynchronous task.
+///
+/// This function sets up a task-local variable `TASK_CURRENT_REGION` with
+/// an initial value of `0`, and executes the provided future `f` within
+/// that task-local scope.
+///
+/// # Arguments
+///
+/// * `f` - A future that will be executed within the task-local context.
+///
+/// # Returns
+///
+/// The output of the provided future `f`.
+
+/// ****  6990ee35-a73b-46bc-b43e-de882dafb6e3  ******
 pub async fn init_task_local<F: Future>(f: F) -> F::Output {
     TASK_CURRENT_REGION
         .scope(std::cell::Cell::<u64>::new(0), f)
