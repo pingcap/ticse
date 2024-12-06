@@ -656,8 +656,7 @@ impl LoadDataCleanupWorker {
                     if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
                         scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
                     }
-                } else if tracing_task_state.updated_at > 0
-                    && now_timestamp - tracing_task_state.updated_at > self.idle_task_expire_secs
+                } else if now_timestamp - tracing_task_state.updated_at > self.idle_task_expire_secs
                 {
                     info!(
                         "clean up idle task {}, duration {}",
