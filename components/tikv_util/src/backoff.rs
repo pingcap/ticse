@@ -5,7 +5,7 @@ use std::time::Duration;
 use rand::Rng as _;
 
 #[derive(Debug, Copy, Clone)]
-pub struct MaxAttemptsExceededError {}
+pub struct MaxAttemptsExceededError;
 
 impl std::error::Error for MaxAttemptsExceededError {
     fn description(&self) -> &str {
@@ -45,7 +45,7 @@ impl ExponentialBackoff {
 
     pub fn next_delay(&mut self) -> Result<Duration, MaxAttemptsExceededError> {
         if self.current_attempts >= self.max_attempts {
-            return Err(MaxAttemptsExceededError {});
+            return Err(MaxAttemptsExceededError);
         }
 
         self.current_attempts += 1;
