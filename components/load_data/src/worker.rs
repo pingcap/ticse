@@ -1754,7 +1754,7 @@ fn build_readers(
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
     for file_meta in file_metas {
-        let file = fs::File::open(file_meta.file_path).unwrap();
+        let file = File::open(file_meta.file_path).unwrap();
         let (method, key) = if let Some(key) = &task_ctx.encryption_key {
             (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
         } else {
