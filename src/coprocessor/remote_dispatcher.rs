@@ -160,7 +160,7 @@ pub async fn remote_handle_request_with_retry(
                 if let Ok(delay) = backoff.next_delay() {
                     sleep_async(delay).await;
                 } else {
-                    warn!("{}:{}: max retry attempts is exceeded", tag, req_type);
+                    warn!("{}:{}: retry limit exceeded", tag, req_type; "backoff" => ?backoff);
                     return Err(err);
                 }
             }
@@ -382,7 +382,7 @@ impl RemoteDagDispatcher {
                 Err(err @ Error::DeadlineExceeded) => return Err(err),
                 Err(err) => {
                     error!(
-                        "{} remote coprocessor error {:?}, attempts {}",
+                        "{} dispatch remote coprocessor error {:?}, attempts {}",
                         self.tag,
                         err,
                         backoff.current_attempts(),
@@ -393,8 +393,13 @@ impl RemoteDagDispatcher {
                     }
 
                     // TODO: distinguish from retryable and not retryable error.
-                    let delay = backoff.next_delay().unwrap();
-                    sleep_async(delay).await;
+                    if let Ok(delay) = backoff.next_delay() {
+                        sleep_async(delay).await;
+                    } else {
+                        // Should not reach here. But still handle the error for safety.
+                        error!("{} dispatch remote coprocessor: retry limit exceeded", self.tag, "backoff" => ?backoff);
+                        return Err(err);
+                    }
                 }
             }
         }
