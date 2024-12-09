@@ -22,6 +22,7 @@ use crate::{
     wal_chunk_file_prefix, wal_file_name, Error, Result, Task,
 };
 
+#[derive(Debug)]
 pub(crate) struct LightweightBackupConfig {
     pub(crate) dir: PathBuf,
     pub(crate) wal_chunk_target_file_size: usize,
@@ -80,6 +81,7 @@ impl ObjectStorageWorker {
         task_rx: Receiver<ObjectStorageTask>,
         callback: Sender<Task>,
     ) -> Self {
+        info!("dfs worker config: {:?}", config);
         let dfs_config = config.dfs_config.clone();
         let wal_chunk_target_file_size = config.wal_chunk_target_file_size;
         let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
