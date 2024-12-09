@@ -243,6 +243,7 @@ pub struct TaskContext {
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     pub prepend_keyspace_id: Option<u32>,
+    pub keyspace_id: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -525,17 +526,7 @@ impl LoadTaskWorker {
                 LoadTaskMsg::Cleanup => {
                     self.remove_local_files();
 
-                    let keyspace_id = if self.task_ctx.inner_key_off.is_some() {
-                        let keyspace_id =
-                            if let Some(prepend_keyspace_id) = self.task_ctx.prepend_keyspace_id {
-                                prepend_keyspace_id.to_string()
-                            } else {
-                                ApiV2::get_keyspace_id_str(&self.task_ctx.outer_key_prefix)
-                            };
-                        Some(keyspace_id)
-                    } else {
-                        None
-                    };
+                    let keyspace_id = self.task_ctx.keyspace_id.map(|keyspace_id| keyspace_id.to_string());
                     std::thread::sleep(self.config.metrics_gather_interval);
                     remove_metrics(&self.task_ctx.task_id, keyspace_id);
                     return;
@@ -559,6 +550,7 @@ impl LoadTaskWorker {
 
     pub fn set_inner_key_off_and_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
+            self.task_ctx.keyspace_id = ApiV2::get_u32_keyspace_id_by_key(first_key.chunk());
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
                 first_key.chunk(),
@@ -963,17 +955,6 @@ impl LoadTaskWorker {
             if check_point_store_guard.checkpoint_ctx.get_is_recover() {
                 sst_metas = check_point_store_guard.get_sst_meta();
             }
-            let keyspace_id = if !sst_metas.is_empty() {
-                let key = if self.task_ctx.outer_key_prefix.is_empty() {
-                    sst_metas.first().unwrap().smallest.as_slice()
-                } else {
-                    self.task_ctx.outer_key_prefix.as_slice()
-                };
-                ApiV2::get_keyspace_id_str(key)
-            } else {
-                "".to_string()
-            };
-
             let mut data_size = 0;
             let mut total_kvs = 0;
             for sst_meta in sst_metas.iter() {
@@ -990,7 +971,7 @@ impl LoadTaskWorker {
             )?;
 
             let mut wru = 0.0;
-            if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
+            if self.config.rg_config.is_some() && self.task_ctx.keyspace_id.is_some() {
                 let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
                 // The calculation formula is a reference to the pd's ru consumption,
                 // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
@@ -1011,13 +992,14 @@ impl LoadTaskWorker {
                         * TXN_FILE_RU_DISCOUNT_RATIO
                         * REPLICA_NUMS;
 
+                let keyspace_id = self.task_ctx.keyspace_id.unwrap().to_string();
                 LOAD_DATA_WRU_COST_COUNTER
                     .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
                     .inc_by(wru as u64);
             }
             info!(
-                "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
-                self.task_ctx.task_id, data_size, wru, keyspace_id
+                "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {:?}",
+                self.task_ctx.task_id, data_size, wru, self.task_ctx.keyspace_id,
             );
         }
         Ok(())

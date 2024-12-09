@@ -705,6 +705,7 @@ mod tests {
             outer_key_prefix: vec![],
             encryption_key: None,
             prepend_keyspace_id: None,
+            keyspace_id: None,
         };
         let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
 
@@ -952,6 +953,7 @@ mod tests {
             outer_key_prefix: vec![],
             encryption_key: None,
             prepend_keyspace_id: None,
+            keyspace_id: None,
         };
 
         let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
