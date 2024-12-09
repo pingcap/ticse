@@ -526,7 +526,10 @@ impl LoadTaskWorker {
                 LoadTaskMsg::Cleanup => {
                     self.remove_local_files();
 
-                    let keyspace_id = self.task_ctx.keyspace_id.map(|keyspace_id| keyspace_id.to_string());
+                    let keyspace_id = self
+                        .task_ctx
+                        .keyspace_id
+                        .map(|keyspace_id| keyspace_id.to_string());
                     std::thread::sleep(self.config.metrics_gather_interval);
                     remove_metrics(&self.task_ctx.task_id, keyspace_id);
                     return;
