@@ -41,8 +41,8 @@ pub struct KvPairsReader {
     next_offset: usize,
     buf_rx: Receiver<Result<Vec<u8>>>,
     key_comm_prefix_len: usize,
-    lower_bound: Vec<u8>,
-    upper_bound: Vec<u8>,
+    lower_bound_suffix: Vec<u8>,
+    upper_bound_suffix: Vec<u8>,
     table_prefix_offset: usize,
 }
 
@@ -50,8 +50,8 @@ impl KvPairsReader {
     pub fn new(
         count: usize,
         mut reader: DecrypterReader<File>,
-        lower_bound: Vec<u8>,
-        upper_bound: Vec<u8>,
+        lower_bound_suffix: Vec<u8>,
+        upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
     ) -> Self {
         let (buf_tx, buf_rx) = bounded(1);
@@ -92,8 +92,8 @@ impl KvPairsReader {
             next_offset: 0,
             buf_rx,
             key_comm_prefix_len: 0,
-            lower_bound,
-            upper_bound,
+            lower_bound_suffix,
+            upper_bound_suffix,
             table_prefix_offset,
         }
     }
@@ -102,12 +102,8 @@ impl KvPairsReader {
         self.next()?;
 
         self.key_comm_prefix_len = key_comm_prefix_len;
-        if !self.upper_bound.is_empty() {
-            self.upper_bound = self.upper_bound[key_comm_prefix_len..].to_vec();
-        }
-        if !self.lower_bound.is_empty() {
-            self.lower_bound = self.lower_bound[key_comm_prefix_len..].to_vec();
-            while self.valid() && self.key_suffix() < self.lower_bound.as_slice() {
+        if !self.lower_bound_suffix.is_empty() {
+            while self.valid() && self.key_suffix() < self.lower_bound_suffix.as_slice() {
                 self.next()?;
             }
         }
@@ -139,7 +135,8 @@ impl KvPairsReader {
 
     fn valid(&self) -> bool {
         self.idx <= self.count
-            && (self.upper_bound.is_empty() || self.key_suffix() < self.upper_bound.as_slice())
+            && (self.upper_bound_suffix.is_empty()
+                || self.key_suffix() < self.upper_bound_suffix.as_slice())
     }
 
     fn next(&mut self) -> Result<()> {

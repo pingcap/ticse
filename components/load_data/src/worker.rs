@@ -686,7 +686,13 @@ impl KvPairsWorker {
         let mut recv_count = 0;
 
         let file_metas = mem::take(&mut self.l0_file_metas);
-        let readers = build_readers(&self.task_ctx, file_metas, vec![], vec![]);
+        let readers = build_readers(
+            &self.task_ctx,
+            file_metas,
+            self.key_comm_prefix.len(),
+            vec![],
+            vec![],
+        );
         let mut merge_iter = MergeIterator::new(
             readers,
             &self.task_ctx.outer_key_prefix,
@@ -1258,7 +1264,13 @@ impl BuildingWorker {
             self.task_ctx.task_id, self.worker_id, self.key_comm_prefix
         );
         let start = Instant::now();
-        let readers = build_readers(&self.task_ctx, file_metas, start_key, end_key);
+        let readers = build_readers(
+            &self.task_ctx,
+            file_metas,
+            self.key_comm_prefix.len(),
+            start_key,
+            end_key,
+        );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
         let mut recv_count = 0;
@@ -1270,7 +1282,7 @@ impl BuildingWorker {
 
         let mut errs = vec![];
         while merge_iter.valid() {
-            let (batch, _) = self.read_batch(&mut merge_iter, self.config.sst_file_size)?;
+            let batch = self.read_batch(&mut merge_iter, self.config.sst_file_size)?;
             if batch.is_empty() {
                 break;
             }
@@ -1341,13 +1353,8 @@ impl BuildingWorker {
         Ok(mem::take(&mut self.dup_entries))
     }
 
-    fn read_batch(
-        &mut self,
-        merge_iter: &mut MergeIterator,
-        batch_size: usize,
-    ) -> Result<(Vec<u8>, usize)> {
+    fn read_batch(&mut self, merge_iter: &mut MergeIterator, batch_size: usize) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(batch_size);
-        let mut kv_count = 0;
         let mut pre_table_id = vec![];
         while merge_iter.valid() {
             let key = merge_iter.key();
@@ -1356,11 +1363,11 @@ impl BuildingWorker {
             let val_len = val.len();
 
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() {
-                return Ok((buf, kv_count));
+                return Ok(buf);
             }
             let table_id = merge_iter.table_id();
             if !pre_table_id.is_empty() && pre_table_id.as_slice() != table_id {
-                return Ok((buf, kv_count));
+                return Ok(buf);
             }
             pre_table_id = table_id.to_vec();
 
@@ -1368,10 +1375,9 @@ impl BuildingWorker {
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
             buf.extend_from_slice(val);
-            kv_count += 1;
             merge_iter.next()?;
         }
-        Ok((buf, kv_count))
+        Ok(buf)
     }
 
     fn alloc_file_id(&mut self) -> Result<u64> {
@@ -1748,6 +1754,7 @@ impl BuildingWorker {
 fn build_readers(
     task_ctx: &TaskContext,
     file_metas: Vec<FileMeta>,
+    key_comm_prefix: usize,
     lower_bound: Vec<u8>,
     upper_bound: Vec<u8>,
 ) -> Vec<KvPairsReader> {
@@ -1769,11 +1776,23 @@ fn build_readers(
             Iv::Empty
         };
         let decrypter_reader = DecrypterReader::new(file, method, key, iv).unwrap();
+
+        let lower_bound_suffix = if !lower_bound.is_empty() && lower_bound > file_meta.first_key {
+            lower_bound.as_slice()[key_comm_prefix..].to_vec()
+        } else {
+            vec![]
+        };
+        let upper_bound_suffix = if !upper_bound.is_empty() && upper_bound <= file_meta.last_key {
+            lower_bound.as_slice()[key_comm_prefix..].to_vec()
+        } else {
+            vec![]
+        };
+
         let reader = KvPairsReader::new(
             file_meta.kv_count,
             decrypter_reader,
-            lower_bound.clone(),
-            upper_bound.clone(),
+            lower_bound_suffix,
+            upper_bound_suffix,
             table_prefix_offset,
         );
         readers.push(reader);
