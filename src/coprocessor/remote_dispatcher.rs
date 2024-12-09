@@ -397,7 +397,7 @@ impl RemoteDagDispatcher {
                         sleep_async(delay).await;
                     } else {
                         // Should not reach here. But still handle the error for safety.
-                        error!("{} dispatch remote coprocessor: retry limit exceeded", self.tag, "backoff" => ?backoff);
+                        error!("{} dispatch remote coprocessor: retry limit exceeded", self.tag; "backoff" => ?backoff);
                         return Err(err);
                     }
                 }
