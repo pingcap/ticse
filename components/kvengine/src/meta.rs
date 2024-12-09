@@ -643,7 +643,7 @@ impl ShardMeta {
     pub fn is_empty_table_change(tc: &pb::TableChange) -> bool {
         tc.get_table_deletes().is_empty()
             && tc.get_table_creates().is_empty()
-            && tc.get_columnar_creates().is_empty()
+            && tc.get_columnar_deletes().is_empty()
             && tc.get_columnar_creates().is_empty()
     }
 
