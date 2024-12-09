@@ -850,9 +850,8 @@ impl ColumnBuffer {
         }
     }
 
-    // Used by proxy.
     fn compute_size_for_tiflash(&self, tp: FieldTypeTp, prec: u8) -> usize {
-        match tp {
+        let data_size = match tp {
             FieldTypeTp::NewDecimal => {
                 let item_size = match prec {
                     0..=9 => 4,
@@ -870,7 +869,7 @@ impl ColumnBuffer {
             | FieldTypeTp::TinyBlob
             | FieldTypeTp::MediumBlob
             | FieldTypeTp::LongBlob
-            | FieldTypeTp::Json => self.offsets.last().copied().unwrap() as usize,
+            | FieldTypeTp::Json => self.offsets.last().copied().unwrap() as usize + self.length() * 4 /* varint */,
             FieldTypeTp::Tiny => self.length(),
             FieldTypeTp::Short => self.length() * 2,
             FieldTypeTp::Int24 | FieldTypeTp::Long => self.length() * 4,
@@ -891,6 +890,11 @@ impl ColumnBuffer {
             }
             FieldTypeTp::Unspecified => self.length(),
             _ => unreachable!(),
+        };
+        if self.is_nullable() {
+            self.length() /* nulls map */ + data_size
+        } else {
+            data_size
         }
     }
 
@@ -904,8 +908,7 @@ impl ColumnBuffer {
     ) {
         buf.clear();
         let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
-        let target_size = if self.is_nullable() { self.length() } else { 0 }
-            + self.compute_size_for_tiflash(tp, prec);
+        let target_size = self.compute_size_for_tiflash(tp, prec);
         buf.reserve(target_size);
         if self.is_nullable() {
             buf.extend_from_slice(&self.nulls);
