@@ -614,8 +614,8 @@ impl LoadDataCleanupWorker {
                 })
                 .collect();
 
+            let now_timestamp = chrono::Utc::now().timestamp();
             for task_state in task_states {
-                let now_timestamp = chrono::Utc::now().timestamp();
                 let task_id = task_state.task_id;
                 let tracing_task_state =
                     self.tracing_task_states
