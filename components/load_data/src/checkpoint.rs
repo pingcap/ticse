@@ -927,8 +927,8 @@ mod tests {
             let mut states = scheduler3.states.lock().unwrap();
             states.flushed_files += i;
             drop(states);
-            std::thread::sleep(Duration::from_secs(2)); // 20s = 10 * 2s
-        }
+            std::thread::sleep(Duration::from_secs(2));
+        } // takes 20s = 10 * 2s
 
         receiver1.try_recv().unwrap();
         receiver2.try_recv().unwrap();
