@@ -367,8 +367,7 @@ impl RemoteDagDispatcher {
         );
         let req_body = Bytes::from(req_body);
 
-        let mut backoff =
-            ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
+        let mut backoff = ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
         loop {
             match remote_request(
                 &self.remote_ctx,
