@@ -610,7 +610,7 @@ impl LoadDataCleanupWorker {
                 .iter()
                 .map(|x| {
                     x.check_task_thread_finished();
-                    x.states.lock().unwrap().clone()
+                    x.states.read().unwrap().clone()
                 })
                 .collect();
 
@@ -687,6 +687,8 @@ impl LoadDataCleanupWorker {
 
 #[cfg(test)]
 mod tests {
+
+    use std::sync::RwLock;
 
     use tempfile::TempDir;
 
@@ -870,12 +872,12 @@ mod tests {
         });
         let scheduler = LoadTaskScheduler {
             sender,
-            states: Arc::new(Mutex::new(LoadTaskStates::default())),
+            states: Arc::new(RwLock::new(LoadTaskStates::default())),
             writers: Arc::new(Mutex::new(WritersStates::default())),
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
             check_point_store: Arc::new(Mutex::new(checkpoint_store)),
         };
-        let mut states = scheduler.states.lock().unwrap();
+        let mut states = scheduler.states.write().unwrap();
         states.task_id = task_id.to_string();
         drop(states);
         scheduler.cancel("cancel for test".to_string());
@@ -890,12 +892,12 @@ mod tests {
         });
         let scheduler2 = LoadTaskScheduler {
             sender,
-            states: Arc::new(Mutex::new(LoadTaskStates::default())),
+            states: Arc::new(RwLock::new(LoadTaskStates::default())),
             writers: Arc::new(Mutex::new(WritersStates::default())),
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
             check_point_store: Arc::new(Mutex::new(checkpoint_store)),
         };
-        let mut states = scheduler2.states.lock().unwrap();
+        let mut states = scheduler2.states.write().unwrap();
         states.task_id = task_id.to_string();
         drop(states);
         running_tasks.insert(task_id.to_owned(), scheduler2.clone());
@@ -909,12 +911,12 @@ mod tests {
         });
         let scheduler3 = LoadTaskScheduler {
             sender,
-            states: Arc::new(Mutex::new(LoadTaskStates::default())),
+            states: Arc::new(RwLock::new(LoadTaskStates::default())),
             writers: Arc::new(Mutex::new(WritersStates::default())),
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
             check_point_store: Arc::new(Mutex::new(checkpoint_store)),
         };
-        let mut states = scheduler3.states.lock().unwrap();
+        let mut states = scheduler3.states.write().unwrap();
         states.task_id = task_id.to_string();
         drop(states);
         running_tasks.insert(task_id.to_owned(), scheduler3.clone());
@@ -925,7 +927,7 @@ mod tests {
         });
 
         for i in 0..10 {
-            let mut states = scheduler3.states.lock().unwrap();
+            let mut states = scheduler3.states.write().unwrap();
             states.flushed_files += i;
             drop(states);
             std::thread::sleep(Duration::from_secs(2));
@@ -936,8 +938,8 @@ mod tests {
         let msg = receiver3.try_recv();
         assert!(msg.is_err());
 
-        assert!(scheduler2.states.lock().unwrap().canceled);
-        assert!(!scheduler3.states.lock().unwrap().canceled);
+        assert!(scheduler2.states.read().unwrap().canceled);
+        assert!(!scheduler3.states.read().unwrap().canceled);
         assert!(running_tasks.len() == 1);
     }
 
