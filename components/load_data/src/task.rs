@@ -496,7 +496,11 @@ impl LoadTaskWorker {
                             self.reader_errs.first().unwrap().to_string()
                         };
                         self.scheduler.cancel(err_msg);
-                        if self.file_idx > self.reader_errs.len() + self.readers.len() {
+                        if self.file_idx
+                            > self.reader_errs.len()
+                                + self.readers.len()
+                                + self.unhandled_readers.len()
+                        {
                             let recv_count = self.file_idx
                                 - self.reader_errs.len()
                                 - self.readers.len()

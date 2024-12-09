@@ -188,7 +188,10 @@ impl KvPairsWorker {
                             "{} worker-{} error: {:?}",
                             self.task_ctx.task_id, self.worker_id, err
                         ));
-                        if self.l0_file_idx > self.flush_file_errs.len() + self.l0_file_metas.len()
+                        if self.l0_file_idx
+                            > self.flush_file_errs.len()
+                                + self.l0_file_metas.len()
+                                + self.unhandled_flush_files.len()
                         {
                             let recv_count = self.l0_file_idx
                                 - self.l0_file_metas.len()
@@ -235,7 +238,7 @@ impl KvPairsWorker {
                     if let Err(err) = fs::remove_dir_all(&self.l1_data_dir) {
                         error!(
                             "{} worker-{} failed to remove data dir {:?}, error {:?}",
-                            self.task_ctx.task_id, self.worker_id, self.l0_data_dir, err
+                            self.task_ctx.task_id, self.worker_id, self.l1_data_dir, err
                         );
                     }
                     return;
@@ -537,7 +540,11 @@ impl KvPairsWorker {
                         error: self.scheduler.error_msg(),
                     };
                     cb(FlushStates::FlushResult { flush_result });
-                    if self.l0_file_idx > self.flush_file_errs.len() + self.l0_file_metas.len() {
+                    if self.l0_file_idx
+                        > self.flush_file_errs.len()
+                            + self.l0_file_metas.len()
+                            + self.unhandled_flush_files.len()
+                    {
                         let recv_count = self.l0_file_idx
                             - self.flush_file_errs.len()
                             - self.l0_file_metas.len()
