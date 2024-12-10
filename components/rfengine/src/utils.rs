@@ -153,10 +153,13 @@ pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64, bool /* 
 /// Try to get integral WAL chunks with maximum length, and ignore some
 /// overlapping separated chunks.
 ///
-/// The algorithm is simple and greedy and may not be optimal. It just picks the
-/// largest one from chunks with same start offset.
+/// The algorithm is simple and greedy, and may not be optimal. It just picks
+/// the largest one from chunks with same start offset.
 ///
-/// It's based on the abnormal chunks are generated. See https://github.com/tidbcloud/cloud-storage-engine/issues/2033 for details.
+/// It's based on how abnormal chunks are generated, which would be lost, or
+/// re-written with larger size.
+///
+/// See https://github.com/tidbcloud/cloud-storage-engine/issues/2033 for details.
 pub fn get_integral_wal_chunks(
     chunks: Vec<String>,
 ) -> StdResult<
@@ -168,7 +171,7 @@ pub fn get_integral_wal_chunks(
     (String, Vec<String>),
 > {
     if chunks.is_empty() {
-        return Ok((vec![], 0, false));
+        return Ok((chunks, 0, false));
     }
 
     let first_chunk = chunks.first().unwrap();
@@ -204,13 +207,12 @@ pub fn get_integral_wal_chunks(
             debug_assert!(end_off > last_end_off, "chunks: {:?}", chunks);
             res_idx.pop();
             res_idx.push(idx);
-
             last_end_off = end_off;
             has_last_chunk = last;
         } else if start_off > last_end_off {
             break;
         } else {
-            // last_start_off < start_off < last_end_off, the chunk is ignored.
+            // last_start_off < start_off < last_end_off, ignore this chunk.
         }
     }
 
@@ -227,7 +229,7 @@ pub fn get_integral_wal_chunks(
     }
     if !to_drop.is_empty() {
         info!(
-            "get max integral wal chunks: drop abnormal chunks: {:?}",
+            "get integral wal chunks: drop abnormal chunks: {:?}",
             to_drop
         );
     }
@@ -493,6 +495,20 @@ mod tests {
                     (200, 300, true),
                 ],
                 vec![0, 1, 3],
+                300,
+                true,
+            ),
+            (
+                vec![
+                    (0, 100, false),
+                    (100, 200, false),
+                    (200, 201, false),
+                    (200, 202, false),
+                    (200, 203, false),
+                    (200, 204, false),
+                    (204, 300, true),
+                ],
+                vec![0, 1, 5, 6],
                 300,
                 true,
             ),
