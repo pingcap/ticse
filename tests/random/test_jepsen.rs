@@ -160,8 +160,9 @@ pub(crate) async fn run_jepsen_bank(
 
     join_all(handles).await;
 
-    let start_time = Instant::now_coarse();
-    while start_time.saturating_elapsed() < Duration::from_secs(30) {
+    let mut retry = 0;
+    while retry <= 30 {
+        retry += 1;
         let check = async {
             verify_bank_accounts(&pool, false).await.context("verify")?;
             let accounts = list_bank_accounts(&pool, false).await.context("list")?;
@@ -181,7 +182,7 @@ pub(crate) async fn run_jepsen_bank(
         retry_or_panic!(check.await);
         return;
     }
-    panic!("jepsen_bank: final check timeout");
+    panic!("jepsen_bank: final check retry limit exceeded");
 }
 
 async fn bank_transfer(

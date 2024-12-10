@@ -830,7 +830,8 @@ impl PdConnector {
     }
 
     pub async fn connect(&self, addr: &str) -> Result<(PdClientStub, GetMembersResponse)> {
-        info!("connecting to PD endpoint"; "endpoints" => addr);
+        let bt = backtrace::Backtrace::new();
+        info!("connecting to PD endpoint"; "endpoints" => addr, "bt" => ?bt);
         let addr_trim = trim_http_prefix(addr);
         let channel = {
             let cb = ChannelBuilder::new(self.env.clone())
