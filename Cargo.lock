@@ -5159,7 +5159,6 @@ name = "pd_client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "backtrace",
  "bstr",
  "bytes",
  "cloud_encryption",
