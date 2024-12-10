@@ -1777,7 +1777,7 @@ fn build_readers(
             vec![]
         };
         let upper_bound_suffix = if !upper_bound.is_empty() && upper_bound <= file_meta.last_key {
-            lower_bound.as_slice()[key_comm_prefix..].to_vec()
+            upper_bound.as_slice()[key_comm_prefix..].to_vec()
         } else {
             vec![]
         };
