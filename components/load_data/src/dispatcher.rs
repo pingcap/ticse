@@ -19,6 +19,7 @@ use crate::{
     },
     error::Result,
     kv::DuplicateEntry,
+    metrics::remove_metrics,
     task::{
         get_common_prefix, get_shard_meta, FlushResult, FlushStates, LoadDataConfig,
         LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, PutChunkResult,
@@ -230,6 +231,13 @@ impl Dispatcher {
                         .lock()
                         .unwrap()
                         .clean_checkpoint_data();
+
+                    let keyspace_id = self
+                        .task_ctx
+                        .keyspace_id
+                        .map(|keyspace_id| keyspace_id.to_string());
+                    std::thread::sleep(self.config.metrics_gather_interval);
+                    remove_metrics(&self.task_ctx.task_id, keyspace_id);
                 }
             }
         }
@@ -415,11 +423,10 @@ impl Dispatcher {
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         if let Err(err) = checkpoint_guard.set_ingested(dup_entries.clone()) {
             error!(
-                "{} failed to update checkpoint state, error: {:?}",
+                "{} dispatcher failed to update checkpoint state, error: {:?}",
                 self.task_ctx.task_id, err
             );
         }
-
         info!(
             "{} dispatcher finish building, duplicated entries: {}, takes {:?}",
             self.task_ctx.task_id,
