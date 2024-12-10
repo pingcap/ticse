@@ -47,7 +47,9 @@ use super::{cmsketch::CmSketch, fmsketch::FmSketch, histogram::Histogram};
 use crate::{
     coprocessor::{
         dag::TikvStorage,
-        remote_dispatcher::{encode_remote_cop_request, remote_handle_request, RemoteContext},
+        remote_dispatcher::{
+            encode_remote_cop_request, remote_handle_request_with_retry, RemoteContext,
+        },
         MEMTRACE_ANALYZE, *,
     },
     storage::{txn::CloudStore, Snapshot, Statistics},
@@ -100,7 +102,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 &snap_bytes,
             );
             remote_req.key = format!("analyze:{}", key);
-            remote_req.req_body = req_body;
+            remote_req.req_body = Bytes::from(req_body);
             ctx
         });
         let store = CloudStore::new(
@@ -343,13 +345,7 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
             .unwrap_or_default();
         let tag = format!("is remote {}{}", is_remote, remote_tag);
         let ret = if let Some(remote_ctx) = &self.remote_ctx {
-            remote_handle_request(
-                "analyze".to_string(),
-                tag.clone(),
-                remote_ctx.clone(),
-                self.remote_req.clone(),
-            )
-            .await
+            remote_handle_request_with_retry("analyze", &tag, remote_ctx, &self.remote_req).await
             // Do not fallback to local if remote analyze failed. Or else it may
             // cause server overloaded.
         } else {
