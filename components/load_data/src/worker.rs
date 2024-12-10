@@ -905,6 +905,8 @@ impl KvPairsWorker {
             buf.extend_from_slice(key);
             buf.put_u32_le(val_len as u32);
             buf.extend_from_slice(val);
+            buf.put_u16_le(row_id_len as u16);
+            buf.extend_from_slice(row_id);
             kv_count += 1;
             merge_iter.next()?;
         }
