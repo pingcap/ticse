@@ -1,7 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    any::Any,
     convert::TryInto,
+    path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -15,7 +17,11 @@ use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
     context::{IaCtx, SnapCtx},
-    dfs::{self, Dfs},
+    dfs::{self, Dfs, S3Fs},
+    ia::{
+        manager::IaManager,
+        util::{IaCapacity, IaManagerOptionsBuilder},
+    },
     table::{
         columnar::{
             Block, ColumnarFilterReader, ColumnarMvccReader, Schema, SchemaBuf, SchemaFile,
@@ -159,6 +165,8 @@ pub struct CloudHelper {
     pd_client: Option<Arc<PdClientWithCache>>,
     // snapshot_cache:
     schema_files: Arc<DashMap<u64, SchemaFile>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    ia_ctx: IaCtx,
 }
 
 impl CloudHelper {
@@ -166,13 +174,31 @@ impl CloudHelper {
         dfs: Arc<dyn Dfs>,
         txn_chunk_mgr: TxnChunkManager,
         pd_client: Option<Arc<dyn PdClient>>,
+        data_dir: &PathBuf,
     ) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .thread_name("columnar_reader")
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let local_path = Arc::new(data_dir.join("ia"));
+        let ia_mgr = runtime.block_on(build_ia_mgr(
+            dfs.clone(),
+            runtime.clone(),
+            local_path.clone(),
+        ));
+        let ia_ctx = IaCtx::Enabled(ia_mgr, local_path);
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             schema_files: Arc::new(DashMap::new()),
+            runtime,
+            ia_ctx,
         }
     }
 }
@@ -207,18 +233,19 @@ impl CloudHelper {
         let id_ver = IdVer::from_change_set(&cs_pb);
         let meta_seq = cs_pb.sequence;
         let cs_pb = Self::transform_cs(cs_pb, kv_engine);
-        let runtime = self.dfs.get_runtime();
 
         let entry = self.shard_map.entry((id_ver, meta_seq)).or_insert_with(|| {
             let snap_ctx = SnapCtx {
                 dfs: self.dfs.clone(),
                 master_key: master_key.clone().unwrap(),
                 block_cache: BlockCache::None,
-                schema_files: None,
+                schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
+                for_columnar: false,
             };
-            let shard = runtime
+            let shard = self
+                .runtime
                 .block_on(Shard::from_change_set(
                     format!("{:?}", id_ver),
                     &snap_ctx,
@@ -332,34 +359,81 @@ impl CloudHelper {
         columns: &[ColumnInfo],
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
-        let runtime = self.dfs.get_runtime();
-        let snap = runtime.block_on(request_snapshot_from_leader(
-            self.pd_client.as_ref().unwrap().clone(),
-            self.dfs.clone(),
-            self.schema_files.clone(),
-            self.txn_chunk_mgr.clone(),
-            shard_id,
-            shard_ver,
-            start_ts,
-            Duration::from_secs(10),
-            &master_key.unwrap(),
-        ))?;
-        match CloudColumnarReader::new(snap, self.dfs.clone(), table_id, columns, start_ts) {
-            Ok(reader) => {
-                info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id);
-                Ok(reader)
+        let runtime = self.runtime.clone();
+        let dfs = self.dfs.clone();
+        let pd_client = self.pd_client.as_ref().unwrap().clone();
+        let schema_files = self.schema_files.clone();
+        let txn_mgr = self.txn_chunk_mgr.clone();
+        let master_key_clone = master_key.clone();
+        let ia_ctx = self.ia_ctx.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        self.runtime.spawn_blocking(move || {
+            let snap = runtime.block_on(request_snapshot_from_leader(
+                pd_client,
+                dfs,
+                ia_ctx,
+                schema_files,
+                txn_mgr,
+                shard_id,
+                shard_ver,
+                start_ts,
+                Duration::from_secs(10),
+                &master_key_clone.unwrap(),
+            ));
+            tx.send(snap).unwrap();
+        });
+        match rx.recv() {
+            Ok(Ok(snap)) => {
+                match CloudColumnarReader::new(
+                    snap,
+                    self.runtime.clone(),
+                    table_id,
+                    columns,
+                    start_ts,
+                ) {
+                    Ok(reader) => {
+                        info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id);
+                        Ok(reader)
+                    }
+                    Err(err) => {
+                        error!("failed to make columnar reader"; "err" => ?err);
+                        Err(err)
+                    }
+                }
             }
-            Err(err) => {
-                error!("failed to make columnar reader"; "err" => ?err);
-                Err(err)
+            Ok(Err(e)) => Err(e),
+            Err(e) => {
+                error!("failed to recv"; "err" => e.to_string());
+                Err(Error::Other(e.to_string()))
             }
         }
     }
 }
 
+async fn build_ia_mgr(
+    dfs: Arc<dyn dfs::Dfs>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    data_dir: Arc<PathBuf>,
+) -> IaManager {
+    let ia_cap = IaCapacity::MemoryAndDiskRatio(0.2, data_dir.to_path_buf(), 0.7);
+    let options = IaManagerOptionsBuilder::default()
+    .capacity(ia_cap)
+    .segment_size(1024 * 1024) /* 1MB */
+    .build()
+    .unwrap();
+    let any: Arc<dyn Any + Send + Sync> = unsafe { std::mem::transmute(dfs) };
+    let s3fs: Arc<S3Fs> = Arc::downcast(any).unwrap();
+    let handle = runtime.handle().clone();
+    let mgr = IaManager::new(options, (*s3fs).clone(), handle)
+        .await
+        .unwrap();
+    mgr
+}
+
 async fn request_snapshot_from_leader(
     pd_client: Arc<PdClientWithCache>,
     dfs: Arc<dyn dfs::Dfs>,
+    ia_ctx: IaCtx,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
@@ -427,13 +501,15 @@ async fn request_snapshot_from_leader(
                     let lock_info = delegate_resp.take_locked();
                     return Err(Error::KeyIsLocked(lock_info));
                 }
+
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
-                    ia_ctx: IaCtx::Disabled, // TODO: enable ia
+                    ia_ctx,
+                    for_columnar: true,
                 };
                 return Ok(SnapAccess::construct_snapshot(
                     tag,
@@ -640,26 +716,25 @@ impl Drop for CloudSstReader {
 }
 
 pub struct CloudColumnarReader {
-    reader: Box<ColumnarMvccReader>,
-    block: Block,
+    reader: Arc<parking_lot::Mutex<ColumnarMvccReader>>,
+    block: Arc<parking_lot::Mutex<Block>>,
     schema: Schema,
-    dfs: Arc<dyn Dfs>,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl CloudColumnarReader {
     pub fn new(
         snap_access: SnapAccess,
-        dfs: Arc<dyn Dfs>,
+        runtime: Arc<tokio::runtime::Runtime>,
         table_id: i64,
         columns: &[ColumnInfo],
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
-        let mvcc_reader = Box::new(
-            snap_access
-                .new_columnar_mvcc_reader(table_id, columns, start_ts)
-                .ok_or(crate::Error::Other("no columnar available".to_string()))?,
-        );
+        let mvcc_reader = snap_access
+            .new_columnar_mvcc_reader(table_id, columns, start_ts)
+            .ok_or(crate::Error::Other("no columnar available".to_string()))?;
         let is_common_handle = mvcc_reader.get_schema().is_common_handle();
+        let reader = Arc::new(parking_lot::Mutex::new(mvcc_reader));
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
@@ -675,13 +750,13 @@ impl CloudColumnarReader {
             .columns
             .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
         let schema = Schema::new(schema_buf);
-        let block = Block::new(&schema);
+        let block = Arc::new(parking_lot::Mutex::new(Block::new(&schema)));
 
         let mut reader = Self {
-            reader: mvcc_reader,
-            dfs,
+            reader,
             block,
             schema: schema.clone(),
+            runtime: runtime.clone(),
         };
         let row_key_prefix = encode_row_key_prefix(table_id);
         let mut row_key_prefix_next = row_key_prefix.clone();
@@ -703,8 +778,6 @@ impl CloudColumnarReader {
             end_key
         };
 
-        let runtime = reader.dfs.get_runtime();
-
         info!("new cloud columnar reader with schema: {:?}", schema);
         if is_common_handle {
             let start_handle = if &*bound_start > row_key_prefix.as_slice() {
@@ -717,8 +790,9 @@ impl CloudColumnarReader {
             } else {
                 GLOBAL_COMMON_HANDLE_END
             };
+            let mut reader = reader.reader.lock();
             runtime
-                .block_on(reader.reader.set_handle_range(start_handle, end_handle))
+                .block_on(reader.set_handle_range(start_handle, end_handle))
                 .unwrap();
         } else {
             let start_handle = if &*bound_start > row_key_prefix.as_slice() {
@@ -733,25 +807,47 @@ impl CloudColumnarReader {
             } else {
                 None
             };
+            let mut reader = reader.reader.lock();
             runtime
-                .block_on(reader.reader.set_int_handle_range(start_handle, end_handle))
+                .block_on(reader.set_int_handle_range(start_handle, end_handle))
                 .unwrap();
         }
         Ok(reader)
     }
 
+    fn reset_block(&mut self) {
+        let mut block = self.block.lock();
+        block.reset();
+    }
+
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
-        self.block.reset();
-        self.dfs
-            .get_runtime()
-            .block_on(self.reader.read_block(&mut self.block, read_limit))
+        self.reset_block();
+        let runtime = self.runtime.clone();
+        let reader = self.reader.clone();
+        let block = self.block.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        self.runtime.spawn_blocking(move || {
+            let mut block = block.lock();
+            let mut reader = reader.lock();
+            let count = runtime.block_on(reader.read_block(&mut block, read_limit));
+            tx.send(count);
+        });
+        match rx.recv() {
+            Ok(Ok(usize)) => Ok(usize),
+            Ok(Err(e)) => Err(e),
+            Err(e) => {
+                error!("recv error"; "err" => e.to_string());
+                Err(kvengine::table::Error::Other(e.to_string()))
+            }
+        }
     }
 
     pub fn ffi_read_handle(&mut self) -> Vec<u8> {
         let mut data = vec![];
-        let col_id = self.block.get_handle_buf().col_id();
+        let block = self.block.lock();
+        let col_id = block.get_handle_buf().col_id();
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
-        self.block.get_handle_buf().serialize_for_tiflash(
+        block.get_handle_buf().serialize_for_tiflash(
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
@@ -762,9 +858,10 @@ impl CloudColumnarReader {
 
     pub fn ffi_read_version(&mut self) -> Vec<u8> {
         let mut data = vec![];
-        let col_id = self.block.get_version_buf().col_id();
+        let block = self.block.lock();
+        let col_id = block.get_version_buf().col_id();
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
-        self.block.get_version_buf().serialize_for_tiflash(
+        block.get_version_buf().serialize_for_tiflash(
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
@@ -782,16 +879,17 @@ impl CloudColumnarReader {
 
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
         let mut data = vec![];
+        let block = self.block.lock();
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
         if col_info.get_pk_handle() {
-            self.block.get_handle_buf().serialize_for_tiflash(
+            block.get_handle_buf().serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),
                 col_info.get_column_len() as u8,
             );
         } else {
-            self.block.get_column(col_id).serialize_for_tiflash(
+            block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),

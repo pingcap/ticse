@@ -5020,6 +5020,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "openssl",
+ "parking_lot 0.12.1",
  "pd_client",
  "protobuf",
  "raftstore",

@@ -177,6 +177,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         proxy_config_str,
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr.clone(),
+        &tikv.store_path,
     );
 
     let proxy_ref = &proxy;
@@ -310,6 +311,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         proxy_config_str,
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr,
+        &tikv.store_path,
     );
 
     let proxy_ref = &proxy;
@@ -1810,10 +1812,6 @@ pub trait ConfiguredRaftEngine: RaftEngine {
     }
 }
 
-fn as_option_ref<T>(value: &T) -> &Option<T> {
-    unsafe { std::mem::transmute::<&T, &Option<T>>(value) }
-}
-
 impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
     fn build(
         config: &TikvConfig,
@@ -1832,7 +1830,9 @@ impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
         let config_raftdb = &config.raftdb;
         let statistics = Arc::new(RocksStatistics::new_titan());
         let raft_db_opts = config_raftdb.build_opt();
-        let raft_cf_opts = config_raftdb.build_cf_opts(as_option_ref(block_cache));
+        let block_cache_owned = block_cache.to_owned();
+        let block_cache_opt = Some(block_cache_owned);
+        let raft_cf_opts = config_raftdb.build_cf_opts(&block_cache_opt);
         let raftdb = engine_rocks::util::new_engine_opt(raft_db_path, raft_db_opts, raft_cf_opts)
             .expect("failed to open raftdb");
 
@@ -1886,7 +1886,9 @@ impl ConfiguredRaftEngine for RaftLogEngine {
         if should_dump {
             let config_raftdb = &config.raftdb;
             let raft_db_opts = config_raftdb.build_opt();
-            let raft_cf_opts = config_raftdb.build_cf_opts(as_option_ref(block_cache));
+            let block_cache_owned = block_cache.clone();
+            let block_cache_opt = Some(block_cache_owned);
+            let raft_cf_opts = config_raftdb.build_cf_opts(&block_cache_opt);
             let raftdb = engine_rocks::util::new_engine_opt(
                 &config.raft_store.raftdb_path,
                 raft_db_opts,

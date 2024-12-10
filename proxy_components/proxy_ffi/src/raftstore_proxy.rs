@@ -1,8 +1,11 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 #![allow(clippy::type_complexity)]
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Arc, Mutex, RwLock,
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex, RwLock,
+    },
 };
 
 use cloud_encryption::MasterKey;
@@ -42,6 +45,7 @@ impl RaftStoreProxy {
         proxy_config_str: String,
         pd_client: Option<Arc<RpcClient>>,
         txn_chunk_mgr: TxnChunkManager,
+        data_dir: &PathBuf,
     ) -> Self {
         RaftStoreProxy {
             status,
@@ -52,6 +56,7 @@ impl RaftStoreProxy {
                 dfs,
                 txn_chunk_mgr,
                 pd_client.clone().map(|c| c as Arc<dyn pd_client::PdClient>),
+                data_dir,
             ),
             master_key,
             proxy_config_str,
