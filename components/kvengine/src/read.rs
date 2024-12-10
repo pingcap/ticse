@@ -31,7 +31,8 @@ use crate::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
             ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
-            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, HANDLE_COL_ID,
+            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, SchemaFile,
+            HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         table,
@@ -1095,6 +1096,11 @@ impl SnapAccessCore {
         self.data.schema_file.is_some()
     }
 
+    // Used by proxy kvengine.
+    pub fn get_schema_file(&self) -> Option<SchemaFile> {
+        self.data.schema_file.clone()
+    }
+
     #[maybe_async::both]
     pub async fn get_newer(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
         let inner_key = InnerKey::from_outer_key(key);
@@ -2002,6 +2008,7 @@ mod tests {
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,
+                for_columnar: false,
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);

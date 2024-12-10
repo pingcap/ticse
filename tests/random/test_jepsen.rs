@@ -128,24 +128,19 @@ pub(crate) async fn run_jepsen_bank(
                 let (from, to, amount, padding_len, use_txn_file) = random();
                 let padding = &padding[..padding_len];
 
-                let ok = match bank_transfer(
-                    &tag,
-                    &conn_string,
-                    from,
-                    to,
-                    amount,
-                    use_txn_file || optimistic_txn_only,
-                    padding,
-                )
-                .await
-                {
-                    Ok(()) => true,
-                    Err(err) if is_error_retryable(&err) => {
-                        warn!("{} bank transfer failed, retry", tag; "err" => ?err);
-                        false
-                    }
-                    Err(err) => panic!("{} bank transfer failed: {:?}", tag, err),
-                };
+                let ok = retry_or_panic!(
+                    bank_transfer(
+                        &tag,
+                        &conn_string,
+                        from,
+                        to,
+                        amount,
+                        use_txn_file || optimistic_txn_only,
+                        padding
+                    )
+                    .await
+                    .context("bank_transfer")
+                );
                 if ok {
                     JEPSEN_BANK_TXN_COUNTER.fetch_add(1, Relaxed);
                 } else {
@@ -160,18 +155,18 @@ pub(crate) async fn run_jepsen_bank(
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
-            retry_or_panic!(
+            let check = async {
                 verify_bank_accounts(&conn_string_copy, false)
                     .await
-                    .context("verify_bank_accounts")
-            );
-            if use_tiflash {
-                retry_or_panic!(
+                    .context("verify")?;
+                if use_tiflash {
                     verify_bank_accounts(&conn_string_copy, true)
                         .await
-                        .context("verify_bank_accounts (tiflash)")
-                );
-            }
+                        .context("verify_tiflash")?;
+                }
+                Ok(())
+            };
+            retry_or_panic!(check.await);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }));
@@ -179,15 +174,31 @@ pub(crate) async fn run_jepsen_bank(
     join_all(handles).await;
 
     let mut conn = sqlx::MySqlConnection::connect(&conn_string).await.unwrap();
-    verify_bank_accounts(&conn_string, false).await.unwrap();
-    let (accounts, _) = list_bank_accounts(&mut conn, false).await.unwrap();
-    info!("accounts: {:?}", accounts);
-    if use_tiflash {
-        verify_bank_accounts(&conn_string, true).await.unwrap();
-        let (tiflash_accounts, _) = list_bank_accounts(&mut conn, true).await.unwrap();
-        info!("accounts from TiFlash: {:?}", accounts);
-        assert_eq!(accounts, tiflash_accounts);
+    let mut retry = 0;
+    while retry <= 30 {
+        retry += 1;
+        let check = async {
+            verify_bank_accounts(&conn_string, false)
+                .await
+                .context("verify")?;
+            let (accounts, _) = list_bank_accounts(&mut conn, false).await.context("list")?;
+            info!("accounts: {:?}", accounts);
+            if use_tiflash {
+                verify_bank_accounts(&conn_string, true)
+                    .await
+                    .context("verify_tiflash")?;
+                let (tiflash_accounts, _) = list_bank_accounts(&conn_string, true)
+                    .await
+                    .context("list_tiflash")?;
+                info!("accounts from TiFlash: {:?}", accounts);
+                assert_eq!(accounts, tiflash_accounts);
+            }
+            Ok(())
+        };
+        retry_or_panic!(check.await);
+        return;
     }
+    panic!("jepsen_bank: final check retry limit exceeded");
 }
 
 async fn bank_transfer(

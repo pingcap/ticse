@@ -7,7 +7,7 @@ use std::{
     io::Write,
     mem,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, RwLock},
     time::Duration,
 };
 
@@ -15,7 +15,6 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use chrono::Utc;
 use cloud_encryption::{EncryptionKey, MasterKey};
-use dashmap::DashMap;
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use http::Request;
 use hyper::Body;
@@ -50,7 +49,7 @@ use crate::{
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
-        LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
+        remove_metrics, LOAD_DATA_BUILD_SST_COUNTER, LOAD_DATA_BUILD_SST_TIME_MILLIS,
         LOAD_DATA_HANDLE_ADD_CHUNK_COUNTER, LOAD_DATA_HANDLE_ADD_CHUNK_TIME_MILLIS,
         LOAD_DATA_TASK_STATE, LOAD_DATA_WRU_COST_COUNTER,
     },
@@ -64,21 +63,22 @@ const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECKPOINT: bool = false;
 
-const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-const FLUSH_FILE_CONCURRENCY: usize = 8;
-const CREATE_FILE_CONCURRENCY: usize = 32;
-const INGEST_CONCURRENCY: usize = 4;
+pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+pub const FLUSH_FILE_CONCURRENCY: usize = 8;
+pub const CREATE_FILE_CONCURRENCY: usize = 32;
+pub const INGEST_CONCURRENCY: usize = 4;
 
-const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
-const MAX_RETRY_TIMES: usize = 10;
-const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
+pub const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
+pub const MAX_RETRY_TIMES: usize = 10;
+pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_METRICS_GATHER_INTERVAL: Duration = Duration::from_secs(30);
 
 // the following constants are used to calculate RU consumption
-const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
-const REPLICA_NUMS: f64 = 3.0;
-const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.125;
+pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
+pub const REPLICA_NUMS: f64 = 3.0;
+pub const TXN_FILE_RU_DISCOUNT_RATIO: f64 = 0.125;
 
 pub struct LoadTaskWorker {
     config: LoadDataConfig,
@@ -189,6 +189,7 @@ pub struct LoadDataConfig {
     pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
+    pub metrics_gather_interval: Duration,
 }
 
 impl Default for LoadDataConfig {
@@ -203,6 +204,7 @@ impl Default for LoadDataConfig {
             enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
+            metrics_gather_interval: DEFAULT_METRICS_GATHER_INTERVAL,
         }
     }
 }
@@ -241,25 +243,23 @@ pub struct TaskContext {
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
     pub prepend_keyspace_id: Option<u32>,
+    pub keyspace_id: Option<u32>,
 }
 
 #[derive(Clone)]
 pub struct LoadTaskScheduler {
     pub sender: Sender<LoadTaskMsg>,
-    pub states: Arc<Mutex<LoadTaskStates>>,
+    pub states: Arc<RwLock<LoadTaskStates>>,
     pub writers: Arc<Mutex<WritersStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
     pub check_point_store: Arc<Mutex<LocalFileCheckpointStorage>>,
-    pub ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
-                                                                   * Option<keyspace_id>) */
-    pub keyspace_id: Arc<Mutex<Option<String>>>,
 }
 
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         warn!("canceled {}", err);
 
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.write().unwrap();
         let check_point_store_mutex = Arc::clone(&self.check_point_store);
         let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
         check_point_store_guard
@@ -269,18 +269,10 @@ impl LoadTaskScheduler {
         states.error = err;
 
         let ts = Utc::now().timestamp();
-        let task_id = check_point_store_guard.checkpoint_ctx.task_id.clone();
+        let task_id = &check_point_store_guard.checkpoint_ctx.task_id;
         LOAD_DATA_TASK_STATE
-            .with_label_values(&[&task_id, "cancel"])
+            .with_label_values(&[task_id, "cancel"])
             .set(ts as f64);
-
-        let keyspace_id = self.keyspace_id.lock().unwrap().clone();
-        self.ended_tasks.insert(task_id, (ts, keyspace_id));
-    }
-
-    pub fn set_keyspace_id(&self, keyspace_id: String) {
-        let mut keyspace_id_guard = self.keyspace_id.lock().unwrap();
-        *keyspace_id_guard = Some(keyspace_id);
     }
 
     pub fn check_task_thread_finished(&self) {
@@ -297,49 +289,64 @@ impl LoadTaskScheduler {
     }
 
     pub fn is_canceled(&self) -> bool {
-        let states = self.states.lock().unwrap();
+        let states = self.states.read().unwrap();
         states.canceled
     }
 
     pub fn error_msg(&self) -> String {
-        let states = self.states.lock().unwrap();
+        let states = self.states.read().unwrap();
         states.error.clone()
     }
 
     pub fn states(&self) -> LoadTaskStates {
-        let states = self.states.lock().unwrap();
+        let states = self.states.read().unwrap();
         states.clone()
     }
 
     pub(crate) fn add_created_files_count(&self) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.write().unwrap();
         states.created_files += 1;
     }
 
     pub(crate) fn add_ingested_regions(&self) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.write().unwrap();
         states.ingested_regions += 1;
     }
 
     pub(crate) fn set_finished(&self, dup_entries: Vec<DuplicateEntry>) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.write().unwrap();
         states.finished = true;
         states.duplicated_entries = dup_entries;
     }
 
     pub fn is_finished(&self) -> bool {
-        let states = self.states.lock().unwrap();
+        let states = self.states.read().unwrap();
         states.finished
     }
 
+    pub(crate) fn add_created_files(&self, n: usize) {
+        let mut states = self.states.write().unwrap();
+        states.created_files += n;
+    }
+
+    pub(crate) fn add_flushed_files(&self, n: usize) {
+        let mut states = self.states.write().unwrap();
+        states.flushed_files += n;
+    }
+
     pub(crate) fn set_flushed_files(&self, flushed_files: usize) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.write().unwrap();
         states.flushed_files = flushed_files;
     }
 
     pub(crate) fn set_total_kvs(&self, total_kvs: usize) {
-        let mut states = self.states.lock().unwrap();
+        let mut states = self.states.write().unwrap();
         states.total_kvs = total_kvs;
+    }
+
+    pub(crate) fn add_total_kvs(&self, total_kvs: usize) {
+        let mut states = self.states.write().unwrap();
+        states.total_kvs += total_kvs;
     }
 
     pub(crate) fn get_handled_chunks(&self) -> HashMap<u64, u64> {
@@ -374,11 +381,6 @@ impl LoadTaskScheduler {
         let flushed_chunk_id = writers.flushed_chunk_ids.entry(writer_id).or_insert(0);
         assert!(*flushed_chunk_id <= chunk_id);
         *flushed_chunk_id = chunk_id;
-        let states = self.states.lock().unwrap();
-        debug!(
-            "{} update flushed chunk by writer_id:{},chunk_id:{}",
-            states.task_id, writer_id, chunk_id
-        )
     }
 
     pub fn set_thread_handle(&mut self, thread_handle: std::thread::JoinHandle<()>) {
@@ -400,8 +402,6 @@ impl LoadTaskWorker {
         context: LoadDataContext,
         task_ctx: TaskContext,
         check_point_ctx: LoadDataCheckpointCtx,
-        ended_tasks: Arc<DashMap<String, (i64, Option<String>)>>, /* task_id -> (end_time,
-                                                                   * Option<keyspace_id>) */
     ) -> Self {
         let (sender, receiver) = tikv_util::mpsc::unbounded();
         let mut states = LoadTaskStates::default();
@@ -446,12 +446,10 @@ impl LoadTaskWorker {
         states.task_id = task_ctx.task_id.clone();
         let scheduler = LoadTaskScheduler {
             sender,
-            states: Arc::new(Mutex::new(states)),
+            states: Arc::new(RwLock::new(states)),
             writers: Arc::new(Mutex::new(writers)),
             thread_handle: None,
             check_point_store: Arc::clone(&check_point_store_arc),
-            ended_tasks: Arc::clone(&ended_tasks),
-            keyspace_id: Arc::new(Mutex::new(None)),
         };
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
         let task_dir = context.dir.join(task_ctx.task_id.as_str());
@@ -496,7 +494,11 @@ impl LoadTaskWorker {
                             self.reader_errs.first().unwrap().to_string()
                         };
                         self.scheduler.cancel(err_msg);
-                        if self.file_idx > self.reader_errs.len() + self.readers.len() {
+                        if self.file_idx
+                            > self.reader_errs.len()
+                                + self.readers.len()
+                                + self.unhandled_readers.len()
+                        {
                             let recv_count = self.file_idx
                                 - self.reader_errs.len()
                                 - self.readers.len()
@@ -537,6 +539,13 @@ impl LoadTaskWorker {
                 }
                 LoadTaskMsg::Cleanup => {
                     self.remove_local_files();
+
+                    let keyspace_id = self
+                        .task_ctx
+                        .keyspace_id
+                        .map(|keyspace_id| keyspace_id.to_string());
+                    std::thread::sleep(self.config.metrics_gather_interval);
+                    remove_metrics(&self.task_ctx.task_id, keyspace_id);
                     return;
                 }
                 LoadTaskMsg::QueryUnhandledChunks { mut chunk_ids, cb } => {
@@ -558,6 +567,7 @@ impl LoadTaskWorker {
 
     pub fn set_inner_key_off_and_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
+            self.task_ctx.keyspace_id = ApiV2::get_u32_keyspace_id_by_key(first_key.chunk());
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
                 first_key.chunk(),
@@ -962,17 +972,6 @@ impl LoadTaskWorker {
             if check_point_store_guard.checkpoint_ctx.get_is_recover() {
                 sst_metas = check_point_store_guard.get_sst_meta();
             }
-            let keyspace_id = if !sst_metas.is_empty() {
-                let key = if self.task_ctx.outer_key_prefix.is_empty() {
-                    sst_metas.first().unwrap().smallest.as_slice()
-                } else {
-                    self.task_ctx.outer_key_prefix.as_slice()
-                };
-                ApiV2::get_keyspace_id_str(key)
-            } else {
-                "".to_string()
-            };
-
             let mut data_size = 0;
             let mut total_kvs = 0;
             for sst_meta in sst_metas.iter() {
@@ -989,8 +988,10 @@ impl LoadTaskWorker {
             )?;
 
             let mut wru = 0.0;
-            if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
-                let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
+            if let (Some(ru_config), Some(keyspace_id)) =
+                (&self.config.rg_config, self.task_ctx.keyspace_id)
+            {
+                let request_unit = &ru_config.request_unit;
                 // The calculation formula is a reference to the pd's ru consumption,
                 // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
                 //
@@ -1003,22 +1004,20 @@ impl LoadTaskWorker {
                 //
                 // Set import billing same as txn file, though the underlying mechanisms are not
                 // the same.
-                wru = ru_config.write_base_cost
-                    + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
-                    + ru_config.write_cost_per_byte
+                wru = request_unit.write_base_cost
+                    + request_unit.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
+                    + request_unit.write_cost_per_byte
                         * data_size as f64
                         * TXN_FILE_RU_DISCOUNT_RATIO
                         * REPLICA_NUMS;
 
                 LOAD_DATA_WRU_COST_COUNTER
-                    .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
+                    .with_label_values(&[&keyspace_id.to_string(), &self.task_ctx.task_id])
                     .inc_by(wru as u64);
-
-                self.scheduler.set_keyspace_id(keyspace_id.clone());
             }
             info!(
-                "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {}",
-                self.task_ctx.task_id, data_size, wru, keyspace_id
+                "{} ingest successfully, data size {}, ru ru_consumption {}, keyspace id {:?}",
+                self.task_ctx.task_id, data_size, wru, self.task_ctx.keyspace_id,
             );
         }
         Ok(())
@@ -1592,7 +1591,7 @@ impl LoadTaskWorker {
     }
 }
 
-async fn ingest_files_to_leader(
+pub async fn ingest_files_to_leader(
     pd: Arc<dyn PdClient>,
     cs: kvenginepb::ChangeSet,
     region: &metapb::Region,
@@ -1742,7 +1741,7 @@ async fn get_leader_store(
     Ok(pd.get_store_async(store_id).await?)
 }
 
-fn build_ingest_files(
+pub fn build_ingest_files(
     inner_key_off: usize,
     region: &metapb::Region,
     sst_metas: &[SstMeta],
@@ -1777,7 +1776,7 @@ fn build_ingest_files(
     cs
 }
 
-fn gen_split_keys(
+pub fn gen_split_keys(
     outer_key_prefix: &[u8],
     ssts: &[SstMeta],
     split_size: usize,
@@ -1808,13 +1807,13 @@ fn gen_split_keys(
     keys
 }
 
-fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
+pub fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
     let mut key = outer_key_prefix.to_vec();
     key.extend_from_slice(raw_key);
     encode_bytes(&key)
 }
 
-fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -> Vec<SstMeta> {
+pub fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -> Vec<SstMeta> {
     let position = ssts
         .binary_search_by(|sst| InnerKey::from_inner_buf(&sst.smallest).cmp(&start))
         .unwrap();
@@ -1905,7 +1904,11 @@ pub fn flush_to_local_file(
     writer.flush()?;
     let file = fs::File::open(path)?;
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    Ok((KvPairsReader::new(kv_pairs.len(), reader), key_comm_prefix))
+    let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
+    Ok((
+        KvPairsReader::new(kv_pairs.len(), reader, vec![], vec![], table_prefix_offset),
+        key_comm_prefix,
+    ))
 }
 
 fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPairsReader {
@@ -1927,10 +1930,17 @@ fn reload_reader(local_file_info: &LocalFileInfo, task_ctx: TaskContext) -> KvPa
     };
 
     let reader = DecrypterReader::new(file, method, key, iv).unwrap();
-    KvPairsReader::new(local_file_info.kv_count, reader)
+    let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
+    KvPairsReader::new(
+        local_file_info.kv_count,
+        reader,
+        vec![],
+        vec![],
+        table_prefix_offset,
+    )
 }
 
-fn verify_regions_boundary(
+pub fn verify_regions_boundary(
     start_key: &[u8],
     end_key: &[u8],
     regions: &[pdpb::Region],
