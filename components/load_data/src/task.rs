@@ -978,7 +978,9 @@ impl LoadTaskWorker {
             )?;
 
             let mut wru = 0.0;
-            if let (Some(ru_config), Some(keyspace_id)) = (&self.config.rg_config, self.task_ctx.keyspace_id) {
+            if let (Some(ru_config), Some(keyspace_id)) =
+                (&self.config.rg_config, self.task_ctx.keyspace_id)
+            {
                 let request_unit = &ru_config.request_unit;
                 // The calculation formula is a reference to the pd's ru consumption,
                 // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
