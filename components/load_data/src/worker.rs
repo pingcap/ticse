@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use kvengine::{
@@ -1169,12 +1169,6 @@ impl BuildingWorker {
             return Ok(());
         }
 
-        let keyspace_id = if self.task_ctx.outer_key_prefix.is_empty() {
-            self.task_ctx.prepend_keyspace_id.unwrap().to_string()
-        } else {
-            ApiV2::get_keyspace_id_str(&self.task_ctx.outer_key_prefix)
-        };
-
         let start = Instant::now();
         let mut data_size = 0;
         let mut total_kvs = 0;
@@ -1182,13 +1176,15 @@ impl BuildingWorker {
             data_size += sst_meta.uncompressed_size;
             total_kvs += sst_meta.keys;
         }
-        self.scheduler.add_total_kvs(total_kvs);
         let sst_metas = mem::take(&mut self.sst_metas);
         self.ingest_sst(sst_metas)?;
+        self.scheduler.add_total_kvs(total_kvs);
 
         let mut wru = 0.0;
-        if self.config.rg_config.is_some() && !keyspace_id.is_empty() {
-            let ru_config = &self.config.rg_config.as_ref().unwrap().request_unit;
+        if let (Some(ru_config), Some(keyspace_id)) =
+            (&self.config.rg_config, self.task_ctx.keyspace_id)
+        {
+            let request_unit = &ru_config.request_unit;
             // The calculation formula is a reference to the pd's ru consumption,
             // ref https://github.com/tikv/pd/blob/master/client/resource_group/controller/model.go#L103.
             //
@@ -1201,30 +1197,28 @@ impl BuildingWorker {
             //
             // Set import billing same as txn file, though the underlying mechanisms are not
             // the same.
-            wru = ru_config.write_base_cost
-                + ru_config.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
-                + ru_config.write_cost_per_byte
+            wru = request_unit.write_base_cost
+                + request_unit.write_per_batch_base_cost * DEFAULT_AVG_BATCH_PROPORTION
+                + request_unit.write_cost_per_byte
                     * data_size as f64
                     * TXN_FILE_RU_DISCOUNT_RATIO
                     * REPLICA_NUMS;
 
             LOAD_DATA_WRU_COST_COUNTER
-                .with_label_values(&[&keyspace_id, &self.task_ctx.task_id])
+                .with_label_values(&[&keyspace_id.to_string(), &self.task_ctx.task_id])
                 .inc_by(wru as u64);
-
-            self.scheduler.set_keyspace_id(keyspace_id.clone());
         }
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.set_worker_ingested(self.worker_id)?;
         info!(
-            "{} worker-{} finish ingesting, data size: {}, kvs: {}, ru consumption: {}, keyspace id: {}, takes {:?}",
+            "{} worker-{} finish ingesting, data size: {}, kvs: {}, ru consumption: {}, keyspace id: {:?}, takes {:?}",
             self.task_ctx.task_id,
             self.worker_id,
             data_size,
             total_kvs,
             wru,
-            keyspace_id,
+            self.task_ctx.keyspace_id,
             start.saturating_elapsed(),
         );
         Ok(())
