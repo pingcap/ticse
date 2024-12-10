@@ -235,9 +235,18 @@ pub(crate) async fn run_unique_workload(
     join_all(handles).await;
 
     let mut conn = sqlx::MySqlConnection::connect(&conn_string).await.unwrap();
-    verify_unique(&conn_string).await.unwrap();
-    let (rows, _) = list_rows(&mut conn).await.unwrap();
-    info!("unique rows: {:?}", rows);
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < Duration::from_secs(30) {
+        let check = async {
+            verify_unique(&conn_string).await.context("verify")?;
+            let (rows, _) = list_rows(&mut conn).await.context("list")?;
+            info!("unique rows: {:?}", rows);
+            Ok(())
+        };
+        retry_or_panic!(check.await);
+        return;
+    }
+    panic!("unique: final check timeout");
 }
 
 async fn do_sql(tag: &str, conn_string: &str, sql: &str, optimistic_txn: bool) -> Result<()> {
