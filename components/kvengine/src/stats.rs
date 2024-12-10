@@ -199,10 +199,10 @@ impl super::Engine {
         let region_huge_mem_table_bytes = ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM.local();
         let region_huge_l0_table_bytes = ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM.local();
         for shard in shard_stats {
-            if shard.mem_table_size > max_mem_table_size * 2 || shard.mem_table_count > 3 {
+            if shard.mem_table_size > max_mem_table_size * 2 {
                 region_huge_mem_table_bytes.observe(shard.mem_table_size as f64);
             }
-            if shard.l0_table_count > 11 {
+            if shard.l0_table_size > max_mem_table_size * 2 {
                 region_huge_l0_table_bytes.observe(shard.l0_table_size as f64);
             }
         }
