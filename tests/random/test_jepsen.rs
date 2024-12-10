@@ -128,19 +128,24 @@ pub(crate) async fn run_jepsen_bank(
                 let (from, to, amount, padding_len, use_txn_file) = random();
                 let padding = &padding[..padding_len];
 
-                let ok = retry_or_panic!(
-                    bank_transfer(
-                        &tag,
-                        &conn_string,
-                        from,
-                        to,
-                        amount,
-                        use_txn_file || optimistic_txn_only,
-                        padding
-                    )
-                    .await
-                    .context("bank_transfer")
-                );
+                let ok = match bank_transfer(
+                    &tag,
+                    &conn_string,
+                    from,
+                    to,
+                    amount,
+                    use_txn_file || optimistic_txn_only,
+                    padding,
+                )
+                .await
+                {
+                    Ok(()) => true,
+                    Err(err) if is_error_retryable(&err) => {
+                        warn!("{} bank transfer failed, retry", tag; "err" => ?err);
+                        false
+                    }
+                    Err(err) => panic!("{} bank transfer failed: {:?}", tag, err),
+                };
                 if ok {
                     JEPSEN_BANK_TXN_COUNTER.fetch_add(1, Relaxed);
                 } else {
@@ -187,7 +192,7 @@ pub(crate) async fn run_jepsen_bank(
                 verify_bank_accounts(&conn_string, true)
                     .await
                     .context("verify_tiflash")?;
-                let (tiflash_accounts, _) = list_bank_accounts(&conn_string, true)
+                let (tiflash_accounts, _) = list_bank_accounts(&mut conn, true)
                     .await
                     .context("list_tiflash")?;
                 info!("accounts from TiFlash: {:?}", accounts);
