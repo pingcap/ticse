@@ -128,7 +128,7 @@ impl ObjectStorageWorker {
             debug_assert_eq!(has_more, None);
             if !chunks.is_empty() {
                 let chunk_keys = chunks.into_iter().map(|x| x.key).collect::<Vec<_>>();
-                if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(chunk_keys) {
+                if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(&chunk_keys) {
                     last_chunk_key = integral_chunks.pop();
                     if last_chunk_key.is_some() {
                         info!("found integral wal chunks";

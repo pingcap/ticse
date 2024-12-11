@@ -555,7 +555,7 @@ fn collect_wal_chunk_keys(
 
     // Get integral WAL chunk files.
     let check_last = end_off == u64::MAX;
-    match get_integral_wal_chunks(chunk_keys) {
+    match get_integral_wal_chunks(&chunk_keys) {
         Ok((integral_chunks, last_end_off, has_last_chunk)) => {
             let ok = if check_last {
                 has_last_chunk
@@ -572,7 +572,7 @@ fn collect_wal_chunk_keys(
                 )))
             }
         }
-        Err((msg, chunk_keys)) => {
+        Err(msg) => {
             error!("{} collect wal chunk keys: integrity check failed", tag;
                 "epoch" => epoch_id, "end_off" => end_off, "chunk_keys" => ?chunk_keys, "msg" => &msg);
             Err(Error::WalChunkIntegrityError(msg))

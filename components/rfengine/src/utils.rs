@@ -161,25 +161,26 @@ pub fn parse_wal_chunk_key(key: Option<&str>) -> Option<(u32, u64, u64, bool /* 
 ///
 /// See https://github.com/tidbcloud/cloud-storage-engine/issues/2033 for details.
 pub fn get_integral_wal_chunks(
-    chunks: Vec<String>,
+    chunks: &[String],
 ) -> StdResult<
     (
-        Vec<String>,
-        u64,  // last_end_off
-        bool, // has_last_chunk
+        Vec<String>, // integral_chunks
+        u64,         // last_end_off
+        bool,        // has_last_chunk
     ),
-    (String, Vec<String>),
+    String, // err_msg
 > {
     if chunks.is_empty() {
-        return Ok((chunks, 0, false));
+        return Ok((vec![], 0, false));
     }
 
     let first_chunk = chunks.first().unwrap();
     let Some((epoch, start_off, end_off, last)) = parse_wal_chunk_key(Some(first_chunk)) else {
-        return Err((format!("invalid pattern: {first_chunk}"), chunks));
+        return Err(format!("invalid pattern: {first_chunk}"));
     };
     if start_off != 0 {
-        return Err(("miss first chunk".to_string(), chunks));
+        // Return as no chunk.
+        return Ok((vec![], 0, false));
     }
 
     let wal_epoch = epoch;
@@ -187,53 +188,44 @@ pub fn get_integral_wal_chunks(
     let mut last_end_off = end_off;
     let mut has_last_chunk = last;
 
-    let mut res_idx = Vec::with_capacity(chunks.len());
-    res_idx.push(0);
+    let mut integral_chunks = Vec::with_capacity(chunks.len());
+    integral_chunks.push(first_chunk.clone());
 
-    for (idx, chunk) in chunks.iter().enumerate().skip(1) {
+    for chunk in chunks.iter().skip(1) {
         let Some((epoch, start_off, end_off, last)) = parse_wal_chunk_key(Some(chunk)) else {
-            return Err((format!("invalid pattern: {chunk}"), chunks));
+            return Err(format!("invalid pattern: {chunk}"));
         };
         if epoch != wal_epoch {
-            return Err((format!("epoch mismatch: {epoch} != {wal_epoch}"), chunks));
+            return Err(format!("epoch mismatch: {epoch} != {wal_epoch}: {chunk}"));
         }
 
         if start_off == last_end_off {
-            res_idx.push(idx);
+            integral_chunks.push(chunk.clone());
             last_start_off = start_off;
             last_end_off = end_off;
             has_last_chunk = last;
         } else if start_off == last_start_off {
-            debug_assert!(end_off > last_end_off, "chunks: {:?}", chunks);
-            res_idx.pop();
-            res_idx.push(idx);
+            debug_assert!(end_off > last_end_off, "disorder chunks: {:?}", chunks);
+            integral_chunks.pop();
+            integral_chunks.push(chunk.clone());
             last_end_off = end_off;
             has_last_chunk = last;
         } else if start_off > last_end_off {
+            // Some chunks in the middle missed.
             break;
         } else {
             // last_start_off < start_off < last_end_off, ignore this chunk.
         }
     }
 
-    let mut to_keep = Vec::with_capacity(res_idx.len());
-    let mut to_drop = Vec::with_capacity(chunks.len() - res_idx.len());
-    let mut i = 0;
-    for (idx, chunk) in chunks.into_iter().enumerate() {
-        if res_idx.get(i).is_some_and(|&x| x == idx) {
-            to_keep.push(chunk);
-            i += 1;
-        } else {
-            to_drop.push(chunk);
-        }
-    }
-    if !to_drop.is_empty() {
+    if integral_chunks.len() < chunks.len() {
         info!(
-            "get integral wal chunks: drop abnormal chunks: {:?}",
-            to_drop
+            "get integral wal chunks: ignore some abnormal chunks";
+            "integral_chunks" => ?integral_chunks,
+            "all_chunks" => ?chunks,
         );
     }
-    Ok((to_keep, last_end_off, has_last_chunk))
+    Ok((integral_chunks, last_end_off, has_last_chunk))
 }
 
 pub fn wal_chunk_file_key(store_id: u64, epoch_id: u32, start_off: u64, end_off: u64) -> String {
@@ -470,6 +462,7 @@ mod tests {
             bool,                  // has_last_chunk
         )> = vec![
             (vec![], vec![], 0, false),
+            (vec![(1, 100, true)], vec![], 0, false),
             (vec![(0, 100, false)], vec![0], 100, false),
             (vec![(0, 100, true)], vec![0], 100, true),
             (
@@ -539,20 +532,17 @@ mod tests {
             let chunks = make_chunks(chunks);
             let expected_chunks = pick_chunks(&chunks, expected);
             assert_eq!(
-                get_integral_wal_chunks(chunks).unwrap(),
+                get_integral_wal_chunks(&chunks).unwrap(),
                 (expected_chunks, last_end_off, has_last_chunk)
             );
         }
 
-        let err_cases: Vec<Vec<String>> = vec![
-            vec![wal_chunk_file_key(1, 1, 1, 100)],
-            vec![
-                wal_chunk_file_key(1, 1, 0, 100),
-                wal_chunk_file_key(1, 10, 100, 200),
-            ],
-        ];
+        let err_cases: Vec<Vec<String>> = vec![vec![
+            wal_chunk_file_key(1, 1, 0, 100),
+            wal_chunk_file_key(1, 10, 100, 200),
+        ]];
         for chunks in err_cases {
-            get_integral_wal_chunks(chunks).unwrap_err();
+            get_integral_wal_chunks(&chunks).unwrap_err();
         }
     }
 }
