@@ -70,7 +70,8 @@ use crate::{
     txn_chunk::TxnChunkHandler,
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
     worker_scaler::{
-        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV,
+        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV,
+        LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV,
         LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV,
     },
 };
@@ -174,15 +175,7 @@ fn start_server(
         .block_on(config.security.new_master_key());
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
-    let mut load_data_config = LoadDataConfig::default();
-    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
-    load_data_config.checksum_type = checksum_type;
-    if is_load_data_worker {
-        load_data_config.max_in_mem_size = std::env::var(LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV)
-            .unwrap()
-            .parse()
-            .unwrap();
-    } else if config.worker_scaler.run {
+    if !is_load_data_worker && config.worker_scaler.run {
         let scaler_cfg = config.worker_scaler.clone();
         let cluster_id = pd.get_cluster_id().unwrap();
         let worker_scaler = thread_pool
@@ -197,23 +190,12 @@ fn start_server(
             worker_scaler.run().await;
         });
     }
-    if !config.push_metrics_interval.is_zero() {
-        load_data_config.metrics_gather_interval = config.push_metrics_interval.0;
-    }
 
     if !config.data_dir.is_empty() {
         fs::create_dir_all(&config.data_dir).unwrap();
     }
 
-    let rg_config = if config.report_wru {
-        let rg_config = get_rg_config_from_pd(&pd, &thread_pool)
-            .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
-        info!("get rg config from pd: {:?}", rg_config);
-        Some(rg_config)
-    } else {
-        None
-    };
-    load_data_config.rg_config = rg_config;
+    let load_data_config = init_load_data_config(&config, &pd, &thread_pool);
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -516,6 +498,49 @@ fn get_rg_config_from_pd(
             pd_client::Error::GlobalConfigNotFound("ru config not found".to_string()),
         ))
     }
+}
+
+fn init_load_data_config(
+    config: &Config,
+    pd_client: &Arc<dyn PdClient>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> LoadDataConfig {
+    let mut load_data_config = LoadDataConfig::default();
+    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
+    load_data_config.checksum_type = config.checksum_type;
+
+    let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
+    if is_load_data_worker {
+        load_data_config.max_in_mem_size = std::env::var(LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV)
+            .unwrap()
+            .parse()
+            .unwrap();
+        load_data_config.kvpairs_worker_num =
+            std::env::var(LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV)
+                .unwrap()
+                .parse()
+                .unwrap();
+        load_data_config.building_worker_num =
+            std::env::var(LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV)
+                .unwrap()
+                .parse()
+                .unwrap();
+    }
+
+    if !config.push_metrics_interval.is_zero() {
+        load_data_config.metrics_gather_interval = config.push_metrics_interval.0;
+    }
+    let rg_config = if config.report_wru {
+        let rg_config = get_rg_config_from_pd(pd_client, runtime)
+            .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
+        info!("get rg config from pd: {:?}", rg_config);
+        Some(rg_config)
+    } else {
+        None
+    };
+
+    load_data_config.rg_config = rg_config;
+    load_data_config
 }
 
 pub(crate) fn get_all_stores_except_tiflash(
