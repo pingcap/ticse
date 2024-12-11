@@ -12,13 +12,13 @@ pub mod root {
         }
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
         pub use raftstore::coprocessor::ColumnFamilyType;
-        //#[repr(u8)]
-        //#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+        // #[repr(u8)]
+        // #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         // pub enum ColumnFamilyType {
-        //    Lock = 0,
-        //    Write = 1,
-        //    Default = 2,
-        //}
+        //     Lock = 0,
+        //     Write = 1,
+        //     Default = 2,
+        // }
         #[repr(u8)]
         #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
@@ -65,7 +65,7 @@ pub mod root {
             NotFound = 2,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
         pub enum WriteCmdType {
             Put = 0,
             Del = 1,
@@ -838,7 +838,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 16428598054581926263;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 7586167066527386314;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }

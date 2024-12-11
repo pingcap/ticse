@@ -468,12 +468,7 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
         engine_store_server_helper: isize,
         master_key: MasterKey,
     ) -> (Engines<TiFlashEngine, CER>, Arc<EnginesResourceInfo>) {
-        let block_cache = self
-            .config
-            .storage
-            .block_cache
-            .build_shared_cache()
-            .unwrap();
+        let block_cache = self.config.storage.block_cache.build_shared_cache();
         let env = self
             .config
             .build_shared_rocks_env(self.encryption_key_manager.clone(), get_io_rate_limiter())
@@ -1799,7 +1794,7 @@ pub trait ConfiguredRaftEngine: RaftEngine {
         _: &TikvConfig,
         _: &Arc<Env>,
         _: &Option<Arc<DataKeyManager>>,
-        _: &Cache,
+        _: &Option<Cache>, // Use Option for compatibility
     ) -> (Self, Option<Arc<RocksStatistics>>);
     fn as_rocks_engine(&self) -> Option<&RocksEngine> {
         None
@@ -1817,7 +1812,7 @@ impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
         config: &TikvConfig,
         env: &Arc<Env>,
         key_manager: &Option<Arc<DataKeyManager>>,
-        block_cache: &Cache,
+        block_cache: &Option<Cache>,
     ) -> (Self, Option<Arc<RocksStatistics>>) {
         let mut raft_data_state_machine = RaftDataStateMachine::new(
             &config.storage.data_dir,
@@ -1830,9 +1825,7 @@ impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
         let config_raftdb = &config.raftdb;
         let statistics = Arc::new(RocksStatistics::new_titan());
         let raft_db_opts = config_raftdb.build_opt();
-        let block_cache_owned = block_cache.to_owned();
-        let block_cache_opt = Some(block_cache_owned);
-        let raft_cf_opts = config_raftdb.build_cf_opts(&block_cache_opt);
+        let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
         let raftdb = engine_rocks::util::new_engine_opt(raft_db_path, raft_db_opts, raft_cf_opts)
             .expect("failed to open raftdb");
 
@@ -1869,7 +1862,7 @@ impl ConfiguredRaftEngine for RaftLogEngine {
         config: &TikvConfig,
         env: &Arc<Env>,
         key_manager: &Option<Arc<DataKeyManager>>,
-        block_cache: &Cache,
+        block_cache: &Option<Cache>,
     ) -> (Self, Option<Arc<RocksStatistics>>) {
         let mut raft_data_state_machine = RaftDataStateMachine::new(
             &config.storage.data_dir,
@@ -1886,9 +1879,7 @@ impl ConfiguredRaftEngine for RaftLogEngine {
         if should_dump {
             let config_raftdb = &config.raftdb;
             let raft_db_opts = config_raftdb.build_opt();
-            let block_cache_owned = block_cache.clone();
-            let block_cache_opt = Some(block_cache_owned);
-            let raft_cf_opts = config_raftdb.build_cf_opts(&block_cache_opt);
+            let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
             let raftdb = engine_rocks::util::new_engine_opt(
                 &config.raft_store.raftdb_path,
                 raft_db_opts,
@@ -1909,7 +1900,7 @@ impl ConfiguredRaftEngine for PSLogEngine {
         _config: &TikvConfig,
         _env: &Arc<Env>,
         _key_manager: &Option<Arc<DataKeyManager>>,
-        _block_cache: &Cache,
+        _block_cache: &Option<Cache>,
     ) -> (Self, Option<Arc<RocksStatistics>>) {
         // create a dummy file in raft engine dir to pass initial config check
         let raft_engine_path = _config.raft_engine.config().dir + "/ps_engine";
