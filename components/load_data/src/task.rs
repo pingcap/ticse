@@ -180,8 +180,8 @@ pub struct LoadTaskStates {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct LoadDataConfig {
     pub enable_multi_threads: bool,
-    pub kvpairs_worker_nums: usize,
-    pub building_worker_nums: usize,
+    pub kvpairs_worker_num: usize,
+    pub building_worker_num: usize,
     pub max_in_mem_size: usize,
     pub flush_batch_size: usize,
     pub block_size: usize,
@@ -198,8 +198,8 @@ impl Default for LoadDataConfig {
     fn default() -> Self {
         Self {
             enable_multi_threads: false,
-            kvpairs_worker_nums: DEFAULT_KVPAIRS_WORKER_NUM,
-            building_worker_nums: DEFAULT_BUILDING_WORKER_NUM,
+            kvpairs_worker_num: DEFAULT_KVPAIRS_WORKER_NUM,
+            building_worker_num: DEFAULT_BUILDING_WORKER_NUM,
             max_in_mem_size: DEFAULT_MAX_IN_MEM_SIZE,
             flush_batch_size: DEFAULT_FLUSH_BATCH_SIZE,
             block_size: DEFAULT_BLOCK_SIZE,

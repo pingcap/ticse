@@ -32,8 +32,8 @@ pub struct Dispatcher {
     config: LoadDataConfig,
     ctx: LoadDataContext,
     task_ctx: TaskContext,
-    kvpairs_worker_nums: u64,
-    building_worker_nums: u64,
+    kvpairs_worker_num: u64,
+    building_worker_num: u64,
     scheduler: LoadTaskScheduler,
     receiver: Receiver<LoadTaskMsg>,
     kvpairs_worker_senders: HashMap<u64, Sender<KvPairsWorkerMsg>>,
@@ -50,8 +50,8 @@ impl Dispatcher {
         task_ctx: TaskContext,
         mut checkpoint_ctx: LoadDataCheckpointCtx,
     ) -> Self {
-        let kvpairs_worker_nums = config.kvpairs_worker_nums as u64;
-        let building_worker_nums = config.building_worker_nums as u64;
+        let kvpairs_worker_nums = config.kvpairs_worker_num as u64;
+        let building_worker_nums = config.building_worker_num as u64;
 
         let mut writer2worker = HashMap::default();
         let mut flushed_files = 0;
@@ -112,8 +112,8 @@ impl Dispatcher {
             config,
             ctx,
             task_ctx,
-            kvpairs_worker_nums,
-            building_worker_nums,
+            kvpairs_worker_num: kvpairs_worker_nums,
+            building_worker_num: building_worker_nums,
             scheduler,
             writer2worker,
             next_worker: 0,
@@ -266,7 +266,7 @@ impl Dispatcher {
     fn pick_kvpairs_worker(&mut self, writer_id: u64) -> u64 {
         let worker = self.writer2worker.entry(writer_id).or_insert_with(|| {
             let worker = self.next_worker;
-            self.next_worker = (worker + 1) % self.kvpairs_worker_nums;
+            self.next_worker = (worker + 1) % self.kvpairs_worker_num;
             worker
         });
         *worker
@@ -350,7 +350,7 @@ impl Dispatcher {
             return (vec![], vec![], vec![]);
         }
         let mut futs = Vec::with_capacity(kvpairs_worker_ids.len());
-        let skip_sort = self.kvpairs_worker_nums == 1;
+        let skip_sort = self.kvpairs_worker_num == 1;
         for kvpairs_worker_id in kvpairs_worker_ids {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             futs.push(fut);
@@ -466,7 +466,7 @@ impl Dispatcher {
             return vec![];
         }
 
-        let ranges_splitter = RangesSplitter::new(file_metas, self.building_worker_nums as usize);
+        let ranges_splitter = RangesSplitter::new(file_metas, self.building_worker_num as usize);
         let ranges_groups = ranges_splitter.split_ranges_groups();
         let mut futs = Vec::with_capacity(ranges_groups.len());
         for (worker_id, ranges_group) in ranges_groups.into_iter().enumerate() {
@@ -527,7 +527,7 @@ impl Dispatcher {
     }
 
     fn ingest_sst(&mut self) {
-        let mut futs = Vec::with_capacity(self.building_worker_nums as usize);
+        let mut futs = Vec::with_capacity(self.building_worker_num as usize);
         for sender in self.building_worker_senders.values() {
             let (cb, fut) = tikv_util::future::paired_future_callback();
             futs.push(fut);

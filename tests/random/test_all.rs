@@ -116,8 +116,8 @@ fn test_random_all() {
         let region_size = tikv_config.coprocessor.region_split_size.0 as usize;
         LoadDataConfig {
             enable_multi_threads: true,
-            kvpairs_worker_nums: 2,
-            building_worker_nums: 2,
+            kvpairs_worker_num: 2,
+            building_worker_num: 2,
             max_in_mem_size: MAX_IN_MEM_SIZE,
             flush_batch_size: FLUSH_BATCH_SIZE,
             block_size: tikv_config.rocksdb.writecf.block_size.0 as usize,

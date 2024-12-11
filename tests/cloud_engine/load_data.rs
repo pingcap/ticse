@@ -99,8 +99,8 @@ fn impl_test_load_data(enable_inner_key_off: bool, enable_multi_threads: bool) {
     // Total data size is about 1.3MB = 10000 * (23 + 120)
     let load_data_config = LoadDataConfig {
         enable_multi_threads,
-        kvpairs_worker_nums: 2,
-        building_worker_nums: 2,
+        kvpairs_worker_num: 2,
+        building_worker_num: 2,
         max_in_mem_size: 1024, // 1KB
         flush_batch_size: 512,
         block_size: 1024,
@@ -265,8 +265,8 @@ fn test_load_data_overlap() {
 
     let load_data_config = LoadDataConfig {
         enable_multi_threads: true,
-        kvpairs_worker_nums: 2,
-        building_worker_nums: 2,
+        kvpairs_worker_num: 2,
+        building_worker_num: 2,
         max_in_mem_size: 1024, // 1KB
         flush_batch_size: 512,
         block_size: 1024,
