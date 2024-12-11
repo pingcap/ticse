@@ -278,11 +278,12 @@ impl IaCapacity {
             }
             IaCapacity::MemoryAndDiskCap(mem_cap, local_dir, disk_cap) => {
                 let mem_cap = mem_cap.as_memory_size();
+                options.small_queue.path = None;
+                options.small_queue.cap = mem_cap as i64;
+
                 let disk_cap = disk_cap
                     .as_disk_size(&local_dir)
                     .map_err(|err| Error::Io(format!("get disk capacity failed: {err:?}")))?;
-                options.small_queue.path = None;
-                options.small_queue.cap = mem_cap as i64;
                 options.main_queue.path = Some(local_dir);
                 options.main_queue.cap = disk_cap as i64;
             }
