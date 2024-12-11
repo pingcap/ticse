@@ -125,6 +125,7 @@ impl Dispatcher {
     }
 
     pub fn run(&mut self) {
+        self.init();
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 LoadTaskMsg::AddChunk {
@@ -149,7 +150,7 @@ impl Dispatcher {
                         continue;
                     }
                     if self.task_ctx.inner_key_off.is_none() {
-                        if let Err(err) = self.set_inner_key_off_and_encryption_key(&chunk_data) {
+                        if let Err(err) = self.init_inner_key_from_chunk(&chunk_data) {
                             error!(
                                 "{} dispatcher failed to set inner key off, error: {:?}",
                                 self.task_ctx.task_id, err
@@ -244,6 +245,24 @@ impl Dispatcher {
         }
     }
 
+    fn init(&mut self) {
+        let checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        let first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
+        drop(checkpoint_guard);
+        if !first_key.is_empty() {
+            if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key) {
+                error!(
+                    "{} dispatcher failed to set inner key off, error: {:?}",
+                    self.task_ctx.task_id, err
+                );
+                self.scheduler.cancel(format!(
+                    "{} dispatcher error: {:?}",
+                    self.task_ctx.task_id, err
+                ));
+            }
+        }
+    }
+
     fn pick_kvpairs_worker(&mut self, writer_id: u64) -> u64 {
         let worker = self.writer2worker.entry(writer_id).or_insert_with(|| {
             let worker = self.next_worker;
@@ -280,17 +299,17 @@ impl Dispatcher {
         self.scheduler.clone()
     }
 
-    fn set_inner_key_off_and_encryption_key(&mut self, chunk_data: &Bytes) -> Result<()> {
+    fn init_inner_key_from_chunk(&mut self, chunk_data: &Bytes) -> Result<()> {
+        let key_len = (&chunk_data[0..]).get_u16_le();
+        let first_key = chunk_data.slice(2..2 + key_len as usize);
+        self.set_inner_key_off_and_encryption_key(&first_key)?;
+
+        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        checkpoint_guard.update_first_key(first_key)
+    }
+
+    fn set_inner_key_off_and_encryption_key(&mut self, first_key: &Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
-            let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-            let mut first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
-
-            if first_key.is_empty() {
-                let key_len = (&chunk_data[0..]).get_u16_le();
-                first_key = chunk_data.slice(2..2 + key_len as usize);
-                checkpoint_guard.update_first_key(first_key.clone())?;
-            }
-
             self.task_ctx.keyspace_id = ApiV2::get_u32_keyspace_id_by_key(first_key.chunk());
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
@@ -410,10 +429,10 @@ impl Dispatcher {
 
         // merge duplicated entries
         dup_entries0.append(&mut dup_entries1);
-        dup_entries0.sort_by(|a, b| a.key.cmp(&b.key));
+        dup_entries0.sort_by(|a, b| b.key.cmp(&a.key));
         let mut dup_entries = Vec::with_capacity(dup_entries0.len());
         while let Some(mut dup_entry) = dup_entries0.pop() {
-            while !dup_entries.is_empty() && dup_entry.key == dup_entries0.last().unwrap().key {
+            while !dup_entries0.is_empty() && dup_entry.key == dup_entries0.last().unwrap().key {
                 dup_entry
                     .values
                     .append(&mut dup_entries0.pop().unwrap().values);

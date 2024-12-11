@@ -12,6 +12,7 @@ use load_data::{
         LoadTaskWorker, TaskContext,
     },
 };
+use rand::prelude::SliceRandom;
 use tikv_util::{error, time::Instant};
 
 use crate::{client::RefStore, try_wait};
@@ -78,19 +79,22 @@ where
 {
     let mut chunk_ids: HashMap<u64, u64> = HashMap::with_capacity(5);
     let mut ref_store = RefStore::default();
+    let mut rng = rand::thread_rng();
+    let mut integers: Vec<usize> = (0..data_count).collect();
+    integers.shuffle(&mut rng);
 
     let capacity = (mem::size_of::<u16>() /* key length */ + i_to_key(0).len() + mem::size_of::<u32>() /* val length */ + i_to_val(0).len())
         * batch_size;
     for i in (0..data_count).step_by(batch_size) {
         let mut buf = BytesMut::with_capacity(capacity);
-        for j in 0..batch_size {
-            let idx = i + j;
-            if idx >= data_count {
+        for _ in 0..batch_size {
+            if integers.is_empty() {
                 break;
             }
-            let key = i_to_key(idx);
-            let val = i_to_val(idx);
-            let row_id = i_to_row_id(idx);
+            let n = integers.pop().unwrap();
+            let key = i_to_key(n);
+            let val = i_to_val(n);
+            let row_id = i_to_row_id(n);
 
             buf.put_u16_le(key.len() as u16);
             buf.put_slice(&key);
@@ -100,12 +104,12 @@ where
             buf.put_slice(&row_id);
 
             ref_store.put_kv(key, val);
-            for k in 1..=dup_count(idx) {
+            for k in 1..=dup_count(n) {
                 // Repeated key is the same as the original key with some row_id.
                 // Repeated key is caused by resending some data after the client restarts.
-                let repeated_key = i_to_key(idx);
-                let repeated_val = i_to_val(idx);
-                let repeated_row_id = i_to_row_id(idx);
+                let repeated_key = i_to_key(n);
+                let repeated_val = i_to_val(n);
+                let repeated_row_id = i_to_row_id(n);
                 buf.put_u16_le(repeated_key.len() as u16);
                 buf.put_slice(&repeated_key);
                 buf.put_u32_le(repeated_val.len() as u32);
@@ -114,9 +118,9 @@ where
                 buf.put_slice(&repeated_row_id);
 
                 // Duplicate key is the same as the original key with different row_id.
-                let dup_key = i_to_key(idx);
-                let dup_val = i_to_val(idx + k);
-                let dup_row_id = i_to_val(idx + k);
+                let dup_key = i_to_key(n);
+                let dup_val = i_to_val(n + k);
+                let dup_row_id = i_to_val(n + k);
                 buf.put_u16_le(dup_key.len() as u16);
                 buf.put_slice(&dup_key);
                 buf.put_u32_le(dup_val.len() as u32);
