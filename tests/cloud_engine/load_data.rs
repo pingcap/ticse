@@ -265,8 +265,8 @@ fn test_load_data_overlap() {
 
     let load_data_config = LoadDataConfig {
         enable_multi_threads: true,
-        kvpairs_worker_nums: 1,
-        building_worker_nums: 1,
+        kvpairs_worker_nums: 2,
+        building_worker_nums: 2,
         max_in_mem_size: 1024, // 1KB
         flush_batch_size: 512,
         block_size: 1024,
