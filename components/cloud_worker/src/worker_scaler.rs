@@ -33,8 +33,8 @@ const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
 const DEFAULT_SPAWN_DATA_SIZE: ReadableSize = ReadableSize::gb(2);
 const DEFAULT_SPAWN_RUNNING_TASKS: usize = 8;
 const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
-const DEFAULT_MAX_KVPAIRS_WORKER: usize = 16;
-const DEFAULT_MAX_BUILDING_WORKER: usize = 16;
+const DEFAULT_MAX_KVPAIRS_WORKER_NUM: usize = 16;
+const DEFAULT_MAX_BUILDING_WORKER_NUM: usize = 16;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
@@ -46,7 +46,7 @@ const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
 const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
-const LOAD_DATA_WORKER_NODE_GROUP: &str = "load-data-worker";
+const LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
@@ -70,8 +70,8 @@ pub struct WorkerScalerConfig {
     pub spawn_data_size: ReadableSize,
     pub spawn_running_tasks: usize,
     pub worker_max_cores: f64,
-    pub max_kvpairs_workers: usize,
-    pub max_building_workers: usize,
+    pub max_kvpairs_worker_num: usize,
+    pub max_building_worker_num: usize,
     pub expire_seconds: i64,
     pub worker_count_limit: usize,
 }
@@ -88,8 +88,8 @@ impl Default for WorkerScalerConfig {
             spawn_data_size: DEFAULT_SPAWN_DATA_SIZE,
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
-            max_kvpairs_workers: DEFAULT_MAX_KVPAIRS_WORKER,
-            max_building_workers: DEFAULT_MAX_BUILDING_WORKER,
+            max_kvpairs_worker_num: DEFAULT_MAX_KVPAIRS_WORKER_NUM,
+            max_building_worker_num: DEFAULT_MAX_BUILDING_WORKER_NUM,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
         }
@@ -383,8 +383,8 @@ impl WorkerScaler {
             let sts_parameters = gen_sts_parameters(
                 data_size_gb,
                 self.config.worker_max_cores,
-                self.config.max_kvpairs_workers,
-                self.config.max_building_workers,
+                self.config.max_kvpairs_worker_num,
+                self.config.max_building_worker_num,
             );
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
@@ -442,15 +442,15 @@ impl WorkerScaler {
         labels.insert(K8S_LABEL_SERVICE.to_string(), sts_name.clone());
         pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
-        if !sts_parameters.enable_node_group {
+        if sts_parameters.enable_node_group {
             pod_template_spec.node_selector = Some(
                 serde_json::from_value(json!({
-                    "serverless.tidbcloud.com/node": LOAD_DATA_WORKER_NODE_GROUP,
+                    "serverless.tidbcloud.com/node": LOAD_DATA_WORKER_NODE_GROUP_NAME,
                 }))
                 .unwrap(),
             );
             let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
-            tolerations.first_mut().unwrap().value = Some(LOAD_DATA_WORKER_NODE_GROUP.to_string());
+            tolerations.first_mut().unwrap().value = Some(LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string());
         }
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
         let core_num = sts_parameters.core_num;
@@ -844,6 +844,7 @@ fn gen_sts_parameters(
         calculate_num_workers(core_num, max_kvpairs_workers, max_building_workers);
     let storage_size_gb = max(data_size_gb / kvpairs_worker_num * 3, WORKER_MIN_STORAGE_GB);
 
+    // align with `calculate_num_cores`
     let enable_node_group = core_num == 62.0;
     let max_in_mem_size = if core_num >= 14.0 && data_size_gb > 500 {
         DEFAULT_MAX_IN_MEM_SIZE * 2
@@ -866,7 +867,7 @@ fn calculate_num_workers(
     max_kvpairs_workers: usize,
     max_building_workers: usize,
 ) -> (usize, usize) {
-    // align with calculate_num_cores
+    // align with `calculate_num_cores`
     let workers: usize = if core_num == 62.0 {
         16
     } else if core_num == 14.0 {
