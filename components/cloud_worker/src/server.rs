@@ -28,7 +28,7 @@ use hyper::{
 use kvengine::{
     context::{IaCtx, SnapCtx},
     dfs,
-    dfs::{CacheFs, Dfs, S3Fs},
+    dfs::{CacheFs, S3Fs},
     table::{columnar::SchemaFile, sstable::BlockCache, ChecksumType},
     txn_chunk_manager::TxnChunkManager,
     SnapAccess,
@@ -385,11 +385,12 @@ async fn handle_busy(ctx: Arc<Context>, req: Request<Body>) -> hyper::Result<Res
     let seconds = get_param::<usize>(&query_pairs, "seconds").unwrap_or(1);
     let concurrency = get_param::<usize>(&query_pairs, "concurrency").unwrap_or(1);
 
-    let run = AtomicBool::new(true);
+    let run = Arc::new(AtomicBool::new(true));
 
     let mut handles = Vec::with_capacity(concurrency);
     for _ in 0..concurrency {
-        let h = ctx.txn_chunk_manager.worker_pool().spawn_blocking(|| {
+        let run = run.clone();
+        let h = ctx.txn_chunk_manager.worker_pool().spawn_blocking(move || {
             let mut sum = 0u64;
             while run.load(Ordering::Relaxed) {
                 for i in 0..u16::MAX {

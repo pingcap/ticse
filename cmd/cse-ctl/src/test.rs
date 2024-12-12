@@ -39,19 +39,20 @@ pub fn execute_test(args: TestArgs) {
     }
 }
 
+// TODO: support cpus in float.
 fn execute_burn_cpus(args: BurnCpusArgs) {
     let run = Arc::new(AtomicBool::new(true));
     let mut handles = Vec::with_capacity(args.cpus);
     for _ in 0..args.cpus {
         let run = run.clone();
         let h = std::thread::spawn(move || {
-            let mut sum = 0u64;
+            let mut count = 0u64;
             while run.load(Ordering::Relaxed) {
-                for i in 0..u16::MAX {
-                    sum = sum.wrapping_add(i as u64);
+                for _ in 0..u16::MAX {
+                    count = count.wrapping_add(1u64);
                 }
             }
-            sum
+            count
         });
         handles.push(h);
     }
@@ -59,7 +60,7 @@ fn execute_burn_cpus(args: BurnCpusArgs) {
     std::thread::sleep(Duration::from_secs(args.seconds as u64));
     run.store(false, Ordering::Relaxed);
 
-    for h in handles {
-        let _ = h.join();
-    }
+    let total: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    let avg = total as f64 / args.seconds as f64 / args.cpus as f64;
+    println!("counter: {total}, avg (per cpu x second): {avg}");
 }
