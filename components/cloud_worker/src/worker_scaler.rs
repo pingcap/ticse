@@ -450,7 +450,8 @@ impl WorkerScaler {
                 .unwrap(),
             );
             let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
-            tolerations.first_mut().unwrap().value = Some(LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string());
+            tolerations.first_mut().unwrap().value =
+                Some(LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string());
         }
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
         let core_num = sts_parameters.core_num;
