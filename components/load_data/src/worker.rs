@@ -804,9 +804,8 @@ impl KvPairsWorker {
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
         std::thread::spawn(move || {
-            let task_id = task_ctx.task_id.clone();
             let start = Instant::now();
-            match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
+            match flush_l0_file_to_local(kv_pairs, &task_ctx, file_path.clone(), batch_size) {
                 Ok((first_key, last_key, key_comm_prefix, kv_size)) => {
                     tx.send(Ok(UnhandledFlushFile {
                         handled_chunk_ids,
@@ -828,7 +827,7 @@ impl KvPairsWorker {
             }
             info!(
                 "{} worker-{} flush to local file on in_mem_size {}, file index: {}, takes {:?}",
-                task_id,
+                task_ctx.task_id,
                 worker_id,
                 in_mem_size,
                 file_idx,
@@ -856,9 +855,8 @@ impl KvPairsWorker {
             let first_batch = &batches[0];
             let first_key_len = (&first_batch[0..]).get_u16_le();
             let first_key = first_batch[2..2 + first_key_len as usize].to_vec();
-            let task_id = task_ctx.task_id.clone();
             let start = Instant::now();
-            match flush_l1_file_to_local(batches, task_ctx, file_path.clone()) {
+            match flush_l1_file_to_local(batches, &task_ctx, file_path.clone()) {
                 Ok(()) => {
                     tx.send(Ok(FileMeta {
                         file_path,
@@ -875,7 +873,7 @@ impl KvPairsWorker {
             }
             info!(
                 "{} worker-{} flush batches to local disk, file index: {}, takes {:?}",
-                task_id,
+                task_ctx.task_id,
                 worker_id,
                 file_idx,
                 start.saturating_elapsed(),
@@ -924,7 +922,7 @@ impl KvPairsWorker {
     }
 }
 
-fn new_file_writer(task_ctx: TaskContext, path: PathBuf) -> Result<EncrypterWriter<File>> {
+fn new_file_writer(task_ctx: &TaskContext, path: PathBuf) -> Result<EncrypterWriter<File>> {
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -949,7 +947,7 @@ fn new_file_writer(task_ctx: TaskContext, path: PathBuf) -> Result<EncrypterWrit
 
 fn flush_l1_file_to_local(
     batches: Vec<Vec<u8>>,
-    task_ctx: TaskContext,
+    task_ctx: &TaskContext,
     path: PathBuf,
 ) -> Result<()> {
     let mut writer = new_file_writer(task_ctx, path)?;
@@ -964,9 +962,9 @@ fn flush_l1_file_to_local(
     Ok(())
 }
 
-fn flush_l0_file_to_local(
+pub fn flush_l0_file_to_local(
     mut kv_pairs: Vec<KvPair>,
-    task_ctx: TaskContext,
+    task_ctx: &TaskContext,
     path: PathBuf,
     batch_size: usize,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, usize)> {
@@ -1737,7 +1735,7 @@ impl BuildingWorker {
     }
 }
 
-fn build_readers(
+pub fn build_readers(
     task_ctx: &TaskContext,
     file_metas: Vec<FileMeta>,
     key_comm_prefix: usize,
