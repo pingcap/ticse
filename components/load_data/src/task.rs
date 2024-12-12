@@ -22,9 +22,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::{raw_end_key, raw_start_key};
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{
-    box_err, codec::bytes::encode_bytes, error, mpsc::Sender, time::Instant, warn,
-};
+use tikv_util::{box_err, codec::bytes::encode_bytes, error, mpsc::Sender, time::Instant, warn};
 
 use crate::{
     checkpoint::LocalFileCheckpointStorage,
