@@ -132,7 +132,7 @@ pub(crate) struct WorkerScalerCore {
 struct StsParameters {
     core_num: f64,
     storage_size_gb: usize,
-    node_group: String,
+    enable_node_group: bool,
 
     kvpairs_worker_num: usize,
     building_worker_num: usize,
@@ -442,14 +442,15 @@ impl WorkerScaler {
         labels.insert(K8S_LABEL_SERVICE.to_string(), sts_name.clone());
         pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
-        if !sts_parameters.node_group.is_empty() {
+        if !sts_parameters.enable_node_group {
             pod_template_spec.node_selector = Some(
                 serde_json::from_value(json!({
-                    "serverless.tidbcloud.com/node": sts_parameters.node_group,
+                    "serverless.tidbcloud.com/node": LOAD_DATA_WORKER_NODE_GROUP,
                 }))
                 .unwrap(),
             );
-            // TODO: tolerations
+            let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
+            tolerations.first_mut().unwrap().value = Some(LOAD_DATA_WORKER_NODE_GROUP.to_string());
         }
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
         let core_num = sts_parameters.core_num;
@@ -821,10 +822,6 @@ fn new_worker_pod_name(task_id: &str) -> String {
     format!("load-data-worker-{}-0", task_id)
 }
 
-fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
-    format!("{}-load-data-worker-{}-0", pvc_template_name, task_id)
-}
-
 async fn get_proc_output(mut attached: AttachedProcess) -> String {
     let stdout = tokio_util::io::ReaderStream::new(attached.stdout().unwrap());
     let out = stdout
@@ -847,11 +844,7 @@ fn gen_sts_parameters(
         calculate_num_workers(core_num, max_kvpairs_workers, max_building_workers);
     let storage_size_gb = max(data_size_gb / kvpairs_worker_num * 3, WORKER_MIN_STORAGE_GB);
 
-    let node_group = if core_num == 62.0 {
-        LOAD_DATA_WORKER_NODE_GROUP.to_string()
-    } else {
-        "".to_string()
-    };
+    let enable_node_group = core_num == 62.0;
     let max_in_mem_size = if core_num >= 14.0 && data_size_gb > 500 {
         DEFAULT_MAX_IN_MEM_SIZE * 2
     } else {
@@ -861,7 +854,7 @@ fn gen_sts_parameters(
     StsParameters {
         core_num,
         storage_size_gb,
-        node_group,
+        enable_node_group,
         kvpairs_worker_num,
         building_worker_num,
         max_in_mem_size,
@@ -876,8 +869,10 @@ fn calculate_num_workers(
     // align with calculate_num_cores
     let workers: usize = if core_num == 62.0 {
         16
-    } else if core_num > 14.0 {
+    } else if core_num == 14.0 {
         8
+    } else if core_num == 8.0 {
+        4
     } else {
         1
     };
