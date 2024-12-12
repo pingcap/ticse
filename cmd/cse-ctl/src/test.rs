@@ -39,7 +39,7 @@ pub fn execute_test(args: TestArgs) {
     }
 }
 
-// TODO: support cpus in float.
+// TODO: support number of cpus in decimal.
 fn execute_burn_cpus(args: BurnCpusArgs) {
     let run = Arc::new(AtomicBool::new(true));
     let mut handles = Vec::with_capacity(args.cpus);

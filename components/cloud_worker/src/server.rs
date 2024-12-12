@@ -1,13 +1,9 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     error::Error as StdError,
     future::Future,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -18,7 +14,7 @@ use dashmap::DashMap;
 use flate2::{write::GzEncoder, Compression};
 use http::{
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
-    HeaderValue, Method, Request, Response, StatusCode,
+    HeaderValue, Method, Request, Response,
 };
 use hyper::{
     server::accept::Accept,
@@ -48,13 +44,11 @@ use tikv_util::{
     error, info,
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
-    retry::sleep_async,
     time::InstantExt,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    common::{get_param, make_response},
     load_data::{self, LoadDataManager},
     metrics::{
         REMOTE_ANALYZE_REQ_COUNTER, REMOTE_ANALYZE_RESP_SIZE, REMOTE_CHECKSUM_REQ_COUNTER,
@@ -182,7 +176,6 @@ where
                                     .unwrap())
                             }
                         }
-                        "/debug/busy" => handle_busy(ctx, req).await,
                         native_br::BACKUPS_API_PATH => {
                             native_br::handle_backup(ctx.br_manager.clone(), req).await
                         }
@@ -377,34 +370,4 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
         .split(',')
         .map(|s| s.trim())
         .any(|s| s == "gzip" || s.starts_with("gzip;"))
-}
-
-async fn handle_busy(ctx: Arc<Context>, req: Request<Body>) -> hyper::Result<Response<Body>> {
-    let query = req.uri().query().unwrap_or("");
-    let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-    let seconds = get_param::<usize>(&query_pairs, "seconds").unwrap_or(1);
-    let concurrency = get_param::<usize>(&query_pairs, "concurrency").unwrap_or(1);
-
-    let run = Arc::new(AtomicBool::new(true));
-
-    let mut handles = Vec::with_capacity(concurrency);
-    for _ in 0..concurrency {
-        let run = run.clone();
-        let h = ctx.txn_chunk_manager.worker_pool().spawn_blocking(move || {
-            let mut sum = 0u64;
-            while run.load(Ordering::Relaxed) {
-                for i in 0..u16::MAX {
-                    sum = sum.wrapping_add(i as u64);
-                }
-            }
-            sum
-        });
-        handles.push(h);
-    }
-
-    sleep_async(Duration::from_secs(seconds as u64)).await;
-    run.store(false, Ordering::Relaxed);
-    let _ = futures::future::join_all(handles);
-
-    Ok(make_response(StatusCode::OK, "ok".to_string()))
 }
