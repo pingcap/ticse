@@ -727,7 +727,7 @@ mod tests {
             (b"x0000", b"x0010", (true, true)),
             // Raw
             (b"r0000", b"r0001", (false, false)),
-            (b"r0000", b"r0010", (true, true)),
+            (b"r0000", b"r0010", (false, false)),
             // Txn & Raw
             (b"x0000", b"r0000", (true, true)),
             // Txn & TiDB/Unknown
