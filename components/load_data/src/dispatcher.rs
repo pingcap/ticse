@@ -17,15 +17,18 @@ use crate::{
     checkpoint::{
         FileMeta, LoadDataCheckpointCtx, LoadDataWorkerState, LocalFileCheckpointStorage,
     },
+    config::LoadDataConfig,
     error::Result,
     kv::DuplicateEntry,
     metrics::remove_metrics,
     task::{
-        get_common_prefix, get_shard_meta, FlushResult, FlushStates, LoadDataConfig,
-        LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates, PutChunkResult,
-        TaskContext, WritersStates, GET_SHARD_META_TIMEOUT,
+        FlushResult, FlushStates, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
+        PutChunkResult, TaskContext,
     },
-    worker::{BuildingWorker, BuildingWorkerMsg, KvPairsWorker, KvPairsWorkerMsg},
+    worker::{
+        get_common_prefix, get_shard_meta, BuildingWorker, BuildingWorkerMsg, KvPairsWorker,
+        KvPairsWorkerMsg, GET_SHARD_META_TIMEOUT,
+    },
 };
 
 pub struct Dispatcher {
@@ -103,7 +106,6 @@ impl Dispatcher {
         let scheduler = LoadTaskScheduler {
             sender,
             states: Arc::new(RwLock::new(states)),
-            writers: Arc::new(Mutex::new(WritersStates::default())),
             checkpoint_store: checkpoint_store.clone(),
             thread_handle: None,
         };

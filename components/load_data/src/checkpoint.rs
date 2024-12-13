@@ -569,7 +569,6 @@ mod tests {
     use tikv_util::mpsc::Receiver;
 
     use super::*;
-    use crate::task::WritersStates;
 
     #[test]
     fn test_local_file_store() {
@@ -610,6 +609,7 @@ mod tests {
         assert_eq!(expect_is_recover, checkpoint_ctx.is_recover);
 
         // update_l0_flushed_info
+        let _ = store.checkpoint_ctx.get_kvpairs_worker_ctx(0);
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
         handled_chunk_ids.insert(1, 100);
         handled_chunk_ids.insert(2, 200);
@@ -674,6 +674,7 @@ mod tests {
         assert_eq!(dup_entries, worker_ctx.duplicated_entries);
 
         // update_sst_meta
+        let _ = store.checkpoint_ctx.get_building_worker_ctx(0);
         let sst_metas = vec![SstMeta {
             id: 1,
             smallest: vec![1, 2, 3],
@@ -789,7 +790,6 @@ mod tests {
         let scheduler = LoadTaskScheduler {
             sender,
             states: Arc::new(RwLock::new(LoadTaskStates::default())),
-            writers: Arc::new(Mutex::new(WritersStates::default())),
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
             checkpoint_store: Arc::new(Mutex::new(checkpoint_store)),
         };

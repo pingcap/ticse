@@ -5,6 +5,7 @@
 mod error;
 pub use error::*;
 pub mod checkpoint;
+pub mod config;
 pub mod dispatcher;
 mod kv;
 pub mod metrics;
