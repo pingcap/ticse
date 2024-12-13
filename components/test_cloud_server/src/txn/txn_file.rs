@@ -47,7 +47,7 @@ impl TxnFileHelper {
             return Ok(vec![]);
         }
 
-        let keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key(&muts[0].key).unwrap();
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&muts[0].key).unwrap();
         let total_size = muts
             .iter()
             .map(|m| m.key.len() - DEFAULT_INNER_KEY_OFFSET + m.value.len() + TXN_ENTRY_OVERHEAD)

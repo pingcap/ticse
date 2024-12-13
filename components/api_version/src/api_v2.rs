@@ -270,20 +270,10 @@ impl ApiV2 {
             .get_u32()
     }
 
-    /// Return `None` when the key is not an Txn key mode key.
-    pub fn get_txn_u32_keyspace_id_by_key(key: &[u8]) -> Option<u32> {
-        let key_mode = Self::parse_key_mode(key);
-        if key_mode == KeyMode::Txn {
-            Some(Self::get_u32_keyspace_id(Self::get_keyspace_id(key)))
-        } else {
-            None
-        }
-    }
-
     /// Return `None` when the key is not an API V2 key.
     pub fn get_u32_keyspace_id_by_key(key: &[u8]) -> Option<u32> {
         let key_mode = Self::parse_key_mode(key);
-        if key_mode == KeyMode::Raw || key_mode == KeyMode::Txn {
+        if key_mode == KeyMode::Txn {
             Some(Self::get_u32_keyspace_id(Self::get_keyspace_id(key)))
         } else {
             None
@@ -566,7 +556,7 @@ mod tests {
         ];
 
         for (key, expected) in cases.into_iter() {
-            assert_eq!(ApiV2::get_txn_u32_keyspace_id_by_key(&key), expected);
+            assert_eq!(ApiV2::get_u32_keyspace_id_by_key(&key), expected);
         }
     }
 

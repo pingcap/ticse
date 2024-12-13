@@ -309,7 +309,7 @@ pub fn build_columnar_scanner(
         return None;
     }
 
-    let keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key(&key_range.start).unwrap();
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
     let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
     let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
     let table_id = table_scan.get_table_id();

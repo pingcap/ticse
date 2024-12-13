@@ -140,7 +140,7 @@ impl Lock {
             if is_first {
                 is_first = false;
                 let keyspace_id_of_key =
-                    ApiV2::get_txn_u32_keyspace_id_by_key(key.as_encoded()).unwrap_or_default();
+                    ApiV2::get_u32_keyspace_id_by_key(key.as_encoded()).unwrap_or_default();
                 if keyspace_id != keyspace_id_of_key {
                     // TODO: change to warning after client-rust is fixed.
                     debug!(

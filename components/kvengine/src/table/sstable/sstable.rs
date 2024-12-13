@@ -288,7 +288,7 @@ impl SsTableCore {
                 l0_version = LittleEndian::read_u64(val);
             }
         }
-        let keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key(smallest_buf.chunk());
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
         let core = Self {
             file,
             cache,
