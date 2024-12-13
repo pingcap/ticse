@@ -40,8 +40,6 @@ bitflags::bitflags! {
     }
 }
 
-pub type KeyspaceId = [u8; KEYSPACE_ID_LEN];
-
 impl KvFormat for ApiV2 {
     const TAG: ApiVersion = ApiVersion::V2;
     #[cfg(any(test, feature = "testexport"))]
@@ -54,7 +52,6 @@ impl KvFormat for ApiV2 {
         }
 
         match key[0] {
-            RAW_KEY_PREFIX => KeyMode::Raw,
             TXN_KEY_PREFIX => KeyMode::Txn,
             TIDB_META_KEY_PREFIX | TIDB_TABLE_KEY_PREFIX => KeyMode::Tidb,
             _ => KeyMode::Unknown,
@@ -217,12 +214,12 @@ impl KvFormat for ApiV2 {
         }
     }
 
-    fn strip_keyspace(key: &[u8]) -> Result<(Option<KeyspaceId>, &[u8])> {
+    fn strip_keyspace(key: &[u8]) -> Result<(Option<u32>, &[u8])> {
         if key.len() < KEYSPACE_PREFIX_LEN {
             return Err(Error::KeyLength.into());
         }
-        let id = Self::get_keyspace_id(key);
-        Ok((Some(id), &key[KEYSPACE_PREFIX_LEN..]))
+        let id = Self::get_u32_keyspace_id_by_key(key);
+        Ok((id, &key[KEYSPACE_PREFIX_LEN..]))
     }
 }
 
@@ -264,17 +261,11 @@ impl ApiV2 {
         [key[1], key[2], key[3]]
     }
 
-    pub fn get_u32_keyspace_id(keyspace_id: [u8; KEYSPACE_ID_LEN]) -> u32 {
-        [0, keyspace_id[0], keyspace_id[1], keyspace_id[2]]
-            .as_slice()
-            .get_u32()
-    }
-
     /// Return `None` when the key is not an API V2 key.
     pub fn get_u32_keyspace_id_by_key(key: &[u8]) -> Option<u32> {
         let key_mode = Self::parse_key_mode(key);
         if key_mode == KeyMode::Txn {
-            Some(Self::get_u32_keyspace_id(Self::get_keyspace_id(key)))
+            Some([0, key[1], key[2], key[3]].as_slice().get_u32())
         } else {
             None
         }

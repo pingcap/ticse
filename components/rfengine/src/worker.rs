@@ -519,7 +519,7 @@ impl Worker {
     }
 
     fn get_keyspace_id_from_peer(peer_meta: &rfenginepb::PeerMeta) -> u32 {
-        let keyspace_id = match peer_meta
+        match peer_meta
             .get_states()
             .iter()
             .rev() // the states are got from BTreeMap iter, so the last one is latest.
@@ -528,15 +528,15 @@ impl Worker {
             Some(state) => {
                 let mut local_state = RegionLocalState::default();
                 local_state.merge_from_bytes(state.get_value()).unwrap();
-                utils::get_region_keyspace_id(local_state.get_region())
+                ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
+                    .unwrap_or_default()
             }
             None => {
                 warn!("Get unknown keyspace id peer {:?}", peer_meta);
                 debug_assert!(peer_meta.peer_id == 0 && peer_meta.region_id == 0);
-                api_v2::UNKNOWN_KEYSPACE_ID
+                0
             }
-        };
-        ApiV2::get_u32_keyspace_id(keyspace_id)
+        }
     }
 
     // Aggregate all raft logs into one file by keyspace id.

@@ -43,8 +43,7 @@ fn is_api_v2_region(region: &metapb::Region) -> bool {
     let start_key_mode = ApiV2::parse_key_mode(startkey);
     let end_key_mode = ApiV2::parse_key_mode(endkey);
 
-    (start_key_mode == KeyMode::Raw || start_key_mode == KeyMode::Txn)
-        && (end_key_mode == KeyMode::Raw || end_key_mode == KeyMode::Txn)
+    start_key_mode == KeyMode::Txn && end_key_mode == KeyMode::Txn
 }
 
 pub fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> std::io::Result<usize> {
