@@ -299,11 +299,7 @@ impl ApiV2 {
     }
 
     pub fn get_keyspace_prefix(key: &[u8]) -> Option<&[u8]> {
-        let key_mode = ApiV2::parse_key_mode(key);
-        if key_mode == KeyMode::Unknown || key_mode == KeyMode::Tidb {
-            return None;
-        }
-        Some(&key[0..KEYSPACE_PREFIX_LEN])
+        matches!(ApiV2::parse_key_mode(key), KeyMode::Txn).then(|| &key[0..KEYSPACE_PREFIX_LEN])
     }
 
     /// Check whether two keys are in the same keyspace.
@@ -614,10 +610,10 @@ mod tests {
             (b"x0011".to_vec(), b"x002".to_vec(), false),
             (b"r0011".to_vec(), b"r0012".to_vec(), true), // Raw
             (b"r001".to_vec(), b"r0011".to_vec(), true),
-            (b"r0011".to_vec(), b"r0021".to_vec(), false),
+            (b"r0011".to_vec(), b"r0021".to_vec(), true),
             (b"x0011".to_vec(), b"r0011".to_vec(), false), // Txn vs. Raw
             (b"x0011".to_vec(), b"00121".to_vec(), false), // Txn/Raw vs. Unknown/TiDB
-            (b"r0011".to_vec(), b"00121".to_vec(), false),
+            (b"r0011".to_vec(), b"00121".to_vec(), true),
             (b"01234".to_vec(), b"02345".to_vec(), true), // Unknown/TiDB
             (b"m1234".to_vec(), b"m2345".to_vec(), true),
             (b"m1234".to_vec(), b"t2345".to_vec(), true),
