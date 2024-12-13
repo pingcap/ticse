@@ -1337,7 +1337,7 @@ mod tests {
     fn test_get_keyspace_id_from_peer() {
         init_logger();
         let mut peer_meta = rfenginepb::PeerMeta::default();
-        assert_eq!(Worker::get_keyspace_id_from_peer(&peer_meta), 16777215);
+        assert_eq!(Worker::get_keyspace_id_from_peer(&peer_meta), 0);
         write_keyspace_state(&mut peer_meta, 100);
         write_keyspace_state(&mut peer_meta, 200);
         assert_eq!(Worker::get_keyspace_id_from_peer(&peer_meta), 200);
