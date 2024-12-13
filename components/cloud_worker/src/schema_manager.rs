@@ -373,7 +373,7 @@ impl SchemaManager {
             if ApiV2::parse_key_mode(&start_key) != KeyMode::Txn {
                 continue;
             }
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&start_key);
+            let keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key(&start_key);
             if keyspace_id.is_none() {
                 continue;
             }

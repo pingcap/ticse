@@ -2643,7 +2643,7 @@ async fn compact_destroy_range_for_columnar(
     let del_prefixes = Arc::new(DeletePrefixes::unmarshal(del_prefix, req.keyspace_id()));
     let (tx, rx) = tikv_util::mpsc::bounded(req.file_ids.len());
     let mut cnt = 0;
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
+    let keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
     for &(id, level) in files.iter() {
         let schema_file = schema_file.as_ref().unwrap();
         let file = columnar_files.remove(&id).unwrap();

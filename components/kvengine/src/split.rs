@@ -666,8 +666,8 @@ pub fn get_split_keys_for_exclusive_tables(
     mut exclusive_tables: Vec<i64>,
 ) -> Vec<Vec<u8>> {
     assert!(
-        (ApiV2::get_u32_keyspace_id_by_key(outer_end_key).unwrap()
-            - ApiV2::get_u32_keyspace_id_by_key(outer_start_key).unwrap())
+        (ApiV2::get_txn_u32_keyspace_id_by_key(outer_end_key).unwrap()
+            - ApiV2::get_txn_u32_keyspace_id_by_key(outer_start_key).unwrap())
             < 2
     );
     assert!(!exclusive_tables.is_empty());

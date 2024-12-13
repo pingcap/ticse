@@ -123,7 +123,7 @@ fn test_cloud_store_reverse_scan() {
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key("x123".as_bytes()).unwrap();
+    let keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key("x123".as_bytes()).unwrap();
     client.split_keyspace(keyspace_id);
     cluster.wait_pd_region_count(3);
     client.put_kv(1..6, i_to_key, i_to_val);

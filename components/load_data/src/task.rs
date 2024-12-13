@@ -556,7 +556,7 @@ impl LoadTaskWorker {
 
     pub fn set_inner_key_off_and_encryption_key(&mut self, first_key: Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
-            self.task_ctx.keyspace_id = ApiV2::get_u32_keyspace_id_by_key(first_key.chunk());
+            self.task_ctx.keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key(first_key.chunk());
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
                 first_key.chunk(),
@@ -565,7 +565,7 @@ impl LoadTaskWorker {
             let snapshot = shard_meta.get_snapshot();
             let mut prepend_keyspace_id = None;
             if snapshot.inner_key_off == 0 {
-                prepend_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&snapshot.outer_start)
+                prepend_keyspace_id = ApiV2::get_txn_u32_keyspace_id_by_key(&snapshot.outer_start)
             }
             self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
             self.task_ctx.outer_key_prefix =
