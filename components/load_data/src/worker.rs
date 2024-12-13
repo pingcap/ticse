@@ -190,14 +190,19 @@ impl KvPairsWorker {
                     cb,
                 } => {
                     if let Err(err) = self.handle_add_chunk(writer_id, chunk_id, chunk_data, cb) {
-                        error!(
-                            "{} worker-{} failed to handle add chunk, error: {:?}",
-                            self.task_ctx.task_id, self.worker_id, err
-                        );
-                        self.scheduler.cancel(format!(
-                            "{} worker-{} error: {:?}",
-                            self.task_ctx.task_id, self.worker_id, err
-                        ));
+                        match err {
+                            Error::Canceled => {}
+                            _ => {
+                                error!(
+                                    "{} worker-{} failed to handle add chunk, error: {:?}",
+                                    self.task_ctx.task_id, self.worker_id, err
+                                );
+                                self.scheduler.cancel(format!(
+                                    "{} worker-{} error: {:?}",
+                                    self.task_ctx.task_id, self.worker_id, err
+                                ));
+                            }
+                        }
                         if self.l0_file_idx
                             > self.flush_file_errs.len()
                                 + self.l0_file_metas.len()
@@ -226,14 +231,19 @@ impl KvPairsWorker {
                             cb((file_metas, dup_entries, self.key_comm_prefix.clone()));
                         }
                         Err(err) => {
-                            error!(
-                                "{} worker-{} failed to collect file metas, error: {:?}",
-                                self.task_ctx.task_id, self.worker_id, err
-                            );
-                            self.scheduler.cancel(format!(
-                                "{} worker-{} error: {:?}",
-                                self.task_ctx.task_id, self.worker_id, err
-                            ));
+                            match err {
+                                Error::Canceled => {}
+                                _ => {
+                                    error!(
+                                        "{} worker-{} failed to collect file metas, error: {:?}",
+                                        self.task_ctx.task_id, self.worker_id, err
+                                    );
+                                    self.scheduler.cancel(format!(
+                                        "{} worker-{} error: {:?}",
+                                        self.task_ctx.task_id, self.worker_id, err
+                                    ));
+                                }
+                            }
                             cb((vec![], vec![], vec![]));
                         }
                     }
@@ -328,7 +338,7 @@ impl KvPairsWorker {
                 result.error,
             );
             cb(result);
-            return Ok(());
+            return Err(Error::Canceled);
         }
 
         if chunk_data.is_empty() {
@@ -636,7 +646,7 @@ impl KvPairsWorker {
                 self.scheduler.is_finished(),
                 self.scheduler.error_msg(),
             );
-            return Ok((vec![], vec![]));
+            return Err(Error::Canceled);
         }
 
         if !self.kv_pairs.is_empty() || self.l0_file_metas.len() < self.l0_file_idx {
@@ -1104,27 +1114,37 @@ impl BuildingWorker {
                         cb(dup_entries);
                     }
                     Err(err) => {
-                        error!(
-                            "{} worker-{} failed to build sst files, error: {:?}",
-                            self.task_ctx.task_id, self.worker_id, err
-                        );
+                        match err {
+                            Error::Canceled => {}
+                            _ => {
+                                error!(
+                                    "{} worker-{} failed to build sst files, error: {:?}",
+                                    self.task_ctx.task_id, self.worker_id, err
+                                );
+                                self.scheduler.cancel(format!(
+                                    "{} worker-{} error: {:?}",
+                                    self.task_ctx.task_id, self.worker_id, err
+                                ));
+                            }
+                        }
                         cb(vec![]);
-                        self.scheduler.cancel(format!(
-                            "{} worker-{} error: {:?}",
-                            self.task_ctx.task_id, self.worker_id, err
-                        ));
                     }
                 },
                 BuildingWorkerMsg::Ingest { cb } => {
                     if let Err(err) = self.ingest() {
-                        error!(
-                            "{} worker-{} failed to ingest sst files, error: {:?}",
-                            self.task_ctx.task_id, self.worker_id, err
-                        );
-                        self.scheduler.cancel(format!(
-                            "{} worker-{} error: {:?}",
-                            self.task_ctx.task_id, self.worker_id, err
-                        ));
+                        match err {
+                            Error::Canceled => {}
+                            _ => {
+                                error!(
+                                    "{} worker-{} failed to ingest sst files, error: {:?}",
+                                    self.task_ctx.task_id, self.worker_id, err
+                                );
+                                self.scheduler.cancel(format!(
+                                    "{} worker-{} error: {:?}",
+                                    self.task_ctx.task_id, self.worker_id, err
+                                ));
+                            }
+                        }
                     }
                     cb(());
                 }
@@ -1145,7 +1165,7 @@ impl BuildingWorker {
                 self.scheduler.is_finished(),
                 self.scheduler.error_msg(),
             );
-            return Ok(());
+            return Err(Error::Canceled);
         }
 
         if self.ingested {
@@ -1233,7 +1253,7 @@ impl BuildingWorker {
                 self.scheduler.is_finished(),
                 self.scheduler.error_msg(),
             );
-            return Ok(vec![]);
+            return Err(Error::Canceled);
         }
         if !self.sst_metas.is_empty() {
             return Ok(mem::take(&mut self.dup_entries));
