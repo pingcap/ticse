@@ -280,6 +280,16 @@ impl ApiV2 {
         }
     }
 
+    /// Return `None` when the key is not an Txn key mode key.
+    pub fn get_txn_u32_keyspace_id_by_key(key: &[u8]) -> Option<u32> {
+        let key_mode = Self::parse_key_mode(key);
+        if key_mode == KeyMode::Txn {
+            Some(Self::get_u32_keyspace_id(Self::get_keyspace_id(key)))
+        } else {
+            None
+        }
+    }
+
     pub fn get_keyspace_id_str(key: &[u8]) -> String {
         Self::get_u32_keyspace_id_by_key(key)
             .map(|id| id.to_string())
