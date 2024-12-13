@@ -50,6 +50,7 @@ impl KvPairsReader {
     pub fn new(
         count: usize,
         mut reader: DecrypterReader<File>,
+        key_comm_prefix_len: usize,
         lower_bound_suffix: Vec<u8>,
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
@@ -91,17 +92,16 @@ impl KvPairsReader {
             offset: 0,
             next_offset: 0,
             buf_rx,
-            key_comm_prefix_len: 0,
+            key_comm_prefix_len,
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
         }
     }
 
-    fn init(&mut self, key_comm_prefix_len: usize) -> Result<()> {
+    fn init(&mut self) -> Result<()> {
         self.next()?;
 
-        self.key_comm_prefix_len = key_comm_prefix_len;
         if !self.lower_bound_suffix.is_empty() {
             while self.valid() && self.key_suffix() < self.lower_bound_suffix.as_slice() {
                 self.next()?;
@@ -208,14 +208,10 @@ pub struct DuplicateEntry {
 }
 
 impl MergeIterator {
-    pub fn new(
-        readers: Vec<KvPairsReader>,
-        outer_key_prefix: &[u8],
-        key_comm_prefix_len: usize,
-    ) -> Result<Self> {
+    pub fn new(readers: Vec<KvPairsReader>, outer_key_prefix: &[u8]) -> Result<Self> {
         let mut heap = Vec::with_capacity(readers.len());
         for mut reader in readers {
-            reader.init(key_comm_prefix_len)?;
+            reader.init()?;
             if reader.valid() {
                 heap.push(Box::new(reader));
             }
@@ -435,7 +431,7 @@ mod tests {
         let key_comm_prefix_len = key_comm_prefix.len();
         let mut key_buf = key_comm_prefix;
 
-        reader.init(key_comm_prefix_len).unwrap();
+        reader.init().unwrap();
         ids.sort();
         for id in ids.iter() {
             key_buf.resize(key_comm_prefix_len, 0);
@@ -506,10 +502,7 @@ mod tests {
             vec![],
             vec![],
         );
-
-        let key_comm_prefix_len = last_key_comm_prefix.len();
-        let mut merge_iter =
-            MergeIterator::new(readers, "".as_bytes(), key_comm_prefix_len).unwrap();
+        let mut merge_iter = MergeIterator::new(readers, "".as_bytes()).unwrap();
 
         key_ids.sort();
         for id in key_ids.iter() {
