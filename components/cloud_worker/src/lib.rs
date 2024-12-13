@@ -24,8 +24,8 @@ use std::{
 };
 
 use ::load_data::{
+    config::{LoadDataConfig, ResourceGroupConfig},
     metrics::LOAD_DATA_WRU_COST_COUNTER,
-    task::{LoadDataConfig, ResourceGroupConfig},
 };
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;

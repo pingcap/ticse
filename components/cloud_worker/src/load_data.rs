@@ -19,10 +19,11 @@ use load_data::{
         LocalFileCheckpointStorage, CANCELLED_TASK_EXPIRE_SEC, CLEANUP_INTERVAL_SEC,
         IDLE_TASK_EXPIRE_SEC,
     },
+    config::LoadDataConfig,
     dispatcher::Dispatcher,
     task::{
-        FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
-        LoadTaskStates, PutChunkResult, TaskContext,
+        FlushResult, FlushStates, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, LoadTaskStates,
+        PutChunkResult, TaskContext,
     },
 };
 use pd_client::PdClient;

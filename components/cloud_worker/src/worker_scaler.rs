@@ -17,7 +17,7 @@ use kube::{
     api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
     Client as KubeClient,
 };
-use load_data::task::{LoadTaskStates, DEFAULT_MAX_IN_MEM_SIZE};
+use load_data::{config::DEFAULT_MAX_IN_MEM_SIZE, task::LoadTaskStates};
 use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
