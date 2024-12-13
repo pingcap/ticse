@@ -49,6 +49,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
     pub(crate) storage_class: u8,
+    pub(crate) last_storage_class: u8,
 }
 
 impl ShardPendingOperations {
@@ -59,6 +60,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: false,
             storage_class: UNSPECIFIED_STORAGE_CLASS,
+            last_storage_class: UNSPECIFIED_STORAGE_CLASS,
         }
     }
 }
@@ -699,6 +701,7 @@ impl Shard {
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
+                pending_ops.last_storage_class = pending_ops.storage_class;
                 if !val.is_empty() {
                     pending_ops.storage_class = val[0];
                 } else {
@@ -1205,6 +1208,20 @@ impl Shard {
 
     pub fn get_storage_class(&self) -> u8 {
         self.pending_ops.read().unwrap().storage_class
+    }
+
+    pub fn get_last_storage_class(&self) -> u8 {
+        self.pending_ops.read().unwrap().last_storage_class
+    }
+
+    pub fn switching_storage_class(&self) -> bool {
+        let pending_ops = self.pending_ops.read().unwrap();
+        pending_ops.storage_class != pending_ops.last_storage_class
+    }
+
+    pub fn reset_last_storage_class(&self) {
+        let mut pending_ops = self.pending_ops.write().unwrap();
+        pending_ops.last_storage_class = pending_ops.storage_class;
     }
 
     pub fn data_all_persisted(&self) -> bool {

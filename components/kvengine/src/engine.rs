@@ -30,6 +30,11 @@ use txn_chunk_manager::with_pool_size;
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
+    context::IaCtx,
+    ia::{
+        manager::IaManager,
+        util::{IaCapacity, IaManagerOptionsBuilder},
+    },
     limiter::StoreLimiter,
     meta::ShardMeta,
     table::{
@@ -121,6 +126,31 @@ impl Engine {
             with_pool_size(opts.txn_file_worker_pool_size),
             TxnChunkManagerConfig::default(),
         );
+        let ia_ctx = if !opts.ia_mem_cap.is_zero() && !opts.ia_disk_cap.is_zero() {
+            let ia_path = opts.local_dir.join("ia");
+            let segment_path = ia_path.join("segment");
+            std::fs::create_dir_all(&segment_path).unwrap();
+            let cap = IaCapacity::MemoryAndDiskCap(opts.ia_mem_cap, segment_path, opts.ia_disk_cap);
+            let opts = IaManagerOptionsBuilder::default()
+                .capacity(cap)
+                .segment_size(opts.ia_segment_size)
+                .freq_update_interval(opts.ia_freq_update_interval.0)
+                .build()
+                .unwrap();
+            let ia_mgr = fs
+                .get_runtime()
+                .block_on(IaManager::new(
+                    opts,
+                    fs.clone(),
+                    fs.get_runtime().handle().clone(),
+                ))
+                .unwrap();
+            let meta_path = ia_path.join("meta");
+            std::fs::create_dir_all(&meta_path).unwrap();
+            IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
+        } else {
+            IaCtx::Disabled
+        };
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let core = EngineCore {
@@ -156,6 +186,7 @@ impl Engine {
             ks_safepoint_v2: ks_gc_sp_map,
             master_key,
             txn_chunk_mgr,
+            ia_ctx,
             schema_files: Arc::new(DashMap::new()),
         };
         let en = Engine {
@@ -308,6 +339,7 @@ pub struct EngineCore {
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) master_key: MasterKey,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
+    pub(crate) ia_ctx: IaCtx,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
 }

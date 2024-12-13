@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     iter::Iterator,
+    ops::Deref,
     os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
@@ -23,8 +24,10 @@ use tikv_util::{mpsc::Receiver, time::Instant};
 
 use crate::{
     apply::ChangeSet,
+    context::IaCtx,
     dfs::FileType,
     error::IoContext,
+    ia::{ia_file::IaFile, manager::IaManager},
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         columnar::SchemaFile,
@@ -197,6 +200,7 @@ impl EngineCore {
             &ids,
             &mut cs,
             use_direct_io,
+            false,
             encryption_key.clone(),
         )?;
 
@@ -247,6 +251,7 @@ impl EngineCore {
         ids: &HashMap<u64, FileMeta>,
         cs: &mut ChangeSet,
         use_direct_io: bool,
+        use_ia: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -254,22 +259,42 @@ impl EngineCore {
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in ids {
-            if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
-                cs.add_file(
-                    id,
-                    Arc::new(local_file),
-                    fm,
-                    self.cache.clone(),
-                    encryption_key.clone(),
-                )?;
-                continue;
-            }
+            let ia_ctx = if use_ia && fm.can_use_ia() {
+                self.ia_ctx.clone()
+            } else {
+                if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
+                    cs.add_file(
+                        id,
+                        Arc::new(local_file),
+                        fm,
+                        self.cache.clone(),
+                        encryption_key.clone(),
+                    )?;
+                    continue;
+                }
+                IaCtx::Disabled
+            };
             let fs = self.fs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
             runtime.spawn(async move {
-                let res = fs.read_file(id, opts.with_type(fm.file_type)).await;
-                let _ = tx.send(res.map(|data| (id, fm, data)));
+                let res = match ia_ctx {
+                    IaCtx::Disabled => fs
+                        .read_file(id, opts.with_type(fm.file_type))
+                        .await
+                        .map(|data| (data, None)),
+                    IaCtx::Enabled(ia_mgr, data_dir) => IaFile::prepare_table_meta(
+                        id,
+                        fm.file_type,
+                        fm.table_meta_off as u64,
+                        data_dir.deref(),
+                        fs.as_ref(),
+                    )
+                    .await
+                    .map(|data| (data, Some(ia_mgr)))
+                    .map_err(|err| dfs::Error::Other(err.to_string())),
+                };
+                let _ = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr)));
             });
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
@@ -287,20 +312,20 @@ impl EngineCore {
         &self,
         cs: &mut ChangeSet,
         use_direct_io: bool,
-        result_tx: &Receiver<dfs::Result<(u64, FileMeta, Bytes)>>,
+        result_tx: &Receiver<dfs::Result<(u64, FileMeta, Bytes, Option<IaManager>)>>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (id, meta, data) = result_tx.recv().unwrap()?;
+        let (id, meta, data, ia_mgr) = result_tx.recv().unwrap()?;
         let data_len = data.len();
-        self.write_local_file(id, data, use_direct_io, meta.file_type)?;
-        let file = self.open_local_file(id, meta.file_type)?;
-        cs.add_file(
-            id,
-            Arc::new(file),
-            &meta,
-            self.cache.clone(),
-            encryption_key,
-        )?;
+        let file = if let Some(ia_mgr) = ia_mgr {
+            let table_meta_file = Arc::new(InMemFile::new(id, data));
+            Arc::new(IaFile::open(id, meta.file_type, table_meta_file, ia_mgr)?) as _
+        } else {
+            self.write_local_file(id, data, use_direct_io, meta.file_type)?;
+            let file = self.open_local_file(id, meta.file_type)?;
+            Arc::new(file) as _
+        };
+        cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&meta.get_level().to_string()])
             .inc_by(data_len as u64);
@@ -332,6 +357,7 @@ impl EngineCore {
             &load_tables,
             &mut cs,
             use_direct_io,
+            false,
             shard.encryption_key.clone(),
         )?;
 

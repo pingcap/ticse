@@ -20,7 +20,10 @@ use util::TxnFileRefExt as _;
 use super::*;
 use crate::{
     dfs::FileType,
-    table::{BoundedDataSet, DataBound, InnerKey},
+    table::{
+        columnar::{IA_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS},
+        BoundedDataSet, DataBound, InnerKey,
+    },
     util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
@@ -1249,6 +1252,22 @@ impl ShardMeta {
             shard.get_data().get_lock_txn_files(),
         );
         debug!("{} recover txn file locks from shard", self.tag(); "locks" => ?self.txn_file_locks);
+    }
+
+    pub fn use_ia(&self) -> bool {
+        self.get_storage_class() == IA_STORAGE_CLASS
+    }
+
+    pub fn get_storage_class(&self) -> u8 {
+        if let Some(val) = self.get_property(STORAGE_CLASS_KEY) {
+            if !val.is_empty() {
+                val[0]
+            } else {
+                UNSPECIFIED_STORAGE_CLASS
+            }
+        } else {
+            UNSPECIFIED_STORAGE_CLASS
+        }
     }
 }
 

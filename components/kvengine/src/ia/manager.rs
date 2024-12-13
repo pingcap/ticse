@@ -12,11 +12,11 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
-use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
 
 use crate::{
-    dfs::{Dfs, FileType, S3Fs},
+    dfs,
+    dfs::FileType,
     ia::{
         queue::S3FifoHandle,
         types::{
@@ -102,7 +102,7 @@ impl ops::Deref for IaManager {
 impl IaManager {
     pub async fn new(
         opts: IaManagerOptions,
-        s3fs: S3Fs,
+        fs: Arc<dyn dfs::Dfs>,
         runtime: tokio::runtime::Handle,
     ) -> Result<Self> {
         assert!(
@@ -129,7 +129,7 @@ impl IaManager {
 
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
-            s3fs,
+            fs,
             main_store,
             loading_segments: Default::default(),
             segments,
@@ -146,7 +146,8 @@ impl IaManager {
 
 pub struct IaManagerCore {
     segment_size: i64,
-    s3fs: S3Fs,
+    fs: Arc<dyn dfs::Dfs>,
+
     main_store: Arc<dyn LocalStore>,
 
     loading_segments: GuardMap<FileSegmentIdent, ()>,
@@ -253,14 +254,12 @@ impl IaManagerCore {
     ) -> Result<Bytes> {
         // TODO: rate limit
 
-        let opts = GetObjectOptions {
-            start_off: Some(ident.start_off),
-            end_off: Some(ident.end_off),
-        };
-        let file_key = self.s3fs.file_key(ident.file_id, ftype);
-        let filename = format!("{ident}.seg");
-        let _enter = self.s3fs.get_runtime().enter();
-        Ok(self.s3fs.get_object(file_key, filename, opts).await?)
+        let opts = dfs::Options::default()
+            .with_type(ftype)
+            .with_start_off(ident.start_off)
+            .with_end_off(ident.end_off);
+        let _enter = self.fs.get_runtime().enter();
+        Ok(self.fs.read_file(ident.file_id, opts).await?)
     }
 
     fn read_segment_from_cache(

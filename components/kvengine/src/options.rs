@@ -4,6 +4,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dyn_clone::DynClone;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
 use self::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
@@ -14,6 +15,7 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
+    ia::{IA_FREQ_UPDATE_INTERVAL_DEF, IA_SEGMENT_SIZE_DEF},
     table::{blobtable, columnar, sstable, vector_index::VectorIndexBuildOptions},
     *,
 };
@@ -78,6 +80,16 @@ pub struct Options {
     pub flow_control: FlowControlOptions,
 
     pub txn_file_worker_pool_size: usize,
+
+    /// The memory & disk capacity usage ratio for IA (Infrequent Access) of
+    /// remote coprocessor.
+    ///
+    /// Enable IA by setting `!data_dir.is_empty() && ia_mem_cap > 0 &&
+    /// ia_disk_cap > 0`.
+    pub ia_mem_cap: AbsoluteOrPercentSize,
+    pub ia_disk_cap: AbsoluteOrPercentSize,
+    pub ia_segment_size: i64,
+    pub ia_freq_update_interval: ReadableDuration,
 }
 
 impl Default for Options {
@@ -108,6 +120,10 @@ impl Default for Options {
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
+            ia_mem_cap: Default::default(),
+            ia_disk_cap: Default::default(),
+            ia_segment_size: IA_SEGMENT_SIZE_DEF,
+            ia_freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
         }
     }
 }
