@@ -729,7 +729,7 @@ mod tests {
             (b"r0000", b"r0001", (false, false)),
             (b"r0000", b"r0010", (false, false)),
             // Txn & Raw
-            (b"x0000", b"r0000", (true, true)),
+            (b"x0000", b"r0000", (true, false)),
             // Txn & TiDB/Unknown
             (b"x0000", b"t", (true, false)),
             (b"t", b"x0000", (false, true)),

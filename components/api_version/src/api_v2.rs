@@ -256,11 +256,6 @@ impl ApiV2 {
         apiv2_key
     }
 
-    pub fn get_keyspace_id(key: &[u8]) -> [u8; KEYSPACE_ID_LEN] {
-        assert!(key.len() >= KEYSPACE_PREFIX_LEN);
-        [key[1], key[2], key[3]]
-    }
-
     /// Return `None` when the key is not an API V2 key.
     pub fn get_u32_keyspace_id_by_key(key: &[u8]) -> Option<u32> {
         let key_mode = Self::parse_key_mode(key);
