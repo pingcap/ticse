@@ -13,7 +13,7 @@ use kvengine::{
     table::{columnar::build_schema_file, sstable::BlockCacheType, ChecksumType},
 };
 use kvproto::pdpb::CheckPolicy;
-use load_data::task::LoadDataConfig;
+use load_data::config::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;

@@ -11,7 +11,7 @@ use kvengine::{
     table::{ChecksumType, ZSTD_COMPRESSION},
 };
 use kvenginepb::ChangeSet;
-use load_data::task::{LoadDataConfig, LoadDataContext};
+use load_data::{config::LoadDataConfig, task::LoadDataContext};
 use log_wrappers::hex;
 use pd_client::PdClient;
 use protobuf::Message;

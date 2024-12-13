@@ -6,10 +6,9 @@ use bytes::{BufMut, BytesMut};
 use futures::executor::block_on;
 use load_data::{
     checkpoint::LoadDataCheckpointCtx,
+    config::LoadDataConfig,
     dispatcher::Dispatcher,
-    task::{
-        FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, TaskContext,
-    },
+    task::{FlushStates, LoadDataContext, LoadTaskMsg, LoadTaskScheduler, TaskContext},
 };
 use rand::prelude::SliceRandom;
 use tikv_util::{error, time::Instant};
