@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
-use api_version::{ApiV2, KeyMode, KvFormat};
+use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
@@ -77,10 +77,6 @@ impl BlackList {
         BLACKLIST_REGION_GAUGE.add(region_ids.len() as i64);
         self.region_ids.extend(region_ids);
     }
-}
-
-pub(crate) fn get_keyspace_id(start: &[u8], end: &[u8]) -> Option<u32> {
-    ApiV2::get_u32_keyspace_id_by_key(start)
 }
 
 impl RecoverHandler {

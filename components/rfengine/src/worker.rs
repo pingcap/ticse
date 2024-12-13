@@ -16,7 +16,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use api_version::{api_v2, ApiV2};
+use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvproto::raft_serverpb::RegionLocalState;
