@@ -236,7 +236,7 @@ impl LocalStore for LocalMemoryStore {
 
 const IA_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
 const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
-const IA_DFS_RATE_LIMIT_DEF: usize = 32;
+const IA_DFS_CONCURRENCY_DEF: usize = 32;
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
@@ -319,7 +319,7 @@ pub struct IaManagerOptionsBuilder {
     capacity: Option<IaCapacity>,
     segment_size: Option<i64>,
     freq_update_interval: Option<Duration>,
-    dfs_rate_limit: Option<usize>,
+    dfs_concurrency: Option<usize>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -338,8 +338,8 @@ impl IaManagerOptionsBuilder {
         self
     }
 
-    pub fn dfs_rate_limit(mut self, permit: usize) -> Self {
-        self.dfs_rate_limit = Some(permit);
+    pub fn dfs_concurrency(mut self, concurrency: usize) -> Self {
+        self.dfs_concurrency = Some(concurrency);
         self
     }
 
@@ -353,7 +353,7 @@ impl IaManagerOptionsBuilder {
         options.freq_update_interval = self
             .freq_update_interval
             .unwrap_or(IA_FREQ_UPDATE_INTERVAL_DEF);
-        options.dfs_rate_limit = self.dfs_rate_limit.unwrap_or(IA_DFS_RATE_LIMIT_DEF);
+        options.dfs_concurrency = self.dfs_concurrency.unwrap_or(IA_DFS_CONCURRENCY_DEF);
 
         Ok(options)
     }
@@ -369,7 +369,7 @@ pub struct IaConfig {
     pub disk_cap: AbsoluteOrPercentSize,
     pub segment_size: i64,
     pub freq_update_interval: ReadableDuration,
-    pub dfs_rate_limit: usize,
+    pub dfs_concurrency: usize,
 }
 
 impl Default for IaConfig {
@@ -379,7 +379,7 @@ impl Default for IaConfig {
             disk_cap: Default::default(),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
-            dfs_rate_limit: IA_DFS_RATE_LIMIT_DEF,
+            dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
         }
     }
 }
@@ -391,7 +391,7 @@ impl IaConfig {
             .capacity(cap)
             .segment_size(self.segment_size)
             .freq_update_interval(self.freq_update_interval.0)
-            .dfs_rate_limit(self.dfs_rate_limit)
+            .dfs_concurrency(self.dfs_concurrency)
             .build()
     }
 }
