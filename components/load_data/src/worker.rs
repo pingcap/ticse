@@ -190,19 +190,14 @@ impl KvPairsWorker {
                     cb,
                 } => {
                     if let Err(err) = self.handle_add_chunk(writer_id, chunk_id, chunk_data, cb) {
-                        match err {
-                            Error::Canceled => {}
-                            _ => {
-                                error!(
-                                    "{} worker-{} failed to handle add chunk, error: {:?}",
-                                    self.task_ctx.task_id, self.worker_id, err
-                                );
-                                self.scheduler.cancel(format!(
-                                    "{} worker-{} error: {:?}",
-                                    self.task_ctx.task_id, self.worker_id, err
-                                ));
-                            }
-                        }
+                        error!(
+                            "{} worker-{} failed to handle add chunk, error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        );
+                        self.scheduler.cancel(format!(
+                            "{} worker-{} error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        ));
                         if self.l0_file_idx
                             > self.flush_file_errs.len()
                                 + self.l0_file_metas.len()
@@ -231,19 +226,14 @@ impl KvPairsWorker {
                             cb((file_metas, dup_entries, self.key_comm_prefix.clone()));
                         }
                         Err(err) => {
-                            match err {
-                                Error::Canceled => {}
-                                _ => {
-                                    error!(
-                                        "{} worker-{} failed to collect file metas, error: {:?}",
-                                        self.task_ctx.task_id, self.worker_id, err
-                                    );
-                                    self.scheduler.cancel(format!(
-                                        "{} worker-{} error: {:?}",
-                                        self.task_ctx.task_id, self.worker_id, err
-                                    ));
-                                }
-                            }
+                            error!(
+                                "{} worker-{} failed to collect file metas, error: {:?}",
+                                self.task_ctx.task_id, self.worker_id, err
+                            );
+                            self.scheduler.cancel(format!(
+                                "{} worker-{} error: {:?}",
+                                self.task_ctx.task_id, self.worker_id, err
+                            ));
                             cb((vec![], vec![], vec![]));
                         }
                     }
@@ -491,6 +481,7 @@ impl KvPairsWorker {
 
             file_metas.push(unhandled_flush_file.file_meta);
         }
+        self.scheduler.add_flushed_files(need_handled);
 
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l0_flushed_info(
@@ -499,7 +490,6 @@ impl KvPairsWorker {
             file_metas.clone(),
             last_key_comm_prefix.clone(),
         )?;
-        self.scheduler.add_flushed_files(need_handled);
 
         self.flushed_chunk_ids = handled_chunk_ids;
         self.key_comm_prefix = last_key_comm_prefix;
@@ -779,6 +769,7 @@ impl KvPairsWorker {
             );
             self.dup_entries = merge_iter.duplicated_entries;
         }
+        self.scheduler.add_flushed_files(self.l1_file_metas.len());
 
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l1_flushed_info(
@@ -786,7 +777,6 @@ impl KvPairsWorker {
             self.l1_file_metas.clone(),
             self.dup_entries.clone(),
         )?;
-        self.scheduler.add_flushed_files(self.l1_file_metas.len());
         info!(
             "{} worker-{} finish sorting, takes {:?}",
             self.task_ctx.task_id,
@@ -1114,37 +1104,27 @@ impl BuildingWorker {
                         cb(dup_entries);
                     }
                     Err(err) => {
-                        match err {
-                            Error::Canceled => {}
-                            _ => {
-                                error!(
-                                    "{} worker-{} failed to build sst files, error: {:?}",
-                                    self.task_ctx.task_id, self.worker_id, err
-                                );
-                                self.scheduler.cancel(format!(
-                                    "{} worker-{} error: {:?}",
-                                    self.task_ctx.task_id, self.worker_id, err
-                                ));
-                            }
-                        }
+                        error!(
+                            "{} worker-{} failed to build sst files, error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        );
                         cb(vec![]);
+                        self.scheduler.cancel(format!(
+                            "{} worker-{} error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        ));
                     }
                 },
                 BuildingWorkerMsg::Ingest { cb } => {
                     if let Err(err) = self.ingest() {
-                        match err {
-                            Error::Canceled => {}
-                            _ => {
-                                error!(
-                                    "{} worker-{} failed to ingest sst files, error: {:?}",
-                                    self.task_ctx.task_id, self.worker_id, err
-                                );
-                                self.scheduler.cancel(format!(
-                                    "{} worker-{} error: {:?}",
-                                    self.task_ctx.task_id, self.worker_id, err
-                                ));
-                            }
-                        }
+                        error!(
+                            "{} worker-{} failed to ingest sst files, error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        );
+                        self.scheduler.cancel(format!(
+                            "{} worker-{} error: {:?}",
+                            self.task_ctx.task_id, self.worker_id, err
+                        ));
                     }
                     cb(());
                 }
@@ -1340,6 +1320,7 @@ impl BuildingWorker {
             );
             self.dup_entries = merge_iter.duplicated_entries;
         }
+        self.scheduler.add_created_files(self.sst_metas.len());
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.update_sst_metas(
@@ -1347,7 +1328,6 @@ impl BuildingWorker {
             self.sst_metas.clone(),
             self.dup_entries.clone(),
         )?;
-        self.scheduler.add_created_files(self.sst_metas.len());
 
         info!(
             "{} worker-{} finish building, sst metas: {}, duplicated entries: {}, takes {:?}",
