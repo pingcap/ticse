@@ -12,6 +12,7 @@ use super::{
     },
     read_index_helper, utils,
 };
+use crate::CloudColumnarReader;
 
 pub fn into_sst_views(snaps: Vec<(&[u8], ColumnFamilyType)>) -> Vec<SSTView> {
     let mut snaps_view = vec![];
@@ -133,6 +134,7 @@ pub enum RawRustPtrType {
     TimerTask = 3,
     String = 4,
     VecOfString = 5,
+    ColumnarReader = 6,
 }
 
 impl From<u32> for RawRustPtrType {
@@ -169,6 +171,9 @@ pub extern "C" fn ffi_gc_rust_ptr(data: RawVoidPtr, type_: interfaces_ffi::RawRu
         },
         RawRustPtrType::VecOfString => unsafe {
             drop(Box::from_raw(data as *mut RustStrWithViewVecInner));
+        },
+        RawRustPtrType::ColumnarReader => unsafe {
+            drop(Box::from_raw(data as *mut CloudColumnarReader));
         },
         _ => unreachable!(),
     }

@@ -191,7 +191,7 @@ struct RustStrWithView {
 };
 
 struct ColumnarReaderPtr {
-  RawVoidPtr inner;
+  RawRustPtr inner;
   RustStrWithView error;
   ColumnarReaderErrorType error_type;
 };

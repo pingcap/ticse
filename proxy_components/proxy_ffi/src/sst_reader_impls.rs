@@ -16,8 +16,10 @@ use super::{
 };
 use crate::{
     build_from_string, build_from_vec_string,
-    interfaces_ffi::{ColumnarReaderPtr, EngineIteratorSeekType, RustStrWithView, SSTFormatKind},
-    CloudColumnarReader,
+    interfaces_ffi::{
+        ColumnarReaderPtr, EngineIteratorSeekType, RawRustPtr, RustStrWithView, SSTFormatKind,
+    },
+    CloudColumnarReader, RawRustPtrType,
 };
 
 #[allow(clippy::clone_on_copy)]
@@ -75,14 +77,18 @@ impl Clone for SSTView {
 
 impl ColumnarReaderPtr {
     unsafe fn as_mut(&mut self) -> &mut CloudColumnarReader {
-        &mut *(self.inner as *mut CloudColumnarReader)
+        &mut *(self.inner.ptr as *mut CloudColumnarReader)
     }
 }
 
 impl From<RawVoidPtr> for ColumnarReaderPtr {
     fn from(pre: RawVoidPtr) -> Self {
+        let inner = RawRustPtr {
+            ptr: pre,
+            type_: RawRustPtrType::ColumnarReader.into(),
+        };
         Self {
-            inner: pre,
+            inner,
             error: Default::default(),
             error_type: ColumnarReaderErrorType::OK,
         }
@@ -91,24 +97,28 @@ impl From<RawVoidPtr> for ColumnarReaderPtr {
 
 impl From<crate::Error> for ColumnarReaderPtr {
     fn from(error: crate::Error) -> Self {
+        let inner = RawRustPtr {
+            ptr: std::ptr::null_mut() as RawVoidPtr,
+            type_: RawRustPtrType::None.into(),
+        };
         match error {
             crate::Error::RegionError(err) => Self {
-                inner: std::ptr::null_mut() as RawVoidPtr,
+                inner,
                 error: build_from_string(err.write_to_bytes().unwrap()),
                 error_type: ColumnarReaderErrorType::RegionError,
             },
             crate::Error::KeyIsLocked(lock_info) => Self {
-                inner: std::ptr::null_mut() as RawVoidPtr,
+                inner,
                 error: build_from_string(lock_info.write_to_bytes().unwrap()),
                 error_type: ColumnarReaderErrorType::LockedError,
             },
             crate::Error::PdClientError(pd_error) => Self {
-                inner: std::ptr::null_mut() as RawVoidPtr,
+                inner,
                 error: build_from_string(pd_error.to_string().as_bytes().to_vec()),
                 error_type: ColumnarReaderErrorType::PdClientError,
             },
             crate::Error::Other(err) => Self {
-                inner: std::ptr::null_mut() as RawVoidPtr,
+                inner,
                 error: build_from_string(err.as_bytes().to_vec()),
                 error_type: ColumnarReaderErrorType::Other,
             },

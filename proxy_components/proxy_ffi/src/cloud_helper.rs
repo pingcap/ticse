@@ -367,6 +367,7 @@ impl CloudHelper {
         let master_key_clone = master_key.clone();
         let ia_ctx = self.ia_ctx.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let start = Instant::now_coarse();
         self.runtime.spawn_blocking(move || {
             let snap = runtime.block_on(request_snapshot_from_leader(
                 pd_client,
@@ -383,24 +384,16 @@ impl CloudHelper {
             tx.send(snap).unwrap();
         });
         match rx.recv() {
-            Ok(Ok(snap)) => {
-                match CloudColumnarReader::new(
-                    snap,
-                    self.runtime.clone(),
-                    table_id,
-                    columns,
-                    start_ts,
-                ) {
-                    Ok(reader) => {
-                        info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id);
-                        Ok(reader)
-                    }
-                    Err(err) => {
-                        error!("failed to make columnar reader"; "err" => ?err);
-                        Err(err)
-                    }
+            Ok(Ok(snap)) => match CloudColumnarReader::new(snap, table_id, columns, start_ts) {
+                Ok(reader) => {
+                    info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
+                    Ok(reader)
                 }
-            }
+                Err(err) => {
+                    error!("failed to make columnar reader"; "err" => ?err);
+                    Err(err)
+                }
+            },
             Ok(Err(e)) => Err(e),
             Err(e) => {
                 error!("failed to recv"; "err" => e.to_string());
@@ -716,16 +709,17 @@ impl Drop for CloudSstReader {
 }
 
 pub struct CloudColumnarReader {
-    reader: Arc<parking_lot::Mutex<ColumnarMvccReader>>,
-    block: Arc<parking_lot::Mutex<Block>>,
+    reader: Box<ColumnarMvccReader>,
+    block: Block,
     schema: Schema,
-    runtime: Arc<tokio::runtime::Runtime>,
+    read_block_cost: f64,
+    real_read_block_cost: f64,
+    serialize_cost: f64,
 }
 
 impl CloudColumnarReader {
     pub fn new(
         snap_access: SnapAccess,
-        runtime: Arc<tokio::runtime::Runtime>,
         table_id: i64,
         columns: &[ColumnInfo],
         start_ts: u64,
@@ -734,7 +728,6 @@ impl CloudColumnarReader {
             .new_columnar_mvcc_reader(table_id, columns, start_ts)
             .ok_or(crate::Error::Other("no columnar available".to_string()))?;
         let is_common_handle = mvcc_reader.get_schema().is_common_handle();
-        let reader = Arc::new(parking_lot::Mutex::new(mvcc_reader));
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
@@ -750,13 +743,15 @@ impl CloudColumnarReader {
             .columns
             .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
         let schema = Schema::new(schema_buf);
-        let block = Arc::new(parking_lot::Mutex::new(Block::new(&schema)));
+        let block = Block::new(&schema);
 
         let mut reader = Self {
-            reader,
+            reader: Box::new(mvcc_reader),
             block,
             schema: schema.clone(),
-            runtime: runtime.clone(),
+            read_block_cost: 0.0,
+            real_read_block_cost: 0.0,
+            serialize_cost: 0.0,
         };
         let row_key_prefix = encode_row_key_prefix(table_id);
         let mut row_key_prefix_next = row_key_prefix.clone();
@@ -790,9 +785,7 @@ impl CloudColumnarReader {
             } else {
                 GLOBAL_COMMON_HANDLE_END
             };
-            let mut reader = reader.reader.lock();
-            runtime
-                .block_on(reader.set_handle_range(start_handle, end_handle))
+            futures::executor::block_on(reader.reader.set_handle_range(start_handle, end_handle))
                 .unwrap();
         } else {
             let start_handle = if &*bound_start > row_key_prefix.as_slice() {
@@ -807,66 +800,59 @@ impl CloudColumnarReader {
             } else {
                 None
             };
-            let mut reader = reader.reader.lock();
-            runtime
-                .block_on(reader.set_int_handle_range(start_handle, end_handle))
-                .unwrap();
+            futures::executor::block_on(
+                reader.reader.set_int_handle_range(start_handle, end_handle),
+            )
+            .unwrap();
         }
         Ok(reader)
     }
 
-    fn reset_block(&mut self) {
-        let mut block = self.block.lock();
-        block.reset();
+    pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
+        self.block.reset();
+        let start = Instant::now_coarse();
+        let ret = futures::executor::block_on(self.read_block_with_stats(read_limit));
+        self.read_block_cost += start.saturating_elapsed_secs();
+        ret
     }
 
-    pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
-        self.reset_block();
-        let runtime = self.runtime.clone();
-        let reader = self.reader.clone();
-        let block = self.block.clone();
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
-        self.runtime.spawn_blocking(move || {
-            let mut block = block.lock();
-            let mut reader = reader.lock();
-            let count = runtime.block_on(reader.read_block(&mut block, read_limit));
-            tx.send(count);
-        });
-        match rx.recv() {
-            Ok(Ok(usize)) => Ok(usize),
-            Ok(Err(e)) => Err(e),
-            Err(e) => {
-                error!("recv error"; "err" => e.to_string());
-                Err(kvengine::table::Error::Other(e.to_string()))
-            }
-        }
+    pub async fn read_block_with_stats(
+        &mut self,
+        read_limit: usize,
+    ) -> kvengine::table::Result<usize> {
+        let start = tokio::time::Instant::now();
+        let ret = self.reader.read_block(&mut self.block, read_limit).await;
+        self.real_read_block_cost += start.elapsed().as_secs_f64();
+        ret
     }
 
     pub fn ffi_read_handle(&mut self) -> Vec<u8> {
+        let start = Instant::now_coarse();
         let mut data = vec![];
-        let block = self.block.lock();
-        let col_id = block.get_handle_buf().col_id();
+        let col_id = self.block.get_handle_buf().col_id();
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
-        block.get_handle_buf().serialize_for_tiflash(
+        self.block.get_handle_buf().serialize_for_tiflash(
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
             col_info.get_column_len() as u8,
         );
+        self.serialize_cost += start.saturating_elapsed_secs();
         data
     }
 
     pub fn ffi_read_version(&mut self) -> Vec<u8> {
+        let start = Instant::now_coarse();
         let mut data = vec![];
-        let block = self.block.lock();
-        let col_id = block.get_version_buf().col_id();
+        let col_id = self.block.get_version_buf().col_id();
         let col_info = self.schema.find_column_by_id(col_id as i64).unwrap();
-        block.get_version_buf().serialize_for_tiflash(
+        self.block.get_version_buf().serialize_for_tiflash(
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
             col_info.get_column_len() as u8,
         );
+        self.serialize_cost += start.saturating_elapsed_secs();
         data
     }
 
@@ -878,25 +864,38 @@ impl CloudColumnarReader {
     }
 
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        let start = Instant::now_coarse();
         let mut data = vec![];
-        let block = self.block.lock();
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
         if col_info.get_pk_handle() {
-            block.get_handle_buf().serialize_for_tiflash(
+            self.block.get_handle_buf().serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),
                 col_info.get_column_len() as u8,
             );
         } else {
-            block.get_column(col_id).serialize_for_tiflash(
+            self.block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),
                 col_info.get_column_len() as u8,
             );
         }
+        self.serialize_cost += start.saturating_elapsed_secs();
         data
+    }
+}
+
+impl Drop for CloudColumnarReader {
+    fn drop(&mut self) {
+        info!(
+            "CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, real_read_block_cost: {:.3}s, serialize_cost: {:.3}s",
+            self.schema.table_id,
+            self.read_block_cost,
+            self.real_read_block_cost,
+            self.serialize_cost
+        );
     }
 }
 

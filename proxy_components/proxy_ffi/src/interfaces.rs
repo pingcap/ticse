@@ -251,7 +251,7 @@ pub mod root {
         #[repr(C)]
         #[derive(Debug)]
         pub struct ColumnarReaderPtr {
-            pub inner: root::DB::RawVoidPtr,
+            pub inner: root::DB::RawRustPtr,
             pub error: root::DB::RustStrWithView,
             pub error_type: root::DB::ColumnarReaderErrorType,
         }
@@ -838,7 +838,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 7586167066527386314;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 11908098650925691710;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
