@@ -339,6 +339,8 @@ fn prepare_cluster(
     enable_inner_key_off: bool,
     block_cache_type: BlockCacheType,
 ) -> ServerCluster {
+    assert!(initial_keyspace_count > 0);
+
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
@@ -428,7 +430,7 @@ fn prepare_cluster(
         }
     }
     keys.push(ApiV2::get_txn_keyspace_prefix(
-        initial_keyspace_count as u32 + 1,
+        keyspaces.last().unwrap() + 1,
     ));
     let encoded_keys = keys
         .iter()
