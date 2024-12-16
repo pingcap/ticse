@@ -275,11 +275,11 @@ impl LoadTaskScheduler {
         checkpoint_guard
             .update_cancel_and_errmsg(true, err)
             .unwrap();
-        let task_id = checkpoint_guard.checkpoint_ctx.task_id.clone();
+        let task_id = &checkpoint_guard.checkpoint_ctx.task_id;
 
         let ts = Utc::now().timestamp();
         LOAD_DATA_TASK_STATE
-            .with_label_values(&[&task_id, "cancel"])
+            .with_label_values(&[task_id, "cancel"])
             .set(ts as f64);
     }
 
