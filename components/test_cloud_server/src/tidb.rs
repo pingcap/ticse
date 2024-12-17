@@ -9,7 +9,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-
 use dashmap::DashMap;
 use futures::executor::block_on;
 use grpcio::EnvBuilder;
@@ -541,7 +540,7 @@ impl TidbCluster {
         let tiflash = TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr);
 
         let inner = TidbClusterCore {
-            _data_path: base_path,
+            data_path: base_path,
             pd,
             tidb,
             tiflash,
@@ -570,7 +569,7 @@ pub struct StartTidbOptions {
 }
 
 pub struct TidbClusterCore {
-    _data_path: TempDir,
+    data_path: TempDir,
 
     pub pd: PdServers,
     pub tidb: TidbServers,
@@ -640,6 +639,10 @@ impl TidbClusterCore {
             timeout.as_secs() as usize,
         );
         assert!(ok, "stores: {:?}", pd_client.get_all_stores(true).unwrap());
+    }
+
+    pub fn data_path(&self) -> &Path {
+        self.data_path.path()
     }
 }
 
@@ -794,7 +797,7 @@ fn get_idx_from_keyspace_name(name: &str) -> u16 {
 }
 
 /// Check binaries by running with "-V".
-fn check_binary(name: &str, bin_path: &Path) {
+pub(crate) fn check_binary(name: &str, bin_path: &Path) {
     let mut cmd = Command::new(bin_path);
     if name == "tiflash" {
         cmd.arg("--version");

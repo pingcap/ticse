@@ -365,7 +365,7 @@ fn test_random_with_tidb() {
     tc.pd.stop_all();
 }
 
-fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
+pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
@@ -608,7 +608,7 @@ async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen
     }
 }
 
-async fn prepare_tpcc(
+pub(crate) async fn prepare_tpcc(
     tc: TidbCluster,
     keyspace_manager: KeyspaceManager,
     tpc_bin: String,
@@ -677,7 +677,7 @@ async fn prepare_tpcc(
     }
 }
 
-fn spawn_tpcc(
+pub(crate) fn spawn_tpcc(
     tc: TidbCluster,
     keyspace_manager: KeyspaceManager,
     tpc_bin: &str,
@@ -734,11 +734,11 @@ fn spawn_tpcc(
     })
 }
 
-fn db_name_by_tpc_idx(tpc_idx: usize) -> String {
+pub(crate) fn db_name_by_tpc_idx(tpc_idx: usize) -> String {
     format!("tpcc_{tpc_idx}")
 }
 
-fn check_tpc_binary(tpc_bin: &str) {
+pub(crate) fn check_tpc_binary(tpc_bin: &str) {
     let mut cmd = std::process::Command::new(tpc_bin);
     cmd.arg("version");
     let output = cmd.output().unwrap();
@@ -751,7 +751,7 @@ fn check_tpc_binary(tpc_bin: &str) {
     info!("tpc binary check passed"; "output" => ?output);
 }
 
-fn check_tpc() {
+pub(crate) fn check_tpc() {
     let tpc_txns = TPCC_COUNTER.load(Ordering::Relaxed);
     let threshold = env_param("TPCC_TXNS_THRESHOLD", 100);
     assert!(
