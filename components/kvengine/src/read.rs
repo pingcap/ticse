@@ -43,6 +43,7 @@ use crate::{
     txn_chunk_manager::TxnChunkManager,
     *,
 };
+use crate::table::sstable::SsTable;
 
 /// Mem data format V1: format_ver,skls_data
 const MEM_DATA_FORMAT_V1: u32 = 1;
@@ -1528,6 +1529,28 @@ impl SnapAccessCore {
 
     pub fn is_sync(&self) -> bool {
         self.is_sync
+    }
+
+    // TODO: Return columnar tables
+    pub fn get_overlap_async_tables(&self, range: (Bytes, Bytes)) -> Vec<SsTable> {
+        if self.is_sync() {
+            return vec![];
+        }
+
+        let start_key = InnerKey::from_outer_key(&range.0);
+        let end_key = InnerKey::from_outer_end_key(&range.1);
+        let bound = DataBound::new(start_key, end_key, false);
+
+        let mut tables = vec![];
+        for l in &self.data.cfs[WRITE_CF].levels {
+            let (left, right) = bound.get_overlap_data_sets(&l.tables);
+            for t in &l.tables[left..right] {
+                if !t.is_sync() {
+                    tables.push(t.clone());
+                }
+            }
+        }
+        tables
     }
 }
 

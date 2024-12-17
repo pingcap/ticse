@@ -1155,6 +1155,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     Ok(resp)
 }
 
+// async fn prefetch_ia_segments
+
 macro_rules! make_error_response_common {
     ($resp:expr, $tag:expr, $e:expr) => {{
         match $e {
