@@ -21,6 +21,7 @@ pub mod load;
 mod log_batch;
 pub mod manifest;
 mod metrics;
+pub mod service_worker;
 pub mod traits;
 pub mod utils;
 pub mod worker;
