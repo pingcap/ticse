@@ -155,7 +155,7 @@ impl Engine {
         mem_table.set_properties(props);
     }
 
-    pub fn write(&self, wb: &mut WriteBatch) -> u64 {
+    pub fn write(&self, wb: &mut WriteBatch) -> (u64, usize) /* (size, skip_list_entries) */ {
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
@@ -253,14 +253,15 @@ impl Engine {
         }
         store_u64(&shard.write_sequence, wb.sequence);
         let size = mem_tbl.size();
+        let skip_list_entries = mem_tbl.skip_list_entries();
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
-            0
+            (0, 0)
         } else {
-            size
+            (size, skip_list_entries)
         }
     }
 

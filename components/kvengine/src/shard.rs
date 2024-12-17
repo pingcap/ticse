@@ -1178,9 +1178,10 @@ impl Shard {
         SnapAccess::new(self)
     }
 
-    pub fn get_writable_mem_table_size(&self) -> u64 {
+    pub fn get_writable_mem_table_size_and_skip_list_entries(&self) -> (u64, usize) {
         let guard = self.data.read().unwrap();
-        guard.mem_tbls[0].size()
+        let mem_tbl = &guard.mem_tbls[0];
+        (mem_tbl.size(), mem_tbl.skip_list_entries())
     }
 
     pub fn has_over_bound_data(&self) -> bool {

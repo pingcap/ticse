@@ -693,7 +693,10 @@ impl Applier {
             }),
             TYPE_SWITCH_MEM_TABLE => {
                 let switch_mem_table_size = cl.get_switch_mem_table();
-                if self.mut_mem_table_state(engine).mem_table_size >= switch_mem_table_size {
+                if self
+                    .mut_mem_table_state(engine)
+                    .match_switch_size(switch_mem_table_size)
+                {
                     wb.set_switch_mem_table();
                 }
             }
@@ -713,13 +716,14 @@ impl Applier {
             }
             _ => panic!("unknown custom log type"),
         }
-        let mem_table_size = ctx.engine.write(wb);
+        let (mem_table_size, skip_list_entries) = ctx.engine.write(wb);
         drop(wb_ref);
         let mem_states = self.mut_mem_table_state(engine);
         if mem_states.mem_table_size > 0 && mem_table_size == 0 {
             mem_states.set_switch_time(timer);
         }
         mem_states.mem_table_size = mem_table_size;
+        mem_states.skip_list_entries = skip_list_entries;
         self.maybe_propose_switch_mem_table(ctx, timer);
         ctx.apply_time.observe(timer.saturating_elapsed_secs());
         // self.metrics.written_bytes += wb.estimated_size() as u64;
@@ -1492,7 +1496,8 @@ impl Applier {
         let region_id = self.region_id();
         self.mem_table_state.get_or_insert_with(|| {
             let shard = engine.get_shard(region_id).unwrap();
-            MemTableState::new(shard.get_writable_mem_table_size())
+            let (size, entries) = shard.get_writable_mem_table_size_and_skip_list_entries();
+            MemTableState::new(size, entries)
         })
     }
 
@@ -1836,6 +1841,7 @@ pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
 
 struct MemTableState {
     mem_table_size: u64,
+    skip_list_entries: usize,
     init_time: Instant,
     last_switch_time: Option<Instant>,
     proposed_time: Option<Instant>,
@@ -1856,9 +1862,10 @@ const MAX_JITTER_SECONDS: u64 = 4096;
 const PROPOSE_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl MemTableState {
-    fn new(mem_table_size: u64) -> Self {
+    fn new(mem_table_size: u64, skip_list_entries: usize) -> Self {
         Self {
             mem_table_size,
+            skip_list_entries,
             init_time: Instant::now(),
             last_switch_time: None,
             proposed_time: None,
@@ -1895,6 +1902,13 @@ impl MemTableState {
     fn set_switch_time(&mut self, t: Instant) {
         self.last_switch_time = Some(t);
         self.proposed_time = None;
+    }
+
+    fn match_switch_size(&self, switch_mem_table_size: u64) -> bool {
+        if self.mem_table_size >= switch_mem_table_size {
+            return true;
+        }
+        self.mem_table_size + self.skip_list_entries as u64 * 4 == switch_mem_table_size
     }
 }
 
@@ -2511,7 +2525,7 @@ mod tests {
             Case::new(1).check_at(25 * 60 * 60).result(true),
         ];
         for case in cases {
-            let mut states = MemTableState::new(case.size_kb * 1024);
+            let mut states = MemTableState::new(case.size_kb * 1024, 0);
             states.proposed_time = case
                 .propose_time
                 .map(|secs| Instant::now() + Duration::from_secs(secs));
